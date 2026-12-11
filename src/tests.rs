@@ -276,6 +276,44 @@ fn native_window_responds_and_closes_during_stalled_provider_io() {
     }
     let hwnd = found.1;
     assert!(!hwnd.is_null());
+    let mut icon = 0;
+    assert_ne!(
+        unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                ICON_BIG as usize,
+                0,
+                SMTO_ABORTIFHUNG,
+                500,
+                &mut icon,
+            )
+        },
+        0
+    );
+    assert_ne!(icon, 0, "Desktop window did not receive its icon");
+    unsafe {
+        ShowWindowAsync(hwnd, SW_MINIMIZE);
+    }
+    let minimize_deadline = Instant::now() + Duration::from_secs(2);
+    while unsafe { IsIconic(hwnd) } == 0 {
+        assert!(
+            Instant::now() < minimize_deadline,
+            "Failed to minimize the desktop fixture"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    unsafe {
+        PostMessageW(hwnd, crate::tray::TRAY, 1, WM_LBUTTONUP as isize);
+    }
+    let restore_deadline = Instant::now() + Duration::from_secs(2);
+    while unsafe { IsIconic(hwnd) } != 0 {
+        assert!(
+            Instant::now() < restore_deadline,
+            "Tray callback did not restore Bareed"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
     // Send a real appearance change through Slint while the provider is still stalled.
     #[link(name = "user32")]
     unsafe extern "system" {

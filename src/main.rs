@@ -456,8 +456,18 @@ fn start() -> Result<()> {
             slint::CloseRequestResponse::HideWindow
         }
     });
-    ui.show()?;
-    let _tray = tray::Tray::install(&ui)?;
+    // Winit creates the native handle on the first event loop turn.
+    let tray = Rc::new(RefCell::new(None));
+    let slot = tray.clone();
+    let weak = ui.as_weak();
+    Timer::single_shot(Duration::from_millis(150), move || {
+        if let Some(ui) = weak.upgrade() {
+            match tray::Tray::install(&ui) {
+                Ok(icon) => *slot.borrow_mut() = Some(icon),
+                Err(error) => ui.set_status(format!("Tray unavailable: {error}").into()),
+            }
+        }
+    });
     ui.run()?;
     Ok(())
 }

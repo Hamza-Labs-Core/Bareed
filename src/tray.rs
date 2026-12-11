@@ -7,7 +7,7 @@ use windows_sys::Win32::{
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
-const TRAY: u32 = WM_APP + 81;
+pub(crate) const TRAY: u32 = WM_APP + 81;
 const OPEN: usize = 1;
 const EXIT: usize = 2;
 

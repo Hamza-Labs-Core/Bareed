@@ -1169,7 +1169,7 @@
         <div class="inbox-stage" id="inboxStage">
           <div class="inbox-window-wrap">
             <div class="inbox-halo" aria-hidden="true"></div>
-            <img src="inbox.png" alt="Bareed desktop showing the sample inbox and reading pane" style="position:relative; display:block; width:100%; height:auto; border-radius:10px">
+            <img id="inboxImage" src="inbox.png" alt="Bareed desktop showing the sample inbox and reading pane" style="position:relative; display:block; width:100%; height:auto; border-radius:10px">
           </div>
         </div>
       </div>
@@ -1511,9 +1511,15 @@
 
       // Light & Dark Mode pill toggle
       const themePill = document.getElementById('themePill');
-      let themeAutoPlayed = false;
+      const inboxImage = document.getElementById("inboxImage");
       if (themePill) {
-        const togglePill = () => themePill.classList.toggle('is-dark');
+        themePill.classList.add('is-dark');
+        themePill.setAttribute('aria-pressed', 'true');
+        const togglePill = () => {
+          const dark = themePill.classList.toggle('is-dark');
+          themePill.setAttribute('aria-pressed', String(dark));
+          inboxImage.src = dark ? 'inbox.png' : 'inbox-light.png';
+        };
         themePill.addEventListener('click', togglePill);
         themePill.addEventListener('keydown', (e) => {
           if (e.key === 'Enter' || e.key === ' ') {
@@ -1567,12 +1573,6 @@
           entries.forEach((entry) => {
             if (entry.isIntersecting) {
               entry.target.classList.add('is-visible');
-              if (entry.target.id === 'themeCard' && !themeAutoPlayed && themePill) {
-                themeAutoPlayed = true;
-                setTimeout(() => {
-                  themePill.classList.add('is-dark');
-                }, 420);
-              }
               observer.unobserve(entry.target);
             }
           });
