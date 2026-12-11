@@ -97,7 +97,10 @@ impl Tray {
             }
             SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, data.hIcon as isize);
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, data.hIcon as isize);
-            Shell_NotifyIconW(NIM_ADD, &data);
+            if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
+                RemoveWindowSubclass(hwnd, Some(callback), 1);
+                return Err("Windows notification area unavailable".into());
+            }
         }
         Ok(Self(hwnd))
     }

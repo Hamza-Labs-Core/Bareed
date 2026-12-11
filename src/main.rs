@@ -456,16 +456,24 @@ fn start() -> Result<()> {
             slint::CloseRequestResponse::HideWindow
         }
     });
-    // Winit creates the native handle on the first event loop turn.
+    // Startup can take several event turns under load. Wait for a native handle
+    // without delaying the first paint or making the tray a startup requirement.
     let tray = Rc::new(RefCell::new(None));
     let slot = tray.clone();
+    let attach = Rc::new(Timer::default());
+    let timer = Rc::downgrade(&attach);
     let weak = ui.as_weak();
-    Timer::single_shot(Duration::from_millis(150), move || {
-        if let Some(ui) = weak.upgrade() {
-            match tray::Tray::install(&ui) {
-                Ok(icon) => *slot.borrow_mut() = Some(icon),
-                Err(error) => ui.set_status(format!("Tray unavailable: {error}").into()),
-            }
+    let attempts = Cell::new(0);
+    attach.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        attempts.set(attempts.get() + 1);
+        match tray::Tray::install(&ui) {
+            Ok(icon) => *slot.borrow_mut() = Some(icon),
+            Err(_) if attempts.get() < 50 => return,
+            Err(error) => ui.set_status(format!("Tray unavailable: {error}").into()),
+        }
+        if let Some(timer) = timer.upgrade() {
+            timer.stop();
         }
     });
     ui.run()?;
