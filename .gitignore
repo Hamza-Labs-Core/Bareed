@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.pyc
+/target/
+/dist/
+/.wrangler/
+.env
+.env.*
+*.sqlite*
+*.db
+*.pem
+*.key
+**/mail.rocks/
+**/vault
+**/msal-*

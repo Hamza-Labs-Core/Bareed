@@ -1,0 +1,227 @@
+import { LineEdit, TextEdit, ScrollView, ComboBox, Palette } from "std-widgets.slint";
+
+export struct Row { title: string, subtitle: string, meta: string, unread: bool, preview:string }
+export struct Nav { name: string, icon-index: int }
+export struct Field { label: string, value: string, secret: bool, choices:[string] }
+
+global Colors {
+    in property <bool> dark;
+    out property <color> paper: dark ? #1d1c23 : #ffffff;
+    out property <color> rail: dark ? #393448 : #beb7dc;
+    out property <color> sidebar: dark ? #24222c : #f7f6f8;
+    out property <color> list: dark ? #201f26 : #fafafa;
+    out property <color> toolbar: dark ? #2a2732 : #f1eff3;
+    out property <color> ink: dark ? #f3f1f8 : #080808;
+    out property <color> body: dark ? #cbc7d3 : #535353;
+    out property <color> muted: dark ? #aaa4b5 : #6c6871;
+    out property <color> edge: dark ? #38343f : #eeeeee;
+    out property <color> accent: dark ? #ac98ff : #3000ff;
+    out property <color> hover: dark ? #383341 : #eeebf5;
+}
+component Label inherits Text {
+    color: Colors.ink; font-size: 13px; vertical-alignment: center; overflow: elide;
+}
+component Action inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> primary;
+    in property <bool> selected;
+    in property <bool> round;
+    in property <string> hint: text;
+    callback trigger;
+    accessible-role: button; accessible-label: hint; accessible-action-default => { root.trigger(); }
+    preferred-height: 32px; preferred-width: text == "" ? 34px : max(52px, txt.preferred-width + 16px);
+    border-radius: round ? self.height/2 : 6px; border-color: Colors.accent;
+    border-width: keys.has-focus ? 1px : 0;
+    background: primary ? Colors.accent : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
+    forward-focus: keys;
+    txt := Label { text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: 500; }
+    if root.icon.width > 0: Image { width: 17px; height: 17px; source: root.icon;
+        colorize: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.ink; }
+    keys := FocusScope { key-pressed(e) => { if (e.text == Key.Return || e.text == " ") { root.trigger();return accept; } return reject; } }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { keys.focus();root.trigger(); } }
+}
+export component Desktop inherits Window {
+    no-frame: true; title: "Bareed"; preferred-width: 1180px; preferred-height: 740px;
+    min-width: 870px; min-height: 510px; default-font-family: "Segoe UI"; background: Colors.paper;
+    in-out property <bool> dark;
+    changed dark => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    init => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    in property <string> mode: "Mail";
+    in property <string> heading;
+    in property <string> account-name;
+    in property <string> account-provider;
+    in property <[string]> account-names;
+    in property <[Nav]> folders;
+    in property <[Row]> rows;
+    in property <int> picked: -1;
+    in property <bool> has-prev; in property <bool> has-next;
+    in property <string> subject; in property <string> sender; in property <string> info; in property <string> body;
+    in property <bool> text-next; in property <bool> text-previous;
+    in property <[string]> tools;
+    in property <string> status;
+    in property <string> sync-state: "Local";
+    in property <bool> busy;
+    in property <string> theme-mode;
+    in-out property <string> search;
+    in property <string> form; in property <[Field]> fields; in property <bool> has-body;
+    in-out property <string> editor-body; in property <[string]> form-actions;
+    callback cmd(string); callback select-row(int); callback select-folder(int); callback select-account(int);
+    callback change-field(int,string); callback submit(string); callback search-now(string);
+    callback chrome(string); callback theme(string);
+    callback action-finished(string,string);
+    property <[string]> pages: ["Mail","Calendar","People","Tasks","Rules","Accounts"];
+    property <[image]> folder-icons: [@image-url("icons/inbox.svg"), @image-url("icons/starred.svg"), @image-url("icons/sent.svg"), @image-url("icons/drafts.svg"), @image-url("icons/archive.svg"), @image-url("icons/trash.svg")];
+    property <[image]> icons: [@image-url("icons/mail.svg"),@image-url("icons/calendar.svg"),@image-url("icons/people.svg"),@image-url("icons/tasks.svg"),@image-url("icons/rules.svg"),@image-url("icons/accounts.svg")];
+    shortcuts := FocusScope { key-pressed(e) => {
+        if (e.modifiers.control && (e.text == "f" || e.text == "F")) { search-input.focus(); return accept; }
+        if (e.modifiers.control && (e.text == "n" || e.text == "N") && root.form == "") { root.cmd("Compose"); return accept; }
+        if (e.text == Key.Escape && root.form != "" && !root.busy) { root.submit("Cancel"); return accept; }
+        return reject;
+    }
+    VerticalLayout {
+        Rectangle { height: 38px; background: Colors.paper;
+            title-drag := TouchArea { pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.chrome("drag"); } } }
+            HorizontalLayout { padding-left: 16px; spacing: 10px;
+                Image { width: 24px; height: 24px; source: @image-url("../../website/logo.png"); }
+                Label { text: "Bareed"; width: 54px; font-weight: 700; font-size: 16px; }
+                Label { text: root.sync-state; color: Colors.muted; width: 95px; font-size: 11px; }
+                Rectangle { }
+                search-input := LineEdit { preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
+                    placeholder-text: "Search " + root.heading.to-lowercase(); accessible-label: "Search current view";
+                    edited(s) => { root.search-now(s); } }
+                Rectangle { }
+                HorizontalLayout {
+                    Action { icon: @image-url("icons/minimize.svg"); hint: "Minimize"; trigger => {root.chrome("minimize");} }
+                    Action { icon: @image-url("icons/maximize.svg"); hint: "Maximize or restore"; trigger => {root.chrome("maximize");} }
+                    Action { icon: @image-url("icons/close.svg"); hint: "Close"; trigger => {root.chrome("close");} }
+                }
+            }
+        }
+        Rectangle { height: 1px;background: Colors.edge; }
+        HorizontalLayout {
+            Rectangle { width: 52px;background: Colors.rail;
+                VerticalLayout { padding: 8px; padding-top: 12px; spacing: 8px;
+                    Action { icon: @image-url("icons/compose.svg"); round: true; primary: true; height: 36px; hint: "Compose"; trigger => {root.cmd("Compose");} }
+                    for name[i] in root.pages: Action { icon: root.icons[i]; hint: name; round: true; selected:root.mode==name; height:34px; trigger=>{root.cmd(name);} }
+                    Rectangle { }
+                    Action { icon:@image-url("icons/accounts.svg"); round:true; hint:"Appearance";selected: root.mode=="Appearance"; trigger=>{root.cmd("Appearance");} }
+                }
+            }
+            Rectangle { width: 216px; background: Colors.sidebar;
+                VerticalLayout { padding: 12px; spacing: 5px;
+                    HorizontalLayout { height: 52px; spacing:8px;
+                        Rectangle { width:32px;height:32px;border-radius:16px;background:Colors.accent;
+                            Text { text: root.account-name == "Sample mailbox" ? "J" : "@";color:white;horizontal-alignment:center;vertical-alignment:center;font-weight:700; } }
+                        VerticalLayout { spacing:0px;
+                            Label { text:root.account-name; font-weight:600; }
+                            Label { text:root.account-provider;font-size:11px;color:Colors.muted; }
+                        }
+                    }
+                    Label { text:"Folders";height:32px;font-weight:600;color:Colors.muted; }
+                    ScrollView { vertical-stretch:1; viewport-width:self.width;
+                        VerticalLayout { alignment:start; spacing:2px;
+                            for f[i] in root.folders: Rectangle { height:32px; border-radius:6px;
+                                background: root.heading==f.name ? Colors.paper : fh.has-hover ? Colors.hover : transparent;
+                                HorizontalLayout { padding-left:8px;spacing:8px;Rectangle {width:18px; Image{width:15px;height:15px;source:root.folder-icons[f.icon-index];colorize:Colors.muted;} }Label{text:f.name;} }
+                                accessible-role:button; accessible-label:f.name;accessible-action-default=>{root.select-folder(i);}
+                                fh:=TouchArea{mouse-cursor:pointer;clicked=>{root.select-folder(i);}}
+                            }
+                        }
+                    }
+                    Label {text:"Accounts";height:28px;color:Colors.muted;font-weight:600;}
+                    for name[i] in root.account-names: Action { text:name; hint:"Switch to " + name;height:30px;selected:root.account-name==name;trigger=>{root.select-account(i);} }
+                }
+            }
+            Rectangle { width:10px;background:Colors.paper; }
+            if root.mode != "Appearance": Rectangle { width:324px;background:Colors.list;border-color:Colors.edge;border-width:1px;border-radius:6px;
+                VerticalLayout {
+                    Rectangle { height:42px;background:Colors.toolbar;
+                        HorizontalLayout {padding-left:12px;padding-right:6px;Label{text:root.heading;font-weight:700;font-size:15px;} Action{text:"↻";hint:"Refresh";trigger=>{root.cmd("Refresh");}} }
+                    }
+                    ScrollView { viewport-width:self.width;vertical-stretch:1;
+                        VerticalLayout { alignment:start;
+                            for r[i] in root.rows: Rectangle { height:root.mode=="Mail" ? 76px : 60px;background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
+                                if i==root.picked: Rectangle {width:3px;x:0;background:Colors.accent;}
+                                VerticalLayout {padding-left:13px;padding-right:10px;padding-top:9px;padding-bottom:9px;
+                                    HorizontalLayout {spacing:5px;
+                                        if r.unread: Rectangle {width:6px;height:6px;border-radius:3px;background:Colors.accent;}
+                                        Label{text:r.subtitle;font-size:12px;font-weight:600;horizontal-stretch:1;}
+                                        Label{text:r.meta;font-size:10px;color:Colors.muted;horizontal-alignment:right;}
+                                    }
+                                    Label{text:r.title;color:Colors.body;font-size:12px;}
+                                    if root.mode=="Mail": Label{text:r.preview;color:Colors.muted;font-size:11px;}
+                                }
+                                Rectangle{height:1px;y:parent.height - 1px;background:Colors.edge;}
+                                accessible-role:button;accessible-label:r.subtitle + " " + r.title;accessible-action-default=>{root.select-row(i);}
+                                rh:=TouchArea{mouse-cursor:pointer;clicked=>{root.select-row(i);}}
+                            }
+                        }
+                    }
+                    if root.has-prev || root.has-next: HorizontalLayout {height:32px;
+                        if root.has-prev: Action{text:"Previous";trigger=>{root.cmd("Previous page");}}
+                        if root.has-next: Action{text:"Next";trigger=>{root.cmd("Next page");}}
+                    }
+                }
+            }
+            Rectangle {width:10px;background:Colors.paper;}
+            Rectangle {horizontal-stretch:1;background:Colors.paper;border-width:1px;border-color:Colors.edge;border-radius:6px;
+                if root.mode != "Appearance": VerticalLayout {
+                    Rectangle {height:40px;background:Colors.toolbar;
+                        HorizontalLayout{padding-left:8px;padding-right:8px;spacing:3px;alignment:start;
+                            for action in root.tools: Action{text:action;hint:action;trigger=>{root.cmd(action);}}
+                        }
+                    }
+                    ScrollView{viewport-width:self.width;vertical-stretch:1;
+                        VerticalLayout {padding:24px;spacing:15px;alignment:start;
+                            Label{text:root.sender;font-weight:600;font-size:14px;}
+                            Label{text:root.info;font-size:12px;color:Colors.muted;wrap:word-wrap;}
+                            Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;}
+                            Text{text:root.body;color:Colors.body;font-size:14px;wrap:word-wrap;}
+                            if root.text-previous || root.text-next: HorizontalLayout {alignment:start;spacing:8px;
+                                if root.text-previous: Action{text:"Previous text";trigger=>{root.cmd("Previous text");}}
+                                if root.text-next: Action{text:"Next text";trigger=>{root.cmd("Next text");}}
+                            }
+                        }
+                    }
+                }
+                if root.mode=="Appearance": VerticalLayout {padding:28px;spacing:14px;alignment:start;
+                    Label{text:"Appearance";font-size:22px;font-weight:600;height:40px;}
+                    Label{text:"Color theme";height:25px;}
+                    HorizontalLayout{alignment:start;spacing:6px;
+                        for choice in ["System","Light","Dark"]: Action{text:choice=="System"?"Follow Windows":choice;primary:root.theme-mode==choice;trigger=>{root.theme(choice);}}
+                    }
+                }
+            }
+        }
+        if root.status!="": Rectangle {height:30px;background:Colors.toolbar;Label{x:16px;width:parent.width - 32px;text:root.status;color:Colors.body;} }
+    } }
+    if root.form!="": Rectangle {y:38px;height:parent.height - 38px;background:#0006; TouchArea {}
+        Rectangle { width:min(580px,parent.width - 60px);height:min(560px,parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
+            VerticalLayout{padding:20px;spacing:10px;
+                Label{text:root.form;font-size:20px;font-weight:600;height:38px;}
+                ScrollView {viewport-width:self.width;vertical-stretch:1;
+                    VerticalLayout{spacing:8px;alignment:start;
+                        for field[i] in root.fields: VerticalLayout{spacing:3px;
+                            Label{text:field.label;color:Colors.body;height:20px;}
+                            if field.choices.length==0: LineEdit{text:field.value;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
+                            if field.choices.length>0: ComboBox{model:field.choices;current-value:field.value;accessible-label:field.label;selected(s)=>{root.change-field(i,s);}}
+                        }
+                        if root.has-body: TextEdit{preferred-height:170px;text<=>root.editor-body;wrap:word-wrap;accessible-label:"Message body";}
+                    }
+                }
+                if root.status!="": Label{text:root.status;color:Colors.muted;wrap:word-wrap;}
+                HorizontalLayout{alignment:end;spacing:8px;for action in root.form-actions: Action{text:action;primary:action!="Cancel" && action!="Save draft";trigger=>{if (!root.busy || action=="Cancel"){root.submit(action);}}}}
+            }
+        }
+    }
+
+    for index in [0,1,2,3,4,5,6,7]: TouchArea {
+        width:index==0||index==1 ? parent.width - 14px : index==2||index==3 ? 4px : 7px;
+        height:index==2||index==3 ? parent.height - 14px : index==0||index==1 ? 4px : 7px;
+        x:index==0||index==1 ? 7px : index==3||index==5||index==7 ? parent.width - self.width : 0px;
+        y:index==2||index==3 ? 7px : index==1||index==6||index==7 ? parent.height - self.height : 0px;
+        mouse-cursor:index<2 ? ns-resize : index<4 ? ew-resize : index==4||index==7 ? nwse-resize : nesw-resize;
+        pointer-event(e)=>{if(e.kind==PointerEventKind.down && e.button==PointerEventButton.left){root.chrome("resize"+index);}}
+    }
+}

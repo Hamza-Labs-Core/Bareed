@@ -1,0 +1,1177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bareed — Inbox</title>
+<link rel="icon" href="data:,">
+
+
+<link rel="stylesheet" href="/static/fonts.css">
+<style>
+  :root {
+    --bg-appbar: #000000;
+    --bg-rail: #17171b;
+    --bg-list: #17171b;
+    --bg-pane: #151517;
+    --bg-selected: #1c1c20;
+    --bg-focus-box: #222222;
+    --bg-input: #333333;
+    --bg-toggle: #161619;
+    --bg-rule-toggle: #202020;
+
+    --border-toolbar: #333333;
+    --border-pane: #444444;
+    --border-row: #28282d;
+    --border-selected: #25252b;
+
+    --text-appbar: #dddddd;
+    --text-primary: #d5d5d8;
+    --text-subject: #cccccc;
+    --text-active: #bbbbbb;
+    --text-time: #999999;
+    --text-secondary: #888888;
+    --knob-off: #aaaaaa;
+
+    --accent-avatar: #5d86b5;
+    --accent-unread: #2d7ff9;
+    --accent-mail: #3498db;
+    --accent-cyan: #36c5f0;
+    --accent-calendar: #9b4dca;
+    --accent-people: #5084ee;
+    --accent-heart: #e35d6a;
+    --accent-mc-blue: #2c7be5;
+    --accent-mc-pink: #f7d9e5;
+    --accent-rule-knob: #3fd0ff;
+    --accent-rule-check: #3aa7c0;
+
+    --font-ui: 'Roboto', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-serif: 'STIX Two Text', Georgia, serif;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    height: 100%;
+    background: var(--bg-appbar);
+    color: var(--text-primary);
+    font-family: var(--font-ui);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+
+  /* App Shell */
+  .app-shell {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    width: 100vw;
+    background: var(--bg-pane);
+  }
+
+  /* Top App Bar */
+  .app-bar {
+    height: 44px;
+    background: var(--bg-appbar);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    border-bottom: 1px solid #1d1d21;
+    flex-shrink: 0;
+    user-select: none;
+  }
+
+  .app-bar-left {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: #ffffff;
+    text-decoration: none;
+    margin-right: 8px;
+  }
+
+  .brand-wordmark {
+    font-weight: 700;
+    font-size: 18px;
+    letter-spacing: -0.9px;
+    line-height: 1;
+  }
+
+  .brand-reg {
+    font-size: 8px;
+    font-weight: 400;
+    vertical-align: super;
+    margin-left: 1px;
+    color: var(--text-secondary);
+  }
+
+  .app-nav {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .app-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    font-family: var(--font-ui);
+    font-size: 12px;
+    font-weight: 400;
+    padding: 6px 10px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background 150ms ease, color 150ms ease;
+  }
+
+  .app-tab:hover {
+    background: #141418;
+    color: var(--text-appbar);
+  }
+
+  .app-tab.active {
+    background: #18181d;
+    color: #ffffff;
+    font-weight: 500;
+  }
+
+  .app-tab svg {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+  }
+
+  .badge {
+    font-size: 10px;
+    font-weight: 500;
+    color: #ffffff;
+    padding: 1px 5px;
+    border-radius: 999px;
+    line-height: 1.3;
+  }
+
+  .badge-mail { background: var(--accent-mail); }
+  .badge-calendar { background: var(--accent-calendar); }
+  .badge-people { background: var(--accent-people); }
+  .badge-rules { background: var(--accent-rule-check); }
+
+  .app-bar-right {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .account-pill {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-secondary);
+    font-size: 12px;
+  }
+
+  .account-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent-cyan);
+  }
+
+  /* Workspace */
+  .workspace {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  /* Left Icon Rail */
+  .rail {
+    width: 48px;
+    background: var(--bg-rail);
+    border-right: 1px solid var(--border-row);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 12px 0;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+
+  .rail-status {
+    width: 28px;
+    height: 28px;
+    border-radius: 5px;
+    background: var(--bg-focus-box);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    margin-bottom: 6px;
+  }
+
+  .rail-status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent-unread);
+  }
+
+  .rail-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 150ms ease, color 150ms ease;
+    position: relative;
+  }
+
+  .rail-btn:hover {
+    background: var(--bg-selected);
+    color: var(--text-subject);
+  }
+
+  .rail-btn.active {
+    color: var(--text-subject);
+    background: var(--bg-selected);
+  }
+
+  .rail-btn.active::before {
+    content: '';
+    position: absolute;
+    left: -8px;
+    top: 7px;
+    bottom: 7px;
+    width: 2px;
+    background: var(--accent-cyan);
+    border-radius: 2px;
+  }
+
+  .rail-btn svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .rail-spacer {
+    flex: 1;
+  }
+
+  /* Messages List Column */
+  .list-pane {
+    width: 316px;
+    background: var(--bg-list);
+    border-right: 1px solid var(--border-row);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    min-height: 0;
+  }
+
+  .list-header {
+    padding: 14px 14px 10px;
+    flex-shrink: 0;
+  }
+
+  .list-title-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    margin-bottom: 10px;
+  }
+
+  .list-title {
+    font-size: 18px;
+    font-weight: 500;
+    color: #ffffff;
+    letter-spacing: -0.3px;
+  }
+
+  .list-filter-tag {
+    font-size: 11px;
+    color: var(--accent-cyan);
+    background: rgba(54, 197, 240, 0.1);
+    padding: 2px 7px;
+    border-radius: 3px;
+    display: none;
+  }
+
+  .list-filter-tag.visible {
+    display: inline-block;
+  }
+
+  .search-wrap {
+    position: relative;
+  }
+
+  .search-wrap svg {
+    position: absolute;
+    left: 9px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 13px;
+    height: 13px;
+    color: var(--text-secondary);
+    pointer-events: none;
+  }
+
+  .search-input {
+    width: 100%;
+    height: 30px;
+    background: var(--bg-input);
+    border: 1px solid transparent;
+    border-radius: 3px;
+    padding: 0 10px 0 28px;
+    color: var(--text-primary);
+    font-family: var(--font-ui);
+    font-size: 12px;
+    outline: none;
+    transition: border-color 150ms ease;
+  }
+
+  .search-input::placeholder {
+    color: var(--text-secondary);
+  }
+
+  .search-input:focus {
+    border-color: var(--border-pane);
+  }
+
+  .message-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 4px 8px 12px;
+  }
+
+  .message-list::-webkit-scrollbar,
+  .reading-scroll::-webkit-scrollbar {
+    width: 6px;
+  }
+
+  .message-list::-webkit-scrollbar-thumb,
+  .reading-scroll::-webkit-scrollbar-thumb {
+    background: #2a2a30;
+    border-radius: 3px;
+  }
+
+  .msg-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 10px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    position: relative;
+    transition: background 150ms ease, border-color 150ms ease;
+    opacity: 0;
+    transform: translateY(6px);
+    animation: rowIn 240ms ease forwards;
+  }
+
+  .msg-row + .msg-row {
+    margin-top: 2px;
+  }
+
+  .msg-row:hover {
+    background: var(--bg-selected);
+  }
+
+  .msg-row.selected {
+    background: var(--bg-selected);
+    border-color: var(--border-selected);
+  }
+
+  .avatar {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: var(--accent-avatar);
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    margin-top: 1px;
+    position: relative;
+  }
+
+  .avatar.mc {
+    background: var(--accent-mc-pink);
+    color: var(--accent-mc-blue);
+    font-weight: 700;
+    font-size: 11px;
+  }
+
+  .unread-dot {
+    position: absolute;
+    top: -1px;
+    right: -1px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent-unread);
+    border: 1.5px solid var(--bg-list);
+  }
+
+  .msg-meta {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .msg-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 2px;
+  }
+
+  .msg-sender {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .msg-time {
+    font-size: 11px;
+    color: var(--text-time);
+    flex-shrink: 0;
+  }
+
+  .msg-subject {
+    font-size: 12px;
+    color: var(--text-subject);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .msg-rule-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 4px;
+    font-size: 10px;
+    color: var(--accent-rule-check);
+  }
+
+  /* Main Reading / Module Pane */
+  .main-pane {
+    flex: 1;
+    background: var(--bg-pane);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  /* Toolbar */
+  .toolbar {
+    height: 42px;
+    padding: 0 18px;
+    border-bottom: 1px solid var(--border-toolbar);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+    gap: 12px;
+  }
+
+  .toolbar-left,
+  .toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .tool-btn {
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    font-family: var(--font-ui);
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    padding: 4px 6px;
+    border-radius: 3px;
+    transition: color 150ms ease, background 150ms ease;
+  }
+
+  .tool-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-selected);
+  }
+
+  .tool-btn svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .nav-arrows {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  /* Toggle Switch */
+  .toggle-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .toggle {
+    width: 28px;
+    height: 14px;
+    border-radius: 999px;
+    background: var(--bg-toggle);
+    border: 1px solid #2b2b31;
+    position: relative;
+    transition: background 180ms ease;
+    flex-shrink: 0;
+  }
+
+  .toggle::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--knob-off);
+    transition: transform 200ms ease, background 200ms ease;
+  }
+
+  .toggle.on {
+    background: rgba(54, 197, 240, 0.22);
+    border-color: var(--accent-cyan);
+  }
+
+  .toggle.on::after {
+    transform: translateX(14px);
+    background: var(--accent-cyan);
+  }
+
+  .send-btn {
+    background: var(--accent-cyan);
+    color: #080808;
+    border: none;
+    border-radius: 3px;
+    padding: 5px 12px;
+    font-family: var(--font-ui);
+    font-size: 12px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: opacity 150ms ease, transform 120ms ease;
+  }
+
+  .send-btn:hover {
+    opacity: 0.92;
+  }
+
+  .send-btn:active {
+    transform: translateY(1px);
+  }
+
+  .send-btn svg {
+    width: 13px;
+    height: 13px;
+  }
+
+  /* Reading Content */
+  .reading-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 22px 28px 32px;
+    animation: fadeIn 320ms ease;
+  }
+
+  .msg-date-label {
+    font-size: 11px;
+    color: var(--text-secondary);
+    margin-bottom: 14px;
+  }
+
+  .sender-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 20px;
+  }
+
+  .sender-info {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .sender-info .avatar {
+    width: 34px;
+    height: 34px;
+    font-size: 13px;
+  }
+
+  .sender-name {
+    font-size: 14px;
+    font-weight: 500;
+    color: #ffffff;
+  }
+
+  .sender-sub {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .heart-btn {
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+    padding: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: color 150ms ease, transform 150ms ease;
+  }
+
+  .heart-btn.liked {
+    color: var(--accent-heart);
+  }
+
+  .heart-btn:hover {
+    transform: scale(1.1);
+  }
+
+  .reading-subject {
+    font-size: 19px;
+    font-weight: 500;
+    color: #ffffff;
+    letter-spacing: -0.3px;
+    margin-bottom: 18px;
+    line-height: 1.3;
+  }
+
+  .reading-body {
+    max-width: 620px;
+    color: var(--text-primary);
+    font-size: 13.5px;
+    line-height: 1.75;
+  }
+
+  .reading-body p {
+    margin-bottom: 14px;
+  }
+
+  .step-list {
+    list-style: none;
+    margin: 18px 0 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .step-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 13.5px;
+    color: #ffffff;
+  }
+
+  .step-pill {
+    width: 22px;
+    height: 12px;
+    border-radius: 999px;
+    background: var(--accent-cyan);
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .step-pill::after {
+    content: '';
+    position: absolute;
+    right: 2px;
+    top: 2px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #151517;
+  }
+
+  /* Pane Footer */
+  .pane-footer {
+    height: 36px;
+    padding: 0 18px;
+    border-top: 1px solid var(--border-pane);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-active);
+    flex-shrink: 0;
+  }
+
+  .pane-footer-right {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  /* Rules / Secondary Views */
+  .module-view {
+    display: none;
+    flex: 1;
+    overflow-y: auto;
+    padding: 28px 32px;
+    background: var(--bg-pane);
+  }
+
+  .module-view.active {
+    display: block;
+    animation: fadeIn 240ms ease;
+  }
+
+  .module-header {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    margin-bottom: 24px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border-row);
+  }
+
+  .module-title {
+    font-family: var(--font-serif);
+    font-size: 30px;
+    font-weight: 400;
+    letter-spacing: -0.8px;
+    color: #ffffff;
+    line-height: 1.1;
+  }
+
+  .module-sub {
+    font-size: 13px;
+    color: var(--text-secondary);
+    margin-top: 6px;
+  }
+
+  /* Rules Cards */
+  .rules-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 14px;
+    margin-bottom: 24px;
+  }
+
+  .rule-card {
+    background: var(--bg-selected);
+    border: 1px solid var(--border-selected);
+    border-radius: 5px;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .rule-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .rule-action {
+    font-size: 15px;
+    font-weight: 500;
+    color: #ffffff;
+  }
+
+  .rule-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .rule-condition {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 13px;
+    color: var(--text-primary);
+  }
+
+  .rule-pattern {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: var(--accent-rule-knob);
+    background: var(--bg-rule-toggle);
+    padding: 2px 7px;
+    border-radius: 3px;
+  }
+
+  .rule-toggle {
+    width: 28px;
+    height: 14px;
+    border-radius: 999px;
+    background: var(--bg-rule-toggle);
+    position: relative;
+    cursor: pointer;
+    flex-shrink: 0;
+    border: none;
+  }
+
+  .rule-toggle::after {
+    content: '';
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--knob-off);
+    transition: transform 240ms ease, background 240ms ease;
+  }
+
+  .rule-toggle.on::after {
+    transform: translateX(14px);
+    background: var(--accent-rule-knob);
+  }
+
+  .double-check {
+    color: var(--accent-rule-check);
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .rule-builder {
+    background: var(--bg-rail);
+    border: 1px solid var(--border-row);
+    border-radius: 5px;
+    padding: 18px 20px;
+    max-width: 680px;
+  }
+
+  .rule-builder-title {
+    font-size: 14px;
+    font-weight: 500;
+    color: #ffffff;
+    margin-bottom: 12px;
+  }
+
+  .rule-form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: center;
+  }
+
+  .rule-input,
+  .rule-select {
+    height: 32px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-pane);
+    border-radius: 3px;
+    color: #ffffff;
+    font-family: var(--font-ui);
+    font-size: 12.5px;
+    padding: 0 10px;
+    outline: none;
+  }
+
+  .rule-input {
+    flex: 1;
+    min-width: 180px;
+  }
+
+  /* Simple Calendar / People / Tasks Lists */
+  .simple-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-width: 640px;
+  }
+
+  .simple-item {
+    background: var(--bg-selected);
+    border: 1px solid var(--border-selected);
+    border-radius: 5px;
+    padding: 14px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+
+  .simple-item-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .simple-item-title {
+    font-size: 14px;
+    color: #ffffff;
+    font-weight: 500;
+  }
+
+  .simple-item-sub {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .task-check {
+    width: 16px;
+    height: 16px;
+    border-radius: 3px;
+    border: 1.5px solid var(--text-secondary);
+    background: transparent;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #080808;
+  }
+
+  .task-check.done {
+    background: var(--accent-cyan);
+    border-color: var(--accent-cyan);
+  }
+
+  @keyframes rowIn {
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes fadeIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .msg-row, .reading-scroll, .module-view {
+      animation: none;
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @media (max-width: 860px) {
+    .list-pane {
+      width: 240px;
+    }
+    .account-pill span {
+      display: none;
+    }
+  }
+</style>
+<link rel="stylesheet" href="/static/client.css"></head>
+<body>
+<div class="app-shell">
+  <!-- Top App Bar -->
+  <header class="app-bar">
+    <div class="app-bar-left">
+      <a href="#" class="brand" id="brandHome" aria-label="Bareed Inbox">
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="10" fill="#ffffff"/>
+          <circle cx="15.5" cy="8.5" r="6" fill="#000000"/>
+        </svg>
+        <span class="brand-wordmark">bareed</span>
+      </a>
+
+      <nav class="app-nav" aria-label="Primary modules">
+        <button class="app-tab active" data-module="mail">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><polyline points="3 7 12 13 21 7"/></svg>
+          Mail <span class="badge badge-mail" id="unreadBadge">1</span>
+        </button>
+        <button class="app-tab" data-module="calendar">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="17" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+          Calendar <span class="badge badge-calendar">3</span>
+        </button>
+        <button class="app-tab" data-module="people">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><circle cx="17" cy="9" r="2.5"/><path d="M17 14c2.2 0 4 1.8 4 4"/></svg>
+          People <span class="badge badge-people">3</span>
+        </button>
+        <button class="app-tab" data-module="tasks">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          To-do
+        </button>
+        <button class="app-tab" data-module="rules">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+          Rules <span class="badge badge-rules" id="rulesBadge">2</span>
+        </button>
+      </nav>
+    </div>
+
+    <div class="app-bar-right">
+      <button class="account-pill" id="accountBtn" title="Accounts and sync">
+        <span class="account-dot" aria-hidden="true"></span>
+        <span id="accountName">Accounts</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Workspace -->
+  <div class="workspace">
+    <!-- Left Icon Rail -->
+    <aside class="rail" aria-label="Quick navigation">
+      <div class="rail-status" title="Mailbox sync">
+        <span class="rail-status-dot"></span>
+      </div>
+      <button class="rail-btn active" data-module="mail" title="Mail">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><polyline points="3 7 12 13 21 7"/></svg>
+      </button>
+      <button class="rail-btn" data-module="calendar" title="Calendar">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="17" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+      </button>
+      <button class="rail-btn" data-module="people" title="People">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"/></svg>
+      </button>
+      <button class="rail-btn" data-module="tasks" title="To-do">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+      </button>
+      <button class="rail-btn" data-module="rules" title="Rules">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+      </button>
+      <div class="rail-spacer"></div>
+      <button class="rail-btn" title="Account">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="10" r="3"/><path d="M7 18.5c1.2-2 3-3 5-3s3.8 1 5 3"/></svg>
+      </button>
+    </aside>
+
+    <!-- Messages List (Visible in Mail view) -->
+    <section class="list-pane" id="listPane" aria-label="Messages list">
+      <div class="list-header">
+        <div class="list-title-row">
+          <h1 class="list-title">Messages</h1>
+          <select id="folder" aria-label="Mail folder"></select><span class="list-filter-tag" id="ruleMatchTag">Rules active</span>
+        </div>
+        <div class="search-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input type="text" class="search-input" id="searchInput" placeholder="Search" aria-label="Search messages">
+        </div>
+      </div>
+      <div class="message-list" id="messageList" role="listbox" aria-label="Inbox messages"></div>
+    </section>
+
+    <!-- Mail Reading Pane -->
+    <main class="main-pane" id="mailPane">
+      <div class="toolbar">
+        <div class="toolbar-left">
+          <div class="nav-arrows">
+            <button class="tool-btn" id="prevBtn" title="Previous message" aria-label="Previous message">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+            </button>
+            <button class="tool-btn" id="nextBtn" title="Next message" aria-label="Next message">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
+          </div>
+          <button class="tool-btn" id="markReadBtn">Mark as read</button>
+          <button class="tool-btn" id="deleteBtn">Delete</button>
+          <button class="tool-btn" id="openRulesQuick">Rules</button>
+        </div>
+
+        <div class="toolbar-right">
+          <label class="toggle-wrap" id="focusToggleTop">
+            <span class="toggle" id="focusSwitchTop"></span>
+            <span>Reading focus</span>
+          </label>
+          <button class="send-btn" id="composeBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+            Send
+          </button>
+        </div>
+      </div>
+
+      <article class="reading-scroll" id="readingContent"></article>
+
+      <footer class="pane-footer">
+        <span></span>
+        <div class="pane-footer-right">
+          <span></span>
+        </div>
+      </footer>
+    </main>
+
+    <!-- Rules Module View -->
+    <section class="module-view" id="rulesView" aria-label="Mail Rules">
+      <div class="module-header">
+        <div>
+          <h2 class="module-title">Rules</h2>
+          <p class="module-sub">Reliable filtering with wildcard (*) and subject matching.</p>
+        </div>
+      </div>
+
+      <div class="rules-grid" id="rulesGrid"></div>
+
+      <div class="rule-builder">
+        <div class="rule-builder-title">New subject rule</div>
+        <form class="rule-form" id="ruleForm">
+          <select class="rule-select" id="ruleActionSelect" aria-label="Rule action">
+            <option value="mark read">Mark as read</option>
+            <option value="mark unread">Mark unread</option>
+            <option value="flag">Flag</option>
+          </select>
+          <input type="text" class="rule-input" id="rulePatternInput" placeholder="when subject matches *reservation*" aria-label="Subject wildcard pattern" required>
+          <button type="submit" class="send-btn">Add rule</button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Calendar Module View -->
+<section class="module-view" id="calendarView"><div class="module-header"><div><h2 class="module-title">Calendar</h2><p class="module-sub"></p></div><button class="send-btn" data-add="calendar">Add</button></div><div class="simple-list"></div></section>
+
+    <!-- People Module View -->
+<section class="module-view" id="peopleView"><div class="module-header"><div><h2 class="module-title">People</h2><p class="module-sub"></p></div><button class="send-btn" data-add="people">Add</button></div><div class="simple-list"></div></section>
+
+    <!-- Tasks Module View -->
+<section class="module-view" id="tasksView"><div class="module-header"><div><h2 class="module-title">To-do</h2><p class="module-sub"></p></div><button class="send-btn" data-add="tasks">Add</button></div><div class="simple-list"></div></section>
+  </div>
+</div>
+
+<dialog id="dialog"></dialog><div id="notice" role="status" hidden></div><script type="module" src="/static/app.js"></script></body></html>

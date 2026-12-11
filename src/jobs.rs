@@ -1,0 +1,459 @@
+use crate::{
+    store::{val, Store},
+    Result,
+};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    io::{BufRead, BufReader, Write},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    os::windows::process::CommandExt,
+    process::{Child, Command, Stdio},
+    sync::{LazyLock, Mutex},
+};
+
+static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+struct AccountSync(String);
+impl AccountSync {
+    fn claim(account: &str) -> Result<Self> {
+        if ACTIVE.lock().unwrap().insert(account.to_owned()) {
+            Ok(Self(account.into()))
+        } else {
+            Err("This mailbox already has a sync in progress.".into())
+        }
+    }
+}
+impl Drop for AccountSync {
+    fn drop(&mut self) {
+        ACTIVE.lock().unwrap().remove(&self.0);
+    }
+}
+struct Transport {
+    child: Child,
+    reader: BufReader<std::process::ChildStdout>,
+    _job: OwnedHandle,
+}
+fn provider_job() -> Result<OwnedHandle> {
+    use windows_sys::Win32::System::JobObjects::*;
+    unsafe {
+        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let handle = OwnedHandle::from_raw_handle(raw);
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            (&raw const info).cast(),
+            size_of_val(&info) as u32,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(handle)
+    }
+}
+impl Drop for Transport {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Transport {
+    fn open(store: &Store, config: &Value, mut request: Value) -> Result<Self> {
+        let mut repo = std::env::current_exe()?
+            .parent()
+            .ok_or("Missing install directory")?
+            .to_owned();
+        if !repo.join("desktop_transport.py").exists() {
+            // Cargo runs the desktop binary in target/{profile} and unit tests in deps.
+            if cfg!(test) {
+                repo.pop();
+            }
+            if repo
+                .parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|n| n == "target")
+            {
+                repo.pop();
+                repo.pop();
+            }
+        }
+        let python = repo.join(".venv/Scripts/python.exe");
+        if !python.exists() {
+            return Err("Run Setup mail providers.cmd before connecting a live mailbox.".into());
+        }
+        request["root"] = json!(store.root);
+        request["config"] = config.clone();
+        let job = provider_job()?;
+        let mut child = Command::new(python)
+            .arg(repo.join("desktop_transport.py"))
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        if unsafe {
+            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
+                job.as_raw_handle(),
+                child.as_raw_handle(),
+            )
+        } == 0
+        {
+            let error = std::io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.into());
+        }
+        let reader = BufReader::new(child.stdout.take().ok_or("Missing provider output")?);
+        let mut io = Self {
+            child,
+            reader,
+            _job: job,
+        };
+        io.write(&request)?;
+        Ok(io)
+    }
+    fn write(&mut self, v: &Value) -> Result<()> {
+        let input = self.child.stdin.as_mut().ok_or("Provider input closed")?;
+        serde_json::to_writer(&mut *input, v)?;
+        input.write_all(b"\n")?;
+        input.flush()?;
+        Ok(())
+    }
+    fn read(&mut self) -> Result<Value> {
+        let mut line = String::new();
+        if self.reader.read_line(&mut line)? == 0 {
+            return Err("The mail provider process ended before confirming the operation.".into());
+        }
+        Ok(serde_json::from_str(&line)?)
+    }
+}
+fn checked(v: Value) -> Result<Value> {
+    if let Some(e) = v["error"].as_str() {
+        return Err(e.to_owned().into());
+    }
+    Ok(v)
+}
+fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
+    let mut t = Transport::open(s, c, req)?;
+    checked(t.read()?)
+}
+fn required(v: &Value, path: &str) -> Result<String> {
+    let s = val(v, path);
+    if s.trim().is_empty() {
+        return Err(format!("{} is required.", path.trim_start_matches('/')).into());
+    }
+    Ok(s)
+}
+fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
+    let mut after: Option<Vec<u8>> = None;
+    let mut failed = HashSet::new();
+    let mut first_error = None;
+    let mut transport = None;
+    loop {
+        let batch = s.pending_after(account, after.as_deref())?;
+        if batch.is_empty() {
+            break;
+        }
+        for (key, job) in batch {
+            let id = required(&job, "/message")?;
+            after = Some(key.clone());
+            if failed.contains(&id) {
+                continue;
+            }
+            if transport.is_none() {
+                let mut t = Transport::open(s, config, json!({"op":"queue"}))?;
+                checked(t.read()?)?;
+                transport = Some(t);
+            }
+            let t = transport.as_mut().unwrap();
+            let m = s.record(account, "Mail", &id)?;
+            t.write(&json!({"remote":m["remote"],"action":job["action"],"message":m}))?;
+            let ack = t.read()?;
+            if let Some(error) = ack["error"].as_str() {
+                failed.insert(id);
+                first_error.get_or_insert_with(|| error.to_owned());
+            } else {
+                s.ack(account, &id, &key, &required(&ack, "/remote")?)?;
+            }
+        }
+    }
+    if let Some(mut t) = transport {
+        t.write(&Value::Null)?;
+        checked(t.read()?)?;
+    }
+    if let Some(e) = first_error {
+        return Err(e.into());
+    }
+    Ok(())
+}
+fn sync(s: &Store, account: &str) -> Result<Value> {
+    let _guard = AccountSync::claim(account)?;
+    let config = s.config(account)?;
+    if config["provider"] == "sample" {
+        return Ok(json!({}));
+    }
+    let queue_result = drain(s, account, &config);
+    let rules = s.rules(account)?;
+    let mut seen = HashSet::new();
+    let mut labels = Value::Null;
+    let mut t = Transport::open(
+        s,
+        &config,
+        json!({"op":"sync","cursors":s.cursors(account)?}),
+    )?;
+    loop {
+        let event = checked(t.read()?)?;
+        if event["ok"] == true {
+            break;
+        }
+        if event["folders"].is_array() {
+            s.change_folders(account, Some(&event["folders"]), None)?;
+        } else if let Some(fid) = event["cursor"].as_str() {
+            s.set_cursor(account, fid, &event["value"])?;
+        } else if let Some(remote) = event["removed"].as_str() {
+            s.remove_remote(account, &required(&event, "/folder")?, remote)?;
+        } else if event["labels"].is_object() {
+            labels = event["labels"].clone();
+        } else if event["begin"].is_string() {
+            seen.clear();
+        } else if let Some(heads) = event["heads"].as_array() {
+            let mut need = vec![];
+            for h in heads {
+                let remote = required(h, "/remote")?;
+                seen.insert(remote.clone());
+                if let Some(id) = s.remote_id(account, &remote)? {
+                    let mut patch = h.clone();
+                    if labels.is_object() {
+                        let old = s.record(account, "Mail", &id)?;
+                        let Some(key) = old["bridgeKey"].as_str() else {
+                            need.push(remote);
+                            continue;
+                        };
+                        patch["categories"] = labels.get(key).cloned().unwrap_or_else(|| json!([]));
+                    }
+                    s.merge_remote(account, &remote, &patch, &[])?;
+                } else {
+                    need.push(remote);
+                }
+            }
+            t.write(&json!(need))?;
+        } else if let Some(msg) = event.get("message") {
+            let remote = required(msg, "/remote")?;
+            seen.insert(remote.clone());
+            s.merge_remote(
+                account,
+                &remote,
+                msg,
+                if event["incoming"] == true {
+                    &rules
+                } else {
+                    &[]
+                },
+            )?;
+        } else if let Some(fid) = event["end"].as_str() {
+            s.prune(account, fid, &seen)?;
+        }
+    }
+    queue_result?;
+    Ok(json!({}))
+}
+pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
+    let op = val(&req, "/op");
+    let b = &req["body"];
+    let id = val(&req, "/id");
+    let kind = val(&req, "/kind");
+    match op.as_str() {
+        "theme" => s.set_theme(&required(b, "/value")?)?,
+        "account" => {
+            let mut c = b.clone();
+            if c["provider"] == "proton" {
+                let path = required(&c, "/certificateFile")?;
+                if std::fs::metadata(&path)?.len() > 65536 {
+                    return Err("Select a public Bridge PEM certificate.".into());
+                }
+                let cert = std::fs::read_to_string(path)?;
+                if cert.contains("PRIVATE KEY") {
+                    return Err("Select only the public Bridge certificate.".into());
+                }
+                c["certificate"] = json!(cert);
+            }
+            let connected = call(s, &c, json!({"op":"connect"}))?;
+            let c = connected["account"].clone();
+            required(&c, "/email")?;
+            let aid = s.connect_account(c)?;
+            return Ok(json!({"account":aid}));
+        }
+        "refresh-organizer" => {
+            if !matches!(kind.as_str(), "calendar" | "people" | "tasks") {
+                return Err("Unknown collection.".into());
+            }
+            let _guard = AccountSync::claim(&format!("{account}/{kind}"))?;
+            let version = s.organizer_version(account, &kind)?;
+            let config = s.config(account)?;
+            let mut seen = HashSet::new();
+            let mut t = Transport::open(s, &config, json!({"op":"list-organizer","kind":kind}))?;
+            loop {
+                let event = checked(t.read()?)?;
+                if event["ok"] == true {
+                    break;
+                }
+                let item = &event["item"];
+                let id = required(item, "/id")?;
+                s.cache_organizer(account, &kind, &version, &id, Some(item))?;
+                seen.insert(id);
+            }
+            s.prune_organizer(account, &kind, &version, &seen)?;
+        }
+        "sync" => return sync(s, account),
+        "mail" => s.mail_action(account, &id, b.clone())?,
+        "run" => return Ok(json!({"matched":s.run_rules(account,&required(b,"/folder")?)?})),
+        "folder" => {
+            let name = required(b, "/name")?;
+            let config = s.config(account)?;
+            if config["folders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|f| val(f, "/name").eq_ignore_ascii_case(&name))
+            {
+                return Err("Folder already exists.".into());
+            }
+            if config["provider"] == "sample" {
+                s.change_folders(account, None, Some(&name))?;
+            } else {
+                let result = call(s, &config, json!({"op":"folder","name":name}))?;
+                s.change_folders(account, Some(&result["folders"]), None)?;
+            }
+        }
+        "rule" => {
+            required(b, "/name")?;
+            for c in b["conditions"].as_array().ok_or("Missing condition")? {
+                required(c, "/value")?;
+            }
+            s.save_item(account, "Rules", b.clone())?;
+        }
+        "remove-rule" => s.remove(account, "Rules", &id)?,
+        "item" | "remove-item" => {
+            let mut v = b.clone();
+            if op == "item" {
+                v = match kind.as_str() {
+                    "tasks" => {
+                        let title = required(b, "/title")?;
+                        let due = val(b, "/due");
+                        let mut value = json!({"title":title,"status":if b["done"]==true{"completed"}else{"notStarted"}});
+                        if !due.is_empty() {
+                            NaiveDate::parse_from_str(&due, "%Y-%m-%d")?;
+                            value["dueDateTime"] =
+                                json!({"dateTime":format!("{due}T00:00:00"),"timeZone":"UTC"});
+                        }
+                        value
+                    }
+                    "people" => {
+                        json!({"displayName":required(b,"/name")?,"emailAddresses":[{"address":required(b,"/email")?}],"companyName":b["company"]})
+                    }
+                    "calendar" => {
+                        let start = DateTime::parse_from_rfc3339(&required(b, "/start")?)?;
+                        let end = DateTime::parse_from_rfc3339(&required(b, "/end")?)?;
+                        if end <= start {
+                            return Err("End must follow start.".into());
+                        }
+                        json!({"subject":required(b,"/title")?,"start":{"dateTime":start.with_timezone(&Utc).naive_utc().format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"},
+                        "end":{"dateTime":end.with_timezone(&Utc).naive_utc().format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"},"location":{"displayName":b["location"]}})
+                    }
+                    _ => return Err("Unsupported collection.".into()),
+                };
+                if b["id"].is_string() {
+                    v["id"] = b["id"].clone();
+                }
+            }
+            let c = s.config(account)?;
+            if c["provider"] == "outlook" && kind != "drafts" {
+                v = call(
+                    s,
+                    &c,
+                    json!({"op":"organizer","kind":kind,"id":if op=="item"{val(&v,"/id")}else{id.clone()},"remove":op=="remove-item","body":v}),
+                )?;
+            }
+            if op == "remove-item" {
+                s.remove(account, &kind, &id)?;
+            } else {
+                s.save_item(account, &kind, v)?;
+            }
+        }
+        "send" | "draft" => {
+            let mut draft = b.clone();
+            if op == "send" {
+                let to = required(b, "/to")?;
+                if !to.contains('@')
+                    || ["to", "cc", "bcc", "subject"]
+                        .iter()
+                        .any(|k| b[*k].as_str().unwrap_or("").contains(['\r', '\n']))
+                {
+                    return Err("Check the recipients and subject.".into());
+                }
+            }
+            if let Some(source) = draft["forwardSource"].as_str() {
+                let original = s.record(account, "Mail", source)?;
+                if draft["includeOriginal"] == true {
+                    draft["body"] = json!(format!(
+                        "{}\n\n{}",
+                        val(&draft, "/body"),
+                        val(&original, "/body/content")
+                    ));
+                }
+                if let Some(files) = original.get("attachments") {
+                    draft["attachments"] = files.clone();
+                }
+                draft.as_object_mut().unwrap().remove("forwardSource");
+                draft.as_object_mut().unwrap().remove("includeOriginal");
+            }
+            for field in ["moreText", "textPart", "attachmentsCached"] {
+                draft.as_object_mut().unwrap().remove(field);
+            }
+            let config = s.config(account)?;
+            draft = s.store_item(account, "drafts", draft, op == "send")?;
+            let id = required(&draft, "/id")?;
+            if op == "draft" {
+                return Ok(json!({"id":id}));
+            }
+
+            if let Some(source) = draft["replySource"].as_str() {
+                if let Ok(m) = s.record(account, "Mail", source) {
+                    draft["replyRemote"] = m["remote"].clone();
+                    draft["inReplyTo"] = m["internetMessageId"].clone();
+                    draft["references"] = m["internetMessageId"].clone();
+                }
+            }
+            let local = config["provider"] == "sample";
+            let result = if local {
+                json!({"ok":true})
+            } else {
+                match Transport::open(s, &config, json!({"op":"send","body":draft})) {
+                    Ok(mut t) => t
+                        .read()
+                        .unwrap_or_else(|e| json!({"error":e.to_string(),"uncertain":true})),
+                    Err(e) => json!({"error":e.to_string()}),
+                }
+            };
+            let status = if result["ok"] == true {
+                "ok"
+            } else if result["uncertain"] == true {
+                "uncertain"
+            } else {
+                "failed"
+            };
+            s.finish_send(account,&id,status,json!({"folder":"Sent","subject":draft["subject"],"body":{"content":draft["body"]},"isRead":true,"receivedDateTime":Utc::now().to_rfc3339(),"from":{"emailAddress":{"name":config["email"]}}}))?;
+            if status != "ok" {
+                return Ok(json!({"error":result["error"],"draftId":id}));
+            }
+        }
+        _ => return Err("Unknown operation.".into()),
+    }
+    Ok(json!({"ok":true}))
+}

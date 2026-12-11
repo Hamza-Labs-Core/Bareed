@@ -1,0 +1,155 @@
+[
+  {
+    "id": 1,
+    "initials": "SC",
+    "sender": "Stephanie Cook",
+    "subject": "Out of Office",
+    "time": "1h",
+    "date": "July 23, 2022",
+    "unread": true,
+    "liked": false,
+    "body": [
+      "Hi Jenny,",
+      "I am currently out of the office until Monday with limited access to email.",
+      "If anything needs immediate attention, please reach out to Chris Jackson.",
+      "Best,",
+      "Stephanie"
+    ]
+  },
+  {
+    "id": 2,
+    "initials": "CI",
+    "sender": "Chris Jackson",
+    "subject": "greetings",
+    "time": "1h",
+    "date": "July 23, 2022",
+    "unread": false,
+    "liked": false,
+    "body": [
+      "Hi Jenny,",
+      "Hope your week is off to a calm start. Let me know when you have five minutes to look over the shared family calendar.",
+      "Best,",
+      "Chris"
+    ]
+  },
+  {
+    "id": 3,
+    "initials": "M",
+    "isMc": true,
+    "sender": "Mailchimp",
+    "subject": "July 23 | New in Mailchimp: Automations 2.0",
+    "time": "1h",
+    "date": "July 23, 2022",
+    "unread": false,
+    "liked": true,
+    "steps": [
+      "Segment your audience",
+      "Choose a trigger",
+      "Design your emails",
+      "Set your schedule",
+      "Launch and track"
+    ],
+    "body": [
+      "Hi Jenny,",
+      "We’re excited to introduce a new feature that will help you save time and send more emails: Automations 2.0.",
+      "With just a few clicks, you can create automated email sequences that send the right message at the right time, every time.",
+      "Here’s how it works:"
+    ],
+    "closing": [
+      "That’s it! With Automations 2.0, you can create and manage email sequences that save you time and boost your engagement.",
+      "Happy mailing,",
+      "The Mailchimp Team"
+    ]
+  },
+  {
+    "id": 4,
+    "initials": "NN",
+    "sender": "Nina Novak",
+    "subject": "Lunch tomorrow?",
+    "time": "2h",
+    "date": "July 23, 2022",
+    "unread": false,
+    "liked": false,
+    "body": [
+      "Hi Jenny,",
+      "Are you free around 1:30 tomorrow for a quick lunch at Café Sol?",
+      "Nina"
+    ]
+  },
+  {
+    "id": 5,
+    "initials": "SC",
+    "sender": "Stephanie Cook",
+    "subject": "Your reservation confirmation",
+    "time": "2h",
+    "date": "July 23, 2022",
+    "unread": false,
+    "liked": false,
+    "body": [
+      "Hi Jenny,",
+      "Your table for four is confirmed for Saturday at 7:00 PM.",
+      "See you then,",
+      "Stephanie"
+    ]
+  },
+  {
+    "id": 6,
+    "initials": "CI",
+    "sender": "Chris Jackson",
+    "subject": "Status: On it!",
+    "time": "3h",
+    "date": "July 23, 2022",
+    "unread": false,
+    "liked": false,
+    "body": [
+      "Hi Jenny,",
+      "Got the updated files and already started syncing them across our shared drive.",
+      "Chris"
+    ]
+  },
+  {
+    "id": 7,
+    "initials": "EK",
+    "sender": "Emily Kim",
+    "subject": "Thank you!",
+    "time": "3h",
+    "date": "July 23, 2022",
+    "unread": false,
+    "liked": false,
+    "body": [
+      "Hi Jenny,",
+      "Thanks so much for sending over the notes so quickly. Everything looks clear.",
+      "Emily"
+    ]
+  },
+  {
+    "id": 8,
+    "initials": "DS",
+    "sender": "David Smith",
+    "subject": "Your reservation confirmation",
+    "time": "4h",
+    "date": "July 23, 2022",
+    "unread": false,
+    "liked": false,
+    "body": [
+      "Hi Jenny,",
+      "Confirming your booking reference #4821 for next week.",
+      "David"
+    ]
+  },
+  {
+    "id": 9,
+    "initials": "RA",
+    "sender": "Rohan Almeida",
+    "subject": "Your reservation confirmation",
+    "time": "4h",
+    "date": "July 23, 2022",
+    "unread": false,
+    "liked": false,
+    "body": [
+      "Hi Jenny,",
+      "Your itinerary and confirmation details are ready whenever you need them.",
+      "Rohan"
+    ]
+  }
+]

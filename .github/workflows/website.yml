@@ -1,0 +1,41 @@
+name: Publish Bareed website
+on:
+  push:
+    branches: [main]
+    paths: ['website/**', 'wrangler.jsonc', '.github/workflows/website.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bareed-website
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check public assets
+        run: |
+          test -s website/index.html
+          test -s website/inbox.png
+          test -s website/logo.svg
+          grep -q 'github.com/Hamza-Labs-Core/Bareed/releases' website/index.html
+      - name: Check organization access
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          : "${CLOUDFLARE_API_TOKEN:?Allow Bareed to use CLOUDFLARE_API_TOKEN}"
+          : "${CLOUDFLARE_ACCOUNT_ID:?Allow Bareed to use CLOUDFLARE_ACCOUNT_ID}"
+      - name: Publish static assets to Cloudflare Workers
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: "4.76.0"
+          command: deploy

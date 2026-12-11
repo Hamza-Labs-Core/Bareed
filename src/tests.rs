@@ -1,0 +1,463 @@
+use super::*;
+use std::{
+    sync::{Arc, Barrier},
+    time::Instant,
+};
+use store::Store;
+fn mail(subject: &str) -> Value {
+    json!({"folder":"Inbox","subject":subject,"isRead":false,"categories":[],"from":{"emailAddress":{"address":"service@example.test"}},
+    "body":{"content":"Fixture mail"},"receivedDateTime":"2026-12-10T09:00:00Z"})
+}
+#[test]
+fn readers_and_unrelated_writers_progress_while_another_writer_is_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    Store::open(tmp.path()).unwrap().test_held_write();
+}
+#[test]
+fn contended_actions_are_atomic_and_do_not_cross_accounts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    for a in ["first", "second"] {
+        s.ingest(a, "same-id", mail("same subject"), &[]).unwrap();
+    }
+    let gate = Barrier::new(12);
+    std::thread::scope(|scope| {
+        for i in 0..12 {
+            let s = &s;
+            let gate = &gate;
+            scope.spawn(move || {
+                gate.wait();
+                s.mail_action(
+                    "first",
+                    "same-id",
+                    json!({"type":"categorize","value":format!("tag-{i}")}),
+                )
+                .unwrap();
+            });
+        }
+    });
+    assert_eq!(
+        s.record("first", "Mail", "same-id").unwrap()["categories"]
+            .as_array()
+            .unwrap()
+            .len(),
+        12
+    );
+    let pending = s.pending("first").unwrap();
+    assert_eq!(pending.len(), 12);
+    for (i, (_, job)) in pending.iter().enumerate() {
+        assert_eq!(job["sequence"], (i + 1) as u64);
+    }
+    assert!(s.pending("second").unwrap().is_empty());
+    assert_eq!(
+        s.record("second", "Mail", "same-id").unwrap()["categories"],
+        json!([])
+    );
+    drop(s);
+    assert_eq!(
+        Store::open(tmp.path())
+            .unwrap()
+            .pending("first")
+            .unwrap()
+            .len(),
+        12
+    );
+}
+#[test]
+fn duplicate_receive_and_send_claim_are_idempotent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let rule = json!({"enabled":true,"mode":"all","conditions":[{"field":"subject","op":"wildcard","value":"*STRASSE??"}],"actions":[{"type":"flag"}]});
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                s.merge_remote(
+                    "A",
+                    "remote",
+                    &mail("die Straße42"),
+                    std::slice::from_ref(&rule),
+                )
+                .unwrap()
+            });
+        }
+    });
+    assert_eq!(s.pending("A").unwrap().len(), 1);
+    let id = s
+        .save_item("A", "drafts", json!({"to":"me@example.test"}))
+        .unwrap();
+    let wins = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                if s.store_item("A", "drafts", json!({"id":id}), true).is_ok() {
+                    wins.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    assert_eq!(wins.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+#[test]
+fn native_sample_workflows_and_theme_survive_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.set_theme("Dark").unwrap();
+    jobs::execute(&s,"sample",json!({"op":"send","body":{"to":"me@example.test","subject":"native compose","body":"sample"}})).unwrap();
+    assert_eq!(
+        s.mail("sample", "Sent", "native", 0, false, false, &|| false)
+            .unwrap()
+            .len(),
+        1
+    );
+    jobs::execute(
+        &s,
+        "sample",
+        json!({"op":"item","kind":"tasks","body":{"title":"Task fixture","due":"2026-12-12"}}),
+    )
+    .unwrap();
+    assert_eq!(
+        s.items("sample", "tasks", "fixture", 0, &|| false)
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(s);
+    assert_eq!(Store::open(tmp.path()).unwrap().theme().unwrap(), "Dark");
+}
+#[test]
+#[ignore = "Local performance fixture, run explicitly with --ignored --nocapture"]
+fn concurrent_multi_account_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        for tenant in ["outlook-test", "proton-test", "imap-test"] {
+            let s = &s;
+            scope.spawn(move || {
+                s.save_config(
+                    tenant,
+                    &json!({"id":tenant,"email":tenant,"provider":"fixture","folders":[]}),
+                )
+                .unwrap();
+                for i in 0..4000 {
+                    s.ingest(
+                        tenant,
+                        &format!("{i:06}"),
+                        mail(&format!("Invoice {i:06}")),
+                        &[],
+                    )
+                    .unwrap();
+                }
+            });
+        }
+    });
+    let ingest = start.elapsed();
+    let (mut pages, mut searches) = (vec![], vec![]);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for i in 0..300 {
+                s.mail_action(
+                    "outlook-test",
+                    &format!("{i:06}"),
+                    json!({"type":"mark read"}),
+                )
+                .unwrap();
+            }
+        });
+        for i in 0..120 {
+            let t = Instant::now();
+            assert_eq!(
+                s.mail("proton-test", "Inbox", "", i % 60, false, false, &|| false)
+                    .unwrap()
+                    .len(),
+                51
+            );
+            pages.push(t.elapsed());
+            let t = Instant::now();
+            assert_eq!(
+                s.mail(
+                    "imap-test",
+                    "Inbox",
+                    &format!("Invoice {:06}", i * 29),
+                    0,
+                    false,
+                    false,
+                    &|| false
+                )
+                .unwrap()
+                .len(),
+                1
+            );
+            searches.push(t.elapsed());
+        }
+    });
+    pages.sort();
+    searches.sort();
+    println!("12,000 encrypted emails / three concurrent account writers: ingest {:.2}s. 120 page reads and 120 searches alongside 300 writes: page p50 {:?}, p95 {:?}; search p50 {:?}, p95 {:?}.",ingest.as_secs_f64(),pages[60],pages[113],searches[60],searches[113]);
+    assert!(s.pending("imap-test").unwrap().is_empty());
+}
+#[test]
+#[ignore = "Starts the native window and a loopback TLS fixture. Build the release executable first."]
+fn native_window_responds_and_closes_during_stalled_provider_io() {
+    use std::{
+        io::Read,
+        net::TcpListener,
+        process::{Child, Command},
+        thread,
+        time::Duration,
+    };
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    struct FixtureProcess(Child);
+    impl Drop for FixtureProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    unsafe extern "system" fn find(hwnd: HWND, data: isize) -> i32 {
+        let search = unsafe { &mut *(data as *mut (u32, HWND)) };
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == search.0 {
+            let mut title = [0u16; 32];
+            let n = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), 32) };
+            if String::from_utf16_lossy(&title[..n as usize]) == "Bareed" {
+                search.1 = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.connect_account(json!({"email":"fixture@example.test","provider":"imap","imapHost":"127.0.0.1","smtpHost":"127.0.0.1",
+        "imapPort":listener.local_addr().unwrap().port(),"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"fixture","password":"fixture","folders":[]})).unwrap();
+    drop(store);
+    let exe = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("bareed-desktop.exe");
+    let mut app = FixtureProcess(
+        Command::new(exe)
+            .arg("--data-dir")
+            .arg(tmp.path())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(14);
+    let mut socket = loop {
+        if let Ok((socket, _)) = listener.accept() {
+            break socket;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Provider did not reach the local TLS fixture"
+        );
+        thread::sleep(Duration::from_millis(30));
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut hello = [0; 5];
+    socket.read_exact(&mut hello).unwrap();
+    assert_eq!(hello[0], 22, "Expected a TLS handshake");
+    let mut found: (u32, HWND) = (app.0.id(), std::ptr::null_mut());
+    unsafe {
+        EnumWindows(Some(find), (&raw mut found) as isize);
+    }
+    let hwnd = found.1;
+    assert!(!hwnd.is_null());
+    // Send a real appearance change through Slint while the provider is still stalled.
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDpiForWindow(hwnd: HWND) -> u32;
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    let previous = unsafe { SetThreadDpiAwarenessContext(-4) };
+    let dpi = unsafe { GetDpiForWindow(hwnd) } as i32;
+    let mut rect = windows_sys::Win32::Foundation::RECT::default();
+    assert_ne!(unsafe { GetClientRect(hwnd, &mut rect) }, 0);
+    let click = |x: i32, y: i32| {
+        let point = (((y * dpi / 96) << 16) | (x * dpi / 96)) as isize;
+        unsafe {
+            PostMessageW(hwnd, WM_MOUSEMOVE, 0, point);
+            PostMessageW(hwnd, WM_LBUTTONDOWN, 1, point);
+            PostMessageW(hwnd, WM_LBUTTONUP, 0, point);
+        }
+        thread::sleep(Duration::from_millis(150));
+    };
+    click(25, rect.bottom * 96 / dpi - 24);
+    click(494, 175);
+    unsafe {
+        SetThreadDpiAwarenessContext(previous);
+    }
+    let start = Instant::now();
+    let mut max = Duration::ZERO;
+    for _ in 0..8 {
+        let probe = Instant::now();
+        assert_ne!(
+            unsafe {
+                SendMessageTimeoutW(
+                    hwnd,
+                    WM_NULL,
+                    0,
+                    0,
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    500,
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        max = max.max(probe.elapsed());
+        thread::sleep(Duration::from_millis(50));
+    }
+    unsafe {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+    let close = Instant::now();
+    while app.0.try_wait().unwrap().is_none() {
+        assert!(
+            close.elapsed() < Duration::from_secs(3),
+            "Window waited for provider I/O at shutdown"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        Store::open(tmp.path()).unwrap().theme().unwrap(),
+        "Dark",
+        "The live UI did not save the theme while provider I/O was stalled"
+    );
+    let mut remainder = Vec::new();
+    match socket.read_to_end(&mut remainder) {
+        Ok(_) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) => {}
+        Err(e) => panic!("Provider connection survived the desktop process: {e}"),
+    }
+    println!("Stalled TLS provider: eight Windows message probes, slowest {:?}; close {:?}; fixture {:?}.",max,close.elapsed(),start.elapsed());
+}
+#[test]
+#[ignore = "Uses the local Python provider environment and loopback STARTTLS fixture"]
+fn native_offline_rule_replays_to_bridge_fixture_after_restart() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        path::Path,
+        process::{Command, Stdio},
+    };
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let fixture = r#"import sys,json,tempfile
+from pathlib import Path
+sys.path.insert(0,"tests")
+from test_bridge_transport import certificate,endpoint,Imap
+with tempfile.TemporaryDirectory() as tmp:
+    pem,ctx=certificate(Path(tmp))
+    with endpoint(Imap,ctx) as server:
+        print(json.dumps({"certificate":pem,"port":server.server_address[1]}),flush=True)
+        for _ in sys.stdin:
+            print(json.dumps(bool(getattr(server,"seen",False))),flush=True)
+"#;
+    let mut proc = Command::new(repo.join(".venv/Scripts/python.exe"))
+        .current_dir(repo)
+        .args(["-u", "-c", fixture])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(proc.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    let f: Value = serde_json::from_str(&line).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let config = json!({"provider":"proton","email":"fixture@example.test","username":"x","password":"fixture","imapHost":"127.0.0.1","imapPort":f["port"],
+        "smtpHost":"127.0.0.1","smtpPort":1025,"smtpTls":"STARTTLS","imapTls":"STARTTLS","certificate":f["certificate"],"folders":[]});
+    let id = store.connect_account(config).unwrap();
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    let rows = store
+        .mail(&id, "INBOX", "invoice", 0, false, false, &|| false)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    jobs::execute(&store,&id,json!({"op":"rule","body":{"name":"Read invoices","enabled":true,"conditions":[{"field":"subject","op":"wildcard","value":"invoice-??.pdf"}],"actions":[{"type":"mark read"}]}})).unwrap();
+    assert_eq!(store.run_rules(&id, "INBOX").unwrap(), 1);
+    assert_eq!(store.pending(&id).unwrap().len(), 1);
+    let mut ask_seen = || {
+        writeln!(proc.stdin.as_mut().unwrap(), "seen").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str::<bool>(&line).unwrap()
+    };
+    assert!(!ask_seen());
+    drop(store);
+    let store = Store::open(tmp.path()).unwrap();
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert!(ask_seen());
+    assert!(store.pending(&id).unwrap().is_empty());
+    assert_eq!(
+        store.record(&id, "Mail", &rows[0].id).unwrap()["isRead"],
+        true
+    );
+    drop(proc.stdin.take());
+    assert!(proc.wait().unwrap().success());
+}
+#[test]
+fn concurrent_reconnects_share_only_the_same_provider_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path()).unwrap();
+    let c = json!({"provider":"imap","username":"me","imapPort":993,"imapHost":"a.example.test","email":"me@example.test","folders":[]});
+    std::thread::scope(|scope| {
+        let handles = (0..8)
+            .map(|_| scope.spawn(|| store.connect_account(c.clone()).unwrap()))
+            .collect::<Vec<_>>();
+        let ids = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids.len(), 1);
+    });
+    let mut other = c;
+    other["imapHost"] = json!("b.example.test");
+    store.connect_account(other).unwrap();
+    assert_eq!(store.accounts().unwrap().len(), 3);
+}
+#[test]
+fn stale_organizer_refresh_cannot_revert_an_edit_or_resurrect_a_deleted_item() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path()).unwrap();
+    let before = store.organizer_version("sample", "tasks").unwrap();
+    let old = json!({"id":"a","title":"old"});
+    store
+        .cache_organizer("sample", "tasks", &before, "a", Some(&old))
+        .unwrap();
+    store
+        .save_item("sample", "tasks", json!({"id":"a","title":"new"}))
+        .unwrap();
+    store
+        .cache_organizer("sample", "tasks", &before, "a", Some(&old))
+        .unwrap();
+    store
+        .cache_organizer("sample", "tasks", &before, "a", None)
+        .unwrap();
+    assert_eq!(
+        store.record("sample", "tasks", "a").unwrap()["title"],
+        "new"
+    );
+    let next = store.organizer_version("sample", "tasks").unwrap();
+    store.remove("sample", "tasks", "a").unwrap();
+    store
+        .cache_organizer("sample", "tasks", &next, "a", Some(&old))
+        .unwrap();
+    assert!(store.record("sample", "tasks", "a").is_err());
+}

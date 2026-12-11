@@ -1,0 +1,478 @@
+#![windows_subsystem = "windows"]
+mod jobs;
+mod reader;
+mod rules;
+mod store;
+#[cfg(test)]
+mod tests;
+mod tray;
+mod vault;
+mod workspace;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use serde_json::{json, Value};
+use slint::{ComponentHandle, Timer, TimerMode};
+use std::{
+    cell::{Cell, RefCell},
+    env,
+    path::PathBuf,
+    rc::Rc,
+    sync::{mpsc, Arc, Mutex},
+    time::Duration,
+};
+use windows_sys::Win32::{
+    System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+    UI::{Input::KeyboardAndMouse::ReleaseCapture, WindowsAndMessaging::*},
+};
+use workspace::Workspace;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+slint::slint! { export {Desktop, Row, Nav, Field} from "src/ui/desktop.slint"; }
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn windows_dark() -> bool {
+    let mut value = 1u32;
+    let mut size = 4;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize").as_ptr(),
+            wide("AppsUseLightTheme").as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        ) == 0
+            && value == 0
+    }
+}
+fn apply_theme(ui: &Desktop, mode: &str) {
+    ui.set_theme_mode(mode.into());
+    ui.set_dark(mode == "Dark" || (mode == "System" && SYSTEM_DARK.with(Cell::get)));
+}
+fn chrome(ui: &Desktop, action: &str) {
+    let binding = ui.window().window_handle();
+    let Ok(handle) = binding.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as _;
+    match action {
+        "minimize" => ui.window().set_minimized(true),
+        "maximize" => ui.window().set_maximized(!ui.window().is_maximized()),
+        "close" => unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        },
+        name => {
+            let mode = if name == "drag" {
+                HTCAPTION
+            } else {
+                let edges = [
+                    HTTOP,
+                    HTBOTTOM,
+                    HTLEFT,
+                    HTRIGHT,
+                    HTTOPLEFT,
+                    HTTOPRIGHT,
+                    HTBOTTOMLEFT,
+                    HTBOTTOMRIGHT,
+                ];
+                let Some(index) = name
+                    .strip_prefix("resize")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .and_then(|i| edges.get(i))
+                else {
+                    return;
+                };
+                *index
+            };
+            unsafe {
+                ReleaseCapture();
+                PostMessageW(
+                    hwnd,
+                    WM_NCLBUTTONDOWN,
+                    mode as usize,
+                    GetMessagePos() as isize,
+                );
+            }
+        }
+    }
+}
+thread_local! {
+    static SYSTEM_DARK: Cell<bool> = const {Cell::new(false)};
+    static STATE: RefCell<Option<Workspace>>=const {RefCell::new(None)};
+}
+fn with_state(f: impl FnOnce(&mut Workspace)) {
+    STATE.with(|cell| {
+        if let Some(w) = cell.borrow_mut().as_mut() {
+            f(w)
+        }
+    })
+}
+struct Work {
+    account: String,
+    view: u64,
+    form: u64,
+    request: Value,
+}
+#[derive(Clone)]
+struct WorkQueues {
+    local: mpsc::SyncSender<Work>,
+    provider: mpsc::SyncSender<Work>,
+}
+impl WorkQueues {
+    fn submit(&self, work: Work, network_account: bool) -> bool {
+        let network = match work.request["op"].as_str() {
+            Some("account" | "sync" | "refresh-organizer") => true,
+            Some("send" | "folder" | "item" | "remove-item") => network_account,
+            _ => false,
+        };
+        (if network { &self.provider } else { &self.local })
+            .try_send(work)
+            .is_ok()
+    }
+}
+fn dispatch(sender: &WorkQueues, w: &Workspace, ui: &Desktop, req: Result<Option<Value>>) {
+    match req {
+        Ok(Some(request)) => {
+            let form = w.form_version;
+            let work = Work {
+                account: w.current().id.clone(),
+                view: w.view_version,
+                form,
+                request,
+            };
+            if !sender.submit(work, w.current().provider != "sample") {
+                ui.set_status("Background workers are busy. Try again shortly.".into());
+            } else {
+                if !ui.get_form().is_empty() {
+                    ui.set_busy(true);
+                }
+                ui.set_status("Working...".into());
+            }
+        }
+        Err(e) => ui.set_status(e.to_string().into()),
+        _ => {}
+    }
+}
+fn workers(
+    store: Arc<store::Store>,
+    rx: mpsc::Receiver<Work>,
+    weak: slint::Weak<Desktop>,
+    count: usize,
+) {
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..count {
+        let rx = rx.clone();
+        let store = store.clone();
+        let weak = weak.clone();
+        std::thread::spawn(move || loop {
+            let work = { rx.lock().unwrap().recv() };
+            let Ok(work) = work else { break };
+            let op = store::val(&work.request, "/op");
+            let result =
+                jobs::execute(&store, &work.account, work.request).map_err(|e| e.to_string());
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                with_state(|w| {
+                    if work.view == u64::MAX {
+                        if let Err(message) = result {
+                            if w.current().id == work.account && ui.get_form().is_empty() {
+                                ui.set_status(message.into());
+                            }
+                        }
+                        return;
+                    }
+                    if w.current().id != work.account
+                        || w.view_version != work.view
+                        || w.form_version != work.form
+                    {
+                        return;
+                    }
+                    ui.set_busy(false);
+                    match result {
+                        Err(e) => ui.set_status(e.into()),
+                        Ok(v) if v["error"].is_string() => {
+                            if let Some(id) = v["draftId"].as_str() {
+                                w.failed_draft(id);
+                            }
+                            ui.set_status(store::val(&v, "/error").into());
+                        }
+                        Ok(v) => {
+                            w.close_form(&ui);
+                            let result = w.refresh(&ui);
+                            let status = match op.as_str() {
+                                "send" => "Message submitted.".into(),
+                                "draft" => "Draft saved.".into(),
+                                "sync" | "refresh-organizer" => "Sync complete.".into(),
+                                "account" => "Account connected.".into(),
+                                "run" => format!("{} messages matched.", v["matched"]),
+                                _ => "Saved.".into(),
+                            };
+                            ui.set_status(
+                                result.err().map(|e| e.to_string()).unwrap_or(status).into(),
+                            );
+                        }
+                    }
+                })
+            });
+        });
+    }
+}
+fn start() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let mut root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing Windows profile")?)
+        .join("Bareed")
+        .join("Desktop");
+    while let Some(arg) = args.next() {
+        if arg == "--data-dir" {
+            root = PathBuf::from(args.next().ok_or("Missing profile directory")?);
+        } else {
+            return Err("Usage: bareed-desktop [--data-dir DIRECTORY]".into());
+        }
+    }
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .renderer_name("software".into())
+        .select()?;
+    let ui = Desktop::new()?;
+    let (local, rx) = mpsc::sync_channel::<Work>(16);
+    let (provider, provider_rx) = mpsc::sync_channel::<Work>(16);
+    let send = WorkQueues { local, provider };
+    let (theme_tx, theme_rx) = mpsc::channel::<String>();
+    ui.set_status("Opening mailbox...".into());
+    let weak = ui.as_weak();
+    // Native controls are already available while the background thread unlocks storage.
+    std::thread::spawn(move || {
+        let open = (|| -> Result<_> {
+            let store = Arc::new(store::Store::open(&root)?);
+            let accounts = store.accounts()?;
+            let theme = store.theme()?;
+            Ok((store, accounts, theme, windows_dark()))
+        })()
+        .map_err(|e| e.to_string());
+        let _ = weak.upgrade_in_event_loop(move |ui| match open {
+            Err(e) => ui.set_status(e.into()),
+            Ok((store, accounts, theme, system_dark)) => {
+                SYSTEM_DARK.with(|c| c.set(system_dark));
+                let settings_store = store.clone();
+                let settings_ui = ui.as_weak();
+                std::thread::spawn(move || {
+                    let mut previous = system_dark;
+                    loop {
+                        match theme_rx.recv_timeout(Duration::from_secs(3)) {
+                            Ok(mode) => {
+                                if let Err(error) = settings_store.set_theme(&mode) {
+                                    let message = error.to_string();
+                                    let _ = settings_ui.upgrade_in_event_loop(move |ui| {
+                                        ui.set_status(message.into())
+                                    });
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                let dark = windows_dark();
+                                if dark != previous {
+                                    previous = dark;
+                                    let _ = settings_ui.upgrade_in_event_loop(move |ui| {
+                                        SYSTEM_DARK.with(|c| c.set(dark));
+                                        if ui.get_theme_mode() == "System" {
+                                            apply_theme(&ui, "System")
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                });
+                workers(store.clone(), provider_rx, ui.as_weak(), 2);
+                workers(store.clone(), rx, ui.as_weak(), 2);
+                let reader = reader::Reader::new(store.clone(), ui.as_weak());
+                match Workspace::new(reader, accounts) {
+                    Ok(mut w) => {
+                        apply_theme(&ui, &theme);
+                        ui.set_status("".into());
+                        let _ = w.refresh(&ui);
+                        STATE.with(|s| *s.borrow_mut() = Some(w));
+                        DB.with(|s| *s.borrow_mut() = Some(store));
+                    }
+                    Err(e) => ui.set_status(e.to_string().into()),
+                }
+            }
+        });
+    });
+    ui.on_chrome({
+        let weak = ui.as_weak();
+        move |s| {
+            if let Some(ui) = weak.upgrade() {
+                chrome(&ui, &s)
+            }
+        }
+    });
+    ui.on_theme({
+        let weak = ui.as_weak();
+        move |s| {
+            if let Some(ui) = weak.upgrade() {
+                apply_theme(&ui, &s);
+                let _ = theme_tx.send(s.to_string());
+            }
+        }
+    });
+    ui.on_change_field(move |i, v| {
+        with_state(|w| {
+            if let Some(f) = w.fields.get_mut(i as usize) {
+                f.value = v;
+            }
+        })
+    });
+    ui.on_cmd({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |s| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    if ui.get_form().is_empty() {
+                        let result = w.command(&s, &ui);
+                        dispatch(&send, w, &ui, result);
+                    }
+                })
+            }
+        }
+    });
+    ui.on_submit({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |s| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    if !ui.get_busy() || s == "Cancel" {
+                        let result = w.submit(&s, &ui);
+                        dispatch(&send, w, &ui, result);
+                    }
+                })
+            }
+        }
+    });
+    macro_rules! nav {
+        ($callback:ident,$method:ident) => {
+            ui.$callback({
+                let weak = ui.as_weak();
+                move |i| {
+                    if let Some(ui) = weak.upgrade() {
+                        if ui.get_form().is_empty() {
+                            with_state(|w| {
+                                if let Err(e) = w.$method(i as usize, &ui) {
+                                    ui.set_status(e.to_string().into());
+                                }
+                            })
+                        }
+                    }
+                }
+            });
+        };
+    }
+    nav!(on_select_account, switch_account);
+    nav!(on_select_folder, pick_folder);
+    nav!(on_select_row, pick);
+    let search_timer = Rc::new(Timer::default());
+    ui.on_search_now({
+        let weak = ui.as_weak();
+        move |_| {
+            let weak = weak.clone();
+            search_timer.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(160),
+                move || {
+                    if let Some(ui) = weak.upgrade() {
+                        if ui.get_form().is_empty() {
+                            with_state(|w| {
+                                if let Err(e) = w.search(&ui) {
+                                    ui.set_status(e.to_string().into());
+                                }
+                            })
+                        }
+                    }
+                },
+            );
+        }
+    });
+    let version = Cell::new(u64::MAX);
+    let updates = Timer::default();
+    let tick = Cell::new(0u32);
+    let scheduled = RefCell::new(std::collections::VecDeque::<String>::new());
+    updates.start(TimerMode::Repeated, Duration::from_secs(2), {
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                DB.with(|d| {
+                    let db = d.borrow();
+                    let Some(store) = db.as_ref() else { return };
+                    let revision = store.revision.load(std::sync::atomic::Ordering::Acquire);
+                    let clock = tick.get();
+                    tick.set(clock.wrapping_add(1));
+                    with_state(|w| {
+                        if ui.get_form().is_empty() && version.replace(revision) != revision {
+                            let _ = w.refresh(&ui);
+                        }
+                        let mut queue = scheduled.borrow_mut();
+                        if clock % 30 == 0 && queue.is_empty() {
+                            queue.extend(
+                                w.accounts
+                                    .iter()
+                                    .filter(|a| a.provider != "sample")
+                                    .map(|a| a.id.clone()),
+                            );
+                        }
+                        while let Some(account) = queue.front() {
+                            if !send.submit(
+                                Work {
+                                    account: account.clone(),
+                                    view: u64::MAX,
+                                    form: u64::MAX,
+                                    request: json!({"op":"sync"}),
+                                },
+                                true,
+                            ) {
+                                break;
+                            }
+                            queue.pop_front();
+                        }
+                    });
+                });
+            }
+        }
+    });
+    ui.window().on_close_requested({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                if !ui.get_form().is_empty() && !ui.get_busy() {
+                    ui.set_status("Save or cancel the open editor before closing Bareed.".into());
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
+            }
+            slint::CloseRequestResponse::HideWindow
+        }
+    });
+    ui.show()?;
+    let _tray = tray::Tray::install(&ui)?;
+    ui.run()?;
+    Ok(())
+}
+thread_local! {
+    static DB:RefCell<Option<Arc<store::Store>>>=const{RefCell::new(None)};
+}
+fn main() {
+    if let Err(error) = start() {
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                wide(&error.to_string()).as_ptr(),
+                wide("Bareed").as_ptr(),
+                MB_ICONERROR | MB_OK,
+            );
+        }
+    }
+}
