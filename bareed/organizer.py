@@ -76,12 +76,20 @@ def register(app, store, payload):
                 "emailAddresses": [r["emailAddress"] for r in addresses],
             }
         if kind == "calendar":
-            start, end = [datetime.fromisoformat(d[k]).astimezone(UTC) for k in ("start", "end")]
+            given = [datetime.fromisoformat(d[k]) for k in ("start", "end")]
+            start, end = [t.astimezone(UTC) for t in given]
             if end <= start:
                 raise ValueError("End time must follow start time.")
+            all_day = d.get("allDay") is True
+            if all_day:
+                # Graph wants midnight-to-midnight dates as written, not shifted to UTC.
+                start, end = [t.replace(tzinfo=None) for t in given]
+                if any(t.time() != datetime.min.time() for t in (start, end)):
+                    raise ValueError("All-day events start and end at midnight.")
             value = {
                 "subject": clean_text(d.get("title")),
                 "location": {"displayName": d.get("location", "")},
+                "isAllDay": all_day,
                 **{
                     k: {"dateTime": v.replace(tzinfo=None).isoformat(), "timeZone": "UTC"}
                     for k, v in (("start", start), ("end", end))

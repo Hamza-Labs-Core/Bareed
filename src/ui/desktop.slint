@@ -3,7 +3,8 @@ import { LineEdit, TextEdit, ScrollView, ComboBox, Palette } from "std-widgets.s
 export struct Row { title: string, subtitle: string, meta: string, unread: bool, preview:string }
 export struct Nav { name: string, icon-index: int }
 export struct Field { label: string, value: string, secret: bool, choices:[string] }
-export struct CalDay { label: string, in-month: bool, today: bool, selected: bool, chips: [string], more: int }
+export struct CalDay { label: string, in-month: bool, today: bool, selected: bool, more: int }
+export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool }
 export struct Agenda { time: string, title: string, place: string }
 
 global Colors {
@@ -85,11 +86,11 @@ export component Desktop inherits Window {
     in property <bool> has-account;
     in property <bool> show-folders: true;
     in property <string> cal-title; in property <string> cal-account;
-    in property <[CalDay]> cal-days;
+    in property <[CalDay]> cal-days; in property <[CalBar]> cal-bars; in property <string> cal-picked;
     in property <string> agenda-title; in property <[Agenda]> agenda;
     in property <int> agenda-picked: -1;
     in property <int> sync-minutes: 1;
-    callback pick-day(int); callback pick-event(int); callback sync-every(int);
+    callback pick-day(int); callback pick-event(int); callback pick-bar(string, int); callback sync-every(int);
     callback update(bool);
     callback cmd(string); callback select-row(int); callback select-folder(int); callback select-account(int);
     callback change-field(int,string); callback submit(string); callback search-now(string);
@@ -229,11 +230,25 @@ export component Desktop inherits Window {
                                                 color: d.today ? (Colors.dark ? #1d1633 : white) : d.in-month ? Colors.ink : Colors.muted; }
                                         }
                                     }
-                                    for chip in d.chips: Rectangle { height:17px; border-radius:4px; background:Colors.chip;
-                                        Text { x:5px; width:parent.width - 8px; text:chip; font-size:10.5px; color:Colors.chip-ink; vertical-alignment:center; overflow:elide; }
-                                    }
-                                    if d.more > 0: Text { text:"+" + d.more + " more"; font-size:10.5px; color:Colors.muted; }
                                 }
+                                if d.more > 0: Text { x:8px; y:29px + 3 * 19px; text:"+" + d.more + " more"; font-size:10.5px; color:Colors.muted; }
+                            }
+                            // Events sit above the day cells so a multi-day event is one bar.
+                            for b in root.cal-bars: Rectangle {
+                                x: b.col * grid.cw + (b.starts ? 4px : 0px);
+                                y: b.week * grid.ch + 29px + b.lane * 19px;
+                                width: b.span * grid.cw - (b.starts ? 4px : 0px) - (b.ends ? 4px : 0px);
+                                height: 17px; clip: true;
+                                visible: self.y + self.height <= (b.week + 1) * grid.ch;
+                                background: b.id != "" && b.id == root.cal-picked ? Colors.accent.transparentize(0.35) : bh.has-hover ? Colors.accent.transparentize(0.6) : Colors.chip;
+                                border-top-left-radius: b.starts ? 4px : 0px; border-bottom-left-radius: b.starts ? 4px : 0px;
+                                border-top-right-radius: b.ends ? 4px : 0px; border-bottom-right-radius: b.ends ? 4px : 0px;
+                                accessible-role: button; accessible-label: b.text;
+                                accessible-action-default => { root.pick-bar(b.id, b.week * 7 + b.col); }
+                                bh := TouchArea { mouse-cursor: pointer;
+                                    clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((self.mouse-x + (b.starts ? 4px : 0px)) / grid.cw)); }
+                                    double-clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((self.mouse-x + (b.starts ? 4px : 0px)) / grid.cw)); root.cmd("Edit"); } }
+                                Text { x:5px; width:parent.width - 8px; text:b.text; font-size:10.5px; color:Colors.chip-ink; vertical-alignment:center; overflow:elide; }
                             }
                         }
                     }

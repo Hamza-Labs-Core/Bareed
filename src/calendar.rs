@@ -169,3 +169,91 @@ pub fn time_label(e: &Event, day: NaiveDate) -> String {
         (false, false) => "All day (continues)".into(),
     }
 }
+/// Visible event rows in one day cell; the rest are counted as "+N more".
+pub const LANES: usize = 3;
+/// One piece of an event drawn across consecutive days of one grid week.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bar {
+    pub id: String,
+    pub text: String,
+    /// Grid week (0–5), first column (0–6), columns covered and row in the cell.
+    pub week: usize,
+    pub col: usize,
+    pub span: usize,
+    pub lane: usize,
+    /// False when the event carries on before or after this piece.
+    pub starts: bool,
+    pub ends: bool,
+}
+/// The last local day an event occupies; its end instant is exclusive.
+fn last_day(e: &Event) -> NaiveDate {
+    if e.end > e.start {
+        (e.end - Duration::nanoseconds(1)).date()
+    } else {
+        e.start.date()
+    }
+}
+/// Lays a month's events out as week bars: each event keeps one row for every
+/// day it covers within a week, so a multi-day event reads as one continuous
+/// bar. Returns the bars that fit in `LANES` rows and the hidden count per day.
+pub fn layout(month: &Month) -> (Vec<Bar>, Vec<usize>) {
+    let mut bars = vec![];
+    let mut more = vec![0; month.days.len()];
+    for (week, days) in month.days.chunks(7).enumerate() {
+        let (Some(first), Some(last)) = (days.first(), days.last()) else { continue };
+        let mut seen = std::collections::HashSet::new();
+        let mut pieces = vec![];
+        for day in days {
+            for e in &day.events {
+                // Ids can be empty for unsynced local drafts: fall back to identity.
+                let key = (e.id.clone(), e.start, e.end, e.subject.clone());
+                if !seen.insert(key) {
+                    continue;
+                }
+                let lo = e.start.date().max(first.date);
+                let hi = last_day(e).min(last.date);
+                if hi < lo {
+                    continue;
+                }
+                let col = (lo - first.date).num_days() as usize;
+                let span = (hi - lo).num_days() as usize + 1;
+                pieces.push((col, span, e, e.start.date() >= first.date, last_day(e) <= last.date));
+            }
+        }
+        // Earlier first; carried-over events keep the top rows, then longer
+        // bars, then by time.
+        pieces.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.3.cmp(&b.3))
+                .then(b.1.cmp(&a.1))
+                .then(a.2.start.cmp(&b.2.start))
+        });
+        let mut used: Vec<[bool; 7]> = vec![];
+        for (col, span, e, starts, ends) in pieces {
+            let lane = (0..)
+                .find(|&l| used.get(l).is_none_or(|row: &[bool; 7]| row[col..col + span].iter().all(|u| !u)))
+                .unwrap_or(0);
+            if used.len() <= lane {
+                used.resize(lane + 1, [false; 7]);
+            }
+            used[lane][col..col + span].iter_mut().for_each(|u| *u = true);
+            if lane >= LANES {
+                for c in col..col + span {
+                    more[week * 7 + c] += 1;
+                }
+                continue;
+            }
+            let title = if e.subject.is_empty() { "(No title)" } else { &e.subject };
+            let timed = starts && e.start != e.end && time_label(e, e.start.date()) != "All day";
+            let text = if timed {
+                format!("{} {title}", e.start.format("%H:%M"))
+            } else if !starts {
+                format!("… {title}")
+            } else {
+                title.to_string()
+            };
+            bars.push(Bar { id: e.id.clone(), text, week, col, span, lane, starts, ends });
+        }
+    }
+    (bars, more)
+}

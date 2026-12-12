@@ -35,9 +35,11 @@ fn lifecycle(account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
 }
 struct AccountSync(String);
 impl AccountSync {
-    fn claim(account: &str) -> Result<Self> {
-        if ACTIVE.lock().unwrap().insert(account.to_owned()) {
-            Ok(Self(account.into()))
+    /// Claims are per profile: two stores in one process never block each other.
+    fn claim(s: &Store, account: &str) -> Result<Self> {
+        let key = format!("{}\0{account}", s.root.display());
+        if ACTIVE.lock().unwrap().insert(key.clone()) {
+            Ok(Self(key))
         } else {
             Err("This mailbox already has a sync in progress.".into())
         }
@@ -261,7 +263,7 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
     Ok(())
 }
 fn sync(s: &Store, account: &str) -> Result<Value> {
-    let _guard = AccountSync::claim(account)?;
+    let _guard = AccountSync::claim(s, account)?;
     let config = s.config(account)?;
     if config["provider"] == "sample" {
         return Ok(json!({}));
@@ -381,7 +383,7 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             // Hold every sync claim for the mailbox so nothing writes behind the delete.
             let _claims = ["", "/calendar", "/people", "/tasks"]
                 .iter()
-                .map(|k| AccountSync::claim(&format!("{account}{k}")))
+                .map(|k| AccountSync::claim(s, &format!("{account}{k}")))
                 .collect::<Result<Vec<_>>>()
                 .map_err(|_| "Wait for this mailbox to finish syncing, then try again.")?;
             let config = s.config(account)?;
@@ -403,7 +405,7 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             if !matches!(kind.as_str(), "calendar" | "people" | "tasks") {
                 return Err("Unknown collection.".into());
             }
-            let _guard = AccountSync::claim(&format!("{account}/{kind}"))?;
+            let _guard = AccountSync::claim(s, &format!("{account}/{kind}"))?;
             let version = s.organizer_version(account, &kind)?;
             let config = s.config(account)?;
             let mut seen = HashSet::new();
@@ -490,8 +492,15 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                         if end <= start {
                             return Err("End must follow start.".into());
                         }
-                        json!({"subject":required(b,"/title")?,"start":{"dateTime":start.with_timezone(&Utc).naive_utc().format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"},
-                        "end":{"dateTime":end.with_timezone(&Utc).naive_utc().format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"},"location":{"displayName":b["location"]}})
+                        // All-day events keep their written dates, as Microsoft Graph stores them.
+                        let all_day = b["allDay"] == true;
+                        let at = |t: DateTime<chrono::FixedOffset>| {
+                            if all_day { t.naive_local() } else { t.with_timezone(&Utc).naive_utc() }
+                                .format("%Y-%m-%dT%H:%M:%S")
+                                .to_string()
+                        };
+                        json!({"subject":required(b,"/title")?,"isAllDay":all_day,"start":{"dateTime":at(start),"timeZone":"UTC"},
+                        "end":{"dateTime":at(end),"timeZone":"UTC"},"location":{"displayName":b["location"]}})
                     }
                     _ => return Err("Unsupported collection.".into()),
                 };

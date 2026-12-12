@@ -620,3 +620,58 @@ fn queued_work_for_a_removed_mailbox_cannot_recreate_it() {
     assert!(jobs::execute(&s, "sample", json!({"op":"draft","body":{"subject":"late"}})).is_err());
     assert!(s.items("sample", "tasks", "", 0, &|| false).unwrap().is_empty());
 }
+
+#[test]
+fn multi_day_events_draw_as_one_bar_per_week_and_overflow_is_counted() {
+    use crate::calendar::{layout, month_in, LANES};
+    use chrono::{FixedOffset, NaiveDate};
+    let tz = FixedOffset::east_opt(0).unwrap();
+    let ev = |id: &str, s: &str, e: &str| json!({"id":id,"subject":id,"start":{"dateTime":s,"timeZone":"UTC"},"end":{"dateTime":e,"timeZone":"UTC"}});
+    let events = vec![
+        // Fri 11 Dec → Tue 15 Dec (exclusive midnight end): wraps into the next week.
+        ev("trip", "2026-12-11T00:00:00", "2026-12-16T00:00:00"),
+        ev("standup", "2026-12-14T09:00:00", "2026-12-14T09:15:00"),
+        // Starts Monday and is longer than the trip's carried-over piece, yet goes below it.
+        ev("ski", "2026-12-14T08:00:00", "2026-12-17T18:00:00"),
+        ev("a", "2026-12-14T10:00:00", "2026-12-14T11:00:00"),
+        ev("b", "2026-12-14T12:00:00", "2026-12-14T13:00:00"),
+        ev("c", "2026-12-14T14:00:00", "2026-12-14T15:00:00"),
+        ev("late", "2026-12-15T10:00:00", "2026-12-15T11:00:00"),
+    ];
+    let m = month_in(&tz, NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), "", events.into_iter().map(Ok)).unwrap();
+    let (bars, more) = layout(&m);
+    let trip: Vec<_> = bars.iter().filter(|b| b.id == "trip").collect();
+    // Grid starts Mon 30 Nov: 11 Dec is week 1 col 4; 14 Dec is week 2 col 0.
+    assert_eq!(trip.len(), 2);
+    assert_eq!((trip[0].week, trip[0].col, trip[0].span, trip[0].starts, trip[0].ends), (1, 4, 3, true, false));
+    assert_eq!((trip[1].week, trip[1].col, trip[1].span, trip[1].starts, trip[1].ends), (2, 0, 2, false, true));
+    assert_eq!(trip[1].lane, 0);
+    assert!(trip[1].text.starts_with('…'));
+    let standup = bars.iter().find(|b| b.id == "standup").unwrap();
+    let ski = bars.iter().find(|b| b.id == "ski").unwrap();
+    assert_eq!((ski.span, ski.lane, ski.text.as_str()), (4, 1, "08:00 ski"));
+    assert_eq!((standup.span, standup.lane, standup.text.as_str()), (1, 2, "09:00 standup"));
+    // Monday 14th has trip, ski and 4 timed events: one fits beside the bars, three hidden.
+    assert!(bars.iter().all(|b| b.lane < LANES));
+    assert_eq!(more[14], 3);
+    // Tuesday 15th: trip and ski fill lanes 0–1, "late" takes lane 2, nothing hidden.
+    assert_eq!(bars.iter().find(|b| b.id == "late").unwrap().lane, 2);
+    assert_eq!(more[15], 0);
+}
+
+#[test]
+fn all_day_events_are_stored_with_their_written_dates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    // Midnight +05:00 would shift to 19:00 UTC the day before if converted.
+    jobs::execute(&s, crate::calendar::LOCAL, json!({"op":"item","kind":"calendar","body":{"title":"Holiday","start":"2026-12-24T00:00:00+05:00","end":"2026-12-27T00:00:00+05:00","allDay":true}})).unwrap();
+    let m = s.month(crate::calendar::LOCAL, chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), "", &|| false).unwrap();
+    let v = &m.days.iter().find_map(|d| d.events.first()).unwrap().raw;
+    assert_eq!(v["isAllDay"], true);
+    assert_eq!(v["start"]["dateTime"], "2026-12-24T00:00:00");
+    assert_eq!(v["end"]["dateTime"], "2026-12-27T00:00:00");
+    let days: Vec<u32> = m.days.iter().filter(|d| !d.events.is_empty()).map(|d| chrono::Datelike::day(&d.date)).collect();
+    assert_eq!(days, [24, 25, 26]);
+    let (bars, _) = crate::calendar::layout(&m);
+    assert_eq!((bars.len(), bars[0].span, bars[0].text.as_str()), (1, 3, "Holiday"));
+}

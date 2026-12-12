@@ -1,7 +1,7 @@
 use crate::{
     calendar::{self, Month},
     store::{val, Account, Entry, PAGE},
-    Agenda, CalDay, Desktop, Field, Nav, Result, Row,
+    Agenda, CalBar, CalDay, Desktop, Field, Nav, Result, Row,
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use serde_json::{json, Value};
@@ -146,6 +146,8 @@ impl Workspace {
     fn clear_calendar(&mut self, ui: &Desktop) {
         self.month = None;
         ui.set_cal_days(model(vec![]));
+        ui.set_cal_bars(model(vec![]));
+        ui.set_cal_picked("".into());
         ui.set_agenda(model(vec![]));
         ui.set_agenda_picked(-1);
     }
@@ -305,32 +307,32 @@ impl Workspace {
     fn draw_month(&self, ui: &Desktop) {
         let Some(month) = &self.month else { return };
         let today = Local::now().date_naive();
+        let (bars, more) = calendar::layout(month);
         ui.set_cal_days(model(
             month
                 .days
                 .iter()
-                .map(|d| CalDay {
+                .zip(more)
+                .map(|(d, more)| CalDay {
                     label: d.date.day().to_string().into(),
                     in_month: d.date.month() == month.anchor.month(),
                     today: d.date == today,
                     selected: d.date == self.day,
-                    chips: model(
-                        d.events
-                            .iter()
-                            .take(3)
-                            .map(|e| {
-                                if e.start.date() == d.date && e.start != e.end && calendar::time_label(e, d.date) != "All day" {
-                                    format!("{} {}", e.start.format("%H:%M"), e.subject)
-                                } else if e.start.date() < d.date {
-                                    format!("… {}", e.subject)
-                                } else {
-                                    e.subject.clone()
-                                }
-                                .into()
-                            })
-                            .collect(),
-                    ),
-                    more: d.events.len().saturating_sub(3) as i32,
+                    more: more as i32,
+                })
+                .collect(),
+        ));
+        ui.set_cal_bars(model(
+            bars.into_iter()
+                .map(|b| CalBar {
+                    id: b.id.into(),
+                    text: b.text.into(),
+                    week: b.week as i32,
+                    col: b.col as i32,
+                    span: b.span as i32,
+                    lane: b.lane as i32,
+                    starts: b.starts,
+                    ends: b.ends,
                 })
                 .collect(),
         ));
@@ -363,6 +365,7 @@ impl Workspace {
             }
         }
         ui.set_agenda_picked(picked.map_or(-1, |i| i as i32));
+        ui.set_cal_picked(self.selected_id.clone().into());
         ui.set_tools(strings(if picked.is_some() {
             &["New event", "Edit", "Delete"]
         } else {
@@ -381,6 +384,11 @@ impl Workspace {
         self.draw_month(ui);
         self.show_day(ui);
         Ok(())
+    }
+    /// A click on an event bar: open the day under the pointer with that event picked.
+    pub fn pick_bar(&mut self, id: &str, i: usize, ui: &Desktop) -> Result<()> {
+        self.selected_id = id.to_string();
+        self.pick_day(i, ui)
     }
     pub fn pick_event(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         let day = self.day;
@@ -565,7 +573,7 @@ impl Workspace {
         self.fields = fields;
         // Size the dialog to its content: title, actions, fields and an optional body.
         let height = 150.0 + 75.0 * self.fields.len() as f32 + if body.is_some() { 190.0 } else { 0.0 };
-        ui.set_form_height(height.clamp(240.0, 600.0));
+        ui.set_form_height(height.clamp(240.0, 680.0));
         ui.set_form_title(name.into());
         ui.set_fields(model(self.fields.clone()));
         ui.set_form(name.into());
@@ -820,22 +828,26 @@ impl Workspace {
                 // Times are edited as local date + clock times, like Outlook.
                 let existing = if action == "Edit" { calendar::event_in(&Local, v.clone()) } else { None };
                 let all_day = existing.as_ref().is_some_and(|e| calendar::time_label(e, e.start.date()) == "All day");
-                let (date, start, end) = match &existing {
+                let ymd = |d: NaiveDate| d.format("%Y-%m-%d").to_string();
+                let (date, start, end_date, end) = match &existing {
                     Some(e) => (
-                        e.start.date().format("%Y-%m-%d").to_string(),
+                        ymd(e.start.date()),
                         e.start.format("%H:%M").to_string(),
+                        // All-day events end at midnight after their last day; show that day.
+                        ymd(if all_day { e.end.date() - chrono::Duration::days(1) } else { e.end.date() }),
                         e.end.format("%H:%M").to_string(),
                     ),
-                    None => (self.day.format("%Y-%m-%d").to_string(), "09:00".into(), "10:00".into()),
+                    None => (ymd(self.day), "09:00".into(), ymd(self.day), "10:00".into()),
                 };
                 let (name, mut fields) = match self.kind() {
                     "calendar" => (
                         "Event",
                         vec![
                             field("Subject", val(&v, "/subject")),
-                            field("Date (YYYY-MM-DD)", date),
+                            field("Start date (YYYY-MM-DD)", date),
                             field("Starts (HH:MM)", start),
-                            field("Ends (HH:MM, earlier than the start means the next day)", end),
+                            field("End date (YYYY-MM-DD)", end_date),
+                            field("Ends (HH:MM)", end),
                             field("Location", val(&v, "/location/displayName")),
                             choose("All day", if all_day { &["Yes", "No"] } else { &["No", "Yes"] }),
                         ],
@@ -1102,8 +1114,8 @@ impl Workspace {
                 return Ok(Some(json!({"op":"rule","body":rule})));
             }
             "Event" => {
-                let (start, end) = event_times(&f(1), &f(2), &f(3), f(5) == "Yes")?;
-                json!({"title":f(0),"start":start,"end":end,"location":f(4)})
+                let (start, end) = event_times(&f(1), &f(2), &f(3), &f(4), f(6) == "Yes")?;
+                json!({"title":f(0),"start":start,"end":end,"location":f(5),"allDay":f(6) == "Yes"})
             }
             "Contact" => json!({"name":f(0),"email":f(1),"company":f(2)}),
             "Task" => {
@@ -1284,19 +1296,32 @@ fn guess_servers(email: &str) -> Value {
 }
 /// Turns the event form's local date and clock times into RFC 3339 instants.
 /// An end at or before the start runs into the next day (overnight events).
-fn event_times(date: &str, start: &str, end: &str, all_day: bool) -> Result<(String, String)> {
-    let day = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d")
-        .map_err(|_| "Enter the date as YYYY-MM-DD, for example 2026-12-24.")?;
+/// Form dates and clock times to RFC3339 local instants. An empty end date
+/// means the start date; on the same day an earlier end time means overnight.
+/// All-day events run from the start date through the end date inclusive.
+fn event_times(date: &str, start: &str, end_date: &str, end: &str, all_day: bool) -> Result<(String, String)> {
+    let parse = |d: &str| {
+        NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d")
+            .map_err(|_| format!("Enter dates as YYYY-MM-DD, for example 2026-12-24 (got \"{}\").", d.trim()))
+    };
+    let day = parse(date)?;
+    let last = if end_date.trim().is_empty() { day } else { parse(end_date)? };
+    if last < day {
+        return Err("The end date is before the start date.".into());
+    }
     let clock = |t: &str| {
         chrono::NaiveTime::parse_from_str(t.trim(), "%H:%M")
             .map_err(|_| format!("Enter times as HH:MM, for example 09:30 (got \"{}\").", t.trim()))
     };
     let (from, mut to) = if all_day {
-        (day.and_time(chrono::NaiveTime::MIN), (day + chrono::Duration::days(1)).and_time(chrono::NaiveTime::MIN))
+        (day.and_time(chrono::NaiveTime::MIN), (last + chrono::Duration::days(1)).and_time(chrono::NaiveTime::MIN))
     } else {
-        (day.and_time(clock(start)?), day.and_time(clock(end)?))
+        (day.and_time(clock(start)?), last.and_time(clock(end)?))
     };
     if to <= from {
+        if last != day {
+            return Err("The event ends before it starts.".into());
+        }
         to += chrono::Duration::days(1);
     }
     // In a DST gap, take the first valid instant after the missing hour.
@@ -1359,12 +1384,20 @@ mod setup_tests {
 mod event_form_tests {
     #[test]
     fn overnight_and_all_day_times_from_the_form() {
-        let (s, e) = super::event_times("2026-12-12", "22:00", "01:00", false).unwrap();
-        let (s, e) = (chrono::DateTime::parse_from_rfc3339(&s).unwrap(), chrono::DateTime::parse_from_rfc3339(&e).unwrap());
-        assert_eq!((e - s).num_hours(), 3);
-        let (s, e) = super::event_times("2026-12-24", "", "", true).unwrap();
+        let hours = |(s, e): (String, String)| {
+            (chrono::DateTime::parse_from_rfc3339(&e).unwrap() - chrono::DateTime::parse_from_rfc3339(&s).unwrap()).num_hours()
+        };
+        assert_eq!(hours(super::event_times("2026-12-12", "22:00", "2026-12-12", "01:00", false).unwrap()), 3);
+        assert_eq!(hours(super::event_times("2026-12-12", "22:00", "", "01:00", false).unwrap()), 3);
+        let (s, e) = super::event_times("2026-12-24", "", "2026-12-24", "", true).unwrap();
         assert!(s.starts_with("2026-12-24T00:00:00") && e.starts_with("2026-12-25T00:00:00"));
-        assert!(super::event_times("24/12/2026", "09:00", "10:00", false).is_err());
-        assert!(super::event_times("2026-12-24", "9am", "10:00", false).is_err());
+        // Multi-day: a conference and a three-day all-day trip.
+        assert_eq!(hours(super::event_times("2026-12-14", "09:00", "2026-12-16", "17:00", false).unwrap()), 56);
+        let (s, e) = super::event_times("2026-12-24", "", "2026-12-26", "", true).unwrap();
+        assert!(s.starts_with("2026-12-24T00:00:00") && e.starts_with("2026-12-27T00:00:00"));
+        assert!(super::event_times("2026-12-24", "09:00", "2026-12-23", "10:00", false).is_err());
+        assert!(super::event_times("2026-12-24", "", "2026-12-23", "", true).is_err());
+        assert!(super::event_times("24/12/2026", "09:00", "", "10:00", false).is_err());
+        assert!(super::event_times("2026-12-24", "9am", "", "10:00", false).is_err());
     }
 }

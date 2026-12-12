@@ -150,6 +150,32 @@ class FeatureTests(unittest.TestCase):
             self.api("DELETE", "/calendar-access", {"id": "share"})
             self.assertEqual(g.req.call_args.args[1], "DELETE")
 
+    def test_graph_all_day_event_keeps_written_dates(self):
+        self.aid = self.store.add_account({"provider": "outlook", "email": "test@example.test"})
+        g = Mock()
+        g.session.return_value = nullcontext("client")
+        g.item_path.return_value = "/me/events"
+        g.req.return_value = {"id": "new", "subject": "Holiday"}
+        with patch("bareed.organizer.GraphMail", return_value=g):
+            # Midnight +05:00 would become 19:00 UTC the day before if converted.
+            d = {"title": "Holiday", "start": "2026-12-24T00:00:00+05:00", "end": "2026-12-27T00:00:00+05:00"}
+            self.api("POST", "/items/calendar", dict(d, allDay=True))
+            body = g.req.call_args.kwargs["json"]
+            self.assertTrue(body["isAllDay"])
+            self.assertEqual(body["start"], {"dateTime": "2026-12-24T00:00:00", "timeZone": "UTC"})
+            self.assertEqual(body["end"], {"dateTime": "2026-12-27T00:00:00", "timeZone": "UTC"})
+            # Timed events still go to Graph in UTC.
+            self.api("POST", "/items/calendar", d)
+            body = g.req.call_args.kwargs["json"]
+            self.assertFalse(body["isAllDay"])
+            self.assertEqual(body["start"]["dateTime"], "2026-12-23T19:00:00")
+            # All-day events must run midnight to midnight.
+            bad = dict(d, allDay=True, start="2026-12-24T09:00:00+05:00")
+            self.assertEqual(
+                self.c.post("/api/" + self.aid + "/items/calendar", json=bad, headers=self.headers).status_code,
+                400,
+            )
+
     def test_local_series_occurrence_edit_delete_and_calendar_isolation(self):
         cid = self.api("POST", "/calendars", {"name": "Family"})["id"]
         path = "/items/calendar?calendar=" + cid

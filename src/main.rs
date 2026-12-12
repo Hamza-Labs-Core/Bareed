@@ -33,7 +33,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { export {Desktop, Row, Nav, Field, CalDay, Agenda} from "src/ui/desktop.slint"; }
+slint::slint! { export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda} from "src/ui/desktop.slint"; }
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -438,6 +438,20 @@ fn start() -> Result<()> {
     nav!(on_select_row, pick);
     nav!(on_pick_day, pick_day);
     nav!(on_pick_event, pick_event);
+    ui.on_pick_bar({
+        let weak = ui.as_weak();
+        move |id, i| {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_form().is_empty() {
+                    with_state(|w| {
+                        if let Err(e) = w.pick_bar(&id, i.max(0) as usize, &ui) {
+                            ui.set_status(e.to_string().into());
+                        }
+                    })
+                }
+            }
+        }
+    });
     let search_timer = Rc::new(Timer::default());
     ui.on_search_now({
         let weak = ui.as_weak();
