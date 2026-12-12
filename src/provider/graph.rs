@@ -10,9 +10,14 @@ const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,replyTo,bod
 isRead,flag,categories,importance,hasAttachments,internetMessageId";
 /// A message whose request, files in base64 included, stays under this
 /// travels in one Graph request (Graph refuses bodies over about 4 MB);
-/// larger ones go through a draft. Files of this size or more go up in
-/// upload sessions, as Graph requires.
+/// larger ones go through a draft.
 const INLINE_LIMIT: u64 = 3 << 20;
+/// The largest request that adds one file to a server draft. Graph refuses
+/// bodies over about 4 MB; a file whose request would pass this goes up in
+/// an upload session instead, whatever its own size.
+const ATTACHMENT_REQUEST_LIMIT: u64 = 3_500_000;
+/// Room for the JSON around one downloaded file's base64.
+const JSON_ALLOWANCE: u64 = 64 << 10;
 /// Upload session chunks must be multiples of 320 KiB.
 const UPLOAD_CHUNK: usize = 320 * 1024 * 12;
 /// Like Python's quote(id, safe=""): everything but unreserved characters.
@@ -125,8 +130,10 @@ impl Graph {
         })
     }
     fn read(mut r: Response) -> Result<Value> {
-        let status = r.status().as_u16();
         let bytes = r.body_mut().with_config().limit(256 << 20).read_to_vec()?;
+        Self::parse(r.status().as_u16(), bytes)
+    }
+    fn parse(status: u16, bytes: Vec<u8>) -> Result<Value> {
         // An empty body reads as null, which no caller mistakes for content.
         let parsed = if bytes.is_empty() {
             Ok(Value::Null)
@@ -146,6 +153,28 @@ impl Graph {
         page["value"]
             .as_array()
             .ok_or_else(|| "Microsoft returned an incomplete list.".into())
+    }
+    /// GETs one JSON object, reading no more than `limit` bytes of the answer.
+    /// Returns the object, or None if the answer was longer, and how many
+    /// bytes came in either way.
+    fn get_capped(&self, path: &str, limit: u64) -> Result<(Option<Value>, u64)> {
+        use std::io::Read;
+        let mut r = self.call("GET", path, &[], None)??;
+        let mut bytes = vec![];
+        r.body_mut().as_reader().take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        let read = bytes.len() as u64;
+        let status = r.status().as_u16();
+        if read > limit {
+            if !(200..300).contains(&status) {
+                return Err(Box::new(Status(status, String::new())));
+            }
+            return Ok((None, read));
+        }
+        let value = Self::parse(status, bytes)?;
+        if !value.is_object() {
+            return Err("Microsoft returned an empty answer. Try again.".into());
+        }
+        Ok((Some(value), read))
     }
     pub fn req(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value> {
         let value = Self::read(self.call(method, path, query, body)??)?;
@@ -256,8 +285,20 @@ impl Graph {
     /// is then fetched on its own, so an oversized file is never transferred.
     /// One message brings at most MESSAGE_DOWNLOAD_LIMIT; files past it are
     /// skipped with a note, like attached Outlook items and cloud links.
+    /// Listed sizes are only claims: each answer is read no further than its
+    /// file's base64 and some JSON, within what the message has left, and
+    /// every byte that came in counts against the message, kept or not.
     pub fn attachments(&self, remote: &str) -> Result<Value> {
-        use crate::attachments::{decoded_size, size_label, DOWNLOAD_LIMIT, MESSAGE_DOWNLOAD_LIMIT};
+        self.attachments_within(remote, crate::attachments::MESSAGE_DOWNLOAD_LIMIT, JSON_ALLOWANCE)
+    }
+    /// [`Self::attachments`] with the per-message limit and the JSON room
+    /// for each file given, so tests can reach them with small files.
+    pub(super) fn attachments_within(&self, remote: &str, per_message: u64, allowance: u64) -> Result<Value> {
+        use crate::attachments::{decoded_size, size_label, DOWNLOAD_LIMIT};
+        let encoded = |size: u64| size.div_ceil(3) * 4;
+        // What all of one message's answers may add up to on the wire.
+        let budget = encoded(per_message) + 16 * allowance;
+        let mut spent = 0u64;
         let base = format!("/me/messages/{}/attachments", quote(remote));
         let mut listed = vec![];
         self.pages(&base, &[("$select", "id,name,contentType,size,isInline")], |a| {
@@ -270,7 +311,7 @@ impl Graph {
         for a in listed {
             // Shown in messages only; files on disk get crate::attachments::safe_name.
             let name: String = val(&a, "/name").chars().filter(|c| !c.is_control()).take(120).collect();
-            let size = a["size"].as_u64().unwrap_or(0);
+            let size = a["size"].as_u64();
             match val(&a, "/@odata.type").as_str() {
                 "#microsoft.graph.fileAttachment" => {}
                 "#microsoft.graph.itemAttachment" => {
@@ -286,6 +327,10 @@ impl Graph {
                     continue;
                 }
             }
+            let Some(size) = size else {
+                skipped.push(format!("{name} didn't come with its size, so Bareed didn't download it."));
+                continue;
+            };
             if size > DOWNLOAD_LIMIT {
                 skipped.push(format!(
                     "{name} ({}) is larger than the {} Bareed downloads.",
@@ -294,15 +339,29 @@ impl Graph {
                 ));
                 continue;
             }
-            if total + size > MESSAGE_DOWNLOAD_LIMIT {
+            if total + size > per_message {
                 skipped.push(format!(
                     "{name} ({}) would take this message past the {} Bareed downloads per message.",
                     size_label(size),
-                    size_label(MESSAGE_DOWNLOAD_LIMIT)
+                    size_label(per_message)
                 ));
                 continue;
             }
-            let mut file = self.req("GET", &format!("{base}/{}", quote(&val(&a, "/id"))), &[], None)?;
+            let past_message = || {
+                format!("{name} would take this message past the {} Bareed downloads per message.", size_label(per_message))
+            };
+            let left = budget.saturating_sub(spent);
+            let cap = encoded(size) + allowance;
+            if cap > left {
+                skipped.push(past_message());
+                continue;
+            }
+            let (file, read) = self.get_capped(&format!("{base}/{}", quote(&val(&a, "/id"))), cap)?;
+            spent += read;
+            let Some(mut file) = file else {
+                skipped.push(format!("{name} is larger than Microsoft said, so Bareed didn't keep it."));
+                continue;
+            };
             // Taken, not copied: a file can be tens of megabytes.
             let Some(Value::String(bytes)) = file.as_object_mut().and_then(|f| f.remove("contentBytes")) else {
                 return Err(format!("Microsoft didn't return the contents of {name}. Try again.").into());
@@ -313,11 +372,8 @@ impl Graph {
                 skipped.push(format!("{name} is larger than the {} Bareed downloads.", size_label(DOWNLOAD_LIMIT)));
                 continue;
             }
-            if total + actual.max(size) > MESSAGE_DOWNLOAD_LIMIT {
-                skipped.push(format!(
-                    "{name} would take this message past the {} Bareed downloads per message.",
-                    size_label(MESSAGE_DOWNLOAD_LIMIT)
-                ));
+            if total + actual.max(size) > per_message {
+                skipped.push(past_message());
                 continue;
             }
             total += actual.max(size);
@@ -330,8 +386,8 @@ impl Graph {
     /// Sends a draft. Errors that might hide a delivered message are Uncertain.
     /// A message whose whole request (files in base64 included) fits well
     /// within what one Graph request may carry goes in one request; larger
-    /// ones go through a server draft, with each file of 3 MB or more in an
-    /// upload session.
+    /// ones go through a server draft, with each file too large for one
+    /// request in an upload session.
     pub fn send(&self, draft: &Value) -> Result<()> {
         let files = draft["attachments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         if Self::inline_size(draft, files)? >= INLINE_LIMIT {
@@ -430,16 +486,25 @@ impl Graph {
             )))),
         }
     }
-    /// Adds one file to a server draft: small files in one request, larger
-    /// ones through an upload session in chunks.
+    /// Adds one file to a server draft: a file whose request stays within
+    /// ATTACHMENT_REQUEST_LIMIT in one request, larger ones through an upload
+    /// session in chunks.
     fn upload(&self, message: &str, file: &Value) -> Result<()> {
         let name = val(file, "/name");
         let kind = crate::attachments::content_type_or(&val(file, "/contentType"), &name).to_owned();
         let b64 = file["contentBytes"].as_str().unwrap_or("");
-        let size = crate::attachments::decoded_size(b64);
-        if size < INLINE_LIMIT {
-            self.req("POST", &format!("{message}/attachments"), &[], Some(&json!({
-                "@odata.type":"#microsoft.graph.fileAttachment","name":name,"contentType":kind,"contentBytes":b64})))?;
+        // The request as sent: base64 needs no escaping in JSON.
+        let shell = json!({"@odata.type":"#microsoft.graph.fileAttachment","name":name,"contentType":kind,"contentBytes":""});
+        if json_size(&shell) + b64.len() as u64 <= ATTACHMENT_REQUEST_LIMIT {
+            let mut request = shell;
+            request["contentBytes"] = json!(b64);
+            let r = self.call("POST", &format!("{message}/attachments"), &[], Some(&request))??;
+            let status = r.status().as_u16();
+            let added = Self::read(r)?;
+            // Only 201 Created with the new attachment's id says the file is on the draft.
+            if status != 201 || val(&added, "/id").is_empty() {
+                return Err(format!("Microsoft didn't confirm that {name} was attached, so nothing was sent. Try again.").into());
+            }
             return Ok(());
         }
         let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())

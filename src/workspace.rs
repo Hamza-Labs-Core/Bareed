@@ -57,9 +57,14 @@ pub struct Workspace {
     setup_keys: Vec<&'static str>,
     /// Files listed in the compose form, in order.
     compose_files: Vec<ComposeFile>,
+    /// The bytes `compose_files` adds up to, kept as files come and go.
+    compose_bytes: u64,
     /// Message saves and sends dispatched and not yet finished, including
     /// ones whose form was cancelled.
     pub writes_pending: usize,
+    /// Drafts written by a save or send, with the revision stored. A copy of
+    /// one shown from before that write is stale: Edit waits for a fresh one.
+    written_drafts: std::collections::HashMap<String, u64>,
     /// File pickers and reads still running for the open compose form.
     pub attaching: usize,
 }
@@ -95,8 +100,10 @@ impl Workspace {
             setup: Value::Null,
             setup_keys: vec![],
             compose_files: vec![],
+            compose_bytes: 0,
             attaching: 0,
             writes_pending: 0,
+            written_drafts: Default::default(),
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
@@ -508,6 +515,9 @@ impl Workspace {
                         }
                     }
                     "drafts" => {
+                        if !self.stale_draft(&row.id, &v) {
+                            self.written_drafts.remove(&row.id);
+                        }
                         info = format!("To {}", val(&v, "/to"));
                         body = val(&v, "/body");
                         self.show_attachments(&v, ui);
@@ -615,6 +625,7 @@ impl Workspace {
         ui.set_form_actions(strings(actions));
         ui.set_status("".into());
         self.compose_files.clear();
+        self.compose_bytes = 0;
         self.attaching = 0;
         ui.set_form_attach(false);
         ui.set_form_files(model(vec![]));
@@ -626,6 +637,7 @@ impl Workspace {
         self.editing.clear();
         self.draft_base = Value::Null;
         self.compose_files.clear();
+        self.compose_bytes = 0;
         self.attaching = 0;
         ui.set_form_attach(false);
         ui.set_form_files(model(vec![]));
@@ -776,7 +788,7 @@ impl Workspace {
             {
                 // A cancelled save may still be writing this draft: editing the
                 // copy shown now could undo it.
-                if action == "Edit" && self.writes_pending > 0 {
+                if action == "Edit" && (self.writes_pending > 0 || self.stale_draft(&id, &v)) {
                     return Err("Wait for the draft to finish saving.".into());
                 }
                 if action == "Edit" && (v["delivery"].is_string() || v["scheduledAt"].is_string()) {
@@ -859,6 +871,7 @@ impl Workspace {
                             picked: None,
                         })
                         .collect();
+                    self.compose_bytes = self.compose_files.iter().map(|f| f.size).sum();
                 }
                 ui.set_form_attach(true);
                 self.show_compose_files(ui);
@@ -1325,8 +1338,22 @@ impl Workspace {
         }
         self.setup_form("IMAP / SMTP", &settings, !found, ui);
     }
-    pub fn failed_draft(&mut self, id: &str) {
+    /// A save or send stored draft `id` at `revision`. Called as soon as the
+    /// write finishes, before the refreshed copy arrives.
+    pub fn draft_written(&mut self, id: &str, revision: u64) {
+        let seen = self.written_drafts.entry(id.to_owned()).or_insert(0);
+        *seen = (*seen).max(revision);
+    }
+    /// True while the shown copy of draft `id` predates its latest write.
+    fn stale_draft(&self, id: &str, shown: &Value) -> bool {
+        self.written_drafts.get(id).is_some_and(|&r| shown["revision"].as_u64().unwrap_or(0) < r)
+    }
+    pub fn failed_draft(&mut self, id: &str, revision: Option<u64>) {
         self.editing = id.into();
+        // The next save continues from the copy this send stored.
+        if let Some(revision) = revision {
+            self.draft_base["revision"] = json!(revision);
+        }
         // The draft now holds the files, each under the id the form knows it by.
         for f in &mut self.compose_files {
             f.picked = None;
@@ -1383,9 +1410,9 @@ impl Workspace {
     pub fn held_files(&self) -> Vec<std::sync::Arc<crate::attachments::Picked>> {
         self.compose_files.iter().filter_map(|f| f.picked.clone()).collect()
     }
-    /// What the open compose form already carries, in bytes.
-    pub fn compose_size(&self) -> u64 {
-        self.compose_files.iter().map(|f| f.size).sum()
+    /// What the open compose form already carries: bytes and files.
+    pub fn compose_size(&self) -> (u64, usize) {
+        (self.compose_bytes, self.compose_files.len())
     }
     /// Files read from disk for the compose form `form`, if it is still open.
     pub fn add_files(
@@ -1399,10 +1426,15 @@ impl Workspace {
             return;
         }
         self.attaching = self.attaching.saturating_sub(1);
+        let mut refused = 0;
         for f in files {
             let size = f.bytes.len() as u64;
-            // Two pickers may have run at once: check the total again here.
-            if self.compose_size() + size > crate::attachments::SEND_LIMIT {
+            // Two pickers may have run at once: check the totals again here.
+            if self.compose_files.len() >= crate::attachments::MAX_FILES {
+                refused += 1;
+                continue;
+            }
+            if self.compose_bytes + size > crate::attachments::SEND_LIMIT {
                 problems.push(format!(
                     "{} would take this message past the {} limit.",
                     f.name,
@@ -1410,14 +1442,19 @@ impl Workspace {
                 ));
                 continue;
             }
+            self.compose_bytes += size;
             self.compose_files.push(ComposeFile { id: f.id.clone(), name: f.name.clone(), size, picked: Some(f) });
+        }
+        if refused > 0 {
+            problems.push(format!("{} {refused} not attached.", crate::attachments::too_many()));
         }
         self.show_compose_files(ui);
         ui.set_status(problems.join(" ").into());
     }
     pub fn remove_file(&mut self, i: usize, ui: &Desktop) {
         if i < self.compose_files.len() {
-            self.compose_files.remove(i);
+            let gone = self.compose_files.remove(i);
+            self.compose_bytes = self.compose_bytes.saturating_sub(gone.size);
             self.show_compose_files(ui);
         }
     }

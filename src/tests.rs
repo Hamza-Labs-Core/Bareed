@@ -1415,12 +1415,15 @@ fn compose_attachments_reach_smtp_and_drafts_keep_them() {
     assert_eq!(draft["attachments"], json!([{"fileId":report.id,"name":"report.pdf","contentType":"application/pdf","contentBytes":"JVBERi0xLjQ="}]));
     assert!(draft.get("attachmentPlan").is_none());
     let kept = report.id.clone();
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(draft["revision"], 1);
     // Saving again without touching the files keeps them.
-    jobs::execute(&s, &id, json!({"op":"draft","body":{"id":draft_id,"to":"friend@example.test","subject":"Report v2","body":"Attached"}})).unwrap();
+    let again = jobs::execute(&s, &id, json!({"op":"draft","body":{"id":draft_id,"revision":1,"to":"friend@example.test","subject":"Report v2","body":"Attached"}})).unwrap();
+    assert_eq!(again["revision"], 2);
     assert_eq!(s.record(&id, "drafts", &draft_id).unwrap()["attachments"].as_array().unwrap().len(), 1);
     // Too much for one message: refused before anything is sent or saved.
     let huge = crate::attachments::stage("big.bin", vec![0u8; crate::attachments::SEND_LIMIT as usize]);
-    let err = jobs::execute(&s, &id, json!({"op":"send","body":{"id":draft_id,"to":"friend@example.test","subject":"Report","body":"x",
+    let err = jobs::execute(&s, &id, json!({"op":"send","body":{"id":draft_id,"revision":2,"to":"friend@example.test","subject":"Report","body":"x",
         "attachmentPlan":[{"keep":kept},{"new":huge.id}]}})).unwrap_err();
     assert!(err.to_string().contains("limit"), "{err}");
     assert!(server.lock().unwrap().message.is_empty());
@@ -1429,17 +1432,36 @@ fn compose_attachments_reach_smtp_and_drafts_keep_them() {
     // The form shows the draft as it was, but a save meanwhile swapped its
     // file: the stale plan is refused instead of sending the other file.
     let swapped = crate::attachments::stage("other.pdf", b"%PDF-9".to_vec());
-    jobs::execute(&s, &id, json!({"op":"draft","body":{"id":draft_id,"to":"friend@example.test","subject":"Report v2","body":"Attached",
+    jobs::execute(&s, &id, json!({"op":"draft","body":{"id":draft_id,"revision":2,"to":"friend@example.test","subject":"Report v2","body":"Attached",
         "attachmentPlan":[{"new":swapped.id}]}})).unwrap();
     let notes = crate::attachments::stage("notes.txt", b"hi".to_vec());
-    let err = jobs::execute(&s, &id, json!({"op":"send","body":{"id":draft_id,"to":"friend@example.test","subject":"Report","body":"Attached",
+    let err = jobs::execute(&s, &id, json!({"op":"send","body":{"id":draft_id,"revision":3,"to":"friend@example.test","subject":"Report","body":"Attached",
         "attachmentPlan":[{"keep":kept},{"new":notes.id}]}})).unwrap_err();
     assert!(err.to_string().contains("no longer available"), "{err}");
     assert!(server.lock().unwrap().message.is_empty());
-    jobs::execute(&s, &id, json!({"op":"draft","body":{"id":draft_id,"to":"friend@example.test","subject":"Report v2","body":"Attached",
+    // A form opened before that save names the older revision: refused with
+    // a clear message, even with a plan that would resolve, and the newer
+    // file stays.
+    let older = crate::attachments::stage("older.txt", b"old".to_vec());
+    for op in ["draft", "send"] {
+        let err = jobs::execute(&s, &id, json!({"op":op,"body":{"id":draft_id,"revision":2,"to":"friend@example.test","subject":"Old","body":"x",
+            "attachmentPlan":[{"keep":swapped.id},{"new":older.id}]}})).unwrap_err();
+        assert!(err.to_string().contains("saved again"), "{err}");
+        // A form without any revision is the oldest of all.
+        let err = jobs::execute(&s, &id, json!({"op":op,"body":{"id":draft_id,"to":"friend@example.test","subject":"Old","body":"x",
+            "attachmentPlan":[{"keep":swapped.id}]}})).unwrap_err();
+        assert!(err.to_string().contains("saved again"), "{err}");
+    }
+    let stored = s.record(&id, "drafts", &draft_id).unwrap();
+    assert_eq!((stored["revision"].as_u64(), stored["attachments"][0]["name"].as_str()), (Some(3), Some("other.pdf")));
+    assert!(server.lock().unwrap().message.is_empty());
+    // The store itself refuses a stale revision, whatever the job checked first.
+    let err = s.store_item(&id, "drafts", json!({"id":draft_id,"revision":2,"subject":"Raced"}), false).unwrap_err();
+    assert!(err.to_string().contains("saved again"), "{err}");
+    jobs::execute(&s, &id, json!({"op":"draft","body":{"id":draft_id,"revision":3,"to":"friend@example.test","subject":"Report v2","body":"Attached",
         "attachmentPlan":[{"new":report.id}]}})).unwrap();
 
-    jobs::execute(&s, &id, json!({"op":"send","body":{"id":draft_id,"to":"friend@example.test","subject":"Report","body":"Attached",
+    jobs::execute(&s, &id, json!({"op":"send","body":{"id":draft_id,"revision":4,"to":"friend@example.test","subject":"Report","body":"Attached",
         "attachmentPlan":[{"keep":kept},{"new":notes.id}]}})).unwrap();
     let raw = String::from_utf8_lossy(&server.lock().unwrap().message).into_owned();
     let parsed = mail_parser::MessageParser::default().parse(raw.as_bytes()).unwrap();

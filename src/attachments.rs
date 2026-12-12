@@ -6,11 +6,14 @@ use crate::{store::val, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use std::io::Read;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 /// The most Bareed sends with one message, counting every attachment, like Outlook.com.
 pub const SEND_LIMIT: u64 = 25 << 20;
+/// The most files one message carries.
+pub const MAX_FILES: usize = 100;
 /// The largest single file Bareed downloads from Microsoft Graph.
 pub const DOWNLOAD_LIMIT: u64 = 50 << 20;
 /// The most Bareed downloads for one message, counting every file.
@@ -19,6 +22,11 @@ pub const MESSAGE_DOWNLOAD_LIMIT: u64 = 100 << 20;
 const OPENED_LIFETIME: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 /// At most this many old opened copies are looked at per open.
 const SWEEP_BATCH: usize = 256;
+/// The longest one sweep spends removing old opened copies.
+const SWEEP_TIME: std::time::Duration = std::time::Duration::from_millis(250);
+/// The start of the name of every folder Bareed makes for an opened copy;
+/// 32 lowercase hex digits follow. Nothing else in the folder is touched.
+const OPENED_PREFIX: &str = "bareed-open-";
 /// The longest file name Bareed writes, in UTF-8 bytes (file systems count bytes).
 const NAME_BYTES: usize = 200;
 
@@ -38,10 +46,12 @@ const RISKY: &[&str] = &[
 ];
 
 /// The only kinds of file Bareed opens: documents, pictures and media that
-/// the default apps show without running anything. Macro-enabled Office
-/// files, web pages, archives and everything else can only be saved.
+/// the default apps show without running anything. Files that can carry
+/// macros (legacy Office formats such as .doc, .xls and .ppt and their
+/// templates, macro-enabled Office files, OpenDocument files), web pages,
+/// archives and everything else can only be saved.
 const OPENABLE: &[&str] = &[
-    "pdf", "txt", "csv", "log", "rtf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp",
+    "pdf", "txt", "csv", "log", "rtf", "docx", "xlsx", "pptx",
     "png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "tif", "tiff", "mp3", "mp4", "wav", "m4a",
 ];
 
@@ -125,7 +135,9 @@ pub fn new_id() -> String {
 
 /// The stable id of file `index` of a stored list. Files saved since ids
 /// were added carry their own; older records get one from the file's place,
-/// name and contents, so a different file in that place never matches.
+/// name and whole contents, so a different file in that place never
+/// matches. Hashing a large file takes a moment: only the reader and worker
+/// threads call this.
 pub fn file_id(file: &Value, index: usize) -> String {
     let id = val(file, "/fileId");
     if !id.is_empty() {
@@ -137,10 +149,7 @@ pub fn file_id(file: &Value, index: usize) -> String {
     h.update(val(file, "/name").as_bytes());
     h.update([0]);
     h.update((bytes.len() as u64).to_le_bytes());
-    // The ends of the file are enough to tell files apart without hashing megabytes.
-    let raw = bytes.as_bytes();
-    h.update(&raw[..raw.len().min(4096)]);
-    h.update(&raw[raw.len().saturating_sub(4096)..]);
+    h.update(bytes.as_bytes());
     let digest = h.finalize();
     let hex: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
     format!("legacy-{index}-{hex}")
@@ -164,21 +173,38 @@ pub struct Picked {
     pub name: String,
     pub bytes: Vec<u8>,
 }
-static PICKED: Mutex<Vec<Weak<Picked>>> = Mutex::new(Vec::new());
+/// Picked files by id. Entries nobody holds any more are dropped in bulk
+/// once the map has doubled since the last cleanup, so staging stays cheap.
+struct Registry {
+    files: HashMap<String, Weak<Picked>>,
+    clean_at: usize,
+}
+static PICKED: Mutex<Option<Registry>> = Mutex::new(None);
+const FIRST_CLEANUP: usize = 64;
 
 /// Keeps a picked file's bytes for as long as someone holds the result.
 pub fn stage(name: &str, bytes: Vec<u8>) -> Arc<Picked> {
     let file = Arc::new(Picked { id: new_id(), name: safe_name(name), bytes });
-    let mut list = PICKED.lock().unwrap_or_else(|e| e.into_inner());
-    list.retain(|w| w.strong_count() > 0);
-    list.push(Arc::downgrade(&file));
+    let mut guard = PICKED.lock().unwrap_or_else(|e| e.into_inner());
+    let registry = guard.get_or_insert_with(|| Registry { files: HashMap::new(), clean_at: FIRST_CLEANUP });
+    if registry.files.len() >= registry.clean_at {
+        registry.files.retain(|_, w| w.strong_count() > 0);
+        registry.clean_at = (registry.files.len() * 2).max(FIRST_CLEANUP);
+    }
+    registry.files.insert(file.id.clone(), Arc::downgrade(&file));
     file
 }
 
 /// A picked file still held by the compose form or a pending job.
 pub fn staged(id: &str) -> Option<Arc<Picked>> {
-    let list = PICKED.lock().unwrap_or_else(|e| e.into_inner());
-    list.iter().filter_map(Weak::upgrade).find(|p| p.id == id)
+    let guard = PICKED.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref()?.files.get(id)?.upgrade()
+}
+
+/// How many picked files the registry tracks, held or not yet cleaned up.
+#[cfg(test)]
+fn registry_len() -> usize {
+    PICKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |r| r.files.len())
 }
 
 /// A content type for an outgoing file, from its extension.
@@ -262,7 +288,21 @@ pub fn total(files: &[Value]) -> u64 {
 
 /// Refuses a message whose files exceed what Bareed sends.
 pub fn check_send_size(files: &[Value]) -> Result<()> {
+    check_count(files.len())?;
     check_total(total(files))
+}
+
+/// Refuses a message with more files than Bareed sends.
+pub fn check_count(count: usize) -> Result<()> {
+    if count > MAX_FILES {
+        return Err(too_many().into());
+    }
+    Ok(())
+}
+
+/// Why a file was not attached: the message has as many as it can carry.
+pub fn too_many() -> String {
+    format!("A message can carry at most {MAX_FILES} attachments.")
 }
 
 fn check_total(total: u64) -> Result<()> {
@@ -383,22 +423,51 @@ fn private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// Removes opened copies older than `age`, looking at no more than
-/// `SWEEP_BATCH` entries so an open never waits on a large cleanup.
+/// A new name for the folder of one opened copy.
+fn opened_name() -> String {
+    format!("{OPENED_PREFIX}{}", new_id())
+}
+
+/// True only for names [`opened_name`] makes.
+fn is_opened_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|n| n.strip_prefix(OPENED_PREFIX))
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// Removes opened copies older than `age`: only real folders (never links)
+/// whose names Bareed made, so nothing else that ends up in the folder is
+/// touched. Each sweep starts at a random place among them and stops after
+/// `SWEEP_BATCH` folders or `SWEEP_TIME`, so an open never waits long and
+/// later sweeps reach the folders an earlier one did not.
 pub fn sweep(base: &Path, age: std::time::Duration) {
     let Ok(entries) = std::fs::read_dir(base) else { return };
+    let started = std::time::Instant::now();
+    let names: Vec<_> = entries
+        .flatten()
+        .map(|e| e.file_name())
+        .filter(|n| is_opened_name(n))
+        .take_while(|_| started.elapsed() < SWEEP_TIME)
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let start = (uuid::Uuid::new_v4().as_u128() % names.len() as u128) as usize;
     let now = std::time::SystemTime::now();
-    for entry in entries.take(SWEEP_BATCH).flatten() {
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
-        let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|d| d >= age);
-        if !old {
+    for k in 0..names.len().min(SWEEP_BATCH) {
+        if started.elapsed() >= SWEEP_TIME {
+            break;
+        }
+        let path = base.join(&names[(start + k) % names.len()]);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
             continue;
         }
-        let _ = if meta.is_dir() && !meta.file_type().is_symlink() {
-            std::fs::remove_dir_all(entry.path())
-        } else {
-            std::fs::remove_file(entry.path())
-        };
+        let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|d| d >= age);
+        if old {
+            // Links inside are removed themselves; what they point to is not followed.
+            let _ = std::fs::remove_dir_all(&path);
+        }
     }
 }
 
@@ -423,7 +492,7 @@ pub fn open(file: &Value, root: &Path) -> Result<PathBuf> {
     let base = opened_folder(root)?;
     sweep(&base, OPENED_LIFETIME);
     // A new folder per open: two files with one name never overwrite each other.
-    let folder = base.join(new_id());
+    let folder = base.join(opened_name());
     private_dir(&folder)?;
     let path = folder.join(&name);
     private_file(&path, &bytes)?;
@@ -479,13 +548,18 @@ pub fn launch(path: &Path) -> Result<()> {
 }
 
 /// Reads files the user picked to attach, refusing any that would take the
-/// message past the send limit. `used` is what the message already carries.
-/// Each file is read through a bounded reader, so a file that is larger
-/// than it claimed (or grows) is never read past the limit.
-pub fn read_picked(paths: &[PathBuf], mut used: u64) -> (Vec<Arc<Picked>>, Vec<String>) {
+/// message past the send limit or past MAX_FILES. `used` is the bytes and
+/// `count` the files the message already carries. Each file is read
+/// through a bounded reader, so a file that is larger than it claimed (or
+/// grows) is never read past the limit.
+pub fn read_picked(paths: &[PathBuf], mut used: u64, count: usize) -> (Vec<Arc<Picked>>, Vec<String>) {
     let mut files = vec![];
     let mut problems = vec![];
-    for path in paths {
+    for (i, path) in paths.iter().enumerate() {
+        if count + files.len() >= MAX_FILES {
+            problems.push(format!("{} {} not attached.", too_many(), paths.len() - i));
+            break;
+        }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let name = safe_name(&name);
         let size = match std::fs::metadata(path) {
@@ -531,8 +605,10 @@ pub fn read_picked(paths: &[PathBuf], mut used: u64) -> (Vec<Arc<Picked>>, Vec<S
 /// The base64 for new files is made here, on the worker thread.
 pub fn resolve(plan: &[Value], base: Vec<Value>) -> Result<Vec<Value>> {
     const GONE: &str = "An attachment is no longer available. Close the message and attach it again.";
-    let mut base: Vec<Option<(String, Value)>> =
-        base.into_iter().enumerate().map(|(i, f)| Some((file_id(&f, i), f))).collect();
+    check_count(plan.len())?;
+    // By id: each kept file is found at once, whatever the list's length.
+    let mut base: HashMap<String, Value> =
+        base.into_iter().enumerate().map(|(i, f)| (file_id(&f, i), f)).collect();
     let mut seen = std::collections::HashSet::new();
     let mut total = 0u64;
     let mut out = vec![];
@@ -542,11 +618,7 @@ pub fn resolve(plan: &[Value], base: Vec<Value>) -> Result<Vec<Value>> {
             if !seen.insert(id.to_owned()) {
                 return Err("Malformed attachment list.".into());
             }
-            let (id, mut file) = base
-                .iter_mut()
-                .find(|slot| slot.as_ref().is_some_and(|(i, _)| i == id))
-                .and_then(Option::take)
-                .ok_or(GONE)?;
+            let (id, mut file) = base.remove_entry(id).ok_or(GONE)?;
             total += decoded_size(file["contentBytes"].as_str().unwrap_or(""));
             check_total(total)?;
             file["fileId"] = json!(id);
@@ -658,7 +730,7 @@ mod tests {
             assert!(risky(name), "{name}");
             assert!(!openable(name), "{name}");
         }
-        for name in ["report.pdf", "photo.JPG", "notes.txt", "sheet.xlsx", "deck.pptx", "letter.odt", "memo.rtf",
+        for name in ["report.pdf", "photo.JPG", "notes.txt", "sheet.xlsx", "deck.pptx", "memo.rtf",
             "song.mp3", "clip.mp4", "data.csv", "a.exe.pdf", "scan.TIFF", "voice.m4a"]
         {
             assert!(openable(name), "{name}");
@@ -667,6 +739,12 @@ mod tests {
         // Not programs, but not passive either: saved, never opened.
         for name in ["archive.zip", "page.html", "image.svg", "macro.docm", "book.xlsm", "README", "exe", "x.eml",
             "invite.ics", "unknown.blob"]
+        {
+            assert!(!openable(name), "{name}");
+        }
+        // Formats that can carry macros: saved only.
+        for name in ["old.doc", "old.xls", "old.ppt", "t.dot", "t.xlt", "t.pot", "t.dotm", "t.xltm", "t.potm",
+            "show.pps", "show.ppsm", "add.xlam", "add.ppam", "letter.odt", "sheet.ods", "deck.odp", "OLD.DOC"]
         {
             assert!(!openable(name), "{name}");
         }
@@ -717,6 +795,14 @@ mod tests {
         assert_eq!(file_id(&a, 0), file_id(&a.clone(), 0), "the same file keeps its id");
         assert_ne!(file_id(&a, 0), file_id(&b, 0), "another file in that place does not match");
         assert_ne!(file_id(&a, 0), file_id(&a, 1), "two copies of one file stay apart");
+        // Files that differ only in the middle, past what any sample would
+        // read, get different ids: the whole file is hashed.
+        let mut middle = vec![0u8; 64 << 10];
+        let one = json!({"name":"big.bin","contentBytes":B64.encode(&middle)});
+        middle[32 << 10] = 1;
+        let other = json!({"name":"big.bin","contentBytes":B64.encode(&middle)});
+        assert_eq!(one["contentBytes"].as_str().unwrap().len(), other["contentBytes"].as_str().unwrap().len());
+        assert_ne!(file_id(&one, 0), file_id(&other, 0));
         let mut files = vec![a.clone(), json!({"fileId":"mine","name":"c.txt","contentBytes":""})];
         ensure_ids(&mut files);
         assert_eq!(files[0]["fileId"], json!(file_id(&a, 0)));
@@ -734,18 +820,49 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let small = dir.path().join("small.txt");
         std::fs::write(&small, b"hello").unwrap();
-        let (files, problems) = read_picked(&[small.clone(), dir.path().join("missing.txt"), dir.path().to_owned()], 0);
+        let (files, problems) = read_picked(&[small.clone(), dir.path().join("missing.txt"), dir.path().to_owned()], 0, 0);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].name, "small.txt");
         assert_eq!(files[0].bytes, b"hello");
         assert!(staged(&files[0].id).is_some(), "held while the form holds it");
         assert_eq!(problems.len(), 2, "{problems:?}");
-        let (files, problems) = read_picked(&[small.clone()], SEND_LIMIT - 2);
+        let (files, problems) = read_picked(&[small.clone()], SEND_LIMIT - 2, 0);
         assert!(files.is_empty());
         assert!(problems[0].contains("limit"), "{problems:?}");
         // Exactly the allowance fits.
-        let (files, _) = read_picked(&[small], SEND_LIMIT - 5);
+        let (files, _) = read_picked(&[small.clone()], SEND_LIMIT - 5, 0);
         assert_eq!(files.len(), 1);
+        // No more than MAX_FILES files: the rest are not even read.
+        let (files, problems) = read_picked(&[small.clone(), small.clone(), small], 0, MAX_FILES - 1);
+        assert_eq!(files.len(), 1);
+        assert_eq!(problems, [format!("{} 2 not attached.", too_many())]);
+    }
+
+    #[test]
+    fn many_files_stay_cheap_and_within_the_count() {
+        // Staged files nobody holds are cleaned up as the registry grows.
+        let held: Vec<_> = (0..10).map(|i| stage(&format!("{i}.txt"), vec![])).collect();
+        for i in 0..1000 {
+            drop(stage(&format!("tmp{i}.txt"), vec![]));
+        }
+        assert!(registry_len() < 600, "{}", registry_len());
+        assert!(held.iter().all(|f| staged(&f.id).is_some_and(|p| Arc::ptr_eq(&p, f))));
+        // A plan of 100 files resolves; 101 is refused with a clear message.
+        let picked: Vec<_> = (0..=MAX_FILES).map(|i| stage(&format!("{i}.txt"), b"x".to_vec())).collect();
+        let plan: Vec<Value> = picked.iter().map(|p| json!({"new":p.id})).collect();
+        assert_eq!(resolve(&plan[..MAX_FILES], vec![]).unwrap().len(), MAX_FILES);
+        let err = resolve(&plan, vec![]).unwrap_err();
+        assert_eq!(err.to_string(), too_many());
+        // Files stored without a plan are held to the same count.
+        let stored: Vec<Value> = (0..=MAX_FILES).map(|i| json!({"name":format!("{i}.txt"),"contentBytes":"eA=="})).collect();
+        assert!(check_send_size(&stored[..MAX_FILES]).is_ok());
+        assert_eq!(check_send_size(&stored).unwrap_err().to_string(), too_many());
+        // Kept files are found by id, in the plan's order.
+        let base: Vec<Value> = (0..MAX_FILES).map(|i| json!({"fileId":format!("f{i}"),"name":"a.txt","contentBytes":"eA=="})).collect();
+        let plan: Vec<Value> = (0..MAX_FILES).rev().map(|i| json!({"keep":format!("f{i}")})).collect();
+        let out = resolve(&plan, base).unwrap();
+        assert_eq!(out[0]["fileId"], format!("f{}", MAX_FILES - 1));
+        assert_eq!(out[MAX_FILES - 1]["fileId"], "f0");
     }
 
     #[test]
@@ -789,17 +906,56 @@ mod tests {
         std::fs::write(blocked.path().join("Opened attachments"), b"x").unwrap();
         assert!(opened_folder(blocked.path()).is_err());
         // Copies opened more than a day ago go; recent ones stay.
-        let old = base.join("old");
+        let old = base.join(opened_name());
         private_dir(&old).unwrap();
         std::fs::write(old.join("a.pdf"), b"x").unwrap();
-        let recent = base.join("recent");
+        let recent = base.join(opened_name());
         private_dir(&recent).unwrap();
+        // Anything Bareed did not make there is never touched.
+        let foreign = [base.join("notes"), base.join(format!("{OPENED_PREFIX}xyz")),
+            base.join(format!("{OPENED_PREFIX}{}", "A".repeat(32)))];
+        for f in &foreign {
+            private_dir(f).unwrap();
+        }
+        let file = base.join(opened_name());
+        std::fs::write(&file, b"x").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(30));
         sweep(&base, std::time::Duration::from_secs(3600));
         assert!(old.exists() && recent.exists());
         sweep(&base, std::time::Duration::from_millis(10));
         assert!(!old.exists() && !recent.exists());
         assert!(base.exists());
+        assert!(foreign.iter().all(|f| f.exists()) && file.exists());
+        #[cfg(unix)]
+        {
+            // A link with a name Bareed makes is not followed or removed.
+            let target = tempfile::tempdir().unwrap();
+            std::fs::write(target.path().join("keep.txt"), b"x").unwrap();
+            let link = base.join(opened_name());
+            std::os::unix::fs::symlink(target.path(), &link).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            sweep(&base, std::time::Duration::from_millis(10));
+            assert!(link.symlink_metadata().is_ok() && target.path().join("keep.txt").exists());
+        }
+    }
+
+    #[test]
+    fn later_sweeps_reach_past_the_first_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let base = opened_folder(root.path()).unwrap();
+        let count = SWEEP_BATCH + 60;
+        for _ in 0..count {
+            private_dir(&base.join(opened_name())).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let left = || std::fs::read_dir(&base).unwrap().count();
+        sweep(&base, std::time::Duration::from_millis(10));
+        let after_one = left();
+        assert!(after_one < count && after_one >= count - SWEEP_BATCH, "{after_one}");
+        for _ in 0..5 {
+            sweep(&base, std::time::Duration::from_millis(10));
+        }
+        assert_eq!(left(), 0);
     }
 
     #[test]
