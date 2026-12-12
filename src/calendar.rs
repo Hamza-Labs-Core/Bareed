@@ -17,7 +17,207 @@ pub struct Event {
     pub location: String,
     pub start: NaiveDateTime,
     pub end: NaiveDateTime,
+    /// The provider calendar holding the event; empty for local events.
+    pub calendar: String,
     pub raw: Value,
+}
+/// One of the account's calendars, as the calendar list shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    pub id: String,
+    pub name: String,
+    pub color: Option<(u8, u8, u8)>,
+    pub shown: bool,
+    pub can_edit: bool,
+    pub default: bool,
+}
+impl Source {
+    pub fn from(v: &Value, hidden: &std::collections::HashSet<String>) -> Self {
+        let id = val(v, "/id");
+        Self {
+            shown: !hidden.contains(&id),
+            id,
+            name: val(v, "/name"),
+            color: color(&val(v, "/color"), &val(v, "/hexColor")),
+            can_edit: v["canEdit"] != false,
+            default: v["isDefaultCalendar"] == true,
+        }
+    }
+}
+/// A calendar's colour: Outlook's own hex colour when set, else its named
+/// preset. "auto" and unknown names have none; the view uses its accent.
+pub fn color(name: &str, hex: &str) -> Option<(u8, u8, u8)> {
+    let hex = hex.trim().trim_start_matches('#');
+    if hex.len() == 6 && hex.is_ascii() {
+        if let Ok(n) = u32::from_str_radix(hex, 16) {
+            return Some(((n >> 16) as u8, (n >> 8) as u8, n as u8));
+        }
+    }
+    Some(match name {
+        "lightBlue" => (0x3a, 0x7b, 0xd5),
+        "lightGreen" => (0x3f, 0xa3, 0x4d),
+        "lightOrange" => (0xe8, 0x83, 0x3a),
+        "lightGray" => (0x8a, 0x8a, 0x8a),
+        "lightYellow" => (0xc9, 0xa2, 0x00),
+        "lightTeal" => (0x1a, 0xa3, 0xa3),
+        "lightPink" => (0xd6, 0x53, 0x8a),
+        "lightBrown" => (0x9c, 0x6b, 0x3e),
+        "lightRed" => (0xd6, 0x45, 0x45),
+        _ => return None,
+    })
+}
+pub fn hex((r, g, b): (u8, u8, u8)) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+fn response_label(r: &str) -> &'static str {
+    match r {
+        "accepted" => "Accepted",
+        "tentativelyAccepted" => "Tentative",
+        "declined" => "Declined",
+        "organizer" => "Organizer",
+        _ => "No response yet",
+    }
+}
+fn person(v: &Value) -> String {
+    let (name, address) = (val(v, "/emailAddress/name"), val(v, "/emailAddress/address"));
+    match (name.trim().is_empty() || name.eq_ignore_ascii_case(&address), address.is_empty()) {
+        (true, _) => address,
+        (false, true) => name,
+        (false, false) => format!("{name} <{address}>"),
+    }
+}
+/// An invitation the signed-in user can answer: someone else organizes it
+/// and asked for responses. Local events never qualify.
+pub fn is_invite(v: &Value) -> bool {
+    v["isOrganizer"] == false && v["responseRequested"] != false && v["isCancelled"] != true
+}
+/// Organizer, the user's own response, attendees and reminder, one per line.
+pub fn details(v: &Value) -> String {
+    let mut lines = vec![];
+    let calendar = val(v, "/calendarName");
+    if !calendar.is_empty() {
+        lines.push(format!("Calendar: {calendar}"));
+    }
+    if v["isCancelled"] == true {
+        lines.push("This meeting was cancelled.".into());
+    }
+    if v["organizer"].is_object() {
+        lines.push(format!("Organizer: {}", person(&v["organizer"])));
+    }
+    if v["isOrganizer"] == false {
+        lines.push(format!("Your response: {}", response_label(&val(v, "/responseStatus/response"))));
+    }
+    let attendees = v["attendees"].as_array().cloned().unwrap_or_default();
+    if !attendees.is_empty() {
+        lines.push(format!("Attendees ({}):", attendees.len()));
+        for a in &attendees {
+            let optional = if a["type"] == "optional" { ", optional" } else { "" };
+            lines.push(format!("  {} · {}{optional}", person(a), response_label(&val(a, "/status/response"))));
+        }
+    }
+    if v["isReminderOn"] == true {
+        lines.push(format!("Reminder: {}", reminder_label(v["reminderMinutesBeforeStart"].as_i64().unwrap_or(0))));
+    }
+    lines.join("\n")
+}
+/// The reminder choices of the event form, in minutes before the start.
+pub const REMINDERS: [(&str, i64); 8] = [
+    ("None", -1),
+    ("At start time", 0),
+    ("5 minutes before", 5),
+    ("15 minutes before", 15),
+    ("30 minutes before", 30),
+    ("1 hour before", 60),
+    ("2 hours before", 120),
+    ("1 day before", 1440),
+];
+pub fn reminder_label(minutes: i64) -> String {
+    REMINDERS
+        .iter()
+        .find(|r| r.1 == minutes)
+        .map(|r| r.0.to_owned())
+        .unwrap_or_else(|| format!("{minutes} minutes before"))
+}
+/// The form's reminder choice for an event: its own setting when it has one.
+pub fn reminder_choice(v: &Value) -> String {
+    match (v["isReminderOn"].as_bool(), v["reminderMinutesBeforeStart"].as_i64()) {
+        (Some(false), _) => "None".into(),
+        (Some(true), Some(m)) => reminder_label(m),
+        _ if v.is_null() => "15 minutes before".into(),
+        _ => "None".into(),
+    }
+}
+/// The attendees of an event as one editable line of addresses.
+pub fn attendee_line(v: &Value) -> String {
+    v["attendees"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| {
+            let address = val(a, "/emailAddress/address");
+            (!address.is_empty()).then(|| {
+                let name = val(a, "/emailAddress/name");
+                if name.is_empty() || name.eq_ignore_ascii_case(&address) || name.contains([',', ';', '<', '>', '"', '@']) {
+                    address
+                } else {
+                    format!("{name} <{address}>")
+                }
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+/// The attendee list to send for an edited event: the typed addresses, in
+/// the typed order. Someone already invited keeps their attendee type
+/// (optional, resource) and response, matched by address ignoring case; a
+/// newly typed address is a required attendee. `typed` is the list
+/// `graph_recipients` builds; `existing` is the stored event.
+pub fn merge_attendees(typed: &Value, existing: &Value) -> Value {
+    let key = |a: &Value| val(a, "/emailAddress/address").trim().to_lowercase();
+    let old = existing["attendees"].as_array().cloned().unwrap_or_default();
+    let merged: Vec<Value> = typed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let mut a = p.clone();
+            match old.iter().find(|o| !key(o).is_empty() && key(o) == key(p)) {
+                Some(o) => {
+                    a["type"] = if o["type"].is_string() { o["type"].clone() } else { "required".into() };
+                    if o["status"].is_object() {
+                        a["status"] = o["status"].clone();
+                    }
+                    // A name typed without one keeps the name Outlook had.
+                    if val(&a, "/emailAddress/name").trim().is_empty() && !val(o, "/emailAddress/name").is_empty() {
+                        a["emailAddress"]["name"] = o["emailAddress"]["name"].clone();
+                    }
+                }
+                None => a["type"] = "required".into(),
+            }
+            a
+        })
+        .collect();
+    Value::from(merged)
+}
+/// Names for a calendar picker that never repeat: a name shared by several
+/// calendars gets " 2", " 3" and so on after its first use, skipping any
+/// label another calendar already has.
+pub fn labels(sources: &[Source]) -> Vec<String> {
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let names: std::collections::HashSet<String> = sources.iter().map(|c| c.name.to_lowercase()).collect();
+    let mut out = vec![];
+    for c in sources {
+        let base = if c.name.trim().is_empty() { "Calendar".to_owned() } else { c.name.clone() };
+        let mut label = base.clone();
+        let mut n = 1;
+        while used.contains(&label.to_lowercase()) || (n > 1 && names.contains(&label.to_lowercase())) {
+            n += 1;
+            label = format!("{base} {n}");
+        }
+        used.insert(label.to_lowercase());
+        out.push(label);
+    }
+    out
 }
 #[derive(Clone, Debug)]
 pub struct Day {
@@ -31,6 +231,8 @@ pub struct Month {
     pub anchor: NaiveDate,
     /// Six full weeks starting on the Monday on or before the 1st.
     pub days: Vec<Day>,
+    /// The account's calendars; empty when it keeps only local events.
+    pub calendars: Vec<Source>,
 }
 impl Month {
     pub fn day(&self, date: NaiveDate) -> Option<&Day> {
@@ -78,6 +280,31 @@ fn boundary<Tz: TimeZone>(
         Some((naive, None))
     }
 }
+/// A wall-clock time in `tz` as an instant. In a DST gap it is the hour
+/// after; in a repeated hour, the first of the two.
+pub fn resolve<Tz: TimeZone>(tz: &Tz, t: NaiveDateTime) -> Option<DateTime<Utc>> {
+    tz.from_local_datetime(&t)
+        .earliest()
+        .or_else(|| tz.from_local_datetime(&(t + Duration::hours(1))).earliest())
+        .map(|t| t.with_timezone(&Utc))
+}
+/// An event's start and end as instants. Times Graph stores in UTC (or with
+/// an offset) are used as they are, so a repeated hour at a DST change never
+/// moves them; only all-day events and times in an unknown named zone are
+/// read as wall-clock time in `tz`. The end is never before the start.
+pub fn instants<Tz: TimeZone>(tz: &Tz, v: &Value) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let (start_local, start_at) = boundary(tz, v, "start")?;
+    let start = match start_at {
+        Some(t) => t,
+        None => resolve(tz, start_local)?,
+    };
+    let end = match boundary(tz, v, "end") {
+        Some((_, Some(t))) => t,
+        Some((local, None)) => resolve(tz, local).unwrap_or(start),
+        None => start,
+    };
+    Some((start, end.max(start)))
+}
 pub fn event_in<Tz: TimeZone>(tz: &Tz, v: Value) -> Option<Event> {
     let (start, start_at) = boundary(tz, &v, "start")?;
     // Compare absolute instants when both are known: across a DST fall-back the
@@ -93,6 +320,7 @@ pub fn event_in<Tz: TimeZone>(tz: &Tz, v: Value) -> Option<Event> {
         location: val(&v, "/location/displayName"),
         start,
         end,
+        calendar: val(&v, "/calendarId"),
         raw: v,
     })
 }
@@ -149,7 +377,7 @@ pub fn month_in<Tz: TimeZone>(
         day.events
             .sort_by(|a, b| a.start.cmp(&b.start).then(a.subject.cmp(&b.subject)));
     }
-    Ok(Month { anchor, days })
+    Ok(Month { anchor, days, calendars: vec![] })
 }
 /// "09:00 – 10:30", or how a multi-day event looks on one of its days.
 pub fn time_label(e: &Event, day: NaiveDate) -> String {
@@ -184,6 +412,8 @@ pub struct Bar {
     /// False when the event carries on before or after this piece.
     pub starts: bool,
     pub ends: bool,
+    /// The calendar holding the event, for its colour.
+    pub calendar: String,
 }
 /// The last local day an event occupies; its end instant is exclusive.
 fn last_day(e: &Event) -> NaiveDate {
@@ -252,7 +482,7 @@ pub fn layout(month: &Month) -> (Vec<Bar>, Vec<usize>) {
             } else {
                 title.to_string()
             };
-            bars.push(Bar { id: e.id.clone(), text, week, col, span, lane, starts, ends });
+            bars.push(Bar { id: e.id.clone(), text, week, col, span, lane, starts, ends, calendar: e.calendar.clone() });
         }
     }
     (bars, more)

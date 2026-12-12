@@ -4,8 +4,9 @@ export struct Row { title: string, subtitle: string, meta: string, unread: bool,
 export struct Nav { name: string, icon-index: int }
 export struct Field { label: string, value: string, secret: bool, choices:[string] }
 export struct CalDay { label: string, in-month: bool, today: bool, selected: bool, more: int }
-export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool }
-export struct Agenda { time: string, title: string, place: string }
+export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
+export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
+export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool }
 export struct Attachment { name: string, size: string, risky: bool }
 
 global Colors {
@@ -78,6 +79,8 @@ export component Desktop inherits Window {
     callback attach-files(); callback remove-file(int);
     in property <[string]> tools;
     in property <string> status;
+    // The latest event reminder; shown over everything until dismissed.
+    in-out property <string> reminder;
     in property <string> sync-state: "Local";
     in property <bool> busy;
     in property <string> theme-mode;
@@ -95,6 +98,8 @@ export component Desktop inherits Window {
     in property <[CalDay]> cal-days; in property <[CalBar]> cal-bars; in property <string> cal-picked;
     in property <string> agenda-title; in property <[Agenda]> agenda;
     in property <int> agenda-picked: -1;
+    in property <[CalSource]> cal-sources; in property <string> cal-detail; in property <bool> cal-invite;
+    callback toggle-calendar(string);
     in property <int> sync-minutes: 1;
     callback pick-day(int); callback pick-event(int); callback pick-bar(string, int); callback sync-every(int);
     callback update(bool);
@@ -254,6 +259,7 @@ export component Desktop inherits Window {
                                 bh := TouchArea { mouse-cursor: pointer;
                                     clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((self.mouse-x + (b.starts ? 4px : 0px)) / grid.cw)); }
                                     double-clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((self.mouse-x + (b.starts ? 4px : 0px)) / grid.cw)); root.cmd("Edit"); } }
+                                if b.tinted && b.starts: Rectangle { x:0px; width:3px; background:b.tint; }
                                 Text { x:5px; width:parent.width - 8px; text:b.text; font-size:10.5px; color:Colors.chip-ink; vertical-alignment:center; overflow:elide; }
                             }
                         }
@@ -276,7 +282,7 @@ export component Desktop inherits Window {
                                 for e[i] in root.agenda: Rectangle { height:62px; border-radius:6px;
                                     background: i == root.agenda-picked ? Colors.paper : eh.has-hover ? Colors.hover : transparent;
                                     border-width: i == root.agenda-picked ? 1px : 0; border-color: Colors.accent;
-                                    Rectangle { x:8px; y:10px; width:3px; height:parent.height - 20px; border-radius:1.5px; background:Colors.accent; }
+                                    Rectangle { x:8px; y:10px; width:3px; height:parent.height - 20px; border-radius:1.5px; background:e.tinted ? e.tint : Colors.accent; }
                                     VerticalLayout { padding-left:20px; padding-right:8px; padding-top:8px; padding-bottom:8px; spacing:2px;
                                         Label { text:e.title; font-weight:600; }
                                         Label { text:e.time; font-size:11px; color:Colors.body; }
@@ -286,6 +292,32 @@ export component Desktop inherits Window {
                                     accessible-action-default => { root.pick-event(i); }
                                     eh := TouchArea { mouse-cursor:pointer; clicked => { root.pick-event(i); } double-clicked => { root.pick-event(i); root.cmd("Edit"); } }
                                 }
+                                // The picked event: organizer, responses, reminder, and RSVP for invitations.
+                                if root.cal-detail != "": Rectangle { border-radius:6px; background:Colors.paper; border-width:1px; border-color:Colors.edge;
+                                    VerticalLayout { padding:10px; spacing:8px;
+                                        Text { text:root.cal-detail; color:Colors.body; font-size:12px; wrap:word-wrap; }
+                                        if root.cal-invite: HorizontalLayout { alignment:start; spacing:6px;
+                                            Action { text:"Accept"; primary:true; trigger=>{root.cmd("Accept");} }
+                                            Action { text:"Tentative"; trigger=>{root.cmd("Tentative");} }
+                                            Action { text:"Decline"; trigger=>{root.cmd("Decline");} }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if root.cal-sources.length > 0: VerticalLayout { padding:8px; padding-top:4px; spacing:2px;
+                            Rectangle { height:1px; background:Colors.edge; }
+                            Label { text:"Calendars"; font-size:12px; font-weight:600; color:Colors.muted; height:26px; }
+                            for c in root.cal-sources: Rectangle { height:28px; border-radius:6px; background: sh.has-hover ? Colors.hover : transparent;
+                                HorizontalLayout { padding-left:6px; spacing:8px;
+                                    Rectangle { y:7px; width:14px; height:14px; border-radius:3px; border-width:1.5px;
+                                        border-color: c.tinted ? c.tint : Colors.accent;
+                                        background: c.shown ? (c.tinted ? c.tint : Colors.accent) : transparent; }
+                                    Label { text:c.name; color: c.shown ? Colors.ink : Colors.muted; }
+                                }
+                                accessible-role:checkbox; accessible-checkable:true; accessible-checked:c.shown; accessible-label:c.name;
+                                accessible-action-default => { root.toggle-calendar(c.id); }
+                                sh := TouchArea { mouse-cursor:pointer; clicked => { root.toggle-calendar(c.id); } }
                             }
                         }
                     }
@@ -402,6 +434,15 @@ export component Desktop inherits Window {
                 if root.status!="": Label{text:root.status;color:Colors.muted;wrap:word-wrap;}
                 HorizontalLayout{alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:action;primary:i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel"){root.submit(action);}}}}
             }
+        }
+    }
+
+    if root.reminder!="": Rectangle {
+        width:min(440px,parent.width - 32px);height:64px;x:parent.width - self.width - 16px;y:parent.height - self.height - 16px;
+        background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
+        HorizontalLayout{padding:12px;spacing:10px;
+            Label{text:root.reminder;color:Colors.body;wrap:word-wrap;vertical-alignment:center;horizontal-stretch:1;}
+            Action{text:"Dismiss";trigger=>{root.reminder="";}}
         }
     }
 

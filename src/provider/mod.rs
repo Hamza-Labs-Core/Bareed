@@ -175,6 +175,8 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 }
                 "list-organizer" => g.list_organizer(io, &data),
                 "organizer" => io.emit(&g.organizer(&data)?),
+                "rsvp" => io.emit(&g.respond(&data)?),
+                "meeting" => io.emit(&g.meeting(&val(&data, "/message"))?),
                 "connect" => {
                     config["folders"] = json!(g.folders()?);
                     io.emit(&json!({"account":config}))
@@ -196,6 +198,9 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             }
             if op == "attachments" {
                 return Err("IMAP messages arrive with their attachments.".into());
+            }
+            if op == "rsvp" || op == "meeting" {
+                return Err("Answering meeting invitations needs a Microsoft account.".into());
             }
             if matches!(op.as_str(), "list-organizer" | "organizer") {
                 return Err("Calendar, contacts and tasks sync with Microsoft accounts only.".into());

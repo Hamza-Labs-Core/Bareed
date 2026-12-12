@@ -5,6 +5,7 @@ mod install_paths;
 mod jobs;
 mod provider;
 mod reader;
+mod reminders;
 mod rich;
 mod rules;
 mod store;
@@ -36,7 +37,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda, Attachment} from "src/ui/desktop.slint"; }
+slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda, CalSource, Attachment} from "src/ui/desktop.slint"; }
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -142,8 +143,8 @@ struct WorkQueues {
 impl WorkQueues {
     fn submit(&self, work: Work, network_account: bool) -> bool {
         let network = match work.request["op"].as_str() {
-            Some("account" | "autoconfig" | "sync" | "refresh-organizer") => true,
-            Some("send" | "folder" | "item" | "remove-item" | "download-attachments") => network_account,
+            Some("account" | "autoconfig" | "sync" | "refresh-organizer" | "check-invitation") => true,
+            Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => network_account,
             _ => false,
         };
         (if network { &self.provider } else { &self.local })
@@ -198,13 +199,29 @@ fn workers(
             let work = { rx.lock().unwrap().recv() };
             let Ok(work) = work else { break };
             let op = store::val(&work.request, "/op");
-            let result =
-                jobs::execute(&store, &work.account, work.request).map_err(|e| e.to_string());
+            let checked_message = store::val(&work.request, "/body/message");
+            let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
+            let result = jobs::execute(&store, &work.account, work.request);
             // The job is done with the picked files.
             drop(work._files);
+            // Which calendars failed a calendar refresh (none when it worked).
+            let failing: Option<Vec<String>> = match &result {
+                _ if !calendar_refresh => None,
+                Ok(_) => Some(vec![]),
+                Err(e) => e.downcast_ref::<jobs::CalendarsFailed>().map(|f| f.ids.clone()),
+            };
+            let result = result.map_err(|e| e.to_string());
             let (account, view, form) = (work.account, work.view, work.form);
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 with_state(|w| {
+                    if op == "check-invitation" {
+                        // Quiet either way; a failed check is tried again next time
+                        // the message is opened.
+                        if result.is_err() {
+                            w.invitation_checks.remove(&checked_message);
+                        }
+                        return;
+                    }
                     if matches!(op.as_str(), "send" | "draft") {
                         w.writes_pending = w.writes_pending.saturating_sub(1);
                         // The shown copy of this draft is stale from now on, even
@@ -226,9 +243,13 @@ fn workers(
                             announce(&ui, w, &account, &v["newMail"]);
                         }
                     }
+                    let fresh_failure = failing.as_ref().is_none_or(|ids| {
+                        WARNED.with(|warned| new_calendar_failures(&mut warned.borrow_mut(), &account, ids))
+                    });
                     if view == u64::MAX {
                         if let Err(message) = result {
-                            if w.current().id == account && ui.get_form().is_empty() {
+                            // A calendar that keeps failing warns once; Refresh shows it again.
+                            if fresh_failure && w.current().id == account && ui.get_form().is_empty() {
                                 ui.set_status(message.into());
                             }
                         }
@@ -272,6 +293,12 @@ fn workers(
                                 "account" => "Account connected.".into(),
                                 "remove-account" => "Account removed from this computer.".into(),
                                 "run" => format!("{} messages matched.", v["matched"]),
+                                "rsvp" => match v["response"].as_str() {
+                                    Some("decline") => "Meeting declined.".into(),
+                                    Some("tentativelyAccept") => "Answered tentatively.".into(),
+                                    _ => "Meeting accepted.".into(),
+                                },
+                                "calendar-visibility" => String::new(),
                                 _ => "Saved.".into(),
                             };
                             ui.set_status(
@@ -293,10 +320,85 @@ fn announce(ui: &Desktop, w: &Workspace, account: &str, fresh: &Value) {
     }
     let mailbox = w.accounts.iter().find(|a| a.id == account).map(|a| a.email.clone()).unwrap_or_default();
     let (title, text) = new_mail_text(fresh, &mailbox);
-    #[cfg(windows)]
-    tray::notify(&title, &text);
-    #[cfg(unix)]
-    unix::notify(&title, &text);
+    // The shell call can wait on Explorer; never on the UI thread.
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        tray::notify(&title, &text);
+        #[cfg(unix)]
+        unix::notify(&title, &text);
+    });
+}
+
+/// How long the reminder thread waits for the window to confirm it showed a reminder.
+const REMINDER_ACK: Duration = Duration::from_secs(5);
+/// Shows a reminder in the window's reminder banner, which stays visible over
+/// open editors and dialogs, and returns only once the UI thread has set it
+/// (or false when the window is gone or did not answer within `wait`).
+/// Call from a background thread: it waits for the UI thread.
+fn show_reminder(ui: &slint::Weak<Desktop>, line: String, wait: Duration) -> bool {
+    let (shown, ack) = mpsc::sync_channel(1);
+    if ui
+        .upgrade_in_event_loop(move |ui| {
+            ui.set_reminder(line.into());
+            let _ = shown.send(());
+        })
+        .is_err()
+    {
+        return false;
+    }
+    ack.recv_timeout(wait).is_ok()
+}
+
+/// Timer ticks (2 s each) between background calendar refreshes at least:
+/// a calendar refresh reads every calendar, so it runs with the mail sync but
+/// no more than every five minutes.
+const CALENDAR_TICKS: u32 = 150;
+/// The background work due at timer tick `clock`: every mailbox's mail sync
+/// on the user's interval (`every` ticks, 0 for Refresh only), and each
+/// Outlook mailbox's calendars as soon as Bareed first sees the mailbox (at
+/// startup or when it is connected) and then with the mail sync, so
+/// reminders follow meetings made, moved or cancelled elsewhere. Each is its
+/// own job: a failing calendar never holds up mail. `accounts` are
+/// (id, provider); `last_calendar` holds each mailbox's last calendar refresh
+/// tick, so one mailbox's refresh never delays another's.
+fn background_work(
+    accounts: &[(String, String)],
+    clock: u32,
+    every: u32,
+    last_calendar: &mut std::collections::HashMap<String, u32>,
+) -> Vec<(String, Value)> {
+    let mail = every > 0 && clock % every == 0;
+    last_calendar.retain(|id, _| accounts.iter().any(|(a, _)| a == id));
+    let mut work = vec![];
+    if mail {
+        work.extend(accounts.iter().map(|(id, _)| (id.clone(), json!({"op":"sync"}))));
+    }
+    for (id, _) in accounts.iter().filter(|(_, provider)| provider == "outlook") {
+        let due = match last_calendar.get(id) {
+            None => true,
+            Some(&last) => mail && clock.wrapping_sub(last) >= CALENDAR_TICKS,
+        };
+        if due {
+            last_calendar.insert(id.clone(), clock);
+            work.push((id.clone(), json!({"op":"refresh-organizer","kind":"calendar"})));
+        }
+    }
+    work
+}
+
+/// Remembers which calendars of each mailbox failed their last background
+/// refresh and says whether `failing` names one not reported yet, so a
+/// calendar that stays unreachable warns once, not on every refresh. A
+/// calendar that recovers is forgotten and warns again if it fails later.
+fn new_calendar_failures(
+    warned: &mut std::collections::HashMap<String, std::collections::HashSet<String>>,
+    account: &str,
+    failing: &[String],
+) -> bool {
+    let known = warned.entry(account.to_owned()).or_default();
+    let fresh = failing.iter().any(|id| !known.contains(id));
+    *known = failing.iter().cloned().collect();
+    fresh
 }
 
 /// One message names its sender and subject; several are summed up.
@@ -359,6 +461,7 @@ fn start() -> Result<()> {
     let (local, rx) = mpsc::sync_channel::<Work>(16);
     let (provider, provider_rx) = mpsc::sync_channel::<Work>(16);
     let send = WorkQueues { local, provider };
+    QUEUES.with(|q| *q.borrow_mut() = Some(send.clone()));
     let (theme_tx, theme_rx) = mpsc::channel::<String>();
     ui.set_status("Opening mailbox...".into());
     let weak = ui.as_weak();
@@ -422,6 +525,20 @@ fn start() -> Result<()> {
                         }
                     }
                 });
+                let reminder_ui = ui.as_weak();
+                let clock = reminders::spawn(store.clone(), move |title, text| {
+                    // Runs on the reminder thread, which may wait: the system
+                    // call can wait on Explorer or the notification service.
+                    #[cfg(windows)]
+                    let notified = tray::notify(title, text);
+                    #[cfg(unix)]
+                    let notified = unix::notify(title, text);
+                    // The window shows it too, even over an open editor; with no
+                    // tray icon or notification service that is the reminder.
+                    let shown = show_reminder(&reminder_ui, format!("{title} · {text}"), REMINDER_ACK);
+                    notified || shown
+                });
+                CLOCK.with(|c| *c.borrow_mut() = Some(clock));
                 workers(store.clone(), provider_rx, ui.as_weak(), 2);
                 workers(store.clone(), rx, ui.as_weak(), 2);
                 let reader = reader::Reader::new(store.clone(), ui.as_weak());
@@ -631,6 +748,20 @@ fn start() -> Result<()> {
             }
         }
     });
+    ui.on_toggle_calendar({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |id| {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_form().is_empty() {
+                    with_state(|w| {
+                        let result = w.toggle_calendar(&id, &ui);
+                        dispatch(&send, w, &ui, result);
+                    })
+                }
+            }
+        }
+    });
     let search_timer = Rc::new(Timer::default());
     ui.on_search_now({
         let weak = ui.as_weak();
@@ -656,7 +787,8 @@ fn start() -> Result<()> {
     let version = Cell::new(u64::MAX);
     let updates = Timer::default();
     let tick = Cell::new(0u32);
-    let scheduled = RefCell::new(std::collections::VecDeque::<String>::new());
+    let scheduled = RefCell::new(std::collections::VecDeque::<(String, Value)>::new());
+    let last_calendar = RefCell::new(std::collections::HashMap::new());
     updates.start(TimerMode::Repeated, Duration::from_secs(2), {
         let weak = ui.as_weak();
         let send = send.clone();
@@ -675,16 +807,18 @@ fn start() -> Result<()> {
                         let mut queue = scheduled.borrow_mut();
                         // The timer ticks every 2 s; 0 minutes means sync only on Refresh.
                         let every = ui.get_sync_minutes().max(0) as u32 * 30;
-                        if every > 0 && clock % every == 0 && queue.is_empty() {
-                            queue.extend(w.accounts.iter().map(|a| a.id.clone()));
+                        if queue.is_empty() {
+                            let accounts: Vec<(String, String)> =
+                                w.accounts.iter().map(|a| (a.id.clone(), a.provider.clone())).collect();
+                            queue.extend(background_work(&accounts, clock, every, &mut last_calendar.borrow_mut()));
                         }
-                        while let Some(account) = queue.front() {
+                        while let Some((account, request)) = queue.front() {
                             if !send.submit(
                                 Work {
                                     account: account.clone(),
                                     view: u64::MAX,
                                     form: u64::MAX,
-                                    request: json!({"op":"sync"}),
+                                    request: request.clone(),
                                     _files: vec![],
                                 },
                                 true,
@@ -726,7 +860,9 @@ fn start() -> Result<()> {
             match tray::Tray::install(&ui) {
                 Ok(icon) => *slot.borrow_mut() = Some(icon),
                 Err(_) if attempts.get() < 50 => return,
-                Err(error) => ui.set_status(format!("Tray unavailable: {error}").into()),
+                Err(error) => {
+                    ui.set_status(format!("Tray unavailable: {error}").into())
+                }
             }
             if let Some(timer) = timer.upgrade() {
                 timer.stop();
@@ -736,11 +872,30 @@ fn start() -> Result<()> {
     };
     #[cfg(unix)]
     let _platform = unix::install(&ui);
-    ui.run()?;
+    let ran = ui.run();
+    // Stop the reminder clock before the window and tray go away.
+    if let Some(clock) = CLOCK.with(|c| c.borrow_mut().take()) {
+        clock.stop();
+    }
+    ran?;
     Ok(())
 }
+/// Queues background work for a mailbox: it reports only failures, and
+/// only while that mailbox is shown. False when the queue is full or Bareed
+/// is still starting.
+pub(crate) fn background(account: &str, request: Value) -> bool {
+    QUEUES.with(|q| {
+        q.borrow().as_ref().is_some_and(|q| {
+            q.submit(Work { account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, _files: vec![] }, true)
+        })
+    })
+}
 thread_local! {
+    static QUEUES: RefCell<Option<WorkQueues>> = const { RefCell::new(None) };
+    /// Calendars whose background refresh failure was already reported, by mailbox.
+    static WARNED: RefCell<std::collections::HashMap<String, std::collections::HashSet<String>>> = RefCell::new(Default::default());
     static DB:RefCell<Option<Arc<store::Store>>>=const{RefCell::new(None)};
+    static CLOCK: RefCell<Option<reminders::Running>> = const { RefCell::new(None) };
 }
 fn main() {
     if env::args().nth(1).as_deref() == Some("--provider") {

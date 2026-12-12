@@ -16,6 +16,10 @@ const INLINE_LIMIT: u64 = 3 << 20;
 const JSON_ALLOWANCE: u64 = 64 << 10;
 /// Upload session chunks must be multiples of 320 KiB.
 const UPLOAD_CHUNK: usize = 320 * 1024 * 12;
+/// Fields Bareed keeps for each calendar and each event.
+const CALENDAR_FIELDS: &str = "id,name,color,hexColor,isDefaultCalendar,canEdit";
+const EVENT_FIELDS: &str = "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees,\
+responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn";
 /// Like Python's quote(id, safe=""): everything but unreserved characters.
 const ID: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 pub fn quote(id: &str) -> String {
@@ -600,16 +604,7 @@ impl Graph {
         let kind = val(data, "/kind");
         let (start, end) = (val(data, "/start"), val(data, "/end"));
         let (path, query): (String, Vec<(&str, &str)>) = match kind.as_str() {
-            // calendarView expands recurring series into the occurrences a month grid shows.
-            "calendar" => (
-                "/me/calendarView".into(),
-                vec![
-                    ("$select", "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId"),
-                    ("startDateTime", &start),
-                    ("endDateTime", &end),
-                    ("$top", "200"),
-                ],
-            ),
+            "calendar" => return self.list_calendars(io, &start, &end),
             "people" => (self.item_path("people")?, vec![("$select", "id,displayName,companyName,emailAddresses")]),
             "tasks" => (self.item_path("tasks")?, vec![("$select", "id,title,status,dueDateTime")]),
             _ => return Err("Unknown collection.".into()),
@@ -617,14 +612,108 @@ impl Graph {
         self.pages(&path, &query, |item| io.emit(&json!({"item":item})))?;
         io.emit(&json!({"ok":true}))
     }
+    /// Lists the user's calendars, then each one's events in the window.
+    /// calendarView expands recurring series into the occurrences a month
+    /// grid shows. Every event is stamped with its calendar's ID, name and
+    /// colour, so edits go back to the calendar that holds it.
+    ///
+    /// Each calendar is read on its own: one that fails (no access, gone,
+    /// a passing outage) is reported with `calendarFailed` and the rest still
+    /// refresh. `calendarDone` marks a calendar read in full, the only kind
+    /// whose missing events may be pruned.
+    fn list_calendars(&self, io: &mut Io, start: &str, end: &str) -> Result<()> {
+        let mut calendars = vec![];
+        self.pages("/me/calendars", &[("$select", CALENDAR_FIELDS)], |c| {
+            calendars.push(c);
+            Ok(())
+        })?;
+        if calendars.iter().any(|c| val(c, "/id").is_empty()) {
+            return Err("Microsoft returned a calendar without an ID.".into());
+        }
+        io.emit(&json!({"calendars":calendars}))?;
+        for c in &calendars {
+            let id = val(c, "/id");
+            let color = crate::calendar::color(&val(c, "/color"), &val(c, "/hexColor")).map(crate::calendar::hex);
+            let query = [("$select", EVENT_FIELDS), ("startDateTime", start), ("endDateTime", end), ("$top", "200")];
+            // Only a failed request is this calendar's problem; a broken
+            // pipe to the desktop process ends the whole job.
+            let mut written = Ok(());
+            let read = self.pages(&format!("/me/calendars/{}/calendarView", quote(&id)), &query, |mut item| {
+                item["calendarId"] = json!(id);
+                item["calendarName"] = c["name"].clone();
+                item["calendarColor"] = json!(color.clone().unwrap_or_default());
+                written = io.emit(&json!({"item":item}));
+                written.as_ref().map(|_| ()).map_err(|e| e.to_string().into())
+            });
+            written?;
+            match read {
+                Ok(()) => io.emit(&json!({"calendarDone":id}))?,
+                Err(e) => io.emit(&json!({"calendarFailed":id,"name":c["name"],"reason":e.to_string()}))?,
+            }
+        }
+        io.emit(&json!({"ok":true}))
+    }
+    /// Answers a meeting invitation: accept, tentativelyAccept or decline,
+    /// with an optional comment, telling the organizer only if asked to. An
+    /// invitation message is answered through the event it carries.
+    pub fn respond(&self, data: &Value) -> Result<Value> {
+        let response = val(data, "/response");
+        if !matches!(response.as_str(), "accept" | "tentativelyAccept" | "decline") {
+            return Err("Unknown meeting response.".into());
+        }
+        let mut event = val(data, "/event");
+        if event.is_empty() {
+            let message = val(data, "/message");
+            if message.is_empty() {
+                return Err("Select a meeting first.".into());
+            }
+            // Checked again here: only a meeting request is answered.
+            let meeting = self.meeting(&message)?;
+            if meeting["invitation"] != true {
+                return Err("This message has no meeting Bareed can answer.".into());
+            }
+            event = val(&meeting, "/event");
+        }
+        let mut body = json!({"sendResponse":data["sendResponse"] != false});
+        let comment = val(data, "/comment");
+        if !comment.trim().is_empty() {
+            body["comment"] = json!(comment);
+        }
+        self.req("POST", &format!("/me/events/{}/{response}", quote(&event)), &[], Some(&body))?;
+        Ok(json!({"ok":true,"event":event}))
+    }
+    /// Whether a message is a meeting request the user can answer, as
+    /// Microsoft types it: an eventMessageRequest (meetingMessageType
+    /// meetingRequest) that carries its event. Returns `invitation` and the
+    /// event's ID.
+    pub fn meeting(&self, message: &str) -> Result<Value> {
+        let m = self.req(
+            "GET",
+            &format!("/me/messages/{}", quote(message)),
+            &[("$expand", "microsoft.graph.eventMessage/event($select=id)")],
+            None,
+        )?;
+        Ok(json!({"invitation":is_meeting_request(&m),"event":val(&m, "/event/id")}))
+    }
     pub fn organizer(&self, data: &Value) -> Result<Value> {
         let kind = val(data, "/kind");
-        let mut path = if kind == "calendar" {
+        let mut calendar = val(data, "/calendar");
+        let id = val(data, "/id");
+        // A new event with no calendar named goes to the default calendar,
+        // named by ID so Bareed knows which calendar holds it. If Microsoft
+        // won't say, it is still created there and the next refresh tags it.
+        if kind == "calendar" && calendar.is_empty() && id.is_empty() && data["remove"] != true {
+            if let Ok(c) = self.req("GET", "/me/calendar", &[("$select", "id")], None) {
+                calendar = val(&c, "/id");
+            }
+        }
+        let mut path = if kind == "calendar" && !calendar.is_empty() {
+            format!("/me/calendars/{}/events", quote(&calendar))
+        } else if kind == "calendar" {
             "/me/calendar/events".to_owned()
         } else {
             self.item_path(&kind)?
         };
-        let id = val(data, "/id");
         if !id.is_empty() {
             path = format!("{path}/{}", quote(&id));
         }
@@ -641,8 +730,23 @@ impl Graph {
             body["id"] = json!(id);
             return Ok(body);
         }
+        let mut result = result;
+        if kind == "calendar" && id.is_empty() && !calendar.is_empty() {
+            if let Some(o) = result.as_object_mut() {
+                o.insert("calendarId".into(), json!(calendar));
+            }
+        }
         Ok(result)
     }
+}
+/// A message Microsoft typed as a meeting request, carrying its event.
+pub fn is_meeting_request(m: &Value) -> bool {
+    let request = val(m, "/@odata.type").ends_with("eventMessageRequest") || m["meetingMessageType"] == "meetingRequest";
+    let other = matches!(
+        val(m, "/meetingMessageType").as_str(),
+        "meetingCancelled" | "meetingAccepted" | "meetingTenativelyAccepted" | "meetingTentativelyAccepted" | "meetingDeclined"
+    );
+    request && !other && !val(m, "/event/id").is_empty()
 }
 /// Streams each folder's delta to the desktop process. An expired delta
 /// cursor restarts that folder in full so deletions are never missed.

@@ -12,6 +12,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    sync::{Condvar, Mutex},
+    time::Duration,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -45,11 +47,82 @@ pub fn uid() -> String {
 /// A save started from a copy of a draft that has been saved again since.
 pub const STALE_DRAFT: &str =
     "This draft was saved again after you opened it. Close it and open the draft again to see the latest version.";
+/// A change counter threads can wait on. The store bumps `calendar` on every
+/// change to events, calendar lists or calendar visibility, so the reminder
+/// clock wakes at once for those and sleeps through mail traffic.
+#[derive(Default)]
+pub struct Signal {
+    /// (changes so far, closed)
+    state: Mutex<(u64, bool)>,
+    cv: Condvar,
+}
+impl Signal {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, bool)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn bump(&self) {
+        let mut s = self.lock();
+        s.0 = s.0.wrapping_add(1);
+        self.cv.notify_all();
+    }
+    /// Wakes every waiter for good; used when Bareed shuts down.
+    pub fn close(&self) {
+        self.lock().1 = true;
+        self.cv.notify_all();
+    }
+    pub fn current(&self) -> u64 {
+        self.lock().0
+    }
+    pub fn closed(&self) -> bool {
+        self.lock().1
+    }
+    /// Waits until the count moves past `seen`, the signal closes or `timeout`
+    /// passes. Returns the count and whether the signal is closed.
+    pub fn wait(&self, seen: u64, timeout: Duration) -> (u64, bool) {
+        let guard = self.lock();
+        let (guard, _) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |s| s.0 == seen && !s.1)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+}
+thread_local! {
+    /// The store (by address) whose calendar signals this thread is holding
+    /// back, and whether any were held. See `Store::calendar_batch`.
+    static BATCH: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+}
+/// Calendar changes made on this thread are signalled once, on `flush` or
+/// when the batch ends, instead of once per event.
+pub struct CalendarBatch<'a>(&'a Store);
+impl CalendarBatch<'_> {
+    /// Signals the changes held so far, if any.
+    pub fn flush(&self) {
+        let held = BATCH.with(|b| match b.get() {
+            Some((store, held)) if store == self.0.address() => {
+                b.set(Some((store, false)));
+                held
+            }
+            _ => false,
+        });
+        if held {
+            self.0.calendar.bump();
+        }
+    }
+}
+impl Drop for CalendarBatch<'_> {
+    fn drop(&mut self) {
+        self.flush();
+        BATCH.with(|b| b.set(None));
+    }
+}
 pub struct Store {
     db: TransactionDB,
     cipher: Fernet,
     pub root: PathBuf,
     pub revision: AtomicU64,
+    /// Bumped on calendar changes only; see `Signal`.
+    pub calendar: Signal,
     search_key: [u8; 32],
 }
 type Tx<'a> = Transaction<'a, TransactionDB>;
@@ -132,6 +205,7 @@ impl Store {
             cipher,
             root: root.to_owned(),
             revision: AtomicU64::new(0),
+            calendar: Signal::default(),
             search_key,
         };
         // Retire only the built-in account. Keep any user-created drafts and
@@ -439,8 +513,8 @@ impl Store {
         let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
         tx.delete(&k)?;
         for family in [
-            "brief", "cursor", "dirty", "label", "list", "organizer-version", "pending", "record",
-            "remote", "search", "sequence",
+            "brief", "calendars", "cursor", "dirty", "label", "list", "organizer-version", "pending", "record",
+            "reminded", "remote", "search", "sequence",
         ] {
             for row in self.rows(key(&[family, account])) {
                 tx.delete(row?.0)?;
@@ -453,6 +527,7 @@ impl Store {
             }
         }
         self.commit(tx)?;
+        self.calendar.bump();
         // A mailbox removed before Bareed ever adopted its old sign-in.
         #[cfg(windows)]
         let _ = self.forget_msal_account(&config);
@@ -522,7 +597,37 @@ impl Store {
         } else {
             tx.delete(k)?;
         }
-        self.commit(tx)
+        self.commit(tx)?;
+        self.changed(kind);
+        Ok(())
+    }
+    fn changed(&self, kind: &str) {
+        if kind == "calendar" {
+            self.calendar_changed();
+        }
+    }
+    fn address(&self) -> usize {
+        self as *const Self as usize
+    }
+    /// Wakes the reminder clock, unless this thread is batching changes.
+    fn calendar_changed(&self) {
+        let held = BATCH.with(|b| match b.get() {
+            Some((store, _)) if store == self.address() => {
+                b.set(Some((store, true)));
+                true
+            }
+            _ => false,
+        });
+        if !held {
+            self.calendar.bump();
+        }
+    }
+    /// Starts holding back calendar change signals made on this thread, for
+    /// a provider refresh that writes many events. Other threads (the user's
+    /// edits, visibility changes) still signal at once.
+    pub fn calendar_batch(&self) -> CalendarBatch<'_> {
+        BATCH.with(|b| b.set(Some((self.address(), false))));
+        CalendarBatch(self)
     }
     pub fn prune_organizer(
         &self,
@@ -540,6 +645,19 @@ impl Store {
             }
         }
         Ok(())
+    }
+    /// Keeps what Microsoft said about a message's meeting on the message,
+    /// so the answer buttons need asking once. A later sync keeps it too.
+    pub fn note_meeting(&self, account: &str, id: &str, meeting: &Value) -> Result<()> {
+        let tx = self.db.transaction();
+        let k = Self::record_key(account, "Mail", id);
+        let mut msg = self.unpack(&tx.get_for_update(&k, true)?.ok_or("This item is no longer available.")?)?;
+        if msg["meeting"] == *meeting {
+            return Ok(());
+        }
+        msg["meeting"] = meeting.clone();
+        tx.put(k, self.pack(&msg))?;
+        self.commit(tx)
     }
     pub fn record(&self, account: &str, kind: &str, id: &str) -> Result<Value> {
         self.unpack(
@@ -705,8 +823,94 @@ impl Store {
         Ok(out)
     }
     pub fn month(&self,account:&str,date:chrono::NaiveDate,query:&str,cancelled:&dyn Fn()->bool)->Result<crate::calendar::Month>{
-        let events=self.rows(key(&["record",account,"calendar"])).take_while(|_|!cancelled()).map(|row| self.unpack(&row?.1));
-        crate::calendar::month(date,query,events)
+        // Events in calendars switched off in the calendar list stay out of the grid.
+        let hidden=self.hidden_calendars(account)?;
+        let events=self.rows(key(&["record",account,"calendar"])).take_while(|_|!cancelled()).map(|row| self.unpack(&row?.1))
+            .filter(|v| v.as_ref().map_or(true, |v| !hidden.contains(&val(v,"/calendarId"))));
+        let mut month=crate::calendar::month(date,query,events)?;
+        month.calendars=self.calendars(account)?.iter().map(|c| crate::calendar::Source::from(c,&hidden)).collect();
+        Ok(month)
+    }
+    /// Every stored event of one account (or of the local calendar).
+    pub fn events(&self, account: &str) -> Result<Vec<Value>> {
+        self.rows(key(&["record", account, "calendar"])).map(|row| self.unpack(&row?.1)).collect()
+    }
+    /// The account's calendars as the provider last listed them.
+    pub fn calendars(&self, account: &str) -> Result<Vec<Value>> {
+        Ok(match self.db.get(key(&["calendars", account, "list"]))? {
+            Some(data) => self.unpack(&data)?.as_array().cloned().unwrap_or_default(),
+            None => vec![],
+        })
+    }
+    pub fn set_calendars(&self, account: &str, list: &Value) -> Result<()> {
+        if !list.is_array() {
+            return Err("Microsoft returned an incomplete calendar list.".into());
+        }
+        let tx = self.db.transaction();
+        let k = key(&["calendars", account, "list"]);
+        if let Some(old) = tx.get_for_update(&k, true)? {
+            if self.unpack(&old)? == *list {
+                return Ok(());
+            }
+        }
+        tx.put(k, self.pack(list))?;
+        self.commit(tx)?;
+        self.calendar_changed();
+        Ok(())
+    }
+    pub fn hidden_calendars(&self, account: &str) -> Result<std::collections::HashSet<String>> {
+        Ok(match self.db.get(key(&["calendars", account, "hidden"]))? {
+            Some(data) => serde_json::from_slice::<Vec<String>>(&data)?.into_iter().collect(),
+            None => Default::default(),
+        })
+    }
+    /// Switches one calendar on or off in the calendar view.
+    pub fn show_calendar(&self, account: &str, id: &str, shown: bool) -> Result<()> {
+        let tx = self.db.transaction();
+        let k = key(&["calendars", account, "hidden"]);
+        let mut hidden: BTreeSet<String> = match tx.get_for_update(&k, true)? {
+            Some(data) => serde_json::from_slice(&data)?,
+            None => BTreeSet::new(),
+        };
+        if shown {
+            hidden.remove(id);
+        } else {
+            hidden.insert(id.to_owned());
+        }
+        tx.put(k, serde_json::to_vec(&hidden)?)?;
+        self.commit(tx)?;
+        self.calendar.bump();
+        Ok(())
+    }
+    /// Reminders already shown for one account, kept across restarts.
+    pub fn reminded(&self, account: &str) -> Result<std::collections::HashSet<String>> {
+        let prefix = key(&["reminded", account]);
+        let mut out = std::collections::HashSet::new();
+        for row in self.rows(prefix.clone()) {
+            let (k, _) = row?;
+            let rest = &k[prefix.len()..];
+            if rest.len() >= 4 {
+                out.insert(String::from_utf8_lossy(&rest[4..]).into_owned());
+            }
+        }
+        Ok(out)
+    }
+    /// Records a reminder as shown. Not a user change: the revision stays, so
+    /// the views do not redraw for it.
+    pub fn mark_reminded(&self, account: &str, reminder: &str, end: DateTime<Utc>) -> Result<()> {
+        self.db.put(key(&["reminded", account, reminder]), end.timestamp().to_be_bytes())?;
+        Ok(())
+    }
+    /// Forgets shown reminders of events that ended before `before`.
+    pub fn forget_reminded(&self, before: DateTime<Utc>) -> Result<()> {
+        for row in self.rows(key(&["reminded"])) {
+            let (k, v) = row?;
+            let end = i64::from_be_bytes(v.as_ref().try_into().unwrap_or([0; 8]));
+            if end < before.timestamp() {
+                self.db.delete(k)?;
+            }
+        }
+        Ok(())
     }
     pub fn sync_minutes(&self)->Result<i32>{
         Ok(match self.db.get(key(&["settings","sync-minutes"]))?.as_deref() {
@@ -926,6 +1130,7 @@ impl Store {
         }
         tx.put(k, self.pack(&item))?;
         self.commit(tx)?;
+        self.changed(kind);
         Ok(item)
     }
     pub fn remove(&self, account: &str, kind: &str, id: &str) -> Result<()> {
@@ -939,7 +1144,9 @@ impl Store {
             return Err("Submission is in progress".into());
         }
         tx.delete(k)?;
-        self.commit(tx)
+        self.commit(tx)?;
+        self.changed(kind);
+        Ok(())
     }
     #[cfg(test)]
     pub fn ingest(&self, account: &str, id: &str, msg: Value, rules: &[Value]) -> Result<()> {
