@@ -4,6 +4,11 @@ on:
     branches: [main]
     paths: ['website/**', 'wrangler.jsonc', '.github/workflows/website.yml']
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -14,14 +19,18 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || inputs.ref == 'main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Check public assets
         run: |
-          python3 packaging/verify_feed.py
+          cargo xtask verify-feed
           test -s website/index.html
           for image in inbox inbox-light rules search reading calendar settings account-setup; do
             test -s "website/$image.png"

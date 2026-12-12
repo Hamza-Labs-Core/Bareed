@@ -155,7 +155,6 @@ fixtures written in Rust, so `cargo test` needs nothing else installed.
    scripts and the Python tests. The installer and CI stop shipping Python.
 5. README, a review, and a release.
 
-Release tooling (`packaging/build_setup.py`, `sign_feed.py` and
-`verify_feed.py`) only runs on the maintainer's machine and in CI, not in the
-app. It moves to a Rust `xtask` afterwards, so the repository needs no Python
-at all.
+Release tooling is the Rust `xtask` crate (`cargo xtask`), run by the Release
+workflow on every `v*` tag. The repository has no Python or shell scripts.
+See packaging/RELEASING.md.

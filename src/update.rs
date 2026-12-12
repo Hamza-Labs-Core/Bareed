@@ -13,7 +13,9 @@ use std::{
     time::Duration,
 };
 
-const FEED: &str = "https://bareed.hamzalabs.dev/update.json";
+/// Signed in CI with packaging/release.pub's key. Bareed 0.5.2 and earlier read
+/// update.json instead, which stays at the 0.5.3 bridge release.
+const FEED: &str = "https://bareed.hamzalabs.dev/release.json";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 #[cfg(all(windows, target_arch = "x86_64"))]
 const TARGET: &str = "windows-x64";
@@ -95,7 +97,7 @@ fn check() -> Result<Option<Update>> {
     }
     verify(
         &data,
-        &VerifyingKey::from_bytes(&bytes(include_str!("../packaging/update.pub").trim())?)?,
+        &VerifyingKey::from_bytes(&bytes(include_str!("../packaging/release.pub").trim())?)?,
         CURRENT,
     )
 }

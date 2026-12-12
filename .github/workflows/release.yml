@@ -1,0 +1,66 @@
+name: Release
+# Push a tag like v0.5.3 whose version matches Cargo.toml on main. This builds
+# and tests every platform, publishes the GitHub release, signs the update
+# feed, points the website at the new downloads and deploys it.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+concurrency:
+  group: bareed-release
+  cancel-in-progress: false
+jobs:
+  build:
+    uses: ./.github/workflows/desktop.yml
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check the tag is on main and matches Cargo.toml
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" HEAD
+          test "$(git show "$GITHUB_SHA:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)" = "${GITHUB_REF_NAME#v}"
+          test "$(cargo xtask version)" = "${GITHUB_REF_NAME#v}"
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/release
+          merge-multiple: true
+      - run: cargo xtask sums dist/release
+      - name: Sign the update feed
+        env:
+          BAREED_RELEASE_KEY: ${{ secrets.BAREED_RELEASE_KEY }}
+        run: cargo xtask sign dist/release
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="packaging/notes/$GITHUB_REF_NAME.md"
+          if [ -f "$notes" ]; then set -- --notes-file "$notes"; else set -- --generate-notes; fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Bareed ${GITHUB_REF_NAME#v}" "$@" dist/release/*
+      - name: Point the website at the release
+        run: |
+          cargo xtask site
+          cargo xtask verify-feed
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add website/release.json website/index.html
+          git commit -m "Publish the $GITHUB_REF_NAME setup downloads and signed update feed"
+          git push origin HEAD:main
+
+  website:
+    needs: publish
+    uses: ./.github/workflows/website.yml
+    with:
+      ref: main
+    secrets: inherit

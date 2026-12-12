@@ -1,9 +1,20 @@
-# Publishing Bareed Setup
+# Publishing Bareed
 
-1. Bump the version in Cargo.toml, Cargo.lock and packaging/Info.plist. Increase CFBundleVersion. Build the desktop executable first with `cargo build --release --locked`.
-2. On Windows use a Visual Studio x64 developer prompt with libclang, Python 3.12, cryptography and pywin32. Run `python packaging/build_setup.py windows-x64 --test` then `cargo test --release --locked -- --include-ignored`. The app itself is all Rust; Python is only used by these release scripts. The ignored native window test needs an unlocked, interactive desktop. The installer feature takes its embedded archive from BAREED_PAYLOAD, which the packaging script sets.
-3. On macOS and Ubuntu the Desktop workflow builds the native app, runs local tests and packages setup. To reproduce it use `bash packaging/package.sh PLATFORM`, `python packaging/build_setup.py PLATFORM --test` and `bash packaging/test-setup.sh PLATFORM` on the matching host. PLATFORM is macos-arm64 or linux-x64. Build from a clean checkout.
-4. Collect the five BareedSetup files from the same source revision into a release directory. Include both Unix tarballs for manual installation and both extensionless Unix executables for self-update, plus the Windows EXE. Test them in an isolated user profile. Generate SHA256SUMS.txt, tag the tested commit, and upload all six assets to the matching GitHub release. Verify the published files match the local ones before deploying the feed.
-5. On the original signing account run `python packaging/sign_feed.py RELEASE_DIRECTORY`. Set website/index.html links to the same version and run `python packaging/verify_feed.py` with OpenSSL 3. Commit website/update.json with the links. The website workflow verifies the signature and links before deploying through Cloudflare. Verify the public feed and Appearance update check after deployment.
+Releases run in GitHub Actions. Nothing is built or signed on a maintainer's machine.
 
-The public key is packaging/update.pub. The private key is protected by Windows DPAPI for the original signing account at %LOCALAPPDATA%\BareedRelease\update.dpapi. Keep the signing profile and its recovery material backed up securely. Do not commit or upload that file. The --init switch is only for a brand-new distribution. Rotating the key requires a transition release that existing clients can authenticate. Without access to the original key, already installed clients would need a manual update.
+1. Bump the version in Cargo.toml, Cargo.lock and packaging/Info.plist, and increase CFBundleVersion. Optionally add release notes as `packaging/notes/vX.Y.Z.md`; without them GitHub generates notes from the commits.
+2. Commit, push to main, then tag and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+3. The Release workflow (`.github/workflows/release.yml`) then:
+   - builds and tests Windows, macOS and Linux through the Desktop workflow: unit tests, a smoke start, packaging, the setup program and a test install into a throwaway home;
+   - checks the tag is on main and matches Cargo.toml;
+   - writes SHA256SUMS.txt and publishes the five setup files with it as the GitHub release;
+   - signs `website/release.json` with the `BAREED_RELEASE_KEY` secret, points `website/index.html` at the new downloads, commits both to main;
+   - deploys the website to Cloudflare.
+
+Every step is a `cargo xtask` command (`xtask/src/main.rs`); run `cargo xtask` to list them. They work the same locally, e.g. `cargo xtask setup windows-x64 --test` then `cargo xtask test-setup windows-x64`. On Windows build from a Visual Studio x64 developer prompt with libclang. The ignored native window test (`cargo test --release --locked -- --include-ignored`) needs an unlocked interactive desktop, so Windows CI skips it.
+
+## Update signing
+
+Bareed 0.5.3 and later read `https://bareed.hamzalabs.dev/release.json`, verified with `packaging/release.pub`. Its private key exists only as the `BAREED_RELEASE_KEY` repository secret; `cargo xtask keygen FILE` made it.
+
+Bareed 0.5.2 and earlier read `update.json`, verified with `packaging/update.pub`. That key is protected by Windows DPAPI for the original signing account at %LOCALAPPDATA%\BareedRelease\update.dpapi and never leaves that machine. `update.json` stays at the 0.5.3 bridge release, signed there with `cargo xtask sign-legacy DIR`, so old copies update to 0.5.3 and then follow `release.json`. Do not commit or upload update.dpapi.

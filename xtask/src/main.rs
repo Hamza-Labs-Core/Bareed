@@ -1,0 +1,548 @@
+//! Bareed's build, packaging and release tasks. Run with `cargo xtask <task>`.
+//!
+//! Every release step runs here so CI and a maintainer's machine do the same
+//! thing, with no Python or shell scripts.
+
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use flate2::{write::GzEncoder, Compression};
+use sha2::{Digest, Sha256};
+use std::{
+    env,
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+    thread,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const TARGETS: [&str; 3] = ["windows-x64", "macos-arm64", "linux-x64"];
+const MAX_SETUP: u64 = 100 * 1024 * 1024;
+const REPO: &str = "https://github.com/Hamza-Labs-Core/Bareed";
+/// Feed for Bareed 0.5.3 and later, signed in CI with packaging/release.pub's key.
+const FEED: &str = "website/release.json";
+/// Feed for Bareed 0.5.2 and earlier, signed on the maintainer's machine with
+/// packaging/update.pub's key. It stays at the last bridge release.
+const LEGACY_FEED: &str = "website/update.json";
+
+const USAGE: &str = "usage: cargo xtask <task>
+
+  package <target>        bundle the built app into dist/ (macOS .app, Linux folder)
+  setup <target> [--test] build dist/BareedSetup-<version>-<target>
+  test-setup <target>     install the setup program into a throwaway home, twice
+  smoke                   start target/release/bareed-desktop on an empty profile
+  sums <dir>              write <dir>/SHA256SUMS.txt
+  version                 print the version in Cargo.toml
+  site                    point website/index.html at this version's downloads
+  sign <dir>              sign website/release.json (key hex in BAREED_RELEASE_KEY)
+  sign-legacy <dir>       sign website/update.json with the local Windows key
+  verify-feed             check both feeds' signatures and the download links
+  keygen <secret-file>    make a release key; writes the secret, prints the public key
+
+targets: windows-x64, macos-arm64, linux-x64";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_owned();
+    if let Err(e) = env::set_current_dir(&root).map_err(Into::into).and_then(|_| run(&args)) {
+        eprintln!("xtask: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn run(args: &[&str]) -> Result {
+    match args {
+        ["package", t] => package(target(t)?),
+        ["setup", t] => setup(target(t)?, false),
+        ["setup", t, "--test"] => setup(target(t)?, true),
+        ["test-setup", t] => test_setup(target(t)?),
+        ["smoke"] => smoke(),
+        ["sums", dir] => sums(Path::new(dir)),
+        ["site"] => site(&version()?),
+        ["version"] => Ok(println!("{}", version()?)),
+        ["sign", dir] => {
+            let hex = Zeroizing::new(env::var("BAREED_RELEASE_KEY").map_err(|_| "Set BAREED_RELEASE_KEY")?);
+            let key = SigningKey::from_bytes(&*Zeroizing::new(unhex::<32>(hex.trim())?));
+            sign(&key, "packaging/release.pub", Path::new(dir), FEED)
+        }
+        #[cfg(windows)]
+        ["sign-legacy", dir] => {
+            let path = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?)
+                .join("BareedRelease/update.dpapi");
+            let seed = dpapi::unprotect(&fs::read(path)?)?;
+            let key = SigningKey::from_bytes(&seed.as_slice().try_into().map_err(|_| "Bad legacy key")?);
+            sign(&key, "packaging/update.pub", Path::new(dir), LEGACY_FEED)
+        }
+        ["verify-feed"] => verify_feed(),
+        ["keygen", secret] => keygen(Path::new(secret)),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn target(name: &str) -> Result<&'static str> {
+    TARGETS.into_iter().find(|t| *t == name).ok_or_else(|| format!("Unknown target {name}\n\n{USAGE}").into())
+}
+
+fn exe(target: &str) -> &'static str {
+    if target == "windows-x64" { ".exe" } else { "" }
+}
+
+/// The package version from the root Cargo.toml.
+fn version() -> Result<String> {
+    let text = fs::read_to_string("Cargo.toml")?;
+    let package = text.split("\n[").next().unwrap_or_default();
+    package
+        .lines()
+        .find_map(|l| l.strip_prefix("version = \"")?.strip_suffix('"').map(str::to_owned))
+        .filter(|v| is_version(v))
+        .ok_or_else(|| "No package version in Cargo.toml".into())
+}
+
+fn is_version(v: &str) -> bool {
+    let parts: Vec<&str> = v.split('.').collect();
+    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn cmd(program: impl AsRef<OsStr>, args: &[&str]) -> Command {
+    let mut c = Command::new(program);
+    c.args(args);
+    c
+}
+
+fn status(mut c: Command) -> Result {
+    let s = c.status().map_err(|e| format!("{c:?}: {e}"))?;
+    if !s.success() {
+        return Err(format!("{c:?} failed with {s}").into());
+    }
+    Ok(())
+}
+
+fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    fs::copy(from, to).map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
+    Ok(())
+}
+
+fn codesign(path: &Path) -> Result {
+    exec("codesign", &[&"--force", &"--sign", &"-", &path])?;
+    exec("codesign", &[&"--verify", &path])
+}
+
+/// Run a system tool with a mix of text and path arguments.
+fn exec(program: &str, args: &[&dyn AsRef<OsStr>]) -> Result {
+    let mut c = Command::new(program);
+    c.args(args.iter().map(|a| a.as_ref()));
+    status(c)
+}
+
+/// Bundle target/release/bareed-desktop the way each platform expects.
+fn package(target: &str) -> Result {
+    let version = version()?;
+    let name = format!("Bareed-{version}-{target}");
+    let dir = Path::new("dist").join(&name);
+    fs::create_dir_all(&dir)?;
+    let built = format!("target/release/bareed-desktop{}", exe(target));
+    let assets = match target {
+        "macos-arm64" => {
+            let contents = dir.join("Bareed.app/Contents");
+            let resources = contents.join("Resources");
+            fs::create_dir_all(&resources)?;
+            fs::create_dir_all(contents.join("MacOS"))?;
+            copy(&built, contents.join("MacOS/Bareed"))?;
+            copy("packaging/Info.plist", contents.join("Info.plist"))?;
+            let iconset = Path::new("dist/Bareed.iconset");
+            let _ = fs::remove_dir_all(iconset);
+            fs::create_dir_all(iconset)?;
+            for size in [16, 32, 128, 256, 512] {
+                let s = size.to_string();
+                let out = iconset.join(format!("icon_{size}x{size}.png"));
+                exec("sips", &[&"-z", &s, &s, &"website/logo.png", &"--out", &out])?;
+            }
+            exec("iconutil", &[&"-c", &"icns", &iconset, &"-o", &resources.join("Bareed.icns")])?;
+            fs::remove_dir_all(iconset)?;
+            resources
+        }
+        "linux-x64" => {
+            copy(&built, dir.join("Bareed"))?;
+            copy("website/logo.png", dir.join("logo.png"))?;
+            dir.clone()
+        }
+        _ => {
+            copy(&built, dir.join("Bareed.exe"))?;
+            dir.clone()
+        }
+    };
+    fs::write(assets.join(".bareed-version"), format!("{version}\n"))?;
+    copy("README.md", dir.join("README.md"))?;
+    if target == "macos-arm64" {
+        codesign(&dir.join("Bareed.app"))?;
+    }
+    if target != "windows-x64" {
+        let mut tar = tar::Builder::new(GzEncoder::new(
+            fs::File::create(Path::new("dist").join(format!("{name}.tar.gz")))?,
+            Compression::default(),
+        ));
+        tar.append_dir_all(&name, &dir)?;
+        tar.into_inner()?.finish()?;
+    }
+    println!("{}", dir.display());
+    Ok(())
+}
+
+/// Build the setup program with the packaged app embedded as its payload.
+fn setup(target: &str, test: bool) -> Result {
+    let version = version()?;
+    let dist = Path::new("dist");
+    let folder = dist.join(format!("Bareed-{version}-{target}"));
+    if target == "windows-x64" {
+        package(target)?;
+    }
+    let payload = dist.join(format!("{target}.tgz"));
+    {
+        let mut tar = tar::Builder::new(GzEncoder::new(fs::File::create(&payload)?, Compression::default()));
+        tar.follow_symlinks(false);
+        match target {
+            "windows-x64" => {
+                for name in ["Bareed.exe", ".bareed-version", "README.md"] {
+                    tar.append_path_with_name(folder.join(name), format!("app/{name}"))?;
+                }
+            }
+            "macos-arm64" => tar.append_dir_all("app", folder.join("Bareed.app"))?,
+            _ => tar.append_dir_all("app", &folder)?,
+        }
+        tar.into_inner()?.finish()?;
+    }
+    let payload = fs::canonicalize(&payload)?;
+    let flags = ["--release", "--locked", "--features", "installer", "--bin", "bareed-setup"];
+    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut build = cmd(&cargo, &["build"]);
+    build.args(flags).env("BAREED_PAYLOAD", &payload);
+    status(build)?;
+    let ext = exe(target);
+    let out = dist.join(format!("BareedSetup-{version}-{target}{ext}"));
+    copy(format!("target/release/bareed-setup{ext}"), &out)?;
+    if target == "macos-arm64" {
+        codesign(&out)?;
+    }
+    if target != "windows-x64" {
+        let bundle = dist.join(format!("BareedSetup-{version}-{target}.tar.gz"));
+        let mut tar = tar::Builder::new(GzEncoder::new(fs::File::create(&bundle)?, Compression::default()));
+        if target == "macos-arm64" {
+            let app = dist.join("Bareed Setup.app");
+            let _ = fs::remove_dir_all(&app);
+            fs::create_dir_all(app.join("Contents/MacOS"))?;
+            fs::create_dir_all(app.join("Contents/Resources"))?;
+            copy(&out, app.join("Contents/MacOS/BareedSetup"))?;
+            copy(folder.join("Bareed.app/Contents/Resources/Bareed.icns"), app.join("Contents/Resources/Bareed.icns"))?;
+            let info = fs::read_to_string("packaging/Info.plist")?
+                .replace("dev.hamzalabs.bareed", "dev.hamzalabs.bareed.setup")
+                .replace("<string>Bareed</string>", "<string>BareedSetup</string>");
+            fs::write(app.join("Contents/Info.plist"), info)?;
+            codesign(&app)?;
+            tar.append_dir_all("Bareed Setup.app", &app)?;
+        } else {
+            tar.append_path_with_name(&out, out.file_name().unwrap())?;
+        }
+        tar.into_inner()?.finish()?;
+    }
+    if test {
+        let mut t = cmd(&cargo, &["test"]);
+        t.args(flags).env("BAREED_PAYLOAD", &payload);
+        status(t)?;
+    }
+    println!("{}", out.display());
+    Ok(())
+}
+
+/// Install the setup program twice into a throwaway home, as a fresh install and an upgrade.
+fn test_setup(target: &str) -> Result {
+    let version = version()?;
+    let setup = fs::canonicalize(format!("dist/BareedSetup-{version}-{target}{}", exe(target)))?;
+    let home = tempfile::tempdir()?;
+    let h = home.path();
+    for _ in 0..2 {
+        let mut c = Command::new(&setup);
+        c.arg("--quiet");
+        if target == "windows-x64" {
+            // Both, so a test install never touches the real Start menu or app folder.
+            c.env("LOCALAPPDATA", h.join("Local")).env("APPDATA", h.join("Roaming"));
+        } else {
+            c.env("HOME", h).env("XDG_DATA_HOME", h.join(".local/share"));
+        }
+        status(c)?;
+    }
+    let (app, extra) = match target {
+        "windows-x64" => (
+            h.join("Local/Programs/Bareed/current/Bareed.exe"),
+            h.join("Roaming/Microsoft/Windows/Start Menu/Programs/Bareed.lnk"),
+        ),
+        "macos-arm64" => {
+            exec("codesign", &[&"--verify", &h.join("Applications/Bareed.app")])?;
+            (h.join("Applications/Bareed.app/Contents/MacOS/Bareed"), h.join("Applications/Bareed.app/Contents/Info.plist"))
+        }
+        _ => (
+            h.join(".local/opt/Bareed/current/Bareed"),
+            h.join(".local/share/applications/dev.hamzalabs.bareed.desktop"),
+        ),
+    };
+    for file in [&app, &extra] {
+        if fs::metadata(file).map(|m| m.len()).unwrap_or(0) == 0 {
+            return Err(format!("Setup did not install {}", file.display()).into());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(&app)?.permissions().mode() & 0o111 == 0 {
+            return Err(format!("{} is not executable", app.display()).into());
+        }
+    }
+    println!("setup installed {version} twice");
+    Ok(())
+}
+
+/// Start the built app on an empty profile and check it opens its mailbox and keeps running.
+fn smoke() -> Result {
+    let profile = tempfile::tempdir()?;
+    let app = format!("target/release/bareed-desktop{}", env::consts::EXE_SUFFIX);
+    let mut child = Command::new(&app).arg("--data-dir").arg(profile.path()).spawn()?;
+    let current = profile.path().join("mail.rocks/CURRENT");
+    let start = Instant::now();
+    let result = loop {
+        if let Some(s) = child.try_wait()? {
+            break Err(format!("Bareed exited early with {s}"));
+        }
+        if fs::metadata(&current).map(|m| m.len() > 0).unwrap_or(false) {
+            thread::sleep(Duration::from_secs(2));
+            break match child.try_wait()? {
+                Some(s) => Err(format!("Bareed exited after opening its mailbox with {s}")),
+                None => Ok(()),
+            };
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            break Err("Bareed did not open its mailbox within 60 seconds".into());
+        }
+        thread::sleep(Duration::from_millis(250));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    result?;
+    println!("smoke test passed");
+    Ok(())
+}
+
+fn sha256(path: &Path) -> Result<String> {
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hasher)?;
+    Ok(hex(&hasher.finalize()))
+}
+
+fn sums(dir: &Path) -> Result {
+    let mut names: Vec<String> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("BareedSetup-"))
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        return Err(format!("No setup files in {}", dir.display()).into());
+    }
+    let mut out = String::new();
+    for name in names {
+        out += &format!("{} *{name}\n", sha256(&dir.join(&name))?);
+    }
+    fs::write(dir.join("SHA256SUMS.txt"), &out)?;
+    print!("{out}");
+    Ok(())
+}
+
+fn download_url(version: &str, target: &str) -> String {
+    let file = if target == "windows-x64" { format!("BareedSetup-{version}-{target}.exe") } else { format!("BareedSetup-{version}-{target}.tar.gz") };
+    format!("{REPO}/releases/download/v{version}/{file}")
+}
+
+/// Rewrite the release links and version labels in website/index.html.
+fn site(version: &str) -> Result {
+    let path = "website/index.html";
+    let html = fs::read_to_string(path)?;
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html.as_str();
+    // Replace every "v<old>" release tag and "BareedSetup-<old>-" file name.
+    while let Some(i) = rest.find(|c| c == 'v' || c == 'B') {
+        out += &rest[..i];
+        rest = &rest[i..];
+        let (prefix, after) = if let Some(r) = rest.strip_prefix("BareedSetup-") { ("BareedSetup-", r) } else if let Some(r) = rest.strip_prefix('v') { ("v", r) } else { (&rest[..1], &rest[1..]) };
+        let len = after.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(after.len());
+        let candidate = after[..len].trim_end_matches('.');
+        let boundary = out.chars().last().map_or(true, |c| !c.is_ascii_alphanumeric());
+        if prefix != "B" && boundary && is_version(candidate) {
+            out += prefix;
+            out += version;
+            rest = &after[candidate.len()..];
+        } else {
+            out += prefix;
+            rest = after;
+        }
+    }
+    out += rest;
+    for t in TARGETS {
+        if !out.contains(&download_url(version, t)) {
+            return Err(format!("index.html has no download link for {t}").into());
+        }
+    }
+    fs::write(path, out)?;
+    println!("website points at {version}");
+    Ok(())
+}
+
+fn manifest(dir: &Path, version: &str) -> Result<String> {
+    let mut assets = serde_json::Map::new();
+    for t in TARGETS {
+        let file = dir.join(format!("BareedSetup-{version}-{t}{}", exe(t)));
+        let size = fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?.len();
+        if !(1..=MAX_SETUP).contains(&size) {
+            return Err(format!("Invalid size for {}", file.display()).into());
+        }
+        assets.insert(t.into(), serde_json::json!({"sha256": sha256(&file)?, "size": size}));
+    }
+    Ok(serde_json::json!({"version": version, "assets": assets}).to_string())
+}
+
+fn public_key(path: &str) -> Result<VerifyingKey> {
+    Ok(VerifyingKey::from_bytes(&unhex::<32>(fs::read_to_string(path)?.trim())?)?)
+}
+
+fn sign(key: &SigningKey, public: &str, dir: &Path, feed: &str) -> Result {
+    if key.verifying_key() != public_key(public)? {
+        return Err(format!("The signing key does not match {public}").into());
+    }
+    let body = manifest(dir, &version()?)?;
+    let signature = hex(&key.sign(body.as_bytes()).to_bytes());
+    fs::write(feed, serde_json::json!({"body": body, "signature": signature}).to_string() + "\n")?;
+    println!("signed {feed}");
+    Ok(())
+}
+
+/// Check a feed's signature and manifest; returns its version.
+fn check_feed(feed: &str, public: &str) -> Result<String> {
+    let envelope: serde_json::Value = serde_json::from_slice(&fs::read(feed)?)?;
+    let body = envelope["body"].as_str().ok_or_else(|| format!("{feed} has no body"))?;
+    let signature = Signature::from_bytes(&unhex::<64>(envelope["signature"].as_str().ok_or("No signature")?)?);
+    public_key(public)?
+        .verify_strict(body.as_bytes(), &signature)
+        .map_err(|_| format!("{feed} is not signed by {public}"))?;
+    let manifest: serde_json::Value = serde_json::from_str(body)?;
+    let version = manifest["version"].as_str().filter(|v| is_version(v)).ok_or("Unexpected release version")?;
+    for t in TARGETS {
+        let asset = &manifest["assets"][t];
+        let sha = asset["sha256"].as_str().unwrap_or_default();
+        let size = asset["size"].as_u64().unwrap_or(0);
+        if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) || !(1..=MAX_SETUP).contains(&size) {
+            return Err(format!("{feed}: invalid asset for {t}").into());
+        }
+    }
+    Ok(version.to_owned())
+}
+
+fn verify_feed() -> Result {
+    let legacy = check_feed(LEGACY_FEED, "packaging/update.pub")?;
+    let version = check_feed(FEED, "packaging/release.pub")?;
+    let html = fs::read_to_string("website/index.html")?;
+    for t in TARGETS {
+        if !html.contains(&download_url(&version, t)) {
+            return Err(format!("index.html has no {version} download link for {t}").into());
+        }
+    }
+    println!("feeds verified: release {version}, legacy {legacy}");
+    Ok(())
+}
+
+fn keygen(secret: &Path) -> Result {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *seed).map_err(|e| format!("No randomness: {e}"))?;
+    let key = SigningKey::from_bytes(&seed);
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(secret)?;
+    std::io::Write::write_all(&mut file, hex(&*seed).as_bytes())?;
+    println!("{}", hex(key.verifying_key().as_bytes()));
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex<const N: usize>(s: &str) -> Result<[u8; N]> {
+    if s.len() != 2 * N || !s.is_ascii() {
+        return Err("Malformed hex".into());
+    }
+    let mut out = [0; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)?;
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
+mod dpapi {
+    use std::ptr;
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB},
+    };
+    use zeroize::{Zeroize, Zeroizing};
+
+    pub fn unprotect(bytes: &[u8]) -> super::Result<Zeroizing<Vec<u8>>> {
+        let input = CRYPT_INTEGER_BLOB { cbData: bytes.len().try_into()?, pbData: bytes.as_ptr().cast_mut() };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        unsafe {
+            if CryptUnprotectData(&input, ptr::null_mut(), ptr::null(), ptr::null(), ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output) == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let buffer = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+            let copy = Zeroizing::new(buffer.to_vec());
+            buffer.zeroize();
+            LocalFree(output.pbData.cast());
+            Ok(copy)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_and_hex_round_trip() {
+        assert!(is_version("0.5.10"));
+        for bad in ["0.5", "0.5.x", "v0.5.1", "0..1", "1.2.3.4"] {
+            assert!(!is_version(bad), "{bad}");
+        }
+        let bytes = [0u8, 1, 0xab, 0xff];
+        assert_eq!(unhex::<4>(&hex(&bytes)).unwrap(), bytes);
+        assert!(unhex::<4>("00").is_err());
+    }
+
+    #[test]
+    fn signed_feed_verifies_and_tampering_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let public = dir.path().join("key.pub");
+        fs::write(&public, hex(key.verifying_key().as_bytes())).unwrap();
+        let v = "9.8.7";
+        for t in TARGETS {
+            fs::write(dir.path().join(format!("BareedSetup-{v}-{t}{}", exe(t))), t).unwrap();
+        }
+        let body = manifest(dir.path(), v).unwrap();
+        let feed = dir.path().join("feed.json");
+        let sig = hex(&key.sign(body.as_bytes()).to_bytes());
+        fs::write(&feed, serde_json::json!({"body": body, "signature": sig}).to_string()).unwrap();
+        let (f, p) = (feed.to_str().unwrap(), public.to_str().unwrap());
+        assert_eq!(check_feed(f, p).unwrap(), v);
+        fs::write(&feed, serde_json::json!({"body": body.replace("9.8.7", "9.8.8"), "signature": sig}).to_string()).unwrap();
+        assert!(check_feed(f, p).is_err());
+    }
+}

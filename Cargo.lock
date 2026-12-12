@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "bareed-desktop"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "ammonia",
  "base64 0.22.1",
@@ -6651,6 +6651,21 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
+
+[[package]]
+name = "xtask"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "flate2",
+ "getrandom 0.3.4",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
 
 [[package]]
 name = "yasna"

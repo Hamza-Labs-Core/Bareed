@@ -1,10 +1,13 @@
 [package]
 name = "bareed-desktop"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 rust-version = "1.92"
 publish = false
 default-run = "bareed-desktop"
+
+[workspace]
+members = ["xtask"]
 
 [features]
 installer = ["dep:tar", "dep:flate2"]
