@@ -715,7 +715,7 @@ fn graph_small_attachment_posts_must_be_created_with_an_id() {
 }
 
 #[test]
-fn graph_files_whose_request_would_be_too_large_use_an_upload_session() {
+fn graph_files_of_3_mb_or_more_use_an_upload_session_and_smaller_ones_one_post() {
     use base64::engine::general_purpose::STANDARD as B64;
     let base = Arc::new(Mutex::new(String::new()));
     let b2 = base.clone();
@@ -734,17 +734,17 @@ fn graph_files_whose_request_would_be_too_large_use_an_upload_session() {
     *base.lock().unwrap() = url.clone();
     let g = graph::Graph::new("live", &test_env(&url));
     let file = |name: &str, size: usize| json!({"name":name,"contentType":"application/pdf","contentBytes":B64.encode(vec![7u8; size])});
-    // 3,000,000 bytes is under 3 MiB, but 4,000,000 in base64: past what one
-    // request carries, so it goes up in a session. 2,500,000 bytes fits.
-    let draft = json!({"to":"a@x.test","subject":"Two","body":"b","attachments":[file("near.pdf", 3_000_000), file("fits.pdf", 2_500_000)]});
+    // As Microsoft documents: 3 MB or more goes up in a session; a 2.8 MB
+    // file (3.73 MB in base64) is still one POST, under the 4 MB limit.
+    let draft = json!({"to":"a@x.test","subject":"Two","body":"b","attachments":[file("big.pdf", 3 << 20), file("fits.pdf", 2_800_000)]});
     g.send(&draft).unwrap();
     let reqs = log.lock().unwrap().clone();
     let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
     assert_eq!(paths, ["/v1.0/me/messages", "/v1.0/me/messages/d/attachments/createUploadSession", "/upload/s",
         "/v1.0/me/messages/d/attachments", "/v1.0/me/messages/d/send"]);
-    assert!(reqs.iter().all(|r| r.body.len() <= 3_500_000), "no request passes the limit");
+    assert!(reqs.iter().all(|r| r.body.len() < 4 << 20), "no request passes Graph's 4 MB limit");
     let session: Value = serde_json::from_str(&reqs[1].body).unwrap();
-    assert_eq!(session["AttachmentItem"]["size"], 3_000_000);
+    assert_eq!(session["AttachmentItem"]["size"], 3 << 20);
 }
 
 #[test]

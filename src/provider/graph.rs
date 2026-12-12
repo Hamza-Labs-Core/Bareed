@@ -12,10 +12,6 @@ isRead,flag,categories,importance,hasAttachments,internetMessageId";
 /// travels in one Graph request (Graph refuses bodies over about 4 MB);
 /// larger ones go through a draft.
 const INLINE_LIMIT: u64 = 3 << 20;
-/// The largest request that adds one file to a server draft. Graph refuses
-/// bodies over about 4 MB; a file whose request would pass this goes up in
-/// an upload session instead, whatever its own size.
-const ATTACHMENT_REQUEST_LIMIT: u64 = 3_500_000;
 /// Room for the JSON around one downloaded file's base64.
 const JSON_ALLOWANCE: u64 = 64 << 10;
 /// Upload session chunks must be multiples of 320 KiB.
@@ -486,16 +482,15 @@ impl Graph {
             )))),
         }
     }
-    /// Adds one file to a server draft: a file whose request stays within
-    /// ATTACHMENT_REQUEST_LIMIT in one request, larger ones through an upload
-    /// session in chunks.
+    /// Adds one file to a server draft the way Microsoft documents it: a file
+    /// under 3 MB in one POST (its base64 request stays under Graph's 4 MB
+    /// limit), 3 MB or more through an upload session in chunks.
     fn upload(&self, message: &str, file: &Value) -> Result<()> {
         let name = val(file, "/name");
         let kind = crate::attachments::content_type_or(&val(file, "/contentType"), &name).to_owned();
         let b64 = file["contentBytes"].as_str().unwrap_or("");
-        // The request as sent: base64 needs no escaping in JSON.
         let shell = json!({"@odata.type":"#microsoft.graph.fileAttachment","name":name,"contentType":kind,"contentBytes":""});
-        if json_size(&shell) + b64.len() as u64 <= ATTACHMENT_REQUEST_LIMIT {
+        if crate::attachments::decoded_size(b64) < INLINE_LIMIT {
             let mut request = shell;
             request["contentBytes"] = json!(b64);
             let r = self.call("POST", &format!("{message}/attachments"), &[], Some(&request))??;

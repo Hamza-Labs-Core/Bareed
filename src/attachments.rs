@@ -446,16 +446,19 @@ pub fn sweep(base: &Path, age: std::time::Duration) {
     let names: Vec<_> = entries
         .flatten()
         .map(|e| e.file_name())
-        .filter(|n| is_opened_name(n))
         .take_while(|_| started.elapsed() < SWEEP_TIME)
+        .filter(|n| is_opened_name(n))
         .collect();
     if names.is_empty() {
         return;
     }
     let start = (uuid::Uuid::new_v4().as_u128() % names.len() as u128) as usize;
     let now = std::time::SystemTime::now();
+    // Deleting has its own time, and always removes at least one folder, so
+    // a slow listing never stops later sweeps from making progress.
+    let deleting = std::time::Instant::now();
     for k in 0..names.len().min(SWEEP_BATCH) {
-        if started.elapsed() >= SWEEP_TIME {
+        if k > 0 && deleting.elapsed() >= SWEEP_TIME {
             break;
         }
         let path = base.join(&names[(start + k) % names.len()]);
