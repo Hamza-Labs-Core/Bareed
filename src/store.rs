@@ -26,9 +26,8 @@ pub const SUBJECT_WINDOW_HOURS: i64 = 72;
 /// summaries (for senders and the expanded rows); its count and unread
 /// come from the conversation's counters, so they stay exact.
 const MEMBERS_READ: usize = 100;
-/// A grouped list row carries the IDs of at most this many of its
-/// messages in the folder, newest first: the ones its actions cover.
-const MEMBERS_TARGETED: usize = 10_000;
+/// Hops an alias chain may take before it is treated as broken.
+const ALIAS_HOPS: usize = 64;
 /// Attempts of a write that meets a lock held by another writer.
 const WRITE_ATTEMPTS: u32 = 6;
 /// Messages of one conversation the migration indexes in one transaction.
@@ -135,8 +134,8 @@ pub struct Entry {
     pub child: bool,
     /// Whether the message, or any of the conversation's newest, is flagged.
     pub flagged: bool,
-    /// A conversation's row: the IDs of its messages in the folder when it
-    /// was listed, newest first. Its actions cover these and no others.
+    /// A conversation's row: the IDs of all its messages in the folder when
+    /// it was listed, newest first. Its actions cover these and no others.
     pub members: Vec<String>,
 }
 #[derive(Clone, Debug)]
@@ -235,6 +234,9 @@ pub struct Store {
     /// Bumped on calendar changes only; see `Signal`.
     pub calendar: Signal,
     search_key: [u8; 32],
+    /// Index entries conversation merges have moved, for tests that bound it.
+    #[cfg(test)]
+    pub moved: AtomicU64,
 }
 type Tx<'a> = Transaction<'a, TransactionDB>;
 // Length-prefixed components keep arbitrary provider IDs and folder names distinct.
@@ -318,6 +320,8 @@ impl Store {
             revision: AtomicU64::new(0),
             calendar: Signal::default(),
             search_key,
+            #[cfg(test)]
+            moved: AtomicU64::new(0),
         };
         // Retire only the built-in account. Keep any user-created drafts and
         // organizer records in the encrypted profile, outside the account list.
@@ -743,7 +747,7 @@ impl Store {
         for family in [
             "brief", "calendars", "conv", "cursor", "dirty", "label", "list", "members", "msgid", "organizer-version",
             "pending", "record", "reminded", "remote", "search", "sequence", "thread", "topic",
-            "backfill", "convstat", "refby", "reindex",
+            "backfill", "convstat", "refby", "reindex", "alias",
         ] {
             for row in self.rows(key(&[family, account])) {
                 tx.delete(row?.0)?;
@@ -908,7 +912,7 @@ impl Store {
             })
             .collect()
     }
-    fn listing(&self, account: &str, id: &str, msg: &Value) -> (Vec<Vec<u8>>, Value) {
+    fn listing(&self, account: &str, id: &str, msg: &Value, group: &str) -> (Vec<Vec<u8>>, Value) {
         let folder = val(msg, "/folder");
         let date = val(msg, "/receivedDateTime");
         let stamp = DateTime::parse_from_rfc3339(&date)
@@ -945,34 +949,35 @@ impl Store {
         for t in self.tokens(&format!("{title} {sender} {address}")) {
             keys.push(key(&["search", account, &folder, &t, &sort, id]));
         }
-        keys.extend(self.thread_keys(account, id, msg));
+        keys.extend(self.thread_keys(account, id, msg, group));
         (keys, brief)
     }
     /// The conversation index entries of one message, each pointing at its
     /// summary: the folder's messages newest first, with the conversation
     /// tag in the key so a grouped list reads no records to group; one
     /// conversation's messages in one folder (`member_key`); and in every
-    /// folder.
-    fn thread_keys(&self, account: &str, id: &str, msg: &Value) -> Vec<Vec<u8>> {
+    /// folder, with the folder last so a merge finds the other entries.
+    /// `group` is the tag of the conversation the message groups under
+    /// (`group`), all of whose messages' entries carry it.
+    fn thread_keys(&self, account: &str, id: &str, msg: &Value, group: &str) -> Vec<Vec<u8>> {
         let folder = val(msg, "/folder");
         let sort = format!("{:016x}", !(received_micros(msg).max(0) as u64));
-        let tag = self.tag(&conversation_of(msg, id));
         vec![
-            key(&["thread", account, &folder, &sort, &tag, id]),
-            self.member_key(account, id, msg),
-            key(&["members", account, &tag, &sort, id]),
+            key(&["thread", account, &folder, &sort, group, id]),
+            self.member_key(account, id, msg, group),
+            key(&["members", account, group, &sort, id, &folder]),
         ]
     }
     /// A message's entry under its conversation in its folder. While it is
     /// there, the message is counted in that conversation's counters.
-    fn member_key(&self, account: &str, id: &str, msg: &Value) -> Vec<u8> {
+    fn member_key(&self, account: &str, id: &str, msg: &Value, group: &str) -> Vec<u8> {
         let sort = format!("{:016x}", !(received_micros(msg).max(0) as u64));
-        key(&["conv", account, &val(msg, "/folder"), &self.tag(&conversation_of(msg, id)), &sort, id])
+        key(&["conv", account, &val(msg, "/folder"), group, &sort, id])
     }
     /// Adds `by` to the message and, if unread, to the unread counter of its
     /// conversation in its folder, in the writer's transaction.
-    fn count(&self, tx: &Tx, account: &str, id: &str, msg: &Value, by: i64) -> Result<()> {
-        let k = key(&["convstat", account, &val(msg, "/folder"), &self.tag(&conversation_of(msg, id))]);
+    fn count(&self, tx: &Tx, account: &str, msg: &Value, group: &str, by: i64) -> Result<()> {
+        let k = key(&["convstat", account, &val(msg, "/folder"), group]);
         let (total, unread) = counts(tx.get_for_update(&k, true)?);
         let total = total.saturating_add_signed(by);
         let unread = if msg["isRead"] == true { unread } else { unread.saturating_add_signed(by) }.min(total);
@@ -985,6 +990,13 @@ impl Store {
         }
         Ok(())
     }
+    /// The conversation a stored message groups under, aliases followed.
+    #[cfg(test)]
+    pub fn grouped_as(&self, account: &str, id: &str) -> Result<String> {
+        let tx = self.tx();
+        let msg = self.unpack(&tx.get(Self::record_key(account, "Mail", id))?.ok_or("No such message")?)?;
+        self.root(&tx, account, &conversation_of(&msg, id))
+    }
     /// A conversation's messages and unread messages in one folder.
     #[cfg(test)]
     pub fn conversation_counts(&self, account: &str, folder: &str, tag: &str) -> Result<(u64, u64)> {
@@ -993,14 +1005,59 @@ impl Store {
     /// Takes a message out of the lists, search and conversation index, and
     /// off its conversation's counters if it was counted there.
     fn unlist(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<()> {
-        let counted = tx.get_for_update(self.member_key(account, id, msg), true)?.is_some();
-        for k in self.listing(account, id, msg).0 {
+        let group = self.group(tx, account, id, msg)?;
+        let counted = tx.get_for_update(self.member_key(account, id, msg, &group), true)?.is_some();
+        for k in self.listing(account, id, msg, &group).0 {
             tx.delete(k)?;
         }
         if counted {
-            self.count(tx, account, id, msg, -1)?;
+            self.count(tx, account, msg, &group, -1)?;
         }
         Ok(())
+    }
+    /// The tag of the conversation a message groups under: its own, or the
+    /// one that was merged with it (`root`).
+    fn group(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<String> {
+        Ok(self.tag(&self.root(tx, account, &conversation_of(msg, id))?))
+    }
+    /// The conversation that `conversation` groups under, following the
+    /// aliases merges left: a merge points the smaller conversation at the
+    /// larger one and moves only its index entries, so no message record is
+    /// written again. A chain walked is shortened to point at the end.
+    fn root(&self, tx: &Tx, account: &str, conversation: &str) -> Result<String> {
+        let mut current = conversation.to_owned();
+        let mut walked = vec![];
+        for _ in 0..ALIAS_HOPS {
+            let tag = self.tag(&current);
+            let Some(v) = tx.get(key(&["alias", account, &tag]))? else { break };
+            let next = val(&self.unpack(&v)?, "/conversation");
+            if next.is_empty() || next == current {
+                break;
+            }
+            walked.push(tag);
+            current = next;
+        }
+        if walked.len() > 1 {
+            let direct = self.pack(&json!({"conversation":current}));
+            for tag in &walked[..walked.len() - 1] {
+                tx.put(key(&["alias", account, tag]), &direct)?;
+            }
+        }
+        Ok(current)
+    }
+    /// The tag a conversation's messages are indexed under, given the tag a
+    /// list row carried before any merge since.
+    fn root_tag(&self, get: impl Fn(&[u8]) -> Result<Option<Vec<u8>>>, account: &str, tag: &str) -> Result<String> {
+        let mut tag = tag.to_owned();
+        for _ in 0..ALIAS_HOPS {
+            let Some(v) = get(&key(&["alias", account, &tag]))? else { break };
+            let next = val(&self.unpack(&v)?, "/conversation");
+            if next.is_empty() || self.tag(&next) == tag {
+                break;
+            }
+            tag = self.tag(&next);
+        }
+        Ok(tag)
     }
     /// The entries naming a message under each Message-ID its headers name,
     /// so a parent that arrives late finds its replies.
@@ -1078,6 +1135,8 @@ impl Store {
         let conversation = found
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| own.as_ref().map_or_else(|| format!("m:{id}"), |o| format!("h:{o}")));
+        // The conversation it was merged into, if it was.
+        let conversation = self.root(tx, account, &conversation)?;
         for k in self.refby_keys(account, id, msg) {
             tx.put(k, b"")?;
         }
@@ -1091,6 +1150,7 @@ impl Store {
     /// another conversation, because this message was not there yet, join
     /// `into` with the rest of their conversation.
     fn reconcile(&self, tx: &Tx, account: &str, id: &str, own: &str, into: &str) -> Result<()> {
+        let target = self.root(tx, account, into)?;
         let mut apart = BTreeSet::new();
         for k in self.tx_keys(tx, key(&["refby", account, &self.tag(own)]))? {
             let Some(r) = split_key(&k).get(3).map(|p| String::from_utf8_lossy(p).into_owned()) else {
@@ -1102,9 +1162,9 @@ impl Store {
             let Some(bytes) = tx.get(Self::record_key(account, "Mail", &r))? else {
                 continue;
             };
-            let theirs = conversation_of(&self.unpack(&bytes)?, &r);
+            let theirs = self.root(tx, account, &conversation_of(&self.unpack(&bytes)?, &r))?;
             // Microsoft's conversations are Microsoft's to keep.
-            if theirs != into && !theirs.starts_with("g:") {
+            if theirs != target && !theirs.starts_with("g:") {
                 apart.insert(theirs);
             }
         }
@@ -1113,47 +1173,77 @@ impl Store {
         }
         Ok(())
     }
-    /// Moves every message of conversation `from` into `into`, with the
-    /// Message-IDs and subjects that lead later replies to it, in the
-    /// caller's transaction. Records are locked in key order.
+    /// Joins conversations `from` and `into`, in the caller's transaction:
+    /// the one with fewer messages becomes an alias of the other, and its
+    /// index entries and counters move there. Message records keep the
+    /// conversation they were stored with, and everything that groups
+    /// resolves it through the aliases (`root`). As the smaller side always
+    /// moves, a message's entries move at most log2(n) times however its
+    /// conversation's mail arrives, so a chain arriving newest first costs
+    /// linear time, and no merge reads or writes a message's record.
     fn merge_conversation(&self, tx: &Tx, account: &str, from: &str, into: &str) -> Result<()> {
-        let mut ids: Vec<String> = self
-            .tx_keys(tx, key(&["members", account, &self.tag(from)]))?
-            .iter()
-            .filter_map(|k| split_key(k).get(4).map(|p| String::from_utf8_lossy(p).into_owned()))
-            .collect();
-        ids.sort();
-        ids.dedup();
-        let pointer = |k: Vec<u8>| -> Result<()> {
-            if let Some(v) = tx.get(&k)? {
-                let mut seen = self.unpack(&v)?;
-                if val(&seen, "/conversation") == from {
-                    seen["conversation"] = json!(into);
-                    tx.put(k, self.pack(&seen))?;
-                }
-            }
-            Ok(())
-        };
-        for m in ids {
-            let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", &m), true)? else {
+        let (a, b) = (self.root(tx, account, from)?, self.root(tx, account, into)?);
+        if a == b {
+            return Ok(());
+        }
+        let (ta, tb) = (self.tag(&a), self.tag(&b));
+        let (root, child, to) = if self.fewer_members(tx, account, &ta, &tb)? { (b, ta, tb) } else { (a, tb, ta) };
+        tx.put(key(&["alias", account, &child]), self.pack(&json!({"conversation":root})))?;
+        let mut folders = BTreeSet::new();
+        for k in self.tx_keys(tx, key(&["members", account, &child]))? {
+            let parts: Vec<String> = split_key(&k).iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+            let [_, _, _, sort, id, folder] = parts.as_slice() else {
                 continue;
             };
-            let old = self.unpack(&bytes)?;
-            if conversation_of(&old, &m) != from {
+            let summary = key(&["brief", account, id]);
+            for (old, new) in [
+                (key(&["members", account, &child, sort, id, folder]), key(&["members", account, &to, sort, id, folder])),
+                (key(&["conv", account, folder, &child, sort, id]), key(&["conv", account, folder, &to, sort, id])),
+                (key(&["thread", account, folder, sort, &child, id]), key(&["thread", account, folder, sort, &to, id])),
+            ] {
+                if tx.get_for_update(&old, true)?.is_some() {
+                    tx.delete(old)?;
+                    tx.put(new, &summary)?;
+                }
+            }
+            folders.insert(folder.clone());
+            #[cfg(test)]
+            self.moved.fetch_add(1, Ordering::Relaxed);
+        }
+        for folder in folders {
+            let gone = key(&["convstat", account, &folder, &child]);
+            let (total, unread) = counts(tx.get_for_update(&gone, true)?);
+            if total == 0 {
                 continue;
             }
-            let mut moved = old.clone();
-            moved["conversation"] = json!(into);
-            self.write_mail(tx, account, &m, Some(&old), &moved)?;
-            if let Some(own) = message_ids(&val(&old, "/internetMessageId")).into_iter().next() {
-                pointer(key(&["msgid", account, &self.tag(&own)]))?;
-            }
-            let (subject, _) = topic(&val(&old, "/subject"));
-            if !subject.is_empty() {
-                pointer(key(&["topic", account, &self.tag(&subject)]))?;
-            }
+            tx.delete(gone)?;
+            let k = key(&["convstat", account, &folder, &to]);
+            let (t, u) = counts(tx.get_for_update(&k, true)?);
+            let mut bytes = (t + total).to_be_bytes().to_vec();
+            bytes.extend((u + unread).to_be_bytes());
+            tx.put(k, bytes)?;
         }
         Ok(())
+    }
+    /// Whether conversation `a` has no more index entries than `b`, counting
+    /// both together so the cost is that of the smaller.
+    fn fewer_members(&self, tx: &Tx, account: &str, a: &str, b: &str) -> Result<bool> {
+        let entries = |tag: &str| {
+            let prefix = key(&["members", account, tag]);
+            let mut bounds = ReadOptions::default();
+            bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+            tx.iterator_opt(IteratorMode::Start, bounds)
+        };
+        let (mut x, mut y) = (entries(a), entries(b));
+        loop {
+            let more_a = x.next().transpose()?.is_some();
+            if !more_a {
+                return Ok(true);
+            }
+            if y.next().transpose()?.is_none() {
+                return Ok(false);
+            }
+        }
     }
     /// Notes a message's ID and subject, so later replies find its conversation.
     fn remember_conversation(
@@ -1355,7 +1445,8 @@ impl Store {
             let mut bounds = ReadOptions::default();
             bounds.set_iterate_range(rocksdb::PrefixRange(members.as_slice()));
             let (mut row, mut children, mut senders, mut ids) = (None::<Entry>, vec![], Vec::<String>::new(), vec![]);
-            for member in snapshot.iterator_opt(IteratorMode::Start, bounds).take(MEMBERS_TARGETED) {
+            // Every member's ID, so the row's actions cover all it counts.
+            for member in snapshot.iterator_opt(IteratorMode::Start, bounds) {
                 let (k, summary) = member?;
                 if let Some(id) = split_key(&k).get(5) {
                     ids.push(String::from_utf8_lossy(id).into_owned());
@@ -1419,6 +1510,7 @@ impl Store {
     /// The messages of one conversation in every folder, newest first, as
     /// the reading pane lists them: at most `THREAD_SHOWN`.
     pub fn thread(&self, account: &str, tag: &str) -> Result<Vec<Value>> {
+        let tag = &self.root_tag(|k| Ok(self.db.get(k)?), account, tag)?;
         let mut out = vec![];
         for row in self.rows(key(&["members", account, tag])).take(THREAD_SHOWN) {
             let (k, _) = row?;
@@ -1455,13 +1547,15 @@ impl Store {
         ids.dedup();
         self.retrying(|| {
             let tx = self.tx();
+            // The row's conversation may have been merged into another since.
+            let target = self.root_tag(|k| Ok(tx.get(k)?), account, tag)?;
             let mut covered = 0;
             for id in &ids {
                 let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
                     continue;
                 };
                 let old = self.unpack(&bytes)?;
-                if old["folder"] != folder || self.tag(&conversation_of(&old, id)) != tag {
+                if old["folder"] != folder || self.group(&tx, account, id, &old)? != target {
                     continue;
                 }
                 covered += 1;
@@ -1496,8 +1590,9 @@ impl Store {
         if let Some(old) = old {
             self.unlist(tx, account, id, old)?;
         }
-        let counted = tx.get_for_update(self.member_key(account, id, msg), true)?.is_some();
-        let (keys, brief) = self.listing(account, id, msg);
+        let group = self.group(tx, account, id, msg)?;
+        let counted = tx.get_for_update(self.member_key(account, id, msg, &group), true)?.is_some();
+        let (keys, brief) = self.listing(account, id, msg, &group);
         let encoded = self.pack(&brief);
         let summary_key = key(&["brief", account, id]);
         tx.put(&summary_key, encoded)?;
@@ -1505,7 +1600,7 @@ impl Store {
             tx.put(k, &summary_key)?;
         }
         if !counted {
-            self.count(tx, account, id, msg, 1)?;
+            self.count(tx, account, msg, &group, 1)?;
         }
         tx.put(Self::record_key(account, "Mail", id), self.pack(msg))?;
         Ok(())
@@ -1960,7 +2055,7 @@ impl Store {
     /// and messages stored without their conversation.
     #[cfg(test)]
     pub fn forget_conversation_index(&self) -> Result<()> {
-        for family in ["thread", "conv", "members", "msgid", "topic", "convstat", "refby"] {
+        for family in ["thread", "conv", "members", "msgid", "topic", "convstat", "refby", "alias"] {
             for row in self.rows(key(&[family])) {
                 self.db.delete(row?.0)?;
             }

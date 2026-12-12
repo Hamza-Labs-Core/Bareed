@@ -2198,7 +2198,7 @@ fn imap_replies_join_their_conversation_by_message_id_headers_in_any_order() {
     s.ingest("a", "5", imap_mail("Inbox", "Re: Budget", "2026-12-10T13:00:00Z", "Ann", "<e@x>", "<c@x>", "<a@x> <b@x> <c@x>"), &[]).unwrap();
     let rows = grouped(&s, "a", "Inbox", "");
     let summary: Vec<_> = rows.iter().map(|e| (e.id.as_str(), e.count, e.child)).collect();
-    let thread_of = |id: &str| s.record("a", "Mail", id).unwrap()["conversation"].clone();
+    let thread_of = |id: &str| json!(s.grouped_as("a", id).unwrap());
     assert_eq!(thread_of("1"), json!("h:a@x"));
     assert_eq!(thread_of("2"), json!("h:a@x"));
     assert_eq!(thread_of("5"), json!("h:a@x"));
@@ -2233,19 +2233,20 @@ fn imap_replies_join_their_conversation_by_message_id_headers_in_any_order() {
 fn a_late_parent_joins_its_replies_chains_and_the_migration_groups_the_same() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();
-    let thread_of = |id: &str| s.record("a", "Mail", id).unwrap()["conversation"].clone();
+    let thread_of = |id: &str| json!(s.grouped_as("a", id).unwrap());
     // D answers C, C answers B, B answers A; they arrive newest first, and
     // only A's arrival names the root of all four.
     s.ingest("a", "d", imap_mail("Inbox", "Re: Plan", "2026-12-10T12:00:00Z", "Di", "<d@x>", "<c@x>", ""), &[]).unwrap();
     s.ingest("a", "c", imap_mail("Inbox", "Re: Plan", "2026-12-10T11:00:00Z", "Cy", "<c@x>", "<b@x>", ""), &[]).unwrap();
     s.ingest("a", "b", imap_mail("Archive", "Re: Plan", "2026-12-10T10:00:00Z", "Bo", "<b@x>", "<a@x>", ""), &[]).unwrap();
-    assert_eq!((thread_of("d"), thread_of("c"), thread_of("b")), (json!("h:a@x"), json!("h:a@x"), json!("h:a@x")));
+    // One conversation, whichever of the merged ones it is known by.
+    assert_eq!((thread_of("d"), thread_of("c")), (thread_of("b"), thread_of("b")));
     s.ingest("a", "a", imap_mail("Inbox", "Plan", "2026-12-10T09:00:00Z", "Ann", "<a@x>", "", ""), &[]).unwrap();
     assert_eq!(rows_of(&s, "a", "Inbox"), vec![("Re: Plan".to_owned(), 3)]);
     assert_eq!(rows_of(&s, "a", "Archive"), vec![("Re: Plan".to_owned(), 1)]);
     // A reply that names a message of a merged conversation finds the merge.
     s.ingest("a", "e", imap_mail("Inbox", "Re: Plan", "2026-12-10T13:00:00Z", "Ed", "<e@x>", "<d@x>", ""), &[]).unwrap();
-    assert_eq!(thread_of("e"), json!("h:a@x"));
+    assert_eq!(thread_of("e"), thread_of("a"));
     // A reply without headers within the window joins by subject.
     s.ingest("a", "f", imap_mail("Inbox", "RE: plan", "2026-12-10T14:00:00Z", "Fay", "", "", ""), &[]).unwrap();
     assert_eq!(rows_of(&s, "a", "Inbox"), vec![("RE: plan".to_owned(), 5)]);
@@ -2271,7 +2272,7 @@ fn replies_without_headers_join_by_subject_only_within_the_window() {
     assert_eq!(store::message_ids("<A@x> <b@y>"), ["a@x", "b@y"]);
     let plain = |id: &str, subject: &str, at: &str| {
         s.ingest("a", id, imap_mail("Inbox", subject, at, "Ann", "", "", ""), &[]).unwrap();
-        s.record("a", "Mail", id).unwrap()["conversation"].as_str().unwrap().to_owned()
+        s.grouped_as("a", id).unwrap()
     };
     let lunch = plain("1", "Lunch plans", "2026-12-01T09:00:00Z");
     assert_eq!(plain("2", "Re: lunch PLANS", "2026-12-03T09:00:00Z"), lunch, "a reply two days later joins");
@@ -2568,4 +2569,124 @@ fn a_fifty_thousand_message_folder_groups_in_bounded_linear_time() {
     // Expanding a conversation reads only that conversation.
     let tag = s.conversations("a", "Inbox", 0, "", &|| false).unwrap()[0].conversation.clone();
     assert_eq!(s.conversations("a", "Inbox", 0, &tag, &|| false).unwrap().len(), store::PAGE + 1 + 5);
+}
+
+#[test]
+fn a_conversation_action_covers_every_message_of_a_row_past_ten_thousand() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("a", &json!({"id":"a","email":"a@example.test","provider":"fixture","folders":[]})).unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let n = 10_050;
+    let messages: Vec<(String, Value)> = (0..n)
+        .map(|i| {
+            let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+            let parent = if i == 0 { "" } else { "<h0@x>" };
+            let mut m = imap_mail("Inbox", if i == 0 { "Huge" } else { "Re: Huge" }, &at, "Ann", &format!("<h{i}@x>"), parent, parent);
+            m["isRead"] = json!(i % 2 == 0);
+            (format!("{i:06}"), m)
+        })
+        .collect();
+    s.ingest_many("a", messages).unwrap();
+    let row = grouped(&s, "a", "Inbox", "")[0].clone();
+    assert_eq!((row.count, row.members.len()), (n, n), "the row stands for every message it counts");
+    assert_eq!(row.members.last().map(String::as_str), Some("000000"), "the oldest too");
+    let moved = jobs::execute(&s, "a", json!({"op":"conversation","body":{"folder":"Inbox","conversation":row.conversation,
+        "messages":row.members,"action":{"type":"move","value":"Archive"}}})).unwrap();
+    assert_eq!(moved["messages"], n);
+    assert!(grouped(&s, "a", "Inbox", "").is_empty(), "no message is left behind");
+    assert_eq!(s.conversation_counts("a", "Inbox", &row.conversation).unwrap(), (0, 0));
+    assert_eq!(s.conversation_counts("a", "Archive", &row.conversation).unwrap(), (n as u64, n as u64 / 2));
+    assert_eq!(rows_of(&s, "a", "Archive"), vec![("Re: Huge".to_owned(), n)]);
+}
+
+#[test]
+fn a_long_chain_arriving_newest_first_merges_in_linear_time_without_rewriting_mail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("a", &json!({"id":"a","email":"a@example.test","provider":"fixture","folders":[]})).unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let n = 2_000usize;
+    // Each message names only its parent, and every parent arrives after its reply.
+    let t = Instant::now();
+    for i in (0..n).rev() {
+        let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+        let parent = if i == 0 { String::new() } else { format!("<r{}@x>", i - 1) };
+        let mut m = imap_mail("Inbox", if i == 0 { "Chain" } else { "Re: Chain" }, &at, "Ann", &format!("<r{i}@x>"), &parent, &parent);
+        m["isRead"] = json!(i % 4 == 0);
+        s.ingest("a", &format!("{i:05}"), m, &[]).unwrap();
+    }
+    let took = t.elapsed();
+    let moved = s.moved.load(std::sync::atomic::Ordering::Relaxed);
+    println!("{n} messages arriving newest first stored in {took:?}; index entries moved: {moved}");
+    // A merge moves the smaller side's index entries only: at most n·log2(n),
+    // where moving the whole conversation each time would be n²/2.
+    assert!(moved <= (n * 11) as u64, "{moved} entries moved");
+    assert!(took < std::time::Duration::from_secs(60), "{took:?}");
+    let rows = grouped(&s, "a", "Inbox", "");
+    assert_eq!(rows.len(), 1, "one conversation");
+    assert_eq!((rows[0].count, rows[0].members.len()), (n, n));
+    let unread = (n - n / 4) as u64;
+    assert_eq!(s.conversation_counts("a", "Inbox", &rows[0].conversation).unwrap(), (n as u64, unread));
+    assert_eq!(s.thread("a", &rows[0].conversation).unwrap().len(), store::THREAD_SHOWN);
+    let covered = jobs::execute(&s, "a", json!({"op":"conversation","body":{"folder":"Inbox","conversation":rows[0].conversation,
+        "messages":rows[0].members,"action":{"type":"mark read"}}})).unwrap();
+    assert_eq!(covered["messages"], n);
+    assert_eq!(s.conversation_counts("a", "Inbox", &rows[0].conversation).unwrap(), (n as u64, 0));
+    // Every other message first, then the rest oldest first: each arrival
+    // joins two conversations, and the smaller one's entries move.
+    s.save_config("b", &json!({"id":"b","email":"b@example.test","provider":"fixture","folders":[]})).unwrap();
+    s.moved.store(0, std::sync::atomic::Ordering::Relaxed);
+    let order = (0..n).rev().filter(|i| i % 2 == 1).chain((0..n).filter(|i| i % 2 == 0));
+    for i in order {
+        let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+        let parent = if i == 0 { String::new() } else { format!("<r{}@x>", i - 1) };
+        s.ingest("b", &format!("{i:05}"), imap_mail("Inbox", "Re: Chain", &at, "Bo", &format!("<r{i}@x>"), &parent, &parent), &[]).unwrap();
+    }
+    let moved = s.moved.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(moved > 0 && moved <= (n * 11) as u64, "{moved} entries moved");
+    let rows = grouped(&s, "b", "Inbox", "");
+    assert_eq!((rows.len(), rows[0].count, rows[0].members.len()), (1, n, n));
+    assert_eq!(s.conversation_counts("b", "Inbox", &rows[0].conversation).unwrap(), (n as u64, n as u64));
+}
+
+#[test]
+fn merged_conversations_list_and_act_through_their_aliases() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("a", &json!({"id":"a","email":"a@example.test","provider":"fixture","folders":[]})).unwrap();
+    // Two replies whose parent <b@x> is missing, and an unrelated-looking root.
+    s.ingest("a", "3", imap_mail("Inbox", "Re: Plan", "2026-12-10T03:00:00Z", "Cy", "<c@x>", "<b@x>", "<b@x>"), &[]).unwrap();
+    s.ingest("a", "4", imap_mail("Inbox", "Re: Plan", "2026-12-10T04:00:00Z", "Di", "<d@x>", "<c@x>", "<c@x>"), &[]).unwrap();
+    s.ingest("a", "1", imap_mail("Inbox", "Plan", "2026-12-10T01:00:00Z", "Ann", "<a@x>", "", ""), &[]).unwrap();
+    let before = grouped(&s, "a", "Inbox", "");
+    assert_eq!(before.len(), 2);
+    let root = before.iter().find(|e| e.title == "Plan").unwrap().clone();
+    assert_eq!(root.members, ["1"]);
+    // The missing parent arrives and joins the two.
+    s.ingest("a", "2", imap_mail("Inbox", "Re: Plan", "2026-12-10T02:00:00Z", "Bo", "<b@x>", "<a@x>", "<a@x>"), &[]).unwrap();
+    let after = grouped(&s, "a", "Inbox", "");
+    assert_eq!(after.len(), 1);
+    assert_eq!((after[0].count, after[0].members.clone()), (4, vec!["4".to_owned(), "3".into(), "2".into(), "1".into()]));
+    assert_eq!(s.conversation_counts("a", "Inbox", &after[0].conversation).unwrap(), (4, 4));
+    // No record was written again: the root keeps the conversation it was stored with.
+    assert_eq!(val(&s.record("a", "Mail", "1").unwrap(), "/conversation"), "h:a@x");
+    assert_ne!(root.conversation, after[0].conversation, "the smaller side became an alias");
+    // The reading pane and actions from the row listed before the merge still reach it.
+    let thread: Vec<_> = s.thread("a", &root.conversation).unwrap().iter().map(|m| val(m, "/id")).collect();
+    assert_eq!(thread, ["4", "3", "2", "1"]);
+    let covered = jobs::execute(&s, "a", json!({"op":"conversation","body":{"folder":"Inbox","conversation":root.conversation,
+        "messages":root.members,"action":{"type":"move","value":"Archive"}}})).unwrap();
+    assert_eq!(covered["messages"], 1, "only the message the row stood for");
+    assert_eq!(rows_of(&s, "a", "Archive"), vec![("Plan".to_owned(), 1)]);
+    assert_eq!(s.conversation_counts("a", "Inbox", &after[0].conversation).unwrap(), (3, 3));
+    // Later replies to any part of it join the same conversation, and moves keep the counters exact.
+    s.ingest("a", "5", imap_mail("Inbox", "Re: Plan", "2026-12-10T05:00:00Z", "Ed", "<e@x>", "<a@x>", "<a@x>"), &[]).unwrap();
+    assert_eq!(rows_of(&s, "a", "Inbox"), vec![("Re: Plan".to_owned(), 4)]);
+    s.mail_action("a", "5", json!({"type":"move","value":"Archive"})).unwrap();
+    assert_eq!(rows_of(&s, "a", "Archive"), vec![("Re: Plan".to_owned(), 2)]);
+    assert_eq!(s.conversation_counts("a", "Archive", &after[0].conversation).unwrap(), (2, 2));
+    // Removing the account leaves no alias behind.
+    s.remove_account("a").unwrap();
+    assert!(s.thread("a", &root.conversation).unwrap().is_empty());
 }
