@@ -68,7 +68,7 @@ fn build_tray(weak: slint::Weak<Desktop>) -> Result<TrayIcon> {
     let exit = MenuItem::new("Quit Bareed", true, None);
     menu.append_items(&[&open, &exit])?;
     let quit = exit.id().clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         let close = event.id == quit;
         let _ = weak.upgrade_in_event_loop(move |ui| {
             if close {
@@ -78,7 +78,7 @@ fn build_tray(weak: slint::Weak<Desktop>) -> Result<TrayIcon> {
                 ui.window().with_winit_window(|w| w.focus_window());
             }
         });
-    }));
+    })));
     Ok(TrayIconBuilder::new()
         .with_icon(icon)
         .with_tooltip("Bareed")
