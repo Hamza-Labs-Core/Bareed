@@ -561,7 +561,7 @@ impl Workspace {
             return Ok(());
         }
         ui.set_tools(strings(match (self.section.as_str(), has) {
-            ("Mail", true) => &["Reply", "Forward", "Archive", "Trash", "More"],
+            ("Mail", true) => &["Reply", "Reply all", "Forward", "Archive", "Trash", "More"],
             ("Mail", false) => &["Compose", "New folder"],
             ("Accounts", true) => &["Add account", "Remove account"],
             ("Accounts", false) => &["Add account"],
@@ -655,7 +655,8 @@ impl Workspace {
                 ui.set_tools(strings(&["New event"]));
                 self.refresh(ui)?;
             }
-            "Edit" | "Delete" | "Complete" | "Toggle" | "Archive" | "Trash" | "Reply" | "Forward" | "More"
+            "Edit" | "Delete" | "Complete" | "Toggle" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
+            | "More"
                 if id.is_empty() =>
             {
                 return Err("Select an item first.".into());
@@ -737,10 +738,10 @@ impl Workspace {
                 None,
                 &["Cancel", "Create"],
             ),
-            "Compose" | "Reply" | "Forward" if !self.connected() => {
+            "Compose" | "Reply" | "Reply all" | "Forward" if !self.connected() => {
                 return Err("Add an email account before writing messages.".into());
             }
-            "Compose" | "Reply" | "Forward" | "Edit"
+            "Compose" | "Reply" | "Reply all" | "Forward" | "Edit"
                 if action != "Edit" || self.section == "Drafts" =>
             {
                 if action == "Edit" && (v["delivery"].is_string() || v["scheduledAt"].is_string()) {
@@ -757,6 +758,10 @@ impl Workspace {
                 };
                 self.draft_base = match action {
                     "Reply" => json!({"replySource":id,"replyMethod":"reply"}),
+                    "Reply all" => {
+                        let (_, cc) = reply_all(&v, &self.current().email);
+                        json!({"replySource":id,"replyMethod":"replyAll","cc":cc})
+                    }
                     "Edit" => v.clone(),
                     "Forward" => {
                         if v["hasAttachments"] == true && v["attachmentsCached"] != true {
@@ -775,6 +780,11 @@ impl Workspace {
                             .and_then(Value::as_str)
                             .map(str::to_owned)
                             .unwrap_or_else(|| val(&v, "/from/emailAddress/address")),
+                        format!("Re: {}", val(&v, "/subject")),
+                        String::new(),
+                    ),
+                    "Reply all" => (
+                        reply_all(&v, &self.current().email).0,
                         format!("Re: {}", val(&v, "/subject")),
                         String::new(),
                     ),
@@ -1418,5 +1428,74 @@ mod event_form_tests {
         assert!(super::event_times("2026-12-24", "", "2026-12-23", "", true).is_err());
         assert!(super::event_times("24/12/2026", "09:00", "", "10:00", false).is_err());
         assert!(super::event_times("2026-12-24", "9am", "", "10:00", false).is_err());
+    }
+}
+
+/// "Name <address>", quoting a name that would otherwise read as several recipients.
+fn mailbox(entry: &Value) -> Option<(String, String)> {
+    let address = entry.pointer("/emailAddress/address")?.as_str()?.trim();
+    if address.is_empty() {
+        return None;
+    }
+    let name = entry.pointer("/emailAddress/name").and_then(Value::as_str).unwrap_or("").trim();
+    let text = if name.is_empty() || name.eq_ignore_ascii_case(address) {
+        address.to_owned()
+    } else if name.contains([',', ';', '<', '>', '"', '(', ')', '@', ':', '\\']) {
+        format!("\"{}\" <{address}>", name.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        format!("{name} <{address}>")
+    };
+    Some((address.to_ascii_lowercase(), text))
+}
+
+/// The To and Cc lines of a reply to everyone: the sender (or Reply-To) and the
+/// original To recipients, then the original Cc, without the user's own
+/// address and without anyone twice.
+fn reply_all(message: &Value, me: &str) -> (String, String) {
+    let mut seen = std::collections::HashSet::from([me.trim().to_ascii_lowercase()]);
+    let mut take = |entries: Vec<&Value>| {
+        entries
+            .into_iter()
+            .filter_map(mailbox)
+            .filter(|(address, _)| seen.insert(address.clone()))
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let list = |pointer: &str| message.pointer(pointer).and_then(Value::as_array).map(|a| a.iter().collect::<Vec<_>>()).unwrap_or_default();
+    let mut to = list("/replyTo");
+    if to.is_empty() {
+        to.extend(message.get("from"));
+    }
+    to.extend(list("/toRecipients"));
+    let to = take(to);
+    let cc = take(list("/ccRecipients"));
+    (to, cc)
+}
+
+#[cfg(test)]
+mod reply_all_tests {
+    use super::reply_all;
+    use serde_json::json;
+
+    fn who(name: &str, address: &str) -> serde_json::Value {
+        json!({"emailAddress":{"name":name,"address":address}})
+    }
+
+    #[test]
+    fn everyone_but_me_once_with_names_kept_safe() {
+        let message = json!({
+            "from": who("Ann Lee", "ann@x.test"),
+            "toRecipients": [who("Me", "ME@mine.test"), who("Doe, Jo", "jo@x.test"), who("", "ann@x.test")],
+            "ccRecipients": [who("Bo \"B\" Ray", "bo@y.test"), who("Jo", "JO@x.test"), who("", "")]
+        });
+        let (to, cc) = reply_all(&message, "me@mine.test");
+        assert_eq!(to, r#"Ann Lee <ann@x.test>, "Doe, Jo" <jo@x.test>"#);
+        assert_eq!(cc, r#""Bo \"B\" Ray" <bo@y.test>"#);
+        for line in [&to, &cc] {
+            assert!(crate::provider::mime::recipients(line).is_ok(), "{line}");
+        }
+        let with_reply_to = json!({"from": who("List", "list@x.test"), "replyTo": [who("Ann", "ann@x.test")], "toRecipients": [who("List", "list@x.test")]});
+        assert_eq!(reply_all(&with_reply_to, "me@mine.test").0, "Ann <ann@x.test>, List <list@x.test>");
     }
 }
