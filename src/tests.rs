@@ -2232,7 +2232,8 @@ fn outlook_automatic_replies_read_and_set_exact_requests_and_failures_change_not
     assert_eq!(saved["autoReplies"]["status"], "scheduled");
     assert_eq!(saved["autoReplies"]["internalReplyMessage"], "Away until Dec 28.\nAsk Ann <ann@x.test> & Bo.");
     assert_eq!(saved["autoReplies"]["scheduledEndDateTime"]["timeZone"], "Pacific Standard Time");
-    assert_eq!(banner(&s), "Automatic replies for me@outlook.com are scheduled from Dec 20, 2026 08:00 to Dec 27, 2026 17:00 (Pacific Standard Time).");
+    // 08:00 Pacific on Dec 20 was 16:00 UTC: on at noon UTC on Dec 21.
+    assert_eq!(banner(&s), "Automatic replies are on for me@outlook.com until Dec 27, 2026 17:00 (Pacific Standard Time).");
 
     // A refused change surfaces and leaves the local copy (and the banner) as they were.
     *fail.lock().unwrap() = true;
@@ -2253,6 +2254,62 @@ fn outlook_automatic_replies_read_and_set_exact_requests_and_failures_change_not
     assert_eq!(mailbox_writes(&log), [("PATCH".to_owned(), "/v1.0/me/mailboxSettings".to_owned(), json!({"automaticRepliesSetting":{"status":"disabled"}}))]);
     assert_eq!(s.auto_replies(&id).unwrap()["internalReplyMessage"], "Away until Dec 28.\nAsk Ann <ann@x.test> & Bo.");
     assert_eq!(banner(&s), "");
+}
+
+#[test]
+fn a_background_automatic_replies_read_overtaken_by_a_save_never_brings_back_the_old_setting() {
+    use std::sync::{mpsc, Arc, Mutex};
+    let settings = Arc::new(Mutex::new(json!({"timeZone":"UTC","automaticRepliesSetting":{"status":"disabled","externalAudience":"none",
+        "internalReplyMessage":"Away.","externalReplyMessage":"Away."}})));
+    // The first GET answers what Microsoft had when it arrived, but only
+    // once the test lets it: by then the user's save has finished.
+    let (arrived_tx, arrived) = mpsc::channel::<()>();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some((arrived_tx, release_rx))));
+    let s2 = settings.clone();
+    let (url, _log) = graph_fixture(move |method, path, _query, body, _base| match (method, path) {
+        ("POST", "/token") => (200, json!({"access_token":"t","refresh_token":"r2","expires_in":3600})),
+        ("GET", "/v1.0/me/mailboxSettings") => {
+            let snapshot = s2.lock().unwrap().clone();
+            if let Some((arrived, release)) = gate.lock().unwrap().take() {
+                arrived.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            (200, snapshot)
+        }
+        ("PATCH", "/v1.0/me/mailboxSettings") => {
+            let mut now = s2.lock().unwrap();
+            for (k, v) in body["automaticRepliesSetting"].as_object().unwrap() {
+                now["automaticRepliesSetting"][k] = v.clone();
+            }
+            (200, now.clone())
+        }
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let id = outlook_account(&s, &url);
+    let (s3, id3) = (s.clone(), id.clone());
+    let background = std::thread::spawn(move || jobs::execute(&s3, &id3, json!({"op":"auto-replies-read"})).unwrap());
+    arrived.recv().unwrap();
+
+    // The user turns replies on while the read is still out.
+    let saved = jobs::execute(&s, &id, json!({"op":"auto-replies","body":{"status":"alwaysEnabled"}})).unwrap();
+    assert_eq!(saved["autoReplies"]["status"], "alwaysEnabled");
+    assert_eq!(saved["stale"], false);
+    release.send(()).unwrap();
+    let read = background.join().unwrap();
+
+    // The read came back with the old setting: not stored, and marked so the
+    // window drops it whatever order the answers arrive in.
+    assert_eq!(read["autoReplies"]["status"], "disabled");
+    assert_eq!(read["stale"], true);
+    assert!(read["version"].as_u64() >= saved["version"].as_u64());
+    assert_eq!(s.auto_replies(&id).unwrap()["status"], "alwaysEnabled");
+    // A read started after the save stores what Microsoft has now.
+    let fresh = jobs::execute(&s, &id, json!({"op":"auto-replies-read"})).unwrap();
+    assert_eq!((fresh["stale"].clone(), fresh["autoReplies"]["status"].clone()), (json!(false), json!("alwaysEnabled")));
+    assert_eq!(fresh["version"], saved["version"]);
 }
 
 #[test]

@@ -709,23 +709,28 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             return Ok(json!({"ok":true,"signature":signature}));
         }
         // Automatic replies: read or changed on the server first; the local
-        // copy (for the banner) changes only once Microsoft confirms.
+        // copy (for the banner) changes only once Microsoft confirms. Reads
+        // and changes may run at once on different workers: a read that a
+        // change overtook is not stored, and its answer says so ("stale"),
+        // with the version the window uses to keep the newest answer.
         "auto-replies-read" | "auto-replies" => {
             let config = s.config(account)?;
             if config["provider"] != "outlook" {
                 return Err(crate::autoreply::NOT_AVAILABLE.into());
             }
-            let request = if op == "auto-replies" {
-                json!({"op":"set-auto-replies","setting":b})
+            let (request, read_at) = if op == "auto-replies" {
+                crate::autoreply::to_graph(b)?;
+                s.begin_auto_reply_change(account);
+                (json!({"op":"set-auto-replies","setting":b}), None)
             } else {
-                json!({"op":"auto-replies"})
+                (json!({"op":"auto-replies"}), Some(s.auto_reply_version(account)))
             };
             let setting = call(s, &config, request)?["autoReplies"].clone();
             if !setting.is_object() {
                 return Err("Microsoft didn't return the automatic replies setting.".into());
             }
-            s.set_auto_replies(account, &setting)?;
-            return Ok(json!({"ok":true,"autoReplies":setting}));
+            let (stored, version) = s.store_auto_replies(account, &setting, read_at)?;
+            return Ok(json!({"ok":true,"autoReplies":setting,"version":version,"stale":!stored}));
         }
         "check-invitation" => {
             // Asks Microsoft whether an opened message is a meeting request

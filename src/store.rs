@@ -129,6 +129,9 @@ pub struct Store {
     /// Bumped on calendar changes only; see `Signal`.
     pub calendar: Signal,
     search_key: [u8; 32],
+    /// Per account, bumped when a change to automatic replies starts and
+    /// when it is stored; see `store_auto_replies`.
+    auto_reply_versions: Mutex<std::collections::HashMap<String, u64>>,
 }
 type Tx<'a> = Transaction<'a, TransactionDB>;
 // Length-prefixed components keep arbitrary provider IDs and folder names distinct.
@@ -212,6 +215,7 @@ impl Store {
             revision: AtomicU64::new(0),
             calendar: Signal::default(),
             search_key,
+            auto_reply_versions: Default::default(),
         };
         // Retire only the built-in account. Keep any user-created drafts and
         // organizer records in the encrypted profile, outside the account list.
@@ -1008,6 +1012,35 @@ impl Store {
     }
     pub fn set_auto_replies(&self, account: &str, setting: &Value) -> Result<()> {
         self.put_account_setting("auto-replies", account, setting)
+    }
+    /// The automatic replies version of `account` now: a read started at
+    /// this version may store what it read only while it is still current.
+    pub fn auto_reply_version(&self, account: &str) -> u64 {
+        self.auto_reply_versions.lock().unwrap().get(account).copied().unwrap_or(0)
+    }
+    /// A change to `account`'s automatic replies is about to be sent: reads
+    /// already under way can no longer be trusted.
+    pub fn begin_auto_reply_change(&self, account: &str) -> u64 {
+        let mut versions = self.auto_reply_versions.lock().unwrap();
+        let v = versions.entry(account.to_owned()).or_insert(0);
+        *v += 1;
+        *v
+    }
+    /// Stores a setting Microsoft returned. `read_at` is the version a read
+    /// started at (None for a change the user made, which always stores and
+    /// makes a new version). Returns whether it was stored and the version
+    /// it stands at; a read overtaken by a change is not stored.
+    pub fn store_auto_replies(&self, account: &str, setting: &Value, read_at: Option<u64>) -> Result<(bool, u64)> {
+        let mut versions = self.auto_reply_versions.lock().unwrap();
+        let v = versions.entry(account.to_owned()).or_insert(0);
+        if read_at.is_some_and(|seen| seen != *v) {
+            return Ok((false, *v));
+        }
+        self.set_auto_replies(account, setting)?;
+        if read_at.is_none() {
+            *v += 1;
+        }
+        Ok((true, *v))
     }
     /// Writes one encrypted per-account setting, only while the account exists.
     fn put_account_setting(&self, family: &str, account: &str, v: &Value) -> Result<()> {

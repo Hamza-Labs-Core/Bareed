@@ -48,6 +48,7 @@ getrandom = "0.3"
 percent-encoding = "2.3.2"
 rfd = "0.18"
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] }
+chrono-tz = "0.10.4"
 
 [target.'cfg(unix)'.dependencies]
 notify-rust = { version = "4", default-features = false, features = ["d"] }

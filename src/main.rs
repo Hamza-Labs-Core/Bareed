@@ -20,6 +20,7 @@ mod unix;
 mod update;
 mod vault;
 mod workspace;
+mod zones;
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::{json, Value};
@@ -914,6 +915,7 @@ fn start() -> Result<()> {
                         if ui.get_form().is_empty() && version.replace(revision) != revision {
                             let _ = w.refresh(&ui);
                         }
+                        w.auto_reply_tick(&ui);
                         let mut queue = scheduled.borrow_mut();
                         // The timer ticks every 2 s; 0 minutes means sync only on Refresh.
                         let every = ui.get_sync_minutes().max(0) as u32 * 30;

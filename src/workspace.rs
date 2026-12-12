@@ -149,6 +149,11 @@ pub struct Workspace {
     pub invitation_checks: std::collections::HashSet<String>,
     /// The account the open signature or automatic replies form is for.
     settings_account: String,
+    /// The automatic replies version each account's shown setting came from
+    /// (see `Store::store_auto_replies`): an older answer arriving late is dropped.
+    auto_reply_versions: std::collections::HashMap<String, u64>,
+    /// When the banner next changes on its own (a schedule starting or ending).
+    auto_reply_due: std::cell::Cell<Option<chrono::DateTime<chrono::Utc>>>,
 }
 impl Workspace {
     pub fn new(reader: crate::reader::Reader, accounts: Vec<Account>) -> Result<Self> {
@@ -188,6 +193,8 @@ impl Workspace {
             written_drafts: Default::default(),
             invitation_checks: Default::default(),
             settings_account: String::new(),
+            auto_reply_versions: Default::default(),
+            auto_reply_due: Default::default(),
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
@@ -1639,10 +1646,15 @@ impl Workspace {
             .find(|z| !z.trim().is_empty())
             .unwrap_or_else(|| "UTC".into());
         let tomorrow = Local::now().date_naive() + chrono::Duration::days(1);
+        // Both times show in that one zone, each converted from its own.
         let time = |key: &str, default: String| {
-            let shown = show_time(&val(setting, &format!("/{key}/dateTime")));
+            let shown = shown_in(&setting[key], &zone);
             if shown.is_empty() { default } else { shown }
         };
+        let (start, end) = (
+            time("scheduledStartDateTime", format!("{} 09:00", tomorrow.format("%Y-%m-%d"))),
+            time("scheduledEndDateTime", format!("{} 17:00", (tomorrow + chrono::Duration::days(7)).format("%Y-%m-%d"))),
+        );
         let first = |labels: &[&'static str; 3], current: &str| {
             let mut options = labels.to_vec();
             options.retain(|o| *o != current);
@@ -1656,9 +1668,9 @@ impl Workspace {
             "Automatic replies",
             vec![
                 choose("Automatic replies", &statuses),
-                field(AUTO_START, time("scheduledStartDateTime", format!("{} 09:00", tomorrow.format("%Y-%m-%d")))),
-                field(AUTO_END, time("scheduledEndDateTime", format!("{} 17:00", (tomorrow + chrono::Duration::days(7)).format("%Y-%m-%d")))),
-                field(AUTO_ZONE, zone),
+                field(AUTO_START, start.clone()),
+                field(AUTO_END, end.clone()),
+                field(AUTO_ZONE, zone.clone()),
                 choose("Send replies outside your organization", &audiences),
                 field(AUTO_EXTERNAL, if external == internal { String::new() } else { external.clone() }),
             ],
@@ -1666,7 +1678,12 @@ impl Workspace {
             &["Cancel", "Save"],
         );
         self.settings_account = acc.id.clone();
-        self.draft_base = json!({"internal":internal,"external":external});
+        // What the form showed, and each time as Microsoft keeps it: a time
+        // the user doesn't edit goes back exactly as it was, in its own zone.
+        let pair = |key: &str| if parse_time(&val(setting, &format!("/{key}/dateTime"))).is_some() { setting[key].clone() } else { Value::Null };
+        self.draft_base = json!({"internal":internal,"external":external,
+            "start":pair("scheduledStartDateTime"),"end":pair("scheduledEndDateTime"),
+            "shownStart":start,"shownEnd":end,"shownZone":zone});
         ui.set_form_title(format!("Automatic replies for {}", acc.email).into());
         ui.set_status("Write the reply people in your organization get in the box below. Times are in the time zone shown.".into());
     }
@@ -1679,7 +1696,12 @@ impl Workspace {
                 Ok(sig) => acc.signature = sig,
                 Err(_) => return,
             },
-            "auto-replies" | "auto-replies-read" if v["autoReplies"].is_object() => acc.auto_replies = v["autoReplies"].clone(),
+            "auto-replies" | "auto-replies-read" if v["autoReplies"].is_object() => {
+                if !newest_auto_replies(&mut self.auto_reply_versions, account, v) {
+                    return;
+                }
+                acc.auto_replies = v["autoReplies"].clone()
+            }
             _ => return,
         }
         self.show_auto_replies(ui);
@@ -1687,12 +1709,21 @@ impl Workspace {
     /// The mail view's banner while the shown mailbox's automatic replies are on.
     fn show_auto_replies(&self, ui: &Desktop) {
         let acc = self.current();
-        let text = if matches!(self.section.as_str(), "Mail" | "Drafts") && self.connected() && acc.provider == "outlook" {
-            crate::autoreply::banner(&acc.email, &acc.auto_replies, chrono::Utc::now())
+        let now = chrono::Utc::now();
+        let (text, due) = if matches!(self.section.as_str(), "Mail" | "Drafts") && self.connected() && acc.provider == "outlook" {
+            (crate::autoreply::banner(&acc.email, &acc.auto_replies, now), crate::autoreply::next_change(&acc.auto_replies, now))
         } else {
-            String::new()
+            (String::new(), None)
         };
+        self.auto_reply_due.set(due);
         ui.set_auto_reply_note(text.into());
+    }
+    /// Called by the window's timer: shows the banner again once a schedule
+    /// has started or ended. Memory only, no disk.
+    pub fn auto_reply_tick(&self, ui: &Desktop) {
+        if self.auto_reply_due.get().is_some_and(|due| chrono::Utc::now() >= due) {
+            self.show_auto_replies(ui);
+        }
     }
     /// A save or send stored draft `id` at `revision`. Called as soon as the
     /// write finishes, before the refreshed copy arrives.
@@ -1863,8 +1894,10 @@ const AUTO_START: &str = "Start (YYYY-MM-DD HH:MM)";
 const AUTO_END: &str = "End (YYYY-MM-DD HH:MM)";
 const AUTO_ZONE: &str = "Time zone";
 const AUTO_EXTERNAL: &str = "Reply outside your organization (leave empty to send the same reply)";
-/// The change the automatic replies form asks for. Times go to Microsoft as
-/// written, in the time zone the form names. A reply message is sent only
+/// The change the automatic replies form asks for. An edited time goes to
+/// Microsoft as written, in the time zone the form names; a time left as
+/// shown (zone included) goes back exactly as Microsoft had it, so a start
+/// and end kept in different zones never move. A reply message is sent only
 /// when it was edited, so formatting set in Outlook survives other changes.
 fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Result<Value> {
     use crate::autoreply::*;
@@ -1885,12 +1918,26 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
         if zone.is_empty() {
             return Err("Enter the time zone of the start and end times.".into());
         }
-        let (start, end) = (form_time(&get(AUTO_START))?, form_time(&get(AUTO_END))?);
-        if end <= start {
+        let time = |label: &str, key: &str, shown: &str| -> Result<Value> {
+            let text = get(label);
+            let kept = &original[key];
+            if kept.is_object() && text == val(original, shown) && zone == val(original, "/shownZone") {
+                return Ok(kept.clone());
+            }
+            Ok(json!({"dateTime":form_time(&text)?,"timeZone":zone}))
+        };
+        let start = time(AUTO_START, "start", "/shownStart")?;
+        let end = time(AUTO_END, "end", "/shownEnd")?;
+        let backwards = match (pair_instant(&start), pair_instant(&end)) {
+            (Some(s), Some(e)) => e <= s,
+            _ => val(&start, "/timeZone") == val(&end, "/timeZone")
+                && parse_time(&val(&end, "/dateTime")) <= parse_time(&val(&start, "/dateTime")),
+        };
+        if backwards {
             return Err("Automatic replies must end after they start.".into());
         }
-        change["scheduledStartDateTime"] = json!({"dateTime":start,"timeZone":zone});
-        change["scheduledEndDateTime"] = json!({"dateTime":end,"timeZone":zone});
+        change["scheduledStartDateTime"] = start;
+        change["scheduledEndDateTime"] = end;
     }
     if internal != val(original, "/internal") {
         change["internalReplyMessage"] = json!(internal);
@@ -1899,6 +1946,21 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
         change["externalReplyMessage"] = json!(external);
     }
     Ok(change)
+}
+/// Whether an automatic replies answer (a read or a save, see `jobs`) is
+/// the newest for `account`: a read a change overtook ("stale") never is,
+/// nor is one older than what is shown. Records the version it brings.
+fn newest_auto_replies(shown: &mut std::collections::HashMap<String, u64>, account: &str, v: &Value) -> bool {
+    if v["stale"] == true {
+        return false;
+    }
+    let version = v["version"].as_u64().unwrap_or(0);
+    let seen = shown.entry(account.to_owned()).or_insert(0);
+    if version < *seen {
+        return false;
+    }
+    *seen = version;
+    true
 }
 pub fn provider_label(provider: &str) -> &'static str {
     match provider {
@@ -2279,5 +2341,52 @@ mod account_settings_tests {
         let bad_time = form("On during a time range", "20.12.2026 08:00", "2026-12-27 17:00", "UTC", "No", "");
         assert!(auto_reply_change(&bad_time, "Away.", &original).is_err());
         assert!(auto_reply_change(&form("On", "", "", "", "No", ""), "  ", &original).is_err(), "an empty reply");
+    }
+
+    #[test]
+    fn a_schedule_with_two_zones_keeps_each_time_unless_it_is_edited() {
+        // Microsoft has the start in Tokyo and the end in Berlin; the form
+        // shows both in Tokyo time (the start's zone).
+        let start = json!({"dateTime":"2026-12-20T08:00:00.0000000","timeZone":"Tokyo Standard Time"});
+        let end = json!({"dateTime":"2026-12-27T17:00:00.0000000","timeZone":"W. Europe Standard Time"});
+        let shown_end = crate::autoreply::shown_in(&end, "Tokyo Standard Time");
+        assert_eq!(shown_end, "2026-12-28 01:00", "the same instant in the shown zone");
+        let original = json!({"internal":"Away.","external":"Away.","start":start,"end":end,
+            "shownStart":"2026-12-20 08:00","shownEnd":shown_end,"shownZone":"Tokyo Standard Time"});
+        let scheduled = |s: &str, e: &str, zone: &str| form("On during a time range", s, e, zone, "No", "");
+
+        // Nothing edited: both go back exactly as Microsoft has them.
+        let change = auto_reply_change(&scheduled("2026-12-20 08:00", "2026-12-28 01:00", "Tokyo Standard Time"), "Away.", &original).unwrap();
+        assert_eq!(change["scheduledStartDateTime"], start);
+        assert_eq!(change["scheduledEndDateTime"], end, "the end is not moved into the start's zone");
+        // Only the start edited: it goes in the shown zone, the end stays as it was.
+        let change = auto_reply_change(&scheduled("2026-12-21 09:00", "2026-12-28 01:00", "Tokyo Standard Time"), "Away.", &original).unwrap();
+        assert_eq!(change["scheduledStartDateTime"], json!({"dateTime":"2026-12-21T09:00:00","timeZone":"Tokyo Standard Time"}));
+        assert_eq!(change["scheduledEndDateTime"], end);
+        // Only the end edited: it goes in the shown zone.
+        let change = auto_reply_change(&scheduled("2026-12-20 08:00", "2026-12-29 10:00", "Tokyo Standard Time"), "Away.", &original).unwrap();
+        assert_eq!(change["scheduledStartDateTime"], start);
+        assert_eq!(change["scheduledEndDateTime"], json!({"dateTime":"2026-12-29T10:00:00","timeZone":"Tokyo Standard Time"}));
+        // A new zone edits both times: both go in it, as written.
+        let change = auto_reply_change(&scheduled("2026-12-20 08:00", "2026-12-28 01:00", "UTC"), "Away.", &original).unwrap();
+        assert_eq!(change["scheduledStartDateTime"], json!({"dateTime":"2026-12-20T08:00:00","timeZone":"UTC"}));
+        assert_eq!(change["scheduledEndDateTime"], json!({"dateTime":"2026-12-28T01:00:00","timeZone":"UTC"}));
+        // An edited end before the kept start (compared as instants) is refused.
+        assert!(auto_reply_change(&scheduled("2026-12-20 08:00", "2026-12-20 07:59", "Tokyo Standard Time"), "Away.", &original).is_err());
+    }
+
+    #[test]
+    fn a_late_automatic_replies_answer_never_replaces_a_newer_one() {
+        let mut shown = std::collections::HashMap::new();
+        let answer = |version: u64, stale: bool| json!({"autoReplies":{"status":"disabled"},"version":version,"stale":stale});
+        assert!(newest_auto_replies(&mut shown, "a", &answer(0, false)), "a first read");
+        // The user's save (version 2) arrives first, then a read that started
+        // before it: the read was overtaken, so it is dropped.
+        assert!(newest_auto_replies(&mut shown, "a", &answer(2, false)));
+        assert!(!newest_auto_replies(&mut shown, "a", &answer(2, true)), "a stale read");
+        assert!(!newest_auto_replies(&mut shown, "a", &answer(1, false)), "an older version");
+        assert_eq!(shown["a"], 2);
+        assert!(newest_auto_replies(&mut shown, "a", &answer(2, false)), "a later read at the same version");
+        assert!(newest_auto_replies(&mut shown, "b", &answer(0, false)), "accounts are separate");
     }
 }
