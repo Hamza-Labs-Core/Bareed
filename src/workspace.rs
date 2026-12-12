@@ -30,29 +30,49 @@ fn choose_value(label: &str, options: &[&str], current: String) -> Field {
 }
 const INVITE: &str = "Invite people (email addresses, separated by commas)";
 const RESPOND: &str = "Respond to invitation";
-/// A mail message known to carry a meeting request the user can answer.
-fn invitation(v: &Value) -> bool {
-    val(v, "/@odata.type").ends_with("eventMessageRequest") || v["meetingMessageType"] == "meetingRequest"
+/// A message Microsoft confirmed is a meeting request the user can answer.
+/// Only these show the answer buttons; the confirmation is kept on the
+/// message by the "check-invitation" job.
+pub(crate) fn confirmed_invitation(v: &Value) -> bool {
+    v["meeting"]["invitation"] == true
 }
-/// A message that may carry a meeting request: a known invitation, any
-/// meeting message Graph typed only as an eventMessage, or an invitation
-/// from another calendar (an "Invitation:" subject with an attachment). The
-/// answer buttons show for these; answering asks Microsoft for the meeting
-/// the message carries and stops with a clear message when there is none.
-/// Responses to the user's own meetings and cancellations never qualify.
-pub(crate) fn maybe_invitation(v: &Value) -> bool {
+/// Text in a message that suggests it carries a meeting.
+const MEETING_HINTS: &[&str] = &[
+    "begin:vcalendar",
+    "text/calendar",
+    ".ics",
+    "teams.microsoft.com/l/meetup-join",
+    "join microsoft teams meeting",
+    "invitation from google calendar",
+    "meet.google.com/",
+    "zoom.us/j/",
+    "webex.com/meet",
+];
+/// A cheap first guess at whether a message may be a meeting request worth
+/// asking Microsoft about: any message Graph typed as a meeting message, an
+/// "Invitation:" or "Updated invitation:" subject, a message mentioning a
+/// calendar file, or (in the Inbox) an untyped message whose text reads like
+/// a meeting. Responses to the user's own meetings and cancellations never
+/// qualify. A guess shows nothing by itself; Microsoft has the last word.
+pub(crate) fn invitation_candidate(v: &Value, in_inbox: bool) -> bool {
     let kind = val(v, "/@odata.type");
     let subject = val(v, "/subject").trim().to_lowercase();
     if kind.ends_with("eventMessageResponse")
         || matches!(val(v, "/meetingMessageType").as_str(), "meetingCancelled" | "meetingAccepted" | "meetingTenativelyAccepted" | "meetingTentativelyAccepted" | "meetingDeclined")
-        || subject.starts_with("canceled:")
-        || subject.starts_with("cancelled:")
+        || ["canceled:", "cancelled:", "accepted:", "declined:", "tentative:"].iter().any(|p| subject.starts_with(p))
     {
         return false;
     }
-    invitation(v)
-        || kind.contains("eventMessage")
-        || (subject.starts_with("invitation:") && v["hasAttachments"] == true)
+    if kind.contains("eventMessage") || v["meetingMessageType"] == "meetingRequest" {
+        return true;
+    }
+    if ["invitation:", "updated invitation:", "invitation updated:"].iter().any(|p| subject.starts_with(p)) {
+        return true;
+    }
+    // Only the start of the text is read: the hints sit near the top.
+    let text: String = val(v, "/body/content").chars().take(4000).collect::<String>().to_lowercase();
+    let calendar_file = text.contains(".ics") || text.contains("text/calendar") || text.contains("begin:vcalendar");
+    calendar_file || (in_inbox && kind.is_empty() && MEETING_HINTS.iter().any(|h| text.contains(h)))
 }
 /// What Refresh asks for: an organizer view of an Outlook mailbox re-reads
 /// that collection (for the calendar, every calendar); elsewhere mail syncs.
@@ -113,6 +133,8 @@ pub struct Workspace {
     /// Settings behind the open setup form, and which config key each field edits.
     setup: Value,
     setup_keys: Vec<&'static str>,
+    /// Messages already sent to Microsoft to confirm a meeting request.
+    pub invitation_checks: std::collections::HashSet<String>,
 }
 impl Workspace {
     pub fn new(reader: crate::reader::Reader, accounts: Vec<Account>) -> Result<Self> {
@@ -145,6 +167,7 @@ impl Workspace {
             setup_email: String::new(),
             setup: Value::Null,
             setup_keys: vec![],
+            invitation_checks: Default::default(),
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
@@ -369,13 +392,17 @@ impl Workspace {
         let Some(month) = &self.month else { return };
         let today = Local::now().date_naive();
         let (bars, more) = calendar::layout(month);
+        // The same names as the event form's calendar picker: two calendars
+        // called "Calendar" read "Calendar" and "Calendar 2" in both places.
+        let names = calendar::labels(&month.calendars);
         ui.set_cal_sources(model(
             month
                 .calendars
                 .iter()
-                .map(|c| {
+                .zip(names)
+                .map(|(c, name)| {
                     let (tint, tinted) = tint(month, &c.id);
-                    CalSource { id: c.id.clone().into(), name: c.name.clone().into(), tint, tinted, shown: c.shown }
+                    CalSource { id: c.id.clone().into(), name: name.into(), tint, tinted, shown: c.shown }
                 })
                 .collect(),
         ));
@@ -579,8 +606,20 @@ impl Workspace {
                                     .to_string())
                                 .unwrap_or_default()
                         );
-                        if invitation(&v) {
+                        if confirmed_invitation(&v) {
                             info.push_str("   ·   Meeting invitation");
+                        } else if v["meeting"].is_null()
+                            && self.current().provider == "outlook"
+                            && invitation_candidate(&v, self.role("inbox").as_deref() == Some(self.folder.as_str()))
+                            && self.invitation_checks.insert(row.id.clone())
+                        {
+                            // Asked once, off the UI thread; the answer is kept on
+                            // the message and the view redraws with it. A busy
+                            // queue means asking again next time it is opened.
+                            let request = json!({"op":"check-invitation","body":{"message":row.id}});
+                            if !crate::background(&self.current().id.clone(), request) {
+                                self.invitation_checks.remove(&row.id);
+                            }
                         }
                         body = val(&v, "/body/content");
                         let formatted = val(&v, "/richBody");
@@ -658,7 +697,7 @@ impl Workspace {
             ui.set_tools(strings(&[]));
             return Ok(());
         }
-        let invite = self.section == "Mail" && has && self.current().provider == "outlook" && maybe_invitation(&self.selected);
+        let invite = self.section == "Mail" && has && self.current().provider == "outlook" && confirmed_invitation(&self.selected);
         ui.set_tools(strings(match (self.section.as_str(), has) {
             // Fewer mail actions for an invitation, so the answers fit the toolbar.
             ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Trash", "More"],
@@ -766,7 +805,7 @@ impl Workspace {
             "Accept" | "Tentative" | "Decline" => {
                 let target = match self.section.as_str() {
                     "Calendar" if calendar::is_invite(&v) => json!({"event":id}),
-                    "Mail" if maybe_invitation(&v) => json!({"message":id}),
+                    "Mail" if confirmed_invitation(&v) => json!({"message":id}),
                     _ => return Err("Select a meeting invitation first.".into()),
                 };
                 if self.current().provider != "outlook" {
@@ -1630,18 +1669,29 @@ mod event_form_tests {
     }
 
     #[test]
-    fn meeting_requests_are_answerable_even_when_graph_types_them_loosely() {
-        let m = |kind: &str, subject: &str, attached: bool| json!({"@odata.type":kind,"subject":subject,"hasAttachments":attached});
-        assert!(super::maybe_invitation(&m("#microsoft.graph.eventMessageRequest", "Sync", false)));
-        assert!(super::maybe_invitation(&json!({"meetingMessageType":"meetingRequest","subject":"Sync"})));
-        assert!(super::maybe_invitation(&m("#microsoft.graph.eventMessage", "Updated: Sync", false)), "verified on click");
-        assert!(super::maybe_invitation(&m("", "Invitation: Lunch @ Fri", true)), "an invitation from another calendar");
-        assert!(!super::maybe_invitation(&m("#microsoft.graph.eventMessageResponse", "Accepted: Sync", false)));
-        assert!(!super::maybe_invitation(&m("#microsoft.graph.eventMessage", "Canceled: Sync", false)));
-        assert!(!super::maybe_invitation(&json!({"@odata.type":"#microsoft.graph.eventMessage","meetingMessageType":"meetingCancelled","subject":"Sync"})));
-        assert!(!super::maybe_invitation(&m("", "Invitation: Lunch", false)));
-        assert!(!super::maybe_invitation(&m("", "Quarterly report", true)));
-        assert!(!super::invitation(&m("#microsoft.graph.eventMessage", "Updated: Sync", false)), "not labelled as one");
+    fn only_likely_meeting_messages_are_checked_and_only_confirmed_ones_are_answerable() {
+        let m = |kind: &str, subject: &str, body: &str| json!({"@odata.type":kind,"subject":subject,"body":{"content":body}});
+        let c = |v: &serde_json::Value| super::invitation_candidate(v, true);
+        assert!(c(&m("#microsoft.graph.eventMessageRequest", "Sync", "")));
+        assert!(c(&json!({"meetingMessageType":"meetingRequest","subject":"Sync"})));
+        assert!(c(&m("#microsoft.graph.eventMessage", "Updated: Sync", "")), "typed only as an eventMessage");
+        assert!(c(&m("", "Invitation: Lunch @ Fri", "")), "an invitation from another calendar");
+        assert!(c(&m("", "Updated invitation: Lunch", "")));
+        assert!(c(&m("", "Lunch", "Attached: invite.ics")), "a calendar file");
+        assert!(c(&m("", "Weekly sync", "Join Microsoft Teams Meeting\nhttps://teams.microsoft.com/l/meetup-join/x")));
+        assert!(!super::invitation_candidate(&m("", "Weekly sync", "https://teams.microsoft.com/l/meetup-join/x"), false), "outside the Inbox");
+        assert!(!c(&m("#microsoft.graph.eventMessageResponse", "Accepted: Sync", "")));
+        assert!(!c(&m("#microsoft.graph.eventMessage", "Canceled: Sync", "")));
+        assert!(!c(&json!({"@odata.type":"#microsoft.graph.eventMessage","meetingMessageType":"meetingCancelled","subject":"Sync"})));
+        assert!(!c(&m("", "Quarterly report", "See the attached PDF.")));
+        // A guess is not an answerable invitation: Microsoft must confirm it.
+        let mut conference = m("", "Invitation: Conference", "Programme attached as PDF.");
+        conference["hasAttachments"] = json!(true);
+        assert!(c(&conference) && !super::confirmed_invitation(&conference));
+        conference["meeting"] = json!({"invitation":false,"event":""});
+        assert!(!super::confirmed_invitation(&conference));
+        conference["meeting"] = json!({"invitation":true,"event":"e1"});
+        assert!(super::confirmed_invitation(&conference));
     }
     #[test]
     fn overnight_and_all_day_times_from_the_form() {

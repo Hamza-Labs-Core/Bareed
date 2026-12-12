@@ -70,6 +70,9 @@ impl Signal {
     pub fn current(&self) -> u64 {
         self.lock().0
     }
+    pub fn closed(&self) -> bool {
+        self.lock().1
+    }
     /// Waits until the count moves past `seen`, the signal closes or `timeout`
     /// passes. Returns the count and whether the signal is closed.
     pub fn wait(&self, seen: u64, timeout: Duration) -> (u64, bool) {
@@ -79,6 +82,35 @@ impl Signal {
             .wait_timeout_while(guard, timeout, |s| s.0 == seen && !s.1)
             .unwrap_or_else(|e| e.into_inner());
         *guard
+    }
+}
+thread_local! {
+    /// The store (by address) whose calendar signals this thread is holding
+    /// back, and whether any were held. See `Store::calendar_batch`.
+    static BATCH: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+}
+/// Calendar changes made on this thread are signalled once, on `flush` or
+/// when the batch ends, instead of once per event.
+pub struct CalendarBatch<'a>(&'a Store);
+impl CalendarBatch<'_> {
+    /// Signals the changes held so far, if any.
+    pub fn flush(&self) {
+        let held = BATCH.with(|b| match b.get() {
+            Some((store, held)) if store == self.0.address() => {
+                b.set(Some((store, false)));
+                held
+            }
+            _ => false,
+        });
+        if held {
+            self.0.calendar.bump();
+        }
+    }
+}
+impl Drop for CalendarBatch<'_> {
+    fn drop(&mut self) {
+        self.flush();
+        BATCH.with(|b| b.set(None));
     }
 }
 pub struct Store {
@@ -568,8 +600,31 @@ impl Store {
     }
     fn changed(&self, kind: &str) {
         if kind == "calendar" {
+            self.calendar_changed();
+        }
+    }
+    fn address(&self) -> usize {
+        self as *const Self as usize
+    }
+    /// Wakes the reminder clock, unless this thread is batching changes.
+    fn calendar_changed(&self) {
+        let held = BATCH.with(|b| match b.get() {
+            Some((store, _)) if store == self.address() => {
+                b.set(Some((store, true)));
+                true
+            }
+            _ => false,
+        });
+        if !held {
             self.calendar.bump();
         }
+    }
+    /// Starts holding back calendar change signals made on this thread, for
+    /// a provider refresh that writes many events. Other threads (the user's
+    /// edits, visibility changes) still signal at once.
+    pub fn calendar_batch(&self) -> CalendarBatch<'_> {
+        BATCH.with(|b| b.set(Some((self.address(), false))));
+        CalendarBatch(self)
     }
     pub fn prune_organizer(
         &self,
@@ -587,6 +642,19 @@ impl Store {
             }
         }
         Ok(())
+    }
+    /// Keeps what Microsoft said about a message's meeting on the message,
+    /// so the answer buttons need asking once. A later sync keeps it too.
+    pub fn note_meeting(&self, account: &str, id: &str, meeting: &Value) -> Result<()> {
+        let tx = self.db.transaction();
+        let k = Self::record_key(account, "Mail", id);
+        let mut msg = self.unpack(&tx.get_for_update(&k, true)?.ok_or("This item is no longer available.")?)?;
+        if msg["meeting"] == *meeting {
+            return Ok(());
+        }
+        msg["meeting"] = meeting.clone();
+        tx.put(k, self.pack(&msg))?;
+        self.commit(tx)
     }
     pub fn record(&self, account: &str, kind: &str, id: &str) -> Result<Value> {
         self.unpack(
@@ -784,7 +852,7 @@ impl Store {
         }
         tx.put(k, self.pack(list))?;
         self.commit(tx)?;
-        self.calendar.bump();
+        self.calendar_changed();
         Ok(())
     }
     pub fn hidden_calendars(&self, account: &str) -> Result<std::collections::HashSet<String>> {

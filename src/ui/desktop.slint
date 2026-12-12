@@ -74,6 +74,8 @@ export component Desktop inherits Window {
     in property <bool> text-next; in property <bool> text-previous;
     in property <[string]> tools;
     in property <string> status;
+    // The latest event reminder; shown over everything until dismissed.
+    in-out property <string> reminder;
     in property <string> sync-state: "Local";
     in property <bool> busy;
     in property <string> theme-mode;
@@ -398,6 +400,15 @@ export component Desktop inherits Window {
                 if root.status!="": Label{text:root.status;color:Colors.muted;wrap:word-wrap;}
                 HorizontalLayout{alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:action;primary:i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel"){root.submit(action);}}}}
             }
+        }
+    }
+
+    if root.reminder!="": Rectangle {
+        width:min(440px,parent.width - 32px);height:64px;x:parent.width - self.width - 16px;y:parent.height - self.height - 16px;
+        background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
+        HorizontalLayout{padding:12px;spacing:10px;
+            Label{text:root.reminder;color:Colors.body;wrap:word-wrap;vertical-alignment:center;horizontal-stretch:1;}
+            Action{text:"Dismiss";trigger=>{root.reminder="";}}
         }
     }
 

@@ -357,16 +357,12 @@ impl Graph {
             if message.is_empty() {
                 return Err("Select a meeting first.".into());
             }
-            let m = self.req(
-                "GET",
-                &format!("/me/messages/{}", quote(&message)),
-                &[("$expand", "microsoft.graph.eventMessage/event($select=id)")],
-                None,
-            )?;
-            event = val(&m, "/event/id");
-            if event.is_empty() {
+            // Checked again here: only a meeting request is answered.
+            let meeting = self.meeting(&message)?;
+            if meeting["invitation"] != true {
                 return Err("This message has no meeting Bareed can answer.".into());
             }
+            event = val(&meeting, "/event");
         }
         let mut body = json!({"sendResponse":data["sendResponse"] != false});
         let comment = val(data, "/comment");
@@ -376,9 +372,31 @@ impl Graph {
         self.req("POST", &format!("/me/events/{}/{response}", quote(&event)), &[], Some(&body))?;
         Ok(json!({"ok":true,"event":event}))
     }
+    /// Whether a message is a meeting request the user can answer, as
+    /// Microsoft types it: an eventMessageRequest (meetingMessageType
+    /// meetingRequest) that carries its event. Returns `invitation` and the
+    /// event's ID.
+    pub fn meeting(&self, message: &str) -> Result<Value> {
+        let m = self.req(
+            "GET",
+            &format!("/me/messages/{}", quote(message)),
+            &[("$expand", "microsoft.graph.eventMessage/event($select=id)")],
+            None,
+        )?;
+        Ok(json!({"invitation":is_meeting_request(&m),"event":val(&m, "/event/id")}))
+    }
     pub fn organizer(&self, data: &Value) -> Result<Value> {
         let kind = val(data, "/kind");
-        let calendar = val(data, "/calendar");
+        let mut calendar = val(data, "/calendar");
+        let id = val(data, "/id");
+        // A new event with no calendar named goes to the default calendar,
+        // named by ID so Bareed knows which calendar holds it. If Microsoft
+        // won't say, it is still created there and the next refresh tags it.
+        if kind == "calendar" && calendar.is_empty() && id.is_empty() && data["remove"] != true {
+            if let Ok(c) = self.req("GET", "/me/calendar", &[("$select", "id")], None) {
+                calendar = val(&c, "/id");
+            }
+        }
         let mut path = if kind == "calendar" && !calendar.is_empty() {
             format!("/me/calendars/{}/events", quote(&calendar))
         } else if kind == "calendar" {
@@ -386,7 +404,6 @@ impl Graph {
         } else {
             self.item_path(&kind)?
         };
-        let id = val(data, "/id");
         if !id.is_empty() {
             path = format!("{path}/{}", quote(&id));
         }
@@ -403,8 +420,23 @@ impl Graph {
             body["id"] = json!(id);
             return Ok(body);
         }
+        let mut result = result;
+        if kind == "calendar" && id.is_empty() && !calendar.is_empty() {
+            if let Some(o) = result.as_object_mut() {
+                o.insert("calendarId".into(), json!(calendar));
+            }
+        }
         Ok(result)
     }
+}
+/// A message Microsoft typed as a meeting request, carrying its event.
+pub fn is_meeting_request(m: &Value) -> bool {
+    let request = val(m, "/@odata.type").ends_with("eventMessageRequest") || m["meetingMessageType"] == "meetingRequest";
+    let other = matches!(
+        val(m, "/meetingMessageType").as_str(),
+        "meetingCancelled" | "meetingAccepted" | "meetingTenativelyAccepted" | "meetingTentativelyAccepted" | "meetingDeclined"
+    );
+    request && !other && !val(m, "/event/id").is_empty()
 }
 /// Streams each folder's delta to the desktop process. An expired delta
 /// cursor restarts that folder in full so deletions are never missed.

@@ -369,6 +369,32 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
     Ok(json!({"newMail": fresh}))
 }
 
+/// The calendar a new event goes to when none was picked: the default one,
+/// or the only one that takes new events. Empty when the list doesn't say.
+pub fn default_calendar(list: &[Value]) -> String {
+    let writable: Vec<&Value> = list.iter().filter(|c| c["canEdit"] != false && !val(c, "/id").is_empty()).collect();
+    writable
+        .iter()
+        .find(|c| c["isDefaultCalendar"] == true)
+        .or(if writable.len() == 1 { writable.first() } else { None })
+        .map(|c| val(c, "/id"))
+        .unwrap_or_default()
+}
+
+/// Some calendars of a mailbox could not be read; the others were saved.
+#[derive(Debug)]
+pub struct CalendarsFailed {
+    /// The calendars that failed, by ID.
+    pub ids: Vec<String>,
+    pub message: String,
+}
+impl std::fmt::Display for CalendarsFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for CalendarsFailed {}
+
 /// Fetches one organizer collection from the provider and prunes what it no
 /// longer has. For calendars, each calendar counts on its own: events are
 /// pruned only from calendars read in full, events of calendars no longer
@@ -392,6 +418,8 @@ fn refresh_organizer(s: &Store, account: &str, kind: &str) -> Result<()> {
                "start":window.0.format("%Y-%m-%dT00:00:00Z").to_string(),
                "end":window.1.format("%Y-%m-%dT00:00:00Z").to_string()}),
     )?;
+    // The reminder clock hears once per calendar read, not once per event.
+    let batch = s.calendar_batch();
     let mut listed: Option<HashSet<String>> = None;
     let mut done = HashSet::new();
     let mut failed = vec![];
@@ -407,10 +435,12 @@ fn refresh_organizer(s: &Store, account: &str, kind: &str) -> Result<()> {
         }
         if let Some(id) = event["calendarDone"].as_str() {
             done.insert(id.to_owned());
+            batch.flush();
             continue;
         }
-        if event["calendarFailed"].is_string() {
-            failed.push(format!("{} ({})", val(&event, "/name"), val(&event, "/reason").trim_end_matches('.')));
+        if let Some(id) = event["calendarFailed"].as_str() {
+            batch.flush();
+            failed.push((id.to_owned(), format!("{} ({})", val(&event, "/name"), val(&event, "/reason").trim_end_matches('.'))));
             continue;
         }
         let item = &event["item"];
@@ -442,8 +472,13 @@ fn refresh_organizer(s: &Store, account: &str, kind: &str) -> Result<()> {
         }
     };
     s.prune_organizer(account, kind, &version, &seen, &covered)?;
+    drop(batch);
     if !failed.is_empty() {
-        return Err(format!("Some calendars couldn't be refreshed: {}.", failed.join("; ")).into());
+        let text: Vec<&str> = failed.iter().map(|f| f.1.as_str()).collect();
+        return Err(Box::new(CalendarsFailed {
+            ids: failed.iter().map(|f| f.0.clone()).collect(),
+            message: format!("Some calendars couldn't be refreshed: {}.", text.join("; ")),
+        }));
     }
     Ok(())
 }
@@ -605,6 +640,20 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
         "remove-rule" => s.remove(account, "Rules", &id)?,
         "calendar-visibility" => s.show_calendar(account, &required(b, "/id")?, b["shown"] != false)?,
         "rsvp" => return respond(s, account, b),
+        "check-invitation" => {
+            // Asks Microsoft whether an opened message is a meeting request
+            // and keeps the answer on the message; only then do answers show.
+            let config = s.config(account)?;
+            if config["provider"] != "outlook" {
+                return Err("Answering meeting invitations needs a Microsoft account.".into());
+            }
+            let message = required(b, "/message")?;
+            let remote = required(&s.record(account, "Mail", &message)?, "/remote")?;
+            let answer = call(s, &config, json!({"op":"meeting","message":remote}))?;
+            let meeting = json!({"invitation":answer["invitation"] == true,"event":val(&answer, "/event")});
+            s.note_meeting(account, &message, &meeting)?;
+            return Ok(meeting);
+        }
         "item" | "remove-item" => {
             let mut v = b.clone();
             // Items kept on this computer without a mailbox have no provider copy.
@@ -619,8 +668,13 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             let calendar = if kind == "calendar" {
                 let existing = if op == "item" { val(b, "/id") } else { id.clone() };
                 if existing.is_empty() {
-                    let picked = val(b, "/calendar");
-                    if !picked.is_empty() {
+                    // Without a choice (one writable calendar, no picker) the
+                    // event goes to the default calendar, and is stored with its
+                    // ID so switching that calendar off hides it and its reminder.
+                    let mut picked = val(b, "/calendar");
+                    if picked.is_empty() {
+                        picked = default_calendar(&s.calendars(account)?);
+                    } else {
                         let list = s.calendars(account)?;
                         let c = list.iter().find(|c| val(c, "/id") == picked).ok_or("That calendar is no longer available.")?;
                         if c["canEdit"] == false {
@@ -717,9 +771,11 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                 }
                 v = call(s, c, request)?;
             }
+            // Microsoft names the calendar it chose when Bareed had none to name.
+            let calendar = if calendar.is_empty() { val(&v, "/calendarId") } else { calendar };
             if op == "item" && !calendar.is_empty() {
+                v["calendarId"] = json!(calendar);
                 if let Some(c) = s.calendars(account)?.iter().find(|c| val(c, "/id") == calendar) {
-                    v["calendarId"] = json!(calendar);
                     v["calendarName"] = c["name"].clone();
                     let color = crate::calendar::color(&val(c, "/color"), &val(c, "/hexColor"));
                     v["calendarColor"] = json!(color.map(crate::calendar::hex).unwrap_or_default());
