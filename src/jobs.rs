@@ -72,30 +72,27 @@ impl Drop for Transport {
         let _ = self.child.wait();
     }
 }
+#[cfg(not(test))]
+fn provider_directory() -> Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    let directory = exe.parent().ok_or("Missing install directory")?;
+    #[cfg(target_os = "macos")]
+    if directory.ends_with("Contents/MacOS") {
+        return Ok(directory.with_file_name("Resources"));
+    }
+    if !directory.join("desktop_transport.py").exists()
+        && (directory.ends_with("target/release") || directory.ends_with("target/debug"))
+    {
+        return Ok(directory.ancestors().nth(2).unwrap().to_owned());
+    }
+    Ok(directory.to_owned())
+}
 impl Transport {
     fn open(store: &Store, config: &Value, mut request: Value) -> Result<Self> {
-        let mut repo = std::env::current_exe()?
-            .parent()
-            .ok_or("Missing install directory")?
-            .to_owned();
-        if !repo.join("desktop_transport.py").exists() {
-            // Cargo runs the desktop binary in target/{profile} and unit tests in deps.
-            if cfg!(test) {
-                repo.pop();
-            }
-            if repo
-                .parent()
-                .and_then(|p| p.file_name())
-                .is_some_and(|n| n == "target")
-            {
-                repo.pop();
-                repo.pop();
-            }
-        }
-        #[cfg(target_os = "macos")]
-        if repo.ends_with("Contents/MacOS") {
-            repo = repo.parent().unwrap().join("Resources");
-        }
+        #[cfg(test)]
+        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        #[cfg(not(test))]
+        let repo = provider_directory()?;
         let python = repo.join(PYTHON);
         #[cfg(unix)]
         let python = if python.exists() {

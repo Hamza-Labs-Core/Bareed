@@ -1,7 +1,9 @@
 """Stateless provider I/O for the native client. Mailbox storage belongs to Rust."""
 
 import json
+import os
 import sys
+import threading
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -115,7 +117,19 @@ def sync_graph(adapter, client, folders, cursors):
                 break
 
 
+def watch_parent():
+    """Terminate stalled network calls when the desktop process closes its pipe."""
+    import select
+
+    poller = select.poll()
+    poller.register(sys.stdin.fileno(), select.POLLHUP | select.POLLERR)
+    if poller.poll():
+        os._exit(0)
+
+
 def main():
+    if os.name == "posix":
+        threading.Thread(target=watch_parent, daemon=True).start()
     data = receive()
     config, op = data["config"], data["op"]
     root = SimpleNamespace(root=Path(data["root"]))

@@ -1,16 +1,26 @@
 # Bareed desktop
 
-[Download the Windows x64 preview](https://github.com/Hamza-Labs-Core/Bareed/releases) and extract the ZIP before opening **Bareed.exe**. Keep the provider files beside the executable. Click the tray icon to restore the window or right-click for Open Bareed and Exit.
+[Website](https://bareed.mahmoud-s-darwish.workers.dev) ? [Desktop releases](https://github.com/Hamza-Labs-Core/Bareed/releases)
+
+Extract the archive for your platform. The sample mailbox works offline. For live providers install Python 3.12 and run the setup script once from the extracted folder.
+
+| Platform | Open | Provider setup | Profile and key storage |
+| --- | --- | --- | --- |
+| Windows x64 | Bareed.exe | Setup mail providers.cmd | `%LOCALAPPDATA%\Bareed\Desktop` and Windows DPAPI |
+| macOS Apple Silicon | Bareed.app | `sh setup-providers.sh` | `~/Library/Application Support/Bareed/Desktop` and Keychain |
+| Linux x64 | `./Bareed` | `sh setup-providers.sh` | `$XDG_DATA_HOME/Bareed/Desktop` (defaults to `~/.local/share/Bareed/Desktop`) and Secret Service |
+
+The Windows preview is unsigned. The macOS app is ad hoc signed and has no Apple notarization. Linux targets Ubuntu 24.04 with GTK 3, Ayatana AppIndicator and an unlocked Secret Service keyring. For Outlook on Ubuntu install `python3-gi gir1.2-secret-1 python3.12-venv` before running setup. Tray visibility depends on the desktop environment. Keep the extracted provider files with the app. On macOS, run setup before moving the app to Applications.
 
 ## Run from source
 
-Double-click **Start Bareed.cmd** to open the Windows desktop app. The sample mailbox works offline. Bareed uses Rust, Slint's native software-rendered window, and RocksDB TransactionDB. The window has custom title controls. Choose **Appearance** on the left rail for Light, Dark, or Follow Windows.
+Use `cargo run --release --locked` or double-click **Start Bareed.cmd** on Windows. Bareed uses Rust, Slint and RocksDB TransactionDB. Choose **Appearance** for Light, Dark or Follow system.
 
 ## Mail and accounts
 
 Use the sidebar to switch mailboxes. The desktop app can compose and save plain-text drafts, reply, forward, search the selected folder by subject or sender, file messages, flag them, and mark them read. **Rules** supports offline evaluation, including subject wildcards. Local filing and its pending provider operation commit together. Sync replays changes in order per message when Bareed is running and the provider is reachable. A failed change stays queued. Later changes to that message wait, while other messages can continue. The native UI currently reports the error and retries on sync. Closing the desktop app stops background work.
 
-For live accounts, run **Setup mail providers.cmd** once with Python 3.12 installed. Open **Add account** under **Accounts**. Provider work runs in short-lived Python processes. The sample mailbox, UI, rule engine, search, and mailbox database run in Rust.
+Open **Add account** under **Accounts**. Provider work runs in short-lived Python processes. The sample mailbox, UI, rule engine, search, and mailbox database run in Rust.
 
 | Account | Desktop setup |
 | --- | --- |
@@ -20,20 +30,22 @@ For live accounts, run **Setup mail providers.cmd** once with Python 3.12 instal
 
 ## Storage and responsiveness
 
-The native profile lives at `%LOCALAPPDATA%\Bareed\Desktop`. To use an isolated profile, run `target\release\bareed-desktop.exe --data-dir DIRECTORY`. Each mailbox has its own records, folders, indexes, rules and queue. Mail records and credentials are encrypted, and Windows DPAPI protects the profile key. The legacy SQLite profile has a separate location and requires a future importer for use in the desktop app.
+Pass `--data-dir DIRECTORY` to the executable for an isolated profile. Each mailbox has its own records, folders, indexes, rules and queue. Mail records and credentials are encrypted, and the operating system protects the profile key. The legacy SQLite profile has a separate location and requires a future importer for use in the desktop app.
 
 The UI event loop posts work to bounded queues. Two workers handle local mutations and rules, two handle provider operations, and a dedicated reader handles paging and search. Newer navigation and search requests supersede older reads. Folder views read a consistent snapshot in pages of 50. Long messages render in sections of 8,192 characters. The current draft editor can reopen drafts up to that size. Transactions lock individual records and atomically update the mail, indexes, and pending changes. A provider call holds no open mailbox transaction.
 
 ## Build and verify locally
 
-From an x64 Visual Studio Developer Command Prompt with the Rust MSVC toolchain, C++ build tools, Windows SDK and libclang available, run the following. Set `LIBCLANG_PATH` to the directory containing `libclang.dll` if necessary. The loopback provider test requires the provider environment and an interactive Windows desktop.
+On macOS install Xcode command line tools and Rust. On Ubuntu install Rust, build-essential, pkg-config, libclang-dev, libgtk-3-dev, libayatana-appindicator3-dev, libdbus-1-dev and libxkbcommon-dev. For the loopback tests, create a Python 3.12 virtual environment at `.venv` and install `requirements.txt`.
+
+On Windows, from an x64 Visual Studio Developer Command Prompt with the Rust MSVC toolchain, C++ build tools, Windows SDK and libclang available, run the following. Set `LIBCLANG_PATH` to the directory containing `libclang.dll` if necessary. The loopback provider test requires the provider environment and an interactive Windows desktop.
 
 ```powershell
 cargo build --release --locked
 cargo test --release --locked -- --include-ignored --nocapture
 ```
 
-The Windows desktop port is in progress. Calendar, People and Tasks have basic editors. Opening these views on Outlook refreshes the default calendar, contacts or default task list in the background. Shared calendars, advanced recurrence, scheduled delivery, rich compose, attachment management, OAuth setup for generic IMAP, and password-protected Proton composition still lack native feature parity. Live provider behavior needs verification with authorized accounts. The browser client and its own verification instructions follow below.
+The desktop port is in progress. Calendar, People and Tasks have basic editors. Opening these views on Outlook refreshes the default calendar, contacts or default task list in the background. Shared calendars, advanced recurrence, scheduled delivery, rich compose, attachment management, OAuth setup for generic IMAP, and password-protected Proton composition still lack native feature parity. Live provider behavior needs verification with authorized accounts. The browser client and its own verification instructions follow below.
 
 ## Legacy browser client
 
