@@ -95,9 +95,11 @@ pub fn to_graph(change: &Value) -> Result<Value> {
             }
             continue;
         }
+        // Sent exactly as given: a time Microsoft returned (fraction of a
+        // second included) goes back unchanged.
         let at = val(t, "/dateTime");
         let zone = val(t, "/timeZone");
-        if NaiveDateTime::parse_from_str(&at, "%Y-%m-%dT%H:%M:%S").is_err() || zone.trim().is_empty() {
+        if graph_time(&at).is_none() || zone.trim().is_empty() {
             return Err("Enter when automatic replies start and end, with a time zone.".into());
         }
         setting[key] = json!({"dateTime":at,"timeZone":zone});
@@ -110,13 +112,25 @@ pub fn to_graph(change: &Value) -> Result<Value> {
     Ok(json!({"automaticRepliesSetting":setting}))
 }
 
-/// "2026-12-20T08:00:00.0000000" (Microsoft's form) as a date and time.
+/// A Graph dateTime: "2026-12-20T08:00:00", with or without a fraction of
+/// a second of any length ("2026-12-20T08:00:00.0000000", Microsoft's form).
+/// Digits past nanoseconds are dropped.
+pub fn graph_time(at: &str) -> Option<NaiveDateTime> {
+    let (whole, fraction) = match at.trim().split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (at.trim(), None),
+    };
+    let t = NaiveDateTime::parse_from_str(whole, "%Y-%m-%dT%H:%M:%S").ok()?;
+    let Some(fraction) = fraction else { return Some(t) };
+    if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let nanos: u32 = format!("{:0<9}", &fraction[..fraction.len().min(9)]).parse().ok()?;
+    Some(t + Duration::nanoseconds(nanos.into()))
+}
+/// A stored dateTime as a date and time: Graph's form, or minutes only.
 pub fn parse_time(at: &str) -> Option<NaiveDateTime> {
-    let at = at.trim();
-    let whole = at.split('.').next().unwrap_or(at);
-    NaiveDateTime::parse_from_str(whole, "%Y-%m-%dT%H:%M:%S")
-        .or_else(|_| NaiveDateTime::parse_from_str(whole, "%Y-%m-%dT%H:%M"))
-        .ok()
+    graph_time(at).or_else(|| NaiveDateTime::parse_from_str(at.trim(), "%Y-%m-%dT%H:%M").ok())
 }
 /// A form time ("2026-12-20 08:00") as Microsoft's dateTime.
 pub fn form_time(text: &str) -> Result<String> {
@@ -124,6 +138,17 @@ pub fn form_time(text: &str) -> Result<String> {
     NaiveDateTime::parse_from_str(&t, "%Y-%m-%d %H:%M")
         .map(|t| t.format("%Y-%m-%dT%H:%M:%S").to_string())
         .map_err(|_| format!("Enter times as YYYY-MM-DD HH:MM, for example 2026-12-24 09:00 (got \"{}\").", text.trim()).into())
+}
+/// A form time that may name its own time zone after it, in brackets
+/// ("2026-12-20 08:00 (Custom Zone)"), as Microsoft's dateTime and that zone.
+pub fn form_entry(text: &str) -> Result<(String, Option<String>)> {
+    let t = text.trim();
+    if let Some((time, rest)) = t.strip_suffix(')').and_then(|t| t.split_once('(')) {
+        if !rest.trim().is_empty() {
+            return Ok((form_time(time)?, Some(rest.trim().to_owned())));
+        }
+    }
+    Ok((form_time(t)?, None))
 }
 
 /// No time zone is more than 14 hours from UTC.
@@ -143,16 +168,21 @@ fn bound(setting: &Value, key: &str) -> Option<Bound> {
     Some(Bound { written, zone, at })
 }
 /// A `{dateTime, timeZone}` pair as the form shows it in `zone`: the same
-/// instant, converted when both zones are known, else the time as written.
+/// instant, converted when both zones are known. A time that can't be
+/// converted shows as written with its own zone after it in brackets
+/// (`form_entry` reads it back in that zone), so it is never taken for a
+/// time in `zone`.
 pub fn shown_in(pair: &Value, zone: &str) -> String {
     let Some(written) = parse_time(&val(pair, "/dateTime")) else { return String::new() };
     let own = val(pair, "/timeZone");
-    let local = if own.trim() == zone.trim() {
-        written
-    } else {
-        crate::zones::instant(written, &own).and_then(|at| crate::zones::wall_clock(at, zone)).unwrap_or(written)
-    };
-    local.format("%Y-%m-%d %H:%M").to_string()
+    let text = |t: NaiveDateTime| t.format("%Y-%m-%d %H:%M").to_string();
+    if own.trim() == zone.trim() || own.trim().is_empty() {
+        return text(written);
+    }
+    match crate::zones::instant(written, &own).and_then(|at| crate::zones::wall_clock(at, zone)) {
+        Some(local) => text(local),
+        None => format!("{} ({})", text(written), own.trim()),
+    }
 }
 /// A `{dateTime, timeZone}` pair as an exact instant, when its zone is known.
 pub fn pair_instant(pair: &Value) -> Option<DateTime<Utc>> {
@@ -271,6 +301,28 @@ mod tests {
     }
 
     #[test]
+    fn times_as_microsoft_returns_them_go_back_unchanged() {
+        // Microsoft returns seven digits of fraction; any number is accepted
+        // and the text is sent back exactly as it came.
+        for at in ["2026-12-20T08:00:00", "2026-12-20T08:00:00.0000000", "2026-12-20T08:00:00.5", "2026-12-20T08:00:00.1234567891234"] {
+            let pair = json!({"dateTime":at,"timeZone":"Pacific Standard Time"});
+            let body = to_graph(&json!({"status":"scheduled","scheduledStartDateTime":pair,"scheduledEndDateTime":pair})).unwrap();
+            assert_eq!(body["automaticRepliesSetting"]["scheduledStartDateTime"], pair, "{at}");
+            assert_eq!(body["automaticRepliesSetting"]["scheduledEndDateTime"], pair, "{at}");
+        }
+        let start = |at: &str| to_graph(&json!({"status":"disabled","scheduledStartDateTime":{"dateTime":at,"timeZone":"UTC"}}));
+        for bad in ["2026-12-20T08:00:00.", "2026-12-20T08:00:00.5Z", "2026-12-20T08:00:00.x", "2026-12-20T08:00", "2026-12-20"] {
+            assert!(start(bad).is_err(), "{bad}");
+        }
+        let t = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").unwrap();
+        assert_eq!(graph_time("2026-12-20T08:00:00.0000000"), Some(t("2026-12-20T08:00:00")));
+        assert_eq!(graph_time(" 2026-12-20T08:00:00.25 "), Some(t("2026-12-20T08:00:00.25")));
+        assert_eq!(graph_time("2026-12-20T08:00:00.1234567891"), Some(t("2026-12-20T08:00:00.123456789")));
+        assert_eq!(parse_time("2026-12-20T08:00"), Some(t("2026-12-20T08:00:00")));
+        assert_eq!(parse_time("2026-12-20T08:00:00.x"), None);
+    }
+
+    #[test]
     fn form_times_keep_their_time_zone() {
         assert_eq!(form_time("2026-12-20 08:00").unwrap(), "2026-12-20T08:00:00");
         assert_eq!(form_time(" 2026-12-20T08:30 ").unwrap(), "2026-12-20T08:30:00");
@@ -283,7 +335,17 @@ mod tests {
         let tokyo = json!({"dateTime":"2026-12-20T08:00:00.0000000","timeZone":"Tokyo Standard Time"});
         assert_eq!(shown_in(&tokyo, "Tokyo Standard Time"), "2026-12-20 08:00");
         assert_eq!(shown_in(&tokyo, "W. Europe Standard Time"), "2026-12-20 00:00");
-        assert_eq!(shown_in(&tokyo, "Mars Standard Time"), "2026-12-20 08:00", "an unknown zone keeps the time as written");
+        // A time that can't be converted keeps its own zone beside it.
+        assert_eq!(shown_in(&tokyo, "Mars Standard Time"), "2026-12-20 08:00 (Tokyo Standard Time)");
+        let custom = json!({"dateTime":"2026-12-20T08:00:00.0000000","timeZone":"tzone://Microsoft/Custom"});
+        assert_eq!(shown_in(&custom, "Tokyo Standard Time"), "2026-12-20 08:00 (tzone://Microsoft/Custom)");
+        assert_eq!(shown_in(&custom, "tzone://Microsoft/Custom"), "2026-12-20 08:00", "already in the shown zone");
+        // And reads back in that zone.
+        assert_eq!(form_entry("2026-12-20 08:00 (tzone://Microsoft/Custom)").unwrap(),
+            ("2026-12-20T08:00:00".to_owned(), Some("tzone://Microsoft/Custom".to_owned())));
+        assert_eq!(form_entry(" 2026-12-21 09:30 ").unwrap(), ("2026-12-21T09:30:00".to_owned(), None));
+        assert!(form_entry("2026-12-21 09:30 ()").is_err());
+        assert!(form_entry("soon (UTC)").is_err());
         assert_eq!(pair_instant(&tokyo), Some(at("2026-12-19T23:00:00Z")));
         assert_eq!(label(&STATUSES, &STATUS_CHOICES, "scheduled"), "On during a time range");
         assert_eq!(value(&AUDIENCES, &AUDIENCE_CHOICES, "My contacts only"), "contactsOnly");

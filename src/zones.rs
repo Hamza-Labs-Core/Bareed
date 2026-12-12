@@ -2,8 +2,16 @@
 //! "Pacific Standard Time", or IANA names such as "Europe/Berlin") read as
 //! real time zones, so a wall-clock time in one becomes an exact instant,
 //! daylight saving time included.
-use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Utc};
-use chrono_tz::Tz;
+//!
+//! The rules come from the IANA time zone database bundled in Bareed
+//! (`jiff-tzdb`), never from the system, so every platform reads a time the
+//! same way and recent changes (such as Canada's and Morocco's in 2026) are
+//! known even where the system's copy is old.
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
+use jiff::tz::{TimeZone, TimeZoneDatabase};
+use std::sync::LazyLock;
+
+static DATABASE: LazyLock<TimeZoneDatabase> = LazyLock::new(TimeZoneDatabase::bundled);
 
 /// Windows time zone names and the IANA zone each stands for: CLDR's
 /// windowsZones primary ("001") mappings, plus the retired names Exchange
@@ -19,12 +27,15 @@ const WINDOWS: &[(&str, &str)] = &[
     ("Pacific Standard Time (Mexico)", "America/Tijuana"),
     ("UTC-08", "Etc/GMT+8"),
     ("Pacific Standard Time", "America/Los_Angeles"),
+    ("British Columbia Standard Time", "America/Vancouver"),
     ("US Mountain Standard Time", "America/Phoenix"),
     ("Mountain Standard Time (Mexico)", "America/Mazatlan"),
     ("Mountain Standard Time", "America/Denver"),
+    ("Alberta Standard Time", "America/Edmonton"),
     ("Yukon Standard Time", "America/Whitehorse"),
     ("Central America Standard Time", "America/Guatemala"),
     ("Central Standard Time", "America/Chicago"),
+    ("Manitoba Standard Time", "America/Winnipeg"),
     ("Easter Island Standard Time", "Pacific/Easter"),
     ("Central Standard Time (Mexico)", "America/Mexico_City"),
     ("Canada Central Standard Time", "America/Regina"),
@@ -155,31 +166,43 @@ const WINDOWS: &[(&str, &str)] = &[
 
 /// The time zone a Windows or IANA name stands for; None when Bareed
 /// doesn't know the name.
-pub fn zone(name: &str) -> Option<Tz> {
+pub fn zone(name: &str) -> Option<TimeZone> {
     let name = name.trim();
     if name.is_empty() {
         return None;
     }
-    if let Some((_, iana)) = WINDOWS.iter().find(|(w, _)| w.eq_ignore_ascii_case(name)) {
-        return iana.parse().ok();
-    }
-    name.parse().ok()
+    let iana = WINDOWS.iter().find(|(w, _)| w.eq_ignore_ascii_case(name)).map_or(name, |(_, iana)| iana);
+    DATABASE.get(iana).ok()
 }
 
 /// A wall-clock time in the named zone as an exact instant. In a daylight
-/// saving gap it is the same time an hour later; in a repeated hour, the
-/// first of the two.
+/// saving gap it is read with the offset from before the gap (02:30 on a
+/// spring-forward day is 03:30); in a repeated hour, it is the first of the two.
 pub fn instant(local: NaiveDateTime, name: &str) -> Option<DateTime<Utc>> {
-    let tz = zone(name)?;
-    tz.from_local_datetime(&local)
-        .earliest()
-        .or_else(|| tz.from_local_datetime(&(local + Duration::hours(1))).earliest())
-        .map(|t| t.with_timezone(&Utc))
+    let civil = jiff::civil::DateTime::new(
+        local.year().try_into().ok()?,
+        local.month() as i8,
+        local.day() as i8,
+        local.hour() as i8,
+        local.minute() as i8,
+        local.second() as i8,
+        local.nanosecond().try_into().ok()?,
+    )
+    .ok()?;
+    let at = zone(name)?.to_ambiguous_timestamp(civil).compatible().ok()?;
+    DateTime::from_timestamp(at.as_second(), at.subsec_nanosecond().try_into().ok()?)
 }
 
 /// An instant as wall-clock time in the named zone.
 pub fn wall_clock(at: DateTime<Utc>, name: &str) -> Option<NaiveDateTime> {
-    Some(at.with_timezone(&zone(name)?).naive_local())
+    let stamp = jiff::Timestamp::new(at.timestamp(), at.timestamp_subsec_nanos().try_into().ok()?).ok()?;
+    let t = zone(name)?.to_datetime(stamp);
+    NaiveDate::from_ymd_opt(t.year().into(), t.month() as u32, t.day() as u32)?.and_hms_nano_opt(
+        t.hour() as u32,
+        t.minute() as u32,
+        t.second() as u32,
+        t.subsec_nanosecond() as u32,
+    )
 }
 
 #[cfg(test)]
@@ -196,7 +219,7 @@ mod tests {
     #[test]
     fn every_windows_name_maps_to_a_known_zone() {
         for (windows, iana) in WINDOWS {
-            assert!(iana.parse::<Tz>().is_ok(), "{windows} -> {iana}");
+            assert!(DATABASE.get(iana).is_ok(), "{windows} -> {iana}");
         }
     }
 
@@ -217,5 +240,35 @@ mod tests {
         assert!(zone("tzone://Microsoft/Custom").is_none());
         assert!(zone("").is_none());
         assert!(instant(local("2026-12-20T08:00"), "Mars Standard Time").is_none());
+    }
+
+    #[test]
+    fn the_bundled_time_zone_data_is_from_2026e_or_later() {
+        // tzdb 2026e (Manitoba) is the oldest release with every 2026 rule
+        // the tests below rely on. Versions sort as text ("2026e" < "2026f").
+        assert!(jiff_tzdb::VERSION >= "2026e", "bundled tzdb {}", jiff_tzdb::VERSION);
+        assert!(!DATABASE.is_definitively_empty());
+    }
+
+    #[test]
+    fn the_2026_changes_in_canada_and_morocco_are_known() {
+        // tzdb NEWS: British Columbia permanent -07 (2026b), Alberta
+        // permanent -06 (2026c), Manitoba permanent -05 (2026e), each
+        // modelled from 2026-11-01 02:00; Morocco permanent +00 from
+        // 2026-09-20 (2026c). Older data has -08, -07, -06 and +01 here.
+        let noon = local("2026-12-20T12:00");
+        assert_eq!(instant(noon, "America/Vancouver"), Some(utc("2026-12-20T19:00:00Z")));
+        assert_eq!(instant(noon, "British Columbia Standard Time"), Some(utc("2026-12-20T19:00:00Z")));
+        assert_eq!(instant(noon, "America/Edmonton"), Some(utc("2026-12-20T18:00:00Z")));
+        assert_eq!(instant(noon, "Alberta Standard Time"), Some(utc("2026-12-20T18:00:00Z")));
+        assert_eq!(instant(noon, "America/Winnipeg"), Some(utc("2026-12-20T17:00:00Z")));
+        assert_eq!(instant(noon, "Manitoba Standard Time"), Some(utc("2026-12-20T17:00:00Z")));
+        assert_eq!(instant(noon, "Africa/Casablanca"), Some(utc("2026-12-20T12:00:00Z")));
+        assert_eq!(instant(noon, "Morocco Standard Time"), Some(utc("2026-12-20T12:00:00Z")));
+        assert_eq!(wall_clock(utc("2026-12-20T12:00:00Z"), "America/Vancouver"), Some(local("2026-12-20T05:00")));
+        assert_eq!(wall_clock(utc("2026-12-20T12:00:00Z"), "Africa/Casablanca"), Some(noon));
+        // Unchanged neighbours: Los Angeles and Chicago still fall back.
+        assert_eq!(instant(noon, "Pacific Standard Time"), Some(utc("2026-12-20T20:00:00Z")));
+        assert_eq!(instant(noon, "Central Standard Time"), Some(utc("2026-12-20T18:00:00Z")));
     }
 }

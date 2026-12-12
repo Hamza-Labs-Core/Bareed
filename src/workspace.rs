@@ -1685,7 +1685,7 @@ impl Workspace {
             "start":pair("scheduledStartDateTime"),"end":pair("scheduledEndDateTime"),
             "shownStart":start,"shownEnd":end,"shownZone":zone});
         ui.set_form_title(format!("Automatic replies for {}", acc.email).into());
-        ui.set_status("Write the reply people in your organization get in the box below. Times are in the time zone shown.".into());
+        ui.set_status("Write the reply people in your organization get in the box below. Times are in the time zone shown, unless a time names its own zone in brackets.".into());
     }
     /// A signature or automatic replies setting was saved or read: the
     /// account list (and the banner) use it at once.
@@ -1895,9 +1895,11 @@ const AUTO_END: &str = "End (YYYY-MM-DD HH:MM)";
 const AUTO_ZONE: &str = "Time zone";
 const AUTO_EXTERNAL: &str = "Reply outside your organization (leave empty to send the same reply)";
 /// The change the automatic replies form asks for. An edited time goes to
-/// Microsoft as written, in the time zone the form names; a time left as
-/// shown (zone included) goes back exactly as Microsoft had it, so a start
-/// and end kept in different zones never move. A reply message is sent only
+/// Microsoft as written, in the time zone the form names, or in the zone
+/// written after it in brackets (how the form shows a time it can't convert
+/// to the form's zone, so editing it never moves it to another zone); a time
+/// left as shown (zone included) goes back exactly as Microsoft had it, so a
+/// start and end kept in different zones never move. A reply message is sent only
 /// when it was edited, so formatting set in Outlook survives other changes.
 fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Result<Value> {
     use crate::autoreply::*;
@@ -1924,7 +1926,8 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
             if kept.is_object() && text == val(original, shown) && zone == val(original, "/shownZone") {
                 return Ok(kept.clone());
             }
-            Ok(json!({"dateTime":form_time(&text)?,"timeZone":zone}))
+            let (at, own) = form_entry(&text)?;
+            Ok(json!({"dateTime":at,"timeZone":own.unwrap_or_else(|| zone.clone())}))
         };
         let start = time(AUTO_START, "start", "/shownStart")?;
         let end = time(AUTO_END, "end", "/shownEnd")?;
@@ -2373,6 +2376,46 @@ mod account_settings_tests {
         assert_eq!(change["scheduledEndDateTime"], json!({"dateTime":"2026-12-28T01:00:00","timeZone":"UTC"}));
         // An edited end before the kept start (compared as instants) is refused.
         assert!(auto_reply_change(&scheduled("2026-12-20 08:00", "2026-12-20 07:59", "Tokyo Standard Time"), "Away.", &original).is_err());
+        // Whatever the form makes is a valid PATCH, Microsoft's fractional
+        // seconds included, and the times left alone go back as they came.
+        let untouched = auto_reply_change(&scheduled("2026-12-20 08:00", "2026-12-28 01:00", "Tokyo Standard Time"), "Back soon.", &original).unwrap();
+        let body = crate::autoreply::to_graph(&untouched).expect("a schedule as Microsoft returned it can be saved");
+        assert_eq!(body["automaticRepliesSetting"]["scheduledStartDateTime"], start);
+        assert_eq!(body["automaticRepliesSetting"]["scheduledEndDateTime"], end);
+        assert_eq!(body["automaticRepliesSetting"]["internalReplyMessage"], "<html><body>Back soon.</body></html>");
+        let edited = auto_reply_change(&scheduled("2026-12-21 09:00", "2026-12-28 01:00", "Tokyo Standard Time"), "Away.", &original).unwrap();
+        let body = crate::autoreply::to_graph(&edited).unwrap();
+        assert_eq!(body["automaticRepliesSetting"]["scheduledStartDateTime"]["dateTime"], "2026-12-21T09:00:00");
+        assert_eq!(body["automaticRepliesSetting"]["scheduledEndDateTime"], end);
+    }
+
+    #[test]
+    fn a_time_in_a_zone_bareed_cannot_convert_keeps_its_zone() {
+        // The start is in Tokyo; the end in a zone Bareed doesn't know, so
+        // the form can't show it in Tokyo time: it shows as written, with
+        // its own zone beside it.
+        let start = json!({"dateTime":"2026-12-20T08:00:00.0000000","timeZone":"Tokyo Standard Time"});
+        let end = json!({"dateTime":"2026-12-27T17:00:00.0000000","timeZone":"tzone://Microsoft/Custom"});
+        let shown_end = crate::autoreply::shown_in(&end, "Tokyo Standard Time");
+        assert_eq!(shown_end, "2026-12-27 17:00 (tzone://Microsoft/Custom)");
+        let original = json!({"internal":"Away.","external":"Away.","start":start,"end":end,
+            "shownStart":"2026-12-20 08:00","shownEnd":shown_end,"shownZone":"Tokyo Standard Time"});
+        let scheduled = |s: &str, e: &str, zone: &str| form("On during a time range", s, e, zone, "No", "");
+        // Left alone: back exactly as it was.
+        let change = auto_reply_change(&scheduled("2026-12-20 08:00", &shown_end, "Tokyo Standard Time"), "Away.", &original).unwrap();
+        assert_eq!(change["scheduledEndDateTime"], end);
+        // Edited: the new time, still in its own zone, not in Tokyo's.
+        let change = auto_reply_change(&scheduled("2026-12-20 08:00", "2026-12-29 10:00 (tzone://Microsoft/Custom)", "Tokyo Standard Time"), "Away.", &original).unwrap();
+        assert_eq!(change["scheduledEndDateTime"], json!({"dateTime":"2026-12-29T10:00:00","timeZone":"tzone://Microsoft/Custom"}));
+        assert_eq!(change["scheduledStartDateTime"], start);
+        // A new form zone moves the start, but the end keeps the zone it names.
+        let change = auto_reply_change(&scheduled("2026-12-20 08:00", &shown_end, "UTC"), "Away.", &original).unwrap();
+        assert_eq!(change["scheduledStartDateTime"], json!({"dateTime":"2026-12-20T08:00:00","timeZone":"UTC"}));
+        assert_eq!(change["scheduledEndDateTime"], json!({"dateTime":"2026-12-27T17:00:00","timeZone":"tzone://Microsoft/Custom"}));
+        assert!(crate::autoreply::to_graph(&change).is_ok());
+        // Only removing the zone from beside the time puts it in the form's zone.
+        let change = auto_reply_change(&scheduled("2026-12-20 08:00", "2026-12-29 10:00", "Tokyo Standard Time"), "Away.", &original).unwrap();
+        assert_eq!(change["scheduledEndDateTime"], json!({"dateTime":"2026-12-29T10:00:00","timeZone":"Tokyo Standard Time"}));
     }
 
     #[test]
