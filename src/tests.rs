@@ -934,8 +934,9 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
             "end":{"dateTime":format!("2026-12-{day}T05:15:00.0000000"),"timeZone":"UTC"},"location":{"displayName":""}})
         };
         match (method, path) {
-            ("POST", "/v1.0/me/calendar/events") if body["subject"] == "Reject" => graph_error(400, "ErrorInvalidRequest"),
-            ("POST", "/v1.0/me/calendar/events") => {
+            ("GET", "/v1.0/me/calendar") => (200, json!({"id":"cal-1"})),
+            ("POST", "/v1.0/me/calendars/cal-1/events") if body["subject"] == "Reject" => graph_error(400, "ErrorInvalidRequest"),
+            ("POST", "/v1.0/me/calendars/cal-1/events") => {
                 let id = format!("ev{}", events.len() + 1);
                 let mut event = graph_times(body.clone());
                 event["id"] = json!(id);
@@ -986,7 +987,7 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
         writes(&log),
         [(
             "POST".to_owned(),
-            "/v1.0/me/calendar/events".to_owned(),
+            "/v1.0/me/calendars/cal-1/events".to_owned(),
             json!({"subject":"Planning","isAllDay":false,"start":{"dateTime":"2026-12-14T06:00:00","timeZone":"UTC"},
                 "end":{"dateTime":"2026-12-14T07:30:00","timeZone":"UTC"},"location":{"displayName":"Room 5"}})
         )]
@@ -1008,7 +1009,7 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
         writes(&log),
         [(
             "PATCH".to_owned(),
-            "/v1.0/me/calendar/events/ev1".to_owned(),
+            "/v1.0/me/calendars/cal-1/events/ev1".to_owned(),
             json!({"subject":"Planning (moved)","isAllDay":false,"start":{"dateTime":"2026-12-15T10:00:00","timeZone":"UTC"},
                 "end":{"dateTime":"2026-12-15T11:00:00","timeZone":"UTC"},"location":{"displayName":"Room 6"}})
         )]
@@ -2013,7 +2014,10 @@ fn meeting_messages_from_a_graph_delta_page_offer_answers_only_when_they_may_be_
 
 #[test]
 fn a_new_event_without_a_calendar_choice_is_stored_with_its_calendar_and_hides_with_it() {
-    let (url, log) = graph_fixture(|method, path, query, body, _base| match (method, path) {
+    let unknown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let u2 = unknown.clone();
+    let (url, log) = graph_fixture(move |method, path, query, body, _base| match (method, path) {
+        ("GET", "/v1.0/me/calendar") if u2.load(std::sync::atomic::Ordering::SeqCst) => graph_error(503, "ServiceUnavailable"),
         ("GET", "/v1.0/me/calendar") => {
             assert_eq!(query, "$select=id");
             (200, json!({"id":"main"}))
@@ -2034,6 +2038,14 @@ fn a_new_event_without_a_calendar_choice_is_stored_with_its_calendar_and_hides_w
         jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"title":title,"start":start,"end":end,"reminder":15}})).unwrap();
         s.events(&id).unwrap().into_iter().find(|e| e["subject"] == title).unwrap()
     };
+    // Calendars never listed yet and Microsoft won't name the default one:
+    // nothing is created, and the error says to try again.
+    let err = jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"title":"Lost","start":start,"end":end}})).unwrap_err();
+    assert_eq!(err.to_string(), crate::provider::graph::NO_DEFAULT_CALENDAR);
+    assert!(writes(&log).is_empty(), "nothing sent to Microsoft");
+    assert!(s.events(&id).unwrap().is_empty(), "nothing stored");
+    unknown.store(false, std::sync::atomic::Ordering::SeqCst);
+    log.lock().unwrap().clear();
     // Calendars never listed yet: Microsoft names its default calendar.
     let first = create("First");
     assert_eq!(val(&first, "/calendarId"), "main");
@@ -2125,4 +2137,25 @@ fn a_provider_refresh_wakes_the_reminder_clock_once_per_calendar_but_edits_wake_
     assert_eq!(s.calendar.current() - before, 2, "held while batching");
     drop(batch);
     assert_eq!(s.calendar.current() - before, 3, "signalled when the batch ends");
+}
+
+#[test]
+fn reminders_due_together_each_get_a_banner_dismissed_on_its_own() {
+    use slint::Model;
+    let list = slint::VecModel::<slint::SharedString>::default();
+    let rows = |l: &slint::VecModel<slint::SharedString>| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    // Two reminders at once: the second never replaces the first.
+    crate::queue_banner(&list, "Reminder: Standup · 09:00 (now)");
+    crate::queue_banner(&list, "Reminder: Review · 09:00 (now)");
+    crate::queue_banner(&list, "Reminder: Lunch · 12:00 (in 3 hours)");
+    assert_eq!(rows(&list), ["Reminder: Standup · 09:00 (now)", "Reminder: Review · 09:00 (now)", "Reminder: Lunch · 12:00 (in 3 hours)"]);
+    // Dismissing one leaves the others.
+    crate::dismiss_banner(&list, 1);
+    assert_eq!(rows(&list), ["Reminder: Standup · 09:00 (now)", "Reminder: Lunch · 12:00 (in 3 hours)"]);
+    // A stale index (a double click) changes nothing.
+    crate::dismiss_banner(&list, 5);
+    crate::dismiss_banner(&list, -1);
+    assert_eq!(list.row_count(), 2);
+    crate::dismiss_banners(&list);
+    assert_eq!(list.row_count(), 0);
 }

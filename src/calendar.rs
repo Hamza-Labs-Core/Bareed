@@ -219,6 +219,12 @@ pub fn labels(sources: &[Source]) -> Vec<String> {
     }
     out
 }
+/// The calendars a new event can go to, with the labels the sidebar shows:
+/// labels are worked out over every calendar and then filtered, so a label
+/// always names the same calendar in the sidebar and in the event form.
+pub fn writable_labels(sources: &[Source]) -> Vec<(Source, String)> {
+    sources.iter().cloned().zip(labels(sources)).filter(|(c, _)| c.can_edit).collect()
+}
 #[derive(Clone, Debug)]
 pub struct Day {
     pub date: NaiveDate,

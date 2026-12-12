@@ -240,33 +240,44 @@ impl Clock {
         self.schedule.iter().filter(|(a, _)| self.loaded.contains(*a)).flat_map(|(_, d)| d.iter().cloned()).collect()
     }
     /// Shows the reminders due now, stopping early when `stop` says so.
-    /// Returns whether one was refused and should be tried again soon.
+    /// Showing one can take a while, so the clock (`now`) is read again
+    /// afterwards: a reminder that fell due meanwhile is shown in the same
+    /// pass instead of after the next sleep. Returns whether one was refused
+    /// and should be tried again soon; a refused one is not tried again in
+    /// the same pass.
     pub fn deliver(
         &mut self,
         b: &dyn Backend,
-        now: DateTime<Utc>,
+        now: &dyn Fn() -> DateTime<Utc>,
         show: &dyn Fn(&str, &str) -> bool,
         stop: &dyn Fn() -> bool,
     ) -> bool {
-        let ready = self.ready();
-        let mut refused = false;
-        for d in to_fire(&ready, &self.shown, now) {
-            if stop() {
+        let mut refused: HashSet<String> = HashSet::new();
+        loop {
+            let at = now();
+            let ready = self.ready();
+            let due: Vec<Due> = to_fire(&ready, &self.shown, at).into_iter().filter(|d| !refused.contains(&d.key)).cloned().collect();
+            if due.is_empty() {
                 break;
             }
-            let (title, text) = text(&Local, d, now);
-            if !show(&title, &text) {
-                refused = true;
-                continue;
-            }
-            // Recorded after showing: a crash in between shows it again after
-            // a restart instead of losing it. A failed write is kept and retried.
-            self.shown.insert(d.key.clone());
-            if b.mark_reminded(&d.account, &d.key, d.end).is_err() {
-                self.unsaved.push((d.account.clone(), d.key.clone(), d.end));
+            for d in due {
+                if stop() {
+                    return !refused.is_empty();
+                }
+                let (title, text) = text(&Local, &d, at);
+                if !show(&title, &text) {
+                    refused.insert(d.key);
+                    continue;
+                }
+                // Recorded after showing: a crash in between shows it again after
+                // a restart instead of losing it. A failed write is kept and retried.
+                self.shown.insert(d.key.clone());
+                if b.mark_reminded(&d.account, &d.key, d.end).is_err() {
+                    self.unsaved.push((d.account, d.key, d.end));
+                }
             }
         }
-        refused
+        !refused.is_empty()
     }
     /// How long until something needs doing, at most `IDLE`.
     pub fn wait(&self, now: DateTime<Utc>, refused: bool) -> std::time::Duration {
@@ -285,6 +296,54 @@ impl Clock {
     /// When to read the schedule again: soon after a failure, else in a while.
     pub fn rescan_in(&self) -> std::time::Duration {
         self.failed.values().copied().chain([self.list_failed]).max().filter(|n| *n > 0).map_or(RESCAN, backoff)
+    }
+}
+
+/// How long a reminder waits for the system to take its notification. A
+/// notification service that takes longer counts as not having shown it;
+/// the window's banner shows the reminder either way.
+pub const SYSTEM_NOTIFY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+type Notice = (String, String, std::sync::mpsc::SyncSender<bool>);
+/// Hands system notifications to a worker thread of their own and waits for
+/// each a bounded time, so a stalled notification service never holds up
+/// the reminder clock. While the worker is still stuck on an earlier
+/// notification, later ones are not queued behind it: they count as not
+/// shown at once.
+pub struct Courier {
+    jobs: std::sync::Mutex<std::sync::mpsc::Sender<Notice>>,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl Courier {
+    /// Starts the worker; `send` shows one notification and returns whether
+    /// the system took it. The worker ends when the courier is dropped (or,
+    /// if `send` never returns, is left behind).
+    pub fn new(send: impl Fn(&str, &str) -> bool + Send + 'static) -> Self {
+        let (jobs, inbox) = std::sync::mpsc::channel::<Notice>();
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = busy.clone();
+        std::thread::spawn(move || {
+            for (title, text, reply) in inbox {
+                let shown = send(&title, &text);
+                done.store(false, std::sync::atomic::Ordering::SeqCst);
+                let _ = reply.send(shown);
+            }
+        });
+        Self { jobs: std::sync::Mutex::new(jobs), busy }
+    }
+    /// Shows a notification and returns whether the system took it within `wait`.
+    pub fn notify(&self, title: &str, text: &str, wait: std::time::Duration) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.busy.swap(true, SeqCst) {
+            return false;
+        }
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        let sent = self.jobs.lock().map(|j| j.send((title.to_owned(), text.to_owned(), reply)).is_ok()).unwrap_or(false);
+        if !sent {
+            self.busy.store(false, SeqCst);
+            return false;
+        }
+        answer.recv_timeout(wait).unwrap_or(false)
     }
 }
 
@@ -357,7 +416,7 @@ pub fn spawn(store: std::sync::Arc<dyn Backend>, show: impl Fn(&str, &str) -> bo
                 cleanup_at = std::time::Instant::now() + CLEANUP;
             }
             clock.load_history(&*b);
-            let refused = clock.deliver(&*b, now, &show, &stop);
+            let refused = clock.deliver(&*b, &Utc::now, &show, &stop);
             let wait = clock
                 .wait(Utc::now(), refused)
                 .min(rescan_at.saturating_duration_since(std::time::Instant::now()));
@@ -639,11 +698,11 @@ mod tests {
         let now = at("2026-12-14T08:50:00Z");
         let never = || false;
         // Not delivered: not recorded, tried again shortly.
-        assert!(clock.deliver(&b, now, &|_, _| false, &never));
+        assert!(clock.deliver(&b, &|| now, &|_, _| false, &never));
         assert!(clock.shown.is_empty() && b.marked.lock().unwrap().is_empty());
         assert_eq!(clock.wait(now, true), RETRY);
         // Stopping: nothing more is shown.
-        assert!(!clock.deliver(&b, now, &|_, _| panic!("shown while stopping"), &|| true));
+        assert!(!clock.deliver(&b, &|| now, &|_, _| panic!("shown while stopping"), &|| true));
         // Delivered while the store can't write: shown once, kept to save.
         b.marks_fail.store(true, std::sync::atomic::Ordering::SeqCst);
         let shown = std::sync::atomic::AtomicUsize::new(0);
@@ -651,20 +710,122 @@ mod tests {
             shown.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             true
         };
-        assert!(!clock.deliver(&b, now, &show, &never));
+        assert!(!clock.deliver(&b, &|| now, &show, &never));
         assert_eq!(clock.unsaved.len(), 1);
         clock.save_pending(&b);
         assert_eq!(clock.unsaved.len(), 1, "still failing, still kept");
         // Cleanup re-reads histories but keeps what is not saved yet.
         clock.cleanup(&b, now);
         clock.load_history(&b);
-        assert!(!clock.deliver(&b, now, &show, &never));
+        assert!(!clock.deliver(&b, &|| now, &show, &never));
         assert_eq!(shown.load(std::sync::atomic::Ordering::SeqCst), 1, "never shown twice");
         assert_eq!(clock.wait(now, false), RETRY, "the write is retried soon");
         b.marks_fail.store(false, std::sync::atomic::Ordering::SeqCst);
         clock.save_pending(&b);
         assert!(clock.unsaved.is_empty());
         assert_eq!(b.marked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_reminder_due_while_another_is_shown_follows_at_once_but_a_refusal_waits() {
+        let utc = FixedOffset::east_opt(0).unwrap();
+        let b = fake(&["a"]);
+        let make = |id: &str, minutes: i64| {
+            let mut v = event(id, "2026-12-14T09:00:00", "2026-12-14T10:00:00", Some(minutes));
+            v["subject"] = json!(id);
+            reminder(&utc, "a", &v).unwrap()
+        };
+        let (first, second, refused) = (make("first", 15), make("second", 5), make("refused", 10));
+        b.events.lock().unwrap().insert("a".into(), Some(vec![first.clone(), second.clone(), refused.clone()]));
+        let mut clock = Clock::default();
+        clock.rescan(&b);
+        clock.load_history(&b);
+        // Only the first is due when the pass starts; showing it takes until
+        // after the others fall due (08:50 and 08:55).
+        let time = std::sync::Mutex::new(at("2026-12-14T08:46:00Z"));
+        let shown = std::sync::Mutex::new(vec![]);
+        let show = |title: &str, _: &str| {
+            shown.lock().unwrap().push(title.to_owned());
+            *time.lock().unwrap() = at("2026-12-14T08:56:00Z");
+            title != "Reminder: refused"
+        };
+        let refusal = clock.deliver(&b, &|| *time.lock().unwrap(), &show, &|| false);
+        assert!(refusal, "the refused one is retried soon");
+        assert_eq!(shown.lock().unwrap().len(), 3, "both later reminders tried in the same pass, the refused one only once");
+        assert!(clock.shown.contains(&first.key) && clock.shown.contains(&second.key));
+        assert!(!clock.shown.contains(&refused.key));
+        assert_eq!(clock.wait(at("2026-12-14T08:56:00Z"), refusal), RETRY);
+        // Nothing left but the refused one: without a refusal the wait is the idle one.
+        assert_eq!(clock.wait(at("2026-12-14T08:56:00Z"), false), IDLE);
+    }
+
+    #[test]
+    fn a_stalled_notification_service_costs_a_bounded_wait_and_never_queues_reminders() {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c2 = calls.clone();
+        let courier = Courier::new(move |title, _| {
+            c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if title == "hang" {
+                // The notification daemon stalls until released.
+                let _ = gate.lock().unwrap().recv();
+            }
+            title != "refuse"
+        });
+        let wait = std::time::Duration::from_millis(200);
+        assert!(courier.notify("ok", "", wait));
+        assert!(!courier.notify("refuse", "", wait));
+        let started = std::time::Instant::now();
+        assert!(!courier.notify("hang", "", wait), "a timeout is not delivered");
+        assert!(started.elapsed() < SECS(2), "{:?}", started.elapsed());
+        // Still stuck: the next one is not queued behind it and fails at once.
+        let started = std::time::Instant::now();
+        assert!(!courier.notify("ok", "", SECS(5)));
+        assert!(started.elapsed() < std::time::Duration::from_millis(100), "{:?}", started.elapsed());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3, "never handed to the stuck worker");
+        // Once the service recovers, notifications go through again.
+        release.send(()).unwrap();
+        let until = std::time::Instant::now() + SECS(5);
+        while !courier.notify("ok", "", wait) {
+            assert!(std::time::Instant::now() < until, "the worker recovers");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn the_banner_confirms_a_reminder_while_the_system_notification_hangs() {
+        let b = fake(&["a"]);
+        let start = (Utc::now() - Duration::minutes(1)).format("%Y-%m-%dT%H:%M:00").to_string();
+        let end = (Utc::now() + Duration::minutes(30)).format("%Y-%m-%dT%H:%M:00").to_string();
+        let utc = FixedOffset::east_opt(0).unwrap();
+        b.events.lock().unwrap().insert(
+            "a".into(),
+            Some(["one", "two"].iter().map(|id| reminder(&utc, "a", &event(id, &start, &end, Some(0))).unwrap()).collect()),
+        );
+        let b = std::sync::Arc::new(b);
+        // The system notification never returns; the banner always takes it.
+        let courier = Courier::new(|_, _| loop {
+            std::thread::sleep(SECS(60));
+        });
+        let banners = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let b2 = banners.clone();
+        let started = std::time::Instant::now();
+        let clock = spawn(b.clone(), move |title, text| {
+            b2.lock().unwrap().push(format!("{title} · {text}"));
+            // As in Bareed: the banner shows it, so it counts as delivered
+            // whatever the system notification does.
+            let _ = courier.notify(title, text, std::time::Duration::from_millis(300));
+            true
+        });
+        let until = std::time::Instant::now() + SECS(5);
+        while b.marked.lock().unwrap().len() < 2 {
+            assert!(std::time::Instant::now() < until, "both reminders recorded despite the hung service");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(started.elapsed() < SECS(3), "{:?}", started.elapsed());
+        assert_eq!(banners.lock().unwrap().len(), 2, "one banner each, none lost");
+        clock.stop();
     }
 
     #[test]

@@ -18,6 +18,9 @@ const JSON_ALLOWANCE: u64 = 64 << 10;
 const UPLOAD_CHUNK: usize = 320 * 1024 * 12;
 /// Fields Bareed keeps for each calendar and each event.
 const CALENDAR_FIELDS: &str = "id,name,color,hexColor,isDefaultCalendar,canEdit";
+/// A new event Bareed could not place: Microsoft did not name the default calendar.
+pub const NO_DEFAULT_CALENDAR: &str =
+    "Microsoft didn't say which calendar is your default, so the event wasn't created. Try again in a moment.";
 const EVENT_FIELDS: &str = "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees,\
 responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn";
 /// Like Python's quote(id, safe=""): everything but unreserved characters.
@@ -701,10 +704,15 @@ impl Graph {
         let id = val(data, "/id");
         // A new event with no calendar named goes to the default calendar,
         // named by ID so Bareed knows which calendar holds it. If Microsoft
-        // won't say, it is still created there and the next refresh tags it.
+        // won't say which that is, nothing is created: an event stored without
+        // its calendar would ignore that calendar being switched off.
         if kind == "calendar" && calendar.is_empty() && id.is_empty() && data["remove"] != true {
-            if let Ok(c) = self.req("GET", "/me/calendar", &[("$select", "id")], None) {
-                calendar = val(&c, "/id");
+            calendar = self
+                .req("GET", "/me/calendar", &[("$select", "id")], None)
+                .map(|c| val(&c, "/id"))
+                .unwrap_or_default();
+            if calendar.is_empty() {
+                return Err(NO_DEFAULT_CALENDAR.into());
             }
         }
         let mut path = if kind == "calendar" && !calendar.is_empty() {

@@ -120,8 +120,9 @@ pub fn install(ui: &Desktop) -> Timer {
 }
 
 /// Shows a desktop notification and returns whether the system took it.
-/// The system call can block, so call it from a background thread, never
-/// the UI thread.
+/// The system call can block (a stalled notification daemon), so reminders
+/// call it through `reminders::Courier`, which waits a bounded time; never
+/// call it on the UI thread.
 pub fn notify(title: &str, text: &str) -> bool {
     #[cfg(target_os = "macos")]
     let _ = notify_rust::set_application("dev.hamzalabs.bareed");

@@ -331,16 +331,39 @@ fn announce(ui: &Desktop, w: &Workspace, account: &str, fresh: &Value) {
 
 /// How long the reminder thread waits for the window to confirm it showed a reminder.
 const REMINDER_ACK: Duration = Duration::from_secs(5);
-/// Shows a reminder in the window's reminder banner, which stays visible over
-/// open editors and dialogs, and returns only once the UI thread has set it
-/// (or false when the window is gone or did not answer within `wait`).
-/// Call from a background thread: it waits for the UI thread.
+/// The window's reminder banners: one per reminder, oldest first, each
+/// dismissed on its own (or all at once). Runs `f` on the list, on the UI thread.
+fn with_banners<R>(ui: &Desktop, f: impl FnOnce(&slint::VecModel<slint::SharedString>) -> R) -> Option<R> {
+    use slint::Model;
+    let list = ui.get_reminders();
+    list.as_any().downcast_ref::<slint::VecModel<slint::SharedString>>().map(f)
+}
+/// Adds a reminder's banner below those already shown; none is replaced.
+fn queue_banner(list: &slint::VecModel<slint::SharedString>, line: &str) {
+    list.push(line.into());
+}
+/// Dismisses one banner; an index no longer shown changes nothing.
+fn dismiss_banner(list: &slint::VecModel<slint::SharedString>, index: i32) {
+    use slint::Model;
+    if let Some(i) = usize::try_from(index).ok().filter(|i| *i < list.row_count()) {
+        list.remove(i);
+    }
+}
+/// Dismisses every banner.
+fn dismiss_banners(list: &slint::VecModel<slint::SharedString>) {
+    list.set_vec(Vec::new());
+}
+/// Shows a reminder in the window's reminder banners, which stay visible over
+/// open editors and dialogs, and returns only once the UI thread has added it
+/// to the list (or false when the window is gone or did not answer within
+/// `wait`). Call from a background thread: it waits for the UI thread.
 fn show_reminder(ui: &slint::Weak<Desktop>, line: String, wait: Duration) -> bool {
     let (shown, ack) = mpsc::sync_channel(1);
     if ui
         .upgrade_in_event_loop(move |ui| {
-            ui.set_reminder(line.into());
-            let _ = shown.send(());
+            if with_banners(&ui, |list| queue_banner(list, &line)).is_some() {
+                let _ = shown.send(());
+            }
         })
         .is_err()
     {
@@ -453,6 +476,23 @@ fn start() -> Result<()> {
         .select()?;
     let guard = install_paths::installed_lock()?;
     let ui = Desktop::new()?;
+    ui.set_reminders(slint::ModelRc::new(slint::VecModel::<slint::SharedString>::default()));
+    ui.on_dismiss_reminder({
+        let weak = ui.as_weak();
+        move |i| {
+            if let Some(ui) = weak.upgrade() {
+                with_banners(&ui, |list| dismiss_banner(list, i));
+            }
+        }
+    });
+    ui.on_dismiss_reminders({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                with_banners(&ui, dismiss_banners);
+            }
+        }
+    });
     update::bind(
         &ui,
         guard.is_some() && env::args_os().len() == 1,
@@ -526,16 +566,19 @@ fn start() -> Result<()> {
                     }
                 });
                 let reminder_ui = ui.as_weak();
+                // The system call can wait on Explorer or the notification
+                // service: it runs on a worker of its own, waited for a while.
+                #[cfg(windows)]
+                let courier = reminders::Courier::new(tray::notify);
+                #[cfg(unix)]
+                let courier = reminders::Courier::new(unix::notify);
                 let clock = reminders::spawn(store.clone(), move |title, text| {
-                    // Runs on the reminder thread, which may wait: the system
-                    // call can wait on Explorer or the notification service.
-                    #[cfg(windows)]
-                    let notified = tray::notify(title, text);
-                    #[cfg(unix)]
-                    let notified = unix::notify(title, text);
-                    // The window shows it too, even over an open editor; with no
-                    // tray icon or notification service that is the reminder.
+                    // Runs on the reminder thread. The window shows the reminder
+                    // first, even over an open editor, whatever the system
+                    // notification does; with no tray icon or notification
+                    // service that is the reminder.
                     let shown = show_reminder(&reminder_ui, format!("{title} · {text}"), REMINDER_ACK);
+                    let notified = courier.notify(title, text, reminders::SYSTEM_NOTIFY_WAIT);
                     notified || shown
                 });
                 CLOCK.with(|c| *c.borrow_mut() = Some(clock));

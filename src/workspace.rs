@@ -1123,19 +1123,15 @@ impl Workspace {
                         }
                         self.draft_base = json!({"attendees":attendees});
                         // A new event goes to the calendar picked here; an existing one stays put.
-                        let writable: Vec<calendar::Source> = self
-                            .month
-                            .as_ref()
-                            .map(|m| m.calendars.iter().filter(|c| c.can_edit).cloned().collect())
-                            .unwrap_or_default();
+                        // Labels never repeat, so the choice maps back to one
+                        // calendar ID, and they are the sidebar's labels.
+                        let writable = self.month.as_ref().map(|m| calendar::writable_labels(&m.calendars)).unwrap_or_default();
                         if action == "New" && writable.len() > 1 {
-                            // Labels never repeat, so the choice maps back to one calendar ID.
-                            let labels = calendar::labels(&writable);
-                            let names: Vec<&str> = labels.iter().map(String::as_str).collect();
-                            let default = writable.iter().position(|c| c.default).unwrap_or(0);
-                            fields.push(choose_value("Calendar", &names, labels[default].clone()));
-                            self.draft_base["calendars"] = json!(writable.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
-                            self.draft_base["calendarLabels"] = json!(labels);
+                            let names: Vec<&str> = writable.iter().map(|(_, l)| l.as_str()).collect();
+                            let default = writable.iter().position(|(c, _)| c.default).unwrap_or(0);
+                            fields.push(choose_value("Calendar", &names, writable[default].1.clone()));
+                            self.draft_base["calendars"] = json!(writable.iter().map(|(c, _)| c.id.clone()).collect::<Vec<_>>());
+                            self.draft_base["calendarLabels"] = json!(writable.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>());
                         }
                         ("Event", fields)
                     }
@@ -1883,6 +1879,26 @@ mod event_form_tests {
             assert_eq!(super::picked_calendar(&base, label).as_deref(), Some(id), "{label}");
         }
         assert_eq!(super::picked_calendar(&base, "Nope"), None);
+    }
+
+    #[test]
+    fn the_picker_and_the_sidebar_give_each_calendar_the_same_label() {
+        let source = |id: &str, name: &str, can_edit: bool| crate::calendar::Source {
+            id: id.into(), name: name.into(), color: None, shown: true, can_edit, default: false,
+        };
+        // A read-only "Work" first: labelled alone, the writable one would be
+        // "Work" in the picker but "Work 2" in the sidebar.
+        let all = [source("shared", "Work", false), source("mine", "Work", true), source("home", "Home", true)];
+        let sidebar: Vec<(String, String)> = all.iter().map(|c| c.id.clone()).zip(crate::calendar::labels(&all)).collect();
+        assert_eq!(sidebar, [("shared".into(), "Work".into()), ("mine".into(), "Work 2".into()), ("home".into(), "Home".into())]);
+        let picker: Vec<(String, String)> = crate::calendar::writable_labels(&all).into_iter().map(|(c, l)| (c.id, l)).collect();
+        assert_eq!(picker, [("mine".to_owned(), "Work 2".to_owned()), ("home".to_owned(), "Home".to_owned())]);
+        for pair in &picker {
+            assert!(sidebar.contains(pair), "{pair:?} reads the same in the sidebar");
+        }
+        let base = json!({"calendars":["mine","home"],"calendarLabels":["Work 2","Home"]});
+        assert_eq!(super::picked_calendar(&base, "Work 2").as_deref(), Some("mine"));
+        assert_eq!(super::picked_calendar(&base, "Work"), None, "the read-only calendar is never offered");
     }
 
     #[test]
