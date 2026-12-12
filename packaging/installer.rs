@@ -2,7 +2,9 @@
 mod install;
 #[path = "../src/install_paths.rs"]
 mod paths;
-use slint::{winit_030::WinitWindowAccessor, ComponentHandle};
+#[cfg(not(windows))]
+use slint::winit_030::WinitWindowAccessor;
+use slint::ComponentHandle;
 use std::{
     env,
     process::Command,
@@ -34,6 +36,29 @@ fn start() -> Result<()> {
     let weak = ui.as_weak();
     ui.on_drag(move || {
         if let Some(ui) = weak.upgrade() {
+            #[cfg(windows)]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                use windows_sys::Win32::UI::{
+                    Input::KeyboardAndMouse::ReleaseCapture, WindowsAndMessaging::*,
+                };
+                let handle = ui.window().window_handle();
+                let Ok(handle) = handle.window_handle() else {
+                    return;
+                };
+                let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+                    return;
+                };
+                let hwnd = handle.hwnd.get() as _;
+                unsafe {
+                    // Complete the client press before Windows takes the physical release.
+                    let position = GetMessagePos() as isize;
+                    PostMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+                    ReleaseCapture();
+                    PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, position);
+                }
+            }
+            #[cfg(not(windows))]
             ui.window().with_winit_window(|w| {
                 let _ = w.drag_window();
             });

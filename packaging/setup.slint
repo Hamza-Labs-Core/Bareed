@@ -26,11 +26,19 @@ export component Setup inherits Window {
     callback go();callback cancel();callback drag();
     Rectangle{border-width:1px;border-color:#242429;
         background:@radial-gradient(circle,#16122b 0%, #0b0b0e 85%);
+        // Behind the controls so their clicks never start a window move.
+        TouchArea {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    root.drag();
+                }
+            }
+        }
         Text{x:27px;y:22px;text:"bareed";font-size:16px;font-weight:700;color:#ededf0;}
         Rectangle{x:88px;y:23px;width:54px;height:20px;border-radius:10px;border-color:#4c4c55;border-width:1px;background:#2e2e35;
             Text{text:"v"+root.version;color:#ededf0;font-size:11px;horizontal-alignment:center;vertical-alignment:center;}}
         Text{x:152px;y:25px;text:"For this user";font-size:11px;color:#93939b;}
-        TouchArea{height:58px;pointer-event(e)=>{if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {root.drag();}}}
         Rectangle{x:482px;y:14px;width:36px;height:36px;
             Text{text:"\u{00d7}";color:#93939b;font-size:19px;horizontal-alignment:center;vertical-alignment:center;}
             TouchArea{enabled:root.can-cancel;mouse-cursor:pointer;clicked=>{root.cancel();}}}
