@@ -240,13 +240,15 @@ fn native_window_responds_and_closes_during_stalled_provider_io() {
     store.connect_account(json!({"email":"fixture@example.test","provider":"imap","imapHost":"127.0.0.1","smtpHost":"127.0.0.1",
         "imapPort":listener.local_addr().unwrap().port(),"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"fixture","password":"fixture","folders":[]})).unwrap();
     drop(store);
+    // Test binaries live under target/release/deps or, with newer Cargo,
+    // target/release/build/<package>/<hash>; the app is in target/release.
     let exe = std::env::current_exe()
         .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("bareed-desktop.exe");
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join("bareed-desktop.exe"))
+        .find(|exe| exe.parent().is_some_and(|d| d.ends_with("release")) && exe.is_file())
+        .expect("Build the release executable first");
     let mut app = FixtureProcess(
         Command::new(exe)
             .arg("--data-dir")

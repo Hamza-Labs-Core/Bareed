@@ -148,7 +148,7 @@ export component Desktop inherits Window {
                         }
                     }
                     Label { text:"Folders";height:32px;font-weight:600;color:Colors.muted; }
-                    ScrollView { vertical-stretch:1; viewport-width:self.width;
+                    ScrollView { vertical-stretch:1; content-width:self.width;
                         VerticalLayout { alignment:start; spacing:2px;
                             for f[i] in root.folders: Rectangle { height:32px; border-radius:6px;
                                 background: root.heading==f.name ? Colors.paper : fh.has-hover ? Colors.hover : transparent;
@@ -168,7 +168,7 @@ export component Desktop inherits Window {
                     Rectangle { height:42px;background:Colors.toolbar;
                         HorizontalLayout {padding-left:12px;padding-right:6px;Label{text:root.heading;font-weight:700;font-size:15px;} Action{text:"↻";hint:"Refresh";trigger=>{root.cmd("Refresh");}} }
                     }
-                    ScrollView { viewport-width:self.width;vertical-stretch:1;
+                    ScrollView { content-width:self.width;vertical-stretch:1;
                         VerticalLayout { alignment:start;
                             for r[i] in root.rows: Rectangle { height:root.mode=="Mail" ? 76px : 60px;background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
                                 if i==root.picked: Rectangle {width:3px;x:0;background:Colors.accent;}
@@ -261,7 +261,7 @@ export component Desktop inherits Window {
                                 for action in root.tools: Action { text:action; visible: action != "New event"; width: action == "New event" ? 0px : self.preferred-width; trigger=>{root.cmd(action);} }
                             }
                         }
-                        ScrollView { vertical-stretch:1; viewport-width:self.width;
+                        ScrollView { vertical-stretch:1; content-width:self.width;
                             VerticalLayout { alignment:start; padding:8px; spacing:6px;
                                 if root.agenda.length == 0: VerticalLayout { padding:12px; spacing:8px;
                                     Text { text:"Nothing scheduled."; color:Colors.muted; font-size:13px; }
@@ -292,7 +292,7 @@ export component Desktop inherits Window {
                             for action in root.tools: Action{text:action;hint:action;trigger=>{root.cmd(action);}}
                         }
                     }
-                    ScrollView{viewport-width:self.width;vertical-stretch:1;
+                    ScrollView{content-width:self.width;vertical-stretch:1;
                         VerticalLayout {padding:24px;spacing:15px;alignment:start;
                             Label{text:root.sender;font-weight:600;font-size:14px;}
                             Label{text:root.info;font-size:12px;color:Colors.muted;wrap:word-wrap;}
@@ -308,7 +308,7 @@ export component Desktop inherits Window {
                         }
                     }
                 }
-                if root.mode=="Settings": ScrollView { viewport-width:self.width;
+                if root.mode=="Settings": ScrollView { content-width:self.width;
                     VerticalLayout {padding:28px;spacing:22px;alignment:start;
                         Label{text:"Settings";font-size:22px;font-weight:600;height:34px;}
                         Section { title:"Accounts"; note: root.account-names.length == 0 ? "No mailbox connected yet. Calendar, People and Tasks are kept on this computer until you add one." : "Mailboxes connected to Bareed on this computer.";
@@ -352,7 +352,7 @@ export component Desktop inherits Window {
         Rectangle { width:min(580px,parent.width - 60px);height:min(root.form-height,parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
             VerticalLayout{padding:20px;spacing:10px;
                 Label{text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
-                ScrollView {viewport-width:self.width;vertical-stretch:1;
+                ScrollView {content-width:self.width;vertical-stretch:1;
                     VerticalLayout{spacing:8px;alignment:start;
                         for field[i] in root.fields: VerticalLayout{spacing:3px;
                             Label{text:field.label;color:Colors.body;height:20px;}

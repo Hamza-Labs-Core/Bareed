@@ -16,7 +16,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PAYLOAD: &[u8] = include_bytes!(env!("BAREED_PAYLOAD"));
-slint::slint! {export {Setup} from "packaging/setup.slint";}
+slint::slint! { #[edition = "1.19"] export {Setup} from "packaging/setup.slint"; }
 
 fn start() -> Result<()> {
     let dir = paths::destination()?;

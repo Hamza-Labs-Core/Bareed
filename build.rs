@@ -1,21 +1,16 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{env, path::PathBuf};
 
 fn main() {
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
+    // Resource 101 is the app icon: the executable, the window and the tray use it.
     println!("cargo:rerun-if-changed=website/bareed.ico");
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let script = out.join("bareed.rc");
-    let resource = out.join("bareed.res");
-    std::fs::write(&script, "101 ICON \"website/bareed.ico\"\n").unwrap();
-    let status = Command::new("rc.exe")
-        .arg("/nologo")
-        .arg("/fo")
-        .arg(&resource)
-        .arg(script)
-        .status()
-        .expect("Run Cargo from the Visual Studio Developer Command Prompt");
-    assert!(status.success(), "Icon compilation failed");
-    println!("cargo:rustc-link-arg={}", resource.display());
+    let icon = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("website/bareed.ico");
+    let script = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("bareed.rc");
+    let quoted = icon.display().to_string().replace('\\', "\\\\");
+    std::fs::write(&script, format!("101 ICON \"{quoted}\"\n")).unwrap();
+    embed_resource::compile(&script, embed_resource::NONE)
+        .manifest_required()
+        .expect("Unable to compile the Windows icon resource");
 }
