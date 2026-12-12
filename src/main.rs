@@ -4,6 +4,7 @@ mod install_paths;
 mod jobs;
 mod provider;
 mod reader;
+mod reminders;
 mod rich;
 mod rules;
 mod store;
@@ -35,7 +36,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda} from "src/ui/desktop.slint"; }
+slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda, CalSource} from "src/ui/desktop.slint"; }
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -139,7 +140,7 @@ impl WorkQueues {
     fn submit(&self, work: Work, network_account: bool) -> bool {
         let network = match work.request["op"].as_str() {
             Some("account" | "autoconfig" | "sync" | "refresh-organizer") => true,
-            Some("send" | "folder" | "item" | "remove-item") => network_account,
+            Some("send" | "folder" | "item" | "remove-item" | "rsvp") => network_account,
             _ => false,
         };
         (if network { &self.provider } else { &self.local })
@@ -237,6 +238,12 @@ fn workers(
                                 "account" => "Account connected.".into(),
                                 "remove-account" => "Account removed from this computer.".into(),
                                 "run" => format!("{} messages matched.", v["matched"]),
+                                "rsvp" => match v["response"].as_str() {
+                                    Some("decline") => "Meeting declined.".into(),
+                                    Some("tentativelyAccept") => "Answered tentatively.".into(),
+                                    _ => "Meeting accepted.".into(),
+                                },
+                                "calendar-visibility" => String::new(),
                                 _ => "Saved.".into(),
                             };
                             ui.set_status(
@@ -387,6 +394,19 @@ fn start() -> Result<()> {
                         }
                     }
                 });
+                let reminder_ui = ui.as_weak();
+                reminders::spawn(store.clone(), move |title, text| {
+                    // Notifications are raised on the UI thread, like new mail.
+                    let _ = reminder_ui.upgrade_in_event_loop(move |ui| {
+                        #[cfg(windows)]
+                        tray::notify(&title, &text);
+                        #[cfg(unix)]
+                        unix::notify(&title, &text);
+                        if ui.get_form().is_empty() {
+                            ui.set_status(format!("{title} · {text}").into());
+                        }
+                    });
+                });
                 workers(store.clone(), provider_rx, ui.as_weak(), 2);
                 workers(store.clone(), rx, ui.as_weak(), 2);
                 let reader = reader::Reader::new(store.clone(), ui.as_weak());
@@ -510,6 +530,20 @@ fn start() -> Result<()> {
                         if let Err(e) = w.pick_bar(&id, i.max(0) as usize, &ui) {
                             ui.set_status(e.to_string().into());
                         }
+                    })
+                }
+            }
+        }
+    });
+    ui.on_toggle_calendar({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |id| {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_form().is_empty() {
+                    with_state(|w| {
+                        let result = w.toggle_calendar(&id, &ui);
+                        dispatch(&send, w, &ui, result);
                     })
                 }
             }

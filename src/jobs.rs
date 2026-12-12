@@ -369,6 +369,41 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
     Ok(json!({"newMail": fresh}))
 }
 
+/// Answers a meeting invitation, from the calendar (`event`) or from the
+/// invitation message (`message`, a local mail ID). Microsoft must confirm
+/// first; only then does the local copy change. A failure changes nothing.
+fn respond(s: &Store, account: &str, b: &Value) -> Result<Value> {
+    let response = val(b, "/response");
+    if !matches!(response.as_str(), "accept" | "tentativelyAccept" | "decline") {
+        return Err("Unknown meeting response.".into());
+    }
+    let config = if account == crate::calendar::LOCAL { Value::Null } else { s.config(account)? };
+    if config["provider"] != "outlook" {
+        return Err("Answering meeting invitations needs a Microsoft account.".into());
+    }
+    let mut request = json!({"op":"rsvp","response":response,"comment":val(b, "/comment"),"sendResponse":b["sendResponse"] != false});
+    let event = val(b, "/event");
+    if !event.is_empty() {
+        request["event"] = json!(event);
+    } else {
+        let message = s.record(account, "Mail", &required(b, "/message")?)?;
+        request["message"] = json!(required(&message, "/remote")?);
+    }
+    let answer = call(s, &config, request)?;
+    let event = val(&answer, "/event");
+    if let Ok(mut stored) = s.record(account, "calendar", &event) {
+        if response == "decline" {
+            // Microsoft takes a declined meeting off the calendar.
+            s.remove(account, "calendar", &event)?;
+        } else {
+            let status = if response == "accept" { "accepted" } else { "tentativelyAccepted" };
+            stored["responseStatus"] = json!({"response":status,"time":Utc::now().to_rfc3339()});
+            s.save_item(account, "calendar", stored)?;
+        }
+    }
+    Ok(json!({"ok":true,"response":response}))
+}
+
 /// A message just synced into the inbox deserves a notification if it is
 /// still unread and still in the inbox after the rules ran, and arrived in the
 /// last two hours, so the first sync of a mailbox does not announce its history.
@@ -468,6 +503,10 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                 if event["ok"] == true {
                     break;
                 }
+                if event["calendars"].is_array() {
+                    s.set_calendars(account, &event["calendars"])?;
+                    continue;
+                }
                 let item = &event["item"];
                 let id = required(item, "/id")?;
                 s.cache_organizer(account, &kind, &version, &id, Some(item))?;
@@ -512,8 +551,37 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             s.save_item(account, "Rules", b.clone())?;
         }
         "remove-rule" => s.remove(account, "Rules", &id)?,
+        "calendar-visibility" => s.show_calendar(account, &required(b, "/id")?, b["shown"] != false)?,
+        "rsvp" => return respond(s, account, b),
         "item" | "remove-item" => {
             let mut v = b.clone();
+            // Items kept on this computer without a mailbox have no provider copy.
+            let provider = if account != crate::calendar::LOCAL && kind != "drafts" {
+                Some(s.config(account)?)
+            } else {
+                None
+            };
+            let outlook = provider.as_ref().is_some_and(|c| c["provider"] == "outlook");
+            // An event is edited and deleted in the calendar that holds it; a
+            // new one goes to the calendar the form picked.
+            let calendar = if kind == "calendar" {
+                let existing = if op == "item" { val(b, "/id") } else { id.clone() };
+                if existing.is_empty() {
+                    let picked = val(b, "/calendar");
+                    if !picked.is_empty() {
+                        let list = s.calendars(account)?;
+                        let c = list.iter().find(|c| val(c, "/id") == picked).ok_or("That calendar is no longer available.")?;
+                        if c["canEdit"] == false {
+                            return Err("You can't add events to that calendar.".into());
+                        }
+                    }
+                    picked
+                } else {
+                    s.record(account, "calendar", &existing).map(|r| val(&r, "/calendarId")).unwrap_or_default()
+                }
+            } else {
+                String::new()
+            };
             if op == "item" {
                 v = match kind.as_str() {
                     "tasks" => {
@@ -556,8 +624,30 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                                 .format("%Y-%m-%dT%H:%M:%S")
                                 .to_string()
                         };
-                        json!({"subject":required(b,"/title")?,"isAllDay":all_day,"start":{"dateTime":at(start),"timeZone":"UTC"},
-                        "end":{"dateTime":at(end),"timeZone":"UTC"},"location":{"displayName":b["location"]}})
+                        let mut value = json!({"subject":required(b,"/title")?,"isAllDay":all_day,"start":{"dateTime":at(start),"timeZone":"UTC"},
+                        "end":{"dateTime":at(end),"timeZone":"UTC"},"location":{"displayName":b["location"]}});
+                        // Minutes before the start; a negative value turns the reminder off.
+                        match b["reminder"].as_i64() {
+                            Some(m) if m >= 0 => {
+                                value["isReminderOn"] = json!(true);
+                                value["reminderMinutesBeforeStart"] = json!(m);
+                            }
+                            Some(_) => value["isReminderOn"] = json!(false),
+                            None => {}
+                        }
+                        // Microsoft sends the invitations when the event is saved with attendees.
+                        if let Some(line) = b["attendees"].as_str() {
+                            let mut people = crate::provider::mime::graph_recipients(line)
+                                .map_err(|e| format!("Check the invited addresses. {e}"))?;
+                            for p in people.as_array_mut().into_iter().flatten() {
+                                p["type"] = json!("required");
+                            }
+                            if people.as_array().is_some_and(|a| !a.is_empty()) && !outlook {
+                                return Err("Inviting people needs a Microsoft account. This calendar can't send invitations.".into());
+                            }
+                            value["attendees"] = people;
+                        }
+                        value
                     }
                     _ => return Err("Unsupported collection.".into()),
                 };
@@ -565,15 +655,19 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                     v["id"] = b["id"].clone();
                 }
             }
-            // Items kept on this computer without a mailbox have no provider copy.
-            if account != crate::calendar::LOCAL && kind != "drafts" {
-                let c = s.config(account)?;
-                if c["provider"] == "outlook" {
-                    v = call(
-                        s,
-                        &c,
-                        json!({"op":"organizer","kind":kind,"id":if op=="item"{val(&v,"/id")}else{id.clone()},"remove":op=="remove-item","body":v}),
-                    )?;
+            if let Some(c) = provider.as_ref().filter(|_| outlook) {
+                let mut request = json!({"op":"organizer","kind":kind,"id":if op=="item"{val(&v,"/id")}else{id.clone()},"remove":op=="remove-item","body":v});
+                if !calendar.is_empty() {
+                    request["calendar"] = json!(calendar);
+                }
+                v = call(s, c, request)?;
+            }
+            if op == "item" && !calendar.is_empty() {
+                if let Some(c) = s.calendars(account)?.iter().find(|c| val(c, "/id") == calendar) {
+                    v["calendarId"] = json!(calendar);
+                    v["calendarName"] = c["name"].clone();
+                    let color = crate::calendar::color(&val(c, "/color"), &val(c, "/hexColor"));
+                    v["calendarColor"] = json!(color.map(crate::calendar::hex).unwrap_or_default());
                 }
             }
             if op == "remove-item" {

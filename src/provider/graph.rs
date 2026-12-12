@@ -8,6 +8,10 @@ pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.
 const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,replyTo,body,receivedDateTime,\
 isRead,flag,categories,importance,hasAttachments,internetMessageId";
+/// Fields Bareed keeps for each calendar and each event.
+const CALENDAR_FIELDS: &str = "id,name,color,hexColor,isDefaultCalendar,canEdit";
+const EVENT_FIELDS: &str = "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees,\
+responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn";
 /// Like Python's quote(id, safe=""): everything but unreserved characters.
 const ID: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 pub fn quote(id: &str) -> String {
@@ -290,16 +294,7 @@ impl Graph {
         let kind = val(data, "/kind");
         let (start, end) = (val(data, "/start"), val(data, "/end"));
         let (path, query): (String, Vec<(&str, &str)>) = match kind.as_str() {
-            // calendarView expands recurring series into the occurrences a month grid shows.
-            "calendar" => (
-                "/me/calendarView".into(),
-                vec![
-                    ("$select", "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId"),
-                    ("startDateTime", &start),
-                    ("endDateTime", &end),
-                    ("$top", "200"),
-                ],
-            ),
+            "calendar" => return self.list_calendars(io, &start, &end),
             "people" => (self.item_path("people")?, vec![("$select", "id,displayName,companyName,emailAddresses")]),
             "tasks" => (self.item_path("tasks")?, vec![("$select", "id,title,status,dueDateTime")]),
             _ => return Err("Unknown collection.".into()),
@@ -307,9 +302,72 @@ impl Graph {
         self.pages(&path, &query, |item| io.emit(&json!({"item":item})))?;
         io.emit(&json!({"ok":true}))
     }
+    /// Lists the user's calendars, then each one's events in the window.
+    /// calendarView expands recurring series into the occurrences a month
+    /// grid shows. Every event is stamped with its calendar's ID, name and
+    /// colour, so edits go back to the calendar that holds it.
+    fn list_calendars(&self, io: &mut Io, start: &str, end: &str) -> Result<()> {
+        let mut calendars = vec![];
+        self.pages("/me/calendars", &[("$select", CALENDAR_FIELDS)], |c| {
+            calendars.push(c);
+            Ok(())
+        })?;
+        io.emit(&json!({"calendars":calendars}))?;
+        for c in &calendars {
+            let id = val(c, "/id");
+            if id.is_empty() {
+                return Err("Microsoft returned a calendar without an ID.".into());
+            }
+            let color = crate::calendar::color(&val(c, "/color"), &val(c, "/hexColor")).map(crate::calendar::hex);
+            let query = [("$select", EVENT_FIELDS), ("startDateTime", start), ("endDateTime", end), ("$top", "200")];
+            self.pages(&format!("/me/calendars/{}/calendarView", quote(&id)), &query, |mut item| {
+                item["calendarId"] = json!(id);
+                item["calendarName"] = c["name"].clone();
+                item["calendarColor"] = json!(color.clone().unwrap_or_default());
+                io.emit(&json!({"item":item}))
+            })?;
+        }
+        io.emit(&json!({"ok":true}))
+    }
+    /// Answers a meeting invitation: accept, tentativelyAccept or decline,
+    /// with an optional comment, telling the organizer only if asked to. An
+    /// invitation message is answered through the event it carries.
+    pub fn respond(&self, data: &Value) -> Result<Value> {
+        let response = val(data, "/response");
+        if !matches!(response.as_str(), "accept" | "tentativelyAccept" | "decline") {
+            return Err("Unknown meeting response.".into());
+        }
+        let mut event = val(data, "/event");
+        if event.is_empty() {
+            let message = val(data, "/message");
+            if message.is_empty() {
+                return Err("Select a meeting first.".into());
+            }
+            let m = self.req(
+                "GET",
+                &format!("/me/messages/{}", quote(&message)),
+                &[("$expand", "microsoft.graph.eventMessage/event($select=id)")],
+                None,
+            )?;
+            event = val(&m, "/event/id");
+            if event.is_empty() {
+                return Err("This message has no meeting Bareed can answer.".into());
+            }
+        }
+        let mut body = json!({"sendResponse":data["sendResponse"] != false});
+        let comment = val(data, "/comment");
+        if !comment.trim().is_empty() {
+            body["comment"] = json!(comment);
+        }
+        self.req("POST", &format!("/me/events/{}/{response}", quote(&event)), &[], Some(&body))?;
+        Ok(json!({"ok":true,"event":event}))
+    }
     pub fn organizer(&self, data: &Value) -> Result<Value> {
         let kind = val(data, "/kind");
-        let mut path = if kind == "calendar" {
+        let calendar = val(data, "/calendar");
+        let mut path = if kind == "calendar" && !calendar.is_empty() {
+            format!("/me/calendars/{}/events", quote(&calendar))
+        } else if kind == "calendar" {
             "/me/calendar/events".to_owned()
         } else {
             self.item_path(&kind)?

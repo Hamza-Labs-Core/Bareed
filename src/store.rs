@@ -436,8 +436,8 @@ impl Store {
         let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
         tx.delete(&k)?;
         for family in [
-            "brief", "cursor", "dirty", "label", "list", "organizer-version", "pending", "record",
-            "remote", "search", "sequence",
+            "brief", "calendars", "cursor", "dirty", "label", "list", "organizer-version", "pending", "record",
+            "reminded", "remote", "search", "sequence",
         ] {
             for row in self.rows(key(&[family, account])) {
                 tx.delete(row?.0)?;
@@ -702,8 +702,90 @@ impl Store {
         Ok(out)
     }
     pub fn month(&self,account:&str,date:chrono::NaiveDate,query:&str,cancelled:&dyn Fn()->bool)->Result<crate::calendar::Month>{
-        let events=self.rows(key(&["record",account,"calendar"])).take_while(|_|!cancelled()).map(|row| self.unpack(&row?.1));
-        crate::calendar::month(date,query,events)
+        // Events in calendars switched off in the calendar list stay out of the grid.
+        let hidden=self.hidden_calendars(account)?;
+        let events=self.rows(key(&["record",account,"calendar"])).take_while(|_|!cancelled()).map(|row| self.unpack(&row?.1))
+            .filter(|v| v.as_ref().map_or(true, |v| !hidden.contains(&val(v,"/calendarId"))));
+        let mut month=crate::calendar::month(date,query,events)?;
+        month.calendars=self.calendars(account)?.iter().map(|c| crate::calendar::Source::from(c,&hidden)).collect();
+        Ok(month)
+    }
+    /// Every stored event of one account (or of the local calendar).
+    pub fn events(&self, account: &str) -> Result<Vec<Value>> {
+        self.rows(key(&["record", account, "calendar"])).map(|row| self.unpack(&row?.1)).collect()
+    }
+    /// The account's calendars as the provider last listed them.
+    pub fn calendars(&self, account: &str) -> Result<Vec<Value>> {
+        Ok(match self.db.get(key(&["calendars", account, "list"]))? {
+            Some(data) => self.unpack(&data)?.as_array().cloned().unwrap_or_default(),
+            None => vec![],
+        })
+    }
+    pub fn set_calendars(&self, account: &str, list: &Value) -> Result<()> {
+        if !list.is_array() {
+            return Err("Microsoft returned an incomplete calendar list.".into());
+        }
+        let tx = self.db.transaction();
+        let k = key(&["calendars", account, "list"]);
+        if let Some(old) = tx.get_for_update(&k, true)? {
+            if self.unpack(&old)? == *list {
+                return Ok(());
+            }
+        }
+        tx.put(k, self.pack(list))?;
+        self.commit(tx)
+    }
+    pub fn hidden_calendars(&self, account: &str) -> Result<std::collections::HashSet<String>> {
+        Ok(match self.db.get(key(&["calendars", account, "hidden"]))? {
+            Some(data) => serde_json::from_slice::<Vec<String>>(&data)?.into_iter().collect(),
+            None => Default::default(),
+        })
+    }
+    /// Switches one calendar on or off in the calendar view.
+    pub fn show_calendar(&self, account: &str, id: &str, shown: bool) -> Result<()> {
+        let tx = self.db.transaction();
+        let k = key(&["calendars", account, "hidden"]);
+        let mut hidden: BTreeSet<String> = match tx.get_for_update(&k, true)? {
+            Some(data) => serde_json::from_slice(&data)?,
+            None => BTreeSet::new(),
+        };
+        if shown {
+            hidden.remove(id);
+        } else {
+            hidden.insert(id.to_owned());
+        }
+        tx.put(k, serde_json::to_vec(&hidden)?)?;
+        self.commit(tx)
+    }
+    /// Reminders already shown for one account, kept across restarts.
+    pub fn reminded(&self, account: &str) -> Result<std::collections::HashSet<String>> {
+        let prefix = key(&["reminded", account]);
+        let mut out = std::collections::HashSet::new();
+        for row in self.rows(prefix.clone()) {
+            let (k, _) = row?;
+            let rest = &k[prefix.len()..];
+            if rest.len() >= 4 {
+                out.insert(String::from_utf8_lossy(&rest[4..]).into_owned());
+            }
+        }
+        Ok(out)
+    }
+    /// Records a reminder as shown. Not a user change: the revision stays, so
+    /// the views do not redraw for it.
+    pub fn mark_reminded(&self, account: &str, reminder: &str, end: DateTime<Utc>) -> Result<()> {
+        self.db.put(key(&["reminded", account, reminder]), end.timestamp().to_be_bytes())?;
+        Ok(())
+    }
+    /// Forgets shown reminders of events that ended before `before`.
+    pub fn forget_reminded(&self, before: DateTime<Utc>) -> Result<()> {
+        for row in self.rows(key(&["reminded"])) {
+            let (k, v) = row?;
+            let end = i64::from_be_bytes(v.as_ref().try_into().unwrap_or([0; 8]));
+            if end < before.timestamp() {
+                self.db.delete(k)?;
+            }
+        }
+        Ok(())
     }
     pub fn sync_minutes(&self)->Result<i32>{
         Ok(match self.db.get(key(&["settings","sync-minutes"]))?.as_deref() {

@@ -916,7 +916,7 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
                 events.insert(id, event.clone());
                 (201, event)
             }
-            (_, p) if p.starts_with("/v1.0/me/calendar/events/") => {
+            (_, p) if p.starts_with("/v1.0/me/calendar/events/") || p.starts_with("/v1.0/me/calendars/cal-1/events/") => {
                 let id = p.rsplit('/').next().unwrap().to_owned();
                 match (method, events.get_mut(&id)) {
                     ("PATCH", Some(e)) => {
@@ -933,8 +933,9 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
                     _ => graph_error(404, "ErrorItemNotFound"),
                 }
             }
-            ("GET", "/v1.0/me/calendarView") => {
-                assert!(query.contains("$select=id,subject,start,end,isAllDay,location,recurrence,seriesMasterId"), "{query}");
+            ("GET", "/v1.0/me/calendars") => (200, json!({"value":[{"id":"cal-1","name":"Calendar","color":"auto","hexColor":"","isDefaultCalendar":true,"canEdit":true}]})),
+            ("GET", "/v1.0/me/calendars/cal-1/calendarView") => {
+                assert!(query.contains("$select=id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees"), "{query}");
                 assert!(query.contains("startDateTime=") && query.contains("endDateTime=") && query.contains("$top=200"), "{query}");
                 let value: Vec<Value> = events.values().cloned().collect();
                 (200, json!({"value":value,"@odata.nextLink":format!("{base}/v1.0/calendarView-page2")}))
@@ -1043,10 +1044,10 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
     assert_eq!(on(25), [("ev2".to_owned(), "00:00".to_owned())]);
     assert!(on(26).is_empty(), "an all-day event ends at midnight after its last day");
 
-    // Delete removes the event on Microsoft first, then here.
+    // Delete removes the event on Microsoft first, then here, in the calendar that holds it.
     log.lock().unwrap().clear();
     jobs::execute(&s, &id, json!({"op":"remove-item","kind":"calendar","id":"ev1"})).unwrap();
-    assert_eq!(writes(&log), [("DELETE".to_owned(), "/v1.0/me/calendar/events/ev1".to_owned(), Value::Null)]);
+    assert_eq!(writes(&log), [("DELETE".to_owned(), "/v1.0/me/calendars/cal-1/events/ev1".to_owned(), Value::Null)]);
     assert!(s.record(&id, "calendar", "ev1").is_err());
     // A delete Microsoft refuses keeps the local copy.
     let err = jobs::execute(&s, &id, json!({"op":"remove-item","kind":"calendar","id":"ancient"})).unwrap_err();
@@ -1303,4 +1304,240 @@ fn new_mail_notifications_name_one_message_and_sum_up_several() {
         crate::new_mail_text(&many, "me@x.test"),
         ("5 new messages in me@x.test".to_owned(), "From Ann, Bo, Cy and 1 more".to_owned())
     );
+}
+
+#[test]
+fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_calendar() {
+    let (url, log) = graph_fixture(|method, path, query, body, base| {
+        let event = |id: &str, day: u32| {
+            json!({"id":id,"subject":format!("Event {id}"),"isAllDay":false,
+            "start":{"dateTime":format!("2026-12-{day}T09:00:00.0000000"),"timeZone":"UTC"},
+            "end":{"dateTime":format!("2026-12-{day}T10:00:00.0000000"),"timeZone":"UTC"}})
+        };
+        match (method, path) {
+            ("GET", "/v1.0/me/calendars") => {
+                assert_eq!(query, "$select=id,name,color,hexColor,isDefaultCalendar,canEdit");
+                (200, json!({"value":[{"id":"work/1","name":"Work","color":"lightRed","hexColor":"","isDefaultCalendar":true,"canEdit":true}],
+                    "@odata.nextLink":format!("{base}/v1.0/calendars-page2")}))
+            }
+            ("GET", "/v1.0/calendars-page2") => (200, json!({"value":[
+                {"id":"fam","name":"Family","color":"auto","hexColor":"#00aa00","isDefaultCalendar":false,"canEdit":true},
+                {"id":"holidays","name":"Holidays","color":"lightBlue","hexColor":"","isDefaultCalendar":false,"canEdit":false}]})),
+            ("GET", p) if p.ends_with("/calendarView") => {
+                assert!(query.contains("reminderMinutesBeforeStart,isReminderOn") && query.contains("responseStatus"), "{query}");
+                let value = match p {
+                    "/v1.0/me/calendars/work%2F1/calendarView" => {
+                        let mut e = event("w1", 14);
+                        e["isOrganizer"] = json!(false);
+                        e["organizer"] = json!({"emailAddress":{"name":"Ann Lee","address":"ann@x.test"}});
+                        e["responseStatus"] = json!({"response":"notResponded"});
+                        e["attendees"] = json!([{"emailAddress":{"name":"Me","address":"me@outlook.com"},"type":"required","status":{"response":"none"}},
+                            {"emailAddress":{"name":"Bo","address":"bo@y.test"},"type":"optional","status":{"response":"accepted"}}]);
+                        e["isReminderOn"] = json!(true);
+                        e["reminderMinutesBeforeStart"] = json!(15);
+                        vec![e]
+                    }
+                    "/v1.0/me/calendars/fam/calendarView" => vec![event("f1", 15)],
+                    "/v1.0/me/calendars/holidays/calendarView" => vec![event("h1", 25)],
+                    _ => return graph_error(404, "ErrorItemNotFound"),
+                };
+                (200, json!({"value":value}))
+            }
+            ("POST", p) if p.ends_with("/events") => {
+                let mut e = graph_times(body.clone());
+                e["id"] = json!(format!("new-{}", p.split('/').nth(4).unwrap()));
+                (201, e)
+            }
+            ("PATCH", p) if p.contains("/events/") => {
+                let mut e = graph_times(body.clone());
+                e["id"] = json!(p.rsplit('/').next().unwrap());
+                (200, e)
+            }
+            ("DELETE", p) if p.contains("/events/") => (204, Value::Null),
+            _ => graph_error(404, "ErrorItemNotFound"),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    jobs::execute(&s, &id, json!({"op":"refresh-organizer","kind":"calendar"})).unwrap();
+    let reads: Vec<String> = log.lock().unwrap().iter().map(|r| call_of(r).1).collect();
+    assert_eq!(
+        reads,
+        [
+            "/v1.0/me/calendars",
+            "/v1.0/calendars-page2",
+            "/v1.0/me/calendars/work%2F1/calendarView",
+            "/v1.0/me/calendars/fam/calendarView",
+            "/v1.0/me/calendars/holidays/calendarView"
+        ]
+    );
+    // Each event knows its calendar, by ID, name and colour.
+    let w1 = s.record(&id, "calendar", "w1").unwrap();
+    assert_eq!((val(&w1, "/calendarId"), val(&w1, "/calendarName"), val(&w1, "/calendarColor")), ("work/1".into(), "Work".into(), "#d64545".into()));
+    assert_eq!(val(&s.record(&id, "calendar", "f1").unwrap(), "/calendarColor"), "#00aa00");
+    assert_eq!(s.calendars(&id).unwrap().len(), 3);
+    // The invitation's organizer, attendees and responses are kept and shown.
+    let details = crate::calendar::details(&w1);
+    assert!(details.contains("Organizer: Ann Lee <ann@x.test>") && details.contains("Your response: No response yet"), "{details}");
+    assert!(details.contains("Bo <bo@y.test> · Accepted, optional") && details.contains("Reminder: 15 minutes before"), "{details}");
+    assert!(crate::calendar::is_invite(&w1));
+
+    // Switching a calendar off hides its events from the month, and back on shows them.
+    let december = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let shown = |s: &Store| {
+        let m = s.month(&id, december, "", &|| false).unwrap();
+        let mut ids: Vec<String> = m.days.iter().flat_map(|d| d.events.iter().map(|e| e.id.clone())).collect();
+        ids.sort();
+        (ids, m.calendars.iter().map(|c| (c.name.clone(), c.shown, c.can_edit)).collect::<Vec<_>>())
+    };
+    assert_eq!(shown(&s).0, ["f1", "h1", "w1"]);
+    jobs::execute(&s, &id, json!({"op":"calendar-visibility","body":{"id":"fam","shown":false}})).unwrap();
+    let (ids, calendars) = shown(&s);
+    assert_eq!(ids, ["h1", "w1"]);
+    assert_eq!(calendars, [("Work".into(), true, true), ("Family".into(), false, true), ("Holidays".into(), true, false)]);
+    jobs::execute(&s, &id, json!({"op":"calendar-visibility","body":{"id":"fam","shown":true}})).unwrap();
+    assert_eq!(shown(&s).0, ["f1", "h1", "w1"]);
+
+    // A new event goes to the picked calendar with its reminder and invitations.
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"title":"Dinner","start":"2026-12-18T19:00:00+03:00",
+        "end":"2026-12-18T21:00:00+03:00","location":"Home","calendar":"fam","reminder":30,"attendees":"Ann <ann@x.test>, bo@y.test"}}))
+    .unwrap();
+    let sent = writes(&log);
+    assert_eq!((sent[0].0.as_str(), sent[0].1.as_str()), ("POST", "/v1.0/me/calendars/fam/events"));
+    let body = &sent[0].2;
+    assert_eq!((&body["isReminderOn"], &body["reminderMinutesBeforeStart"]), (&json!(true), &json!(30)));
+    assert_eq!(body["start"], json!({"dateTime":"2026-12-18T16:00:00","timeZone":"UTC"}));
+    let invited: Vec<(String, String)> = body["attendees"].as_array().unwrap().iter().map(|a| (val(a, "/emailAddress/address"), val(a, "/type"))).collect();
+    assert_eq!(invited, [("ann@x.test".into(), "required".into()), ("bo@y.test".into(), "required".into())]);
+    assert!(body.get("calendar").is_none() && body.get("calendarId").is_none(), "{body}");
+    let created = s.record(&id, "calendar", "new-fam").unwrap();
+    assert_eq!((val(&created, "/calendarId"), val(&created, "/calendarName")), ("fam".into(), "Family".into()));
+    // A reminder can be switched off.
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"title":"Quiet","start":"2026-12-19T09:00:00Z",
+        "end":"2026-12-19T10:00:00Z","reminder":-1}}))
+    .unwrap();
+    let sent = writes(&log);
+    assert_eq!((sent[0].1.as_str(), &sent[0].2["isReminderOn"]), ("/v1.0/me/calendar/events", &json!(false)));
+    assert!(sent[0].2.get("reminderMinutesBeforeStart").is_none());
+    // A read-only or unknown calendar takes no new events; nothing is sent.
+    log.lock().unwrap().clear();
+    for calendar in ["holidays", "nope"] {
+        assert!(jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"title":"x","start":"2026-12-19T09:00:00Z",
+            "end":"2026-12-19T10:00:00Z","calendar":calendar}})).is_err());
+    }
+    assert!(writes(&log).is_empty());
+
+    // Edit and delete go to the calendar that holds the event.
+    jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"id":"w1","title":"Moved","start":"2026-12-14T11:00:00Z","end":"2026-12-14T12:00:00Z"}})).unwrap();
+    jobs::execute(&s, &id, json!({"op":"remove-item","kind":"calendar","id":"f1"})).unwrap();
+    let sent: Vec<(String, String)> = writes(&log).into_iter().map(|w| (w.0, w.1)).collect();
+    assert_eq!(
+        sent,
+        [
+            ("PATCH".to_owned(), "/v1.0/me/calendars/work%2F1/events/w1".to_owned()),
+            ("DELETE".to_owned(), "/v1.0/me/calendars/fam/events/f1".to_owned())
+        ]
+    );
+    assert_eq!(val(&s.record(&id, "calendar", "w1").unwrap(), "/calendarName"), "Work", "an edit keeps the calendar");
+    assert!(s.record(&id, "calendar", "f1").is_err());
+
+    // Calendars kept on this computer can't send invitations.
+    let err = jobs::execute(&s, crate::calendar::LOCAL, json!({"op":"item","kind":"calendar","body":{"title":"Party","start":"2026-12-19T09:00:00Z",
+        "end":"2026-12-19T10:00:00Z","attendees":"ann@x.test"}}))
+    .unwrap_err();
+    assert!(err.to_string().contains("Microsoft account"), "{err}");
+    // Removing the mailbox forgets its calendars and choices.
+    jobs::execute(&s, &id, json!({"op":"remove-account"})).unwrap();
+    assert!(s.calendars(&id).unwrap().is_empty() && s.hidden_calendars(&id).unwrap().is_empty());
+}
+
+#[test]
+fn outlook_meeting_responses_post_exact_requests_and_failures_change_nothing() {
+    let (url, log) = graph_fixture(|method, path, query, _body, _base| match (method, path) {
+        ("POST", "/v1.0/me/events/busy/accept") => graph_error(503, "ServiceUnavailable"),
+        ("POST", p) if p.starts_with("/v1.0/me/events/") => (202, Value::Null),
+        ("GET", "/v1.0/me/messages/msg-r") => {
+            assert_eq!(query, "$expand=microsoft.graph.eventMessage/event($select=id)");
+            (200, json!({"id":"msg-r","event":{"id":"inv-2"}}))
+        }
+        ("GET", "/v1.0/me/messages/plain") => (200, json!({"id":"plain"})),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    for event in ["inv-1", "inv-2", "inv-3", "busy"] {
+        s.save_item(&id, "calendar", json!({"id":event,"subject":"Sync","isOrganizer":false,"responseStatus":{"response":"notResponded"},
+            "start":{"dateTime":"2026-12-14T09:00:00","timeZone":"UTC"},"end":{"dateTime":"2026-12-14T10:00:00","timeZone":"UTC"}}))
+        .unwrap();
+    }
+    let mail = |remote: &str| {
+        s.merge_remote(&id, remote, &json!({"@odata.type":"#microsoft.graph.eventMessageRequest","folder":"inbox","subject":"Invitation: Sync",
+            "receivedDateTime":"2026-12-10T09:00:00Z","from":{"emailAddress":{"address":"ann@x.test"}},"body":{"content":"Join us"}}), &[])
+        .unwrap();
+        s.remote_id(&id, remote).unwrap().unwrap()
+    };
+    let (invitation, plain) = (mail("msg-r"), mail("plain"));
+    let response = |s: &Store, e: &str| val(&s.record(&id, "calendar", e).unwrap(), "/responseStatus/response");
+
+    jobs::execute(&s, &id, json!({"op":"rsvp","body":{"event":"inv-1","response":"accept","comment":"See you","sendResponse":true}})).unwrap();
+    // Answered from the invitation message: Bareed finds the meeting it carries.
+    jobs::execute(&s, &id, json!({"op":"rsvp","body":{"message":invitation,"response":"tentativelyAccept","comment":"","sendResponse":false}})).unwrap();
+    jobs::execute(&s, &id, json!({"op":"rsvp","body":{"event":"inv-3","response":"decline","comment":"Away"}})).unwrap();
+    assert_eq!(
+        writes(&log),
+        [
+            ("POST".to_owned(), "/v1.0/me/events/inv-1/accept".to_owned(), json!({"comment":"See you","sendResponse":true})),
+            ("POST".to_owned(), "/v1.0/me/events/inv-2/tentativelyAccept".to_owned(), json!({"sendResponse":false})),
+            ("POST".to_owned(), "/v1.0/me/events/inv-3/decline".to_owned(), json!({"comment":"Away","sendResponse":true})),
+        ]
+    );
+    assert_eq!((response(&s, "inv-1"), response(&s, "inv-2")), ("accepted".to_owned(), "tentativelyAccepted".to_owned()));
+    assert!(s.record(&id, "calendar", "inv-3").is_err(), "a declined meeting leaves the calendar");
+
+    // Failures surface and leave the local copy as it was.
+    log.lock().unwrap().clear();
+    let err = jobs::execute(&s, &id, json!({"op":"rsvp","body":{"event":"busy","response":"accept"}})).unwrap_err();
+    assert!(err.to_string().contains("HTTP 503"), "{err}");
+    assert_eq!(response(&s, "busy"), "notResponded");
+    let err = jobs::execute(&s, &id, json!({"op":"rsvp","body":{"message":plain,"response":"accept"}})).unwrap_err();
+    assert!(err.to_string().contains("no meeting"), "{err}");
+    // Only the refused answer was sent; a message without a meeting sends none.
+    assert_eq!(writes(&log), [("POST".to_owned(), "/v1.0/me/events/busy/accept".to_owned(), json!({"sendResponse":true}))]);
+    log.lock().unwrap().clear();
+    assert!(jobs::execute(&s, &id, json!({"op":"rsvp","body":{"event":"busy","response":"maybe"}})).is_err());
+    let err = jobs::execute(&s, crate::calendar::LOCAL, json!({"op":"rsvp","body":{"event":"x","response":"accept"}})).unwrap_err();
+    assert!(err.to_string().contains("Microsoft account"), "{err}");
+    assert_eq!(log.lock().unwrap().len(), 0, "nothing reached Microsoft");
+}
+
+#[test]
+fn shown_reminders_survive_a_restart_and_are_forgotten_after_the_event() {
+    use crate::reminders::{reminder, to_fire};
+    let tmp = tempfile::tempdir().unwrap();
+    let here = crate::calendar::LOCAL;
+    let now = chrono::Utc::now();
+    let start = (now + chrono::Duration::minutes(10)).format("%Y-%m-%dT%H:%M:00").to_string();
+    let end = (now + chrono::Duration::minutes(70)).format("%Y-%m-%dT%H:%M:00").to_string();
+    {
+        let s = Store::open(tmp.path()).unwrap();
+        // The event form's reminder is stored with a local event, as Microsoft stores it.
+        jobs::execute(&s, here, json!({"op":"item","kind":"calendar","body":{"title":"Call","start":format!("{start}Z"),"end":format!("{end}Z"),"reminder":15}})).unwrap();
+        let events = s.events(here).unwrap();
+        assert_eq!((&events[0]["isReminderOn"], &events[0]["reminderMinutesBeforeStart"]), (&json!(true), &json!(15)));
+        let due: Vec<_> = events.iter().filter_map(|e| reminder(&chrono::Local, here, e)).collect();
+        let fire = to_fire(&due, &s.reminded(here).unwrap(), now);
+        assert_eq!(fire.len(), 1);
+        s.mark_reminded(here, &fire[0].key, fire[0].end).unwrap();
+    }
+    let s = Store::open(tmp.path()).unwrap();
+    let due: Vec<_> = s.events(here).unwrap().iter().filter_map(|e| reminder(&chrono::Local, here, e)).collect();
+    assert!(to_fire(&due, &s.reminded(here).unwrap(), now).is_empty(), "shown before the restart");
+    s.forget_reminded(now).unwrap();
+    assert_eq!(s.reminded(here).unwrap().len(), 1, "kept while the event is on");
+    s.forget_reminded(now + chrono::Duration::hours(3)).unwrap();
+    assert!(s.reminded(here).unwrap().is_empty());
 }

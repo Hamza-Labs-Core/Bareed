@@ -1,7 +1,7 @@
 use crate::{
     calendar::{self, Month},
     store::{val, Account, Entry, PAGE},
-    Agenda, CalBar, CalDay, Desktop, Field, Nav, Result, Row,
+    Agenda, CalBar, CalDay, CalSource, Desktop, Field, Nav, Result, Row,
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use serde_json::{json, Value};
@@ -19,6 +19,26 @@ fn field(label: &str, value: String) -> Field {
         label: label.into(),
         value: value.into(),
         ..Default::default()
+    }
+}
+/// A choice field showing `current`, which should be one of `options`.
+fn choose_value(label: &str, options: &[&str], current: String) -> Field {
+    Field {
+        choices: strings(options),
+        ..field(label, current)
+    }
+}
+const INVITE: &str = "Invite people (email addresses, separated by commas)";
+const RESPOND: &str = "Respond to invitation";
+/// A mail message carrying a meeting request the user can answer.
+fn invitation(v: &Value) -> bool {
+    val(v, "/@odata.type").ends_with("eventMessageRequest") || v["meetingMessageType"] == "meetingRequest"
+}
+/// A calendar's colour for the view, or none to use the accent.
+fn tint(month: &Month, calendar: &str) -> (slint::Color, bool) {
+    match month.calendars.iter().find(|c| c.id == calendar).and_then(|c| c.color) {
+        Some((r, g, b)) => (slint::Color::from_rgb_u8(r, g, b), true),
+        None => (slint::Color::default(), false),
     }
 }
 fn choose(label: &str, options: &[&str]) -> Field {
@@ -151,6 +171,8 @@ impl Workspace {
         ui.set_cal_picked("".into());
         ui.set_agenda(model(vec![]));
         ui.set_agenda_picked(-1);
+        ui.set_cal_detail("".into());
+        ui.set_cal_invite(false);
     }
     fn sidebar(&self) -> Vec<(String, String, String)> {
         let mut folders = self.current().folders.clone();
@@ -309,6 +331,16 @@ impl Workspace {
         let Some(month) = &self.month else { return };
         let today = Local::now().date_naive();
         let (bars, more) = calendar::layout(month);
+        ui.set_cal_sources(model(
+            month
+                .calendars
+                .iter()
+                .map(|c| {
+                    let (tint, tinted) = tint(month, &c.id);
+                    CalSource { id: c.id.clone().into(), name: c.name.clone().into(), tint, tinted, shown: c.shown }
+                })
+                .collect(),
+        ));
         ui.set_cal_days(model(
             month
                 .days
@@ -326,6 +358,8 @@ impl Workspace {
         ui.set_cal_bars(model(
             bars.into_iter()
                 .map(|b| CalBar {
+                    tint: tint(month, &b.calendar).0,
+                    tinted: tint(month, &b.calendar).1,
                     id: b.id.into(),
                     text: b.text.into(),
                     week: b.week as i32,
@@ -347,10 +381,17 @@ impl Workspace {
             .map(|d| d.events.clone())
             .unwrap_or_default();
         ui.set_agenda_title(day.format("%A, %B %-d").to_string().into());
+        let tints: Vec<(slint::Color, bool)> = match &self.month {
+            Some(m) => events.iter().map(|e| tint(m, &e.calendar)).collect(),
+            None => vec![Default::default(); events.len()],
+        };
         ui.set_agenda(model(
             events
                 .iter()
-                .map(|e| Agenda {
+                .zip(tints)
+                .map(|(e, (tint, tinted))| Agenda {
+                    tint,
+                    tinted,
                     time: calendar::time_label(e, day).into(),
                     title: if e.subject.is_empty() { "(No title)".into() } else { e.subject.clone().into() },
                     place: e.location.clone().into(),
@@ -366,6 +407,8 @@ impl Workspace {
             }
         }
         ui.set_agenda_picked(picked.map_or(-1, |i| i as i32));
+        ui.set_cal_detail(picked.map(|_| calendar::details(&self.selected)).unwrap_or_default().into());
+        ui.set_cal_invite(picked.is_some() && self.current().provider == "outlook" && calendar::is_invite(&self.selected));
         ui.set_cal_picked(self.selected_id.clone().into());
         ui.set_tools(strings(if picked.is_some() {
             &["New event", "Edit", "Delete"]
@@ -390,6 +433,17 @@ impl Workspace {
     pub fn pick_bar(&mut self, id: &str, i: usize, ui: &Desktop) -> Result<()> {
         self.selected_id = id.to_string();
         self.pick_day(i, ui)
+    }
+    /// Switches a calendar on or off: the list updates at once, the grid once
+    /// the choice is saved.
+    pub fn toggle_calendar(&mut self, id: &str, ui: &Desktop) -> Result<Option<Value>> {
+        let Some(c) = self.month.as_mut().and_then(|m| m.calendars.iter_mut().find(|c| c.id == id)) else {
+            return Ok(None);
+        };
+        c.shown = !c.shown;
+        let shown = c.shown;
+        self.draw_month(ui);
+        Ok(Some(json!({"op":"calendar-visibility","body":{"id":id,"shown":shown}})))
     }
     pub fn pick_event(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         let day = self.day;
@@ -487,6 +541,9 @@ impl Workspace {
                                     .to_string())
                                 .unwrap_or_default()
                         );
+                        if invitation(&v) {
+                            info.push_str("   ·   Meeting invitation");
+                        }
                         body = val(&v, "/body/content");
                         let formatted = val(&v, "/richBody");
                         if !formatted.is_empty() {
@@ -563,7 +620,10 @@ impl Workspace {
             ui.set_tools(strings(&[]));
             return Ok(());
         }
+        let invite = self.section == "Mail" && has && self.current().provider == "outlook" && invitation(&self.selected);
         ui.set_tools(strings(match (self.section.as_str(), has) {
+            // Fewer mail actions for an invitation, so the answers fit the toolbar.
+            ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Trash", "More"],
             ("Mail", true) => &["Reply", "Reply all", "Forward", "Archive", "Trash", "More"],
             ("Mail", false) => &["Compose", "New folder"],
             ("Accounts", true) => &["Add account", "Remove account"],
@@ -659,12 +719,41 @@ impl Workspace {
                 self.refresh(ui)?;
             }
             "Edit" | "Delete" | "Complete" | "Toggle" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
-            | "More"
+            | "More" | "Accept" | "Tentative" | "Decline"
                 if id.is_empty() =>
             {
                 return Err("Select an item first.".into());
             }
             "New event" => return self.command("New", ui),
+            "Accept" | "Tentative" | "Decline" => {
+                let target = match self.section.as_str() {
+                    "Calendar" if calendar::is_invite(&v) => json!({"event":id}),
+                    "Mail" if invitation(&v) => json!({"message":id}),
+                    _ => return Err("Select a meeting invitation first.".into()),
+                };
+                if self.current().provider != "outlook" {
+                    return Err("Answering meeting invitations needs a Microsoft account.".into());
+                }
+                let mut options = vec!["Accept", "Tentative", "Decline"];
+                options.retain(|o| *o != action);
+                options.insert(0, action);
+                self.dialog(
+                    ui,
+                    RESPOND,
+                    vec![
+                        choose("Response", &options),
+                        field("Comment (optional)", String::new()),
+                        choose("Send a response to the organizer", &["Yes", "No"]),
+                    ],
+                    None,
+                    &["Cancel", "Send"],
+                );
+                self.draft_base = target;
+                let subject = val(&v, "/subject");
+                if !subject.is_empty() {
+                    ui.set_form_title(format!("Respond to {subject}").into());
+                }
+            }
             "Remove account" => {
                 let Some(acc) = self.accounts.iter().find(|a| a.id == self.picked_account) else {
                     return Err("Select an account first.".into());
@@ -866,9 +955,8 @@ impl Workspace {
                     None => (ymd(self.day), "09:00".into(), ymd(self.day), "10:00".into()),
                 };
                 let (name, mut fields) = match self.kind() {
-                    "calendar" => (
-                        "Event",
-                        vec![
+                    "calendar" => {
+                        let mut fields = vec![
                             field("Subject", val(&v, "/subject")),
                             field("Start date (YYYY-MM-DD)", date),
                             field("Starts (HH:MM)", start),
@@ -876,8 +964,29 @@ impl Workspace {
                             field("Ends (HH:MM)", end),
                             field("Location", val(&v, "/location/displayName")),
                             choose("All day", if all_day { &["Yes", "No"] } else { &["No", "Yes"] }),
-                        ],
-                    ),
+                        ];
+                        let reminders: Vec<&str> = calendar::REMINDERS.iter().map(|r| r.0).collect();
+                        fields.push(choose_value("Reminder", &reminders, calendar::reminder_choice(&v)));
+                        // Only the organizer invites people; an attendee's copy has no say.
+                        let attendees = calendar::attendee_line(&v);
+                        if v["isOrganizer"] != false {
+                            fields.push(field(INVITE, attendees.clone()));
+                        }
+                        self.draft_base = json!({"attendees":attendees});
+                        // A new event goes to the calendar picked here; an existing one stays put.
+                        let writable: Vec<calendar::Source> = self
+                            .month
+                            .as_ref()
+                            .map(|m| m.calendars.iter().filter(|c| c.can_edit).cloned().collect())
+                            .unwrap_or_default();
+                        if action == "New" && writable.len() > 1 {
+                            let names: Vec<&str> = writable.iter().map(|c| c.name.as_str()).collect();
+                            let default = writable.iter().find(|c| c.default).unwrap_or(&writable[0]).name.clone();
+                            fields.push(choose_value("Calendar", &names, default));
+                            self.draft_base["calendars"] = json!(writable.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+                        }
+                        ("Event", fields)
+                    }
                     "people" => (
                         "Contact",
                         vec![
@@ -1141,7 +1250,43 @@ impl Workspace {
             }
             "Event" => {
                 let (start, end) = event_times(&f(1), &f(2), &f(3), &f(4), f(6) == "Yes")?;
-                json!({"title":f(0),"start":start,"end":end,"location":f(5),"allDay":f(6) == "Yes"})
+                let mut event = json!({"title":f(0),"start":start,"end":end,"location":f(5),"allDay":f(6) == "Yes"});
+                let named = |label: &str| self.fields.iter().position(|f| f.label == label).map(|i| self.form_value(i));
+                if let Some(choice) = named("Reminder") {
+                    let minutes = calendar::REMINDERS.iter().find(|r| r.0 == choice).map(|r| r.1);
+                    // An unlisted lead time (set in Outlook) is kept as it is.
+                    if let Some(m) = minutes {
+                        event["reminder"] = json!(m);
+                    }
+                }
+                if let Some(line) = named(INVITE) {
+                    // Unchanged attendees are left out, so an edit keeps their responses.
+                    if line != val(&self.draft_base, "/attendees") {
+                        event["attendees"] = json!(line);
+                    }
+                }
+                if let Some(i) = self.fields.iter().position(|f| f.label == "Calendar") {
+                    let picked = self.form_value(i);
+                    let choices = &self.fields[i].choices;
+                    use slint::Model;
+                    let index = (0..choices.row_count()).find(|&n| choices.row_data(n).is_some_and(|c| c == picked.as_str()));
+                    if let Some(id) = index.and_then(|n| self.draft_base["calendars"].get(n)) {
+                        event["calendar"] = id.clone();
+                    }
+                }
+                event
+            }
+            RESPOND => {
+                let response = match f(0).as_str() {
+                    "Accept" => "accept",
+                    "Tentative" => "tentativelyAccept",
+                    _ => "decline",
+                };
+                let mut body = self.draft_base.clone();
+                body["response"] = json!(response);
+                body["comment"] = json!(f(1));
+                body["sendResponse"] = json!(f(2) != "No");
+                return Ok(Some(json!({"op":"rsvp","body":body})));
             }
             "Contact" => json!({"name":f(0),"email":f(1),"company":f(2)}),
             "Task" => {
