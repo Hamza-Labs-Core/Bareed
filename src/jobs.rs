@@ -679,8 +679,20 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             }
             // A draft saved before (or a send that failed and kept it) holds the
             // files in the order the form lists them.
-            if let Some(saved) = draft["id"].as_str().and_then(|id| s.record(account, "drafts", id).ok()) {
-                base = saved["attachments"].as_array().cloned().unwrap_or_default();
+            // A save of an existing draft names the revision its form started
+            // from (none for drafts stored before revisions: 0). The store
+            // checks it again inside the write.
+            if draft["id"].is_string() {
+                let expected = draft["revision"].as_u64().unwrap_or(0);
+                draft["revision"] = json!(expected);
+                if let Some(saved) = draft["id"].as_str().and_then(|id| s.record(account, "drafts", id).ok()) {
+                    if saved["revision"].as_u64().unwrap_or(0) != expected {
+                        return Err(crate::store::STALE_DRAFT.into());
+                    }
+                    base = saved["attachments"].as_array().cloned().unwrap_or_default();
+                }
+            } else if let Some(fields) = draft.as_object_mut() {
+                fields.remove("revision");
             }
             if let Some(plan) = plan {
                 let plan = plan.as_array().ok_or("Malformed attachment list.")?;
@@ -695,8 +707,9 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             let config = s.config(account)?;
             draft = s.store_item(account, "drafts", draft, op == "send")?;
             let id = required(&draft, "/id")?;
+            let revision = draft["revision"].clone();
             if op == "draft" {
-                return Ok(json!({"id":id}));
+                return Ok(json!({"id":id,"revision":revision}));
             }
 
             if let Some(source) = draft["replySource"].as_str() {
@@ -726,7 +739,7 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             };
             s.finish_send(account,&id,status,json!({"folder":"Sent","subject":draft["subject"],"body":{"content":draft["body"]},"isRead":true,"receivedDateTime":Utc::now().to_rfc3339(),"from":{"emailAddress":{"name":config["email"]}}}))?;
             if status != "ok" {
-                return Ok(json!({"error":result["error"],"draftId":id}));
+                return Ok(json!({"error":result["error"],"draftId":id,"revision":revision}));
             }
         }
         _ => return Err("Unknown operation.".into()),

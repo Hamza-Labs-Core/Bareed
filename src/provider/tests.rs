@@ -681,3 +681,108 @@ fn graph_routes_messages_by_their_request_size_not_their_file_size() {
     assert_eq!(reqs[0].path, "/v1.0/me/sendMail");
     assert!(reqs[0].body.len() < 3 << 20);
 }
+
+#[test]
+fn graph_small_attachment_posts_must_be_created_with_an_id() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    let answer = Arc::new(Mutex::new((201u16, json!({"id":"a"}).to_string())));
+    let a2 = answer.clone();
+    let (url, log) = http(move |r| match (r.method.as_str(), r.path.as_str()) {
+        ("POST", "/v1.0/me/messages") => (201, json!({"id":"d"}).to_string()),
+        ("POST", "/v1.0/me/messages/d/attachments") => a2.lock().unwrap().clone(),
+        ("POST", "/v1.0/me/messages/d/send") => (202, String::new()),
+        ("DELETE", "/v1.0/me/messages/d") => (204, String::new()),
+        _ => (404, r#"{"error":{"code":"ErrorItemNotFound"}}"#.into()),
+    });
+    let g = graph::Graph::new("live", &test_env(&url));
+    let file = |name: &str| json!({"name":name,"contentType":"application/pdf","contentBytes":B64.encode(vec![7u8; 1_400_000])});
+    // Too large for one request together, so each file is added to a server draft.
+    let draft = json!({"to":"a@x.test","subject":"Two","body":"b","attachments":[file("a.pdf"), file("b.pdf")]});
+    g.send(&draft).unwrap();
+    // Any other success, or one without the new attachment's id, is not proof:
+    // nothing is sent and the server draft is removed.
+    for odd in [(200, json!({"id":"a"}).to_string()), (202, String::new()), (201, json!({}).to_string()),
+        (201, json!({"id":""}).to_string()), (201, "not json".to_owned())]
+    {
+        log.lock().unwrap().clear();
+        *answer.lock().unwrap() = odd.clone();
+        let err = g.send(&draft).unwrap_err();
+        assert!(err.downcast_ref::<Uncertain>().is_none(), "{odd:?}: {err}");
+        let calls: Vec<(String, String)> = log.lock().unwrap().iter().map(|r| (r.method.clone(), r.path.clone())).collect();
+        assert!(!calls.iter().any(|c| c.1.ends_with("/send")), "{odd:?}: {calls:?}");
+        assert_eq!(calls.last().unwrap(), &("DELETE".to_owned(), "/v1.0/me/messages/d".to_owned()), "{odd:?}");
+    }
+}
+
+#[test]
+fn graph_files_whose_request_would_be_too_large_use_an_upload_session() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    let base = Arc::new(Mutex::new(String::new()));
+    let b2 = base.clone();
+    let (url, log) = http(move |r| {
+        let base = b2.lock().unwrap().clone();
+        match (r.method.as_str(), r.path.as_str()) {
+            ("POST", "/v1.0/me/messages") => (201, json!({"id":"d"}).to_string()),
+            ("POST", "/v1.0/me/messages/d/attachments") => (201, json!({"id":"a"}).to_string()),
+            ("POST", "/v1.0/me/messages/d/attachments/createUploadSession") =>
+                (201, json!({"uploadUrl":format!("{base}/upload/s")}).to_string()),
+            ("PUT", "/upload/s") => (201, json!({}).to_string()),
+            ("POST", "/v1.0/me/messages/d/send") => (202, String::new()),
+            _ => (404, r#"{"error":{"code":"ErrorItemNotFound"}}"#.into()),
+        }
+    });
+    *base.lock().unwrap() = url.clone();
+    let g = graph::Graph::new("live", &test_env(&url));
+    let file = |name: &str, size: usize| json!({"name":name,"contentType":"application/pdf","contentBytes":B64.encode(vec![7u8; size])});
+    // 3,000,000 bytes is under 3 MiB, but 4,000,000 in base64: past what one
+    // request carries, so it goes up in a session. 2,500,000 bytes fits.
+    let draft = json!({"to":"a@x.test","subject":"Two","body":"b","attachments":[file("near.pdf", 3_000_000), file("fits.pdf", 2_500_000)]});
+    g.send(&draft).unwrap();
+    let reqs = log.lock().unwrap().clone();
+    let paths: Vec<&str> = reqs.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(paths, ["/v1.0/me/messages", "/v1.0/me/messages/d/attachments/createUploadSession", "/upload/s",
+        "/v1.0/me/messages/d/attachments", "/v1.0/me/messages/d/send"]);
+    assert!(reqs.iter().all(|r| r.body.len() <= 3_500_000), "no request passes the limit");
+    let session: Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(session["AttachmentItem"]["size"], 3_000_000);
+}
+
+#[test]
+fn graph_downloads_trust_no_listed_size() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    let (url, log) = http(move |r| {
+        let entry = |id: &str, size: Value| json!({"@odata.type":"#microsoft.graph.fileAttachment","id":id,"name":format!("{id}.txt"),"size":size});
+        let answer = match (r.method.as_str(), r.path.split('?').next().unwrap()) {
+            ("GET", "/v1.0/me/messages/m/attachments") => json!({"value":[
+                entry("nosize", Value::Null), entry("badsize", json!("big")), entry("negative", json!(-5)),
+                // Each claims 1,500 bytes but answers with far more.
+                entry("liar1", json!(1500)), entry("liar2", json!(1500)), entry("liar3", json!(1500)), entry("liar4", json!(1500)),
+                entry("honest", json!(100))]}),
+            ("GET", p) if p.contains("/liar") => json!({"name":"liar.txt","contentBytes":B64.encode(vec![1u8; 30_000])}),
+            ("GET", p) if p.ends_with("/honest") => json!({"name":"honest.txt","contentBytes":B64.encode(vec![2u8; 100])}),
+            _ => return (404, r#"{"error":{"code":"ErrorItemNotFound"}}"#.into()),
+        };
+        (200, answer.to_string())
+    });
+    let g = graph::Graph::new("live", &test_env(&url));
+    // 3,000 bytes per message and 200 bytes of JSON room per file: 7,200
+    // bytes may come in for the whole message.
+    let found = g.attachments_within("m", 3000, 200).unwrap();
+    let names: Vec<&str> = found["attachments"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["honest.txt"]);
+    let skipped: Vec<&str> = found["skipped"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
+    assert_eq!(skipped.len(), 7, "{skipped:?}");
+    for (note, name) in skipped.iter().zip(["nosize", "badsize", "negative"]) {
+        assert!(note.contains(name) && note.contains("size"), "{note}");
+    }
+    for note in &skipped[3..6] {
+        assert!(note.contains("larger than Microsoft said"), "{note}");
+    }
+    // Three rejected answers used up the message's allowance: the fourth
+    // liar is never fetched, though nothing was kept.
+    assert!(skipped[6].contains("liar4") && skipped[6].contains("per message"), "{}", skipped[6]);
+    let requested: Vec<String> = log.lock().unwrap().iter().map(|r| r.path.clone()).collect();
+    for never in ["/nosize", "/badsize", "/negative", "/liar4"] {
+        assert!(!requested.iter().any(|p| p.ends_with(never)), "{never} in {requested:?}");
+    }
+}

@@ -42,6 +42,9 @@ pub fn val(v: &Value, path: &str) -> String {
 pub fn uid() -> String {
     Uuid::new_v4().simple().to_string()
 }
+/// A save started from a copy of a draft that has been saved again since.
+pub const STALE_DRAFT: &str =
+    "This draft was saved again after you opened it. Close it and open the draft again to see the latest version.";
 pub struct Store {
     db: TransactionDB,
     cipher: Fernet,
@@ -873,6 +876,8 @@ impl Store {
     pub fn save_item(&self, account: &str, kind: &str, item: Value) -> Result<String> {
         Ok(val(&self.store_item(account, kind, item, false)?, "/id"))
     }
+    /// Stores an item. A draft carrying `revision` is stored only if that is
+    /// still its stored revision; every stored draft gets the next one.
     pub fn store_item(
         &self,
         account: &str,
@@ -893,6 +898,15 @@ impl Store {
                 return Err("Check this draft's delivery status before editing.".into());
             }
             if kind == "drafts" {
+                // A save names the revision its form started from; any other
+                // save since then wins, and this one is refused whole.
+                let current = old["revision"].as_u64().unwrap_or(0);
+                if let Some(expected) = item.get("revision") {
+                    if expected.as_u64() != Some(current) {
+                        return Err(STALE_DRAFT.into());
+                    }
+                }
+                item["revision"] = json!(current + 1);
                 for field in ["attachments", "html"] {
                     if item.get(field).is_none() {
                         if let Some(v) = old.get(field) {
@@ -903,6 +917,8 @@ impl Store {
             }
         } else if kind == "drafts" && item["id"].is_string() {
             return Err("Draft no longer exists.".into());
+        } else if kind == "drafts" {
+            item["revision"] = json!(1);
         }
         item["id"] = json!(id);
         if claim {

@@ -207,6 +207,14 @@ fn workers(
                 with_state(|w| {
                     if matches!(op.as_str(), "send" | "draft") {
                         w.writes_pending = w.writes_pending.saturating_sub(1);
+                        // The shown copy of this draft is stale from now on, even
+                        // before the refreshed one arrives.
+                        if let Ok(v) = &result {
+                            let id = v["id"].as_str().or(v["draftId"].as_str()).unwrap_or("");
+                            if let (false, Some(revision)) = (id.is_empty(), v["revision"].as_u64()) {
+                                w.draft_written(id, revision);
+                            }
+                        }
                         // The form was cancelled while this save ran: show what was
                         // stored, so the next Edit starts from it.
                         if w.form_version != form && ui.get_form().is_empty() && w.current().id == account {
@@ -243,7 +251,7 @@ fn workers(
                         Err(e) => ui.set_status(e.into()),
                         Ok(v) if v["error"].is_string() => {
                             if let Some(id) = v["draftId"].as_str() {
-                                w.failed_draft(id);
+                                w.failed_draft(id, v["revision"].as_u64());
                             }
                             ui.set_status(store::val(&v, "/error").into());
                         }
@@ -536,13 +544,13 @@ fn start() -> Result<()> {
                     .set_parent(&ui.window().window_handle())
                     .pick_files();
                 w.attaching += 1;
-                let (form, used) = (w.form_version, w.compose_size());
+                let (form, (used, count)) = (w.form_version, w.compose_size());
                 let weak = ui.as_weak();
                 // Files are read here, off the UI thread.
                 std::thread::spawn(move || {
                     let picked = attachments::block_on(dialog).unwrap_or_default();
                     let paths: Vec<PathBuf> = picked.iter().map(|f| f.path().to_owned()).collect();
-                    let (files, problems) = attachments::read_picked(&paths, used);
+                    let (files, problems) = attachments::read_picked(&paths, used, count);
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         with_state(|w| w.add_files(form, files, problems, &ui))
                     });
