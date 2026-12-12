@@ -23,7 +23,7 @@ jobs:
         run: |
           python3 packaging/verify_feed.py
           test -s website/index.html
-          for image in inbox inbox-light rules search accounts appearance reading; do
+          for image in inbox inbox-light rules search reading calendar settings account-setup; do
             test -s "website/$image.png"
           done
           test -s website/logo.svg
