@@ -1,0 +1,282 @@
+//! Automatic replies (out of office) for Microsoft accounts: Microsoft
+//! Graph's mailboxSettings.automaticRepliesSetting, the settings form's
+//! values, and the banner the mail view shows while replies are on.
+//!
+//! Bareed keeps the setting in a plain-text shape of its own:
+//! `status` (disabled, alwaysEnabled, scheduled), `externalAudience` (none,
+//! contactsOnly, all), `scheduledStartDateTime` / `scheduledEndDateTime`
+//! (`{dateTime, timeZone}` exactly as Microsoft keeps them), the two reply
+//! messages as plain text, and `mailboxTimeZone`.
+use crate::{store::val, Result};
+use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+use serde_json::{json, Value};
+
+pub const STATUSES: [&str; 3] = ["disabled", "alwaysEnabled", "scheduled"];
+pub const AUDIENCES: [&str; 3] = ["none", "contactsOnly", "all"];
+/// The form's names for the statuses and audiences, in the same order.
+pub const STATUS_CHOICES: [&str; 3] = ["Off", "On", "On during a time range"];
+pub const AUDIENCE_CHOICES: [&str; 3] = ["No", "My contacts only", "Everyone outside"];
+/// Background checks: once when Bareed first sees a Microsoft mailbox, then
+/// every 30 minutes (the timer ticks every 2 s).
+pub const CHECK_TICKS: u32 = 900;
+pub const NOT_AVAILABLE: &str = "Automatic replies aren't available for this account type in Bareed. Set them up on your email provider's website.";
+pub const NEEDS_CONSENT: &str = "Bareed needs your permission to manage automatic replies. Reconnect this account (Settings → Add account) and allow it, then try again.";
+
+/// The form's name for a stored value, from two parallel lists.
+pub fn label(values: &[&str; 3], labels: &[&'static str; 3], value: &str) -> &'static str {
+    values.iter().position(|v| *v == value).map_or(labels[0], |i| labels[i])
+}
+/// The stored value for a form choice.
+pub fn value(values: &[&'static str; 3], labels: &[&str; 3], choice: &str) -> &'static str {
+    labels.iter().position(|l| *l == choice).map_or(values[0], |i| values[i])
+}
+
+/// A reply message as Microsoft keeps it (usually HTML) made plain text.
+fn plain(message: &str) -> String {
+    if message.contains('<') {
+        crate::rich::plain(&crate::provider::mime::safe_html(message)).trim().to_owned()
+    } else {
+        message.replace("\r\n", "\n").trim().to_owned()
+    }
+}
+/// Plain text as an HTML reply message, line breaks kept.
+pub fn html(text: &str) -> String {
+    let escaped = text
+        .replace("\r\n", "\n")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    format!("<html><body>{}</body></html>", escaped.replace('\n', "<br>"))
+}
+
+/// Microsoft's mailboxSettings (as GET or PATCH returns them) in Bareed's shape.
+pub fn from_graph(settings: &Value) -> Result<Value> {
+    let s = settings
+        .get("automaticRepliesSetting")
+        .filter(|s| s.is_object())
+        .ok_or("Microsoft didn't return the automatic replies setting.")?;
+    let status = val(s, "/status");
+    if !STATUSES.contains(&status.as_str()) {
+        return Err(format!("Microsoft returned an automatic replies status Bareed doesn't know ({status}).").into());
+    }
+    let time = |key: &str| json!({"dateTime":val(s, &format!("/{key}/dateTime")),"timeZone":val(s, &format!("/{key}/timeZone"))});
+    Ok(json!({
+        "status": status,
+        "externalAudience": if AUDIENCES.contains(&val(s, "/externalAudience").as_str()) { val(s, "/externalAudience") } else { "none".into() },
+        "scheduledStartDateTime": time("scheduledStartDateTime"),
+        "scheduledEndDateTime": time("scheduledEndDateTime"),
+        "internalReplyMessage": plain(&val(s, "/internalReplyMessage")),
+        "externalReplyMessage": plain(&val(s, "/externalReplyMessage")),
+        "mailboxTimeZone": val(settings, "/timeZone"),
+    }))
+}
+
+/// The PATCH body for a change made in Bareed. Only what the change names
+/// is sent: a status with no messages keeps the messages on the server.
+pub fn to_graph(change: &Value) -> Result<Value> {
+    let status = val(change, "/status");
+    if !STATUSES.contains(&status.as_str()) {
+        return Err("Choose whether automatic replies are on.".into());
+    }
+    let mut setting = json!({"status":status});
+    if let Some(audience) = change["externalAudience"].as_str() {
+        if !AUDIENCES.contains(&audience) {
+            return Err("Choose who outside your organization gets replies.".into());
+        }
+        setting["externalAudience"] = json!(audience);
+    }
+    let scheduled = status == "scheduled";
+    for key in ["scheduledStartDateTime", "scheduledEndDateTime"] {
+        let t = &change[key];
+        if t.is_null() {
+            if scheduled {
+                return Err("Enter when automatic replies start and end.".into());
+            }
+            continue;
+        }
+        let at = val(t, "/dateTime");
+        let zone = val(t, "/timeZone");
+        if NaiveDateTime::parse_from_str(&at, "%Y-%m-%dT%H:%M:%S").is_err() || zone.trim().is_empty() {
+            return Err("Enter when automatic replies start and end, with a time zone.".into());
+        }
+        setting[key] = json!({"dateTime":at,"timeZone":zone});
+    }
+    for key in ["internalReplyMessage", "externalReplyMessage"] {
+        if let Some(text) = change[key].as_str() {
+            setting[key] = json!(html(text));
+        }
+    }
+    Ok(json!({"automaticRepliesSetting":setting}))
+}
+
+/// "2026-12-20T08:00:00.0000000" (Microsoft's form) as a date and time.
+pub fn parse_time(at: &str) -> Option<NaiveDateTime> {
+    let at = at.trim();
+    let whole = at.split('.').next().unwrap_or(at);
+    NaiveDateTime::parse_from_str(whole, "%Y-%m-%dT%H:%M:%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(whole, "%Y-%m-%dT%H:%M"))
+        .ok()
+}
+/// A form time ("2026-12-20 08:00") as Microsoft's dateTime.
+pub fn form_time(text: &str) -> Result<String> {
+    let t = text.trim().replace('T', " ");
+    NaiveDateTime::parse_from_str(&t, "%Y-%m-%d %H:%M")
+        .map(|t| t.format("%Y-%m-%dT%H:%M:%S").to_string())
+        .map_err(|_| format!("Enter times as YYYY-MM-DD HH:MM, for example 2026-12-24 09:00 (got \"{}\").", text.trim()).into())
+}
+/// Microsoft's dateTime as the form shows it.
+pub fn show_time(at: &str) -> String {
+    parse_time(at).map(|t| t.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()
+}
+
+/// Time zones with no offset and no daylight saving time: in these Bareed
+/// can tell exactly whether a scheduled time has passed.
+fn utc_zone(zone: &str) -> bool {
+    matches!(zone.trim(), "UTC" | "Etc/UTC" | "Etc/GMT" | "Coordinated Universal Time" | "Greenwich Standard Time")
+}
+/// No time zone is more than 14 hours from UTC.
+const WIDEST_OFFSET: i64 = 14;
+
+/// The banner the mail view shows for `email`'s automatic replies, or
+/// nothing while they are off. A schedule in a time zone Bareed can't
+/// convert shows until its end has passed everywhere.
+pub fn banner(email: &str, setting: &Value, now: DateTime<Utc>) -> String {
+    match val(setting, "/status").as_str() {
+        "alwaysEnabled" => format!("Automatic replies are on for {email}."),
+        "scheduled" => {
+            let zone = val(setting, "/scheduledEndDateTime/timeZone");
+            let start = parse_time(&val(setting, "/scheduledStartDateTime/dateTime"));
+            let Some(end) = parse_time(&val(setting, "/scheduledEndDateTime/dateTime")) else {
+                return format!("Automatic replies are scheduled for {email}.");
+            };
+            let now = now.naive_utc();
+            let at = |t: NaiveDateTime| t.format("%b %-d, %Y %H:%M").to_string();
+            if utc_zone(&zone) {
+                if now >= end {
+                    return String::new();
+                }
+                return match start {
+                    Some(start) if now < start => {
+                        format!("Automatic replies for {email} are scheduled from {} to {} ({zone}).", at(start), at(end))
+                    }
+                    _ => format!("Automatic replies are on for {email} until {} ({zone}).", at(end)),
+                };
+            }
+            if now >= end + Duration::hours(WIDEST_OFFSET) {
+                return String::new();
+            }
+            match start {
+                Some(start) => format!("Automatic replies for {email} are scheduled from {} to {} ({zone}).", at(start), at(end)),
+                None => format!("Automatic replies for {email} are scheduled until {} ({zone}).", at(end)),
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Background reads of the setting due at timer tick `clock`, so the banner
+/// follows changes made in Outlook: each Microsoft mailbox when Bareed first
+/// sees it, then every `CHECK_TICKS`. `last` holds each mailbox's last check.
+pub fn checks(
+    accounts: &[(String, String)],
+    clock: u32,
+    last: &mut std::collections::HashMap<String, u32>,
+) -> Vec<(String, Value)> {
+    last.retain(|id, _| accounts.iter().any(|(a, _)| a == id));
+    let mut work = vec![];
+    for (id, _) in accounts.iter().filter(|(_, provider)| provider == "outlook") {
+        let due = last.get(id).is_none_or(|&t| clock.wrapping_sub(t) >= CHECK_TICKS);
+        if due {
+            last.insert(id.clone(), clock);
+            work.push((id.clone(), json!({"op":"auto-replies-read"})));
+        }
+    }
+    work
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().to_utc()
+    }
+
+    #[test]
+    fn graph_settings_read_as_plain_text_and_changes_patch_only_what_they_name() {
+        let graph = json!({"timeZone":"Pacific Standard Time","automaticRepliesSetting":{
+            "status":"scheduled","externalAudience":"contactsOnly",
+            "scheduledStartDateTime":{"dateTime":"2026-12-20T08:00:00.0000000","timeZone":"Pacific Standard Time"},
+            "scheduledEndDateTime":{"dateTime":"2026-12-27T17:00:00.0000000","timeZone":"Pacific Standard Time"},
+            "internalReplyMessage":"<html><body><div>Away until <b>Monday</b>.</div></body></html>",
+            "externalReplyMessage":"Away."}});
+        let s = from_graph(&graph).unwrap();
+        assert_eq!(s["status"], "scheduled");
+        assert_eq!(s["externalAudience"], "contactsOnly");
+        assert_eq!(s["internalReplyMessage"], "Away until Monday.");
+        assert_eq!(s["externalReplyMessage"], "Away.");
+        assert_eq!(s["mailboxTimeZone"], "Pacific Standard Time");
+        assert_eq!(s["scheduledEndDateTime"], json!({"dateTime":"2026-12-27T17:00:00.0000000","timeZone":"Pacific Standard Time"}));
+        assert!(from_graph(&json!({"timeZone":"UTC"})).is_err());
+        assert!(from_graph(&json!({"automaticRepliesSetting":{"status":"sometimes"}})).is_err());
+
+        assert_eq!(to_graph(&json!({"status":"disabled"})).unwrap(), json!({"automaticRepliesSetting":{"status":"disabled"}}));
+        let body = to_graph(&json!({"status":"alwaysEnabled","externalAudience":"all","internalReplyMessage":"Out <today>\nBack & well"})).unwrap();
+        assert_eq!(body, json!({"automaticRepliesSetting":{"status":"alwaysEnabled","externalAudience":"all",
+            "internalReplyMessage":"<html><body>Out &lt;today&gt;<br>Back &amp; well</body></html>"}}));
+        assert!(to_graph(&json!({"status":"scheduled"})).is_err(), "a schedule needs its times");
+        assert!(to_graph(&json!({"status":"on"})).is_err());
+        assert!(to_graph(&json!({"status":"disabled","externalAudience":"friends"})).is_err());
+        let bad = json!({"status":"scheduled","scheduledStartDateTime":{"dateTime":"tomorrow","timeZone":"UTC"},
+                         "scheduledEndDateTime":{"dateTime":"2026-12-27T17:00:00","timeZone":"UTC"}});
+        assert!(to_graph(&bad).is_err());
+    }
+
+    #[test]
+    fn form_times_keep_their_time_zone() {
+        assert_eq!(form_time("2026-12-20 08:00").unwrap(), "2026-12-20T08:00:00");
+        assert_eq!(form_time(" 2026-12-20T08:30 ").unwrap(), "2026-12-20T08:30:00");
+        assert!(form_time("20/12/2026 08:00").is_err());
+        assert_eq!(show_time("2026-12-20T08:00:00.0000000"), "2026-12-20 08:00");
+        assert_eq!(show_time("2026-12-20T08:00:00"), "2026-12-20 08:00");
+        assert_eq!(show_time(""), "");
+        assert_eq!(label(&STATUSES, &STATUS_CHOICES, "scheduled"), "On during a time range");
+        assert_eq!(value(&AUDIENCES, &AUDIENCE_CHOICES, "My contacts only"), "contactsOnly");
+    }
+
+    #[test]
+    fn the_banner_shows_while_replies_are_on_or_still_to_come() {
+        let now = at("2026-12-21T12:00:00Z");
+        let off = json!({"status":"disabled"});
+        assert_eq!(banner("me@x.test", &off, now), "");
+        assert_eq!(banner("me@x.test", &json!({"status":"alwaysEnabled"}), now), "Automatic replies are on for me@x.test.");
+        let window = |start: &str, end: &str, zone: &str| json!({"status":"scheduled",
+            "scheduledStartDateTime":{"dateTime":start,"timeZone":zone},"scheduledEndDateTime":{"dateTime":end,"timeZone":zone}});
+        // UTC: exact.
+        let utc = window("2026-12-20T08:00:00.0000000", "2026-12-27T17:00:00.0000000", "UTC");
+        assert_eq!(banner("me@x.test", &utc, now), "Automatic replies are on for me@x.test until Dec 27, 2026 17:00 (UTC).");
+        assert!(banner("me@x.test", &utc, at("2026-12-19T12:00:00Z")).contains("scheduled from Dec 20, 2026 08:00"));
+        assert_eq!(banner("me@x.test", &utc, at("2026-12-27T17:00:00Z")), "", "over");
+        // Another zone: the times as written, shown until the end has passed in every zone.
+        let pacific = window("2026-12-20T08:00:00.0000000", "2026-12-27T17:00:00.0000000", "Pacific Standard Time");
+        let text = banner("me@x.test", &pacific, now);
+        assert_eq!(text, "Automatic replies for me@x.test are scheduled from Dec 20, 2026 08:00 to Dec 27, 2026 17:00 (Pacific Standard Time).");
+        assert_ne!(banner("me@x.test", &pacific, at("2026-12-28T01:00:00Z")), "", "17:00 Pacific is 01:00 UTC the next day");
+        assert_eq!(banner("me@x.test", &pacific, at("2026-12-28T07:00:00Z")), "");
+    }
+
+    #[test]
+    fn microsoft_mailboxes_are_checked_at_first_sight_then_every_half_hour() {
+        let accounts = [("o".to_owned(), "outlook".to_owned()), ("i".to_owned(), "imap".to_owned())];
+        let mut last = Default::default();
+        let ids = |w: Vec<(String, Value)>| w.into_iter().map(|(a, r)| format!("{a}:{}", r["op"].as_str().unwrap())).collect::<Vec<_>>();
+        assert_eq!(ids(checks(&accounts, 5, &mut last)), ["o:auto-replies-read"]);
+        assert!(checks(&accounts, 6, &mut last).is_empty());
+        assert!(checks(&accounts, 5 + CHECK_TICKS - 1, &mut last).is_empty());
+        assert_eq!(ids(checks(&accounts, 5 + CHECK_TICKS, &mut last)), ["o:auto-replies-read"]);
+        // A mailbox removed and connected again is checked at once.
+        assert!(checks(&[], 1000, &mut last).is_empty());
+        assert_eq!(ids(checks(&accounts, 1001, &mut last)), ["o:auto-replies-read"]);
+    }
+}

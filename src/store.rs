@@ -28,12 +28,17 @@ pub struct Entry {
     pub unread: bool,
     pub preview: String,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Account {
     pub id: String,
     pub email: String,
     pub provider: String,
     pub folders: Vec<(String, String, String)>,
+    /// The signature new messages, replies and forwards start with.
+    pub signature: crate::signature::Signature,
+    /// The automatic replies setting last read from or saved to Microsoft
+    /// (see `autoreply`); null when never read.
+    pub auto_replies: Value,
 }
 pub fn val(v: &Value, path: &str) -> String {
     v.pointer(path)
@@ -421,8 +426,11 @@ impl Store {
         let mut out = vec![];
         for row in self.rows(key(&["account"])) {
             let v = self.unpack(&row?.1)?;
+            let id = val(&v, "/id");
             out.push(Account {
-                id: val(&v, "/id"),
+                signature: self.signature(&id)?,
+                auto_replies: self.auto_replies(&id)?,
+                id,
                 email: val(&v, "/email"),
                 provider: val(&v, "/provider"),
                 folders: v["folders"]
@@ -513,8 +521,8 @@ impl Store {
         let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
         tx.delete(&k)?;
         for family in [
-            "brief", "calendars", "cursor", "dirty", "label", "list", "organizer-version", "pending", "record",
-            "reminded", "remote", "search", "sequence",
+            "auto-replies", "brief", "calendars", "cursor", "dirty", "label", "list", "organizer-version", "pending", "record",
+            "reminded", "remote", "search", "sequence", "signature",
         ] {
             for row in self.rows(key(&[family, account])) {
                 tx.delete(row?.0)?;
@@ -980,6 +988,35 @@ impl Store {
             }
         }
         Ok(out)
+    }
+    /// An account's signature, kept encrypted like its other settings.
+    pub fn signature(&self, account: &str) -> Result<crate::signature::Signature> {
+        match self.db.get(key(&["signature", account]))? {
+            Some(raw) => Ok(serde_json::from_value(self.unpack(&raw)?)?),
+            None => Ok(Default::default()),
+        }
+    }
+    pub fn set_signature(&self, account: &str, signature: &crate::signature::Signature) -> Result<()> {
+        self.put_account_setting("signature", account, &serde_json::to_value(signature)?)
+    }
+    /// The automatic replies setting last read from or saved to Microsoft.
+    pub fn auto_replies(&self, account: &str) -> Result<Value> {
+        match self.db.get(key(&["auto-replies", account]))? {
+            Some(raw) => self.unpack(&raw),
+            None => Ok(Value::Null),
+        }
+    }
+    pub fn set_auto_replies(&self, account: &str, setting: &Value) -> Result<()> {
+        self.put_account_setting("auto-replies", account, setting)
+    }
+    /// Writes one encrypted per-account setting, only while the account exists.
+    fn put_account_setting(&self, family: &str, account: &str, v: &Value) -> Result<()> {
+        let tx = self.db.transaction();
+        if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            return Err("Account not found".into());
+        }
+        tx.put(key(&[family, account]), self.pack(v))?;
+        self.commit(tx)
     }
     pub fn theme(&self) -> Result<String> {
         Ok(self

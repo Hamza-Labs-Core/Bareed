@@ -699,6 +699,34 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
         "remove-rule" => s.remove(account, "Rules", &id)?,
         "calendar-visibility" => s.show_calendar(account, &required(b, "/id")?, b["shown"] != false)?,
         "rsvp" => return respond(s, account, b),
+        "signature" => {
+            let signature = crate::signature::Signature {
+                text: crate::signature::Signature::clean(&val(b, "/text")),
+                new_messages: b["newMessages"] != false,
+                replies: b["replies"] != false,
+            };
+            s.set_signature(account, &signature)?;
+            return Ok(json!({"ok":true,"signature":signature}));
+        }
+        // Automatic replies: read or changed on the server first; the local
+        // copy (for the banner) changes only once Microsoft confirms.
+        "auto-replies-read" | "auto-replies" => {
+            let config = s.config(account)?;
+            if config["provider"] != "outlook" {
+                return Err(crate::autoreply::NOT_AVAILABLE.into());
+            }
+            let request = if op == "auto-replies" {
+                json!({"op":"set-auto-replies","setting":b})
+            } else {
+                json!({"op":"auto-replies"})
+            };
+            let setting = call(s, &config, request)?["autoReplies"].clone();
+            if !setting.is_object() {
+                return Err("Microsoft didn't return the automatic replies setting.".into());
+            }
+            s.set_auto_replies(account, &setting)?;
+            return Ok(json!({"ok":true,"autoReplies":setting}));
+        }
         "check-invitation" => {
             // Asks Microsoft whether an opened message is a meeting request
             // and keeps the answer on the message; only then do answers show.

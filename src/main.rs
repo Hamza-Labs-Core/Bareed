@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod attachments;
+mod autoreply;
 mod calendar;
 mod install_paths;
 mod jobs;
@@ -8,6 +9,7 @@ mod reader;
 mod reminders;
 mod rich;
 mod rules;
+mod signature;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -143,7 +145,7 @@ struct WorkQueues {
 impl WorkQueues {
     fn submit(&self, work: Work, network_account: bool) -> bool {
         let network = match work.request["op"].as_str() {
-            Some("account" | "autoconfig" | "sync" | "refresh-organizer" | "check-invitation") => true,
+            Some("account" | "autoconfig" | "sync" | "refresh-organizer" | "check-invitation" | "auto-replies-read" | "auto-replies") => true,
             Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => network_account,
             _ => false,
         };
@@ -222,6 +224,15 @@ fn workers(
                         }
                         return;
                     }
+                    // The banner follows the saved or read setting at once.
+                    if let Ok(v) = &result {
+                        w.account_setting_saved(&account, &op, v, &ui);
+                    }
+                    // A background check that fails (offline, or a mailbox signed
+                    // in before Bareed asked to manage automatic replies) stays quiet.
+                    if op == "auto-replies-read" && view == u64::MAX {
+                        return;
+                    }
                     if matches!(op.as_str(), "send" | "draft") {
                         w.writes_pending = w.writes_pending.saturating_sub(1);
                         // The shown copy of this draft is stale from now on, even
@@ -256,7 +267,7 @@ fn workers(
                         return;
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
-                    let other_account = op == "remove-account";
+                    let other_account = matches!(op.as_str(), "remove-account" | "signature" | "auto-replies" | "auto-replies-read");
                     if (w.current().id != account && !other_account)
                         || w.view_version != view
                         || w.form_version != form
@@ -266,6 +277,14 @@ fn workers(
                     ui.set_busy(false);
                     if op == "autoconfig" {
                         w.autoconfig_done(result, &ui);
+                        return;
+                    }
+                    // Read before the form opens, so it shows what Microsoft has now.
+                    if op == "auto-replies-read" {
+                        match result {
+                            Ok(v) => w.auto_replies_form(&account, &v["autoReplies"], &ui),
+                            Err(e) => ui.set_status(e.into()),
+                        }
                         return;
                     }
                     match result {
@@ -299,6 +318,11 @@ fn workers(
                                     _ => "Meeting accepted.".into(),
                                 },
                                 "calendar-visibility" => String::new(),
+                                "signature" => "Signature saved.".into(),
+                                "auto-replies" => match v["autoReplies"]["status"].as_str() {
+                                    Some("disabled") => "Automatic replies are off.".into(),
+                                    _ => "Automatic replies saved.".into(),
+                                },
                                 _ => "Saved.".into(),
                             };
                             ui.set_status(
@@ -746,6 +770,20 @@ fn start() -> Result<()> {
             })
         }
     });
+    ui.on_account_setting({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |action, i| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    if ui.get_form().is_empty() {
+                        let result = w.account_setting(&action, i.max(0) as usize, &ui);
+                        dispatch(&send, w, &ui, result);
+                    }
+                })
+            }
+        }
+    });
     ui.on_remove_file({
         let weak = ui.as_weak();
         move |i| {
@@ -860,6 +898,7 @@ fn start() -> Result<()> {
     let tick = Cell::new(0u32);
     let scheduled = RefCell::new(std::collections::VecDeque::<(String, Value)>::new());
     let last_calendar = RefCell::new(std::collections::HashMap::new());
+    let last_auto_reply = RefCell::new(std::collections::HashMap::new());
     updates.start(TimerMode::Repeated, Duration::from_secs(2), {
         let weak = ui.as_weak();
         let send = send.clone();
@@ -882,6 +921,7 @@ fn start() -> Result<()> {
                             let accounts: Vec<(String, String)> =
                                 w.accounts.iter().map(|a| (a.id.clone(), a.provider.clone())).collect();
                             queue.extend(background_work(&accounts, clock, every, &mut last_calendar.borrow_mut()));
+                            queue.extend(autoreply::checks(&accounts, clock, &mut last_auto_reply.borrow_mut()));
                         }
                         while let Some((account, request)) = queue.front() {
                             if !send.submit(

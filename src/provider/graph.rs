@@ -746,6 +746,22 @@ impl Graph {
         }
         Ok(result)
     }
+    /// The automatic replies setting: GET /me/mailboxSettings, in Bareed's
+    /// shape (see `autoreply`).
+    pub fn auto_replies(&self) -> Result<Value> {
+        crate::autoreply::from_graph(&self.req("GET", "/me/mailboxSettings", &[], None)?)
+    }
+    /// Changes the automatic replies setting with PATCH /me/mailboxSettings
+    /// and returns it as Microsoft now has it.
+    pub fn set_auto_replies(&self, change: &Value) -> Result<Value> {
+        let body = crate::autoreply::to_graph(change)?;
+        let answer = self.req("PATCH", "/me/mailboxSettings", &[], Some(&body))?;
+        // PATCH answers with the settings; read them back if it didn't.
+        match crate::autoreply::from_graph(&answer) {
+            Ok(setting) => Ok(setting),
+            Err(_) => self.auto_replies(),
+        }
+    }
 }
 /// A message Microsoft typed as a meeting request, carrying its event.
 pub fn is_meeting_request(m: &Value) -> bool {

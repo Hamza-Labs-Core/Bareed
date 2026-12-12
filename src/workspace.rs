@@ -147,6 +147,8 @@ pub struct Workspace {
     pub attaching: usize,
     /// Messages already sent to Microsoft to confirm a meeting request.
     pub invitation_checks: std::collections::HashSet<String>,
+    /// The account the open signature or automatic replies form is for.
+    settings_account: String,
 }
 impl Workspace {
     pub fn new(reader: crate::reader::Reader, accounts: Vec<Account>) -> Result<Self> {
@@ -170,7 +172,7 @@ impl Workspace {
                 id: calendar::LOCAL.into(),
                 email: "No account connected".into(),
                 provider: "local".into(),
-                folders: vec![],
+                ..Default::default()
             },
             anchor: Local::now().date_naive(),
             day: Local::now().date_naive(),
@@ -185,6 +187,7 @@ impl Workspace {
             writes_pending: 0,
             written_drafts: Default::default(),
             invitation_checks: Default::default(),
+            settings_account: String::new(),
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
@@ -320,6 +323,7 @@ impl Workspace {
                 .collect(),
         ));
         ui.set_mode(self.section.clone().into());
+        self.show_auto_replies(ui);
         let mail = self.section == "Mail";
         let folder = folders.iter().find(|f| f.0 == self.folder);
         ui.set_heading(
@@ -366,6 +370,7 @@ impl Workspace {
         let had = self.connected();
         self.accounts = accounts;
         self.account = self.accounts.iter().position(|a| a.id == aid).unwrap_or(0);
+        self.show_auto_replies(ui);
         ui.set_account_names(model(
             self.accounts
                 .iter()
@@ -728,7 +733,7 @@ impl Workspace {
             ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Trash", "More"],
             ("Mail", true) => &["Reply", "Reply all", "Forward", "Archive", "Trash", "More"],
             ("Mail", false) => &["Compose", "New folder"],
-            ("Accounts", true) => &["Add account", "Remove account"],
+            ("Accounts", true) => &["Add account", "Signature", "Automatic replies", "Remove account"],
             ("Accounts", false) => &["Add account"],
             ("Rules", true) => &["New", "Edit", "Toggle", "Run on folder", "Delete"],
             ("Rules", false) => &["New"],
@@ -869,6 +874,18 @@ impl Workspace {
                 if !subject.is_empty() {
                     ui.set_form_title(format!("Respond to {subject}").into());
                 }
+            }
+            "Signature" | "Automatic replies" => {
+                // The Accounts page acts on the account picked there; elsewhere on the one shown.
+                let target = if self.section == "Accounts" { self.picked_account.clone() } else { self.current().id.clone() };
+                return self.open_account_setting(action, &target, ui);
+            }
+            "Turn off automatic replies" => {
+                if self.current().provider != "outlook" {
+                    return Err(crate::autoreply::NOT_AVAILABLE.into());
+                }
+                ui.set_status("Turning off automatic replies...".into());
+                return Ok(Some(json!({"op":"auto-replies","account":self.current().id,"body":{"status":"disabled"}})));
             }
             "Remove account" => {
                 let Some(acc) = self.accounts.iter().find(|a| a.id == self.picked_account) else {
@@ -1012,6 +1029,7 @@ impl Workspace {
                     ),
                     _ => Default::default(),
                 };
+                let body = signed_body(action, &body, self.current());
                 self.dialog(
                     ui,
                     "New message",
@@ -1298,6 +1316,15 @@ impl Workspace {
             "Remove account" => {
                 return Ok(Some(json!({"op":"remove-account","account":self.picked_account})));
             }
+            "Signature" => {
+                let text = crate::signature::Signature::clean(ui.get_editor_body().as_str());
+                return Ok(Some(json!({"op":"signature","account":self.settings_account,
+                    "body":{"text":text,"newMessages":f(0) != "No","replies":f(1) != "No"}})));
+            }
+            "Automatic replies" => {
+                let change = auto_reply_change(&self.fields, ui.get_editor_body().as_str(), &self.draft_base)?;
+                return Ok(Some(json!({"op":"auto-replies","account":self.settings_account,"body":change})));
+            }
             "Add account" => {
                 let email = f(0);
                 if action == "Advanced setup" {
@@ -1557,6 +1584,116 @@ impl Workspace {
         }
         self.setup_form("IMAP / SMTP", &settings, !found, ui);
     }
+    /// Opens the signature or automatic replies settings of account `i`
+    /// (from the Settings page).
+    pub fn account_setting(&mut self, action: &str, i: usize, ui: &Desktop) -> Result<Option<Value>> {
+        let Some(id) = self.accounts.get(i).map(|a| a.id.clone()) else {
+            return Ok(None);
+        };
+        self.open_account_setting(action, &id, ui)
+    }
+    fn open_account_setting(&mut self, action: &str, id: &str, ui: &Desktop) -> Result<Option<Value>> {
+        let Some(acc) = self.accounts.iter().find(|a| a.id == id).cloned() else {
+            return Err("Select an account first.".into());
+        };
+        if action == "Automatic replies" {
+            if acc.provider != "outlook" {
+                return Err(format!(
+                    "Automatic replies aren't available for {} accounts in Bareed. Set them up on your email provider's website.",
+                    provider_label(&acc.provider)
+                )
+                .into());
+            }
+            // Microsoft has the setting: read it first, off the UI thread;
+            // the form opens when it arrives.
+            ui.set_status(format!("Reading automatic replies for {}...", acc.email).into());
+            return Ok(Some(json!({"op":"auto-replies-read","account":acc.id})));
+        }
+        let yes_no = |on: bool| if on { ["Yes", "No"] } else { ["No", "Yes"] };
+        let sig = &acc.signature;
+        self.dialog(
+            ui,
+            "Signature",
+            vec![
+                choose("Add to new messages", &yes_no(sig.new_messages)),
+                choose("Add to replies and forwards", &yes_no(sig.replies)),
+            ],
+            Some(sig.text.clone()),
+            &["Cancel", "Save"],
+        );
+        self.settings_account = acc.id.clone();
+        ui.set_form_title(format!("Signature for {}", acc.email).into());
+        ui.set_status("Plain text. Bareed adds it below what you write, after a \"-- \" line, and above quoted text.".into());
+        Ok(None)
+    }
+    /// The automatic replies form, filled with the setting just read for `account`.
+    pub fn auto_replies_form(&mut self, account: &str, setting: &Value, ui: &Desktop) {
+        use crate::autoreply::*;
+        let Some(acc) = self.accounts.iter().find(|a| a.id == account).cloned() else { return };
+        let status = val(setting, "/status");
+        let internal = val(setting, "/internalReplyMessage");
+        let external = val(setting, "/externalReplyMessage");
+        // A schedule's own time zone, else the mailbox's.
+        let zone = [val(setting, "/scheduledStartDateTime/timeZone"), val(setting, "/mailboxTimeZone")]
+            .into_iter()
+            .find(|z| !z.trim().is_empty())
+            .unwrap_or_else(|| "UTC".into());
+        let tomorrow = Local::now().date_naive() + chrono::Duration::days(1);
+        let time = |key: &str, default: String| {
+            let shown = show_time(&val(setting, &format!("/{key}/dateTime")));
+            if shown.is_empty() { default } else { shown }
+        };
+        let first = |labels: &[&'static str; 3], current: &str| {
+            let mut options = labels.to_vec();
+            options.retain(|o| *o != current);
+            options.insert(0, labels.iter().find(|l| **l == current).copied().unwrap_or(labels[0]));
+            options
+        };
+        let statuses = first(&STATUS_CHOICES, label(&STATUSES, &STATUS_CHOICES, &status));
+        let audiences = first(&AUDIENCE_CHOICES, label(&AUDIENCES, &AUDIENCE_CHOICES, &val(setting, "/externalAudience")));
+        self.dialog(
+            ui,
+            "Automatic replies",
+            vec![
+                choose("Automatic replies", &statuses),
+                field(AUTO_START, time("scheduledStartDateTime", format!("{} 09:00", tomorrow.format("%Y-%m-%d")))),
+                field(AUTO_END, time("scheduledEndDateTime", format!("{} 17:00", (tomorrow + chrono::Duration::days(7)).format("%Y-%m-%d")))),
+                field(AUTO_ZONE, zone),
+                choose("Send replies outside your organization", &audiences),
+                field(AUTO_EXTERNAL, if external == internal { String::new() } else { external.clone() }),
+            ],
+            Some(internal.clone()),
+            &["Cancel", "Save"],
+        );
+        self.settings_account = acc.id.clone();
+        self.draft_base = json!({"internal":internal,"external":external});
+        ui.set_form_title(format!("Automatic replies for {}", acc.email).into());
+        ui.set_status("Write the reply people in your organization get in the box below. Times are in the time zone shown.".into());
+    }
+    /// A signature or automatic replies setting was saved or read: the
+    /// account list (and the banner) use it at once.
+    pub fn account_setting_saved(&mut self, account: &str, op: &str, v: &Value, ui: &Desktop) {
+        let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account) else { return };
+        match op {
+            "signature" => match serde_json::from_value(v["signature"].clone()) {
+                Ok(sig) => acc.signature = sig,
+                Err(_) => return,
+            },
+            "auto-replies" | "auto-replies-read" if v["autoReplies"].is_object() => acc.auto_replies = v["autoReplies"].clone(),
+            _ => return,
+        }
+        self.show_auto_replies(ui);
+    }
+    /// The mail view's banner while the shown mailbox's automatic replies are on.
+    fn show_auto_replies(&self, ui: &Desktop) {
+        let acc = self.current();
+        let text = if matches!(self.section.as_str(), "Mail" | "Drafts") && self.connected() && acc.provider == "outlook" {
+            crate::autoreply::banner(&acc.email, &acc.auto_replies, chrono::Utc::now())
+        } else {
+            String::new()
+        };
+        ui.set_auto_reply_note(text.into());
+    }
     /// A save or send stored draft `id` at `revision`. Called as soon as the
     /// write finishes, before the refreshed copy arrives.
     pub fn draft_written(&mut self, id: &str, revision: u64) {
@@ -1708,6 +1845,60 @@ fn picked_calendar(base: &Value, picked: &str) -> Option<String> {
     let labels = base["calendarLabels"].as_array()?;
     let index = labels.iter().position(|l| l.as_str() == Some(picked))?;
     base["calendars"].get(index)?.as_str().map(str::to_owned)
+}
+/// The body the compose form opens with for `action` ("Compose", "Reply",
+/// "Reply all", "Forward" or "Edit" of a draft), signed with the signature of
+/// `account`, the mailbox the message is written from.
+fn signed_body(action: &str, body: &str, account: &Account) -> String {
+    use crate::signature::{place, Compose};
+    let kind = match action {
+        "Edit" => Compose::Draft,
+        "Reply" | "Reply all" => Compose::Reply,
+        "Forward" => Compose::Forward,
+        _ => Compose::New,
+    };
+    place(kind, body, &account.signature)
+}
+const AUTO_START: &str = "Start (YYYY-MM-DD HH:MM)";
+const AUTO_END: &str = "End (YYYY-MM-DD HH:MM)";
+const AUTO_ZONE: &str = "Time zone";
+const AUTO_EXTERNAL: &str = "Reply outside your organization (leave empty to send the same reply)";
+/// The change the automatic replies form asks for. Times go to Microsoft as
+/// written, in the time zone the form names. A reply message is sent only
+/// when it was edited, so formatting set in Outlook survives other changes.
+fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Result<Value> {
+    use crate::autoreply::*;
+    let get = |label: &str| fields.iter().find(|f| f.label == label).map(|f| f.value.trim().to_owned()).unwrap_or_default();
+    let status = value(&STATUSES, &STATUS_CHOICES, &get("Automatic replies"));
+    let audience = value(&AUDIENCES, &AUDIENCE_CHOICES, &get("Send replies outside your organization"));
+    let internal = internal.replace("\r\n", "\n").trim().to_owned();
+    let external = match get(AUTO_EXTERNAL) {
+        e if e.is_empty() => internal.clone(),
+        e => e,
+    };
+    if status != "disabled" && internal.is_empty() {
+        return Err("Write the automatic reply.".into());
+    }
+    let mut change = json!({"status":status,"externalAudience":audience});
+    if status == "scheduled" {
+        let zone = get(AUTO_ZONE);
+        if zone.is_empty() {
+            return Err("Enter the time zone of the start and end times.".into());
+        }
+        let (start, end) = (form_time(&get(AUTO_START))?, form_time(&get(AUTO_END))?);
+        if end <= start {
+            return Err("Automatic replies must end after they start.".into());
+        }
+        change["scheduledStartDateTime"] = json!({"dateTime":start,"timeZone":zone});
+        change["scheduledEndDateTime"] = json!({"dateTime":end,"timeZone":zone});
+    }
+    if internal != val(original, "/internal") {
+        change["internalReplyMessage"] = json!(internal);
+    }
+    if external != val(original, "/external") {
+        change["externalReplyMessage"] = json!(external);
+    }
+    Ok(change)
 }
 pub fn provider_label(provider: &str) -> &'static str {
     match provider {
@@ -2020,5 +2211,73 @@ mod reply_all_tests {
         }
         let with_reply_to = json!({"from": who("List", "list@x.test"), "replyTo": [who("Ann", "ann@x.test")], "toRecipients": [who("List", "list@x.test")]});
         assert_eq!(reply_all(&with_reply_to, "me@mine.test").0, "Ann <ann@x.test>, List <list@x.test>");
+    }
+}
+
+#[cfg(test)]
+mod account_settings_tests {
+    use super::*;
+    use crate::signature::Signature;
+
+    fn account(id: &str, text: &str, new_messages: bool, replies: bool) -> Account {
+        Account { id: id.into(), email: format!("{id}@x.test"), provider: "outlook".into(),
+                  signature: Signature { text: text.into(), new_messages, replies }, ..Default::default() }
+    }
+
+    #[test]
+    fn each_mailbox_signs_with_its_own_signature_and_drafts_are_never_signed_again() {
+        let work = account("work", "Sam Lee\nContoso", true, true);
+        let home = account("home", "Sam", false, true);
+        assert_eq!(signed_body("Compose", "", &work), "\n\n-- \nSam Lee\nContoso");
+        assert_eq!(signed_body("Compose", "", &home), "", "home signs replies only");
+        assert_eq!(signed_body("Reply", "", &home), "\n\n-- \nSam");
+        assert_eq!(signed_body("Reply all", "", &work), "\n\n-- \nSam Lee\nContoso");
+        let forward = signed_body("Forward", "Original text", &work);
+        assert_eq!(forward, "\n\n-- \nSam Lee\nContoso\n\nOriginal text");
+        // Editing a saved draft keeps its body exactly, signed or not.
+        let draft = format!("Hello{forward}");
+        assert_eq!(signed_body("Edit", &draft, &work), draft);
+        assert_eq!(signed_body("Edit", "Unsigned", &work), "Unsigned");
+        assert_eq!(signed_body("Compose", "", &account("none", "", true, true)), "");
+    }
+
+    fn form(status: &str, start: &str, end: &str, zone: &str, audience: &str, external: &str) -> Vec<Field> {
+        vec![
+            choose("Automatic replies", &[status]),
+            field(AUTO_START, start.into()),
+            field(AUTO_END, end.into()),
+            field(AUTO_ZONE, zone.into()),
+            choose("Send replies outside your organization", &[audience]),
+            field(AUTO_EXTERNAL, external.into()),
+        ]
+    }
+
+    #[test]
+    fn the_automatic_replies_form_sends_times_in_their_zone_and_only_edited_messages() {
+        let original = json!({"internal":"Away.","external":"Away."});
+        let scheduled = form("On during a time range", "2026-12-20 08:00", "2026-12-27 17:30", "Pacific Standard Time", "My contacts only", "");
+        let change = auto_reply_change(&scheduled, "Away.\r\n", &original).unwrap();
+        assert_eq!(change, json!({"status":"scheduled","externalAudience":"contactsOnly",
+            "scheduledStartDateTime":{"dateTime":"2026-12-20T08:00:00","timeZone":"Pacific Standard Time"},
+            "scheduledEndDateTime":{"dateTime":"2026-12-27T17:30:00","timeZone":"Pacific Standard Time"}}),
+            "unchanged messages are left out");
+        let on = form("On", "", "", "", "Everyone outside", "Out of office.");
+        let change = auto_reply_change(&on, "Back Monday.", &original).unwrap();
+        assert_eq!(change, json!({"status":"alwaysEnabled","externalAudience":"all",
+            "internalReplyMessage":"Back Monday.","externalReplyMessage":"Out of office."}));
+        // An empty outside reply sends the inside one.
+        let change = auto_reply_change(&form("On", "", "", "", "No", ""), "Back Monday.", &original).unwrap();
+        assert_eq!(change["externalReplyMessage"], "Back Monday.");
+        assert_eq!(change["externalAudience"], "none");
+        let off = auto_reply_change(&form("Off", "", "", "", "No", ""), "", &original).unwrap();
+        assert_eq!(off["status"], "disabled");
+        // Mistakes are caught before anything is sent.
+        let backwards = form("On during a time range", "2026-12-27 17:00", "2026-12-20 08:00", "UTC", "No", "");
+        assert!(auto_reply_change(&backwards, "Away.", &original).is_err());
+        let no_zone = form("On during a time range", "2026-12-20 08:00", "2026-12-27 17:00", " ", "No", "");
+        assert!(auto_reply_change(&no_zone, "Away.", &original).is_err());
+        let bad_time = form("On during a time range", "20.12.2026 08:00", "2026-12-27 17:00", "UTC", "No", "");
+        assert!(auto_reply_change(&bad_time, "Away.", &original).is_err());
+        assert!(auto_reply_change(&form("On", "", "", "", "No", ""), "  ", &original).is_err(), "an empty reply");
     }
 }
