@@ -22,7 +22,9 @@ jobs:
       - name: Check public assets
         run: |
           test -s website/index.html
-          test -s website/inbox.png
+          for image in inbox inbox-light rules search accounts appearance reading; do
+            test -s "website/$image.png"
+          done
           test -s website/logo.svg
           grep -q 'github.com/Hamza-Labs-Core/Bareed/releases' website/index.html
       - name: Check organization access
