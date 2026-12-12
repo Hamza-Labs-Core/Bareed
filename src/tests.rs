@@ -2149,9 +2149,17 @@ fn reminders_due_together_each_get_a_banner_dismissed_on_its_own() {
     crate::queue_banner(&list, "Reminder: Review · 09:00 (now)");
     crate::queue_banner(&list, "Reminder: Lunch · 12:00 (in 3 hours)");
     assert_eq!(rows(&list), ["Reminder: Standup · 09:00 (now)", "Reminder: Review · 09:00 (now)", "Reminder: Lunch · 12:00 (in 3 hours)"]);
+    // The same reminder again (a retry after a slow window) updates its own
+    // banner instead of adding a duplicate.
+    crate::queue_banner(&list, "Reminder: Lunch · 12:00 (in 2 hours)");
+    assert_eq!(rows(&list), ["Reminder: Standup · 09:00 (now)", "Reminder: Review · 09:00 (now)", "Reminder: Lunch · 12:00 (in 2 hours)"]);
+    crate::queue_banner(&list, "Reminder: Lunch · 12:00 (in 2 hours) · Cafe (B)");
+    crate::queue_banner(&list, "Reminder: Lunch · 12:00 (in 1 hours) · Cafe (B)");
+    assert_eq!(list.row_count(), 4, "a different place is a different reminder, shown once");
+    crate::dismiss_banner(&list, 3);
     // Dismissing one leaves the others.
     crate::dismiss_banner(&list, 1);
-    assert_eq!(rows(&list), ["Reminder: Standup · 09:00 (now)", "Reminder: Lunch · 12:00 (in 3 hours)"]);
+    assert_eq!(rows(&list), ["Reminder: Standup · 09:00 (now)", "Reminder: Lunch · 12:00 (in 2 hours)"]);
     // A stale index (a double click) changes nothing.
     crate::dismiss_banner(&list, 5);
     crate::dismiss_banner(&list, -1);

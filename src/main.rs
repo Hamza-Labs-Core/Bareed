@@ -338,9 +338,30 @@ fn with_banners<R>(ui: &Desktop, f: impl FnOnce(&slint::VecModel<slint::SharedSt
     let list = ui.get_reminders();
     list.as_any().downcast_ref::<slint::VecModel<slint::SharedString>>().map(f)
 }
-/// Adds a reminder's banner below those already shown; none is replaced.
+/// Adds a reminder's banner below those already shown; another reminder's
+/// banner is never replaced. The same reminder shown again (a retry after
+/// the window was slow to answer) updates its banner in place instead of
+/// adding a second one: banners match on everything but the bracketed
+/// "(in 5 minutes)"-style note, which changes between tries.
 fn queue_banner(list: &slint::VecModel<slint::SharedString>, line: &str) {
-    list.push(line.into());
+    use slint::Model;
+    // The line without its bracketed notes ("(in 5 minutes)"; a location's
+    // own brackets drop the same way from both).
+    let id = |s: &str| {
+        let mut depth = 0u32;
+        s.chars()
+            .filter(|c| match c {
+                '(' => { depth += 1; false }
+                ')' => { depth = depth.saturating_sub(1); false }
+                _ => depth == 0,
+            })
+            .collect::<String>()
+    };
+    let own = id(line);
+    match list.iter().position(|s| id(&s) == own) {
+        Some(i) => list.set_row_data(i, line.into()),
+        None => list.push(line.into()),
+    }
 }
 /// Dismisses one banner; an index no longer shown changes nothing.
 fn dismiss_banner(list: &slint::VecModel<slint::SharedString>, index: i32) {
@@ -578,8 +599,15 @@ fn start() -> Result<()> {
                     // notification does; with no tray icon or notification
                     // service that is the reminder.
                     let shown = show_reminder(&reminder_ui, format!("{title} · {text}"), REMINDER_ACK);
-                    let notified = courier.notify(title, text, reminders::SYSTEM_NOTIFY_WAIT);
-                    notified || shown
+                    if shown {
+                        // The banner is the delivery: record it at once and
+                        // let the system notification go out on its own, so a
+                        // hanging notification service never delays (or, at
+                        // exit, loses) the record of a reminder already seen.
+                        courier.notify(title, text, Duration::ZERO);
+                        return true;
+                    }
+                    courier.notify(title, text, reminders::SYSTEM_NOTIFY_WAIT)
                 });
                 CLOCK.with(|c| *c.borrow_mut() = Some(clock));
                 workers(store.clone(), provider_rx, ui.as_weak(), 2);
