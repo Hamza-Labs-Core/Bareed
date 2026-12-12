@@ -334,7 +334,19 @@ fn native_window_responds_and_closes_during_stalled_provider_io() {
         }
         thread::sleep(Duration::from_millis(150));
     };
+    // Windows consumes the physical release during a native move or resize.
+    // Both subsequent clicks must land on their first attempt for Dark to save.
+    let native_drag = |x: i32, y: i32| {
+        let point = (((y * dpi / 96) << 16) | (x * dpi / 96)) as isize;
+        unsafe {
+            PostMessageW(hwnd, WM_MOUSEMOVE, 0, point);
+            PostMessageW(hwnd, WM_LBUTTONDOWN, 1, point);
+        }
+        thread::sleep(Duration::from_millis(300));
+    };
+    native_drag(300, 16);
     click(25, rect.bottom * 96 / dpi - 24);
+    native_drag(2, 220);
     click(494, 175);
     unsafe {
         SetThreadDpiAwarenessContext(previous);

@@ -97,13 +97,13 @@ fn chrome(ui: &Desktop, action: &str) {
                 *index
             };
             unsafe {
+                // The native move/size loop consumes the physical button-up.
+                // Finish the Slint press first, or the title/edge TouchArea
+                // keeps the pointer grab and swallows the next control click.
+                let position = GetMessagePos() as isize;
+                PostMessageW(hwnd, WM_LBUTTONUP, 0, 0);
                 ReleaseCapture();
-                PostMessageW(
-                    hwnd,
-                    WM_NCLBUTTONDOWN,
-                    mode as usize,
-                    GetMessagePos() as isize,
-                );
+                PostMessageW(hwnd, WM_NCLBUTTONDOWN, mode as usize, position);
             }
         }
     }
