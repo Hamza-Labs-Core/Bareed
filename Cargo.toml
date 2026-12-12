@@ -1,6 +1,6 @@
 [package]
 name = "bareed-desktop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.90"
 publish = false
@@ -19,6 +19,17 @@ zeroize = "1"
 tempfile = "3"
 sha2 = "0.10"
 hmac = "0.12"
+
+[target.'cfg(unix)'.dependencies]
+slint = { version = "=1.13.1", default-features = false, features = ["unstable-winit-030"] }
+keyring = {version="3.6", features=["apple-native","sync-secret-service","crypto-rust"]}
+tray-icon = {version="0.21",default-features=false}
+png = "0.17"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [profile.release]

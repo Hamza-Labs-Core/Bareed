@@ -5,9 +5,13 @@ mod rules;
 mod store;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
 mod tray;
+#[cfg(unix)]
+mod unix;
 mod vault;
 mod workspace;
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::{json, Value};
 use slint::{ComponentHandle, Timer, TimerMode};
@@ -19,6 +23,7 @@ use std::{
     sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
+#[cfg(windows)]
 use windows_sys::Win32::{
     System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
     UI::{Input::KeyboardAndMouse::ReleaseCapture, WindowsAndMessaging::*},
@@ -27,9 +32,11 @@ use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 slint::slint! { export {Desktop, Row, Nav, Field} from "src/ui/desktop.slint"; }
 
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
+#[cfg(windows)]
 fn windows_dark() -> bool {
     let mut value = 1u32;
     let mut size = 4;
@@ -50,6 +57,7 @@ fn apply_theme(ui: &Desktop, mode: &str) {
     ui.set_theme_mode(mode.into());
     ui.set_dark(mode == "Dark" || (mode == "System" && SYSTEM_DARK.with(Cell::get)));
 }
+#[cfg(windows)]
 fn chrome(ui: &Desktop, action: &str) {
     let binding = ui.window().window_handle();
     let Ok(handle) = binding.window_handle() else {
@@ -221,7 +229,10 @@ fn workers(
     }
 }
 fn start() -> Result<()> {
+    #[cfg(unix)]
+    let mut root = unix::profile()?;
     let mut args = env::args_os().skip(1);
+    #[cfg(windows)]
     let mut root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing Windows profile")?)
         .join("Bareed")
         .join("Desktop");
@@ -249,7 +260,11 @@ fn start() -> Result<()> {
             let store = Arc::new(store::Store::open(&root)?);
             let accounts = store.accounts()?;
             let theme = store.theme()?;
-            Ok((store, accounts, theme, windows_dark()))
+            #[cfg(windows)]
+            let dark = windows_dark();
+            #[cfg(unix)]
+            let dark = false;
+            Ok((store, accounts, theme, dark))
         })()
         .map_err(|e| e.to_string());
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
@@ -259,6 +274,7 @@ fn start() -> Result<()> {
                 let settings_store = store.clone();
                 let settings_ui = ui.as_weak();
                 std::thread::spawn(move || {
+                    #[cfg(windows)]
                     let mut previous = system_dark;
                     loop {
                         match theme_rx.recv_timeout(Duration::from_secs(3)) {
@@ -272,7 +288,9 @@ fn start() -> Result<()> {
                             }
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
+                                #[cfg(windows)]
                                 let dark = windows_dark();
+                                #[cfg(windows)]
                                 if dark != previous {
                                     previous = dark;
                                     let _ = settings_ui.upgrade_in_event_loop(move |ui| {
@@ -306,7 +324,10 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move |s| {
             if let Some(ui) = weak.upgrade() {
-                chrome(&ui, &s)
+                #[cfg(windows)]
+                chrome(&ui, &s);
+                #[cfg(unix)]
+                unix::chrome(&ui, &s);
             }
         }
     });
@@ -456,26 +477,32 @@ fn start() -> Result<()> {
             slint::CloseRequestResponse::HideWindow
         }
     });
-    // Startup can take several event turns under load. Wait for a native handle
-    // without delaying the first paint or making the tray a startup requirement.
-    let tray = Rc::new(RefCell::new(None));
-    let slot = tray.clone();
-    let attach = Rc::new(Timer::default());
-    let timer = Rc::downgrade(&attach);
-    let weak = ui.as_weak();
-    let attempts = Cell::new(0);
-    attach.start(TimerMode::Repeated, Duration::from_millis(100), move || {
-        let Some(ui) = weak.upgrade() else { return };
-        attempts.set(attempts.get() + 1);
-        match tray::Tray::install(&ui) {
-            Ok(icon) => *slot.borrow_mut() = Some(icon),
-            Err(_) if attempts.get() < 50 => return,
-            Err(error) => ui.set_status(format!("Tray unavailable: {error}").into()),
-        }
-        if let Some(timer) = timer.upgrade() {
-            timer.stop();
-        }
-    });
+    #[cfg(windows)]
+    let _tray = {
+        // Startup can take several event turns under load. Wait for a native handle
+        // without delaying the first paint or making the tray a startup requirement.
+        let tray = Rc::new(RefCell::new(None));
+        let slot = tray.clone();
+        let attach = Rc::new(Timer::default());
+        let timer = Rc::downgrade(&attach);
+        let weak = ui.as_weak();
+        let attempts = Cell::new(0);
+        attach.start(TimerMode::Repeated, Duration::from_millis(100), move || {
+            let Some(ui) = weak.upgrade() else { return };
+            attempts.set(attempts.get() + 1);
+            match tray::Tray::install(&ui) {
+                Ok(icon) => *slot.borrow_mut() = Some(icon),
+                Err(_) if attempts.get() < 50 => return,
+                Err(error) => ui.set_status(format!("Tray unavailable: {error}").into()),
+            }
+            if let Some(timer) = timer.upgrade() {
+                timer.stop();
+            }
+        });
+        (attach, tray)
+    };
+    #[cfg(unix)]
+    let _platform = unix::install(&ui);
     ui.run()?;
     Ok(())
 }
@@ -484,6 +511,9 @@ thread_local! {
 }
 fn main() {
     if let Err(error) = start() {
+        #[cfg(unix)]
+        eprintln!("Bareed: {error}");
+        #[cfg(windows)]
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),

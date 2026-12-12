@@ -197,6 +197,7 @@ fn concurrent_multi_account_load() {
     assert!(s.pending("imap-test").unwrap().is_empty());
 }
 #[test]
+#[cfg(windows)]
 #[ignore = "Starts the native window and a loopback TLS fixture. Build the release executable first."]
 fn native_window_responds_and_closes_during_stalled_provider_io() {
     use std::{
@@ -407,7 +408,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for _ in sys.stdin:
             print(json.dumps(bool(getattr(server,"seen",False))),flush=True)
 "#;
-    let mut proc = Command::new(repo.join(".venv/Scripts/python.exe"))
+    let mut proc = Command::new(repo.join(jobs::PYTHON))
         .current_dir(repo)
         .args(["-u", "-c", fixture])
         .stdin(Stdio::piped())

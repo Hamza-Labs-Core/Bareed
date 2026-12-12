@@ -43,7 +43,7 @@ component Action inherits Rectangle {
 }
 export component Desktop inherits Window {
     no-frame: true; title: "Bareed"; preferred-width: 1180px; preferred-height: 740px;
-    min-width: 870px; min-height: 510px; default-font-family: "Segoe UI"; background: Colors.paper;
+    min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
     in-out property <bool> dark;
     changed dark => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
     init => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
@@ -189,7 +189,7 @@ export component Desktop inherits Window {
                     Label{text:"Appearance";font-size:22px;font-weight:600;height:40px;}
                     Label{text:"Color theme";height:25px;}
                     HorizontalLayout{alignment:start;spacing:6px;
-                        for choice in ["System","Light","Dark"]: Action{text:choice=="System"?"Follow Windows":choice;primary:root.theme-mode==choice;trigger=>{root.theme(choice);}}
+                        for choice in ["System","Light","Dark"]: Action{text:choice=="System"?"Follow system":choice;primary:root.theme-mode==choice;trigger=>{root.theme(choice);}}
                     }
                 }
             }

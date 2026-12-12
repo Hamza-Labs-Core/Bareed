@@ -1,0 +1,59 @@
+name: Desktop
+on:
+  workflow_dispatch:
+  push:
+    paths: ['src/**', 'Cargo.*', 'build.rs', 'packaging/**', 'desktop_transport.py', '.github/workflows/desktop.yml']
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x64
+          - os: macos-15
+            platform: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 65
+    env:
+      CXXFLAGS: -g0 -O1
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libclang-dev libgtk-3-dev libayatana-appindicator3-dev libdbus-1-dev libxkbcommon-dev gnome-keyring xvfb
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo build --release --locked
+      - run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+      - if: runner.os == 'Linux'
+        run: |
+          dbus-run-session -- bash -ec '
+            eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
+            cargo test --release --locked -- --include-ignored
+            xvfb-run -a bash packaging/smoke.sh
+          '
+      - if: runner.os == 'macOS'
+        run: |
+          cargo test --release --locked -- --include-ignored
+          bash packaging/smoke.sh
+      - run: bash packaging/package.sh ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error

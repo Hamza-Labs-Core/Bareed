@@ -1,3 +1,12 @@
+#[cfg(windows)]
+use std::os::windows::{
+    io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    process::CommandExt,
+};
+#[cfg(windows)]
+pub const PYTHON: &str = ".venv/Scripts/python.exe";
+#[cfg(unix)]
+pub const PYTHON: &str = ".venv/bin/python";
 use crate::{
     store::{val, Store},
     Result,
@@ -7,8 +16,6 @@ use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     io::{BufRead, BufReader, Write},
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    os::windows::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::{LazyLock, Mutex},
 };
@@ -32,8 +39,10 @@ impl Drop for AccountSync {
 struct Transport {
     child: Child,
     reader: BufReader<std::process::ChildStdout>,
+    #[cfg(windows)]
     _job: OwnedHandle,
 }
+#[cfg(windows)]
 fn provider_job() -> Result<OwnedHandle> {
     use windows_sys::Win32::System::JobObjects::*;
     unsafe {
@@ -83,20 +92,37 @@ impl Transport {
                 repo.pop();
             }
         }
-        let python = repo.join(".venv/Scripts/python.exe");
+        #[cfg(target_os = "macos")]
+        if repo.ends_with("Contents/MacOS") {
+            repo = repo.parent().unwrap().join("Resources");
+        }
+        let python = repo.join(PYTHON);
+        #[cfg(unix)]
+        let python = if python.exists() {
+            python
+        } else {
+            crate::unix::profile()?.join("providers/bin/python")
+        };
         if !python.exists() {
-            return Err("Run Setup mail providers.cmd before connecting a live mailbox.".into());
+            return Err(
+                "Run the mail provider setup script before connecting a live mailbox.".into(),
+            );
         }
         request["root"] = json!(store.root);
         request["config"] = config.clone();
+        #[cfg(windows)]
         let job = provider_job()?;
-        let mut child = Command::new(python)
+        let mut command = Command::new(python);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        #[allow(unused_mut)]
+        let mut child = command
             .arg(repo.join("desktop_transport.py"))
-            .creation_flags(0x08000000)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
+        #[cfg(windows)]
         if unsafe {
             windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
                 job.as_raw_handle(),
@@ -113,6 +139,7 @@ impl Transport {
         let mut io = Self {
             child,
             reader,
+            #[cfg(windows)]
             _job: job,
         };
         io.write(&request)?;

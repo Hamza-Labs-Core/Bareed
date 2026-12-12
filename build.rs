@@ -1,6 +1,9 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    if env::var_os("CARGO_CFG_WINDOWS").is_none() {
+        return;
+    }
     println!("cargo:rerun-if-changed=website/bareed.ico");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let script = out.join("bareed.rc");

@@ -1,13 +1,20 @@
 use fernet::Fernet;
-use std::{fs, path::Path, ptr};
+#[cfg(windows)]
+use std::ptr;
+use std::{fs, path::Path};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::LocalFree;
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
-use zeroize::{Zeroize, Zeroizing};
+#[cfg(windows)]
+use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::Result;
 
+#[cfg(windows)]
 fn dpapi(bytes: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: bytes.len().try_into()?,
@@ -48,6 +55,7 @@ fn dpapi(bytes: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
     }
 }
 
+#[cfg(windows)]
 pub fn open(root: &Path) -> Result<Fernet> {
     let path = root.join("vault");
     if !path.exists() {
@@ -67,4 +75,42 @@ pub fn open(root: &Path) -> Result<Fernet> {
     }
     let key = dpapi(&fs::read(path)?, false)?;
     Fernet::new(std::str::from_utf8(&key)?).ok_or_else(|| "Invalid mailbox encryption key.".into())
+}
+
+#[cfg(unix)]
+pub fn open(root: &Path) -> Result<Fernet> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(root.join("vault.lock"))?;
+    lock.lock()?;
+    let path = root.join("vault");
+    let fresh = !path.try_exists()?;
+    if fresh && root.join("mail.rocks").exists() {
+        return Err("Missing mailbox key identifier".into());
+    }
+    let identifier = if fresh {
+        uuid::Uuid::new_v4()
+    } else {
+        uuid::Uuid::parse_str(&fs::read_to_string(&path)?)?
+    };
+    let entry = keyring::Entry::new("dev.hamzalabs.bareed", &identifier.to_string())?;
+    if fresh {
+        let secret = Zeroizing::new(Fernet::generate_key());
+        let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+        write!(tmp, "{identifier}")?;
+        tmp.as_file().sync_all()?;
+        entry.set_password(&secret)?;
+        if let Err(e) = tmp.persist_noclobber(&path) {
+            let _ = entry.delete_credential();
+            return Err(e.into());
+        }
+    }
+    let secret = Zeroizing::new(entry.get_password()?);
+    Fernet::new(&secret).ok_or_else(|| "Invalid mailbox key".into())
 }
