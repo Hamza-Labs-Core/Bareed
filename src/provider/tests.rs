@@ -346,3 +346,96 @@ fn graph_refuses_answers_that_would_erase_local_data() {
     assert!(!events(&out).iter().any(|e| e.get("end").is_some() || e.get("cursor").is_some()));
     assert!(g.req("GET", "/me/messages/m1", &[], None).is_err());
 }
+
+/// Method, path without the query, decoded query and JSON body of one request.
+fn parts(r: &Request) -> (String, String, String, Value) {
+    let (path, query) = r.path.split_once('?').unwrap_or((&r.path, ""));
+    let query = percent_encoding::percent_decode_str(query).decode_utf8_lossy().into_owned();
+    (r.method.clone(), path.to_owned(), query, serde_json::from_str(&r.body).unwrap_or(Value::Null))
+}
+
+#[test]
+fn graph_mail_actions_send_exact_changes_and_report_failures() {
+    let (url, log) = http(|r| {
+        let (method, path, query, _) = parts(r);
+        let missing = || (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string());
+        match (method.as_str(), path.as_str()) {
+            (_, p) if p.starts_with("/v1.0/me/messages/gone") => missing(),
+            ("PATCH", "/v1.0/me/messages/busy") => (503, json!({"error":{"code":"ServiceUnavailable"}}).to_string()),
+            ("GET", "/v1.0/me/messages/m%2F1") if query == "$select=parentFolderId" => (200, json!({"parentFolderId":"inbox-id"}).to_string()),
+            ("GET", "/v1.0/me/messages/m%2F1") if query == "$select=categories" => (200, json!({"categories":["Red"]}).to_string()),
+            // The categories field is missing: adding one must not erase the others.
+            ("GET", "/v1.0/me/messages/nocats") => (200, json!({"id":"nocats"}).to_string()),
+            ("POST", "/v1.0/me/messages/m%2F1/move") => (201, json!({"id":"m-archived","parentFolderId":"archive-id"}).to_string()),
+            ("PATCH", "/v1.0/me/messages/m%2F1") => (200, json!({"id":"m/1"}).to_string()),
+            _ => missing(),
+        }
+    });
+    let job = |remote: &str, kind: &str, value: Option<&str>| {
+        let mut action = json!({"type":kind});
+        if let Some(v) = value {
+            action["value"] = json!(v);
+        }
+        json!({"remote":remote,"action":action})
+    };
+    let (events, result) = run_with(
+        json!({"op":"queue","config":outlook(&url, &url)}),
+        &[
+            job("m/1", "mark read", None),
+            job("m/1", "mark unread", None),
+            job("m/1", "flag", None),
+            job("m/1", "unflag", None),
+            job("m/1", "categorize", Some("Bills")),
+            job("m/1", "categorize", Some("Red")),
+            job("m/1", "move", Some("archive-id")),
+            // Already there: nothing moves and the ID stays.
+            job("m/1", "move", Some("inbox-id")),
+            job("gone", "mark read", None),
+            job("busy", "flag", None),
+            job("nocats", "categorize", Some("Bills")),
+            job("m/1", "explode", None),
+            Value::Null,
+        ],
+    );
+    result.unwrap();
+    let errors: Vec<String> = events.iter().map(|e| val(e, "/error")).collect();
+    assert_eq!(events[0], json!({"ready":true}));
+    for (i, remote) in [(1, "m/1"), (2, "m/1"), (3, "m/1"), (4, "m/1"), (5, "m/1"), (6, "m/1"), (7, "m-archived"), (8, "m/1")] {
+        assert_eq!(events[i], json!({"remote":remote}), "event {i}");
+    }
+    // Every failure is reported for its own change; none reads as success.
+    assert!(errors[9].contains("HTTP 404") && errors[9].contains("ErrorItemNotFound"), "{}", errors[9]);
+    assert!(errors[10].contains("HTTP 503"), "{}", errors[10]);
+    assert!(errors[11].contains("categories"), "{}", errors[11]);
+    assert!(errors[12].contains("Unknown change"), "{}", errors[12]);
+    assert_eq!(events[13], json!({"ok":true}));
+    assert_eq!(events.len(), 14);
+
+    let requests = log.lock().unwrap().clone();
+    assert!(requests.iter().all(|r| r.headers.contains("Bearer live")));
+    assert!(requests.iter().filter(|r| r.method != "GET").all(|r| r.headers.to_lowercase().contains("content-type: application/json")));
+    let seen: Vec<(String, String, String, Value)> = requests.iter().map(parts).collect();
+    let m = "/v1.0/me/messages/m%2F1";
+    let expected = [
+        ("PATCH", m.to_owned(), "", json!({"isRead":true})),
+        ("PATCH", m.to_owned(), "", json!({"isRead":false})),
+        ("PATCH", m.to_owned(), "", json!({"flag":{"flagStatus":"flagged"}})),
+        ("PATCH", m.to_owned(), "", json!({"flag":{"flagStatus":"notFlagged"}})),
+        ("GET", m.to_owned(), "$select=categories", Value::Null),
+        ("PATCH", m.to_owned(), "", json!({"categories":["Red","Bills"]})),
+        ("GET", m.to_owned(), "$select=categories", Value::Null),
+        ("PATCH", m.to_owned(), "", json!({"categories":["Red"]})),
+        ("GET", m.to_owned(), "$select=parentFolderId", Value::Null),
+        ("POST", format!("{m}/move"), "", json!({"destinationId":"archive-id"})),
+        ("GET", m.to_owned(), "$select=parentFolderId", Value::Null),
+        ("PATCH", "/v1.0/me/messages/gone".to_owned(), "", json!({"isRead":true})),
+        ("PATCH", "/v1.0/me/messages/busy".to_owned(), "", json!({"flag":{"flagStatus":"flagged"}})),
+        ("GET", "/v1.0/me/messages/nocats".to_owned(), "$select=categories", Value::Null),
+    ];
+    assert_eq!(seen.len(), expected.len(), "{seen:#?}");
+    for (got, want) in seen.iter().zip(expected) {
+        // GET bodies are not JSON; ureq sends none.
+        let body = if got.0 == "GET" { Value::Null } else { got.3.clone() };
+        assert_eq!((got.0.as_str(), got.1.clone(), got.2.as_str(), body), want);
+    }
+}

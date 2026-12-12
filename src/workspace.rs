@@ -795,9 +795,7 @@ impl Workspace {
                 &["Cancel", "Delete"],
             ),
             "Complete" => {
-                return Ok(Some(
-                    json!({"op":"item","kind":"tasks","body":{"id":id,"title":v["title"],"done":v["status"]!="completed"}}),
-                ));
+                return Ok(Some(complete_task(&id, &v)));
             }
             "Toggle" => {
                 let mut rule = v;
@@ -1293,6 +1291,12 @@ fn guess_servers(email: &str) -> Value {
         _ => json!({"imapHost":format!("imap.{domain}"),"imapPort":"993","imapTls":"TLS",
                     "smtpHost":format!("smtp.{domain}"),"smtpPort":"465","smtpTls":"TLS"}),
     }
+}
+/// Toggles a task's completion. The due date goes along: the job sends a
+/// task's whole editable state, so leaving it out would clear it.
+pub fn complete_task(id: &str, v: &Value) -> Value {
+    let due: String = val(v, "/dueDateTime/dateTime").chars().take(10).collect();
+    json!({"op":"item","kind":"tasks","body":{"id":id,"title":v["title"],"due":due,"done":v["status"]!="completed"}})
 }
 /// Turns the event form's local date and clock times into RFC 3339 instants.
 /// An end at or before the start runs into the next day (overnight events).

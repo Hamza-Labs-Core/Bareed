@@ -497,6 +497,9 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                             NaiveDate::parse_from_str(&due, "%Y-%m-%d")?;
                             value["dueDateTime"] =
                                 json!({"dateTime":format!("{due}T00:00:00"),"timeZone":"UTC"});
+                        } else if b["id"].is_string() {
+                            // An edit is a PATCH: leaving the field out would keep the old date.
+                            value["dueDateTime"] = Value::Null;
                         }
                         value
                     }
@@ -556,6 +559,10 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             }
             if let Some(source) = draft["forwardSource"].as_str() {
                 let original = s.record(account, "Mail", source)?;
+                // Sync keeps only hasAttachments; forwarding without the files would drop them.
+                if original["hasAttachments"] == true && !original["attachments"].is_array() {
+                    return Err("Download the message attachments before forwarding.".into());
+                }
                 if draft["includeOriginal"] == true {
                     draft["body"] = json!(format!(
                         "{}\n\n{}",

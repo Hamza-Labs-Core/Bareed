@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Barrier},
     time::Instant,
 };
-use store::Store;
+use store::{val, Store};
 fn mail(subject: &str) -> Value {
     json!({"folder":"Inbox","subject":subject,"isRead":false,"categories":[],"from":{"emailAddress":{"address":"service@example.test"}},
     "body":{"content":"Fixture mail"},"receivedDateTime":"2026-12-10T09:00:00Z"})
@@ -735,4 +735,543 @@ fn upgrade_adopts_the_outlook_sign_in_from_the_old_token_cache() {
     let s = Store::open(tmp.path()).unwrap();
     assert_eq!(s.config(&id).unwrap()["oauth"]["refreshToken"], "current");
     assert!(!file.exists());
+}
+
+type Call = (String, String, String, Value);
+type Log = std::sync::Arc<std::sync::Mutex<Vec<crate::provider::fixtures::Request>>>;
+/// A loopback Microsoft Graph. The handler gets the method, the path without
+/// its query, the decoded query, the JSON body and the fixture's own URL.
+fn graph_fixture(handler: impl Fn(&str, &str, &str, &Value, &str) -> (u16, Value) + Send + Sync + 'static) -> (String, Log) {
+    let base = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let b2 = base.clone();
+    let (url, log) = crate::provider::fixtures::http(move |r| {
+        let (m, p, q, body) = call_of(r);
+        let base = b2.lock().unwrap().clone();
+        let (status, answer) = handler(&m, &p, &q, &body, &base);
+        (status, if answer.is_null() { String::new() } else { answer.to_string() })
+    });
+    *base.lock().unwrap() = url.clone();
+    (url, log)
+}
+fn call_of(r: &crate::provider::fixtures::Request) -> Call {
+    let (path, query) = r.path.split_once('?').unwrap_or((&r.path, ""));
+    let query = percent_encoding::percent_decode_str(query).decode_utf8_lossy().into_owned();
+    (r.method.clone(), path.to_owned(), query, serde_json::from_str(&r.body).unwrap_or(Value::Null))
+}
+/// Requests other than reads, as (method, path, body).
+fn writes(log: &Log) -> Vec<(String, String, Value)> {
+    log.lock().unwrap().iter().map(call_of).filter(|c| c.0 != "GET").map(|c| (c.0, c.1, c.3)).collect()
+}
+fn outlook_account(s: &Store, url: &str) -> String {
+    s.connect_account(json!({"provider":"outlook","clientId":"5182090e-0573-4349-9975-bb5106527f51","email":"me@outlook.com",
+        "homeId":"u.t","folders":[],"oauth":{"accessToken":"live","refreshToken":"r1","expiresAt":chrono::Utc::now().timestamp() + 3600},
+        "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}}))
+        .unwrap()
+}
+fn graph_error(status: u16, code: &str) -> (u16, Value) {
+    (status, json!({"error":{"code":code}}))
+}
+/// Graph answers times with seven fractional digits.
+fn graph_times(mut v: Value) -> Value {
+    for key in ["start", "end", "dueDateTime"] {
+        if let Some(t) = v[key]["dateTime"].as_str().filter(|t| !t.contains('.')) {
+            v[key]["dateTime"] = json!(format!("{t}.0000000"));
+        }
+    }
+    v
+}
+
+#[test]
+fn outlook_mail_actions_replay_on_sync_and_failures_stay_queued() {
+    use std::collections::HashMap;
+    let parents = std::sync::Arc::new(std::sync::Mutex::new(HashMap::<String, String>::new()));
+    let failing = std::sync::Arc::new(std::sync::Mutex::new(true));
+    let (p2, f2) = (parents.clone(), failing.clone());
+    let (url, log) = graph_fixture(move |method, path, query, body, base| {
+        let folder = |id: &str, name: &str| json!({"id":id,"displayName":name,"childFolderCount":0});
+        match (method, path) {
+            ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id"})),
+            ("GET", "/v1.0/me/mailFolders/archive") => (200, json!({"id":"archive-id"})),
+            ("GET", "/v1.0/me/mailFolders/deleteditems") => (200, json!({"id":"trash-id"})),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => {
+                graph_error(404, "ErrorFolderNotFound")
+            }
+            ("GET", "/v1.0/me/mailFolders") => (
+                200,
+                json!({"value":[folder("inbox-id", "Inbox"), folder("archive-id", "Archive"), folder("trash-id", "Deleted Items")]}),
+            ),
+            ("GET", p) if p.ends_with("/messages/delta") => {
+                let fid = p.split('/').nth(4).unwrap();
+                let mail = |id: &str| {
+                    json!({"id":id,"subject":format!("Message {id}"),"isRead":false,"flag":{"flagStatus":"notFlagged"},
+                    "categories":[],"receivedDateTime":"2026-12-10T09:00:00Z","from":{"emailAddress":{"address":"a@example.test"}},
+                    "body":{"contentType":"text","content":"Hello"}})
+                };
+                let value: Vec<Value> = if fid == "inbox-id" { ["m1", "m2", "m3", "m4"].map(mail).to_vec() } else { vec![] };
+                (200, json!({"value":value,"@odata.deltaLink":format!("{base}/v1.0/cursor/{fid}")}))
+            }
+            ("GET", p) if p.starts_with("/v1.0/cursor/") => (200, json!({"value":[],"@odata.deltaLink":format!("{base}{p}")})),
+            ("GET", p) if p.starts_with("/v1.0/me/messages/") => {
+                let id = p.rsplit('/').next().unwrap();
+                match query {
+                    "$select=parentFolderId" => {
+                        let parent = p2.lock().unwrap().get(id).cloned().unwrap_or_else(|| "inbox-id".into());
+                        (200, json!({"parentFolderId":parent}))
+                    }
+                    "$select=categories" => (200, json!({"categories":[]})),
+                    _ => graph_error(400, "BadRequest"),
+                }
+            }
+            ("POST", p) if p.starts_with("/v1.0/me/messages/") && p.ends_with("/move") => {
+                let id = p.split('/').nth(4).unwrap();
+                let dest = val(body, "/destinationId");
+                p2.lock().unwrap().insert(id.to_owned(), dest.clone());
+                (201, json!({"id":format!("{id}-{dest}"),"parentFolderId":dest}))
+            }
+            ("PATCH", "/v1.0/me/messages/m4") if *f2.lock().unwrap() => graph_error(500, "ErrorInternalServerError"),
+            ("PATCH", p) if p.starts_with("/v1.0/me/messages/") => (200, json!({"id":p.rsplit('/').next().unwrap()})),
+            _ => graph_error(404, "ErrorItemNotFound"),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    jobs::execute(&s, &id, json!({"op":"sync"})).unwrap();
+    let folders = s.config(&id).unwrap()["folders"].clone();
+    let role = |r: &str| folders.as_array().unwrap().iter().find(|f| f["role"] == r).map(|f| val(f, "/id")).unwrap();
+    assert_eq!(
+        (role("inbox"), role("archive"), role("trash")),
+        ("inbox-id".to_owned(), "archive-id".to_owned(), "trash-id".to_owned())
+    );
+    let local = |remote: &str| s.remote_id(&id, remote).unwrap().unwrap();
+    let (m1, m2, m3, m4) = (local("m1"), local("m2"), local("m3"), local("m4"));
+    assert!(writes(&log).is_empty(), "a first sync changes nothing on the server");
+
+    for change in [json!({"type":"mark read"}), json!({"type":"flag"}), json!({"type":"categorize","value":"Bills"})] {
+        jobs::execute(&s, &id, json!({"op":"mail","id":m1,"body":change})).unwrap();
+    }
+    // Archive and Trash move the message to the folder with that role, as the toolbar does.
+    jobs::execute(&s, &id, json!({"op":"mail","id":m2,"body":{"type":"move","value":role("archive")}})).unwrap();
+    jobs::execute(&s, &id, json!({"op":"mail","id":m3,"body":{"type":"move","value":role("trash")}})).unwrap();
+    jobs::execute(&s, &id, json!({"op":"mail","id":m4,"body":{"type":"mark read"}})).unwrap();
+    // Unflagging what was never flagged is no change and is not queued.
+    jobs::execute(&s, &id, json!({"op":"mail","id":m4,"body":{"type":"unflag"}})).unwrap();
+    assert_eq!(s.pending(&id).unwrap().len(), 6);
+
+    log.lock().unwrap().clear();
+    let err = jobs::execute(&s, &id, json!({"op":"sync"})).unwrap_err();
+    assert!(err.to_string().contains("HTTP 500"), "{err}");
+    let m = |id: &str| format!("/v1.0/me/messages/{id}");
+    assert_eq!(
+        writes(&log),
+        [
+            ("PATCH".to_owned(), m("m1"), json!({"isRead":true})),
+            ("PATCH".to_owned(), m("m1"), json!({"flag":{"flagStatus":"flagged"}})),
+            ("PATCH".to_owned(), m("m1"), json!({"categories":["Bills"]})),
+            ("POST".to_owned(), format!("{}/move", m("m2")), json!({"destinationId":"archive-id"})),
+            ("POST".to_owned(), format!("{}/move", m("m3")), json!({"destinationId":"trash-id"})),
+            ("PATCH".to_owned(), m("m4"), json!({"isRead":true})),
+        ]
+    );
+    // The failed change stays queued; the others are done and moved messages carry their new IDs.
+    let pending = s.pending(&id).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].1["message"], json!(m4));
+    let r1 = s.record(&id, "Mail", &m1).unwrap();
+    assert_eq!((&r1["isRead"], &r1["flagged"], &r1["categories"]), (&json!(true), &json!(true), &json!(["Bills"])));
+    let r2 = s.record(&id, "Mail", &m2).unwrap();
+    assert_eq!((val(&r2, "/remote"), val(&r2, "/folder")), ("m2-archive-id".to_owned(), "archive-id".to_owned()));
+    let r3 = s.record(&id, "Mail", &m3).unwrap();
+    assert_eq!((val(&r3, "/remote"), val(&r3, "/folder")), ("m3-trash-id".to_owned(), "trash-id".to_owned()));
+    assert_eq!(s.remote_id(&id, "m2-archive-id").unwrap(), Some(m2));
+
+    // Once Microsoft recovers, the next sync sends only the change that failed.
+    *failing.lock().unwrap() = false;
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!(writes(&log), [("PATCH".to_owned(), m("m4"), json!({"isRead":true}))]);
+    assert!(s.pending(&id).unwrap().is_empty());
+}
+
+#[test]
+fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() {
+    use crate::calendar::{event_in, month_in, time_label};
+    use chrono::{FixedOffset, NaiveDate, Timelike};
+    use std::collections::BTreeMap;
+    let events = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::<String, Value>::new()));
+    let e2 = events.clone();
+    let (url, log) = graph_fixture(move |method, path, query, body, base| {
+        let mut events = e2.lock().unwrap();
+        let occurrence = |id: &str, day: u32| {
+            json!({"id":id,"type":"occurrence","seriesMasterId":"series-1","subject":"Standup","isAllDay":false,
+            "start":{"dateTime":format!("2026-12-{day}T05:00:00.0000000"),"timeZone":"UTC"},
+            "end":{"dateTime":format!("2026-12-{day}T05:15:00.0000000"),"timeZone":"UTC"},"location":{"displayName":""}})
+        };
+        match (method, path) {
+            ("POST", "/v1.0/me/calendar/events") if body["subject"] == "Reject" => graph_error(400, "ErrorInvalidRequest"),
+            ("POST", "/v1.0/me/calendar/events") => {
+                let id = format!("ev{}", events.len() + 1);
+                let mut event = graph_times(body.clone());
+                event["id"] = json!(id);
+                events.insert(id, event.clone());
+                (201, event)
+            }
+            (_, p) if p.starts_with("/v1.0/me/calendar/events/") => {
+                let id = p.rsplit('/').next().unwrap().to_owned();
+                match (method, events.get_mut(&id)) {
+                    ("PATCH", Some(e)) => {
+                        for (k, v) in body.as_object().unwrap() {
+                            e[k] = v.clone();
+                        }
+                        *e = graph_times(e.clone());
+                        (200, e.clone())
+                    }
+                    ("DELETE", Some(_)) => {
+                        events.remove(&id);
+                        (204, Value::Null)
+                    }
+                    _ => graph_error(404, "ErrorItemNotFound"),
+                }
+            }
+            ("GET", "/v1.0/me/calendarView") => {
+                assert!(query.contains("$select=id,subject,start,end,isAllDay,location,recurrence,seriesMasterId"), "{query}");
+                assert!(query.contains("startDateTime=") && query.contains("endDateTime=") && query.contains("$top=200"), "{query}");
+                let value: Vec<Value> = events.values().cloned().collect();
+                (200, json!({"value":value,"@odata.nextLink":format!("{base}/v1.0/calendarView-page2")}))
+            }
+            // A daily series comes back as its occurrences, not as the series master.
+            ("GET", "/v1.0/calendarView-page2") => (200, json!({"value":[occurrence("occ-1", 16), occurrence("occ-2", 17)]})),
+            _ => graph_error(404, "ErrorItemNotFound"),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    let riyadh = FixedOffset::east_opt(3 * 3600).unwrap();
+    let new_york = FixedOffset::west_opt(5 * 3600).unwrap();
+    let day = |d: u32| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+
+    // Create: 09:00–10:30 at +03:00 is sent as 06:00–07:30 UTC.
+    jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"title":"Planning","start":"2026-12-14T09:00:00+03:00",
+        "end":"2026-12-14T10:30:00+03:00","location":"Room 5"}}))
+    .unwrap();
+    assert_eq!(
+        writes(&log),
+        [(
+            "POST".to_owned(),
+            "/v1.0/me/calendar/events".to_owned(),
+            json!({"subject":"Planning","isAllDay":false,"start":{"dateTime":"2026-12-14T06:00:00","timeZone":"UTC"},
+                "end":{"dateTime":"2026-12-14T07:30:00","timeZone":"UTC"},"location":{"displayName":"Room 5"}})
+        )]
+    );
+    // Graph's answer is what is kept, and it reads back at the same local time.
+    let stored = s.record(&id, "calendar", "ev1").unwrap();
+    assert_eq!(stored["start"]["dateTime"], "2026-12-14T06:00:00.0000000");
+    let e = event_in(&riyadh, stored.clone()).unwrap();
+    assert_eq!((e.start.date(), e.start.hour(), e.end.hour(), e.end.minute()), (day(14), 9, 10, 30));
+    let e = event_in(&new_york, stored).unwrap();
+    assert_eq!((e.start.date(), e.start.hour()), (day(14), 1));
+
+    // Edit: a PATCH of the same event, without its ID in the body.
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"id":"ev1","title":"Planning (moved)",
+        "start":"2026-12-15T13:00:00+03:00","end":"2026-12-15T14:00:00+03:00","location":"Room 6"}}))
+    .unwrap();
+    assert_eq!(
+        writes(&log),
+        [(
+            "PATCH".to_owned(),
+            "/v1.0/me/calendar/events/ev1".to_owned(),
+            json!({"subject":"Planning (moved)","isAllDay":false,"start":{"dateTime":"2026-12-15T10:00:00","timeZone":"UTC"},
+                "end":{"dateTime":"2026-12-15T11:00:00","timeZone":"UTC"},"location":{"displayName":"Room 6"}})
+        )]
+    );
+    let stored = s.record(&id, "calendar", "ev1").unwrap();
+    assert_eq!(stored["subject"], "Planning (moved)");
+    let e = event_in(&riyadh, stored).unwrap();
+    assert_eq!((e.start.date(), e.start.hour(), e.end.hour()), (day(15), 13, 14));
+
+    // All day: the written dates go to Graph unshifted, whatever the local offset.
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"title":"Holiday","start":"2026-12-24T00:00:00-05:00",
+        "end":"2026-12-26T00:00:00-05:00","allDay":true}}))
+    .unwrap();
+    let (_, _, sent) = writes(&log).remove(0);
+    assert_eq!(
+        (&sent["isAllDay"], &sent["start"], &sent["end"]),
+        (
+            &json!(true),
+            &json!({"dateTime":"2026-12-24T00:00:00","timeZone":"UTC"}),
+            &json!({"dateTime":"2026-12-26T00:00:00","timeZone":"UTC"})
+        )
+    );
+    let holiday = event_in(&FixedOffset::east_opt(9 * 3600).unwrap(), s.record(&id, "calendar", "ev2").unwrap()).unwrap();
+    assert_eq!((holiday.start.date(), time_label(&holiday, day(24))), (day(24), "All day".to_owned()));
+
+    // A failed create stores nothing.
+    let before = s.items(&id, "calendar", "", 0, &|| false).unwrap().len();
+    let err = jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"title":"Reject",
+        "start":"2026-12-14T09:00:00Z","end":"2026-12-14T10:00:00Z"}}))
+    .unwrap_err();
+    assert!(err.to_string().contains("HTTP 400"), "{err}");
+    assert_eq!(s.items(&id, "calendar", "", 0, &|| false).unwrap().len(), before);
+
+    // Sync: a local copy Microsoft no longer has is pruned inside the synced window, kept outside it.
+    let soon = (chrono::Utc::now() + chrono::Duration::days(3)).format("%Y-%m-%dT10:00:00").to_string();
+    s.save_item(&id, "calendar", json!({"id":"gone","subject":"Cancelled","start":{"dateTime":soon,"timeZone":"UTC"},
+        "end":{"dateTime":soon,"timeZone":"UTC"}}))
+    .unwrap();
+    s.save_item(&id, "calendar", json!({"id":"ancient","subject":"Old","start":{"dateTime":"2000-01-01T10:00:00","timeZone":"UTC"},
+        "end":{"dateTime":"2000-01-01T11:00:00","timeZone":"UTC"}}))
+    .unwrap();
+    jobs::execute(&s, &id, json!({"op":"refresh-organizer","kind":"calendar"})).unwrap();
+    assert!(s.record(&id, "calendar", "gone").is_err());
+    assert!(s.record(&id, "calendar", "ancient").is_ok());
+    for occ in ["occ-1", "occ-2"] {
+        assert_eq!(s.record(&id, "calendar", occ).unwrap()["seriesMasterId"], "series-1");
+    }
+    let m = s.month(&id, day(1), "standup", &|| false).unwrap();
+    assert_eq!(m.days.iter().map(|d| d.events.len()).sum::<usize>(), 2);
+    let all: Vec<Value> = ["ev1", "ev2", "occ-1", "occ-2"].iter().map(|e| s.record(&id, "calendar", e).unwrap()).collect();
+    let m = month_in(&riyadh, day(1), "", all.into_iter().map(Ok)).unwrap();
+    let on = |d: u32| {
+        m.day(day(d)).unwrap().events.iter().map(|e| (e.id.clone(), e.start.format("%H:%M").to_string())).collect::<Vec<_>>()
+    };
+    assert_eq!(on(15), [("ev1".to_owned(), "13:00".to_owned())]);
+    assert_eq!(on(16), [("occ-1".to_owned(), "08:00".to_owned())]);
+    assert_eq!(on(17), [("occ-2".to_owned(), "08:00".to_owned())]);
+    assert_eq!(on(25), [("ev2".to_owned(), "00:00".to_owned())]);
+    assert!(on(26).is_empty(), "an all-day event ends at midnight after its last day");
+
+    // Delete removes the event on Microsoft first, then here.
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, json!({"op":"remove-item","kind":"calendar","id":"ev1"})).unwrap();
+    assert_eq!(writes(&log), [("DELETE".to_owned(), "/v1.0/me/calendar/events/ev1".to_owned(), Value::Null)]);
+    assert!(s.record(&id, "calendar", "ev1").is_err());
+    // A delete Microsoft refuses keeps the local copy.
+    let err = jobs::execute(&s, &id, json!({"op":"remove-item","kind":"calendar","id":"ancient"})).unwrap_err();
+    assert!(err.to_string().contains("HTTP 404"), "{err}");
+    assert!(s.record(&id, "calendar", "ancient").is_ok());
+}
+
+#[test]
+fn outlook_contacts_sync_pages_and_create_and_edit() {
+    let (url, log) = graph_fixture(|method, path, query, body, base| match (method, path) {
+        ("GET", "/v1.0/me/contacts") => {
+            assert_eq!(query, "$select=id,displayName,companyName,emailAddresses");
+            (
+                200,
+                json!({"value":[{"id":"c1","displayName":"Ann","companyName":"Contoso","emailAddresses":[{"address":"ann@example.test"}]}],
+                "@odata.nextLink":format!("{base}/v1.0/contacts-page2")}),
+            )
+        }
+        ("GET", "/v1.0/contacts-page2") => {
+            (200, json!({"value":[{"id":"c2","displayName":"Ben","emailAddresses":[{"address":"ben@example.test"}]}]}))
+        }
+        ("POST", "/v1.0/me/contacts") => {
+            let mut c = body.clone();
+            c["id"] = json!("c-new");
+            (201, c)
+        }
+        // Some PATCH answers have no body; the edit must still be kept.
+        ("PATCH", "/v1.0/me/contacts/c-new") => (204, Value::Null),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    s.save_item(&id, "people", json!({"id":"c-old","displayName":"Deleted elsewhere"})).unwrap();
+    jobs::execute(&s, &id, json!({"op":"refresh-organizer","kind":"people"})).unwrap();
+    assert_eq!(s.record(&id, "people", "c1").unwrap()["companyName"], "Contoso");
+    assert_eq!(s.record(&id, "people", "c2").unwrap()["emailAddresses"][0]["address"], "ben@example.test");
+    assert!(s.record(&id, "people", "c-old").is_err(), "contacts are synced in full");
+
+    jobs::execute(&s, &id, json!({"op":"item","kind":"people","body":{"name":"Bob","email":"bob@example.test","company":"Fabrikam"}})).unwrap();
+    let body = json!({"displayName":"Bob","emailAddresses":[{"address":"bob@example.test"}],"companyName":"Fabrikam"});
+    assert_eq!(writes(&log), [("POST".to_owned(), "/v1.0/me/contacts".to_owned(), body.clone())]);
+    let mut expected = body;
+    expected["id"] = json!("c-new");
+    assert_eq!(s.record(&id, "people", "c-new").unwrap(), expected);
+
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, json!({"op":"item","kind":"people","body":{"id":"c-new","name":"Robert","email":"bob@example.test","company":"Fabrikam"}}))
+        .unwrap();
+    assert_eq!(
+        writes(&log),
+        [(
+            "PATCH".to_owned(),
+            "/v1.0/me/contacts/c-new".to_owned(),
+            json!({"displayName":"Robert","emailAddresses":[{"address":"bob@example.test"}],"companyName":"Fabrikam"})
+        )]
+    );
+    assert_eq!(s.record(&id, "people", "c-new").unwrap()["displayName"], "Robert");
+    assert_eq!(s.items(&id, "people", "", 0, &|| false).unwrap().len(), 3);
+
+    // A contact without an address is refused before anything is sent.
+    log.lock().unwrap().clear();
+    let err = jobs::execute(&s, &id, json!({"op":"item","kind":"people","body":{"name":"Nobody","email":" "}})).unwrap_err();
+    assert_eq!(err.to_string(), "Enter an email address.");
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn outlook_tasks_sync_create_complete_and_edit_keep_the_due_date_right() {
+    use std::collections::BTreeMap;
+    let tasks = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::<String, Value>::new()));
+    tasks.lock().unwrap().insert(
+        "t1".into(),
+        json!({"id":"t1","title":"Renew passport","status":"notStarted","dueDateTime":{"dateTime":"2027-01-10T00:00:00.0000000","timeZone":"UTC"}}),
+    );
+    tasks.lock().unwrap().insert("t2".into(), json!({"id":"t2","title":"Call bank","status":"completed"}));
+    let t2 = tasks.clone();
+    let list = "/v1.0/me/todo/lists/list%2F1/tasks";
+    let (url, log) = graph_fixture(move |method, path, query, body, base| {
+        let mut tasks = t2.lock().unwrap();
+        match (method, path) {
+            // The default list is on the second page, after another well-known list.
+            ("GET", "/v1.0/me/todo/lists") => (
+                200,
+                json!({"value":[{"id":"flagged","wellknownListName":"flaggedEmails"}],"@odata.nextLink":format!("{base}/v1.0/lists-page2")}),
+            ),
+            ("GET", "/v1.0/lists-page2") => (
+                200,
+                json!({"value":[{"id":"list/1","wellknownListName":"defaultList"},{"id":"other","wellknownListName":"none"}]}),
+            ),
+            ("GET", p) if p == list => {
+                assert_eq!(query, "$select=id,title,status,dueDateTime");
+                (200, json!({"value":tasks.values().cloned().collect::<Vec<_>>()}))
+            }
+            ("POST", p) if p == list => {
+                let mut t = graph_times(body.clone());
+                t["id"] = json!("t-new");
+                tasks.insert("t-new".into(), t.clone());
+                (201, t)
+            }
+            ("PATCH", p) if p.starts_with(list) => {
+                let Some(t) = tasks.get_mut(p.rsplit('/').next().unwrap()) else {
+                    return graph_error(404, "ErrorItemNotFound");
+                };
+                // Like Graph: fields left out keep their value; null clears one.
+                for (k, v) in body.as_object().unwrap() {
+                    if v.is_null() {
+                        t.as_object_mut().unwrap().remove(k);
+                    } else {
+                        t[k] = v.clone();
+                    }
+                }
+                *t = graph_times(t.clone());
+                (200, t.clone())
+            }
+            _ => graph_error(404, "ErrorItemNotFound"),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    jobs::execute(&s, &id, json!({"op":"refresh-organizer","kind":"tasks"})).unwrap();
+    assert_eq!(s.record(&id, "tasks", "t1").unwrap()["dueDateTime"]["dateTime"], "2027-01-10T00:00:00.0000000");
+    assert_eq!(s.record(&id, "tasks", "t2").unwrap()["status"], "completed");
+    let paths: Vec<String> = log.lock().unwrap().iter().map(|r| call_of(r).1).collect();
+    assert_eq!(paths, ["/v1.0/me/todo/lists", "/v1.0/lists-page2", list]);
+
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, json!({"op":"item","kind":"tasks","body":{"title":"File taxes","due":"2027-01-15"}})).unwrap();
+    let due = json!({"dateTime":"2027-01-15T00:00:00","timeZone":"UTC"});
+    assert_eq!(
+        writes(&log),
+        [("POST".to_owned(), list.to_owned(), json!({"title":"File taxes","status":"notStarted","dueDateTime":due}))]
+    );
+    let task = s.record(&id, "tasks", "t-new").unwrap();
+    assert_eq!(task["dueDateTime"]["dateTime"], "2027-01-15T00:00:00.0000000");
+
+    // Complete, as the toolbar button asks: the due date must survive.
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, crate::workspace::complete_task("t-new", &task)).unwrap();
+    let patch = format!("{list}/t-new");
+    assert_eq!(
+        writes(&log),
+        [("PATCH".to_owned(), patch.clone(), json!({"title":"File taxes","status":"completed","dueDateTime":due}))]
+    );
+    let task = s.record(&id, "tasks", "t-new").unwrap();
+    assert_eq!(
+        (val(&task, "/status"), val(&task, "/dueDateTime/dateTime")),
+        ("completed".to_owned(), "2027-01-15T00:00:00.0000000".to_owned())
+    );
+    // And again to reopen it.
+    jobs::execute(&s, &id, crate::workspace::complete_task("t-new", &task)).unwrap();
+    assert_eq!(s.record(&id, "tasks", "t-new").unwrap()["status"], "notStarted");
+
+    // Edit: a cleared due date must clear it on Microsoft too.
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, json!({"op":"item","kind":"tasks","body":{"id":"t-new","title":"File taxes 2026","due":"","done":false}})).unwrap();
+    assert_eq!(
+        writes(&log),
+        [("PATCH".to_owned(), patch, json!({"title":"File taxes 2026","status":"notStarted","dueDateTime":null}))]
+    );
+    let task = s.record(&id, "tasks", "t-new").unwrap();
+    assert_eq!((val(&task, "/title"), val(&task, "/dueDateTime/dateTime")), ("File taxes 2026".to_owned(), String::new()));
+    // A failed edit stores nothing.
+    let err = jobs::execute(&s, &id, json!({"op":"item","kind":"tasks","body":{"id":"missing","title":"x"}})).unwrap_err();
+    assert!(err.to_string().contains("HTTP 404"), "{err}");
+    assert!(s.record(&id, "tasks", "missing").is_err());
+
+    // Tasks kept on this computer keep their due date when completed, too.
+    let here = crate::calendar::LOCAL;
+    jobs::execute(&s, here, json!({"op":"item","kind":"tasks","body":{"id":"plants","title":"Water plants","due":"2027-02-01"}})).unwrap();
+    let task = s.record(here, "tasks", "plants").unwrap();
+    jobs::execute(&s, here, crate::workspace::complete_task("plants", &task)).unwrap();
+    let task = s.record(here, "tasks", "plants").unwrap();
+    assert_eq!(
+        (val(&task, "/status"), val(&task, "/dueDateTime/dateTime")),
+        ("completed".to_owned(), "2027-02-01T00:00:00".to_owned())
+    );
+}
+
+#[test]
+fn outlook_forward_keeps_the_original_body_and_attachments() {
+    let (url, log) = graph_fixture(|method, path, _, _, _| match (method, path) {
+        ("POST", "/v1.0/me/sendMail") => (202, Value::Null),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    let mut original = mail("Invoice");
+    original["body"] = json!({"contentType":"text","content":"Original text\nAmount due: 10"});
+    original["hasAttachments"] = json!(true);
+    original["attachments"] = json!([{"name":"invoice.pdf","contentType":"application/pdf","contentBytes":"JVBERi0="}]);
+    s.ingest(&id, "orig", original, &[]).unwrap();
+
+    let forward = |include: bool, body: &str| {
+        json!({"op":"send","body":{"to":"Friend <friend@example.test>","subject":"Fwd: Invoice","body":body,
+            "forwardSource":"orig","includeOriginal":include}})
+    };
+    jobs::execute(&s, &id, forward(true, "FYI")).unwrap();
+    let file = json!({"@odata.type":"#microsoft.graph.fileAttachment","name":"invoice.pdf","contentType":"application/pdf","contentBytes":"JVBERi0="});
+    let sent = writes(&log);
+    assert_eq!((sent.len(), sent[0].0.as_str(), sent[0].1.as_str()), (1, "POST", "/v1.0/me/sendMail"));
+    let msg = &sent[0].2["message"];
+    assert_eq!(msg["body"], json!({"contentType":"Text","content":"FYI\n\nOriginal text\nAmount due: 10"}));
+    assert_eq!(msg["attachments"], json!([file]));
+    assert_eq!(msg["toRecipients"][0]["emailAddress"]["address"], "friend@example.test");
+    assert_eq!(msg["subject"], "Fwd: Invoice");
+    // The editor already holds a short original; attachments still go along.
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, forward(false, "FYI\n\nOriginal text\nAmount due: 10")).unwrap();
+    let msg = writes(&log).remove(0).2["message"].clone();
+    assert_eq!(msg["body"]["content"], "FYI\n\nOriginal text\nAmount due: 10");
+    assert_eq!(msg["attachments"], json!([file]));
+    assert!(s.items(&id, "drafts", "", 0, &|| false).unwrap().is_empty(), "sent forwards leave no draft");
+
+    // Sync keeps only that a Graph message has attachments; forwarding it must not drop them silently.
+    let mut synced = mail("Contract");
+    synced["hasAttachments"] = json!(true);
+    s.ingest(&id, "synced", synced, &[]).unwrap();
+    log.lock().unwrap().clear();
+    let err = jobs::execute(&s, &id, json!({"op":"send","body":{"to":"friend@example.test","subject":"Fwd: Contract",
+        "body":"See attached","forwardSource":"synced","includeOriginal":true}}))
+    .unwrap_err();
+    assert!(err.to_string().contains("attachments"), "{err}");
+    assert!(log.lock().unwrap().is_empty());
+    assert!(s.items(&id, "drafts", "", 0, &|| false).unwrap().is_empty());
 }
