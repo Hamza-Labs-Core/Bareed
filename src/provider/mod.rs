@@ -185,6 +185,9 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     let folders = g.folders()?;
                     io.emit(&json!({"folders":folders}))?;
                     graph::sync(io, &g, &folders, &data["cursors"])?;
+                    if let Some(done) = data["backfill"].as_array() {
+                        graph::backfill_conversations(io, &g, &folders, done)?;
+                    }
                     io.emit(&json!({"ok":true}))
                 }
                 _ => Err("Unknown provider operation.".into()),

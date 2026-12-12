@@ -552,10 +552,22 @@ fn start() -> Result<()> {
                 // once, off the UI thread; lists group as soon as it is done.
                 let indexer = store.clone();
                 let indexer_ui = ui.as_weak();
+                // It resumes where it stopped, so a failed run is tried again
+                // after a pause, a few times, before the error is shown.
                 std::thread::spawn(move || {
-                    if let Err(e) = indexer.index_conversations() {
-                        let message = e.to_string();
-                        let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_status(message.into()));
+                    let mut pause = Duration::from_secs(2);
+                    for attempt in 1..=4 {
+                        match indexer.index_conversations() {
+                            Ok(_) => break,
+                            Err(e) if attempt == 4 => {
+                                let message = e.to_string();
+                                let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_status(message.into()));
+                            }
+                            Err(_) => {
+                                std::thread::sleep(pause);
+                                pause *= 3;
+                            }
+                        }
                     }
                 });
                 let settings_store = store.clone();

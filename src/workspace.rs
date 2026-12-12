@@ -737,14 +737,17 @@ impl Workspace {
                         } else if v["meeting"].is_null()
                             && self.current().provider == "outlook"
                             && invitation_candidate(&v, self.role("inbox").as_deref() == Some(self.folder.as_str()))
-                            && self.invitation_checks.insert(row.id.clone())
                         {
-                            // Asked once, off the UI thread; the answer is kept on
-                            // the message and the view redraws with it. A busy
-                            // queue means asking again next time it is opened.
-                            let request = json!({"op":"check-invitation","body":{"message":row.id}});
-                            if !crate::background(&self.current().id.clone(), request) {
-                                self.invitation_checks.remove(&row.id);
+                            // Asked once per message shown (which may be another
+                            // of the row's conversation), off the UI thread; the
+                            // answer is kept on the message and the view redraws
+                            // with it. A busy queue means asking again next time
+                            // it is opened.
+                            let shown = self.selected_id.clone();
+                            if let Some(request) = invitation_check(&mut self.invitation_checks, &shown) {
+                                if !crate::background(&self.current().id.clone(), request) {
+                                    self.invitation_checks.remove(&shown);
+                                }
                             }
                         }
                         body = val(&v, "/body/content");
@@ -999,27 +1002,16 @@ impl Workspace {
                 self.refresh(ui)?;
             }
             "Archive" | "Trash" | "Toggle read" | "Toggle star" => {
-                if let Some(row) = self.conversation_row() {
-                    // A conversation's row: the change covers its messages in this folder.
-                    let change = match action {
-                        "Toggle read" => json!({"type":if row.unread{"mark read"}else{"mark unread"}}),
-                        "Toggle star" => json!({"type":if v["flagged"]==true{"unflag"}else{"flag"}}),
-                        _ => {
-                            json!({"type":"move","value":self.role(if action=="Trash"{"trash"}else{"archive"}).ok_or("This mailbox has no matching destination folder")?})
-                        }
-                    };
-                    return Ok(Some(self.conversation_job(&row, change)));
-                }
+                // The picked list row, whichever message the reading pane shows.
+                let target = self.list_target().ok_or("Select an item first.")?;
                 let change = match action {
-                    "Toggle read" => {
-                        json!({"type":if v["isRead"]==true{"mark unread"}else{"mark read"}})
-                    }
-                    "Toggle star" => json!({"type":if v["flagged"]==true{"unflag"}else{"flag"}}),
+                    "Toggle read" => json!({"type":if target.unread{"mark read"}else{"mark unread"}}),
+                    "Toggle star" => json!({"type":if target.flagged{"unflag"}else{"flag"}}),
                     _ => {
                         json!({"type":"move","value":self.role(if action=="Trash"{"trash"}else{"archive"}).ok_or("This mailbox has no matching destination folder")?})
                     }
                 };
-                return Ok(Some(json!({"op":"mail","id":id,"body":change})));
+                return Ok(Some(target.job(&self.folder, change)));
             }
             "More" => self.dialog(
                 ui,
@@ -1368,12 +1360,8 @@ impl Workspace {
                     .0
                     .clone();
                 if form == "Move" {
-                    if let Some(row) = self.conversation_row() {
-                        return Ok(Some(self.conversation_job(&row, json!({"type":"move","value":target}))));
-                    }
-                    return Ok(Some(
-                        json!({"op":"mail","id":id,"body":{"type":"move","value":target}}),
-                    ));
+                    let row = self.list_target().ok_or("Select an item first.")?;
+                    return Ok(Some(row.job(&self.folder, json!({"type":"move","value":target}))));
                 }
                 return Ok(Some(
                     json!({"op":"run","body":{"folder":target,"apply":true}}),
@@ -1741,13 +1729,10 @@ impl Workspace {
             .iter()
             .position(|e| e.id == self.row_id && e.child == self.row_child)
     }
-    /// The picked row when it stands for a conversation of several messages.
-    fn conversation_row(&self) -> Option<Entry> {
-        let row = self.entries.get(self.picked_row()?)?;
-        (self.section == "Mail" && !row.child && row.count > 1).then(|| row.clone())
-    }
-    fn conversation_job(&self, row: &Entry, change: Value) -> Value {
-        json!({"op":"conversation","body":{"folder":self.folder,"conversation":row.conversation,"action":change}})
+    /// What the toolbar's folder actions act on: the picked list row, not
+    /// the message the reading pane shows.
+    fn list_target(&self) -> Option<ListTarget> {
+        list_target(&self.section, &self.entries, &self.row_id, self.row_child, &self.selected_id, &self.selected)
     }
     fn clear_thread(&mut self, ui: &Desktop) {
         self.thread.clear();
@@ -2070,6 +2055,109 @@ fn format_rule(v: &Value) -> String {
         }
     }
     lines.join("\n")
+}
+/// What the toolbar's folder actions (read, star, archive, delete, move)
+/// act on: the list row picked. Clicking another message of a conversation
+/// in the reading pane changes which message replies answer, never this.
+#[derive(Debug, PartialEq)]
+struct ListTarget {
+    /// A conversation's row: its tag. Empty for one message's row.
+    conversation: String,
+    /// The messages covered: for a conversation's row those it stood for
+    /// in the folder when listed, so mail arriving later is left alone.
+    messages: Vec<String>,
+    unread: bool,
+    flagged: bool,
+}
+impl ListTarget {
+    fn job(&self, folder: &str, change: Value) -> Value {
+        if self.conversation.is_empty() {
+            json!({"op":"mail","id":self.messages[0],"body":change})
+        } else {
+            json!({"op":"conversation","body":{"folder":folder,"conversation":self.conversation,"messages":self.messages,"action":change}})
+        }
+    }
+}
+/// The target of the list row `row_id` (`child` under an expanded
+/// conversation). `shown` is the message the reading pane shows, whose
+/// state is fresher than the row's when it is the row's message.
+fn list_target(section: &str, entries: &[Entry], row_id: &str, child: bool, shown_id: &str, shown: &Value) -> Option<ListTarget> {
+    let row = entries.iter().find(|e| e.id == row_id && e.child == child)?;
+    let shown_flag = shown["flagged"] == true;
+    if section == "Mail" && !row.child && row.count > 1 && !row.members.is_empty() {
+        return Some(ListTarget {
+            conversation: row.conversation.clone(),
+            messages: row.members.clone(),
+            unread: row.unread,
+            flagged: row.flagged || (shown_flag && row.members.iter().any(|m| m == shown_id)),
+        });
+    }
+    let current = row.id == shown_id && shown.is_object();
+    Some(ListTarget {
+        conversation: String::new(),
+        messages: vec![row.id.clone()],
+        unread: if current { shown["isRead"] != true } else { row.unread },
+        flagged: if current { shown_flag } else { row.flagged },
+    })
+}
+/// The request that asks Microsoft whether the message shown is a meeting
+/// invitation, once per message: the message's ID goes in the request and
+/// in `asked`.
+fn invitation_check(asked: &mut std::collections::HashSet<String>, shown: &str) -> Option<Value> {
+    (!shown.is_empty() && asked.insert(shown.to_owned())).then(|| json!({"op":"check-invitation","body":{"message":shown}}))
+}
+#[cfg(test)]
+mod list_target_tests {
+    use super::*;
+
+    fn row(id: &str, count: usize, child: bool, members: &[&str]) -> Entry {
+        Entry {
+            id: id.into(),
+            conversation: "trip".into(),
+            count,
+            child,
+            unread: true,
+            members: members.iter().map(|m| m.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn folder_actions_act_on_the_picked_row_not_the_card_shown() {
+        let entries = [
+            row("5", 3, false, &["5", "2", "1"]),
+            row("5", 1, true, &[]),
+            row("2", 1, true, &[]),
+            row("1", 1, true, &[]),
+            Entry { id: "9".into(), conversation: "other".into(), count: 1, members: vec!["9".into()], ..Default::default() },
+        ];
+        // The reading pane shows the conversation's reply in Sent, "6".
+        let sent = json!({"id":"6","isRead":true,"flagged":true});
+        let target = list_target("Mail", &entries, "5", false, "6", &sent).unwrap();
+        assert_eq!(target.messages, ["5", "2", "1"], "the messages the row stood for, not the card");
+        assert!(target.unread && !target.flagged, "the Sent card's flag is not the row's");
+        let job = target.job("Inbox", json!({"type":"move","value":"Trash"}));
+        assert_eq!(job, json!({"op":"conversation","body":{"folder":"Inbox","conversation":"trip","messages":["5","2","1"],"action":{"type":"move","value":"Trash"}}}));
+        // A message picked under its expanded conversation: that message only.
+        let child = list_target("Mail", &entries, "2", true, "6", &sent).unwrap();
+        assert_eq!(child.job("Inbox", json!({"type":"flag"})), json!({"op":"mail","id":"2","body":{"type":"flag"}}));
+        assert!(child.unread && !child.flagged);
+        // A single message's row shown in full: its own, fresher, state.
+        let shown = json!({"id":"9","isRead":true,"flagged":true});
+        let single = list_target("Mail", &entries, "9", false, "9", &shown).unwrap();
+        assert_eq!((single.messages.clone(), single.unread, single.flagged), (vec!["9".to_owned()], false, true));
+        assert_eq!(list_target("Mail", &entries, "7", false, "6", &sent), None, "no row picked");
+    }
+
+    #[test]
+    fn the_invitation_check_asks_about_the_message_shown_once() {
+        let mut asked = std::collections::HashSet::new();
+        // The row stands for "5"; the pane shows its conversation's "6".
+        assert_eq!(invitation_check(&mut asked, "6"), Some(json!({"op":"check-invitation","body":{"message":"6"}})));
+        assert!(asked.contains("6") && !asked.contains("5"));
+        assert_eq!(invitation_check(&mut asked, "6"), None, "asked once");
+        assert_eq!(invitation_check(&mut asked, ""), None);
+    }
 }
 #[cfg(test)]
 mod setup_tests {

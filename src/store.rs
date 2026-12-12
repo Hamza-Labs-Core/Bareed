@@ -23,10 +23,32 @@ pub const PAGE: usize = 50;
 /// only if that conversation had mail this close to it.
 pub const SUBJECT_WINDOW_HOURS: i64 = 72;
 /// A grouped list row reads this many of its conversation's newest
-/// summaries (for senders, unread and the expanded rows) and counts its
-/// messages up to `MEMBERS_COUNTED`, so a huge conversation costs no more.
+/// summaries (for senders and the expanded rows); its count and unread
+/// come from the conversation's counters, so they stay exact.
 const MEMBERS_READ: usize = 100;
-const MEMBERS_COUNTED: usize = 10_000;
+/// A grouped list row carries the IDs of at most this many of its
+/// messages in the folder, newest first: the ones its actions cover.
+const MEMBERS_TARGETED: usize = 10_000;
+/// Attempts of a write that meets a lock held by another writer.
+const WRITE_ATTEMPTS: u32 = 6;
+/// Messages of one conversation the migration indexes in one transaction.
+const INDEX_BATCH: usize = 256;
+/// Whether a store error is a lock conflict or a busy store, which clears
+/// once the other writer is done.
+fn transient(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<rocksdb::Error>().is_some_and(|e| {
+        matches!(e.kind(), rocksdb::ErrorKind::Busy | rocksdb::ErrorKind::TimedOut | rocksdb::ErrorKind::TryAgain)
+    })
+}
+fn counts(bytes: Option<Vec<u8>>) -> (u64, u64) {
+    match bytes {
+        Some(b) if b.len() == 16 => (
+            u64::from_be_bytes(b[..8].try_into().unwrap()),
+            u64::from_be_bytes(b[8..].try_into().unwrap()),
+        ),
+        _ => (0, 0),
+    }
+}
 /// Messages of one conversation the reading pane lists.
 pub const THREAD_SHOWN: usize = 50;
 /// The components of a store key.
@@ -111,6 +133,11 @@ pub struct Entry {
     pub count: usize,
     /// One message listed under its expanded conversation.
     pub child: bool,
+    /// Whether the message, or any of the conversation's newest, is flagged.
+    pub flagged: bool,
+    /// A conversation's row: the IDs of its messages in the folder when it
+    /// was listed, newest first. Its actions cover these and no others.
+    pub members: Vec<String>,
 }
 #[derive(Clone, Debug)]
 pub struct Account {
@@ -235,7 +262,7 @@ impl Store {
         let (release, held) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(move || {
-                let tx = self.db.transaction();
+                let tx = self.tx();
                 let k = key(&["settings", "theme"]);
                 tx.get_for_update(&k, true).unwrap();
                 tx.put(k, b"Dark").unwrap();
@@ -304,7 +331,7 @@ impl Store {
         #[cfg(windows)]
         let _ = store.adopt_msal_tokens();
         store.resync_outlook_for_html()?;
-        store.resync_outlook_for_conversations()?;
+        store.plan_outlook_conversations()?;
         // A profile without mail has nothing to index.
         let indexed = key(&["settings", "conversation-index"]);
         if store.db.get(&indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
@@ -313,27 +340,93 @@ impl Store {
         Ok(store)
     }
     /// Bareed 0.6.1 and earlier did not keep Outlook's conversation IDs.
-    /// Fetch every Outlook message once more, so each joins its conversation.
-    fn resync_outlook_for_conversations(&self) -> Result<()> {
+    /// Each Outlook mailbox then fetches them once, folder by folder, with a
+    /// light listing of IDs apart from the mail sync: its sync checkpoints
+    /// stay, and no message is downloaded again.
+    fn plan_outlook_conversations(&self) -> Result<()> {
         let done = key(&["settings", "outlook-conversations"]);
         if self.db.get(&done)?.is_some() {
             return Ok(());
         }
         for row in self.rows(key(&["account"])) {
             let config = self.unpack(&row?.1)?;
-            if config["provider"] != "outlook" {
-                continue;
-            }
-            let cursors: Vec<Box<[u8]>> = self
-                .rows(key(&["cursor", &val(&config, "/id")]))
-                .map(|r| r.map(|(k, _)| k))
-                .collect::<std::result::Result<_, _>>()?;
-            for cursor in cursors {
-                self.db.delete(cursor)?;
+            if config["provider"] == "outlook" {
+                self.db.put(key(&["backfill", &val(&config, "/id")]), self.pack(&json!({"done":[]})))?;
             }
         }
         self.db.put(done, b"1")?;
         Ok(())
+    }
+    /// Makes the profile look as Bareed 0.6.1 left it, for the conversation
+    /// IDs of its Outlook mailboxes.
+    #[cfg(test)]
+    pub fn forget_outlook_conversations(&self) -> Result<()> {
+        self.db.delete(key(&["settings", "outlook-conversations"]))?;
+        self.plan_outlook_conversations()
+    }
+    /// The folders whose conversation IDs a mailbox has fetched, while it
+    /// still has some to fetch.
+    pub fn conversation_backfill(&self, account: &str) -> Result<Option<Value>> {
+        self.db
+            .get(key(&["backfill", account]))?
+            .map(|v| Ok(self.unpack(&v)?["done"].clone()))
+            .transpose()
+    }
+    /// Notes that one folder's conversation IDs are fetched.
+    pub fn backfilled_folder(&self, account: &str, folder: &str) -> Result<()> {
+        let k = key(&["backfill", account]);
+        let Some(v) = self.db.get(&k)? else { return Ok(()) };
+        let mut plan = self.unpack(&v)?;
+        if let Some(done) = plan["done"].as_array_mut() {
+            if !done.contains(&json!(folder)) {
+                done.push(json!(folder));
+            }
+        }
+        self.db.put(k, self.pack(&plan))?;
+        Ok(())
+    }
+    /// Every folder's conversation IDs are fetched.
+    pub fn backfill_finished(&self, account: &str) -> Result<()> {
+        self.db.delete(key(&["backfill", account]))?;
+        Ok(())
+    }
+    /// Gives stored messages their Microsoft conversation IDs, as listed by
+    /// remote ID, and moves them to that conversation. A conversation ID
+    /// never changes, so messages with local changes still waiting for the
+    /// server take it too. Returns how many messages changed.
+    pub fn set_conversation_ids(&self, account: &str, listed: &[Value]) -> Result<usize> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let mut found = vec![];
+            for m in listed {
+                let (remote, conversation) = (val(m, "/id"), val(m, "/conversationId"));
+                if remote.is_empty() || conversation.is_empty() {
+                    continue;
+                }
+                if let Some(id) = tx.get(key(&["remote", account, &remote]))? {
+                    found.push((String::from_utf8(id)?, remote, conversation));
+                }
+            }
+            found.sort();
+            let mut changed = 0;
+            for (id, remote, conversation) in &found {
+                let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+                    continue;
+                };
+                let old = self.unpack(&bytes)?;
+                if old["remote"] != json!(remote) || val(&old, "/conversationId") == *conversation {
+                    continue;
+                }
+                let mut msg = old.clone();
+                msg["conversationId"] = json!(conversation);
+                self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                changed += 1;
+            }
+            if changed > 0 {
+                self.commit(tx)?;
+            }
+            Ok(changed)
+        })
     }
     /// Bareed 0.5.2 and earlier synced Outlook mail as plain text. Forget each
     /// Outlook account's sync checkpoints once, so the next sync fetches every
@@ -474,6 +567,28 @@ impl Store {
         self.db
             .iterator_opt(IteratorMode::From(&prefix, Direction::Forward), opts)
     }
+    /// A transaction that fails at once, rather than waiting out the lock
+    /// timeout, when it would deadlock with another.
+    fn tx(&self) -> Tx<'_> {
+        let mut options = rocksdb::TransactionOptions::default();
+        options.set_deadlock_detect(true);
+        self.db.transaction_opt(&rocksdb::WriteOptions::default(), &options)
+    }
+    /// Runs a write again, after a growing pause, while it fails on a lock
+    /// held by another writer or a busy store; other errors return at once.
+    fn retrying<T>(&self, mut write: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut pause = Duration::from_millis(10);
+        for _ in 1..WRITE_ATTEMPTS {
+            match write() {
+                Err(e) if transient(e.as_ref()) => {
+                    std::thread::sleep(pause);
+                    pause *= 3;
+                }
+                done => return done,
+            }
+        }
+        write()
+    }
     fn commit(&self, tx: Tx) -> Result<()> {
         tx.commit()?;
         self.revision.fetch_add(1, Ordering::Release);
@@ -487,7 +602,7 @@ impl Store {
         if self.db.get(key(&["account", "sample"]))?.is_some() {
             return Ok(());
         }
-        let tx = self.db.transaction();
+        let tx = self.tx();
         tx.put(key(&["account","sample"]),self.pack(&json!({"id":"sample","email":"Sample mailbox","provider":"sample","folders":folders()})))?;
         let rows: Vec<Value> = serde_json::from_str(include_str!("../assets/sample.json"))?;
         for row in rows {
@@ -558,7 +673,7 @@ impl Store {
     }
     #[cfg(test)]
     pub fn save_config(&self, id: &str, config: &Value) -> Result<()> {
-        let tx = self.db.transaction();
+        let tx = self.tx();
         tx.put(key(&["account", id]), self.pack(config))?;
         self.commit(tx)
     }
@@ -569,7 +684,7 @@ impl Store {
     /// that newer sign-in wins and this patch is dropped.
     pub fn merge_credentials(&self, account: &str, patch: &Value, previous: Option<&str>) -> Result<()> {
         let k = key(&["account", account]);
-        let tx = self.db.transaction();
+        let tx = self.tx();
         let Some(raw) = tx.get_for_update(&k, true)? else {
             return Ok(());
         };
@@ -606,7 +721,7 @@ impl Store {
             &provider,
             &format!("{:x}", Sha256::digest(identity.as_bytes())),
         ]);
-        let tx = self.db.transaction();
+        let tx = self.tx();
         let id = tx
             .get_for_update(&lookup, true)?
             .map(String::from_utf8)
@@ -621,13 +736,14 @@ impl Store {
     /// Deletes a mailbox and everything cached for it in one transaction.
     /// Callers must hold the account's sync claims so no sync writes behind it.
     pub fn remove_account(&self, account: &str) -> Result<()> {
-        let tx = self.db.transaction();
+        let tx = self.tx();
         let k = key(&["account", account]);
         let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
         tx.delete(&k)?;
         for family in [
             "brief", "calendars", "conv", "cursor", "dirty", "label", "list", "members", "msgid", "organizer-version",
             "pending", "record", "reminded", "remote", "search", "sequence", "thread", "topic",
+            "backfill", "convstat", "refby", "reindex",
         ] {
             for row in self.rows(key(&[family, account])) {
                 tx.delete(row?.0)?;
@@ -653,7 +769,7 @@ impl Store {
         new_name: Option<&str>,
     ) -> Result<()> {
         let k = key(&["account", account]);
-        let tx = self.db.transaction();
+        let tx = self.tx();
         let mut config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account missing")?)?;
         if let Some(rows) = replace {
             config["folders"] = rows.clone();
@@ -692,7 +808,7 @@ impl Store {
         id: &str,
         item: Option<&Value>,
     ) -> Result<()> {
-        let tx = self.db.transaction();
+        let tx = self.tx();
         let actual = tx
             .get_for_update(key(&["organizer-version", account, kind]), true)?
             .unwrap_or_default();
@@ -762,7 +878,7 @@ impl Store {
     /// Keeps what Microsoft said about a message's meeting on the message,
     /// so the answer buttons need asking once. A later sync keeps it too.
     pub fn note_meeting(&self, account: &str, id: &str, meeting: &Value) -> Result<()> {
-        let tx = self.db.transaction();
+        let tx = self.tx();
         let k = Self::record_key(account, "Mail", id);
         let mut msg = self.unpack(&tx.get_for_update(&k, true)?.ok_or("This item is no longer available.")?)?;
         if msg["meeting"] == *meeting {
@@ -813,7 +929,7 @@ impl Store {
             .take(120)
             .map(|c| if c.is_whitespace() { ' ' } else { c })
             .collect();
-        let brief = json!({"id":id,"title":title,"sender":sender,"address":address,"date":date,"read":msg["isRead"],"preview":preview});
+        let brief = json!({"id":id,"title":title,"sender":sender,"address":address,"date":date,"read":msg["isRead"],"flagged":msg["flagged"] == true,"preview":preview});
         let mut keys = vec![key(&["list", account, &folder, &sort, id])];
         if msg["flagged"] == true {
             keys.push(key(&["list", account, "@star", &sort, id]));
@@ -835,16 +951,76 @@ impl Store {
     /// The conversation index entries of one message, each pointing at its
     /// summary: the folder's messages newest first, with the conversation
     /// tag in the key so a grouped list reads no records to group; one
-    /// conversation's messages in one folder; and in every folder.
+    /// conversation's messages in one folder (`member_key`); and in every
+    /// folder.
     fn thread_keys(&self, account: &str, id: &str, msg: &Value) -> Vec<Vec<u8>> {
         let folder = val(msg, "/folder");
         let sort = format!("{:016x}", !(received_micros(msg).max(0) as u64));
         let tag = self.tag(&conversation_of(msg, id));
         vec![
             key(&["thread", account, &folder, &sort, &tag, id]),
-            key(&["conv", account, &folder, &tag, &sort, id]),
+            self.member_key(account, id, msg),
             key(&["members", account, &tag, &sort, id]),
         ]
+    }
+    /// A message's entry under its conversation in its folder. While it is
+    /// there, the message is counted in that conversation's counters.
+    fn member_key(&self, account: &str, id: &str, msg: &Value) -> Vec<u8> {
+        let sort = format!("{:016x}", !(received_micros(msg).max(0) as u64));
+        key(&["conv", account, &val(msg, "/folder"), &self.tag(&conversation_of(msg, id)), &sort, id])
+    }
+    /// Adds `by` to the message and, if unread, to the unread counter of its
+    /// conversation in its folder, in the writer's transaction.
+    fn count(&self, tx: &Tx, account: &str, id: &str, msg: &Value, by: i64) -> Result<()> {
+        let k = key(&["convstat", account, &val(msg, "/folder"), &self.tag(&conversation_of(msg, id))]);
+        let (total, unread) = counts(tx.get_for_update(&k, true)?);
+        let total = total.saturating_add_signed(by);
+        let unread = if msg["isRead"] == true { unread } else { unread.saturating_add_signed(by) }.min(total);
+        if total == 0 {
+            tx.delete(k)?;
+        } else {
+            let mut bytes = total.to_be_bytes().to_vec();
+            bytes.extend(unread.to_be_bytes());
+            tx.put(k, bytes)?;
+        }
+        Ok(())
+    }
+    /// A conversation's messages and unread messages in one folder.
+    #[cfg(test)]
+    pub fn conversation_counts(&self, account: &str, folder: &str, tag: &str) -> Result<(u64, u64)> {
+        Ok(counts(self.db.get(key(&["convstat", account, folder, tag]))?))
+    }
+    /// Takes a message out of the lists, search and conversation index, and
+    /// off its conversation's counters if it was counted there.
+    fn unlist(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<()> {
+        let counted = tx.get_for_update(self.member_key(account, id, msg), true)?.is_some();
+        for k in self.listing(account, id, msg).0 {
+            tx.delete(k)?;
+        }
+        if counted {
+            self.count(tx, account, id, msg, -1)?;
+        }
+        Ok(())
+    }
+    /// The entries naming a message under each Message-ID its headers name,
+    /// so a parent that arrives late finds its replies.
+    fn refby_keys(&self, account: &str, id: &str, msg: &Value) -> Vec<Vec<u8>> {
+        let mut refs = message_ids(&val(msg, "/references"));
+        refs.extend(message_ids(&val(msg, "/inReplyTo")));
+        refs.sort();
+        refs.dedup();
+        refs.iter().map(|r| key(&["refby", account, &self.tag(r), id])).collect()
+    }
+    /// The keys under `prefix`, as the transaction sees them: its own
+    /// writes included.
+    fn tx_keys(&self, tx: &Tx, prefix: Vec<u8>) -> Result<Vec<Box<[u8]>>> {
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        let mut out = vec![];
+        for row in tx.iterator_opt(IteratorMode::Start, bounds) {
+            out.push(row?.0);
+        }
+        Ok(out)
     }
     /// A conversation as it appears in index keys: keyed with the search
     /// key, so the profile on disk does not show which messages are replies.
@@ -860,7 +1036,9 @@ impl Store {
     /// a stored copy or of the first stored message its headers name; else the
     /// first message its References name; else, for a reply without those
     /// headers, a conversation with the same subject that had mail within
-    /// `SUBJECT_WINDOW_HOURS`; else a conversation of its own. Returns the
+    /// `SUBJECT_WINDOW_HOURS`; else a conversation of its own. Replies stored
+    /// earlier under a conversation of their own, because this message was
+    /// missing, join its conversation in the same transaction. Returns the
     /// conversation to store, or None to keep the message's own.
     fn assign_conversation(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<Option<String>> {
         let current = val(msg, "/conversation");
@@ -900,8 +1078,82 @@ impl Store {
         let conversation = found
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| own.as_ref().map_or_else(|| format!("m:{id}"), |o| format!("h:{o}")));
+        for k in self.refby_keys(account, id, msg) {
+            tx.put(k, b"")?;
+        }
         self.remember_conversation(tx, account, own.as_deref(), &subject, stamp, &conversation)?;
+        if let Some(own) = &own {
+            self.reconcile(tx, account, id, own, &conversation)?;
+        }
         Ok(Some(conversation))
+    }
+    /// Stored messages that name `own` in their headers but were filed under
+    /// another conversation, because this message was not there yet, join
+    /// `into` with the rest of their conversation.
+    fn reconcile(&self, tx: &Tx, account: &str, id: &str, own: &str, into: &str) -> Result<()> {
+        let mut apart = BTreeSet::new();
+        for k in self.tx_keys(tx, key(&["refby", account, &self.tag(own)]))? {
+            let Some(r) = split_key(&k).get(3).map(|p| String::from_utf8_lossy(p).into_owned()) else {
+                continue;
+            };
+            if r == id {
+                continue;
+            }
+            let Some(bytes) = tx.get(Self::record_key(account, "Mail", &r))? else {
+                continue;
+            };
+            let theirs = conversation_of(&self.unpack(&bytes)?, &r);
+            // Microsoft's conversations are Microsoft's to keep.
+            if theirs != into && !theirs.starts_with("g:") {
+                apart.insert(theirs);
+            }
+        }
+        for from in apart {
+            self.merge_conversation(tx, account, &from, into)?;
+        }
+        Ok(())
+    }
+    /// Moves every message of conversation `from` into `into`, with the
+    /// Message-IDs and subjects that lead later replies to it, in the
+    /// caller's transaction. Records are locked in key order.
+    fn merge_conversation(&self, tx: &Tx, account: &str, from: &str, into: &str) -> Result<()> {
+        let mut ids: Vec<String> = self
+            .tx_keys(tx, key(&["members", account, &self.tag(from)]))?
+            .iter()
+            .filter_map(|k| split_key(k).get(4).map(|p| String::from_utf8_lossy(p).into_owned()))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        let pointer = |k: Vec<u8>| -> Result<()> {
+            if let Some(v) = tx.get(&k)? {
+                let mut seen = self.unpack(&v)?;
+                if val(&seen, "/conversation") == from {
+                    seen["conversation"] = json!(into);
+                    tx.put(k, self.pack(&seen))?;
+                }
+            }
+            Ok(())
+        };
+        for m in ids {
+            let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", &m), true)? else {
+                continue;
+            };
+            let old = self.unpack(&bytes)?;
+            if conversation_of(&old, &m) != from {
+                continue;
+            }
+            let mut moved = old.clone();
+            moved["conversation"] = json!(into);
+            self.write_mail(tx, account, &m, Some(&old), &moved)?;
+            if let Some(own) = message_ids(&val(&old, "/internetMessageId")).into_iter().next() {
+                pointer(key(&["msgid", account, &self.tag(&own)]))?;
+            }
+            let (subject, _) = topic(&val(&old, "/subject"));
+            if !subject.is_empty() {
+                pointer(key(&["topic", account, &self.tag(&subject)]))?;
+            }
+        }
+        Ok(())
     }
     /// Notes a message's ID and subject, so later replies find its conversation.
     fn remember_conversation(
@@ -937,49 +1189,124 @@ impl Store {
         Ok(self.db.get(key(&["settings", "conversation-index"]))?.is_some())
     }
     /// Adds messages stored by Bareed 0.6.1 and earlier to the conversation
-    /// index, a batch at a time, once. Runs on a worker at startup; a
-    /// message written meanwhile is indexed by that write. Returns whether
-    /// it indexed anything.
+    /// index, a batch at a time, once, assigning each its conversation as a
+    /// new message would be. Runs on a worker at startup; a message written
+    /// meanwhile is indexed by that write. A checkpoint after each batch
+    /// lets a later run resume; a batch that keeps failing is indexed
+    /// message by message, and a message that still fails is set aside and
+    /// tried again at each start, without holding up the rest. Returns
+    /// whether it indexed anything.
     pub fn index_conversations(&self) -> Result<bool> {
+        self.index_conversations_in(INDEX_BATCH, usize::MAX)
+    }
+    /// `index_conversations` in batches of `size`, stopping after `batches`.
+    pub fn index_conversations_in(&self, size: usize, batches: usize) -> Result<bool> {
+        let mut indexed = self.index_set_aside()?;
         let done = key(&["settings", "conversation-index"]);
         if self.db.get(&done)?.is_some() {
-            return Ok(false);
-        }
-        let mut batch: Vec<(String, String)> = vec![];
-        for row in self.rows(key(&["brief"])) {
-            let (k, _) = row?;
-            let parts = split_key(&k);
-            if parts.len() == 3 {
-                batch.push((
-                    String::from_utf8_lossy(parts[1]).into_owned(),
-                    String::from_utf8_lossy(parts[2]).into_owned(),
-                ));
+            if indexed {
+                self.revision.fetch_add(1, Ordering::Release);
             }
-            if batch.len() == 256 {
-                self.index_batch(&batch)?;
+            return Ok(indexed);
+        }
+        let checkpoint = key(&["settings", "conversation-index-at"]);
+        let resume = self.db.get(&checkpoint)?;
+        let prefix = key(&["brief"]);
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        let mode = match &resume {
+            Some(at) => IteratorMode::From(at, Direction::Forward),
+            None => IteratorMode::Start,
+        };
+        let (mut batch, mut left) = (Vec::<(String, String)>::new(), batches);
+        let mut last: Option<Box<[u8]>> = None;
+        let mut rows = self.db.iterator_opt(mode, bounds);
+        loop {
+            let row = rows.next().transpose()?;
+            let end = row.is_none();
+            if let Some((k, _)) = row {
+                if resume.as_deref() == Some(&*k) {
+                    continue;
+                }
+                let parts = split_key(&k);
+                if parts.len() == 3 {
+                    batch.push((
+                        String::from_utf8_lossy(parts[1]).into_owned(),
+                        String::from_utf8_lossy(parts[2]).into_owned(),
+                    ));
+                }
+                last = Some(k);
+            }
+            if batch.len() == size || (end && !batch.is_empty()) {
+                if left == 0 {
+                    break;
+                }
+                self.index_resilient(&batch)?;
+                indexed = true;
                 batch.clear();
+                left -= 1;
+                if let Some(at) = &last {
+                    self.db.put(&checkpoint, at)?;
+                }
+            }
+            if end {
+                self.db.put(&done, b"1")?;
+                self.db.delete(&checkpoint)?;
+                break;
             }
         }
-        self.index_batch(&batch)?;
-        self.db.put(done, b"1")?;
         self.revision.fetch_add(1, Ordering::Release);
-        Ok(true)
+        Ok(indexed)
     }
+    /// Indexes a batch, retrying lock conflicts; if it still fails, each
+    /// message on its own, setting aside those that fail.
+    fn index_resilient(&self, batch: &[(String, String)]) -> Result<()> {
+        if self.retrying(|| self.index_batch(batch)).is_ok() {
+            return Ok(());
+        }
+        for item in batch {
+            if self.retrying(|| self.index_batch(std::slice::from_ref(item))).is_err() {
+                self.db.put(key(&["reindex", &item.0, &item.1]), b"")?;
+            }
+        }
+        Ok(())
+    }
+    /// Tries the messages an earlier run set aside again.
+    fn index_set_aside(&self) -> Result<bool> {
+        let keys: Vec<Box<[u8]>> = self
+            .rows(key(&["reindex"]))
+            .map(|r| r.map(|(k, _)| k))
+            .collect::<std::result::Result<_, _>>()?;
+        let mut indexed = false;
+        for k in keys {
+            let parts = split_key(&k);
+            if parts.len() != 3 {
+                continue;
+            }
+            let item = (String::from_utf8_lossy(parts[1]).into_owned(), String::from_utf8_lossy(parts[2]).into_owned());
+            if self.retrying(|| self.index_batch(std::slice::from_ref(&item))).is_ok() {
+                self.db.delete(&k)?;
+                indexed = true;
+            }
+        }
+        Ok(indexed)
+    }
+    /// Indexes messages in one transaction, locking their records in key
+    /// order, as every bulk change does.
     fn index_batch(&self, batch: &[(String, String)]) -> Result<()> {
-        let tx = self.db.transaction();
-        for (account, id) in batch {
+        let mut batch = batch.to_vec();
+        batch.sort();
+        let tx = self.tx();
+        for (account, id) in &batch {
             let Some(data) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
                 continue;
             };
-            let msg = self.unpack(&data)?;
-            let summary = key(&["brief", account, id]);
-            for k in self.thread_keys(account, id, &msg) {
-                tx.put(k, &summary)?;
+            let old = self.unpack(&data)?;
+            // Already indexed, by a write since or by an earlier run.
+            if !val(&old, "/conversation").is_empty() {
+                continue;
             }
-            let own = message_ids(&val(&msg, "/internetMessageId")).into_iter().next();
-            let (subject, _) = topic(&val(&msg, "/subject"));
-            let conversation = conversation_of(&msg, id);
-            self.remember_conversation(&tx, account, own.as_deref(), &subject, received_micros(&msg), &conversation)?;
+            self.write_mail(&tx, account, id, Some(&old), &old)?;
         }
         tx.commit()?;
         Ok(())
@@ -989,7 +1316,9 @@ impl Store {
     /// and under the `expanded` one a row per message. Paging walks the
     /// folder's index keys, which carry the conversation, and reads only
     /// the summaries of the rows shown, so the cost is linear in the page's
-    /// depth and bounded per row.
+    /// depth and bounded per row. Counts come from the conversation's
+    /// counters; each row carries the IDs of the messages it stands for,
+    /// which its actions cover.
     pub fn conversations(
         &self,
         account: &str,
@@ -1020,20 +1349,21 @@ impl Store {
                 skip -= 1;
                 continue;
             }
+            let (total, unread) = counts(snapshot.get(key(&["convstat", account, folder, &tag]))?);
             // One conversation's members, newest first; only the first few are read.
             let members = key(&["conv", account, folder, &tag]);
             let mut bounds = ReadOptions::default();
             bounds.set_iterate_range(rocksdb::PrefixRange(members.as_slice()));
-            let (mut count, mut row, mut children, mut senders) = (0, None::<Entry>, vec![], Vec::<String>::new());
-            for member in snapshot.iterator_opt(IteratorMode::Start, bounds) {
-                count += 1;
-                if count > MEMBERS_COUNTED {
-                    break;
+            let (mut row, mut children, mut senders, mut ids) = (None::<Entry>, vec![], Vec::<String>::new(), vec![]);
+            for member in snapshot.iterator_opt(IteratorMode::Start, bounds).take(MEMBERS_TARGETED) {
+                let (k, summary) = member?;
+                if let Some(id) = split_key(&k).get(5) {
+                    ids.push(String::from_utf8_lossy(id).into_owned());
                 }
-                if count > MEMBERS_READ {
+                if ids.len() > MEMBERS_READ {
                     continue;
                 }
-                let Some(bytes) = snapshot.get(member?.1)? else {
+                let Some(bytes) = snapshot.get(summary)? else {
                     continue;
                 };
                 let v = self.unpack(&bytes)?;
@@ -1047,19 +1377,27 @@ impl Store {
                     subtitle: sender,
                     meta: val(&v, "/date").chars().take(10).collect(),
                     unread: v["read"] != true,
+                    flagged: v["flagged"] == true,
                     preview: val(&v, "/preview"),
                     conversation: tag.clone(),
                     count: 1,
                     child: true,
+                    members: vec![],
                 };
                 match &mut row {
                     None => row = Some(Entry { child: false, ..entry.clone() }),
-                    Some(r) => r.unread |= entry.unread,
+                    Some(r) => {
+                        r.unread |= entry.unread;
+                        r.flagged |= entry.flagged;
+                    }
                 }
                 children.push(entry);
             }
             let Some(mut row) = row else { continue };
-            row.count = count.min(MEMBERS_COUNTED);
+            // Messages indexed before the counters existed count by their entries.
+            row.count = if total > 0 { total as usize } else { ids.len() };
+            row.unread = if total > 0 { unread > 0 } else { row.unread };
+            row.members = ids;
             if senders.len() > 1 {
                 let mut names = senders.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
                 if senders.len() > 3 {
@@ -1068,7 +1406,7 @@ impl Store {
                 row.subtitle = names;
             }
             out.push(row);
-            if count > 1 && tag == expanded {
+            if children.len() > 1 && tag == expanded {
                 out.extend(children);
             }
             rows += 1;
@@ -1102,36 +1440,40 @@ impl Store {
         }
         Ok(out)
     }
-    /// Applies one change to every message of a conversation in one folder,
-    /// in one transaction. Returns how many messages it covered.
-    pub fn conversation_action(&self, account: &str, folder: &str, tag: &str, action: &Value) -> Result<usize> {
+    /// Applies one change to the messages of a conversation the user saw in
+    /// one folder (`ids`, as its list row carried them), in one transaction:
+    /// only those still in that folder and that conversation, so mail that
+    /// arrived or moved since is left alone. Records are locked in key
+    /// order, and a lock conflict is retried. Returns how many messages it
+    /// covered.
+    pub fn conversation_action(&self, account: &str, folder: &str, tag: &str, ids: &[String], action: &Value) -> Result<usize> {
         if !matches!(val(action, "/type").as_str(), "mark read" | "mark unread" | "flag" | "unflag" | "move") {
             return Err("Unknown conversation action".into());
         }
-        let ids: Vec<String> = self
-            .rows(key(&["conv", account, folder, tag]))
-            .map(|r| r.map(|(k, _)| split_key(&k).get(5).map(|t| String::from_utf8_lossy(t).into_owned())))
-            .filter_map(|r| r.transpose())
-            .collect::<std::result::Result<_, _>>()?;
-        let tx = self.db.transaction();
-        let mut covered = 0;
-        for id in &ids {
-            let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
-                continue;
-            };
-            let old = self.unpack(&bytes)?;
-            if old["folder"] != folder {
-                continue;
+        let mut ids = ids.to_vec();
+        ids.sort();
+        ids.dedup();
+        self.retrying(|| {
+            let tx = self.tx();
+            let mut covered = 0;
+            for id in &ids {
+                let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+                    continue;
+                };
+                let old = self.unpack(&bytes)?;
+                if old["folder"] != folder || self.tag(&conversation_of(&old, id)) != tag {
+                    continue;
+                }
+                covered += 1;
+                let mut msg = old.clone();
+                self.apply(&tx, account, id, &mut msg, action)?;
+                if old != msg {
+                    self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                }
             }
-            covered += 1;
-            let mut msg = old.clone();
-            self.apply(&tx, account, id, &mut msg, action)?;
-            if old != msg {
-                self.write_mail(&tx, account, id, Some(&old), &msg)?;
-            }
-        }
-        self.commit(tx)?;
-        Ok(covered)
+            self.commit(tx)?;
+            Ok(covered)
+        })
     }
     fn write_mail(
         &self,
@@ -1152,16 +1494,18 @@ impl Store {
             None => msg,
         };
         if let Some(old) = old {
-            for k in self.listing(account, id, old).0 {
-                tx.delete(k)?;
-            }
+            self.unlist(tx, account, id, old)?;
         }
+        let counted = tx.get_for_update(self.member_key(account, id, msg), true)?.is_some();
         let (keys, brief) = self.listing(account, id, msg);
         let encoded = self.pack(&brief);
         let summary_key = key(&["brief", account, id]);
         tx.put(&summary_key, encoded)?;
         for k in keys {
             tx.put(k, &summary_key)?;
+        }
+        if !counted {
+            self.count(tx, account, id, msg, 1)?;
         }
         tx.put(Self::record_key(account, "Mail", id), self.pack(msg))?;
         Ok(())
@@ -1239,6 +1583,7 @@ impl Store {
                 subtitle: sender,
                 meta: val(&v, "/date").chars().take(10).collect(),
                 unread: v["read"] != true,
+                flagged: v["flagged"] == true,
                 preview: val(&v, "/preview"),
                 ..Default::default()
             });
@@ -1272,7 +1617,7 @@ impl Store {
         if !list.is_array() {
             return Err("Microsoft returned an incomplete calendar list.".into());
         }
-        let tx = self.db.transaction();
+        let tx = self.tx();
         let k = key(&["calendars", account, "list"]);
         if let Some(old) = tx.get_for_update(&k, true)? {
             if self.unpack(&old)? == *list {
@@ -1292,7 +1637,7 @@ impl Store {
     }
     /// Switches one calendar on or off in the calendar view.
     pub fn show_calendar(&self, account: &str, id: &str, shown: bool) -> Result<()> {
-        let tx = self.db.transaction();
+        let tx = self.tx();
         let k = key(&["calendars", account, "hidden"]);
         let mut hidden: BTreeSet<String> = match tx.get_for_update(&k, true)? {
             Some(data) => serde_json::from_slice(&data)?,
@@ -1482,7 +1827,7 @@ impl Store {
         Ok(())
     }
     pub fn mail_action(&self, account: &str, id: &str, action: Value) -> Result<()> {
-        let tx = self.db.transaction();
+        let tx = self.tx();
         let bytes = tx
             .get_for_update(Self::record_key(account, "Mail", id), true)?
             .ok_or("Message not found")?;
@@ -1497,7 +1842,7 @@ impl Store {
     /// Keeps the files downloaded for a message (and notes on any skipped),
     /// unless the message changed remote copy in the meantime.
     pub fn set_attachments(&self, account: &str, id: &str, remote: &str, files: Value, skipped: Value) -> Result<()> {
-        let tx = self.db.transaction();
+        let tx = self.tx();
         let bytes = tx
             .get_for_update(Self::record_key(account, "Mail", id), true)?
             .ok_or("This message is no longer available.")?;
@@ -1528,7 +1873,7 @@ impl Store {
             .map(str::to_owned)
             .unwrap_or_else(latest_id);
         let k = Self::record_key(account, kind, &id);
-        let tx = self.db.transaction();
+        let tx = self.tx();
         Self::mark_organizer_edit(&tx, account, kind)?;
         if let Some(data) = tx.get_for_update(&k, true)? {
             let old = self.unpack(&data)?;
@@ -1568,7 +1913,7 @@ impl Store {
         Ok(item)
     }
     pub fn remove(&self, account: &str, kind: &str, id: &str) -> Result<()> {
-        let tx = self.db.transaction();
+        let tx = self.tx();
         Self::mark_organizer_edit(&tx, account, kind)?;
         let k = Self::record_key(account, kind, id);
         let bytes = tx
@@ -1584,7 +1929,7 @@ impl Store {
     }
     #[cfg(test)]
     pub fn ingest(&self, account: &str, id: &str, msg: Value, rules: &[Value]) -> Result<()> {
-        let tx = self.db.transaction();
+        let tx = self.tx();
         let k = Self::record_key(account, "Mail", id);
         if tx.get_for_update(&k, true)?.is_some() {
             return Ok(());
@@ -1601,7 +1946,7 @@ impl Store {
     #[cfg(test)]
     pub fn ingest_many(&self, account: &str, messages: Vec<(String, Value)>) -> Result<()> {
         for chunk in messages.chunks(1000) {
-            let tx = self.db.transaction();
+            let tx = self.tx();
             for (id, msg) in chunk {
                 let mut msg = msg.clone();
                 msg["id"] = json!(id);
@@ -1615,7 +1960,7 @@ impl Store {
     /// and messages stored without their conversation.
     #[cfg(test)]
     pub fn forget_conversation_index(&self) -> Result<()> {
-        for family in ["thread", "conv", "members", "msgid", "topic"] {
+        for family in ["thread", "conv", "members", "msgid", "topic", "convstat", "refby"] {
             for row in self.rows(key(&[family])) {
                 self.db.delete(row?.0)?;
             }
@@ -1646,7 +1991,7 @@ impl Store {
                 continue;
             };
             let id = val(&self.unpack(&brief)?, "/id");
-            let tx = self.db.transaction();
+            let tx = self.tx();
             let Some(data) = tx.get_for_update(Self::record_key(account, "Mail", &id), true)?
             else {
                 continue;
@@ -1720,7 +2065,7 @@ impl Store {
         Ok(())
     }
     pub fn remove_remote(&self, account: &str, folder: &str, remote: &str) -> Result<()> {
-        let tx = self.db.transaction();
+        let tx = self.tx();
         let rk = key(&["remote", account, remote]);
         let Some(ptr) = tx.get_for_update(&rk, true)? else {
             return Ok(());
@@ -1737,7 +2082,8 @@ impl Store {
         {
             return Ok(());
         }
-        for k in self.listing(account, &id, &msg).0 {
+        self.unlist(&tx, account, &id, &msg)?;
+        for k in self.refby_keys(account, &id, &msg) {
             tx.delete(k)?;
         }
         tx.delete(mk)?;
@@ -1746,7 +2092,7 @@ impl Store {
         self.commit(tx)
     }
     pub fn ack(&self, account: &str, id: &str, k: &[u8], remote: &str) -> Result<()> {
-        let tx = self.db.transaction();
+        let tx = self.tx();
         let mk = Self::record_key(account, "Mail", id);
         let mut msg = self.unpack(
             &tx.get_for_update(&mk, true)?
@@ -1775,14 +2121,13 @@ impl Store {
         tx.delete(k)?;
         self.commit(tx)
     }
-    pub fn merge_remote(
-        &self,
-        account: &str,
-        remote: &str,
-        patch: &Value,
-        rules: &[Value],
-    ) -> Result<()> {
-        let tx = self.db.transaction();
+    /// Stores a message as the provider has it, unless it has local changes
+    /// still waiting for the server. A lock conflict is retried.
+    pub fn merge_remote(&self, account: &str, remote: &str, patch: &Value, rules: &[Value]) -> Result<()> {
+        self.retrying(|| self.merge_remote_once(account, remote, patch, rules))
+    }
+    fn merge_remote_once(&self, account: &str, remote: &str, patch: &Value, rules: &[Value]) -> Result<()> {
+        let tx = self.tx();
         let rk = key(&["remote", account, remote]);
         let id = tx
             .get_for_update(&rk, true)?
@@ -1794,7 +2139,16 @@ impl Store {
             .get_for_update(&mk, true)?
             .map(|b| self.unpack(&b))
             .transpose()?;
-        if old.is_some() && tx.get(key(&["dirty", account, &id]))?.is_some() {
+        let dirty = old.is_some() && tx.get(key(&["dirty", account, &id]))?.is_some();
+        if let Some(previous) = old.as_ref().filter(|_| dirty) {
+            // Its conversation never changes, so it is taken even now.
+            let conversation = &patch["conversationId"];
+            if conversation.as_str().is_some_and(|c| !c.is_empty()) && previous["conversationId"] != *conversation {
+                let mut msg = previous.clone();
+                msg["conversationId"] = conversation.clone();
+                self.write_mail(&tx, account, &id, Some(previous), &msg)?;
+                return self.commit(tx);
+            }
             return Ok(());
         }
         if let (Some(previous), Some(changes)) = (&old, patch.as_object()) {
@@ -1834,7 +2188,7 @@ impl Store {
                 continue;
             };
             let id = val(&self.unpack(&bytes)?, "/id");
-            let tx = self.db.transaction();
+            let tx = self.tx();
             let mk = Self::record_key(account, "Mail", &id);
             let Some(row) = tx.get_for_update(&mk, true)? else {
                 continue;
@@ -1848,7 +2202,8 @@ impl Store {
             {
                 continue;
             }
-            for k in self.listing(account, &id, &msg).0 {
+            self.unlist(&tx, account, &id, &msg)?;
+            for k in self.refby_keys(account, &id, &msg) {
                 tx.delete(k)?;
             }
             tx.delete(mk)?;
@@ -1865,7 +2220,7 @@ impl Store {
         result: &str,
         mut sent: Value,
     ) -> Result<()> {
-        let tx = self.db.transaction();
+        let tx = self.tx();
         let k = Self::record_key(account, "drafts", id);
         let Some(bytes) = tx.get_for_update(&k, true)? else {
             return Ok(());
@@ -1925,5 +2280,108 @@ mod outlook_html_tests {
         drop(store);
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(store.cursors(&outlook).unwrap(), json!({"inbox":"https://next"}));
+    }
+}
+
+#[cfg(test)]
+mod conversation_write_tests {
+    use super::*;
+
+    fn mail(own: &str, parent: &str, hour: u32) -> Value {
+        json!({"folder":"Inbox","subject":"Trip","isRead":false,"categories":[],"from":{"emailAddress":{"address":"a@x.test"}},
+            "body":{"content":"Hi"},"receivedDateTime":format!("2026-12-10T{hour:02}:00:00Z"),
+            "internetMessageId":own,"inReplyTo":parent,"references":parent})
+    }
+
+    #[test]
+    fn a_bulk_change_waits_out_a_held_lock_and_writers_lock_records_in_key_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for (id, own, parent, hour) in [("1", "<a@x>", "", 1), ("2", "<b@x>", "<a@x>", 2), ("3", "<c@x>", "<a@x>", 3)] {
+            store.ingest("acct", id, mail(own, parent, hour), &[]).unwrap();
+        }
+        let row = store.conversations("acct", "Inbox", 0, "", &|| false).unwrap()[0].clone();
+        let (held, release) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            // Another writer holds message 2 past the store's lock timeout.
+            scope.spawn(|| {
+                let tx = store.tx();
+                tx.get_for_update(Store::record_key("acct", "Mail", "2"), true).unwrap();
+                held.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(2600));
+                drop(tx);
+            });
+            release.recv().unwrap();
+            let action = json!({"type":"mark read"});
+            let covered = store.conversation_action("acct", "Inbox", &row.conversation, &row.members, &action).unwrap();
+            assert_eq!(covered, 3, "retried once the lock was free, not failed");
+        });
+        assert_eq!(store.conversation_counts("acct", "Inbox", &row.conversation).unwrap(), (3, 0));
+        // Two bulk writers taking the same records in opposite orders both finish.
+        let ids: Vec<String> = row.members.clone();
+        let reversed: Vec<String> = ids.iter().rev().cloned().collect();
+        std::thread::scope(|scope| {
+            for (n, list) in [ids, reversed].into_iter().enumerate() {
+                let store = &store;
+                let tag = row.conversation.clone();
+                scope.spawn(move || {
+                    for i in 0..40 {
+                        let kind = if (i + n) % 2 == 0 { "flag" } else { "unflag" };
+                        store.conversation_action("acct", "Inbox", &tag, &list, &json!({"type":kind})).unwrap();
+                    }
+                });
+            }
+        });
+        // Other errors are not retried.
+        assert!(!transient(&*Box::<dyn std::error::Error>::from("Cannot authenticate cached record")));
+    }
+
+    #[test]
+    fn the_index_migration_resumes_from_its_checkpoint_and_sets_aside_what_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for i in 0..9u32 {
+            let parent = if i == 0 { String::new() } else { "<m0@x>".to_owned() };
+            store.ingest("acct", &format!("{i}"), mail(&format!("<m{i}@x>"), &parent, i + 1), &[]).unwrap();
+        }
+        store.forget_conversation_index().unwrap();
+        // A record that cannot be read, among the others.
+        store.db.put(Store::record_key("acct", "Mail", "4"), b"not a record").unwrap();
+        // The first run stops after two batches of two, as if the app closed.
+        assert!(store.index_conversations_in(2, 2).unwrap());
+        assert!(!store.conversations_ready().unwrap());
+        assert!(store.db.get(key(&["settings", "conversation-index-at"])).unwrap().is_some(), "a checkpoint is kept");
+        let indexed = |id: &str| store.db.get(Store::record_key("acct", "Mail", id)).unwrap().and_then(|v| store.unpack(&v).ok());
+        assert!(indexed("0").unwrap()["conversation"].is_string() && indexed("3").unwrap()["conversation"].is_string());
+        assert!(indexed("5").unwrap()["conversation"].is_null(), "not reached yet");
+        // The next run resumes there; the bad record is set aside, the rest indexed.
+        assert!(store.index_conversations_in(2, usize::MAX).unwrap());
+        assert!(store.conversations_ready().unwrap());
+        let row = store.conversations("acct", "Inbox", 0, "", &|| false).unwrap();
+        assert_eq!(row.len(), 1);
+        assert_eq!(row[0].count, 8, "each readable message counted once");
+        assert!(store.db.get(key(&["reindex", "acct", "4"])).unwrap().is_some());
+        // Once readable again, the next start indexes it.
+        let tx = store.tx();
+        store.write_mail(&tx, "acct", "4", None, &mail("<m4@x>", "<m0@x>", 5)).unwrap();
+        tx.commit().unwrap();
+        store.forget_one("acct", "4");
+        assert!(store.index_conversations().unwrap());
+        assert!(store.db.get(key(&["reindex", "acct", "4"])).unwrap().is_none());
+        assert_eq!(store.conversations("acct", "Inbox", 0, "", &|| false).unwrap()[0].count, 9);
+    }
+
+    impl Store {
+        /// Takes one message out of the conversation index, as a record
+        /// written by Bareed 0.6.1 would be.
+        fn forget_one(&self, account: &str, id: &str) {
+            let k = Store::record_key(account, "Mail", id);
+            let mut msg = self.unpack(&self.db.get(&k).unwrap().unwrap()).unwrap();
+            let tx = self.tx();
+            self.unlist(&tx, account, id, &msg).unwrap();
+            msg.as_object_mut().unwrap().remove("conversation");
+            tx.put(&k, self.pack(&msg)).unwrap();
+            tx.commit().unwrap();
+        }
     }
 }

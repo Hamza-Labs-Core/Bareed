@@ -815,6 +815,48 @@ pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Resul
     Ok(())
 }
 
+/// Messages per page of the conversation backfill: only two short fields each.
+const BACKFILL_PAGE: &str = "500";
+/// Fetches the conversation ID of every message in the folders not yet
+/// `done`, for mail synced by Bareed 0.6.1 and earlier. It pages each
+/// folder's message list for IDs only, apart from the delta sync, so the
+/// sync checkpoints stay as they are and no message is downloaded again.
+/// Each page is stored as it arrives and each folder is noted once
+/// complete, so an interrupted backfill resumes with the next folder. A
+/// folder Microsoft refuses ends this round without failing the sync; the
+/// next sync tries it again.
+pub fn backfill_conversations(io: &mut Io, g: &Graph, folders: &[Value], done: &[Value]) -> Result<()> {
+    for folder in folders {
+        let fid = val(folder, "/id");
+        if fid.is_empty() || done.contains(&json!(fid)) {
+            continue;
+        }
+        let entry = format!("/me/mailFolders/{}/messages", quote(&fid));
+        let mut path = entry.clone();
+        loop {
+            let query: &[(&str, &str)] =
+                if path == entry { &[("$select", "id,conversationId"), ("$top", BACKFILL_PAGE)] } else { &[] };
+            let Ok(page) = g.req("GET", &path, query, None) else {
+                return Ok(());
+            };
+            let listed: Vec<Value> = Graph::items(&page)?
+                .iter()
+                .map(|m| json!({"id":m["id"],"conversationId":m["conversationId"]}))
+                .collect();
+            if !listed.is_empty() {
+                io.emit(&json!({"conversations":listed}))?;
+            }
+            match page["@odata.nextLink"].as_str() {
+                Some(next) if next.starts_with(&format!("{}/", g.base)) => path = next.to_owned(),
+                Some(_) => return Ok(()),
+                None => break,
+            }
+        }
+        io.emit(&json!({"backfilled":fid}))?;
+    }
+    io.emit(&json!({"backfillFinished":true}))
+}
+
 /// Moves an HTML message body into `html`, sanitized, and leaves plain text
 /// in `body`. A text body clears any older `html`, so the reading pane never
 /// shows a version that search and replies no longer have. A missing or

@@ -298,7 +298,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
     let mut t = Transport::open(
         s,
         &config,
-        json!({"op":"sync","cursors":s.cursors(account)?}),
+        json!({"op":"sync","cursors":s.cursors(account)?,"backfill":s.conversation_backfill(account)?}),
     )?;
     loop {
         let event = checked(t.read()?)?;
@@ -363,6 +363,12 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
             }
         } else if let Some(fid) = event["end"].as_str() {
             s.prune(account, fid, &seen)?;
+        } else if let Some(listed) = event["conversations"].as_array() {
+            s.set_conversation_ids(account, listed)?;
+        } else if let Some(fid) = event["backfilled"].as_str() {
+            s.backfilled_folder(account, fid)?;
+        } else if event["backfillFinished"] == true {
+            s.backfill_finished(account)?;
         }
     }
     queue_result?;
@@ -670,10 +676,21 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             return Ok(json!({"message":format!("Saved {}.", path.display())}));
         }
         "mail" => s.mail_action(account, &id, b.clone())?,
-        // One change to every message of a conversation in one folder.
+        // One change to the messages of a conversation the user saw in one folder.
         "conversation" => {
-            let covered =
-                s.conversation_action(account, &required(b, "/folder")?, &required(b, "/conversation")?, &b["action"])?;
+            let ids: Vec<String> = b["messages"]
+                .as_array()
+                .ok_or("Missing the conversation's messages")?
+                .iter()
+                .filter_map(|m| m.as_str().map(str::to_owned))
+                .collect();
+            let covered = s.conversation_action(
+                account,
+                &required(b, "/folder")?,
+                &required(b, "/conversation")?,
+                &ids,
+                &b["action"],
+            )?;
             return Ok(json!({"messages":covered}));
         }
         "run" => return Ok(json!({"matched":s.run_rules(account,&required(b,"/folder")?)?})),
