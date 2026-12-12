@@ -133,6 +133,10 @@ export component Desktop inherits Window {
     callback change-field(int,string); callback submit(string); callback search-now(string);
     callback chrome(string); callback theme(string);
     callback action-finished(string,string);
+    // Shown across the mail view while the mailbox's automatic replies are on.
+    in property <string> auto-reply-note;
+    // "Signature" or "Automatic replies" for the account at an index (Settings page).
+    callback account-setting(string, int);
     property <[string]> pages: ["Mail","Calendar","People","Tasks","Rules","Accounts"];
     property <[image]> folder-icons: [@image-url("icons/inbox.svg"), @image-url("icons/starred.svg"), @image-url("icons/sent.svg"), @image-url("icons/drafts.svg"), @image-url("icons/archive.svg"), @image-url("icons/trash.svg")];
     property <[image]> icons: [@image-url("icons/mail.svg"),@image-url("icons/calendar.svg"),@image-url("icons/people.svg"),@image-url("icons/tasks.svg"),@image-url("icons/rules.svg"),@image-url("icons/accounts.svg")];
@@ -165,6 +169,15 @@ export component Desktop inherits Window {
             }
         }
         Rectangle { height: 1px;background: Colors.edge; }
+        if root.auto-reply-note != "" && root.mode == "Mail": Rectangle { height: 36px; background: Colors.chip;
+            accessible-role: text; accessible-label: root.auto-reply-note;
+            HorizontalLayout { padding-left: 16px; padding-right: 8px; spacing: 8px;
+                Image { width: 16px; height: 16px; y: 10px; source: @image-url("icons/mail.svg"); colorize: Colors.chip-ink; }
+                Label { text: root.auto-reply-note; color: Colors.chip-ink; font-weight: 600; horizontal-stretch: 1; }
+                Action { text: "Edit"; hint: "Edit automatic replies"; height: 28px; y: 4px; trigger => { root.cmd("Automatic replies"); } }
+                Action { text: "Turn off"; hint: "Turn off automatic replies"; height: 28px; y: 4px; trigger => { root.cmd("Turn off automatic replies"); } }
+            }
+        }
         HorizontalLayout {
             Rectangle { width: 52px;background: Colors.rail;
                 VerticalLayout { padding: 8px; padding-top: 12px; spacing: 8px;
@@ -419,6 +432,8 @@ export component Desktop inherits Window {
                                 Rectangle { width:26px; height:26px; border-radius:13px; background:Colors.chip; y:4px;
                                     Image { width:15px; height:15px; source:@image-url("icons/accounts.svg"); colorize:Colors.chip-ink; } }
                                 Label { text:name; horizontal-stretch:1; }
+                                Action { text:"Signature"; hint:"Signature for " + name; height:30px; trigger=>{root.account-setting("Signature", i);} }
+                                Action { text:"Automatic replies"; hint:"Automatic replies for " + name; height:30px; trigger=>{root.account-setting("Automatic replies", i);} }
                             }
                             HorizontalLayout { alignment:start; spacing:6px;
                                 Action { text:"Add account"; primary:true; trigger=>{root.cmd("Add account");} }

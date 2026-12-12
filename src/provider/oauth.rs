@@ -15,6 +15,11 @@ use std::{
 pub const AUTHORITY: &str = "https://login.microsoftonline.com/common/oauth2/v2.0";
 pub const SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send \
 Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite";
+/// What a new sign-in asks for: everything above, plus managing automatic
+/// replies. Everyday jobs keep asking for `SCOPES` only, so mailboxes signed
+/// in before Bareed managed automatic replies keep working unchanged.
+pub const SIGN_IN_SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send \
+Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite MailboxSettings.ReadWrite";
 /// How long Bareed waits for the person to finish signing in.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(180);
 const EXPIRED: &str = "Microsoft sign-in expired. Reconnect this account.";
@@ -174,7 +179,7 @@ pub fn sign_in(config: &Value, env: &Env) -> Result<Value> {
         env.authority,
         enc(&client),
         enc(&redirect),
-        enc(SCOPES),
+        enc(SIGN_IN_SCOPES),
         enc(&state),
         enc(&challenge)
     );
@@ -192,7 +197,7 @@ pub fn sign_in(config: &Value, env: &Env) -> Result<Value> {
             ("code", &code),
             ("redirect_uri", &redirect),
             ("code_verifier", &verifier),
-            ("scope", SCOPES),
+            ("scope", SIGN_IN_SCOPES),
             ("client_info", "1"),
         ],
     )?;
@@ -249,6 +254,27 @@ pub fn access(config: &Value, env: &Env) -> Result<(String, Option<Value>)> {
     )?;
     let fresh = credentials(&token, Some(refresh))?;
     Ok((val(&fresh, "/accessToken"), Some(fresh)))
+}
+
+/// A fresh access token that may also manage mailbox settings (automatic
+/// replies), with the new credentials to store. Always refreshed: a cached
+/// token may predate the permission. A mailbox signed in before Bareed asked
+/// for that permission is told to reconnect; its other work is unaffected.
+pub fn settings_access(config: &Value, env: &Env) -> Result<(String, Value)> {
+    let refresh = config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
+    let client = client_id(config)?;
+    let token = token_request(
+        env,
+        &[
+            ("client_id", &client),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("scope", SIGN_IN_SCOPES),
+        ],
+    )
+    .map_err(|e| if e.to_string() == EXPIRED { crate::autoreply::NEEDS_CONSENT.into() } else { e })?;
+    let fresh = credentials(&token, Some(refresh))?;
+    Ok((val(&fresh, "/accessToken"), fresh))
 }
 
 #[cfg(test)]

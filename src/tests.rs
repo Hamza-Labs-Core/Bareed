@@ -2168,6 +2168,225 @@ fn reminders_due_together_each_get_a_banner_dismissed_on_its_own() {
     assert_eq!(list.row_count(), 0);
 }
 
+#[test]
+fn outlook_automatic_replies_read_and_set_exact_requests_and_failures_change_nothing() {
+    let settings = std::sync::Arc::new(std::sync::Mutex::new(json!({
+        "timeZone":"W. Europe Standard Time",
+        "automaticRepliesSetting":{"status":"disabled","externalAudience":"all",
+            "scheduledStartDateTime":{"dateTime":"2026-12-12T09:00:00.0000000","timeZone":"UTC"},
+            "scheduledEndDateTime":{"dateTime":"2026-12-13T09:00:00.0000000","timeZone":"UTC"},
+            "internalReplyMessage":"<html><body><p>I'm <b>away</b>.</p></body></html>","externalReplyMessage":""}})));
+    let fail = std::sync::Arc::new(std::sync::Mutex::new(false));
+    let (s2, f2) = (settings.clone(), fail.clone());
+    let (url, log) = graph_fixture(move |method, path, _query, body, _base| match (method, path) {
+        ("POST", "/token") => (200, json!({"access_token":"settings-token","refresh_token":"r2","expires_in":3600})),
+        ("GET", "/v1.0/me/mailboxSettings") => (200, s2.lock().unwrap().clone()),
+        ("PATCH", "/v1.0/me/mailboxSettings") if *f2.lock().unwrap() => graph_error(403, "ErrorAccessDenied"),
+        ("PATCH", "/v1.0/me/mailboxSettings") => {
+            let mut now = s2.lock().unwrap();
+            for (k, v) in body["automaticRepliesSetting"].as_object().unwrap() {
+                now["automaticRepliesSetting"][k] = v.clone();
+            }
+            (200, now.clone())
+        }
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    let banner = |s: &Store| {
+        let acc = s.accounts().unwrap().into_iter().find(|a| a.id == id).unwrap();
+        crate::autoreply::banner(&acc.email, &acc.auto_replies, chrono::DateTime::parse_from_rfc3339("2026-12-21T12:00:00Z").unwrap().to_utc())
+    };
+
+    // Read: one GET of the mailbox settings, with a token that may manage them.
+    let read = jobs::execute(&s, &id, json!({"op":"auto-replies-read"})).unwrap();
+    let setting = &read["autoReplies"];
+    assert_eq!(setting["status"], "disabled");
+    assert_eq!(setting["internalReplyMessage"], "I'm away.");
+    assert_eq!(setting["mailboxTimeZone"], "W. Europe Standard Time");
+    let requests = log.lock().unwrap().clone();
+    assert_eq!(requests.iter().map(|r| (r.method.as_str(), r.path.as_str())).collect::<Vec<_>>(),
+        [("POST", "/token"), ("GET", "/v1.0/me/mailboxSettings")]);
+    assert!(requests[0].body.contains("grant_type=refresh_token") && requests[0].body.contains("MailboxSettings.ReadWrite"), "{}", requests[0].body);
+    assert!(requests[1].headers.contains("Bearer settings-token"));
+    assert_eq!(s.config(&id).unwrap()["oauth"]["refreshToken"], "r2", "the rotated sign-in is kept");
+    assert_eq!(s.auto_replies(&id).unwrap(), *setting);
+    assert_eq!(banner(&s), "");
+
+    // Schedule in a named time zone: the times go to Microsoft as written, in that zone.
+    log.lock().unwrap().clear();
+    let change = json!({"status":"scheduled","externalAudience":"contactsOnly",
+        "scheduledStartDateTime":{"dateTime":"2026-12-20T08:00:00","timeZone":"Pacific Standard Time"},
+        "scheduledEndDateTime":{"dateTime":"2026-12-27T17:00:00","timeZone":"Pacific Standard Time"},
+        "internalReplyMessage":"Away until Dec 28.\nAsk Ann <ann@x.test> & Bo."});
+    let saved = jobs::execute(&s, &id, json!({"op":"auto-replies","body":change})).unwrap();
+    assert_eq!(
+        mailbox_writes(&log),
+        [("PATCH".to_owned(), "/v1.0/me/mailboxSettings".to_owned(), json!({"automaticRepliesSetting":{
+            "status":"scheduled","externalAudience":"contactsOnly",
+            "scheduledStartDateTime":{"dateTime":"2026-12-20T08:00:00","timeZone":"Pacific Standard Time"},
+            "scheduledEndDateTime":{"dateTime":"2026-12-27T17:00:00","timeZone":"Pacific Standard Time"},
+            "internalReplyMessage":"<html><body>Away until Dec 28.<br>Ask Ann &lt;ann@x.test&gt; &amp; Bo.</body></html>"}}))]
+    );
+    assert_eq!(saved["autoReplies"]["status"], "scheduled");
+    assert_eq!(saved["autoReplies"]["internalReplyMessage"], "Away until Dec 28.\nAsk Ann <ann@x.test> & Bo.");
+    assert_eq!(saved["autoReplies"]["scheduledEndDateTime"]["timeZone"], "Pacific Standard Time");
+    // 08:00 Pacific on Dec 20 was 16:00 UTC: on at noon UTC on Dec 21.
+    assert_eq!(banner(&s), "Automatic replies are on for me@outlook.com until Dec 27, 2026 17:00 (Pacific Standard Time).");
+
+    // A refused change surfaces and leaves the local copy (and the banner) as they were.
+    *fail.lock().unwrap() = true;
+    let before = s.auto_replies(&id).unwrap();
+    let err = jobs::execute(&s, &id, json!({"op":"auto-replies","body":{"status":"disabled"}})).unwrap_err();
+    assert!(err.to_string().contains("HTTP 403"), "{err}");
+    assert_eq!(s.auto_replies(&id).unwrap(), before);
+    // A change Bareed can't express is refused before anything is sent.
+    log.lock().unwrap().clear();
+    assert!(jobs::execute(&s, &id, json!({"op":"auto-replies","body":{"status":"scheduled"}})).is_err());
+    assert!(mailbox_writes(&log).is_empty());
+    assert_eq!(s.auto_replies(&id).unwrap(), before);
+
+    // Turning them off sends the status alone and keeps the messages on the server.
+    *fail.lock().unwrap() = false;
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, json!({"op":"auto-replies","body":{"status":"disabled"}})).unwrap();
+    assert_eq!(mailbox_writes(&log), [("PATCH".to_owned(), "/v1.0/me/mailboxSettings".to_owned(), json!({"automaticRepliesSetting":{"status":"disabled"}}))]);
+    assert_eq!(s.auto_replies(&id).unwrap()["internalReplyMessage"], "Away until Dec 28.\nAsk Ann <ann@x.test> & Bo.");
+    assert_eq!(banner(&s), "");
+}
+
+#[test]
+fn a_background_automatic_replies_read_overtaken_by_a_save_never_brings_back_the_old_setting() {
+    use std::sync::{mpsc, Arc, Mutex};
+    let settings = Arc::new(Mutex::new(json!({"timeZone":"UTC","automaticRepliesSetting":{"status":"disabled","externalAudience":"none",
+        "internalReplyMessage":"Away.","externalReplyMessage":"Away."}})));
+    // The first GET answers what Microsoft had when it arrived, but only
+    // once the test lets it: by then the user's save has finished.
+    let (arrived_tx, arrived) = mpsc::channel::<()>();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some((arrived_tx, release_rx))));
+    let s2 = settings.clone();
+    let (url, _log) = graph_fixture(move |method, path, _query, body, _base| match (method, path) {
+        ("POST", "/token") => (200, json!({"access_token":"t","refresh_token":"r2","expires_in":3600})),
+        ("GET", "/v1.0/me/mailboxSettings") => {
+            let snapshot = s2.lock().unwrap().clone();
+            if let Some((arrived, release)) = gate.lock().unwrap().take() {
+                arrived.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            (200, snapshot)
+        }
+        ("PATCH", "/v1.0/me/mailboxSettings") => {
+            let mut now = s2.lock().unwrap();
+            for (k, v) in body["automaticRepliesSetting"].as_object().unwrap() {
+                now["automaticRepliesSetting"][k] = v.clone();
+            }
+            (200, now.clone())
+        }
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let id = outlook_account(&s, &url);
+    let (s3, id3) = (s.clone(), id.clone());
+    let background = std::thread::spawn(move || jobs::execute(&s3, &id3, json!({"op":"auto-replies-read"})).unwrap());
+    arrived.recv().unwrap();
+
+    // The user turns replies on while the read is still out.
+    let saved = jobs::execute(&s, &id, json!({"op":"auto-replies","body":{"status":"alwaysEnabled"}})).unwrap();
+    assert_eq!(saved["autoReplies"]["status"], "alwaysEnabled");
+    assert_eq!(saved["stale"], false);
+    release.send(()).unwrap();
+    let read = background.join().unwrap();
+
+    // The read came back with the old setting: not stored, and marked so the
+    // window drops it whatever order the answers arrive in.
+    assert_eq!(read["autoReplies"]["status"], "disabled");
+    assert_eq!(read["stale"], true);
+    assert!(read["version"].as_u64() >= saved["version"].as_u64());
+    assert_eq!(s.auto_replies(&id).unwrap()["status"], "alwaysEnabled");
+    // A read started after the save stores what Microsoft has now.
+    let fresh = jobs::execute(&s, &id, json!({"op":"auto-replies-read"})).unwrap();
+    assert_eq!((fresh["stale"].clone(), fresh["autoReplies"]["status"].clone()), (json!(false), json!("alwaysEnabled")));
+    assert_eq!(fresh["version"], saved["version"]);
+}
+
+#[test]
+fn automatic_replies_need_consent_or_a_microsoft_account_and_failures_change_nothing() {
+    let (url, log) = graph_fixture(|method, path, _query, _body, _base| match (method, path) {
+        // A mailbox signed in before Bareed asked to manage mailbox settings.
+        ("POST", "/token") => (400, json!({"error":"invalid_grant","error_description":"AADSTS65001: consent required"})),
+        _ => (200, json!({"automaticRepliesSetting":{"status":"alwaysEnabled"}})),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    for request in [json!({"op":"auto-replies-read"}), json!({"op":"auto-replies","body":{"status":"alwaysEnabled"}})] {
+        let err = jobs::execute(&s, &id, request).unwrap_err();
+        assert_eq!(err.to_string(), crate::autoreply::NEEDS_CONSENT);
+    }
+    assert!(!log.lock().unwrap().iter().any(|r| r.path.contains("mailboxSettings")), "nothing reached the mailbox");
+    assert_eq!(s.auto_replies(&id).unwrap(), Value::Null);
+    assert_eq!(s.config(&id).unwrap()["oauth"]["refreshToken"], "r1", "the existing sign-in is untouched");
+
+    let imap = s.connect_account(json!({"email":"me@example.test","provider":"imap","imapHost":"127.0.0.1","smtpHost":"127.0.0.1",
+        "imapPort":1,"smtpPort":1,"imapTls":"TLS","smtpTls":"TLS","username":"me","password":"x","folders":[]})).unwrap();
+    let err = jobs::execute(&s, &imap, json!({"op":"auto-replies-read"})).unwrap_err();
+    assert_eq!(err.to_string(), crate::autoreply::NOT_AVAILABLE);
+    assert_eq!(s.auto_replies(&imap).unwrap(), Value::Null);
+}
+
+#[test]
+fn signatures_are_kept_encrypted_per_account_and_go_with_the_account() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let account = |email: &str| {
+        s.connect_account(json!({"email":email,"provider":"imap","imapHost":"127.0.0.1","smtpHost":"127.0.0.1",
+            "imapPort":1,"smtpPort":1,"imapTls":"TLS","smtpTls":"TLS","username":email,"password":"x","folders":[]})).unwrap()
+    };
+    let (work, home) = (account("work@x.test"), account("home@x.test"));
+    let saved = jobs::execute(&s, &work, json!({"op":"signature","body":{"text":"Sam Lee\r\nContoso Ltd\r\n\r\n","newMessages":true,"replies":false}})).unwrap();
+    assert_eq!(saved["signature"], json!({"text":"Sam Lee\nContoso Ltd","newMessages":true,"replies":false}));
+    jobs::execute(&s, &home, json!({"op":"signature","body":{"text":"Sam","newMessages":false,"replies":true}})).unwrap();
+    let signature = |id: &str| s.accounts().unwrap().into_iter().find(|a| a.id == id).unwrap().signature;
+    assert_eq!(signature(&work).text, "Sam Lee\nContoso Ltd");
+    assert!(signature(&work).new_messages && !signature(&work).replies);
+    assert_eq!(signature(&home).text, "Sam");
+    // Encrypted at rest: the text is nowhere in the database files.
+    drop(s);
+    for entry in walk(tmp.path()) {
+        let bytes = std::fs::read(&entry).unwrap();
+        assert!(!bytes.windows(b"Contoso Ltd".len()).any(|w| w == b"Contoso Ltd"), "{}", entry.display());
+    }
+    let s = Store::open(tmp.path()).unwrap();
+    assert_eq!(s.signature(&work).unwrap().text, "Sam Lee\nContoso Ltd", "kept across a restart");
+    // A reconnect keeps the signature; removing the account deletes it.
+    s.connect_account(json!({"email":"work@x.test","provider":"imap","imapHost":"127.0.0.1","smtpHost":"127.0.0.1",
+        "imapPort":1,"smtpPort":1,"imapTls":"TLS","smtpTls":"TLS","username":"work@x.test","password":"y","folders":[]})).unwrap();
+    assert_eq!(s.signature(&work).unwrap().text, "Sam Lee\nContoso Ltd");
+    jobs::execute(&s, &work, json!({"op":"remove-account"})).unwrap();
+    assert_eq!(s.signature(&work).unwrap(), Default::default());
+    assert!(s.set_signature(&work, &Default::default()).is_err(), "a removed account gets no settings back");
+    assert_eq!(s.signature(&home).unwrap().text, "Sam");
+}
+
+/// Every file under `dir`.
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = vec![];
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() { out.extend(walk(&path)) } else { out.push(path) }
+    }
+    out
+}
+
+/// Writes to Microsoft Graph itself, leaving out sign-in token requests.
+fn mailbox_writes(log: &Log) -> Vec<(String, String, Value)> {
+    writes(log).into_iter().filter(|w| w.1 != "/token").collect()
+}
+
+
 // ---- Show as conversations ----
 
 /// A downloaded IMAP message as `mime::read` stores it.

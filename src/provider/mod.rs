@@ -147,6 +147,14 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             if op == "connect" {
                 config = oauth::sign_in(&config, env)?;
             }
+            // Automatic replies need a token that may manage mailbox settings.
+            if matches!(op.as_str(), "auto-replies" | "set-auto-replies") {
+                let (token, fresh) = oauth::settings_access(&config, env)?;
+                io.emit(&json!({"credentials":{"oauth":fresh}}))?;
+                let g = graph::Graph::new(&token, env);
+                let setting = if op == "auto-replies" { g.auto_replies()? } else { g.set_auto_replies(&data["setting"])? };
+                return io.emit(&json!({"autoReplies":setting}));
+            }
             let (token, fresh) = oauth::access(&config, env)?;
             if let Some(fresh) = fresh {
                 if op == "connect" {
@@ -204,6 +212,9 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             }
             if op == "rsvp" || op == "meeting" {
                 return Err("Answering meeting invitations needs a Microsoft account.".into());
+            }
+            if matches!(op.as_str(), "auto-replies" | "set-auto-replies") {
+                return Err(crate::autoreply::NOT_AVAILABLE.into());
             }
             if matches!(op.as_str(), "list-organizer" | "organizer") {
                 return Err("Calendar, contacts and tasks sync with Microsoft accounts only.".into());

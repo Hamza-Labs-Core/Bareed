@@ -138,12 +138,17 @@ pub struct Entry {
     /// it was listed, newest first. Its actions cover these and no others.
     pub members: Vec<String>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Account {
     pub id: String,
     pub email: String,
     pub provider: String,
     pub folders: Vec<(String, String, String)>,
+    /// The signature new messages, replies and forwards start with.
+    pub signature: crate::signature::Signature,
+    /// The automatic replies setting last read from or saved to Microsoft
+    /// (see `autoreply`); null when never read.
+    pub auto_replies: Value,
 }
 pub fn val(v: &Value, path: &str) -> String {
     v.pointer(path)
@@ -237,6 +242,9 @@ pub struct Store {
     /// Index entries conversation merges have moved, for tests that bound it.
     #[cfg(test)]
     pub moved: AtomicU64,
+    /// Per account, bumped when a change to automatic replies starts and
+    /// when it is stored; see `store_auto_replies`.
+    auto_reply_versions: Mutex<std::collections::HashMap<String, u64>>,
 }
 type Tx<'a> = Transaction<'a, TransactionDB>;
 // Length-prefixed components keep arbitrary provider IDs and folder names distinct.
@@ -322,6 +330,7 @@ impl Store {
             search_key,
             #[cfg(test)]
             moved: AtomicU64::new(0),
+            auto_reply_versions: Default::default(),
         };
         // Retire only the built-in account. Keep any user-created drafts and
         // organizer records in the encrypted profile, outside the account list.
@@ -653,8 +662,11 @@ impl Store {
         let mut out = vec![];
         for row in self.rows(key(&["account"])) {
             let v = self.unpack(&row?.1)?;
+            let id = val(&v, "/id");
             out.push(Account {
-                id: val(&v, "/id"),
+                signature: self.signature(&id)?,
+                auto_replies: self.auto_replies(&id)?,
+                id,
                 email: val(&v, "/email"),
                 provider: val(&v, "/provider"),
                 folders: v["folders"]
@@ -745,9 +757,9 @@ impl Store {
         let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
         tx.delete(&k)?;
         for family in [
-            "brief", "calendars", "conv", "cursor", "dirty", "label", "list", "members", "msgid", "organizer-version",
-            "pending", "record", "reminded", "remote", "search", "sequence", "thread", "topic",
-            "backfill", "convstat", "refby", "reindex", "alias",
+            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "cursor", "dirty", "label", "list",
+            "members", "msgid", "organizer-version", "pending", "record", "refby", "reindex", "reminded", "remote", "search",
+            "sequence", "signature", "thread", "topic",
         ] {
             for row in self.rows(key(&[family, account])) {
                 tx.delete(row?.0)?;
@@ -1854,6 +1866,64 @@ impl Store {
             }
         }
         Ok(out)
+    }
+    /// An account's signature, kept encrypted like its other settings.
+    pub fn signature(&self, account: &str) -> Result<crate::signature::Signature> {
+        match self.db.get(key(&["signature", account]))? {
+            Some(raw) => Ok(serde_json::from_value(self.unpack(&raw)?)?),
+            None => Ok(Default::default()),
+        }
+    }
+    pub fn set_signature(&self, account: &str, signature: &crate::signature::Signature) -> Result<()> {
+        self.put_account_setting("signature", account, &serde_json::to_value(signature)?)
+    }
+    /// The automatic replies setting last read from or saved to Microsoft.
+    pub fn auto_replies(&self, account: &str) -> Result<Value> {
+        match self.db.get(key(&["auto-replies", account]))? {
+            Some(raw) => self.unpack(&raw),
+            None => Ok(Value::Null),
+        }
+    }
+    pub fn set_auto_replies(&self, account: &str, setting: &Value) -> Result<()> {
+        self.put_account_setting("auto-replies", account, setting)
+    }
+    /// The automatic replies version of `account` now: a read started at
+    /// this version may store what it read only while it is still current.
+    pub fn auto_reply_version(&self, account: &str) -> u64 {
+        self.auto_reply_versions.lock().unwrap().get(account).copied().unwrap_or(0)
+    }
+    /// A change to `account`'s automatic replies is about to be sent: reads
+    /// already under way can no longer be trusted.
+    pub fn begin_auto_reply_change(&self, account: &str) -> u64 {
+        let mut versions = self.auto_reply_versions.lock().unwrap();
+        let v = versions.entry(account.to_owned()).or_insert(0);
+        *v += 1;
+        *v
+    }
+    /// Stores a setting Microsoft returned. `read_at` is the version a read
+    /// started at (None for a change the user made, which always stores and
+    /// makes a new version). Returns whether it was stored and the version
+    /// it stands at; a read overtaken by a change is not stored.
+    pub fn store_auto_replies(&self, account: &str, setting: &Value, read_at: Option<u64>) -> Result<(bool, u64)> {
+        let mut versions = self.auto_reply_versions.lock().unwrap();
+        let v = versions.entry(account.to_owned()).or_insert(0);
+        if read_at.is_some_and(|seen| seen != *v) {
+            return Ok((false, *v));
+        }
+        self.set_auto_replies(account, setting)?;
+        if read_at.is_none() {
+            *v += 1;
+        }
+        Ok((true, *v))
+    }
+    /// Writes one encrypted per-account setting, only while the account exists.
+    fn put_account_setting(&self, family: &str, account: &str, v: &Value) -> Result<()> {
+        let tx = self.db.transaction();
+        if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+            return Err("Account not found".into());
+        }
+        tx.put(key(&[family, account]), self.pack(v))?;
+        self.commit(tx)
     }
     pub fn theme(&self) -> Result<String> {
         Ok(self
