@@ -396,11 +396,19 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
         return Err("This message has no attachments to download.".into());
     }
     let remote = required(&message, "/remote")?;
-    let found = call(s, &config, json!({"op":"attachments","remote":remote}))?;
-    let files = found["attachments"].as_array().ok_or("Microsoft returned an incomplete attachment list.")?;
-    let skipped = found["skipped"].as_array().cloned().unwrap_or_default();
-    s.set_attachments(account, id, &remote, &json!(files), &json!(skipped))?;
-    let mut note = match files.len() {
+    let mut found = call(s, &config, json!({"op":"attachments","remote":remote}))?;
+    // Taken out of the answer, not copied: the files may total 100 MB.
+    let Some(Value::Array(mut files)) = found.get_mut("attachments").map(Value::take) else {
+        return Err("Microsoft returned an incomplete attachment list.".into());
+    };
+    crate::attachments::ensure_ids(&mut files);
+    let count = files.len();
+    let skipped = match found.get_mut("skipped").map(Value::take) {
+        Some(Value::Array(s)) => s,
+        _ => vec![],
+    };
+    s.set_attachments(account, id, &remote, Value::Array(files), json!(skipped))?;
+    let mut note = match count {
         1 => "Downloaded 1 attachment.".to_owned(),
         n => format!("Downloaded {n} attachments."),
     };
@@ -518,13 +526,15 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                 return Err("Only messages have attachments.".into());
             }
             let record = s.record(account, &kind, &id)?;
-            let index = req["index"].as_u64().ok_or("Select an attachment.")? as usize;
-            let file = record["attachments"]
-                .as_array()
-                .and_then(|f| f.get(index))
-                .ok_or("This attachment isn't on this computer. Download the attachments first.")?;
+            // By id: the file the reading pane listed, never whatever is in its place now.
+            let file_id = required(&req, "/file").map_err(|_| "Select an attachment.")?;
+            let file = crate::attachments::find(&record["attachments"], &file_id).ok_or(if record["attachments"].is_array() {
+                "This attachment is no longer in the message. Select the message again."
+            } else {
+                "This attachment isn't on this computer. Download the attachments first."
+            })?;
             if op == "open-attachment" {
-                let path = crate::attachments::open(file)?;
+                let path = crate::attachments::open(file, &s.root)?;
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 return Ok(json!({"message":format!("Opened {name}.")}));
             }
@@ -674,9 +684,10 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             }
             if let Some(plan) = plan {
                 let plan = plan.as_array().ok_or("Malformed attachment list.")?;
-                draft["attachments"] = json!(crate::attachments::resolve(plan, &base)?);
-            } else if let Some(files) = draft["attachments"].as_array() {
+                draft["attachments"] = json!(crate::attachments::resolve(plan, base)?);
+            } else if let Some(files) = draft.get_mut("attachments").and_then(Value::as_array_mut) {
                 crate::attachments::check_send_size(files)?;
+                crate::attachments::ensure_ids(files);
             }
             for field in ["moreText", "textPart", "attachmentsCached", "attachmentList"] {
                 draft.as_object_mut().unwrap().remove(field);

@@ -130,6 +130,9 @@ struct Work {
     view: u64,
     form: u64,
     request: Value,
+    /// Files picked for the message being saved or sent: held until the job
+    /// is done with them, even if the form closes first.
+    _files: Vec<Arc<attachments::Picked>>,
 }
 #[derive(Clone)]
 struct WorkQueues {
@@ -148,10 +151,11 @@ impl WorkQueues {
             .is_ok()
     }
 }
-fn dispatch(sender: &WorkQueues, w: &Workspace, ui: &Desktop, req: Result<Option<Value>>) {
+fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Option<Value>>) {
     match req {
         Ok(Some(request)) => {
             let form = w.form_version;
+            let writes = matches!(request["op"].as_str(), Some("send" | "draft"));
             let work = Work {
                 // A request may name another mailbox (Accounts page actions).
                 account: request["account"]
@@ -160,11 +164,15 @@ fn dispatch(sender: &WorkQueues, w: &Workspace, ui: &Desktop, req: Result<Option
                     .unwrap_or_else(|| w.current().id.clone()),
                 view: w.view_version,
                 form,
+                _files: if writes { w.held_files() } else { vec![] },
                 request,
             };
             if !sender.submit(work, w.current().provider != "local") {
                 ui.set_status("Background workers are busy. Try again shortly.".into());
             } else {
+                if writes {
+                    w.writes_pending += 1;
+                }
                 if !ui.get_form().is_empty() {
                     ui.set_busy(true);
                 }
@@ -192,16 +200,27 @@ fn workers(
             let op = store::val(&work.request, "/op");
             let result =
                 jobs::execute(&store, &work.account, work.request).map_err(|e| e.to_string());
+            // The job is done with the picked files.
+            drop(work._files);
+            let (account, view, form) = (work.account, work.view, work.form);
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 with_state(|w| {
-                    if op == "sync" {
-                        if let Ok(v) = &result {
-                            announce(&ui, w, &work.account, &v["newMail"]);
+                    if matches!(op.as_str(), "send" | "draft") {
+                        w.writes_pending = w.writes_pending.saturating_sub(1);
+                        // The form was cancelled while this save ran: show what was
+                        // stored, so the next Edit starts from it.
+                        if w.form_version != form && ui.get_form().is_empty() && w.current().id == account {
+                            let _ = w.refresh(&ui);
                         }
                     }
-                    if work.view == u64::MAX {
+                    if op == "sync" {
+                        if let Ok(v) = &result {
+                            announce(&ui, w, &account, &v["newMail"]);
+                        }
+                    }
+                    if view == u64::MAX {
                         if let Err(message) = result {
-                            if w.current().id == work.account && ui.get_form().is_empty() {
+                            if w.current().id == account && ui.get_form().is_empty() {
                                 ui.set_status(message.into());
                             }
                         }
@@ -209,9 +228,9 @@ fn workers(
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
                     let other_account = op == "remove-account";
-                    if (w.current().id != work.account && !other_account)
-                        || w.view_version != work.view
-                        || w.form_version != work.form
+                    if (w.current().id != account && !other_account)
+                        || w.view_version != view
+                        || w.form_version != form
                     {
                         return;
                     }
@@ -474,6 +493,8 @@ fn start() -> Result<()> {
                     return;
                 }
                 let Some(name) = w.attachment_name(i) else { return };
+                // The job names the file by id now, so the dialog saves this file.
+                let Some(mut job) = w.attachment_job(i, Some(String::new())) else { return };
                 // The dialog is started here, on the UI thread (macOS needs that),
                 // and awaited on another thread so the window keeps responding.
                 let dialog = rfd::AsyncFileDialog::new()
@@ -494,8 +515,8 @@ fn start() -> Result<()> {
                                 ui.set_status("The message changed before the file was saved. Try again.".into());
                                 return;
                             }
-                            let job = w.attachment_job(i, Some(path)).ok_or("Select an attachment.");
-                            dispatch(&send, w, &ui, job.map(Some).map_err(Into::into));
+                            job["path"] = path.into();
+                            dispatch(&send, w, &ui, Ok(Some(job)));
                         })
                     });
                 });
@@ -656,6 +677,7 @@ fn start() -> Result<()> {
                                     view: u64::MAX,
                                     form: u64::MAX,
                                     request: json!({"op":"sync"}),
+                                    _files: vec![],
                                 },
                                 true,
                             ) {

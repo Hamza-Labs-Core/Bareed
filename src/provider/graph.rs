@@ -8,8 +8,10 @@ pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.
 const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,replyTo,body,receivedDateTime,\
 isRead,flag,categories,importance,hasAttachments,internetMessageId";
-/// Files up to this size travel inside one Graph request; larger messages
-/// use upload sessions (Graph refuses request bodies over about 4 MB).
+/// A message whose request, files in base64 included, stays under this
+/// travels in one Graph request (Graph refuses bodies over about 4 MB);
+/// larger ones go through a draft. Files of this size or more go up in
+/// upload sessions, as Graph requires.
 const INLINE_LIMIT: u64 = 3 << 20;
 /// Upload session chunks must be multiples of 320 KiB.
 const UPLOAD_CHUNK: usize = 320 * 1024 * 12;
@@ -32,6 +34,22 @@ impl std::fmt::Display for Status {
     }
 }
 impl std::error::Error for Status {}
+/// The length of a value as JSON, without building the text.
+fn json_size(v: &Value) -> u64 {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len() as u64;
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = serde_json::to_writer(&mut count, v);
+    count.0
+}
 pub fn status_of(e: &(dyn std::error::Error + 'static)) -> Option<u16> {
     e.downcast_ref::<Status>().map(|s| s.0)
 }
@@ -234,10 +252,12 @@ impl Graph {
         Ok(remote.to_owned())
     }
     /// Downloads the files of one message. Graph lists a message's
-    /// attachments with their sizes first; each file within the size limit is
-    /// then fetched on its own, so an oversized file is never transferred.
-    /// Attached Outlook items and cloud links are reported as skipped.
+    /// attachments with their sizes first; each file within the size limits
+    /// is then fetched on its own, so an oversized file is never transferred.
+    /// One message brings at most MESSAGE_DOWNLOAD_LIMIT; files past it are
+    /// skipped with a note, like attached Outlook items and cloud links.
     pub fn attachments(&self, remote: &str) -> Result<Value> {
+        use crate::attachments::{decoded_size, size_label, DOWNLOAD_LIMIT, MESSAGE_DOWNLOAD_LIMIT};
         let base = format!("/me/messages/{}/attachments", quote(remote));
         let mut listed = vec![];
         self.pages(&base, &[("$select", "id,name,contentType,size,isInline")], |a| {
@@ -246,6 +266,7 @@ impl Graph {
         })?;
         let mut files = vec![];
         let mut skipped = vec![];
+        let mut total = 0u64;
         for a in listed {
             // Shown in messages only; files on disk get crate::attachments::safe_name.
             let name: String = val(&a, "/name").chars().filter(|c| !c.is_control()).take(120).collect();
@@ -265,24 +286,41 @@ impl Graph {
                     continue;
                 }
             }
-            if size > crate::attachments::DOWNLOAD_LIMIT {
+            if size > DOWNLOAD_LIMIT {
                 skipped.push(format!(
                     "{name} ({}) is larger than the {} Bareed downloads.",
-                    crate::attachments::size_label(size),
-                    crate::attachments::size_label(crate::attachments::DOWNLOAD_LIMIT)
+                    size_label(size),
+                    size_label(DOWNLOAD_LIMIT)
                 ));
                 continue;
             }
-            let file = self.req("GET", &format!("{base}/{}", quote(&val(&a, "/id"))), &[], None)?;
-            let Some(bytes) = file["contentBytes"].as_str() else {
+            if total + size > MESSAGE_DOWNLOAD_LIMIT {
+                skipped.push(format!(
+                    "{name} ({}) would take this message past the {} Bareed downloads per message.",
+                    size_label(size),
+                    size_label(MESSAGE_DOWNLOAD_LIMIT)
+                ));
+                continue;
+            }
+            let mut file = self.req("GET", &format!("{base}/{}", quote(&val(&a, "/id"))), &[], None)?;
+            // Taken, not copied: a file can be tens of megabytes.
+            let Some(Value::String(bytes)) = file.as_object_mut().and_then(|f| f.remove("contentBytes")) else {
                 return Err(format!("Microsoft didn't return the contents of {name}. Try again.").into());
             };
             // The listed size counts the whole attachment record; check the file itself too.
-            if crate::attachments::decoded_size(bytes) > crate::attachments::DOWNLOAD_LIMIT {
-                skipped.push(format!("{name} is larger than the {} Bareed downloads.",
-                    crate::attachments::size_label(crate::attachments::DOWNLOAD_LIMIT)));
+            let actual = decoded_size(&bytes);
+            if actual > DOWNLOAD_LIMIT {
+                skipped.push(format!("{name} is larger than the {} Bareed downloads.", size_label(DOWNLOAD_LIMIT)));
                 continue;
             }
+            if total + actual.max(size) > MESSAGE_DOWNLOAD_LIMIT {
+                skipped.push(format!(
+                    "{name} would take this message past the {} Bareed downloads per message.",
+                    size_label(MESSAGE_DOWNLOAD_LIMIT)
+                ));
+                continue;
+            }
+            total += actual.max(size);
             files.push(json!({"name":val(&file, "/name"),
                 "contentType":crate::attachments::content_type_or(&val(&file, "/contentType"), &name),
                 "contentBytes":bytes,"isInline":file["isInline"] == true}));
@@ -290,14 +328,28 @@ impl Graph {
         Ok(json!({"attachments":files,"skipped":skipped}))
     }
     /// Sends a draft. Errors that might hide a delivered message are Uncertain.
-    /// Small messages go in one request; files past what one Graph request
-    /// may carry go through a draft and upload sessions.
+    /// A message whose whole request (files in base64 included) fits well
+    /// within what one Graph request may carry goes in one request; larger
+    /// ones go through a server draft, with each file of 3 MB or more in an
+    /// upload session.
     pub fn send(&self, draft: &Value) -> Result<()> {
-        let files: Vec<Value> = draft["attachments"].as_array().cloned().unwrap_or_default();
-        if crate::attachments::total(&files) > INLINE_LIMIT {
-            return self.send_large(draft, &files);
+        let files = draft["attachments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        if Self::inline_size(draft, files)? >= INLINE_LIMIT {
+            return self.send_large(draft, files);
         }
         self.send_inline(draft)
+    }
+    /// The size of the one-request form of a message, as sent: counted
+    /// without copying the files.
+    fn inline_size(draft: &Value, files: &[Value]) -> Result<u64> {
+        let mut size = json_size(&json!({"message":Self::message(draft)?}));
+        for a in files {
+            let shell = json!({"@odata.type":"#microsoft.graph.fileAttachment","name":a["name"],
+                "contentType":a["contentType"],"contentBytes":""});
+            size += json_size(&shell) + json_size(&a["contentBytes"]) + 2;
+        }
+        // Room for the attachments array itself.
+        Ok(size + 64)
     }
     fn message(draft: &Value) -> Result<Value> {
         let mut msg = json!({"subject":val(draft, "/subject"),"body":{"contentType":"Text","content":val(draft, "/body")}});
@@ -349,21 +401,33 @@ impl Graph {
             let _ = self.req("DELETE", &path, &[], None);
             return Err(e);
         }
+        // A clear refusal means nothing went out: the server draft goes too.
+        // When the outcome is unknown the draft stays on the server, and
+        // Bareed's own copy is locked until the user checks Sent, so a retry
+        // can never send the message twice.
+        const KEPT: &str = "If it isn't in Sent, the message is still in Drafts in Outlook on the web.";
+        let discard = |e: Box<dyn std::error::Error>| -> Result<()> {
+            let _ = self.req("DELETE", &path, &[], None);
+            Err(e)
+        };
         match self.call("POST", &format!("{path}/send"), &[], None)? {
             Ok(r) => match r.status().as_u16() {
                 202 => Ok(()),
                 s @ 200..=299 => Err(Box::new(Uncertain(format!(
-                    "Microsoft returned an unexpected send status ({s}). Check Sent before resending."
+                    "Microsoft returned an unexpected send status ({s}). Check Sent before resending. {KEPT}"
                 )))),
-                s if s >= 500 => Err(Box::new(Uncertain(
-                    "Microsoft returned a server error. Check Sent before resending.".into(),
-                ))),
-                _ => Self::read(r).map(|_| ()),
+                s if s >= 500 => Err(Box::new(Uncertain(format!(
+                    "Microsoft returned a server error. Check Sent before resending. {KEPT}"
+                )))),
+                _ => match Self::read(r) {
+                    Ok(_) => Ok(()),
+                    Err(e) => discard(e),
+                },
             },
-            Err(e) if net::never_sent(&e) => Err(e.into()),
-            Err(_) => Err(Box::new(Uncertain(
-                "Delivery is uncertain. Check Sent before resending.".into(),
-            ))),
+            Err(e) if net::never_sent(&e) => discard(e.into()),
+            Err(_) => Err(Box::new(Uncertain(format!(
+                "Delivery is uncertain. Check Sent before resending. {KEPT}"
+            )))),
         }
     }
     /// Adds one file to a server draft: small files in one request, larger
@@ -371,8 +435,8 @@ impl Graph {
     fn upload(&self, message: &str, file: &Value) -> Result<()> {
         let name = val(file, "/name");
         let kind = crate::attachments::content_type_or(&val(file, "/contentType"), &name).to_owned();
-        let b64 = val(file, "/contentBytes");
-        let size = crate::attachments::decoded_size(&b64);
+        let b64 = file["contentBytes"].as_str().unwrap_or("");
+        let size = crate::attachments::decoded_size(b64);
         if size < INLINE_LIMIT {
             self.req("POST", &format!("{message}/attachments"), &[], Some(&json!({
                 "@odata.type":"#microsoft.graph.fileAttachment","name":name,"contentType":kind,"contentBytes":b64})))?;
@@ -387,6 +451,9 @@ impl Graph {
             return Err("Microsoft didn't start the upload. Try again.".into());
         }
         let total = bytes.len();
+        let incomplete = || -> Box<dyn std::error::Error> {
+            format!("Microsoft didn't confirm that all of {name} arrived, so nothing was sent. Try again.").into()
+        };
         for (i, chunk) in bytes.chunks(UPLOAD_CHUNK).enumerate() {
             let start = i * UPLOAD_CHUNK;
             let end = start + chunk.len() - 1;
@@ -398,10 +465,25 @@ impl Graph {
                 .content_type("application/octet-stream")
                 .send(chunk)?;
             let status = r.status().as_u16();
+            let body = r.body_mut().with_config().limit(1 << 20).read_to_vec().unwrap_or_default();
+            let reply = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
             if !(200..300).contains(&status) {
-                let body = r.body_mut().with_config().limit(1 << 20).read_to_vec().unwrap_or_default();
-                let code = serde_json::from_slice::<Value>(&body).map(|b| val(&b, "/error/code")).unwrap_or_default();
-                return Err(Box::new(Status(status, code)));
+                return Err(Box::new(Status(status, val(&reply, "/error/code"))));
+            }
+            if end + 1 == total {
+                // Only 201 Created says the whole file is in place.
+                if status != 201 {
+                    return Err(incomplete());
+                }
+            } else {
+                // Each chunk before the last is answered with where the next one starts.
+                let next = reply["nextExpectedRanges"][0]
+                    .as_str()
+                    .and_then(|r| r.split('-').next())
+                    .and_then(|n| n.trim().parse::<usize>().ok());
+                if status != 200 || next != Some(end + 1) {
+                    return Err(incomplete());
+                }
             }
         }
         Ok(())

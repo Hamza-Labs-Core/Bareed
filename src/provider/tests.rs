@@ -471,6 +471,14 @@ fn graph_attachment_download_pages_skips_items_and_caps_size() {
             ("GET", "/v1.0/me/messages/nobytes/attachments") =>
                 json!({"value":[{"@odata.type":"#microsoft.graph.fileAttachment","id":"x","name":"x.txt","size":1}]}),
             ("GET", "/v1.0/me/messages/nobytes/attachments/x") => json!({"name":"x.txt"}),
+            // Three files within the per-file limit that together pass the per-message one.
+            ("GET", "/v1.0/me/messages/many/attachments") => json!({"value":[
+                {"@odata.type":"#microsoft.graph.fileAttachment","id":"p1","name":"part1.mp4","size":40u64 << 20},
+                {"@odata.type":"#microsoft.graph.fileAttachment","id":"p2","name":"part2.mp4","size":40u64 << 20},
+                {"@odata.type":"#microsoft.graph.fileAttachment","id":"p3","name":"part3.mp4","size":40u64 << 20},
+                {"@odata.type":"#microsoft.graph.fileAttachment","id":"p4","name":"note.txt","size":10}]}),
+            ("GET", p) if p.starts_with("/v1.0/me/messages/many/attachments/") =>
+                json!({"name":p.rsplit('/').next().unwrap(),"contentType":"video/mp4","contentBytes":"aGk="}),
             _ => return (404, r#"{"error":{"code":"ErrorItemNotFound"}}"#.into()),
         };
         (200, answer.to_string())
@@ -499,17 +507,37 @@ fn graph_attachment_download_pages_skips_items_and_caps_size() {
     let err = g.attachments("nobytes").unwrap_err();
     assert!(err.to_string().contains("x.txt"), "{err}");
     assert!(g.attachments("missing").unwrap_err().to_string().contains("HTTP 404"));
+    // One message brings at most 100 MB: the file past it is skipped with a
+    // note and never fetched; smaller files after it still come.
+    log.lock().unwrap().clear();
+    let many = g.attachments("many").unwrap();
+    let names: Vec<&str> = many["attachments"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["p1", "p2", "p4"]);
+    let note = many["skipped"][0].as_str().unwrap();
+    assert!(note.contains("part3.mp4") && note.contains("100.0 MB") && note.contains("per message"), "{note}");
+    assert!(!log.lock().unwrap().iter().any(|r| r.path.ends_with("/p3")), "the skipped file is never downloaded");
     // The provider operation reports the same through the protocol.
     let (events, result) = run_with(json!({"op":"attachments","remote":"m/1","config":outlook(&url, &url)}), &[]);
     result.unwrap();
     assert_eq!(events[0]["attachments"][0]["name"], "invoice.pdf");
 }
 
+/// How the fixture's upload URL answers the last chunk of a file.
+#[derive(Clone, Copy, PartialEq)]
+enum Finish {
+    /// 201 Created: the whole file is in place.
+    Created,
+    /// 200 with bytes still outstanding: the file is incomplete.
+    Outstanding,
+}
+
 #[test]
 fn graph_large_attachments_upload_into_a_draft_before_sending() {
     use base64::engine::general_purpose::STANDARD as B64;
     let fail_upload = Arc::new(Mutex::new(false));
-    let fail = fail_upload.clone();
+    let finish = Arc::new(Mutex::new(Finish::Created));
+    let send_status = Arc::new(Mutex::new(202u16));
+    let (fail, fin, sent_as) = (fail_upload.clone(), finish.clone(), send_status.clone());
     let base = Arc::new(Mutex::new(String::new()));
     let b2 = base.clone();
     let (url, log) = http(move |r| {
@@ -524,8 +552,23 @@ fn graph_large_attachments_upload_into_a_draft_before_sending() {
                 }
                 json!({"uploadUrl":format!("{base}/upload/abc?sig=1")})
             }
-            ("PUT", "/upload/abc?sig=1") => json!({}),
-            ("POST", "/v1.0/me/messages/draft%2F1/send") => return (202, String::new()),
+            ("PUT", "/upload/abc?sig=1") => {
+                // Like Graph: each chunk but the last is answered with the next
+                // range expected; the last with 201 Created.
+                let range = r.headers.to_lowercase();
+                let range = range.split("content-range: bytes ").nth(1).unwrap_or("").split("\r\n").next().unwrap_or("").to_owned();
+                let (span, total) = range.split_once('/').unwrap();
+                let end: u64 = span.split_once('-').unwrap().1.parse().unwrap();
+                let total: u64 = total.trim().parse().unwrap();
+                if end + 1 < total {
+                    return (200, json!({"nextExpectedRanges":[format!("{}-", end + 1)]}).to_string());
+                }
+                return match *fin.lock().unwrap() {
+                    Finish::Created => (201, json!({}).to_string()),
+                    Finish::Outstanding => (200, json!({"nextExpectedRanges":["0-"]}).to_string()),
+                };
+            }
+            ("POST", "/v1.0/me/messages/draft%2F1/send") => return (*sent_as.lock().unwrap(), String::new()),
             ("DELETE", "/v1.0/me/messages/draft%2F1") => return (204, String::new()),
             _ => return (404, r#"{"error":{"code":"ErrorItemNotFound"}}"#.into()),
         };
@@ -552,6 +595,7 @@ fn graph_large_attachments_upload_into_a_draft_before_sending() {
     // The upload URL carries its own authorization; the sign-in token never goes there.
     assert!(puts.iter().all(|p| !p.headers.to_lowercase().contains("authorization")));
     assert_eq!(calls.last().unwrap(), &("POST".to_owned(), "/v1.0/me/messages/draft%2F1/send".to_owned()));
+    assert!(!calls.iter().any(|c| c.0 == "DELETE"), "a sent draft is not deleted");
     let created: Value = serde_json::from_str(&reqs[0].body).unwrap();
     assert_eq!(created["toRecipients"][0]["emailAddress"]["address"], "ann@x.test");
     assert!(created.get("attachments").is_none(), "files go up separately");
@@ -568,12 +612,72 @@ fn graph_large_attachments_upload_into_a_draft_before_sending() {
     g.send(&reply).unwrap();
     assert_eq!(log.lock().unwrap()[0].path, "/v1.0/me/messages/orig/createReplyAll");
 
+    let calls = || -> Vec<(String, String)> { log.lock().unwrap().iter().map(|r| (r.method.clone(), r.path.clone())).collect() };
+    let deleted = |calls: &[(String, String)]| calls.last() == Some(&("DELETE".to_owned(), "/v1.0/me/messages/draft%2F1".to_owned()));
+    let sent = |calls: &[(String, String)]| calls.iter().any(|c| c.1.ends_with("/send"));
+
+    // The last chunk answered 200 with bytes outstanding: the file is not
+    // whole, so nothing is sent and the server draft is removed.
+    log.lock().unwrap().clear();
+    *finish.lock().unwrap() = Finish::Outstanding;
+    let err = g.send(&draft).unwrap_err();
+    assert!(err.downcast_ref::<Uncertain>().is_none(), "{err}");
+    assert!(err.to_string().contains("video.mp4"), "{err}");
+    assert!(!sent(&calls()) && deleted(&calls()), "{:?}", calls());
+    *finish.lock().unwrap() = Finish::Created;
+
     // A failed upload sends nothing, is safe to retry and removes the server draft.
     log.lock().unwrap().clear();
     *fail_upload.lock().unwrap() = true;
     let err = g.send(&draft).unwrap_err();
     assert!(err.downcast_ref::<Uncertain>().is_none(), "{err}");
-    let calls: Vec<(String, String)> = log.lock().unwrap().iter().map(|r| (r.method.clone(), r.path.clone())).collect();
-    assert!(!calls.iter().any(|c| c.1.ends_with("/send")), "{calls:?}");
-    assert_eq!(calls.last().unwrap(), &("DELETE".to_owned(), "/v1.0/me/messages/draft%2F1".to_owned()));
+    assert!(!sent(&calls()) && deleted(&calls()), "{:?}", calls());
+    *fail_upload.lock().unwrap() = false;
+
+    // Microsoft clearly refused the final send: nothing went out, so the
+    // server draft is removed too.
+    for refused in [400u16, 403, 429] {
+        log.lock().unwrap().clear();
+        *send_status.lock().unwrap() = refused;
+        let err = g.send(&draft).unwrap_err();
+        assert!(err.downcast_ref::<Uncertain>().is_none(), "HTTP {refused}: {err}");
+        assert!(sent(&calls()) && deleted(&calls()), "HTTP {refused}: {:?}", calls());
+    }
+    // An uncertain outcome keeps the server draft and says where it is.
+    for unclear in [500u16, 503, 200, 0] {
+        log.lock().unwrap().clear();
+        *send_status.lock().unwrap() = unclear;
+        let err = g.send(&draft).unwrap_err();
+        assert!(err.downcast_ref::<Uncertain>().is_some(), "HTTP {unclear}: {err}");
+        assert!(err.to_string().contains("Drafts"), "{err}");
+        assert!(!calls().iter().any(|c| c.0 == "DELETE"), "HTTP {unclear}: {:?}", calls());
+    }
+}
+
+#[test]
+fn graph_routes_messages_by_their_request_size_not_their_file_size() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    let (url, log) = http(|r| match (r.method.as_str(), r.path.as_str()) {
+        ("POST", "/v1.0/me/sendMail") => (202, String::new()),
+        ("POST", "/v1.0/me/messages") => (201, json!({"id":"d"}).to_string()),
+        ("POST", "/v1.0/me/messages/d/attachments") => (201, json!({"id":"a"}).to_string()),
+        ("POST", "/v1.0/me/messages/d/send") => (202, String::new()),
+        _ => (404, r#"{"error":{"code":"ErrorItemNotFound"}}"#.into()),
+    });
+    let g = graph::Graph::new("live", &test_env(&url));
+    let file = |name: &str, size: usize| json!({"name":name,"contentType":"application/pdf","contentBytes":B64.encode(vec![7u8; size])});
+    // 2.8 MB of files is under 3 MB, but about 3.7 MB once in base64: too
+    // large for one request, so it goes through a draft. Each file is under
+    // 3 MB, so each is added in one request rather than an upload session.
+    let draft = json!({"to":"a@x.test","subject":"Two","body":"b","attachments":[file("a.pdf", 1_400_000), file("b.pdf", 1_400_000)]});
+    g.send(&draft).unwrap();
+    let paths: Vec<String> = log.lock().unwrap().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, ["/v1.0/me/messages", "/v1.0/me/messages/d/attachments", "/v1.0/me/messages/d/attachments", "/v1.0/me/messages/d/send"]);
+    // A small message still goes in one request.
+    log.lock().unwrap().clear();
+    g.send(&json!({"to":"a@x.test","subject":"One","body":"b","attachments":[file("a.pdf", 1_000_000)]})).unwrap();
+    let reqs = log.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].path, "/v1.0/me/sendMail");
+    assert!(reqs[0].body.len() < 3 << 20);
 }
