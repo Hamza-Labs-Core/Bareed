@@ -1,6 +1,9 @@
 {
   "name": "bareed",
   "compatibility_date": "2026-01-01",
+  // Kept so copies of Bareed 0.5.0 and earlier, which read their update feed
+  // from workers.dev, keep receiving updates.
   "workers_dev": true,
+  "routes": [{ "pattern": "bareed.hamzalabs.dev", "custom_domain": true }],
   "assets": { "directory": "./website" }
 }

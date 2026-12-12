@@ -1,6 +1,6 @@
 # Bareed desktop
 
-[Website](https://bareed.mahmoud-s-darwish.workers.dev) | [Desktop releases](https://github.com/Hamza-Labs-Core/Bareed/releases)
+[Website](https://bareed.hamzalabs.dev) | [Desktop releases](https://github.com/Hamza-Labs-Core/Bareed/releases)
 
 ## Install and update
 
