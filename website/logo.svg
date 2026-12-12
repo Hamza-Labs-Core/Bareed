@@ -1,5 +1,21 @@
-<svg viewBox="0 -3 28 28" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-          <rect x="1" y="1" width="26" height="20" rx="5" fill="#c7b2ff"/>
-          <path d="M2.5 5.5L14 13.5L25.5 5.5" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          <circle cx="22.5" cy="16.5" r="2.2" fill="#9c8dd6"/>
-        </svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="lilac" x1="0" y1="0" x2=".4" y2="1">
+      <stop stop-color="#c9b7ff"/>
+      <stop offset=".53" stop-color="#ac8af9"/>
+      <stop offset="1" stop-color="#8d67df"/>
+    </linearGradient>
+    <linearGradient id="ink" x2="0" y2="1">
+      <stop stop-color="#3d236a"/>
+      <stop offset="1" stop-color="#211332"/>
+    </linearGradient>
+    <linearGradient id="paper" x2=".2" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#eee7ff"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#lilac)" d="M64 2C90 2 103 2 114 13S126 38 126 64 125 104 114 115 90 126 64 126 25 126 14 115 2 90 2 64 3 24 14 13 38 2 64 2Z"/>
+  <path fill="url(#paper)" d="M30 30Q26 26 32 26H96Q102 26 98 30L70 52Q64 57 58 52Z"/>
+  <path fill="url(#ink)" d="M19 39Q19 35 22 37L53 61Q64 70 75 61L106 37Q109 35 109 39V54C109 76 96 83 75 83H53C32 83 19 76 19 54Z"/>
+  <path fill="#231436" d="M61 91Q64 88 67 91L73 97Q76 100 73 103L67 109Q64 112 61 109L55 103Q52 100 55 97Z"/>
+</svg>

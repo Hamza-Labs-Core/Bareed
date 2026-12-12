@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-const FEED: &str = "https://bareed.mahmoud-s-darwish.workers.dev/update.json";
+const FEED: &str = "https://bareed.hamzalabs.dev/update.json";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 #[cfg(all(windows, target_arch = "x86_64"))]
 const TARGET: &str = "windows-x64";

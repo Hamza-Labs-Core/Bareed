@@ -43,7 +43,7 @@ export component Setup inherits Window {
             Text{text:"\u{00d7}";color:#93939b;font-size:19px;horizontal-alignment:center;vertical-alignment:center;}
             TouchArea{enabled:root.can-cancel;mouse-cursor:pointer;clicked=>{root.cancel();}}}
         Rectangle{x:27px;y:65px;width:52px;height:52px;background:#111115;border-radius:12px;border-width:1px;border-color:#26262b;
-            Image{source:@image-url("../website/logo.png");width:29px;height:29px;}}
+            Image{source:@image-url("../website/logo-small.svg");width:29px;height:29px;}}
         Text{x:95px;y:68px;color:#ededf0;font-size:21px;text:root.finished ? "Bareed is ready" : root.updating ? "Update Bareed Desktop" : "Install Bareed Desktop";}
         Text{x:95px;y:99px;color:#96969e;font-size:13px;text:"Bareed v"+root.version+" for your account. No administrator prompt.";}
         Rectangle{x:27px;y:135px;width:486px;height:168px;background:#111115;border-radius:10px;border-width:1px;border-color:#26262b;

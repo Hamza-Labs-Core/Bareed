@@ -111,7 +111,7 @@ export component Desktop inherits Window {
         Rectangle { height: 38px; background: Colors.paper;
             title-drag := TouchArea { pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.chrome("drag"); } } }
             HorizontalLayout { padding-left: 16px; spacing: 10px;
-                Image { width: 24px; height: 24px; source: @image-url("../../website/logo.png"); }
+                Image { width: 24px; height: 24px; source: @image-url("../../website/logo-small.svg"); }
                 Label { text: "Bareed"; width: 54px; font-weight: 700; font-size: 16px; }
                 Label { text: root.sync-state; color: Colors.muted; width: 95px; font-size: 11px; }
                 if root.available!="": Action { text:"Update"; primary:true; trigger=>{ root.cmd("Settings"); } }
