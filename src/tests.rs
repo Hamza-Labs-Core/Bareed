@@ -1184,13 +1184,14 @@ fn outlook_tasks_sync_create_complete_and_edit_keep_the_due_date_right() {
     let task = s.record(&id, "tasks", "t-new").unwrap();
     assert_eq!(task["dueDateTime"]["dateTime"], "2027-01-15T00:00:00.0000000");
 
-    // Complete, as the toolbar button asks: the due date must survive.
+    // Complete, as the toolbar button asks: the due date must survive exactly
+    // as stored, time and time zone included.
     log.lock().unwrap().clear();
     jobs::execute(&s, &id, crate::workspace::complete_task("t-new", &task)).unwrap();
     let patch = format!("{list}/t-new");
     assert_eq!(
         writes(&log),
-        [("PATCH".to_owned(), patch.clone(), json!({"title":"File taxes","status":"completed","dueDateTime":due}))]
+        [("PATCH".to_owned(), patch.clone(), json!({"title":"File taxes","status":"completed","dueDateTime":task["dueDateTime"]}))]
     );
     let task = s.record(&id, "tasks", "t-new").unwrap();
     assert_eq!(
@@ -1214,6 +1215,15 @@ fn outlook_tasks_sync_create_complete_and_edit_keep_the_due_date_right() {
     let err = jobs::execute(&s, &id, json!({"op":"item","kind":"tasks","body":{"id":"missing","title":"x"}})).unwrap_err();
     assert!(err.to_string().contains("HTTP 404"), "{err}");
     assert!(s.record(&id, "tasks", "missing").is_err());
+
+    // A due time in another time zone is not rewritten to midnight UTC.
+    let pacific = json!({"dateTime":"2027-03-01T09:30:00.0000000","timeZone":"Pacific Standard Time"});
+    let mut tasks_with_zone = s.record(&id, "tasks", "t-new").unwrap();
+    tasks_with_zone["dueDateTime"] = pacific.clone();
+    s.save_item(&id, "tasks", tasks_with_zone.clone()).unwrap();
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, crate::workspace::complete_task("t-new", &tasks_with_zone)).unwrap();
+    assert_eq!(writes(&log)[0].2["dueDateTime"], pacific);
 
     // Tasks kept on this computer keep their due date when completed, too.
     let here = crate::calendar::LOCAL;
@@ -1276,3 +1286,21 @@ fn outlook_forward_keeps_the_original_body_and_attachments() {
     assert!(s.items(&id, "drafts", "", 0, &|| false).unwrap().is_empty());
 }
 
+
+#[test]
+fn new_mail_notifications_name_one_message_and_sum_up_several() {
+    let m = |from: &str, subject: &str| json!({"from":from,"subject":subject});
+    assert_eq!(
+        crate::new_mail_text(&[m("Ann Lee", "Lunch?")], "me@x.test"),
+        ("Ann Lee".to_owned(), "Lunch?".to_owned())
+    );
+    assert_eq!(
+        crate::new_mail_text(&[m("", " ")], ""),
+        ("Unknown sender".to_owned(), "(no subject)".to_owned())
+    );
+    let many = [m("Ann", "a"), m("Bo", "b"), m("Ann", "c"), m("Cy", "d"), m("Di", "e")];
+    assert_eq!(
+        crate::new_mail_text(&many, "me@x.test"),
+        ("5 new messages in me@x.test".to_owned(), "From Ann, Bo, Cy and 1 more".to_owned())
+    );
+}

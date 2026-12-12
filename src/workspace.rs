@@ -462,6 +462,7 @@ impl Workspace {
         let mut info = String::new();
         let mut body = String::new();
         let mut rich: Option<String> = None;
+        let mut styled: Option<slint::StyledText> = None;
         if let Some(row) = self.entries.get(i) {
             self.selected_id = row.id.clone();
             ui.set_picked(i as i32);
@@ -524,9 +525,11 @@ impl Workspace {
                     }
                     _ => {}
                 }
-                // Formatted mail is shown whole; only plain text is paged.
-                ui.set_text_previous(rich.is_none() && v["textPart"].as_u64().unwrap_or(0) > 0);
-                ui.set_text_next(rich.is_none() && v["moreText"] == true);
+                // Formatted mail is shown whole. Plain text, including mail whose
+                // formatting StyledText refused, is paged.
+                styled = rich.as_deref().and_then(|md| slint::StyledText::from_markdown(md).ok());
+                ui.set_text_previous(styled.is_none() && v["textPart"].as_u64().unwrap_or(0) > 0);
+                ui.set_text_next(styled.is_none() && v["moreText"] == true);
                 self.selected = v;
             }
         } else if self.needs_mailbox() && !self.connected() {
@@ -548,7 +551,7 @@ impl Workspace {
         ui.set_info(info.into());
         ui.set_body(body.into());
         // A message whose HTML StyledText cannot hold still reads as plain text.
-        match rich.and_then(|md| slint::StyledText::from_markdown(&md).ok()) {
+        match styled {
             Some(text) => {
                 ui.set_rich_body(text);
                 ui.set_rich(true);
@@ -1320,8 +1323,7 @@ fn guess_servers(email: &str) -> Value {
 /// Toggles a task's completion. The due date goes along: the job sends a
 /// task's whole editable state, so leaving it out would clear it.
 pub fn complete_task(id: &str, v: &Value) -> Value {
-    let due: String = val(v, "/dueDateTime/dateTime").chars().take(10).collect();
-    json!({"op":"item","kind":"tasks","body":{"id":id,"title":v["title"],"due":due,"done":v["status"]!="completed"}})
+    json!({"op":"item","kind":"tasks","body":{"id":id,"title":v["title"],"keepDue":true,"done":v["status"]!="completed"}})
 }
 /// Turns the event form's local date and clock times into RFC 3339 instants.
 /// An end at or before the start runs into the next day (overnight events).

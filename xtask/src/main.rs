@@ -36,7 +36,7 @@ const USAGE: &str = "usage: cargo xtask <task>
   smoke                   start target/release/bareed-desktop on an empty profile
   sums <dir>              write <dir>/SHA256SUMS.txt
   version                 print the version in Cargo.toml
-  site                    point website/index.html at this version's downloads
+  site [version]          point website/index.html at a version's downloads (default: Cargo.toml)
   sign <dir>              sign website/release.json (key hex in BAREED_RELEASE_KEY)
   sign-legacy <dir>       sign website/update.json with the local Windows key
   verify-feed             check both feeds' signatures and the download links
@@ -64,6 +64,7 @@ fn run(args: &[&str]) -> Result {
         ["smoke"] => smoke(),
         ["sums", dir] => sums(Path::new(dir)),
         ["site"] => site(&version()?),
+        ["site", v] if is_version(v) => site(v),
         ["version"] => Ok(println!("{}", version()?)),
         ["sign", dir] => {
             let hex = Zeroizing::new(env::var("BAREED_RELEASE_KEY").map_err(|_| "Set BAREED_RELEASE_KEY")?);
@@ -465,7 +466,12 @@ fn keygen(secret: &Path) -> Result {
     let mut seed = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *seed).map_err(|e| format!("No randomness: {e}"))?;
     let key = SigningKey::from_bytes(&seed);
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(secret)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Only the owner may read the secret.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(secret)?;
     std::io::Write::write_all(&mut file, hex(&*seed).as_bytes())?;
     println!("{}", hex(key.verifying_key().as_bytes()));
     Ok(())

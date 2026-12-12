@@ -128,8 +128,7 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
                     // message stays plain text, read a page at a time.
                     let html = fields.remove("html");
                     if let Some(html) = html.as_ref().and_then(Value::as_str).filter(|h| part == 0 && !h.trim().is_empty()) {
-                        let rich = crate::rich::markdown(html);
-                        if !rich.is_empty() && rich.len() <= crate::rich::MAX_LEN {
+                        if let Some(rich) = crate::rich::markdown(html) {
                             fields.insert("richBody".into(), Value::String(rich));
                         }
                     }

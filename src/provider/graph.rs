@@ -393,12 +393,43 @@ pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Resul
     Ok(())
 }
 
-/// Moves an HTML message body into `html`, sanitized, and leaves plain text in `body`.
+/// Moves an HTML message body into `html`, sanitized, and leaves plain text
+/// in `body`. A text body clears any older `html`, so the reading pane never
+/// shows a version that search and replies no longer have. A missing or
+/// malformed body leaves both stored fields alone.
 fn html_body(m: &mut Value) {
-    if !val(m, "/body/contentType").eq_ignore_ascii_case("html") {
+    let Some(content) = m.pointer("/body/content").and_then(Value::as_str) else {
+        if let Some(fields) = m.as_object_mut() {
+            fields.remove("body");
+        }
         return;
+    };
+    if val(m, "/body/contentType").eq_ignore_ascii_case("html") {
+        let html = mime::safe_html(content);
+        m["body"] = json!({"contentType":"text","content":crate::rich::plain(&html)});
+        m["html"] = json!(html);
+    } else {
+        m["html"] = json!("");
     }
-    let html = mime::safe_html(&val(m, "/body/content"));
-    m["body"] = json!({"contentType":"text","content":crate::rich::plain(&html)});
-    m["html"] = json!(html);
+}
+
+#[cfg(test)]
+mod html_body_tests {
+    use super::html_body;
+    use serde_json::json;
+
+    #[test]
+    fn bodies_replace_both_copies_or_neither() {
+        let mut m = json!({"body":{"contentType":"html","content":"<p>Hi <a href=\"https://x.test/pay\">pay</a></p>"}});
+        html_body(&mut m);
+        assert_eq!(m["html"], "<p>Hi <a href=\"https://x.test/pay\" target=\"_blank\" rel=\"noopener noreferrer\">pay</a></p>");
+        assert_eq!(m["body"]["content"], "Hi pay (https://x.test/pay)");
+        let mut text = json!({"body":{"contentType":"text","content":"Now plain"}});
+        html_body(&mut text);
+        assert_eq!(text["html"], "", "an older formatted copy is cleared");
+        for mut odd in [json!({"subject":"x"}), json!({"body":{"contentType":"html"}}), json!({"body":null})] {
+            html_body(&mut odd);
+            assert!(odd.get("body").is_none() && odd.get("html").is_none(), "{odd}");
+        }
+    }
 }

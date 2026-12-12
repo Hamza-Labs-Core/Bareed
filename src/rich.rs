@@ -8,9 +8,16 @@
 //! well formed, attributes are double quoted and only a known set of tags
 //! and attributes is present.
 
-/// Longer formatted text is shown as plain text, so a huge newsletter cannot
-/// slow the reading pane down.
+/// Formatted text longer than this, or with more lines than `MAX_LINES`, is
+/// shown as plain text instead: StyledText parses and lays out on the UI
+/// thread, and a huge or deliberately fragmented message must not stall it.
 pub const MAX_LEN: usize = 64 * 1024;
+pub const MAX_LINES: usize = 2_000;
+/// Plain text is cut off here; it is for search, previews and replies.
+const MAX_PLAIN: usize = 1024 * 1024;
+/// Deeper inline nesting is flattened, and deeper quotes share one marker.
+const MAX_SPANS: usize = 16;
+const MAX_QUOTES: usize = 3;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Style {
@@ -42,6 +49,8 @@ const GAP: &str = "\n\n\u{a0}\n\n";
 
 #[derive(Default)]
 struct Writer {
+    /// Bytes in `blocks` so far, to stop early once the output is too big.
+    written: usize,
     /// Plain text instead of markdown: no markers and no escaping.
     plain: bool,
     blocks: Vec<(Kind, String)>,
@@ -62,17 +71,40 @@ const BLOCKS: &[&str] = &[
     "thead", "tbody", "tr", "dl", "dt", "dd", "hr",
 ];
 
-/// Markdown for `StyledText`.
-pub fn markdown(html: &str) -> String {
-    render(html, false)
+/// Markdown for `StyledText`, or None when the message is too long or too
+/// fragmented to show formatted without slowing the window down.
+pub fn markdown(html: &str) -> Option<String> {
+    let out = render(html, false, MAX_LEN)?;
+    (!out.is_empty() && out.len() <= MAX_LEN && out.matches('\n').count() < MAX_LINES).then_some(out)
 }
 
-/// Readable plain text, for search, previews and quoting in replies.
+/// Readable plain text, for search, previews and quoting in replies. Very
+/// long text is cut off.
 pub fn plain(html: &str) -> String {
-    render(html, true)
+    render(html, true, MAX_PLAIN).unwrap_or_else(|| {
+        let mut cut = render_prefix(html, MAX_PLAIN);
+        cut.push_str("\n\n[…]");
+        cut
+    })
 }
 
-fn render(html: &str, plain: bool) -> String {
+/// The plain text of as much of `html` as fits in `limit` bytes.
+fn render_prefix(html: &str, limit: usize) -> String {
+    let mut end = html.len().min(limit);
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = render(&html[..end], true, usize::MAX).unwrap_or_default();
+    let mut keep = out.len().min(limit);
+    while !out.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    out.truncate(keep);
+    out
+}
+
+/// Converts `html`, or gives up with None as soon as the output passes `limit`.
+fn render(html: &str, plain: bool, limit: usize) -> Option<String> {
     let mut w = Writer { plain, ..Writer::default() };
     let mut rest = html;
     while !rest.is_empty() {
@@ -96,8 +128,14 @@ fn render(html: &str, plain: bool) -> String {
             let (name, attrs) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
             w.start(&name.to_ascii_lowercase(), attrs);
         }
+        if w.size() > limit {
+            return None;
+        }
     }
     w.flush();
+    if w.size() > limit {
+        return None;
+    }
     let mut out = String::new();
     let mut previous: Option<Kind> = None;
     for (kind, block) in w.blocks {
@@ -111,7 +149,7 @@ fn render(html: &str, plain: bool) -> String {
         out.push_str(&block);
         previous = Some(kind);
     }
-    out
+    Some(out)
 }
 
 impl Writer {
@@ -267,14 +305,22 @@ impl Writer {
         }
     }
 
+    /// Open spans never hold a line break (breaks close them), so the line
+    /// is at its start when no span has text and the line is empty or ends
+    /// with a break.
     fn at_line_start(&self) -> bool {
-        let pending: String = self.frames.iter().map(|f| f.text.as_str()).collect();
-        let text = self.line.clone() + &pending;
-        text.is_empty() || text.ends_with('\n')
+        self.frames.iter().all(|f| f.text.is_empty()) && (self.line.is_empty() || self.line.ends_with('\n'))
+    }
+
+    /// Roughly how much output there is, written and pending.
+    fn size(&self) -> usize {
+        self.written + self.line.len() + self.frames.iter().map(|f| f.text.len() + f.href.len()).sum::<usize>()
     }
 
     fn open(&mut self, style: Style, href: String) {
-        self.frames.push(Frame { style, href, text: String::new() });
+        if self.frames.len() < MAX_SPANS {
+            self.frames.push(Frame { style, href, text: String::new() });
+        }
     }
 
     /// Writes a finished inline span into its parent, keeping the spaces
@@ -290,6 +336,11 @@ impl Writer {
         let lead = if frame.text.starts_with(' ') { " " } else { "" };
         let trail = if frame.text.ends_with(' ') { " " } else { "" };
         let span = match frame.style {
+            // Plain text keeps where a link goes, unless the label already says it.
+            Style::Link if self.plain => match url(&frame.href) {
+                Some(url) if !same_target(inner, &frame.href) => format!("{inner} ({url})"),
+                _ => inner.to_owned(),
+            },
             _ if self.plain => inner.to_owned(),
             Style::Strong => format!("**{inner}**"),
             Style::Emphasis => format!("*{inner}*"),
@@ -352,7 +403,7 @@ impl Writer {
         if lines.is_empty() {
             return;
         }
-        let quote = "│ ".repeat(self.quotes);
+        let quote = "│ ".repeat(self.quotes.min(MAX_QUOTES));
         let continuation = match &self.marker {
             Some(m) => " ".repeat(m.chars().count()),
             None if self.lists.is_empty() => String::new(),
@@ -378,6 +429,7 @@ impl Writer {
             Kind::Paragraph
         };
         self.marker = None;
+        self.written += block.len() + GAP.len();
         self.blocks.push((kind, block));
     }
 }
@@ -417,6 +469,17 @@ fn url(href: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// Whether a link's label already shows where it goes ("example.com" for
+/// "https://example.com/", "ann@x.test" for "mailto:ann@x.test").
+fn same_target(label: &str, href: &str) -> bool {
+    let bare = |s: &str| {
+        let s = s.trim().to_ascii_lowercase();
+        let s = ["mailto:", "https://", "http://"].iter().fold(s, |s, p| s.strip_prefix(p).map(str::to_owned).unwrap_or(s));
+        s.strip_prefix("www.").map(str::to_owned).unwrap_or(s).trim_end_matches('/').to_owned()
+    };
+    bare(label) == bare(href)
 }
 
 fn decode(text: &str) -> String {
@@ -489,7 +552,7 @@ mod tests {
     use super::markdown;
 
     fn styled(html: &str) -> String {
-        let md = markdown(html);
+        let md = markdown(html).unwrap_or_default();
         if let Err(e) = slint::StyledText::from_markdown(&md) {
             panic!("StyledText refused {md:?} from {html:?}: {e}");
         }
@@ -552,9 +615,29 @@ mod tests {
     fn plain_text_keeps_structure_without_markup() {
         assert_eq!(
             super::plain(r#"<h1>Hi</h1><p>A <b>*bold*</b> <a href="https://x.test">link</a> &amp; more</p><ul><li>one</li><li>two</li></ul><table><tr><td>a</td><td>b</td></tr></table>"#),
-            "Hi\n\nA *bold* link & more\n\n• one\n• two\n\na  ·  b"
+            "Hi\n\nA *bold* link (https://x.test) & more\n\n• one\n• two\n\na  ·  b"
+        );
+        assert_eq!(
+            super::plain(r#"<a href="https://www.x.test/">x.test</a> <a href="mailto:a@x.test">a@x.test</a>"#),
+            "x.test a@x.test"
         );
         assert_eq!(super::plain("<pre>x  =  1\n  y</pre>"), "x  =  1\ny");
+    }
+
+    #[test]
+    fn hostile_or_huge_html_falls_back_quickly() {
+        let start = std::time::Instant::now();
+        // A long link wrapped around thousands of line breaks.
+        let html = format!(r#"<a href="https://x.test/{}">{}</a>"#, "a".repeat(2000), "x<br>".repeat(20_000));
+        assert_eq!(markdown(&html), None);
+        // Thousands of tiny paragraphs fit the byte limit but not the line limit.
+        assert_eq!(markdown(&"<p>x</p>".repeat(5_000)), None);
+        // Deep nesting stays bounded.
+        let deep = format!("{}deep{}", "<blockquote><b><i>".repeat(500), "</i></b></blockquote>".repeat(500));
+        assert!(markdown(&deep).is_some_and(|md| md.len() < 1_000));
+        let text = super::plain(&"<p>long paragraph of text</p>".repeat(100_000));
+        assert!(text.len() <= super::MAX_PLAIN + 10 && text.ends_with("[…]"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
     #[test]
@@ -562,6 +645,7 @@ mod tests {
         assert_eq!(styled("<div>\n  a \n\t b  </div><p>  </p><b> </b><div><div>c</div></div>"), "a b\n\n\u{a0}\n\nc");
         assert_eq!(styled("x<b></b>y"), "xy");
         assert_eq!(styled(""), "");
+        assert_eq!(markdown(""), None);
         assert_eq!(styled("<!-- hidden --><p>shown</p>"), "shown");
     }
 }

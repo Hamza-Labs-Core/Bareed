@@ -118,3 +118,14 @@ pub fn install(ui: &Desktop) -> Timer {
     });
     timer
 }
+
+/// Shows a desktop notification. The system call can block, so it runs on
+/// its own thread, never the UI thread.
+pub fn notify(title: &str, text: &str) {
+    let (title, text) = (title.to_owned(), text.to_owned());
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        let _ = notify_rust::set_application("dev.hamzalabs.bareed");
+        let _ = notify_rust::Notification::new().appname("Bareed").summary(&title).body(&text).show();
+    });
+}

@@ -19,7 +19,7 @@ mod workspace;
 #[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::{json, Value};
-use slint::{ComponentHandle, Timer, TimerMode};
+use slint::{winit_030::WinitWindowAccessor, ComponentHandle, Timer, TimerMode};
 use std::{
     cell::{Cell, RefCell},
     env,
@@ -193,6 +193,11 @@ fn workers(
                 jobs::execute(&store, &work.account, work.request).map_err(|e| e.to_string());
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 with_state(|w| {
+                    if op == "sync" {
+                        if let Ok(v) = &result {
+                            announce(&ui, w, &work.account, &v["newMail"]);
+                        }
+                    }
                     if work.view == u64::MAX {
                         if let Err(message) = result {
                             if w.current().id == work.account && ui.get_form().is_empty() {
@@ -244,6 +249,52 @@ fn workers(
         });
     }
 }
+/// Tells the user about new mail when Bareed is not the window they are using.
+fn announce(ui: &Desktop, w: &Workspace, account: &str, fresh: &Value) {
+    let Some(fresh) = fresh.as_array().filter(|f| !f.is_empty()) else { return };
+    let focused = ui.window().with_winit_window(|win| win.has_focus()).unwrap_or(false);
+    if focused && !ui.window().is_minimized() {
+        return;
+    }
+    let mailbox = w.accounts.iter().find(|a| a.id == account).map(|a| a.email.clone()).unwrap_or_default();
+    let (title, text) = new_mail_text(fresh, &mailbox);
+    #[cfg(windows)]
+    tray::notify(&title, &text);
+    #[cfg(unix)]
+    unix::notify(&title, &text);
+}
+
+/// One message names its sender and subject; several are summed up.
+fn new_mail_text(fresh: &[Value], mailbox: &str) -> (String, String) {
+    let line = |m: &Value| {
+        let from = store::val(m, "/from");
+        let subject = store::val(m, "/subject");
+        let subject = if subject.trim().is_empty() { "(no subject)".to_owned() } else { subject };
+        (if from.trim().is_empty() { "Unknown sender".to_owned() } else { from }, subject)
+    };
+    if let [one] = fresh {
+        return line(one);
+    }
+    let mut senders: Vec<String> = vec![];
+    for m in fresh {
+        let from = line(m).0;
+        if !senders.contains(&from) {
+            senders.push(from);
+        }
+    }
+    let shown = senders.len().min(3);
+    let mut text = format!("From {}", senders[..shown].join(", "));
+    if senders.len() > shown {
+        text.push_str(&format!(" and {} more", senders.len() - shown));
+    }
+    let title = if mailbox.is_empty() {
+        format!("{} new messages", fresh.len())
+    } else {
+        format!("{} new messages in {mailbox}", fresh.len())
+    };
+    (title, text)
+}
+
 fn start() -> Result<()> {
     #[cfg(unix)]
     let mut root = unix::profile()?;

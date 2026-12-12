@@ -36,7 +36,7 @@ unsafe extern "system" fn callback(
 ) -> isize {
     if msg == TRAY {
         let command = match l as u32 {
-            WM_LBUTTONUP => OPEN,
+            WM_LBUTTONUP | NIN_BALLOONUSERCLICK => OPEN,
             WM_RBUTTONUP => {
                 let menu = CreatePopupMenu();
                 if menu.is_null() {
@@ -78,6 +78,39 @@ unsafe extern "system" fn callback(
     DefSubclassProc(hwnd, msg, w, l)
 }
 
+thread_local! {
+    /// The window the tray icon belongs to, while it is installed.
+    static ICON: std::cell::Cell<HWND> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// Shows a notification from the tray icon; clicking it opens Bareed.
+/// Call on the Slint thread. Without a tray icon it does nothing.
+pub fn notify(title: &str, text: &str) {
+    let hwnd = ICON.with(|i| i.get());
+    if hwnd.is_null() {
+        return;
+    }
+    let mut data = icon_data(hwnd);
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+    data.hBalloonIcon = data.hIcon;
+    let copy = |dst: &mut [u16], src: &str| {
+        // Leave room for the terminating zero and never split a character.
+        let units: Vec<u16> = src.encode_utf16().collect();
+        let mut n = units.len().min(dst.len() - 1);
+        if n > 0 && n < units.len() && (0xD800..0xDC00).contains(&units[n - 1]) {
+            n -= 1;
+        }
+        dst[..n].copy_from_slice(&units[..n]);
+        dst[n] = 0;
+    };
+    copy(&mut data.szInfoTitle, title);
+    copy(&mut data.szInfo, text);
+    unsafe {
+        Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+}
+
 // Created and removed on the Slint thread. Windows owns the shared resource icon.
 pub struct Tray(HWND);
 impl Tray {
@@ -102,11 +135,13 @@ impl Tray {
                 return Err("Windows notification area unavailable".into());
             }
         }
+        ICON.with(|i| i.set(hwnd));
         Ok(Self(hwnd))
     }
 }
 impl Drop for Tray {
     fn drop(&mut self) {
+        ICON.with(|i| i.set(std::ptr::null_mut()));
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &icon_data(self.0));
             RemoveWindowSubclass(self.0, Some(callback), 1);

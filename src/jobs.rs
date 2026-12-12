@@ -293,6 +293,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
     let queue_result = drain(s, account, &config);
     let rules = s.rules(account)?;
     let mut seen = HashSet::new();
+    let mut fresh = vec![];
     let mut labels = Value::Null;
     let mut t = Transport::open(
         s,
@@ -338,6 +339,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
         } else if let Some(msg) = event.get("message") {
             let remote = required(msg, "/remote")?;
             seen.insert(remote.clone());
+            let incoming = event["incoming"] == true && s.remote_id(account, &remote)?.is_none();
             s.merge_remote(
                 account,
                 &remote,
@@ -348,12 +350,37 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
                     &[]
                 },
             )?;
+            if incoming {
+                if let Some(id) = s.remote_id(account, &remote)? {
+                    let stored = s.record(account, "Mail", &id)?;
+                    if worth_notifying(&stored, msg, chrono::Utc::now()) {
+                        fresh.push(json!({
+                            "from": first_text(&stored, &["/from/emailAddress/name", "/from/emailAddress/address"]),
+                            "subject": val(&stored, "/subject"),
+                        }));
+                    }
+                }
+            }
         } else if let Some(fid) = event["end"].as_str() {
             s.prune(account, fid, &seen)?;
         }
     }
     queue_result?;
-    Ok(json!({}))
+    Ok(json!({"newMail": fresh}))
+}
+
+/// A message just synced into the inbox deserves a notification if it is
+/// still unread and still in the inbox after the rules ran, and arrived in the
+/// last two hours, so the first sync of a mailbox does not announce its history.
+fn worth_notifying(stored: &Value, synced: &Value, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let received = chrono::DateTime::parse_from_rfc3339(&val(stored, "/receivedDateTime"));
+    stored["isRead"] != true
+        && stored["folder"] == synced["folder"]
+        && received.is_ok_and(|r| now.signed_duration_since(r) < chrono::Duration::hours(2))
+}
+
+fn first_text(v: &Value, pointers: &[&str]) -> String {
+    pointers.iter().map(|p| val(v, p)).find(|t| !t.trim().is_empty()).unwrap_or_default()
 }
 pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     let op = val(&req, "/op");
@@ -493,7 +520,17 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                         let title = required(b, "/title")?;
                         let due = val(b, "/due");
                         let mut value = json!({"title":title,"status":if b["done"]==true{"completed"}else{"notStarted"}});
-                        if !due.is_empty() {
+                        if b["keepDue"] == true {
+                            // Completing a task keeps its due date exactly as stored,
+                            // time and time zone included.
+                            let old = match b["id"].as_str() {
+                                Some(id) => s.record(account, "tasks", id)?,
+                                None => Value::Null,
+                            };
+                            if old["dueDateTime"].is_object() {
+                                value["dueDateTime"] = old["dueDateTime"].clone();
+                            }
+                        } else if !due.is_empty() {
                             NaiveDate::parse_from_str(&due, "%Y-%m-%d")?;
                             value["dueDateTime"] =
                                 json!({"dateTime":format!("{due}T00:00:00"),"timeZone":"UTC"});
@@ -619,4 +656,22 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
         _ => return Err("Unknown operation.".into()),
     }
     Ok(json!({"ok":true}))
+}
+
+#[cfg(test)]
+mod notify_tests {
+    use super::worth_notifying;
+    use serde_json::json;
+
+    #[test]
+    fn only_recent_unread_mail_left_in_the_inbox_notifies() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-12T12:00:00Z").unwrap().to_utc();
+        let synced = json!({"folder":"inbox"});
+        let mail = |folder: &str, read: bool, at: &str| json!({"folder":folder,"isRead":read,"receivedDateTime":at});
+        assert!(worth_notifying(&mail("inbox", false, "2026-12-12T11:30:00Z"), &synced, now));
+        assert!(!worth_notifying(&mail("inbox", true, "2026-12-12T11:30:00Z"), &synced, now), "a rule marked it read");
+        assert!(!worth_notifying(&mail("archive", false, "2026-12-12T11:30:00Z"), &synced, now), "a rule moved it");
+        assert!(!worth_notifying(&mail("inbox", false, "2026-12-12T09:00:00Z"), &synced, now), "old mail from a first sync");
+        assert!(!worth_notifying(&mail("inbox", false, "not a date"), &synced, now));
+    }
 }
