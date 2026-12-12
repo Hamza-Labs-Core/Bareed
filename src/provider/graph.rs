@@ -306,26 +306,40 @@ impl Graph {
     /// calendarView expands recurring series into the occurrences a month
     /// grid shows. Every event is stamped with its calendar's ID, name and
     /// colour, so edits go back to the calendar that holds it.
+    ///
+    /// Each calendar is read on its own: one that fails (no access, gone,
+    /// a passing outage) is reported with `calendarFailed` and the rest still
+    /// refresh. `calendarDone` marks a calendar read in full, the only kind
+    /// whose missing events may be pruned.
     fn list_calendars(&self, io: &mut Io, start: &str, end: &str) -> Result<()> {
         let mut calendars = vec![];
         self.pages("/me/calendars", &[("$select", CALENDAR_FIELDS)], |c| {
             calendars.push(c);
             Ok(())
         })?;
+        if calendars.iter().any(|c| val(c, "/id").is_empty()) {
+            return Err("Microsoft returned a calendar without an ID.".into());
+        }
         io.emit(&json!({"calendars":calendars}))?;
         for c in &calendars {
             let id = val(c, "/id");
-            if id.is_empty() {
-                return Err("Microsoft returned a calendar without an ID.".into());
-            }
             let color = crate::calendar::color(&val(c, "/color"), &val(c, "/hexColor")).map(crate::calendar::hex);
             let query = [("$select", EVENT_FIELDS), ("startDateTime", start), ("endDateTime", end), ("$top", "200")];
-            self.pages(&format!("/me/calendars/{}/calendarView", quote(&id)), &query, |mut item| {
+            // Only a failed request is this calendar's problem; a broken
+            // pipe to the desktop process ends the whole job.
+            let mut written = Ok(());
+            let read = self.pages(&format!("/me/calendars/{}/calendarView", quote(&id)), &query, |mut item| {
                 item["calendarId"] = json!(id);
                 item["calendarName"] = c["name"].clone();
                 item["calendarColor"] = json!(color.clone().unwrap_or_default());
-                io.emit(&json!({"item":item}))
-            })?;
+                written = io.emit(&json!({"item":item}));
+                written.as_ref().map(|_| ()).map_err(|e| e.to_string().into())
+            });
+            written?;
+            match read {
+                Ok(()) => io.emit(&json!({"calendarDone":id}))?,
+                Err(e) => io.emit(&json!({"calendarFailed":id,"name":c["name"],"reason":e.to_string()}))?,
+            }
         }
         io.emit(&json!({"ok":true}))
     }

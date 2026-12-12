@@ -324,3 +324,47 @@ pub fn http(
     });
     (format!("http://127.0.0.1:{port}"), log)
 }
+
+/// One page of `/me/mailFolders/{id}/messages/delta` as Microsoft Graph
+/// returns it for an inbox holding a meeting request, a meeting update Graph
+/// types only as an eventMessage, an acceptance of the user's own meeting,
+/// a cancellation and an ordinary message. Graph annotates only derived
+/// types with `@odata.type`, adds an etag to each item and, with `$select`,
+/// leaves `meetingMessageType` out. `base` is the fixture server URL.
+pub fn graph_invitation_delta(base: &str, received: &str) -> serde_json::Value {
+    let who = |name: &str, address: &str| serde_json::json!({"emailAddress":{"name":name,"address":address}});
+    let item = |kind: Option<&str>, id: &str, subject: &str, attached: bool| {
+        let mut m = serde_json::json!({
+            "@odata.etag":"W/\"CQAAABYAAAAiIsqMbYjsT5e/T7KzowPTAAEMTBu8\"",
+            "id":id,
+            "subject":subject,
+            "from":who("Ann Lee","ann@contoso.test"),
+            "toRecipients":[who("Me","me@outlook.com")],
+            "ccRecipients":[],
+            "replyTo":[],
+            "body":{"contentType":"html","content":format!("<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head><body><div>{subject}</div></body></html>")},
+            "receivedDateTime":received,
+            "isRead":false,
+            "flag":{"flagStatus":"notFlagged"},
+            "categories":[],
+            "importance":"normal",
+            "hasAttachments":attached,
+            "internetMessageId":format!("<{id}@contoso.test>")
+        });
+        if let Some(kind) = kind {
+            m["@odata.type"] = serde_json::json!(kind);
+        }
+        m
+    };
+    serde_json::json!({
+        "@odata.context":format!("{base}/v1.0/$metadata#Collection(message)"),
+        "value":[
+            item(Some("#microsoft.graph.eventMessageRequest"),"AAMkAGRequest=","Project sync",false),
+            item(Some("#microsoft.graph.eventMessage"),"AAMkAGUpdate=","Updated: Project sync",false),
+            item(Some("#microsoft.graph.eventMessageResponse"),"AAMkAGResponse=","Accepted: Design review",false),
+            item(Some("#microsoft.graph.eventMessage"),"AAMkAGCancel=","Canceled: Offsite",false),
+            item(None,"AAMkAGPlain=","Quarterly report",true)
+        ],
+        "@odata.deltaLink":format!("{base}/v1.0/me/mailFolders/inbox-id/messages/delta?$deltatoken=LztZwWjo5IivWBhyxw5rAKr")
+    })
+}

@@ -167,6 +167,58 @@ pub fn attendee_line(v: &Value) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+/// The attendee list to send for an edited event: the typed addresses, in
+/// the typed order. Someone already invited keeps their attendee type
+/// (optional, resource) and response, matched by address ignoring case; a
+/// newly typed address is a required attendee. `typed` is the list
+/// `graph_recipients` builds; `existing` is the stored event.
+pub fn merge_attendees(typed: &Value, existing: &Value) -> Value {
+    let key = |a: &Value| val(a, "/emailAddress/address").trim().to_lowercase();
+    let old = existing["attendees"].as_array().cloned().unwrap_or_default();
+    let merged: Vec<Value> = typed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let mut a = p.clone();
+            match old.iter().find(|o| !key(o).is_empty() && key(o) == key(p)) {
+                Some(o) => {
+                    a["type"] = if o["type"].is_string() { o["type"].clone() } else { "required".into() };
+                    if o["status"].is_object() {
+                        a["status"] = o["status"].clone();
+                    }
+                    // A name typed without one keeps the name Outlook had.
+                    if val(&a, "/emailAddress/name").trim().is_empty() && !val(o, "/emailAddress/name").is_empty() {
+                        a["emailAddress"]["name"] = o["emailAddress"]["name"].clone();
+                    }
+                }
+                None => a["type"] = "required".into(),
+            }
+            a
+        })
+        .collect();
+    Value::from(merged)
+}
+/// Names for a calendar picker that never repeat: a name shared by several
+/// calendars gets " 2", " 3" and so on after its first use, skipping any
+/// label another calendar already has.
+pub fn labels(sources: &[Source]) -> Vec<String> {
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let names: std::collections::HashSet<String> = sources.iter().map(|c| c.name.to_lowercase()).collect();
+    let mut out = vec![];
+    for c in sources {
+        let base = if c.name.trim().is_empty() { "Calendar".to_owned() } else { c.name.clone() };
+        let mut label = base.clone();
+        let mut n = 1;
+        while used.contains(&label.to_lowercase()) || (n > 1 && names.contains(&label.to_lowercase())) {
+            n += 1;
+            label = format!("{base} {n}");
+        }
+        used.insert(label.to_lowercase());
+        out.push(label);
+    }
+    out
+}
 #[derive(Clone, Debug)]
 pub struct Day {
     pub date: NaiveDate,
@@ -227,6 +279,31 @@ fn boundary<Tz: TimeZone>(
     } else {
         Some((naive, None))
     }
+}
+/// A wall-clock time in `tz` as an instant. In a DST gap it is the hour
+/// after; in a repeated hour, the first of the two.
+pub fn resolve<Tz: TimeZone>(tz: &Tz, t: NaiveDateTime) -> Option<DateTime<Utc>> {
+    tz.from_local_datetime(&t)
+        .earliest()
+        .or_else(|| tz.from_local_datetime(&(t + Duration::hours(1))).earliest())
+        .map(|t| t.with_timezone(&Utc))
+}
+/// An event's start and end as instants. Times Graph stores in UTC (or with
+/// an offset) are used as they are, so a repeated hour at a DST change never
+/// moves them; only all-day events and times in an unknown named zone are
+/// read as wall-clock time in `tz`. The end is never before the start.
+pub fn instants<Tz: TimeZone>(tz: &Tz, v: &Value) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let (start_local, start_at) = boundary(tz, v, "start")?;
+    let start = match start_at {
+        Some(t) => t,
+        None => resolve(tz, start_local)?,
+    };
+    let end = match boundary(tz, v, "end") {
+        Some((_, Some(t))) => t,
+        Some((local, None)) => resolve(tz, local).unwrap_or(start),
+        None => start,
+    };
+    Some((start, end.max(start)))
 }
 pub fn event_in<Tz: TimeZone>(tz: &Tz, v: Value) -> Option<Event> {
     let (start, start_at) = boundary(tz, &v, "start")?;

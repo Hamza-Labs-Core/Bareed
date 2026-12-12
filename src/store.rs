@@ -12,6 +12,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    sync::{Condvar, Mutex},
+    time::Duration,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -42,11 +44,50 @@ pub fn val(v: &Value, path: &str) -> String {
 pub fn uid() -> String {
     Uuid::new_v4().simple().to_string()
 }
+/// A change counter threads can wait on. The store bumps `calendar` on every
+/// change to events, calendar lists or calendar visibility, so the reminder
+/// clock wakes at once for those and sleeps through mail traffic.
+#[derive(Default)]
+pub struct Signal {
+    /// (changes so far, closed)
+    state: Mutex<(u64, bool)>,
+    cv: Condvar,
+}
+impl Signal {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, bool)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn bump(&self) {
+        let mut s = self.lock();
+        s.0 = s.0.wrapping_add(1);
+        self.cv.notify_all();
+    }
+    /// Wakes every waiter for good; used when Bareed shuts down.
+    pub fn close(&self) {
+        self.lock().1 = true;
+        self.cv.notify_all();
+    }
+    pub fn current(&self) -> u64 {
+        self.lock().0
+    }
+    /// Waits until the count moves past `seen`, the signal closes or `timeout`
+    /// passes. Returns the count and whether the signal is closed.
+    pub fn wait(&self, seen: u64, timeout: Duration) -> (u64, bool) {
+        let guard = self.lock();
+        let (guard, _) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |s| s.0 == seen && !s.1)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+}
 pub struct Store {
     db: TransactionDB,
     cipher: Fernet,
     pub root: PathBuf,
     pub revision: AtomicU64,
+    /// Bumped on calendar changes only; see `Signal`.
+    pub calendar: Signal,
     search_key: [u8; 32],
 }
 type Tx<'a> = Transaction<'a, TransactionDB>;
@@ -129,6 +170,7 @@ impl Store {
             cipher,
             root: root.to_owned(),
             revision: AtomicU64::new(0),
+            calendar: Signal::default(),
             search_key,
         };
         // Retire only the built-in account. Keep any user-created drafts and
@@ -450,6 +492,7 @@ impl Store {
             }
         }
         self.commit(tx)?;
+        self.calendar.bump();
         // A mailbox removed before Bareed ever adopted its old sign-in.
         #[cfg(windows)]
         let _ = self.forget_msal_account(&config);
@@ -519,7 +562,14 @@ impl Store {
         } else {
             tx.delete(k)?;
         }
-        self.commit(tx)
+        self.commit(tx)?;
+        self.changed(kind);
+        Ok(())
+    }
+    fn changed(&self, kind: &str) {
+        if kind == "calendar" {
+            self.calendar.bump();
+        }
     }
     pub fn prune_organizer(
         &self,
@@ -733,7 +783,9 @@ impl Store {
             }
         }
         tx.put(k, self.pack(list))?;
-        self.commit(tx)
+        self.commit(tx)?;
+        self.calendar.bump();
+        Ok(())
     }
     pub fn hidden_calendars(&self, account: &str) -> Result<std::collections::HashSet<String>> {
         Ok(match self.db.get(key(&["calendars", account, "hidden"]))? {
@@ -755,7 +807,9 @@ impl Store {
             hidden.insert(id.to_owned());
         }
         tx.put(k, serde_json::to_vec(&hidden)?)?;
-        self.commit(tx)
+        self.commit(tx)?;
+        self.calendar.bump();
+        Ok(())
     }
     /// Reminders already shown for one account, kept across restarts.
     pub fn reminded(&self, account: &str) -> Result<std::collections::HashSet<String>> {
@@ -975,6 +1029,7 @@ impl Store {
         }
         tx.put(k, self.pack(&item))?;
         self.commit(tx)?;
+        self.changed(kind);
         Ok(item)
     }
     pub fn remove(&self, account: &str, kind: &str, id: &str) -> Result<()> {
@@ -988,7 +1043,9 @@ impl Store {
             return Err("Submission is in progress".into());
         }
         tx.delete(k)?;
-        self.commit(tx)
+        self.commit(tx)?;
+        self.changed(kind);
+        Ok(())
     }
     #[cfg(test)]
     pub fn ingest(&self, account: &str, id: &str, msg: Value, rules: &[Value]) -> Result<()> {

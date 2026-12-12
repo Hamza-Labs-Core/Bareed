@@ -1,6 +1,7 @@
 use crate::{wide, Desktop, Result};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::ComponentHandle;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT},
     System::LibraryLoader::GetModuleHandleW,
@@ -78,17 +79,29 @@ unsafe extern "system" fn callback(
     DefSubclassProc(hwnd, msg, w, l)
 }
 
-thread_local! {
-    /// The window the tray icon belongs to, while it is installed.
-    static ICON: std::cell::Cell<HWND> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+/// The window the tray icon belongs to, while it is installed. Set and
+/// cleared on the Slint thread; read from any thread to raise notifications.
+static ICON: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+/// Set once the tray icon could not be installed at all.
+static GAVE_UP: AtomicBool = AtomicBool::new(false);
+
+/// Records that Bareed runs without a tray icon, so callers stop waiting for one.
+pub fn gave_up() {
+    GAVE_UP.store(true, Ordering::Release);
+}
+pub fn unavailable() -> bool {
+    GAVE_UP.load(Ordering::Acquire)
 }
 
 /// Shows a notification from the tray icon; clicking it opens Bareed.
-/// Call on the Slint thread. Without a tray icon it does nothing.
-pub fn notify(title: &str, text: &str) {
-    let hwnd = ICON.with(|i| i.get());
+/// Safe on any thread, and meant for background threads: Shell_NotifyIconW
+/// can block on Explorer. Returns whether Windows took the notification;
+/// without a tray icon it does nothing and returns false. If the icon is
+/// removed meanwhile, Windows refuses the update for the stale handle.
+pub fn notify(title: &str, text: &str) -> bool {
+    let hwnd = ICON.load(Ordering::Acquire) as HWND;
     if hwnd.is_null() {
-        return;
+        return false;
     }
     let mut data = icon_data(hwnd);
     data.uFlags = NIF_INFO;
@@ -106,9 +119,7 @@ pub fn notify(title: &str, text: &str) {
     };
     copy(&mut data.szInfoTitle, title);
     copy(&mut data.szInfo, text);
-    unsafe {
-        Shell_NotifyIconW(NIM_MODIFY, &data);
-    }
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
 }
 
 // Created and removed on the Slint thread. Windows owns the shared resource icon.
@@ -135,13 +146,13 @@ impl Tray {
                 return Err("Windows notification area unavailable".into());
             }
         }
-        ICON.with(|i| i.set(hwnd));
+        ICON.store(hwnd as _, Ordering::Release);
         Ok(Self(hwnd))
     }
 }
 impl Drop for Tray {
     fn drop(&mut self) {
-        ICON.with(|i| i.set(std::ptr::null_mut()));
+        ICON.store(std::ptr::null_mut(), Ordering::Release);
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &icon_data(self.0));
             RemoveWindowSubclass(self.0, Some(callback), 1);

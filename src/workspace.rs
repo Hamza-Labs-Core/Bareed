@@ -30,9 +30,47 @@ fn choose_value(label: &str, options: &[&str], current: String) -> Field {
 }
 const INVITE: &str = "Invite people (email addresses, separated by commas)";
 const RESPOND: &str = "Respond to invitation";
-/// A mail message carrying a meeting request the user can answer.
+/// A mail message known to carry a meeting request the user can answer.
 fn invitation(v: &Value) -> bool {
     val(v, "/@odata.type").ends_with("eventMessageRequest") || v["meetingMessageType"] == "meetingRequest"
+}
+/// A message that may carry a meeting request: a known invitation, any
+/// meeting message Graph typed only as an eventMessage, or an invitation
+/// from another calendar (an "Invitation:" subject with an attachment). The
+/// answer buttons show for these; answering asks Microsoft for the meeting
+/// the message carries and stops with a clear message when there is none.
+/// Responses to the user's own meetings and cancellations never qualify.
+pub(crate) fn maybe_invitation(v: &Value) -> bool {
+    let kind = val(v, "/@odata.type");
+    let subject = val(v, "/subject").trim().to_lowercase();
+    if kind.ends_with("eventMessageResponse")
+        || matches!(val(v, "/meetingMessageType").as_str(), "meetingCancelled" | "meetingAccepted" | "meetingTenativelyAccepted" | "meetingTentativelyAccepted" | "meetingDeclined")
+        || subject.starts_with("canceled:")
+        || subject.starts_with("cancelled:")
+    {
+        return false;
+    }
+    invitation(v)
+        || kind.contains("eventMessage")
+        || (subject.starts_with("invitation:") && v["hasAttachments"] == true)
+}
+/// What Refresh asks for: an organizer view of an Outlook mailbox re-reads
+/// that collection (for the calendar, every calendar); elsewhere mail syncs.
+fn refresh_request(section: &str, provider: &str) -> Value {
+    match section {
+        "Calendar" | "People" | "Tasks" if provider == "outlook" => {
+            json!({"op":"refresh-organizer","kind":section_kind(section)})
+        }
+        _ => json!({"op":"sync"}),
+    }
+}
+fn section_kind(section: &str) -> &'static str {
+    match section {
+        "Calendar" => "calendar",
+        "People" => "people",
+        "Tasks" => "tasks",
+        _ => "",
+    }
 }
 /// A calendar's colour for the view, or none to use the accent.
 fn tint(month: &Month, calendar: &str) -> (slint::Color, bool) {
@@ -620,7 +658,7 @@ impl Workspace {
             ui.set_tools(strings(&[]));
             return Ok(());
         }
-        let invite = self.section == "Mail" && has && self.current().provider == "outlook" && invitation(&self.selected);
+        let invite = self.section == "Mail" && has && self.current().provider == "outlook" && maybe_invitation(&self.selected);
         ui.set_tools(strings(match (self.section.as_str(), has) {
             // Fewer mail actions for an invitation, so the answers fit the toolbar.
             ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Trash", "More"],
@@ -728,7 +766,7 @@ impl Workspace {
             "Accept" | "Tentative" | "Decline" => {
                 let target = match self.section.as_str() {
                     "Calendar" if calendar::is_invite(&v) => json!({"event":id}),
-                    "Mail" if invitation(&v) => json!({"message":id}),
+                    "Mail" if maybe_invitation(&v) => json!({"message":id}),
                     _ => return Err("Select a meeting invitation first.".into()),
                 };
                 if self.current().provider != "outlook" {
@@ -765,7 +803,7 @@ impl Workspace {
             "Refresh" => {
                 self.refresh(ui)?;
                 if self.connected() {
-                    return Ok(Some(json!({"op":"sync"})));
+                    return Ok(Some(refresh_request(&self.section, &self.current().provider)));
                 }
             }
             "Next page" | "Previous page" => {
@@ -980,10 +1018,13 @@ impl Workspace {
                             .map(|m| m.calendars.iter().filter(|c| c.can_edit).cloned().collect())
                             .unwrap_or_default();
                         if action == "New" && writable.len() > 1 {
-                            let names: Vec<&str> = writable.iter().map(|c| c.name.as_str()).collect();
-                            let default = writable.iter().find(|c| c.default).unwrap_or(&writable[0]).name.clone();
-                            fields.push(choose_value("Calendar", &names, default));
+                            // Labels never repeat, so the choice maps back to one calendar ID.
+                            let labels = calendar::labels(&writable);
+                            let names: Vec<&str> = labels.iter().map(String::as_str).collect();
+                            let default = writable.iter().position(|c| c.default).unwrap_or(0);
+                            fields.push(choose_value("Calendar", &names, labels[default].clone()));
                             self.draft_base["calendars"] = json!(writable.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+                            self.draft_base["calendarLabels"] = json!(labels);
                         }
                         ("Event", fields)
                     }
@@ -1267,11 +1308,9 @@ impl Workspace {
                 }
                 if let Some(i) = self.fields.iter().position(|f| f.label == "Calendar") {
                     let picked = self.form_value(i);
-                    let choices = &self.fields[i].choices;
-                    use slint::Model;
-                    let index = (0..choices.row_count()).find(|&n| choices.row_data(n).is_some_and(|c| c == picked.as_str()));
-                    if let Some(id) = index.and_then(|n| self.draft_base["calendars"].get(n)) {
-                        event["calendar"] = id.clone();
+                    match picked_calendar(&self.draft_base, &picked) {
+                        Some(id) => event["calendar"] = json!(id),
+                        None => return Err("Pick a calendar for the event.".into()),
                     }
                 }
                 event
@@ -1403,6 +1442,13 @@ impl Workspace {
     }
 }
 const MICROSOFT: &str = "Microsoft (Outlook.com, Hotmail, Live, Microsoft 365)";
+/// The calendar ID behind a picked label, from the labels and IDs the event
+/// form was built with (in the same order).
+fn picked_calendar(base: &Value, picked: &str) -> Option<String> {
+    let labels = base["calendarLabels"].as_array()?;
+    let index = labels.iter().position(|l| l.as_str() == Some(picked))?;
+    base["calendars"].get(index)?.as_str().map(str::to_owned)
+}
 pub fn provider_label(provider: &str) -> &'static str {
     match provider {
         "proton" => "Proton Mail Bridge",
@@ -1558,6 +1604,45 @@ mod setup_tests {
 }
 #[cfg(test)]
 mod event_form_tests {
+    use serde_json::json;
+
+    #[test]
+    fn calendars_with_the_same_name_stay_apart_in_the_picker() {
+        let source = |id: &str, name: &str| crate::calendar::Source {
+            id: id.into(), name: name.into(), color: None, shown: true, can_edit: true, default: false,
+        };
+        let writable = [source("a", "Work"), source("b", "Calendar"), source("c", "Work"), source("d", "Work 2"), source("e", "work")];
+        let labels = crate::calendar::labels(&writable);
+        assert_eq!(labels, ["Work", "Calendar", "Work 3", "Work 2", "work 4"]);
+        let base = json!({"calendars":["a","b","c","d","e"],"calendarLabels":labels});
+        for (label, id) in [("Work", "a"), ("Work 3", "c"), ("Work 2", "d"), ("work 4", "e")] {
+            assert_eq!(super::picked_calendar(&base, label).as_deref(), Some(id), "{label}");
+        }
+        assert_eq!(super::picked_calendar(&base, "Nope"), None);
+    }
+
+    #[test]
+    fn refresh_in_an_outlook_calendar_refreshes_the_calendars() {
+        assert_eq!(super::refresh_request("Calendar", "outlook"), json!({"op":"refresh-organizer","kind":"calendar"}));
+        assert_eq!(super::refresh_request("Tasks", "outlook"), json!({"op":"refresh-organizer","kind":"tasks"}));
+        assert_eq!(super::refresh_request("Mail", "outlook"), json!({"op":"sync"}));
+        assert_eq!(super::refresh_request("Calendar", "imap"), json!({"op":"sync"}));
+    }
+
+    #[test]
+    fn meeting_requests_are_answerable_even_when_graph_types_them_loosely() {
+        let m = |kind: &str, subject: &str, attached: bool| json!({"@odata.type":kind,"subject":subject,"hasAttachments":attached});
+        assert!(super::maybe_invitation(&m("#microsoft.graph.eventMessageRequest", "Sync", false)));
+        assert!(super::maybe_invitation(&json!({"meetingMessageType":"meetingRequest","subject":"Sync"})));
+        assert!(super::maybe_invitation(&m("#microsoft.graph.eventMessage", "Updated: Sync", false)), "verified on click");
+        assert!(super::maybe_invitation(&m("", "Invitation: Lunch @ Fri", true)), "an invitation from another calendar");
+        assert!(!super::maybe_invitation(&m("#microsoft.graph.eventMessageResponse", "Accepted: Sync", false)));
+        assert!(!super::maybe_invitation(&m("#microsoft.graph.eventMessage", "Canceled: Sync", false)));
+        assert!(!super::maybe_invitation(&json!({"@odata.type":"#microsoft.graph.eventMessage","meetingMessageType":"meetingCancelled","subject":"Sync"})));
+        assert!(!super::maybe_invitation(&m("", "Invitation: Lunch", false)));
+        assert!(!super::maybe_invitation(&m("", "Quarterly report", true)));
+        assert!(!super::invitation(&m("#microsoft.graph.eventMessage", "Updated: Sync", false)), "not labelled as one");
+    }
     #[test]
     fn overnight_and_all_day_times_from_the_form() {
         let hours = |(s, e): (String, String)| {

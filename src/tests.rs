@@ -1541,3 +1541,236 @@ fn shown_reminders_survive_a_restart_and_are_forgotten_after_the_event() {
     s.forget_reminded(now + chrono::Duration::hours(3)).unwrap();
     assert!(s.reminded(here).unwrap().is_empty());
 }
+
+#[test]
+fn calendars_refresh_at_startup_and_with_the_mail_sync_but_not_too_often() {
+    let accounts = [("o".to_owned(), "outlook".to_owned()), ("i".to_owned(), "imap".to_owned())];
+    let ops = |work: Vec<(String, Value)>| work.into_iter().map(|(a, r)| format!("{a}:{}", val(&r, "/op"))).collect::<Vec<_>>();
+    // At startup the calendars refresh even when mail syncs only on Refresh.
+    let mut last = None;
+    assert_eq!(ops(crate::background_work(&accounts, 0, 0, &mut last)), ["o:refresh-organizer"]);
+    assert!(crate::background_work(&accounts, 30, 0, &mut last).is_empty());
+    let mut last = None;
+    assert_eq!(ops(crate::background_work(&accounts, 0, 30, &mut last)), ["o:sync", "i:sync", "o:refresh-organizer"]);
+    assert!(crate::background_work(&accounts, 1, 30, &mut last).is_empty());
+    assert_eq!(ops(crate::background_work(&accounts, 30, 30, &mut last)), ["o:sync", "i:sync"], "calendars at most every 5 minutes");
+    assert_eq!(ops(crate::background_work(&accounts, 150, 30, &mut last)), ["o:sync", "i:sync", "o:refresh-organizer"]);
+}
+
+/// An event `days` from now in calendar `calendar`, as Graph returns it.
+fn soon(id: &str, calendar: &str, days: i64) -> Value {
+    let at = |h: i64| (chrono::Utc::now() + chrono::Duration::days(days) + chrono::Duration::hours(h)).format("%Y-%m-%dT%H:00:00.0000000").to_string();
+    let mut e = json!({"id":id,"subject":format!("Event {id}"),"start":{"dateTime":at(0),"timeZone":"UTC"},"end":{"dateTime":at(1),"timeZone":"UTC"},
+        "isReminderOn":true,"reminderMinutesBeforeStart":15});
+    if !calendar.is_empty() {
+        e["calendarId"] = json!(calendar);
+    }
+    e
+}
+
+#[test]
+fn one_failing_calendar_never_stops_the_others_or_keeps_deleted_calendars_events() {
+    let (url, log) = graph_fixture(|method, path, _query, _body, _base| match (method, path) {
+        ("GET", "/v1.0/me/calendars") => (200, json!({"value":[
+            {"id":"work","name":"Work","canEdit":true,"isDefaultCalendar":true},
+            {"id":"shared","name":"Shared","canEdit":false},
+            {"id":"fam","name":"Family","canEdit":true}]})),
+        ("GET", "/v1.0/me/calendars/work/calendarView") => (200, json!({"value":[soon("w1", "", 2)]})),
+        ("GET", "/v1.0/me/calendars/shared/calendarView") => graph_error(403, "ErrorAccessDenied"),
+        ("GET", "/v1.0/me/calendars/fam/calendarView") => (200, json!({"value":[soon("f1", "", 3)]})),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    for e in [soon("w-old", "work", 1), soon("s-keep", "shared", 1), soon("gone", "deleted", 1), soon("gone-later", "deleted", 900), soon("f-old", "fam", 1)] {
+        s.save_item(&id, "calendar", e).unwrap();
+    }
+    let err = jobs::execute(&s, &id, json!({"op":"refresh-organizer","kind":"calendar"})).unwrap_err().to_string();
+    assert!(err.contains("Shared") && err.contains("403"), "{err}");
+    // Every calendar was read, the one after the failure too.
+    let reads: Vec<String> = log.lock().unwrap().iter().map(|r| call_of(r).1).collect();
+    assert_eq!(reads.last().unwrap(), "/v1.0/me/calendars/fam/calendarView");
+    let mut ids: Vec<String> = s.events(&id).unwrap().iter().map(|e| val(e, "/id")).collect();
+    ids.sort();
+    // Fully read calendars are pruned; the failed one keeps its events;
+    // a deleted calendar's events go, even outside the sync window.
+    assert_eq!(ids, ["f1", "s-keep", "w1"]);
+    // Their reminders go with them.
+    let due: Vec<String> = s.events(&id).unwrap().iter().filter_map(|e| crate::reminders::reminder(&chrono::Utc, &id, e)).map(|d| d.subject).collect();
+    assert!(!due.iter().any(|d| d.contains("gone")), "{due:?}");
+}
+
+#[test]
+fn answering_a_series_updates_its_occurrences_and_an_unseen_meeting_is_fetched() {
+    let (url, log) = graph_fixture(|method, path, _query, _body, _base| match (method, path) {
+        ("POST", p) if p.starts_with("/v1.0/me/events/") => (202, Value::Null),
+        ("GET", "/v1.0/me/messages/msg-series") => (200, json!({"id":"msg-series","event":{"id":"series-1"}})),
+        ("GET", "/v1.0/me/messages/msg-other") => (200, json!({"id":"msg-other","event":{"id":"series-2"}})),
+        ("GET", "/v1.0/me/calendars") => (200, json!({"value":[{"id":"cal","name":"Calendar","canEdit":true}]})),
+        ("GET", "/v1.0/me/calendars/cal/calendarView") => {
+            let mut e = soon("new-9", "", 2);
+            e["responseStatus"] = json!({"response":"accepted"});
+            (200, json!({"value":[e]}))
+        }
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    for (event, master, day) in [("occ-1", "series-1", 1), ("occ-2", "series-1", 8), ("occ-x", "series-2", 2), ("occ-y", "series-2", 9)] {
+        let mut e = soon(event, "cal", day);
+        e["seriesMasterId"] = json!(master);
+        e["isOrganizer"] = json!(false);
+        e["responseStatus"] = json!({"response":"notResponded"});
+        s.save_item(&id, "calendar", e).unwrap();
+    }
+    let mail = |remote: &str| {
+        s.merge_remote(&id, remote, &json!({"@odata.type":"#microsoft.graph.eventMessageRequest","folder":"inbox","subject":"Weekly",
+            "receivedDateTime":"2026-12-10T09:00:00Z","body":{"content":"Weekly"}}), &[])
+        .unwrap();
+        s.remote_id(&id, remote).unwrap().unwrap()
+    };
+    let response = |e: &str| val(&s.record(&id, "calendar", e).unwrap(), "/responseStatus/response");
+    jobs::execute(&s, &id, json!({"op":"rsvp","body":{"message":mail("msg-series"),"response":"tentativelyAccept"}})).unwrap();
+    assert_eq!((response("occ-1"), response("occ-2"), response("occ-x")), ("tentativelyAccepted".into(), "tentativelyAccepted".into(), "notResponded".into()));
+    jobs::execute(&s, &id, json!({"op":"rsvp","body":{"message":mail("msg-other"),"response":"decline"}})).unwrap();
+    assert!(s.record(&id, "calendar", "occ-x").is_err() && s.record(&id, "calendar", "occ-y").is_err(), "every occurrence leaves");
+    assert!(!log.lock().unwrap().iter().any(|r| r.path.contains("calendarView")), "cached meetings need no fetch");
+    // Accepting a meeting Bareed never fetched brings it into the calendar.
+    jobs::execute(&s, &id, json!({"op":"rsvp","body":{"event":"new-9","response":"accept"}})).unwrap();
+    assert_eq!(response("new-9"), "accepted");
+    assert!(crate::reminders::reminder(&chrono::Utc, &id, &s.record(&id, "calendar", "new-9").unwrap()).is_some());
+}
+
+#[test]
+fn editing_attendees_keeps_optional_and_resource_people_as_they_were() {
+    let (url, log) = graph_fixture(|method, path, _query, body, _base| match (method, path) {
+        ("PATCH", p) if p.contains("/events/") => {
+            let mut e = graph_times(body.clone());
+            e["id"] = json!(p.rsplit('/').next().unwrap());
+            (200, e)
+        }
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    let mut e = soon("e1", "", 2);
+    e["attendees"] = json!([
+        {"emailAddress":{"name":"Bo","address":"Bo@Y.test"},"type":"optional","status":{"response":"accepted","time":"2026-12-01T00:00:00Z"}},
+        {"emailAddress":{"name":"Room 5","address":"room5@x.test"},"type":"resource","status":{"response":"accepted"}},
+        {"emailAddress":{"name":"Cy","address":"cy@x.test"},"type":"required","status":{"response":"none"}}]);
+    s.save_item(&id, "calendar", e).unwrap();
+    jobs::execute(&s, &id, json!({"op":"item","kind":"calendar","body":{"id":"e1","title":"Sync","start":"2026-12-20T09:00:00Z","end":"2026-12-20T10:00:00Z",
+        "attendees":"bo@y.test, room5@x.test, Ann <ann@x.test>"}}))
+    .unwrap();
+    let sent = writes(&log);
+    let people: Vec<(String, String, String)> = sent[0].2["attendees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (val(a, "/emailAddress/address"), val(a, "/type"), val(a, "/status/response")))
+        .collect();
+    assert_eq!(
+        people,
+        [
+            ("bo@y.test".into(), "optional".into(), "accepted".into()),
+            ("room5@x.test".into(), "resource".into(), "accepted".into()),
+            ("ann@x.test".into(), "required".into(), String::new()),
+        ],
+        "Cy was removed; Ann is new"
+    );
+    assert_eq!(val(&sent[0].2["attendees"][0], "/emailAddress/name"), "Bo", "the known name is kept");
+}
+
+#[test]
+fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_hidden_calendars() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let here = crate::calendar::LOCAL;
+    let account = outlook_account(&s, "http://127.0.0.1:9");
+    // Due now, but in a calendar switched off: no reminder.
+    s.save_item(&account, "calendar", json!({"id":"party","subject":"Hidden party","calendarId":"fam","isReminderOn":true,"reminderMinutesBeforeStart":15,
+        "start":{"dateTime":(chrono::Utc::now() + chrono::Duration::minutes(5)).format("%Y-%m-%dT%H:%M:00").to_string(),"timeZone":"UTC"},
+        "end":{"dateTime":(chrono::Utc::now() + chrono::Duration::minutes(65)).format("%Y-%m-%dT%H:%M:00").to_string(),"timeZone":"UTC"}}))
+    .unwrap();
+    s.show_calendar(&account, "fam", false).unwrap();
+    let add = |title: &str| {
+        let start = (chrono::Utc::now() + chrono::Duration::minutes(10)).format("%Y-%m-%dT%H:%M:00Z").to_string();
+        let end = (chrono::Utc::now() + chrono::Duration::minutes(70)).format("%Y-%m-%dT%H:%M:00Z").to_string();
+        jobs::execute(&s, here, json!({"op":"item","kind":"calendar","body":{"title":title,"start":start,"end":end,"reminder":15}})).unwrap();
+    };
+    add("Call");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let refuse = Arc::new(AtomicBool::new(true));
+    let r2 = refuse.clone();
+    let clock = crate::reminders::spawn(s.clone(), move |title, _| {
+        tx.send(title.to_owned()).unwrap();
+        // The system refuses the first notification.
+        !r2.swap(false, SeqCst)
+    });
+    let wait = std::time::Duration::from_secs(5);
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Call");
+    // Refused, so not recorded; it is tried again and then recorded.
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Call");
+    let recorded = Instant::now();
+    while s.reminded(here).unwrap().is_empty() && recorded.elapsed() < wait {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(s.reminded(here).unwrap().len(), 1);
+    // A new event's reminder registers at once, not on the next poll.
+    let added = Instant::now();
+    add("Standup");
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Standup");
+    assert!(added.elapsed() < std::time::Duration::from_secs(2), "{:?}", added.elapsed());
+    // Mail traffic doesn't wake it and nothing shows twice.
+    s.ingest(&account, "m1", mail("hello"), &[]).unwrap();
+    assert!(rx.recv_timeout(std::time::Duration::from_millis(600)).is_err());
+    // Switching the calendar back on reminds for it.
+    s.show_calendar(&account, "fam", true).unwrap();
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Hidden party");
+    let stopping = Instant::now();
+    clock.stop();
+    assert!(stopping.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn meeting_messages_from_a_graph_delta_page_offer_answers_only_when_they_may_be_invitations() {
+    let received = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let (url, _log) = graph_fixture(move |method, path, query, _body, base| match (method, path) {
+        ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id"})),
+        ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => graph_error(404, "ErrorFolderNotFound"),
+        ("GET", "/v1.0/me/mailFolders") => (200, json!({"value":[{"id":"inbox-id","displayName":"Inbox","childFolderCount":0}]})),
+        ("GET", "/v1.0/me/mailFolders/inbox-id/messages/delta") => {
+            assert!(query.starts_with("$select=") && !query.contains("meetingMessageType"), "{query}");
+            (200, crate::provider::fixtures::graph_invitation_delta(base, &received))
+        }
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    jobs::execute(&s, &id, json!({"op":"sync"})).unwrap();
+    let mut offered: Vec<(String, bool)> = s
+        .mail(&id, "inbox-id", "", 0, false, false, &|| false)
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let m = s.record(&id, "Mail", &e.id).unwrap();
+            (val(&m, "/subject"), crate::workspace::maybe_invitation(&m))
+        })
+        .collect();
+    offered.sort();
+    assert_eq!(
+        offered,
+        [
+            ("Accepted: Design review".into(), false),
+            ("Canceled: Offsite".into(), false),
+            ("Project sync".into(), true),
+            ("Quarterly report".into(), false),
+            ("Updated: Project sync".into(), true),
+        ]
+    );
+}

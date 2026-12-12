@@ -265,10 +265,45 @@ fn announce(ui: &Desktop, w: &Workspace, account: &str, fresh: &Value) {
     }
     let mailbox = w.accounts.iter().find(|a| a.id == account).map(|a| a.email.clone()).unwrap_or_default();
     let (title, text) = new_mail_text(fresh, &mailbox);
-    #[cfg(windows)]
-    tray::notify(&title, &text);
-    #[cfg(unix)]
-    unix::notify(&title, &text);
+    // The shell call can wait on Explorer; never on the UI thread.
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        tray::notify(&title, &text);
+        #[cfg(unix)]
+        unix::notify(&title, &text);
+    });
+}
+
+/// Timer ticks (2 s each) between background calendar refreshes at least:
+/// a calendar refresh reads every calendar, so it runs with the mail sync but
+/// no more than every five minutes.
+const CALENDAR_TICKS: u32 = 150;
+/// The background work due at timer tick `clock`: every mailbox's mail sync
+/// on the user's interval (`every` ticks, 0 for Refresh only), and each
+/// Outlook mailbox's calendars at startup and then with the mail sync, so
+/// reminders follow meetings made, moved or cancelled elsewhere. Each is its
+/// own job: a failing calendar never holds up mail. `accounts` are
+/// (id, provider); `last_calendar` is the tick of the last calendar refresh.
+fn background_work(accounts: &[(String, String)], clock: u32, every: u32, last_calendar: &mut Option<u32>) -> Vec<(String, Value)> {
+    let mail = every > 0 && clock % every == 0;
+    let calendars = match *last_calendar {
+        None => true,
+        Some(last) => mail && clock.wrapping_sub(last) >= CALENDAR_TICKS,
+    };
+    let mut work = vec![];
+    if mail {
+        work.extend(accounts.iter().map(|(id, _)| (id.clone(), json!({"op":"sync"}))));
+    }
+    if calendars {
+        *last_calendar = Some(clock);
+        work.extend(
+            accounts
+                .iter()
+                .filter(|(_, provider)| provider == "outlook")
+                .map(|(id, _)| (id.clone(), json!({"op":"refresh-organizer","kind":"calendar"}))),
+        );
+    }
+    work
 }
 
 /// One message names its sender and subject; several are summed up.
@@ -395,18 +430,31 @@ fn start() -> Result<()> {
                     }
                 });
                 let reminder_ui = ui.as_weak();
-                reminders::spawn(store.clone(), move |title, text| {
-                    // Notifications are raised on the UI thread, like new mail.
-                    let _ = reminder_ui.upgrade_in_event_loop(move |ui| {
-                        #[cfg(windows)]
-                        tray::notify(&title, &text);
-                        #[cfg(unix)]
-                        unix::notify(&title, &text);
-                        if ui.get_form().is_empty() {
-                            ui.set_status(format!("{title} · {text}").into());
-                        }
-                    });
+                let clock = reminders::spawn(store.clone(), move |title, text| {
+                    // Raised on the reminder thread: the shell call can wait on Explorer.
+                    #[cfg(windows)]
+                    let notified = tray::notify(title, text);
+                    #[cfg(unix)]
+                    let notified = {
+                        unix::notify(title, text);
+                        true
+                    };
+                    let line = format!("{title} · {text}");
+                    let posted = reminder_ui
+                        .upgrade_in_event_loop(move |ui| {
+                            if ui.get_form().is_empty() {
+                                ui.set_status(line.into());
+                            }
+                        })
+                        .is_ok();
+                    // Without any tray icon the status line is all there is.
+                    #[cfg(windows)]
+                    let notified = notified || (tray::unavailable() && posted);
+                    #[cfg(unix)]
+                    let _ = posted;
+                    notified
                 });
+                CLOCK.with(|c| *c.borrow_mut() = Some(clock));
                 workers(store.clone(), provider_rx, ui.as_weak(), 2);
                 workers(store.clone(), rx, ui.as_weak(), 2);
                 let reader = reader::Reader::new(store.clone(), ui.as_weak());
@@ -574,7 +622,8 @@ fn start() -> Result<()> {
     let version = Cell::new(u64::MAX);
     let updates = Timer::default();
     let tick = Cell::new(0u32);
-    let scheduled = RefCell::new(std::collections::VecDeque::<String>::new());
+    let scheduled = RefCell::new(std::collections::VecDeque::<(String, Value)>::new());
+    let last_calendar = Cell::new(None);
     updates.start(TimerMode::Repeated, Duration::from_secs(2), {
         let weak = ui.as_weak();
         let send = send.clone();
@@ -593,16 +642,20 @@ fn start() -> Result<()> {
                         let mut queue = scheduled.borrow_mut();
                         // The timer ticks every 2 s; 0 minutes means sync only on Refresh.
                         let every = ui.get_sync_minutes().max(0) as u32 * 30;
-                        if every > 0 && clock % every == 0 && queue.is_empty() {
-                            queue.extend(w.accounts.iter().map(|a| a.id.clone()));
+                        if queue.is_empty() {
+                            let accounts: Vec<(String, String)> =
+                                w.accounts.iter().map(|a| (a.id.clone(), a.provider.clone())).collect();
+                            let mut last = last_calendar.get();
+                            queue.extend(background_work(&accounts, clock, every, &mut last));
+                            last_calendar.set(last);
                         }
-                        while let Some(account) = queue.front() {
+                        while let Some((account, request)) = queue.front() {
                             if !send.submit(
                                 Work {
                                     account: account.clone(),
                                     view: u64::MAX,
                                     form: u64::MAX,
-                                    request: json!({"op":"sync"}),
+                                    request: request.clone(),
                                 },
                                 true,
                             ) {
@@ -643,7 +696,10 @@ fn start() -> Result<()> {
             match tray::Tray::install(&ui) {
                 Ok(icon) => *slot.borrow_mut() = Some(icon),
                 Err(_) if attempts.get() < 50 => return,
-                Err(error) => ui.set_status(format!("Tray unavailable: {error}").into()),
+                Err(error) => {
+                    tray::gave_up();
+                    ui.set_status(format!("Tray unavailable: {error}").into())
+                }
             }
             if let Some(timer) = timer.upgrade() {
                 timer.stop();
@@ -653,11 +709,17 @@ fn start() -> Result<()> {
     };
     #[cfg(unix)]
     let _platform = unix::install(&ui);
-    ui.run()?;
+    let ran = ui.run();
+    // Stop the reminder clock before the window and tray go away.
+    if let Some(clock) = CLOCK.with(|c| c.borrow_mut().take()) {
+        clock.stop();
+    }
+    ran?;
     Ok(())
 }
 thread_local! {
     static DB:RefCell<Option<Arc<store::Store>>>=const{RefCell::new(None)};
+    static CLOCK: RefCell<Option<reminders::Clock>> = const { RefCell::new(None) };
 }
 fn main() {
     if env::args().nth(1).as_deref() == Some("--provider") {

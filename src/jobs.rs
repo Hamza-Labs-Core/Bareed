@@ -369,6 +369,85 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
     Ok(json!({"newMail": fresh}))
 }
 
+/// Fetches one organizer collection from the provider and prunes what it no
+/// longer has. For calendars, each calendar counts on its own: events are
+/// pruned only from calendars read in full, events of calendars no longer
+/// listed are removed, and calendars that failed are reported after the
+/// others are saved.
+fn refresh_organizer(s: &Store, account: &str, kind: &str) -> Result<()> {
+    if !matches!(kind, "calendar" | "people" | "tasks") {
+        return Err("Unknown collection.".into());
+    }
+    let _guard = AccountSync::claim(s, &format!("{account}/{kind}"))?;
+    let version = s.organizer_version(account, kind)?;
+    let config = s.config(account)?;
+    let mut seen = HashSet::new();
+    // Calendar sync covers a window; only events starting inside it may be pruned.
+    let now = Utc::now();
+    let window = (now - chrono::Duration::days(120), now + chrono::Duration::days(400));
+    let mut t = Transport::open(
+        s,
+        &config,
+        json!({"op":"list-organizer","kind":kind,
+               "start":window.0.format("%Y-%m-%dT00:00:00Z").to_string(),
+               "end":window.1.format("%Y-%m-%dT00:00:00Z").to_string()}),
+    )?;
+    let mut listed: Option<HashSet<String>> = None;
+    let mut done = HashSet::new();
+    let mut failed = vec![];
+    loop {
+        let event = checked(t.read()?)?;
+        if event["ok"] == true {
+            break;
+        }
+        if let Some(list) = event["calendars"].as_array() {
+            s.set_calendars(account, &event["calendars"])?;
+            listed = Some(list.iter().map(|c| val(c, "/id")).collect());
+            continue;
+        }
+        if let Some(id) = event["calendarDone"].as_str() {
+            done.insert(id.to_owned());
+            continue;
+        }
+        if event["calendarFailed"].is_string() {
+            failed.push(format!("{} ({})", val(&event, "/name"), val(&event, "/reason").trim_end_matches('.')));
+            continue;
+        }
+        let item = &event["item"];
+        let id = required(item, "/id")?;
+        s.cache_organizer(account, kind, &version, &id, Some(item))?;
+        seen.insert(id);
+    }
+    drop(t);
+    let in_window = |v: &Value| {
+        crate::calendar::event_in(&Utc, v.clone()).is_some_and(|e| {
+            let (start, end) = (e.start.and_utc(), e.end.and_utc());
+            end >= window.0.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc()
+                && start < window.1.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc()
+        })
+    };
+    let covered = |v: &Value| {
+        if kind != "calendar" {
+            return true;
+        }
+        let calendar = val(v, "/calendarId");
+        match &listed {
+            // The calendar was deleted or unshared: all its events go.
+            Some(list) if !calendar.is_empty() && !list.contains(&calendar) => true,
+            // Saved before Bareed knew its calendar: only a complete read
+            // of every calendar shows it is gone.
+            Some(_) if calendar.is_empty() => failed.is_empty() && in_window(v),
+            Some(_) => done.contains(&calendar) && in_window(v),
+            None => in_window(v),
+        }
+    };
+    s.prune_organizer(account, kind, &version, &seen, &covered)?;
+    if !failed.is_empty() {
+        return Err(format!("Some calendars couldn't be refreshed: {}.", failed.join("; ")).into());
+    }
+    Ok(())
+}
+
 /// Answers a meeting invitation, from the calendar (`event`) or from the
 /// invitation message (`message`, a local mail ID). Microsoft must confirm
 /// first; only then does the local copy change. A failure changes nothing.
@@ -391,15 +470,29 @@ fn respond(s: &Store, account: &str, b: &Value) -> Result<Value> {
     }
     let answer = call(s, &config, request)?;
     let event = val(&answer, "/event");
-    if let Ok(mut stored) = s.record(account, "calendar", &event) {
+    // An invitation to a series answers its master, which the calendar never
+    // stores: its cached occurrences change with it.
+    let mut matched = false;
+    for mut stored in s.events(account)? {
+        let id = val(&stored, "/id");
+        if event.is_empty() || (id != event && val(&stored, "/seriesMasterId") != event) {
+            continue;
+        }
+        matched = true;
         if response == "decline" {
             // Microsoft takes a declined meeting off the calendar.
-            s.remove(account, "calendar", &event)?;
+            s.remove(account, "calendar", &id)?;
         } else {
             let status = if response == "accept" { "accepted" } else { "tentativelyAccepted" };
             stored["responseStatus"] = json!({"response":status,"time":Utc::now().to_rfc3339()});
             s.save_item(account, "calendar", stored)?;
         }
+    }
+    // A meeting accepted before the calendar ever fetched it: fetch it now so
+    // it shows and reminds. The answer already went through, so a failed
+    // fetch only waits for the next calendar refresh.
+    if !matched && response != "decline" {
+        let _ = refresh_organizer(s, account, "calendar");
     }
     Ok(json!({"ok":true,"response":response}))
 }
@@ -480,48 +573,7 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                 json!({"op":"autoconfig","email":email}),
             );
         }
-        "refresh-organizer" => {
-            if !matches!(kind.as_str(), "calendar" | "people" | "tasks") {
-                return Err("Unknown collection.".into());
-            }
-            let _guard = AccountSync::claim(s, &format!("{account}/{kind}"))?;
-            let version = s.organizer_version(account, &kind)?;
-            let config = s.config(account)?;
-            let mut seen = HashSet::new();
-            // Calendar sync covers a window; only events starting inside it may be pruned.
-            let now = Utc::now();
-            let window = (now - chrono::Duration::days(120), now + chrono::Duration::days(400));
-            let mut t = Transport::open(
-                s,
-                &config,
-                json!({"op":"list-organizer","kind":kind,
-                       "start":window.0.format("%Y-%m-%dT00:00:00Z").to_string(),
-                       "end":window.1.format("%Y-%m-%dT00:00:00Z").to_string()}),
-            )?;
-            loop {
-                let event = checked(t.read()?)?;
-                if event["ok"] == true {
-                    break;
-                }
-                if event["calendars"].is_array() {
-                    s.set_calendars(account, &event["calendars"])?;
-                    continue;
-                }
-                let item = &event["item"];
-                let id = required(item, "/id")?;
-                s.cache_organizer(account, &kind, &version, &id, Some(item))?;
-                seen.insert(id);
-            }
-            let in_window = |v: &Value| {
-                kind != "calendar"
-                    || crate::calendar::event_in(&Utc, v.clone()).is_some_and(|e| {
-                        let (start, end) = (e.start.and_utc(), e.end.and_utc());
-                        end >= window.0.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc()
-                            && start < window.1.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc()
-                    })
-            };
-            s.prune_organizer(account, &kind, &version, &seen, &in_window)?;
-        }
+        "refresh-organizer" => refresh_organizer(s, account, &kind)?,
         "sync" => return sync(s, account),
         "mail" => s.mail_action(account, &id, b.clone())?,
         "run" => return Ok(json!({"matched":s.run_rules(account,&required(b,"/folder")?)?})),
@@ -637,11 +689,14 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                         }
                         // Microsoft sends the invitations when the event is saved with attendees.
                         if let Some(line) = b["attendees"].as_str() {
-                            let mut people = crate::provider::mime::graph_recipients(line)
+                            let typed = crate::provider::mime::graph_recipients(line)
                                 .map_err(|e| format!("Check the invited addresses. {e}"))?;
-                            for p in people.as_array_mut().into_iter().flatten() {
-                                p["type"] = json!("required");
-                            }
+                            // People already invited keep their attendee type and response.
+                            let existing = match b["id"].as_str() {
+                                Some(id) => s.record(account, "calendar", id).unwrap_or_default(),
+                                None => Value::Null,
+                            };
+                            let people = crate::calendar::merge_attendees(&typed, &existing);
                             if people.as_array().is_some_and(|a| !a.is_empty()) && !outlook {
                                 return Err("Inviting people needs a Microsoft account. This calendar can't send invitations.".into());
                             }
