@@ -309,7 +309,7 @@ export component Desktop inherits Window {
                                         Rectangle {width:18px; Image {width:16px;height:16px;source:@image-url("icons/attach.svg");colorize:Colors.muted;} }
                                         VerticalLayout {alignment:center;spacing:0px;horizontal-stretch:1;
                                             Label {text:a.name;font-weight:600;height:18px;}
-                                            Label {text:a.risky ? a.size + " · Can run programs, so it can only be saved" : a.size;font-size:11px;color:Colors.muted;height:16px;}
+                                            Label {text:a.risky ? a.size + " · Save it to use it; Bareed opens only documents, pictures and media" : a.size;font-size:11px;color:Colors.muted;height:16px;}
                                         }
                                         if !a.risky: Action {text:"Open";hint:"Open " + a.name;height:30px;trigger=>{root.attachment("Open",i);}}
                                         Action {text:"Save";hint:"Save " + a.name;height:30px;trigger=>{root.attachment("Save",i);}}

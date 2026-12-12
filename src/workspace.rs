@@ -55,9 +55,11 @@ pub struct Workspace {
     /// Settings behind the open setup form, and which config key each field edits.
     setup: Value,
     setup_keys: Vec<&'static str>,
-    /// Files listed in the compose form, in order: `{"keep":i,...}` keeps a
-    /// stored file, anything else carries a new file's bytes.
-    compose_files: Vec<Value>,
+    /// Files listed in the compose form, in order.
+    compose_files: Vec<ComposeFile>,
+    /// Message saves and sends dispatched and not yet finished, including
+    /// ones whose form was cancelled.
+    pub writes_pending: usize,
     /// File pickers and reads still running for the open compose form.
     pub attaching: usize,
 }
@@ -94,6 +96,7 @@ impl Workspace {
             setup_keys: vec![],
             compose_files: vec![],
             attaching: 0,
+            writes_pending: 0,
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
@@ -771,6 +774,11 @@ impl Workspace {
             "Compose" | "Reply" | "Reply all" | "Forward" | "Edit"
                 if action != "Edit" || self.section == "Drafts" =>
             {
+                // A cancelled save may still be writing this draft: editing the
+                // copy shown now could undo it.
+                if action == "Edit" && self.writes_pending > 0 {
+                    return Err("Wait for the draft to finish saving.".into());
+                }
                 if action == "Edit" && (v["delivery"].is_string() || v["scheduledAt"].is_string()) {
                     return Err("This draft is locked by its delivery status.".into());
                 }
@@ -844,8 +852,12 @@ impl Workspace {
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .enumerate()
-                        .map(|(i, a)| json!({"keep":i,"name":a["name"],"size":a["size"]}))
+                        .map(|a| ComposeFile {
+                            id: val(a, "/id"),
+                            name: val(a, "/name"),
+                            size: a["size"].as_u64().unwrap_or(0),
+                            picked: None,
+                        })
                         .collect();
                 }
                 ui.set_form_attach(true);
@@ -1060,12 +1072,14 @@ impl Workspace {
                     return Err("Wait for the files to finish attaching.".into());
                 }
                 let mut d = self.draft_base.clone();
+                // Ids only: picked files' bytes stay off the UI thread, and the
+                // job refuses a plan naming a file that is not there.
                 d["attachmentPlan"] = json!(self
                     .compose_files
                     .iter()
-                    .map(|f| match f.get("keep") {
-                        Some(i) => json!({"keep":i}),
-                        None => json!({"name":f["name"],"contentType":f["contentType"],"contentBytes":f["contentBytes"]}),
+                    .map(|f| match f.picked {
+                        Some(_) => json!({"new":f.id}),
+                        None => json!({"keep":f.id}),
                     })
                     .collect::<Vec<_>>());
                 d["to"] = json!(f(0));
@@ -1313,9 +1327,9 @@ impl Workspace {
     }
     pub fn failed_draft(&mut self, id: &str) {
         self.editing = id.into();
-        // The draft now holds the files in the order the form lists them.
-        for (i, f) in self.compose_files.iter_mut().enumerate() {
-            *f = json!({"keep":i,"name":f["name"],"size":f["size"]});
+        // The draft now holds the files, each under the id the form knows it by.
+        for f in &mut self.compose_files {
+            f.picked = None;
         }
     }
     /// The reading pane's file list: names and sizes only, never the bytes.
@@ -1356,35 +1370,47 @@ impl Workspace {
         if self.selected_id.is_empty() || self.attachment_name(i).is_none() {
             return None;
         }
-        let mut job = json!({"op":"open-attachment","kind":self.kind(),"id":self.selected_id,"index":i});
+        let file = val(&self.selected["attachmentList"][i], "/id");
+        let mut job = json!({"op":"open-attachment","kind":self.kind(),"id":self.selected_id,"file":file});
         if let Some(path) = path {
             job["op"] = json!("save-attachment");
             job["path"] = json!(path);
         }
         Some(job)
     }
+    /// The picked files the open compose form lists. A save or send holds
+    /// them until it finishes, even if the form is cancelled meanwhile.
+    pub fn held_files(&self) -> Vec<std::sync::Arc<crate::attachments::Picked>> {
+        self.compose_files.iter().filter_map(|f| f.picked.clone()).collect()
+    }
     /// What the open compose form already carries, in bytes.
     pub fn compose_size(&self) -> u64 {
-        self.compose_files.iter().map(|f| f["size"].as_u64().unwrap_or(0)).sum()
+        self.compose_files.iter().map(|f| f.size).sum()
     }
     /// Files read from disk for the compose form `form`, if it is still open.
-    pub fn add_files(&mut self, form: u64, files: Vec<Value>, mut problems: Vec<String>, ui: &Desktop) {
+    pub fn add_files(
+        &mut self,
+        form: u64,
+        files: Vec<std::sync::Arc<crate::attachments::Picked>>,
+        mut problems: Vec<String>,
+        ui: &Desktop,
+    ) {
         if form != self.form_version {
             return;
         }
         self.attaching = self.attaching.saturating_sub(1);
         for f in files {
-            let size = f["size"].as_u64().unwrap_or(0);
+            let size = f.bytes.len() as u64;
             // Two pickers may have run at once: check the total again here.
             if self.compose_size() + size > crate::attachments::SEND_LIMIT {
                 problems.push(format!(
                     "{} would take this message past the {} limit.",
-                    val(&f, "/name"),
+                    f.name,
                     crate::attachments::size_label(crate::attachments::SEND_LIMIT)
                 ));
                 continue;
             }
-            self.compose_files.push(f);
+            self.compose_files.push(ComposeFile { id: f.id.clone(), name: f.name.clone(), size, picked: Some(f) });
         }
         self.show_compose_files(ui);
         ui.set_status(problems.join(" ").into());
@@ -1400,8 +1426,8 @@ impl Workspace {
             self.compose_files
                 .iter()
                 .map(|f| Attachment {
-                    name: val(f, "/name").into(),
-                    size: crate::attachments::size_label(f["size"].as_u64().unwrap_or(0)).into(),
+                    name: f.name.as_str().into(),
+                    size: crate::attachments::size_label(f.size).into(),
                     risky: false,
                 })
                 .collect(),
@@ -1410,6 +1436,14 @@ impl Workspace {
         let height = 150.0 + 75.0 * self.fields.len() as f32 + 190.0 + 44.0 + 34.0 * self.compose_files.len() as f32;
         ui.set_form_height(height.clamp(240.0, 760.0));
     }
+}
+/// A file listed in the compose form: one the message already has (kept by
+/// its stored id), or one the user picked, whose bytes `picked` holds.
+struct ComposeFile {
+    id: String,
+    name: String,
+    size: u64,
+    picked: Option<std::sync::Arc<crate::attachments::Picked>>,
 }
 const MICROSOFT: &str = "Microsoft (Outlook.com, Hotmail, Live, Microsoft 365)";
 pub fn provider_label(provider: &str) -> &'static str {
