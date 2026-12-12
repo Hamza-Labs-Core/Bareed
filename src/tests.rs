@@ -310,8 +310,18 @@ fn native_window_responds_and_closes_during_stalled_provider_io() {
     unsafe {
         PostMessageW(hwnd, crate::tray::TRAY, 1, WM_LBUTTONUP as isize);
     }
+    // IsIconic turns false before Windows has moved the window back from
+    // its minimized spot (-32000, -32000) and given it its normal size, and
+    // the clicks below are placed from the client size. Wait for both.
+    let restored = || {
+        let mut window = windows_sys::Win32::Foundation::RECT::default();
+        let mut client = windows_sys::Win32::Foundation::RECT::default();
+        (unsafe { IsIconic(hwnd) == 0 && GetWindowRect(hwnd, &mut window) != 0 && GetClientRect(hwnd, &mut client) != 0 })
+            && window.left > -32000
+            && client.bottom > 300
+    };
     let restore_deadline = Instant::now() + Duration::from_secs(2);
-    while unsafe { IsIconic(hwnd) } != 0 {
+    while !restored() {
         assert!(
             Instant::now() < restore_deadline,
             "Tray callback did not restore Bareed"
@@ -347,10 +357,26 @@ fn native_window_responds_and_closes_during_stalled_provider_io() {
         }
         // End Windows' modal sizing loop without injecting a client mouse-up.
         // Otherwise Windows can consume the next test click to end the resize.
-        thread::sleep(Duration::from_millis(160));
+        // An Escape that arrives before the loop starts is lost, so wait for
+        // it, a while: Windows starts none for a window in the background.
+        let in_move_size = || {
+            let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            let thread = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) };
+            (unsafe { GetGUIThreadInfo(thread, &mut info) }) != 0 && info.flags & GUI_INMOVESIZE != 0
+        };
+        let pressed = Instant::now();
+        while !in_move_size() && pressed.elapsed() < Duration::from_millis(500) {
+            thread::sleep(Duration::from_millis(5));
+        }
         unsafe {
             PostMessageW(hwnd, WM_KEYDOWN, 0x1b, 1);
             PostMessageW(hwnd, WM_KEYUP, 0x1b, 0);
+        }
+        let escaped = Instant::now();
+        while in_move_size() {
+            assert!(escaped.elapsed() < Duration::from_secs(3), "Escape did not end the native move or resize at ({x}, {y})");
+            thread::sleep(Duration::from_millis(5));
         }
         thread::sleep(Duration::from_millis(160));
     };
