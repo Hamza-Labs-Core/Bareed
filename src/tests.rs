@@ -342,7 +342,14 @@ fn native_window_responds_and_closes_during_stalled_provider_io() {
             PostMessageW(hwnd, WM_MOUSEMOVE, 0, point);
             PostMessageW(hwnd, WM_LBUTTONDOWN, 1, point);
         }
-        thread::sleep(Duration::from_millis(300));
+        // End Windows' modal sizing loop without injecting a client mouse-up.
+        // Otherwise Windows can consume the next test click to end the resize.
+        thread::sleep(Duration::from_millis(160));
+        unsafe {
+            PostMessageW(hwnd, WM_KEYDOWN, 0x1b, 1);
+            PostMessageW(hwnd, WM_KEYUP, 0x1b, 0);
+        }
+        thread::sleep(Duration::from_millis(160));
     };
     native_drag(300, 16);
     click(25, rect.bottom * 96 / dpi - 24);
