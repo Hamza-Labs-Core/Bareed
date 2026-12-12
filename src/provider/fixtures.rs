@@ -1,0 +1,326 @@
+//! Loopback mail and HTTP servers for tests. Nothing here touches the network
+//! beyond 127.0.0.1.
+use rustls::{
+    pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
+    ServerConfig, ServerConnection, StreamOwned,
+};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{Arc, Mutex},
+};
+
+/// A self-signed certificate like the one Proton Mail Bridge exports.
+pub struct Cert {
+    pub pem: String,
+    pub server: Arc<ServerConfig>,
+}
+pub fn cert() -> Cert {
+    let ck = rcgen::generate_simple_self_signed(vec!["Example Bridge".into(), "localhost".into()]).unwrap();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+    let server = ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![ck.cert.der().clone()], key)
+        .unwrap();
+    Cert {
+        pem: ck.cert.pem(),
+        server: Arc::new(server),
+    }
+}
+
+enum Stream {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
+}
+impl Read for Stream {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.read(b),
+            Stream::Tls(s) => s.read(b),
+        }
+    }
+}
+impl Write for Stream {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.write(b),
+            Stream::Tls(s) => s.write(b),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Stream::Plain(s) => s.flush(),
+            Stream::Tls(s) => s.flush(),
+        }
+    }
+}
+pub struct Conn {
+    r: Option<BufReader<Stream>>,
+    tls: Arc<ServerConfig>,
+}
+impl Conn {
+    pub fn line(&mut self) -> Option<String> {
+        let mut l = String::new();
+        match self.r.as_mut()?.read_line(&mut l) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(l),
+        }
+    }
+    pub fn read_exact(&mut self, n: usize) -> Vec<u8> {
+        let mut b = vec![0; n];
+        self.r.as_mut().unwrap().read_exact(&mut b).unwrap();
+        b
+    }
+    pub fn send(&mut self, data: &[u8]) {
+        let s = self.r.as_mut().unwrap().get_mut();
+        let _ = s.write_all(data);
+        let _ = s.flush();
+    }
+    pub fn say(&mut self, line: &str) {
+        self.send(format!("{line}\r\n").as_bytes());
+    }
+    pub fn is_tls(&self) -> bool {
+        matches!(self.r.as_ref().map(|r| r.get_ref()), Some(Stream::Tls(_)))
+    }
+    pub fn secure(&mut self) {
+        let Stream::Plain(tcp) = self.r.take().unwrap().into_inner() else { panic!("already TLS") };
+        let conn = ServerConnection::new(self.tls.clone()).unwrap();
+        self.r = Some(BufReader::new(Stream::Tls(Box::new(StreamOwned::new(conn, tcp)))));
+    }
+    /// Drops the connection without a reply, like a network failure.
+    pub fn drop_connection(&mut self) {
+        if let Some(r) = self.r.take() {
+            match r.into_inner() {
+                Stream::Plain(s) => drop(s.shutdown(std::net::Shutdown::Both)),
+                Stream::Tls(s) => drop(s.sock.shutdown(std::net::Shutdown::Both)),
+            }
+        }
+    }
+}
+/// Serves each accepted connection on its own thread; returns the port.
+pub fn serve(tls: Arc<ServerConfig>, implicit: bool, handler: impl Fn(Conn) + Send + Sync + 'static) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handler = Arc::new(handler);
+    std::thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            let (handler, tls) = (handler.clone(), tls.clone());
+            std::thread::spawn(move || {
+                let mut c = Conn {
+                    r: Some(BufReader::new(Stream::Plain(s))),
+                    tls,
+                };
+                if implicit {
+                    c.secure();
+                }
+                handler(c)
+            });
+        }
+    });
+    port
+}
+
+#[derive(Default)]
+pub struct ImapState {
+    pub seen: bool,
+    pub login_tls: Option<bool>,
+    pub moved_to: Option<String>,
+    /// The server acknowledges STORE but forgets the flag.
+    pub forget_flags: bool,
+}
+pub const INVOICE: &[u8] = b"From: Bills <bills@example.test>\r\nSubject: Invoice-07.pdf\r\n\r\nAmount due";
+/// One INBOX message (UID 7, UIDVALIDITY 42) and an empty Archive.
+pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
+    serve(tls, false, move |mut c| {
+        c.say("* OK local IMAP");
+        let mut selected = String::new();
+        while let Some(data) = c.line() {
+            let parts: Vec<&str> = data.trim().splitn(3, ' ').collect();
+            let (tag, cmd, rest) = (parts[0], parts.get(1).copied().unwrap_or("").to_uppercase(), parts.get(2).copied().unwrap_or(""));
+            let sub = rest.split(' ').next().unwrap_or("").to_uppercase();
+            let mut s = state.lock().unwrap();
+            match (cmd.as_str(), sub.as_str()) {
+                ("CAPABILITY", _) => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE"),
+                ("STARTTLS", _) => {
+                    c.say(&format!("{tag} OK begin TLS"));
+                    drop(s);
+                    c.secure();
+                    continue;
+                }
+                ("LOGIN", _) => s.login_tls = Some(c.is_tls()),
+                ("LIST", _) => {
+                    c.say(r#"* LIST (\HasNoChildren) "/" "INBOX""#);
+                    c.say(r#"* LIST (\HasNoChildren \Archive) "/" "Archive""#);
+                    c.say(r#"* LIST (\Noselect) "/" "Labels""#);
+                }
+                ("SELECT" | "EXAMINE", _) => {
+                    selected = rest.trim_matches('"').to_owned();
+                    let (n, v) = if selected == "INBOX" { (1, 42) } else { (0, 99) };
+                    c.say(&format!("* {n} EXISTS"));
+                    c.say(&format!("* OK [UIDVALIDITY {v}] valid"));
+                    c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged)] limited");
+                }
+                ("UID", "SEARCH") => c.say(if selected == "INBOX" { "* SEARCH 7" } else { "* SEARCH" }),
+                ("UID", "FETCH") if selected == "INBOX" => {
+                    let flags = if s.seen { r"\Seen" } else { "" };
+                    if rest.to_uppercase().contains("BODY.PEEK[]") {
+                        c.say(&format!(
+                            "* 1 FETCH (UID 7 FLAGS ({flags}) INTERNALDATE \"10-Dec-2026 08:00:00 +0000\" BODY[] {{{}}}",
+                            INVOICE.len()
+                        ));
+                        c.send(INVOICE);
+                        c.say(")");
+                    } else {
+                        c.say(&format!("* 1 FETCH (UID 7 FLAGS ({flags}))"));
+                    }
+                }
+                ("UID", "STORE") => {
+                    if !s.forget_flags {
+                        s.seen = rest.contains("+FLAGS");
+                        let flags = if s.seen { r"\Seen" } else { "" };
+                        c.say(&format!("* 1 FETCH (UID 7 FLAGS ({flags}))"));
+                    }
+                }
+                ("UID", "MOVE") => {
+                    s.moved_to = Some(rest.rsplit(' ').next().unwrap_or("").trim_matches('"').to_owned());
+                    c.say("* OK [COPYUID 99 7 12] moved");
+                    c.say("* 1 EXPUNGE");
+                }
+                ("LOGOUT", _) => {
+                    c.say("* BYE closing");
+                    c.say(&format!("{tag} OK logged out"));
+                    return;
+                }
+                _ => {}
+            }
+            c.say(&format!("{tag} OK completed"));
+        }
+    })
+}
+
+#[derive(Default)]
+pub struct SmtpState {
+    pub login_tls: Option<bool>,
+    pub envelope: Vec<String>,
+    pub message: Vec<u8>,
+    /// Hang up after the message data instead of answering.
+    pub drop_after_data: bool,
+    pub reject_data: bool,
+    /// Answer the message data with an unexpected positive code.
+    pub odd_data_reply: bool,
+}
+pub fn smtp(tls: Arc<ServerConfig>, state: Arc<Mutex<SmtpState>>) -> u16 {
+    serve(tls, false, move |mut c| {
+        c.say("220 local SMTP");
+        while let Some(data) = c.line() {
+            let cmd = data.split_whitespace().next().unwrap_or("").to_uppercase();
+            match cmd.as_str() {
+                "EHLO" => {
+                    c.say("250-localhost");
+                    c.say("250-STARTTLS");
+                    c.say("250 AUTH PLAIN LOGIN");
+                }
+                "STARTTLS" => {
+                    c.say("220 begin TLS");
+                    c.secure();
+                }
+                "AUTH" => {
+                    state.lock().unwrap().login_tls = Some(c.is_tls());
+                    c.say("235 authenticated");
+                }
+                "MAIL" => {
+                    state.lock().unwrap().envelope = vec![data.trim().to_owned()];
+                    c.say("250 OK");
+                }
+                "RCPT" => {
+                    state.lock().unwrap().envelope.push(data.trim().to_owned());
+                    c.say(if data.contains("refused") { "550 no such user" } else { "250 OK" });
+                }
+                "DATA" => {
+                    c.say("354 send data");
+                    let mut body = vec![];
+                    while let Some(l) = c.line() {
+                        if l == ".\r\n" {
+                            break;
+                        }
+                        body.extend_from_slice(l.as_bytes());
+                    }
+                    let mut s = state.lock().unwrap();
+                    s.message = body;
+                    if s.drop_after_data {
+                        drop(s);
+                        c.drop_connection();
+                        return;
+                    }
+                    c.say(if s.reject_data {
+                        "554 rejected"
+                    } else if s.odd_data_reply {
+                        "254 queued somewhere"
+                    } else {
+                        "250 accepted"
+                    });
+                }
+                "QUIT" => {
+                    c.say("221 bye");
+                    return;
+                }
+                _ => c.say("250 OK"),
+            }
+        }
+    })
+}
+
+/// One recorded HTTP request.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub headers: String,
+    pub body: String,
+}
+/// A plain HTTP server. The handler returns (status, body); status 0 hangs up.
+pub fn http(
+    handler: impl Fn(&Request) -> (u16, String) + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<Request>>>) {
+    let log = Arc::new(Mutex::new(vec![]));
+    let seen = log.clone();
+    let tls = cert().server;
+    let port = serve(tls, false, move |mut c| {
+        let Some(first) = c.line() else { return };
+        let mut headers = String::new();
+        let mut length = 0;
+        while let Some(h) = c.line() {
+            if h == "\r\n" {
+                break;
+            }
+            if let Some(v) = h.to_lowercase().strip_prefix("content-length:") {
+                length = v.trim().parse().unwrap_or(0);
+            }
+            headers.push_str(&h);
+        }
+        let body = String::from_utf8_lossy(&c.read_exact(length)).into_owned();
+        let mut parts = first.split_whitespace();
+        let req = Request {
+            method: parts.next().unwrap_or("").into(),
+            path: parts.next().unwrap_or("").into(),
+            headers,
+            body,
+        };
+        seen.lock().unwrap().push(req.clone());
+        let (status, body) = handler(&req);
+        if status == 0 {
+            c.drop_connection();
+            return;
+        }
+        c.send(
+            format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+    });
+    (format!("http://127.0.0.1:{port}"), log)
+}

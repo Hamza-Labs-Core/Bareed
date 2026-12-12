@@ -1,0 +1,524 @@
+//! Reading and writing messages: MIME parsing, safe HTML, recipient lists,
+//! Bridge identities and Bareed's IMAP category flags.
+use crate::Result;
+use base64::Engine;
+use chrono::{DateTime, FixedOffset, Utc};
+use mail_parser::decoders::{base64::base64_decode, quoted_printable::quoted_printable_decode};
+use mail_parser::{Address, Encoding, MessageParser, MimeHeaders, PartType};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+
+const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+/// Remote images and CSS URLs can identify the reader. Keep typography,
+/// tables and links; drop everything that loads or runs.
+pub fn safe_html(html: &str) -> String {
+    let tags: HashSet<&str> = [
+        "a", "b", "blockquote", "br", "code", "dd", "div", "dl", "dt", "em", "h1", "h2", "h3",
+        "h4", "h5", "h6", "hr", "i", "li", "ol", "p", "pre", "s", "small", "span", "strong",
+        "sub", "sup", "table", "tbody", "td", "th", "thead", "tr", "u", "ul",
+    ]
+    .into();
+    let attrs: HashMap<&str, HashSet<&str>> = [
+        ("a", ["href", "title"].into()),
+        ("td", ["colspan", "rowspan"].into()),
+        ("th", ["colspan", "rowspan"].into()),
+    ]
+    .into();
+    ammonia::Builder::new()
+        .tags(tags)
+        .tag_attributes(attrs)
+        .generic_attributes(HashSet::new())
+        .set_tag_attribute_value("a", "target", "_blank")
+        .url_schemes(["http", "https", "mailto"].into())
+        .url_relative(ammonia::UrlRelative::Deny)
+        .clean(html)
+        .to_string()
+}
+
+/// Splits "Ann <ann@x.test>, bob@y.test (Bob); \"Doe, J\" <j@z.test>" into
+/// (name, address) pairs, the way a mail client reads a To field. A
+/// parenthesized comment names a bare address, as Python's getaddresses
+/// did. Anything that isn't an address is refused rather than skipped, so a
+/// message never goes out to fewer people than were typed.
+pub fn recipients(text: &str) -> Result<Vec<(String, String)>> {
+    let mut parts = vec![];
+    let (mut current, mut comment) = (String::new(), String::new());
+    let (mut quoted, mut angle, mut depth) = (false, false, 0usize);
+    let mut escaped = false;
+    for c in text.chars() {
+        if escaped {
+            escaped = false;
+            if depth > 0 {
+                comment.push(c)
+            } else {
+                current.push('\\');
+                current.push(c)
+            }
+            continue;
+        }
+        match c {
+            '\\' if quoted || depth > 0 => {
+                escaped = true;
+                continue;
+            }
+            '"' if !angle && depth == 0 => quoted = !quoted,
+            '(' if !quoted && !angle => {
+                depth += 1;
+                if depth > 1 {
+                    comment.push(c);
+                }
+                continue;
+            }
+            ')' if !quoted && !angle && depth > 0 => {
+                depth -= 1;
+                if depth > 0 {
+                    comment.push(c);
+                }
+                continue;
+            }
+            _ if depth > 0 => {
+                comment.push(c);
+                continue;
+            }
+            '<' if !quoted => angle = true,
+            '>' if !quoted => angle = false,
+            ',' | ';' if !quoted && !angle => {
+                parts.push((std::mem::take(&mut current), std::mem::take(&mut comment)));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    if quoted || angle || depth > 0 {
+        return Err("Check the recipients: a quote, bracket or parenthesis isn't closed.".into());
+    }
+    parts.push((current, comment));
+    let mut out = vec![];
+    for (part, comment) in parts {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let bad = || -> Box<dyn std::error::Error> { format!("\"{p}\" isn't an email address.").into() };
+        // Outside quoted text a part holds at most one "<address>", and
+        // nothing may follow it: "Ann <a@x> Bob <b@y>" names two people.
+        let bare = unquoted(p);
+        let (name, addr) = match (bare.find('<'), bare.rfind('<'), bare.find('>')) {
+            (None, None, None) => ("", p),
+            (Some(l), Some(l2), Some(r)) if l == l2 && l < r && bare[r + 1..].trim().is_empty() && bare.matches('>').count() == 1 => {
+                (p[..l].trim(), p[l + 1..r].trim())
+            }
+            _ => return Err(bad()),
+        };
+        if !valid_address(addr) {
+            return Err(bad());
+        }
+        let name = unescape(name.trim());
+        let name = name.trim_matches('"').trim();
+        let name = if name.is_empty() { comment.trim() } else { name };
+        out.push((name.to_owned(), addr.to_owned()));
+    }
+    Ok(out)
+}
+/// The text with quoted strings blanked out (same byte length), so their
+/// contents can't be mistaken for structure.
+fn unquoted(text: &str) -> String {
+    let (mut quoted, mut escaped) = (false, false);
+    text.chars()
+        .map(|c| {
+            let blank = quoted || c == '"';
+            if escaped {
+                escaped = false;
+            } else if quoted && c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = !quoted;
+            }
+            if blank { " ".repeat(c.len_utf8()) } else { c.to_string() }
+        })
+        .collect()
+}
+fn unescape(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' { chars.next().unwrap_or(c) } else { c });
+    }
+    out
+}
+/// An RFC 5322 addr-spec: a dot-atom or quoted local part, then a domain of
+/// non-empty labels (internationalized names allowed) or an address literal.
+fn valid_address(addr: &str) -> bool {
+    let Some(at) = addr.rfind('@') else { return false };
+    let (local, domain) = (&addr[..at], &addr[at + 1..]);
+    let atom = |part: &str, ok: &dyn Fn(char) -> bool| {
+        !part.is_empty() && part.split('.').all(|piece| !piece.is_empty() && piece.chars().all(ok))
+    };
+    let local_ok = if local.len() >= 2 && local.starts_with('"') && local.ends_with('"') {
+        let inner = &local[1..local.len() - 1];
+        let mut escaped = false;
+        inner.chars().all(|c| {
+            if escaped {
+                escaped = false;
+                return !matches!(c, '\r' | '\n');
+            }
+            escaped = c == '\\';
+            !matches!(c, '"' | '\r' | '\n')
+        }) && !escaped
+    } else {
+        atom(local, &|c: char| c.is_alphanumeric() || "!#$%&'*+-/=?^_`{|}~".contains(c))
+    };
+    let domain_ok = if let Some(literal) = domain.strip_prefix('[').and_then(|d| d.strip_suffix(']')) {
+        !literal.is_empty() && literal.chars().all(|c| c.is_ascii_graphic() && !"[]\\".contains(c))
+    } else {
+        atom(domain, &|c: char| c.is_alphanumeric() || c == '-')
+            && domain.split('.').all(|label| !label.starts_with('-') && !label.ends_with('-'))
+    };
+    local_ok && domain_ok
+}
+/// Microsoft Graph recipient objects for a typed recipient list.
+pub fn graph_recipients(text: &str) -> Result<Value> {
+    Ok(json!(recipients(text)?
+        .into_iter()
+        .map(|(n, a)| json!({"emailAddress":{"name":n,"address":a}}))
+        .collect::<Vec<_>>()))
+}
+fn addresses(a: Option<&Address>) -> Vec<Value> {
+    let Some(a) = a else { return vec![] };
+    a.iter()
+        .filter_map(|x| {
+            let address = x.address()?;
+            Some(json!({"emailAddress":{"name":x.name().unwrap_or(""),"address":address}}))
+        })
+        .collect()
+}
+/// Message-IDs as they appear in headers, angle brackets included.
+fn ids(v: &mail_parser::HeaderValue) -> String {
+    match v {
+        mail_parser::HeaderValue::Text(t) => format!("<{t}>"),
+        mail_parser::HeaderValue::TextList(l) => {
+            l.iter().map(|t| format!("<{t}>")).collect::<Vec<_>>().join(" ")
+        }
+        _ => String::new(),
+    }
+}
+
+/// The record Bareed stores for a downloaded message, in the same shape as a
+/// Microsoft Graph message.
+pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
+    let Some(m) = MessageParser::default().parse(raw) else {
+        return json!({"subject":"","body":{"contentType":"text","content":String::from_utf8_lossy(raw)},
+            "receivedDateTime":received.with_timezone(&Utc).to_rfc3339(),"hasAttachments":false,"attachments":[],
+            "html":"","importance":"normal","toRecipients":[],"ccRecipients":[],"replyTo":[],"from":{}});
+    };
+    let body = m.body_text(0).map(|t| t.to_string()).unwrap_or_default();
+    let html = if m.html_body_count() > 0
+        && m.html_part(0).is_some_and(|p| p.is_content_type("text", "html"))
+    {
+        m.body_html(0).map(|h| safe_html(&h)).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let attachments: Vec<Value> = m
+        .attachments()
+        .map(|p| {
+            let data: Vec<u8> = match p.message() {
+                Some(inner) => inner.raw_message().to_vec(),
+                // mail-parser hands text parts back converted to UTF-8. A
+                // forwarded file must keep its own bytes, so undo only the
+                // transfer encoding of the original.
+                None if matches!(p.body, PartType::Text(_) | PartType::Html(_)) => {
+                    let raw = m
+                        .raw_message()
+                        .get(p.raw_body_offset() as usize..p.raw_end_offset() as usize)
+                        .unwrap_or_default();
+                    match p.encoding {
+                        Encoding::Base64 => base64_decode(raw),
+                        Encoding::QuotedPrintable => quoted_printable_decode(raw),
+                        Encoding::None => Some(raw.to_vec()),
+                    }
+                    .unwrap_or_else(|| p.contents().to_vec())
+                }
+                None => p.contents().to_vec(),
+            };
+            let kind = p
+                .content_type()
+                .map(|c| match c.subtype() {
+                    Some(s) => format!("{}/{}", c.ctype(), s),
+                    None => c.ctype().to_string(),
+                })
+                .unwrap_or_else(|| "application/octet-stream".into());
+            json!({"name":p.attachment_name().unwrap_or("attachment"),"contentType":kind.to_lowercase(),
+                   "contentBytes":B64.encode(data)})
+        })
+        .collect();
+    let importance = m
+        .header_raw("Importance")
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_else(|| "normal".into());
+    json!({
+        "html": html,
+        "subject": m.subject().unwrap_or(""),
+        "internetMessageId": m.message_id().map(|i| format!("<{i}>")).unwrap_or_default(),
+        "replyTo": addresses(m.reply_to()),
+        "references": ids(m.references()),
+        "inReplyTo": ids(m.in_reply_to()),
+        "from": addresses(m.from()).into_iter().next().unwrap_or_else(|| json!({})),
+        "toRecipients": addresses(m.to()),
+        "ccRecipients": addresses(m.cc()),
+        "body": {"contentType":"text","content":body},
+        "receivedDateTime": received.with_timezone(&Utc).to_rfc3339(),
+        "hasAttachments": !attachments.is_empty(),
+        "attachments": attachments,
+        "importance": if importance.is_empty() { "normal".into() } else { importance },
+    })
+}
+
+/// Bridge exposes one message under several folders and labels. Its internal
+/// ID, or the whole MIME when that header is missing, identifies the message.
+pub fn bridge_key(raw: &[u8]) -> String {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    let internal = MessageParser::default()
+        .parse_headers(&raw[..end])
+        .and_then(|h| h.header_raw("X-Pm-Internal-Id").map(|v| v.trim().to_owned()))
+        .filter(|v| !v.is_empty());
+    let mut digest = Sha256::new();
+    match internal {
+        Some(id) => {
+            digest.update(b"id:");
+            digest.update(id.as_bytes());
+        }
+        None => {
+            digest.update(b"mime:");
+            digest.update(raw);
+        }
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// Bareed stores categories on IMAP servers as keywords: "Bareed-" + base32.
+pub fn category_flag(name: &str) -> String {
+    format!(
+        "Bareed-{}",
+        data_encoding::BASE32_NOPAD.encode(name.as_bytes())
+    )
+}
+/// Read, flagged and category state from an IMAP flag list.
+pub fn flags(marks: &[String]) -> Value {
+    let lower: Vec<String> = marks.iter().map(|m| m.to_lowercase()).collect();
+    let mut sorted = lower.clone();
+    sorted.sort();
+    let categories: Vec<String> = sorted
+        .iter()
+        .filter_map(|m| m.strip_prefix("bareed-"))
+        .filter_map(|enc| {
+            let upper = enc.to_uppercase();
+            data_encoding::BASE32_NOPAD
+                .decode(upper.as_bytes())
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+        })
+        .collect();
+    json!({"isRead":lower.iter().any(|m| m == "\\seen"),"flagged":lower.iter().any(|m| m == "\\flagged"),
+           "categories":categories})
+}
+
+/// Builds the outgoing message for SMTP. Bcc recipients go in the envelope only.
+pub fn build(from: &str, draft: &Value) -> Result<Vec<u8>> {
+    let field = |k: &str| draft[k].as_str().unwrap_or("").to_owned();
+    for k in ["to", "cc", "bcc", "subject"] {
+        if field(k).contains(['\r', '\n']) {
+            return Err("Unexpected newline in a mail header.".into());
+        }
+    }
+    let list = |k: &str| -> Result<Vec<(String, String)>> { recipients(&field(k)) };
+    let mut b = mail_builder::MessageBuilder::new()
+        .from(from.to_owned())
+        .to(list("to")?)
+        .subject(field("subject"))
+        .text_body(field("body"));
+    let cc = list("cc")?;
+    if !cc.is_empty() {
+        b = b.cc(cc);
+    }
+    let reply = field("inReplyTo");
+    if !reply.trim().is_empty() {
+        let clean = |s: String| -> Vec<String> {
+            s.split_whitespace()
+                .map(|i| i.trim_matches(['<', '>']).to_owned())
+                .filter(|i| !i.is_empty())
+                .collect()
+        };
+        b = b.in_reply_to(clean(reply.clone()));
+        let refs = clean(format!("{} {}", field("references"), reply));
+        let mut unique = vec![];
+        for r in refs {
+            if !unique.contains(&r) {
+                unique.push(r);
+            }
+        }
+        b = b.references(unique);
+    }
+    let html = field("html");
+    if !html.is_empty() {
+        b = b.html_body(html);
+    }
+    for a in draft["attachments"].as_array().into_iter().flatten() {
+        let data = B64
+            .decode(a["contentBytes"].as_str().unwrap_or(""))
+            .map_err(|_| "An attachment is damaged.")?;
+        b = b.attachment(
+            "application/octet-stream",
+            a["name"].as_str().unwrap_or("attachment").to_owned(),
+            data,
+        );
+    }
+    Ok(b.write_to_vec()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn when() -> DateTime<FixedOffset> {
+        DateTime::parse_from_rfc3339("2026-12-10T08:00:00+00:00").unwrap()
+    }
+    #[test]
+    fn recipients_handle_names_quotes_and_separators() {
+        assert_eq!(
+            recipients("Ann <ann@x.test>, bob@y.test; \"Doe, J\" <j@z.test>, c@w.test (Cat (the) one),").unwrap(),
+            [
+                ("Ann".into(), "ann@x.test".into()),
+                ("".into(), "bob@y.test".into()),
+                ("Doe, J".into(), "j@z.test".into()),
+                ("Cat (the) one".into(), "c@w.test".into())
+            ]
+        );
+        // Never send to fewer people than were typed.
+        for bad in [
+            "a@x.test, not an address",
+            "a@x.test, \"Open <b@y.test>",
+            "a@x.test (note",
+            "a@b@c.test",
+            "Ann <a@x.test> Bob <b@y.test>",
+            "<a@x.test> trailing",
+            "abc..d@x.test",
+            ".a@x.test",
+            "b@y.test)",
+            "a@-x.test",
+            "a@x..test",
+        ] {
+            assert!(recipients(bad).is_err(), "{bad}");
+        }
+        // Real-world names and addresses that must keep working.
+        assert_eq!(
+            recipients("\"local part\"@example.test, J.R. O'Neil <jr@example.test>, \"Bob <b>\" <b@y.test>, ü@bücher.de, a@[192.0.2.1],")
+                .unwrap(),
+            [
+                ("".into(), "\"local part\"@example.test".into()),
+                ("J.R. O'Neil".into(), "jr@example.test".into()),
+                ("Bob <b>".into(), "b@y.test".into()),
+                ("".into(), "ü@bücher.de".into()),
+                ("".into(), "a@[192.0.2.1]".into()),
+            ]
+        );
+        assert!(recipients("  ").unwrap().is_empty());
+    }
+    #[test]
+    fn text_attachments_keep_their_original_bytes() {
+        // "café" in ISO-8859-1 must not come back re-encoded as UTF-8.
+        let raw = b"From: a@example.test\r\nTo: b@example.test\r\nSubject: s\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\nContent-Type: text/plain\r\n\r\nSee attached\r\n\
+--X\r\nContent-Type: text/plain; charset=iso-8859-1; name=\"menu.txt\"\r\n\
+Content-Disposition: attachment; filename=\"menu.txt\"\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+Y2Fm6Q==\r\n--X\r\nContent-Type: text/plain; charset=iso-8859-1; name=\"qp.txt\"\r\n\
+Content-Disposition: attachment; filename=\"qp.txt\"\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n\
+caf=E9\r\n--X--\r\n";
+        let m = read(raw, when());
+        assert_eq!(m["attachments"][0]["contentBytes"], "Y2Fm6Q==");
+        let qp = B64.decode(m["attachments"][1]["contentBytes"].as_str().unwrap()).unwrap();
+        assert!(qp.starts_with(b"caf\xe9"), "{qp:?}");
+    }
+    #[test]
+    fn plain_and_html_bodies_and_attachments() {
+        let raw = b"From: \"Bills\" <bills@example.test>\r\nTo: me@example.test\r\nCc: A <a@example.test>\r\n\
+Subject: =?utf-8?q?Invoice_=E2=82=AC?=\r\nMessage-ID: <m1@example.test>\r\nIn-Reply-To: <p@example.test>\r\n\
+References: <o@example.test> <p@example.test>\r\nImportance: High\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=X\r\n\r\n--X\r\nContent-Type: multipart/alternative; boundary=Y\r\n\r\n\
+--Y\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nAmount due\r\n--Y\r\nContent-Type: text/html\r\n\r\n\
+<p onclick=\"x()\">Amount <b>due</b><img src=\"https://track.example/p.gif\"><script>alert(1)</script>\
+<a href=\"https://pay.example\">pay</a><a href=\"javascript:x()\">bad</a></p>\r\n--Y--\r\n--X\r\n\
+Content-Type: application/pdf; name=\"bill.pdf\"\r\nContent-Disposition: attachment; filename=\"bill.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--X--\r\n";
+        let m = read(raw, when());
+        assert_eq!(m["subject"], "Invoice €");
+        assert_eq!(m["from"]["emailAddress"]["address"], "bills@example.test");
+        assert_eq!(m["from"]["emailAddress"]["name"], "Bills");
+        assert_eq!(m["ccRecipients"][0]["emailAddress"]["address"], "a@example.test");
+        assert_eq!(m["body"]["content"].as_str().unwrap().trim(), "Amount due");
+        assert_eq!(m["internetMessageId"], "<m1@example.test>");
+        assert_eq!(m["inReplyTo"], "<p@example.test>");
+        assert_eq!(m["references"], "<o@example.test> <p@example.test>");
+        assert_eq!(m["importance"], "high");
+        assert_eq!(m["receivedDateTime"], "2026-12-10T08:00:00+00:00");
+        let html = m["html"].as_str().unwrap();
+        assert!(html.contains("<b>due</b>") && html.contains("https://pay.example"));
+        for banned in ["onclick", "<img", "track.example", "script", "alert", "javascript"] {
+            assert!(!html.contains(banned), "{banned} in {html}");
+        }
+        assert_eq!(m["attachments"][0]["name"], "bill.pdf");
+        assert_eq!(m["attachments"][0]["contentType"], "application/pdf");
+        assert_eq!(m["attachments"][0]["contentBytes"], "JVBERi0=");
+        assert_eq!(m["hasAttachments"], true);
+    }
+    #[test]
+    fn html_only_mail_gets_a_text_body_and_bad_charsets_do_not_fail() {
+        let raw = b"Subject: Hi\r\nContent-Type: text/html; charset=bogus-charset\r\n\r\n<p>Hello<br>there</p><style>p{}</style>";
+        let m = read(raw, when());
+        let text = m["body"]["content"].as_str().unwrap();
+        assert!(text.contains("Hello") && text.contains("there") && !text.contains("p{}"));
+        assert!(m["html"].as_str().unwrap().contains("Hello"));
+        assert_eq!(read(b"\xff\xfe not mime", when())["subject"], "");
+    }
+    #[test]
+    fn bridge_key_prefers_the_internal_id() {
+        let a = bridge_key(b"X-Pm-Internal-Id: abc\r\nSubject: one\r\n\r\nbody");
+        let b = bridge_key(b"Subject: two\r\nX-Pm-Internal-Id:  abc \r\n\r\nother");
+        assert_eq!(a, b);
+        assert_eq!(a, format!("{:x}", Sha256::digest(b"id:abc")));
+        let raw = b"Subject: x\r\n\r\nbody";
+        assert_eq!(bridge_key(raw), format!("{:x}", Sha256::digest(b"mime:Subject: x\r\n\r\nbody")));
+    }
+    #[test]
+    fn category_flags_round_trip() {
+        let flag = category_flag("Bills & tax");
+        let state = flags(&["\\Seen".into(), flag.to_lowercase(), "Bareed-!!".into()]);
+        assert_eq!(state["isRead"], true);
+        assert_eq!(state["flagged"], false);
+        assert_eq!(state["categories"], json!(["Bills & tax"]));
+    }
+    #[test]
+    fn built_mail_threads_replies_and_hides_bcc() {
+        let raw = build(
+            "me@example.test",
+            &json!({"to":"Ann <ann@x.test>","cc":"c@x.test","bcc":"secret@x.test","subject":"Re: Plan",
+                    "body":"Sounds good","inReplyTo":"<p@x.test>","references":"<o@x.test>",
+                    "attachments":[{"name":"a.txt","contentBytes":"aGk="}]}),
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains("secret@x.test"));
+        assert!(text.contains("In-Reply-To: <p@x.test>"));
+        assert!(text.contains("References: <o@x.test> <p@x.test>"));
+        let back = read(&raw, when());
+        assert_eq!(back["subject"], "Re: Plan");
+        assert_eq!(back["toRecipients"][0]["emailAddress"]["address"], "ann@x.test");
+        assert_eq!(back["attachments"][0]["name"], "a.txt");
+        assert!(build("me@x", &json!({"to":"a@x","subject":"a\r\nBcc: b@x"})).is_err());
+    }
+}

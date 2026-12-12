@@ -410,67 +410,78 @@ fn native_window_responds_and_closes_during_stalled_provider_io() {
     println!("Stalled TLS provider: eight Windows message probes, slowest {:?}; close {:?}; fixture {:?}.",max,close.elapsed(),start.elapsed());
 }
 #[test]
-#[ignore = "Uses the local Python provider environment and loopback STARTTLS fixture"]
 fn native_offline_rule_replays_to_bridge_fixture_after_restart() {
-    use std::{
-        io::{BufRead, BufReader, Write},
-        path::Path,
-        process::{Command, Stdio},
-    };
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let fixture = r#"import sys,json,tempfile
-from pathlib import Path
-sys.path.insert(0,"tests")
-from test_bridge_transport import certificate,endpoint,Imap
-with tempfile.TemporaryDirectory() as tmp:
-    pem,ctx=certificate(Path(tmp))
-    with endpoint(Imap,ctx) as server:
-        print(json.dumps({"certificate":pem,"port":server.server_address[1]}),flush=True)
-        for _ in sys.stdin:
-            print(json.dumps(bool(getattr(server,"seen",False))),flush=True)
-"#;
-    let mut proc = Command::new(repo.join(jobs::PYTHON))
-        .current_dir(repo)
-        .args(["-u", "-c", fixture])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut output = BufReader::new(proc.stdout.take().unwrap());
-    let mut line = String::new();
-    output.read_line(&mut line).unwrap();
-    let f: Value = serde_json::from_str(&line).unwrap();
+    use crate::provider::fixtures;
+    let cert = fixtures::cert();
+    let server = std::sync::Arc::new(std::sync::Mutex::new(fixtures::ImapState::default()));
+    let port = fixtures::imap(cert.server.clone(), server.clone());
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path()).unwrap();
-    let config = json!({"provider":"proton","email":"fixture@example.test","username":"x","password":"fixture","imapHost":"127.0.0.1","imapPort":f["port"],
-        "smtpHost":"127.0.0.1","smtpPort":1025,"smtpTls":"STARTTLS","imapTls":"STARTTLS","certificate":f["certificate"],"folders":[]});
+    let config = json!({"provider":"proton","email":"fixture@example.test","username":"x","password":"fixture","imapHost":"127.0.0.1","imapPort":port,
+        "smtpHost":"127.0.0.1","smtpPort":1025,"smtpTls":"STARTTLS","imapTls":"STARTTLS","certificate":cert.pem,"folders":[]});
     let id = store.connect_account(config).unwrap();
     jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
     let rows = store
         .mail(&id, "INBOX", "invoice", 0, false, false, &|| false)
         .unwrap();
     assert_eq!(rows.len(), 1);
+    assert_eq!(store.record(&id, "Mail", &rows[0].id).unwrap()["body"]["content"], "Amount due");
     jobs::execute(&store,&id,json!({"op":"rule","body":{"name":"Read invoices","enabled":true,"conditions":[{"field":"subject","op":"wildcard","value":"invoice-??.pdf"}],"actions":[{"type":"mark read"}]}})).unwrap();
     assert_eq!(store.run_rules(&id, "INBOX").unwrap(), 1);
     assert_eq!(store.pending(&id).unwrap().len(), 1);
-    let mut ask_seen = || {
-        writeln!(proc.stdin.as_mut().unwrap(), "seen").unwrap();
-        let mut line = String::new();
-        output.read_line(&mut line).unwrap();
-        serde_json::from_str::<bool>(&line).unwrap()
-    };
-    assert!(!ask_seen());
+    assert!(!server.lock().unwrap().seen);
     drop(store);
     let store = Store::open(tmp.path()).unwrap();
     jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
-    assert!(ask_seen());
+    assert!(server.lock().unwrap().seen);
+    assert_eq!(server.lock().unwrap().login_tls, Some(true));
     assert!(store.pending(&id).unwrap().is_empty());
     assert_eq!(
         store.record(&id, "Mail", &rows[0].id).unwrap()["isRead"],
         true
     );
-    drop(proc.stdin.take());
-    assert!(proc.wait().unwrap().success());
+    // A second sync downloads nothing new and keeps the one message.
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!(store.mail(&id, "INBOX", "", 0, false, false, &|| false).unwrap().len(), 1);
+}
+#[test]
+fn outlook_sync_saves_rotated_tokens_before_mail() {
+    use crate::provider::fixtures;
+    let base = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let b2 = base.clone();
+    let (url, log) = fixtures::http(move |r| {
+        let base = b2.lock().unwrap().clone();
+        let p = r.path.as_str();
+        if p.ends_with("/token") {
+            return (200, json!({"access_token":"fresh","refresh_token":"r2","expires_in":3600}).to_string());
+        }
+        if p.starts_with("/v1.0/me/mailFolders/inbox?") {
+            return (200, json!({"id":"inbox-id"}).to_string());
+        }
+        if p.starts_with("/v1.0/me/mailFolders?") || p == "/v1.0/me/mailFolders" {
+            return (200, json!({"value":[{"id":"inbox-id","displayName":"Inbox","childFolderCount":0}]}).to_string());
+        }
+        if p.contains("/messages/delta") {
+            return (200, json!({"value":[{"id":"m1","subject":"Quarterly report","isRead":false,"receivedDateTime":"2026-12-10T09:00:00Z",
+                "from":{"emailAddress":{"address":"boss@example.test"}},"body":{"content":"Numbers"}}],
+                "@odata.deltaLink":format!("{base}/v1.0/delta-next")}).to_string());
+        }
+        (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string())
+    });
+    *base.lock().unwrap() = url.clone();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let id = store.connect_account(json!({"provider":"outlook","clientId":"5182090e-0573-4349-9975-bb5106527f51","email":"me@outlook.com",
+        "homeId":"u.t","folders":[],"oauth":{"accessToken":"old","refreshToken":"r1","expiresAt":0},
+        "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}})).unwrap();
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    let config = store.config(&id).unwrap();
+    assert_eq!(config["oauth"]["refreshToken"], "r2");
+    assert_eq!(config["oauth"]["accessToken"], "fresh");
+    assert_eq!(store.cursors(&id).unwrap()["inbox-id"], format!("{url}/v1.0/delta-next"));
+    let rows = store.mail(&id, "inbox-id", "report", 0, false, false, &|| false).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(log.lock().unwrap().iter().filter(|r| !r.path.ends_with("/token")).all(|r| r.headers.contains("Bearer fresh")));
 }
 #[test]
 fn concurrent_reconnects_share_only_the_same_provider_identity() {
@@ -674,4 +685,52 @@ fn all_day_events_are_stored_with_their_written_dates() {
     assert_eq!(days, [24, 25, 26]);
     let (bars, _) = crate::calendar::layout(&m);
     assert_eq!((bars.len(), bars[0].span, bars[0].text.as_str()), (1, 3, "Holiday"));
+}
+#[test]
+#[cfg(windows)]
+fn upgrade_adopts_the_outlook_sign_in_from_the_old_token_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let client = "5182090e-0573-4349-9975-bb5106527f51";
+    let s = Store::open(tmp.path()).unwrap();
+    let id = s
+        .connect_account(json!({"provider":"outlook","email":"family@example.test","clientId":client,"homeId":"uid-1.tenant-1","folders":[]}))
+        .unwrap();
+    let other = s
+        .connect_account(json!({"provider":"outlook","email":"other@example.test","clientId":client,"homeId":"uid-2.tenant-1","folders":[]}))
+        .unwrap();
+    drop(s);
+    // The layout msal-extensions wrote for Bareed 0.4: DPAPI over MSAL's cache JSON.
+    let cache = json!({"RefreshToken":{
+        "uid-1.tenant-1-login.microsoftonline.com-refreshtoken-5182090e--":{"credential_type":"RefreshToken","home_account_id":"uid-1.tenant-1","client_id":client,"secret":"legacy-refresh"},
+        "uid-2.tenant-1-login.microsoftonline.com-refreshtoken-other--":{"credential_type":"RefreshToken","home_account_id":"uid-2.tenant-1","client_id":"00000000-0000-0000-0000-000000000001","secret":"not-ours"}}});
+    let blob = crate::vault::protect(cache.to_string().as_bytes()).unwrap();
+    std::fs::write(tmp.path().join(format!("msal-{client}")), &*blob).unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    assert_eq!(s.config(&id).unwrap()["oauth"], json!({"refreshToken":"legacy-refresh"}));
+    // A token issued to another application can't be redeemed by Bareed.
+    assert!(s.config(&other).unwrap()["oauth"].is_null());
+    // The adopted token leaves the old cache; the other account's entry stays.
+    let file = tmp.path().join(format!("msal-{client}"));
+    let left: Value = serde_json::from_slice(&crate::vault::unprotect(&std::fs::read(&file).unwrap()).unwrap()).unwrap();
+    assert_eq!(left["RefreshToken"].as_object().unwrap().len(), 1);
+    assert_eq!(left["RefreshToken"].as_object().unwrap().values().next().unwrap()["secret"], "not-ours");
+    // Removing the last account it held deletes the old cache.
+    s.remove_account(&other).unwrap();
+    assert!(!file.exists());
+    drop(s);
+    // A cleanup that failed earlier is finished at the next start: a cache
+    // left by a removed mailbox and an interrupted rewrite both go.
+    std::fs::write(&file, &*blob).unwrap();
+    std::fs::write(file.with_extension("tmp"), b"partial").unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(!file.exists() && !file.with_extension("tmp").exists());
+    // A sign-in Bareed already holds is never replaced by the old cache.
+    s.merge_credentials(&id, &json!({"oauth":{"refreshToken":"current"}}), Some("legacy-refresh")).unwrap();
+    // A job that started from the old token can't undo that newer sign-in.
+    s.merge_credentials(&id, &json!({"oauth":{"refreshToken":"stale"}}), Some("legacy-refresh")).unwrap();
+    drop(s);
+    std::fs::write(&file, &*blob).unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    assert_eq!(s.config(&id).unwrap()["oauth"]["refreshToken"], "current");
+    assert!(!file.exists());
 }

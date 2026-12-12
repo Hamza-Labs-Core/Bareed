@@ -55,6 +55,17 @@ fn dpapi(bytes: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
     }
 }
 
+/// Decrypts a blob protected for this Windows user, such as the token
+/// cache the Python provider of Bareed 0.4 and earlier left behind.
+#[cfg(windows)]
+pub fn unprotect(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    dpapi(bytes, false)
+}
+#[cfg(windows)]
+pub fn protect(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    dpapi(bytes, true)
+}
+
 #[cfg(windows)]
 pub fn open(root: &Path) -> Result<Fernet> {
     let path = root.join("vault");

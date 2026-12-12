@@ -1,0 +1,348 @@
+//! Provider behaviour against loopback fixtures: real sockets, real TLS.
+use super::{fixtures::*, *};
+use base64::Engine;
+use std::{
+    io::BufReader,
+    sync::{Arc, Mutex},
+};
+
+struct Sink(Arc<Mutex<Vec<u8>>>);
+impl Write for Sink {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn capture(input: &[Value]) -> (Io, Arc<Mutex<Vec<u8>>>) {
+    let mut lines = String::new();
+    for v in input {
+        lines.push_str(&v.to_string());
+        lines.push('\n');
+    }
+    let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let io = Io::new(BufReader::new(std::io::Cursor::new(lines.into_bytes())), Sink(out.clone()));
+    (io, out)
+}
+fn events(out: &Arc<Mutex<Vec<u8>>>) -> Vec<Value> {
+    String::from_utf8(out.lock().unwrap().clone())
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+/// Runs one provider request in-process; returns every event it emitted.
+fn run_with(req: Value, input: &[Value]) -> (Vec<Value>, Result<()>) {
+    let (mut io, out) = capture(input);
+    let env = Env::for_tests(&req);
+    let result = run(&mut io, req, &env);
+    (events(&out), result)
+}
+fn test_env(url: &str) -> Env {
+    Env { graph: format!("{url}/v1.0"), authority: url.to_owned(), https_only: false, browser: |_| Ok(()) }
+}
+fn proton(cert: &Cert, imap: u16, smtp: u16) -> Value {
+    json!({"provider":"proton","email":"local@example.test","username":"local","password":"fixture",
+           "imapHost":"127.0.0.1","imapPort":imap,"imapTls":"STARTTLS",
+           "smtpHost":"127.0.0.1","smtpPort":smtp.to_string(),"smtpTls":"STARTTLS","certificate":cert.pem})
+}
+
+#[test]
+fn imap_uses_starttls_pinned_certificate_and_confirms_changes() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState::default()));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = proton(&cert, port, 1);
+    let key = imap::remote_key("INBOX", 42, 7);
+    let (events, result) = run_with(
+        json!({"op":"queue","config":config}),
+        &[
+            json!({"remote":key,"action":{"type":"mark read"}}),
+            json!({"remote":imap::remote_key("INBOX", 41, 7),"action":{"type":"mark read"}}),
+            json!({"remote":key,"action":{"type":"categorize","value":"Bills"}}),
+            json!({"remote":key,"action":{"type":"move","value":"Archive"}}),
+            Value::Null,
+        ],
+    );
+    result.unwrap();
+    assert_eq!(state.lock().unwrap().login_tls, Some(true), "LOGIN must follow STARTTLS");
+    assert!(state.lock().unwrap().seen);
+    assert_eq!(events[0], json!({"ready":true}));
+    assert_eq!(events[1], json!({"remote":key}));
+    assert!(val(&events[2], "/error").contains("UID changed"));
+    // Proton categories are labels; "Bills" is not one Bridge exposes.
+    assert!(val(&events[3], "/error").contains("label"));
+    assert_eq!(events[4], json!({"remote":r#"["Archive",99,12]"#}));
+    assert_eq!(state.lock().unwrap().moved_to.as_deref(), Some("Archive"));
+    assert_eq!(events[5], json!({"ok":true}));
+
+    // A server that acknowledges but does not keep a flag is reported.
+    state.lock().unwrap().forget_flags = true;
+    let (events, _) = run_with(
+        json!({"op":"queue","config":config}),
+        &[json!({"remote":key,"action":{"type":"mark unread"}}), Value::Null],
+    );
+    assert!(val(&events[1], "/error").contains("did not retain"));
+}
+
+#[test]
+fn imap_refuses_a_different_certificate() {
+    let (served, other) = (cert(), cert());
+    let port = imap(served.server.clone(), Arc::new(Mutex::new(ImapState::default())));
+    let (_, result) = run_with(json!({"op":"connect","config":proton(&other, port, 1)}), &[]);
+    assert!(result.unwrap_err().to_string().contains("different certificate"));
+    // Proton Bridge runs on this computer only.
+    let mut remote = proton(&served, port, 1);
+    remote["imapHost"] = json!("bridge.example.test");
+    assert!(run_with(json!({"op":"connect","config":remote}), &[]).1.unwrap_err().to_string().contains("this computer"));
+}
+
+#[test]
+fn imap_connect_lists_folders_with_roles() {
+    let cert = cert();
+    let port = imap(cert.server.clone(), Arc::new(Mutex::new(ImapState::default())));
+    // The form submits ports as text; the account keeps numbers, as earlier
+    // versions stored them, so a reconnect finds the same mailbox.
+    let mut config = proton(&cert, port, 1);
+    config["imapPort"] = json!(port.to_string());
+    let (events, result) = run_with(json!({"op":"connect","config":config}), &[]);
+    result.unwrap();
+    assert_eq!(events[0]["account"]["imapPort"], json!(port));
+    assert_eq!(events[0]["account"]["smtpPort"], json!(1));
+    let folders = &events[0]["account"]["folders"];
+    assert_eq!(folders, &json!([{"id":"INBOX","name":"INBOX","role":"inbox"},{"id":"Archive","name":"Archive","role":"archive"}]));
+}
+
+#[test]
+fn smtp_sends_over_starttls_and_reports_uncertain_delivery() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(SmtpState::default()));
+    let port = smtp(cert.server.clone(), state.clone());
+    let config = proton(&cert, 1, port);
+    let draft = json!({"to":"Friend <friend@example.test>","cc":"refused@example.test","bcc":"hidden@example.test",
+                       "subject":"Transport test","body":"Local fixture"});
+    // One recipient refused after the message was accepted for the others.
+    let err = run_with(json!({"op":"send","config":config,"body":draft}), &[]).1.unwrap_err();
+    assert!(err.downcast_ref::<Uncertain>().is_some(), "{err}");
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.login_tls, Some(true));
+        assert!(String::from_utf8_lossy(&s.message).contains("Subject: Transport test"));
+        assert!(!String::from_utf8_lossy(&s.message).contains("hidden@example.test"));
+        assert!(s.envelope.iter().any(|l| l.contains("hidden@example.test")));
+    }
+    let ok = json!({"to":"friend@example.test","subject":"Fine","body":".leading dot"});
+    let (events, result) = run_with(json!({"op":"send","config":config,"body":ok}), &[]);
+    result.unwrap();
+    assert_eq!(events, [json!({"ok":true})]);
+    assert!(String::from_utf8_lossy(&state.lock().unwrap().message).contains("\r\n..leading dot"));
+    // Every recipient refused: nothing was sent, so it is safe to try again.
+    let none = json!({"to":"refused@example.test","subject":"No","body":"x"});
+    let err = run_with(json!({"op":"send","config":config,"body":none}), &[]).1.unwrap_err();
+    assert!(err.downcast_ref::<Uncertain>().is_none() && err.to_string().contains("refused every recipient"));
+    // A clear rejection of the data is a failure, not an uncertain delivery.
+    state.lock().unwrap().reject_data = true;
+    let err = run_with(json!({"op":"send","config":config,"body":ok}), &[]).1.unwrap_err();
+    assert!(err.downcast_ref::<Uncertain>().is_none() && err.to_string().contains("554"));
+    // An answer that is neither success nor refusal might hide a delivery.
+    {
+        let mut s = state.lock().unwrap();
+        s.reject_data = false;
+        s.odd_data_reply = true;
+    }
+    let err = run_with(json!({"op":"send","config":config,"body":ok}), &[]).1.unwrap_err();
+    assert!(err.downcast_ref::<Uncertain>().is_some(), "{err}");
+    // Recipients a careless parser would drop are refused before anything is sent.
+    let typo = json!({"to":"friend@example.test, not an address","subject":"Typo","body":"x"});
+    let err = run_with(json!({"op":"send","config":config,"body":typo}), &[]).1.unwrap_err();
+    assert!(err.downcast_ref::<Uncertain>().is_none() && err.to_string().contains("isn't an email address"));
+    // Losing the connection after the data might have delivered the message.
+    state.lock().unwrap().drop_after_data = true;
+    let err = run_with(json!({"op":"send","config":config,"body":ok}), &[]).1.unwrap_err();
+    assert!(err.downcast_ref::<Uncertain>().is_some(), "{err}");
+}
+
+fn outlook(graph: &str, authority: &str) -> Value {
+    json!({"provider":"outlook","clientId":"5182090e-0573-4349-9975-bb5106527f51","email":"me@outlook.com",
+           "oauth":{"accessToken":"live","refreshToken":"r1","expiresAt":chrono::Utc::now().timestamp() + 3600},
+           "testEnv":{"graph":format!("{graph}/v1.0"),"authority":authority}})
+}
+
+#[test]
+fn graph_incremental_deletion_keeps_unchanged_messages() {
+    let base = Arc::new(Mutex::new(String::new()));
+    let b2 = base.clone();
+    let (url, log) = http(move |r| {
+        let base = b2.lock().unwrap().clone();
+        if r.path == "/v1.0/old" {
+            (200, json!({"value":[{"id":"a","@removed":{}}],"@odata.nextLink":format!("{base}/v1.0/next")}).to_string())
+        } else {
+            (200, json!({"value":[{"id":"b","isRead":true}],"@odata.deltaLink":format!("{base}/v1.0/new")}).to_string())
+        }
+    });
+    *base.lock().unwrap() = url.clone();
+    let g = graph::Graph::new("live", &test_env(&url));
+    let (mut io, out) = capture(&[]);
+    graph::sync(&mut io, &g, &[json!({"id":"inbox","role":"inbox"})], &json!({"inbox":format!("{url}/v1.0/old")})).unwrap();
+    let events = events(&out);
+    let paths: Vec<String> = log.lock().unwrap().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, ["/v1.0/old", "/v1.0/next"]);
+    assert!(events.contains(&json!({"removed":"a","folder":"inbox"})));
+    // An incremental pass must not end the folder: that would prune unchanged mail.
+    assert!(!events.iter().any(|e| e.get("end").is_some()));
+    assert_eq!(events.last().unwrap(), &json!({"cursor":"inbox","value":format!("{url}/v1.0/new")}));
+    // Continuation links pointing anywhere else are refused before the token is sent.
+    let (mut io, _) = capture(&[]);
+    let err = graph::sync(&mut io, &g, &[json!({"id":"inbox","role":"inbox"})], &json!({"inbox":"https://evil.example/v1.0/x"})).unwrap_err();
+    assert!(err.to_string().contains("continuation"));
+}
+
+#[test]
+fn graph_delta_pages_and_expired_cursor_restarts_the_folder() {
+    let base = Arc::new(Mutex::new(String::new()));
+    let b2 = base.clone();
+    let (url, log) = http(move |r| {
+        let base = b2.lock().unwrap().clone();
+        match r.path.as_str() {
+            p if p.starts_with("/v1.0/expired") => (410, json!({"error":{"code":"SyncStateNotFound"}}).to_string()),
+            p if p.contains("/messages/delta") => (
+                200,
+                json!({"value":[{"id":"new-message","flag":{"flagStatus":"flagged"}}],"@odata.nextLink":format!("{base}/v1.0/page2")}).to_string(),
+            ),
+            p if p.starts_with("/v1.0/page2") => (200, json!({"value":[{"id":"gone","@removed":{}}],"@odata.deltaLink":format!("{base}/v1.0/new")}).to_string()),
+            _ => (404, "{}".into()),
+        }
+    });
+    *base.lock().unwrap() = url.clone();
+    let g = graph::Graph::new("live", &test_env(&url));
+    let (mut io, out) = capture(&[]);
+    graph::sync(&mut io, &g, &[json!({"id":"inbox","role":"inbox"})], &json!({"inbox":format!("{url}/v1.0/expired")})).unwrap();
+    let events = events(&out);
+    let requests = log.lock().unwrap().clone();
+    assert!(requests[1].path.contains("/me/mailFolders/inbox/messages/delta?%24select="));
+    assert!(requests[1].headers.contains("Bearer live"));
+    assert!(requests[1].headers.contains("ImmutableId"));
+    assert_eq!(events[0], json!({"begin":"inbox"}));
+    assert_eq!(events[1], json!({"begin":"inbox"}), "the folder restarts after 410");
+    assert_eq!(events[2]["message"]["flagged"], true);
+    assert_eq!(events[2]["message"]["remote"], "new-message");
+    assert_eq!(events[3], json!({"removed":"gone","folder":"inbox"}));
+    // A full pass ends the folder (so unseen messages are pruned) before the checkpoint.
+    assert_eq!(&events[4..], [json!({"end":"inbox"}), json!({"cursor":"inbox","value":format!("{url}/v1.0/new")})]);
+}
+
+#[test]
+fn graph_send_separates_failures_from_uncertain_delivery() {
+    let status = Arc::new(Mutex::new(202u16));
+    let s2 = status.clone();
+    let (url, log) = http(move |_| (*s2.lock().unwrap(), String::new()));
+    let g = graph::Graph::new("live", &test_env(&url));
+    let draft = json!({"to":"Ann <ann@x.test>","subject":"Hi","body":"Hello","replyRemote":"orig/1","replyMethod":"replyAll",
+                       "attachments":[{"name":"a.txt","contentBytes":"aGk="}]});
+    g.send(&draft).unwrap();
+    let sent = log.lock().unwrap()[0].clone();
+    assert_eq!((sent.method.as_str(), sent.path.as_str()), ("POST", "/v1.0/me/messages/orig%2F1/replyAll"));
+    let body: Value = serde_json::from_str(&sent.body).unwrap();
+    assert_eq!(body["message"]["toRecipients"][0]["emailAddress"]["address"], "ann@x.test");
+    assert_eq!(body["message"]["attachments"][0]["contentType"], "application/octet-stream");
+    for (code, uncertain) in [(200, true), (500, true), (503, true), (400, false), (403, false)] {
+        *status.lock().unwrap() = code;
+        let e = g.send(&json!({"to":"a@x.test","subject":"s","body":"b"})).unwrap_err();
+        assert_eq!(e.downcast_ref::<Uncertain>().is_some(), uncertain, "HTTP {code}: {e}");
+    }
+    // The connection dropped after the request was written: it may have been sent.
+    *status.lock().unwrap() = 0;
+    assert!(g.send(&json!({"to":"a@x.test","subject":"s","body":"b"})).unwrap_err().downcast_ref::<Uncertain>().is_some());
+    // Nothing listening: the request never left this computer.
+    let closed = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let e = graph::Graph::new("t", &test_env(&format!("http://127.0.0.1:{port}"))).send(&json!({"to":"a@x.test","subject":"s","body":"b"})).unwrap_err();
+    assert!(e.downcast_ref::<Uncertain>().is_none(), "{e}");
+}
+
+fn jwt(claims: Value) -> String {
+    let e = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    format!("{}.{}.sig", e(b"{}"), e(claims.to_string().as_bytes()))
+}
+
+#[test]
+fn microsoft_sign_in_uses_pkce_and_the_loopback_redirect() {
+    let (url, log) = http(|r| {
+        if r.path.ends_with("/token") {
+            let token = json!({"access_token":"at","refresh_token":"rt","expires_in":3600,
+                "id_token":jwt(json!({"oid":"o","tid":"t","preferred_username":"me@outlook.com"})),
+                "client_info":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"uid":"u","utid":"9188040d"}"#)});
+            (200, token.to_string())
+        } else if r.path.contains("/me/mailFolders") {
+            let missing = r.path.contains("/mailFolders/") && !r.path.contains("/inbox");
+            (if missing { 404 } else { 200 }, json!({"id":"inbox-id","value":[]}).to_string())
+        } else {
+            (404, "{}".into())
+        }
+    });
+    let mut config = json!({"provider":"outlook","clientId":"5182090e-0573-4349-9975-bb5106527f51","loginHint":"me@outlook.com",
+                            "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}});
+    config.as_object_mut().unwrap().remove("oauth");
+    let (events, result) = run_with(json!({"op":"connect","config":config}), &[]);
+    result.unwrap();
+    let account = &events[0]["account"];
+    assert_eq!(account["email"], "me@outlook.com");
+    assert_eq!(account["homeId"], "u.9188040d", "same identity as MSAL");
+    assert_eq!(account["oauth"]["refreshToken"], "rt");
+    assert!(account.get("loginHint").is_none());
+    let token = log.lock().unwrap().iter().find(|r| r.path.ends_with("/token")).cloned().unwrap();
+    for part in ["grant_type=authorization_code", "code=fixture-code", "code_verifier=", "client_info=1", "redirect_uri=http%3A%2F%2Flocalhost%3A"] {
+        assert!(token.body.contains(part), "{part} in {}", token.body);
+    }
+}
+
+#[test]
+fn expired_access_tokens_refresh_and_hand_back_new_credentials() {
+    let grant = Arc::new(Mutex::new("ok"));
+    let g2 = grant.clone();
+    let (url, log) = http(move |r| {
+        if r.path.ends_with("/token") {
+            if *g2.lock().unwrap() == "revoked" {
+                return (400, json!({"error":"invalid_grant","error_description":"AADSTS70008: expired"}).to_string());
+            }
+            return (200, json!({"access_token":"fresh","refresh_token":"r2","expires_in":3600}).to_string());
+        }
+        (200, json!({"id":"x","value":[]}).to_string())
+    });
+    let mut config = outlook(&url, &url);
+    config["oauth"]["expiresAt"] = json!(chrono::Utc::now().timestamp() + 30);
+    let (events, result) = run_with(json!({"op":"folder","name":"Receipts","config":config}), &[]);
+    result.unwrap();
+    assert_eq!(events[0]["credentials"]["oauth"]["refreshToken"], "r2");
+    assert_eq!(events[0]["credentials"]["oauth"]["accessToken"], "fresh");
+    let requests = log.lock().unwrap().clone();
+    assert!(requests[0].body.contains("grant_type=refresh_token") && requests[0].body.contains("refresh_token=r1"));
+    assert!(requests[1].headers.contains("Bearer fresh"));
+    // A still-valid token is used as is, with no refresh.
+    log.lock().unwrap().clear();
+    run_with(json!({"op":"folder","name":"Receipts","config":outlook(&url, &url)}), &[]).1.unwrap();
+    assert!(!log.lock().unwrap().iter().any(|r| r.path.ends_with("/token")));
+    *grant.lock().unwrap() = "revoked";
+    let (_, result) = run_with(json!({"op":"folder","name":"Receipts","config":config}), &[]);
+    assert!(result.unwrap_err().to_string().contains("Reconnect this account"));
+}
+
+#[test]
+fn graph_refuses_answers_that_would_erase_local_data() {
+    let (url, _log) = http(move |r| match r.path.as_str() {
+        // A full sync whose last page has no usable cursor.
+        p if p.contains("/messages/delta") => (200, json!({"value":[],"@odata.deltaLink":""}).to_string()),
+        // An empty success where the message's categories should be.
+        p if p.contains("/messages/m1") => (200, String::new()),
+        _ => (404, "{}".into()),
+    });
+    let g = graph::Graph::new("live", &test_env(&url));
+    let (mut io, out) = capture(&[]);
+    assert!(graph::sync(&mut io, &g, &[json!({"id":"inbox","role":"inbox"})], &json!({})).is_err());
+    // Without a cursor the folder never ends, so nothing local is pruned.
+    assert!(!events(&out).iter().any(|e| e.get("end").is_some() || e.get("cursor").is_some()));
+    assert!(g.req("GET", "/me/messages/m1", &[], None).is_err());
+}

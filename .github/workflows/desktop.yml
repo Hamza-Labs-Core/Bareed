@@ -2,7 +2,7 @@ name: Desktop
 on:
   workflow_dispatch:
   push:
-    paths: ['src/**', 'Cargo.*', 'build.rs', 'packaging/**', 'desktop_transport.py', '.github/workflows/desktop.yml']
+    paths: ['src/**', 'Cargo.*', 'build.rs', 'packaging/**', 'assets/**', '.github/workflows/desktop.yml']
     branches: [main]
 permissions:
   contents: read
@@ -26,9 +26,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
@@ -37,9 +34,6 @@ jobs:
         with:
           cache-on-failure: true
       - run: cargo build --release --locked
-      - run: |
-          python -m venv .venv
-          .venv/bin/python -m pip install -r requirements.txt
       - if: runner.os == 'Linux'
         run: |
           dbus-run-session -- bash -ec '

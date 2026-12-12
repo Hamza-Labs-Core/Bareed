@@ -2,6 +2,7 @@
 mod calendar;
 mod install_paths;
 mod jobs;
+mod provider;
 mod reader;
 mod rules;
 mod store;
@@ -563,6 +564,9 @@ thread_local! {
     static DB:RefCell<Option<Arc<store::Store>>>=const{RefCell::new(None)};
 }
 fn main() {
+    if env::args().nth(1).as_deref() == Some("--provider") {
+        provider::main();
+    }
     if let Err(error) = start() {
         #[cfg(unix)]
         eprintln!("Bareed: {error}");

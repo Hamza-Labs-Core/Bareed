@@ -1,0 +1,290 @@
+//! Microsoft sign-in for Bareed's public client: authorization code with
+//! PKCE in the system browser, a loopback redirect, and token refresh.
+use super::{net, Env};
+use crate::{store::val, Result};
+use base64::Engine;
+use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    time::{Duration, Instant},
+};
+
+pub const AUTHORITY: &str = "https://login.microsoftonline.com/common/oauth2/v2.0";
+pub const SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send \
+Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite";
+/// How long Bareed waits for the person to finish signing in.
+const SIGN_IN_WAIT: Duration = Duration::from_secs(180);
+const EXPIRED: &str = "Microsoft sign-in expired. Reconnect this account.";
+
+const URL64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+fn random(n: usize) -> Result<Vec<u8>> {
+    let mut b = vec![0u8; n];
+    getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+    Ok(b)
+}
+fn enc(s: &str) -> String {
+    utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
+}
+/// PKCE verifier and its S256 challenge.
+pub fn pkce() -> Result<(String, String)> {
+    let verifier = URL64.encode(random(32)?);
+    let challenge = URL64.encode(Sha256::digest(verifier.as_bytes()));
+    Ok((verifier, challenge))
+}
+/// Decodes the claims of a JWT or the client_info blob without verifying a
+/// signature: the token came straight from Microsoft's token endpoint over TLS.
+pub fn claims(part: &str) -> Value {
+    let part = part.trim_end_matches('=');
+    URL64
+        .decode(part)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
+}
+fn query(q: &str) -> Vec<(String, String)> {
+    q.split('&')
+        .filter_map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            let d = |s: &str| percent_decode_str(&s.replace('+', " ")).decode_utf8_lossy().into_owned();
+            (!k.is_empty()).then(|| (d(k), d(v)))
+        })
+        .collect()
+}
+fn page(stream: &mut TcpStream, status: &str, message: &str) {
+    let body = format!(
+        "<!doctype html><meta charset=utf-8><title>Bareed</title>\
+<body style=\"font-family:system-ui;margin:3em\"><h2>{message}</h2></body>"
+    );
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+/// Waits for the browser's redirect carrying `code` and the expected `state`.
+fn wait_for_code(listeners: &[TcpListener], state: &str, deadline: Instant) -> Result<String> {
+    loop {
+        if Instant::now() > deadline {
+            return Err("Microsoft sign-in did not complete in time. Try again.".into());
+        }
+        let mut got = None;
+        for l in listeners {
+            if let Ok((s, _)) = l.accept() {
+                got = Some(s);
+                break;
+            }
+        }
+        let Some(mut stream) = got else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut request = vec![];
+        let mut buf = [0u8; 2048];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") && request.len() < 16384 {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => request.extend_from_slice(&buf[..n]),
+            }
+        }
+        let text = String::from_utf8_lossy(&request);
+        let target = text
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("GET "))
+            .and_then(|l| l.split(' ').next())
+            .unwrap_or("");
+        let params = query(target.split_once('?').map(|(_, q)| q).unwrap_or(""));
+        let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        if get("state").as_deref() != Some(state) {
+            // Not our redirect (a favicon request, a stale tab): keep waiting.
+            page(&mut stream, "404 Not Found", "This page is not part of the current sign-in.");
+            continue;
+        }
+        if let Some(code) = get("code") {
+            page(&mut stream, "200 OK", "Bareed is signed in. You can close this tab.");
+            return Ok(code);
+        }
+        let reason = get("error_description")
+            .or(get("error"))
+            .unwrap_or_else(|| "Sign-in was cancelled.".into());
+        page(&mut stream, "200 OK", "Sign-in did not finish. You can close this tab.");
+        return Err(format!("Microsoft sign-in did not complete: {}", reason.lines().next().unwrap_or("")).into());
+    }
+}
+fn token_request(env: &Env, form: &[(&str, &str)]) -> Result<Value> {
+    let agent = net::http(30, env.https_only);
+    let mut response = agent
+        .post(&format!("{}/token", env.authority))
+        .send_form(form.iter().copied())?;
+    let status = response.status().as_u16();
+    let body: Value = serde_json::from_slice(
+        &response.body_mut().with_config().limit(1 << 20).read_to_vec()?,
+    )
+    .unwrap_or(Value::Null);
+    if status != 200 || !body["access_token"].is_string() {
+        if body["error"] == "invalid_grant" || body["error"] == "interaction_required" {
+            return Err(EXPIRED.into());
+        }
+        let detail = val(&body, "/error_description");
+        let detail = detail.lines().next().unwrap_or("");
+        return Err(format!("Microsoft sign-in failed (HTTP {status}). {detail}").trim().to_owned().into());
+    }
+    Ok(body)
+}
+fn credentials(token: &Value, previous_refresh: Option<&str>) -> Result<Value> {
+    let refresh = token["refresh_token"]
+        .as_str()
+        .or(previous_refresh)
+        .ok_or("Microsoft did not allow Bareed to stay signed in.")?;
+    let expires = token["expires_in"].as_i64().unwrap_or(3600);
+    Ok(json!({"refreshToken":refresh,"accessToken":token["access_token"],
+              "expiresAt":chrono::Utc::now().timestamp() + expires}))
+}
+fn client_id(config: &Value) -> Result<String> {
+    let id = val(config, "/clientId");
+    uuid::Uuid::parse_str(&id).map_err(|_| "Microsoft sign-in isn't available in this build of Bareed yet.")?;
+    Ok(id)
+}
+/// Runs the browser sign-in and returns the account config with the
+/// address, a stable identity and the tokens filled in.
+pub fn sign_in(config: &Value, env: &Env) -> Result<Value> {
+    let client = client_id(config)?;
+    let (verifier, challenge) = pkce()?;
+    let state = URL64.encode(random(16)?);
+    let v4 = TcpListener::bind(("127.0.0.1", 0))?;
+    let port = v4.local_addr()?.port();
+    let mut listeners = vec![v4];
+    // Browsers may resolve "localhost" to ::1 first.
+    if let Ok(v6) = TcpListener::bind(("::1", port)) {
+        listeners.push(v6);
+    }
+    for l in &listeners {
+        l.set_nonblocking(true)?;
+    }
+    let redirect = format!("http://localhost:{port}");
+    let mut url = format!(
+        "{}/authorize?client_id={}&response_type=code&redirect_uri={}&response_mode=query&scope={}\
+&state={}&code_challenge={}&code_challenge_method=S256&prompt=select_account",
+        env.authority,
+        enc(&client),
+        enc(&redirect),
+        enc(SCOPES),
+        enc(&state),
+        enc(&challenge)
+    );
+    let hint = val(config, "/loginHint");
+    if !hint.trim().is_empty() {
+        url.push_str(&format!("&login_hint={}", enc(hint.trim())));
+    }
+    (env.browser)(&url)?;
+    let code = wait_for_code(&listeners, &state, Instant::now() + SIGN_IN_WAIT)?;
+    let token = token_request(
+        env,
+        &[
+            ("client_id", &client),
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", &redirect),
+            ("code_verifier", &verifier),
+            ("scope", SCOPES),
+            ("client_info", "1"),
+        ],
+    )?;
+    let id = claims(token["id_token"].as_str().unwrap_or("").split('.').nth(1).unwrap_or(""));
+    let info = claims(token["client_info"].as_str().unwrap_or(""));
+    // The same identity MSAL used ("uid.utid"), so reconnecting finds the same mailbox.
+    let home = match (info["uid"].as_str(), info["utid"].as_str()) {
+        (Some(u), Some(t)) => format!("{u}.{t}"),
+        _ => match (id["oid"].as_str(), id["tid"].as_str()) {
+            (Some(o), Some(t)) => format!("{o}.{t}"),
+            _ => return Err("Microsoft did not identify the account.".into()),
+        },
+    };
+    let mut email = val(&id, "/preferred_username");
+    if !email.contains('@') {
+        let me = super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env)
+            .req("GET", "/me", &[("$select", "mail,userPrincipalName")], None)?;
+        email = [val(&me, "/mail"), val(&me, "/userPrincipalName")]
+            .into_iter()
+            .find(|e| e.contains('@'))
+            .unwrap_or_default();
+    }
+    if email.is_empty() {
+        return Err("Microsoft did not share this account's address.".into());
+    }
+    let mut out = config.clone();
+    let o = out.as_object_mut().ok_or("Invalid account settings.")?;
+    o.remove("loginHint");
+    o.insert("email".into(), json!(email));
+    o.insert("homeId".into(), json!(home));
+    o.insert("oauth".into(), credentials(&token, None)?);
+    Ok(out)
+}
+/// A usable access token, refreshing it when it expires within two minutes.
+/// Returns the new credentials to store when they changed.
+pub fn access(config: &Value, env: &Env) -> Result<(String, Option<Value>)> {
+    let oauth = &config["oauth"];
+    let now = chrono::Utc::now().timestamp();
+    if let (Some(token), Some(expires)) = (oauth["accessToken"].as_str(), oauth["expiresAt"].as_i64()) {
+        if expires > now + 120 {
+            return Ok((token.to_owned(), None));
+        }
+    }
+    let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
+    let client = client_id(config)?;
+    let token = token_request(
+        env,
+        &[
+            ("client_id", &client),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("scope", SCOPES),
+        ],
+    )?;
+    let fresh = credentials(&token, Some(refresh))?;
+    Ok((val(&fresh, "/accessToken"), Some(fresh)))
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    /// Stands in for the browser: signs in at once and follows the redirect.
+    pub fn follow_redirect(url: &str) -> Result<()> {
+        let params = query(url.split_once('?').map(|(_, q)| q).unwrap_or(""));
+        let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        let target = format!(
+            "{}/?code=fixture-code&state={}",
+            get("redirect_uri").replace("localhost", "127.0.0.1"),
+            enc(&get("state"))
+        );
+        std::thread::spawn(move || {
+            let _ = net::http(10, false).get(&target).call();
+        });
+        Ok(())
+    }
+    #[test]
+    fn pkce_challenge_matches_rfc7636() {
+        // RFC 7636 appendix B.
+        let v = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(URL64.encode(Sha256::digest(v.as_bytes())), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+        let (a, b) = pkce().unwrap();
+        assert_eq!(a.len(), 43);
+        assert_ne!(a, b);
+    }
+    #[test]
+    fn reads_claims_and_queries() {
+        let part = URL64.encode(br#"{"oid":"o","tid":"t","preferred_username":"me@outlook.com"}"#);
+        assert_eq!(claims(&part)["preferred_username"], "me@outlook.com");
+        assert_eq!(claims("!!"), Value::Null);
+        assert_eq!(
+            query("code=a%2Bb&state=x+y&error"),
+            [("code".into(), "a+b".into()), ("state".into(), "x y".into()), ("error".into(), "".into())]
+        );
+    }
+}

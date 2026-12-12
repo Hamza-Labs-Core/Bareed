@@ -1,0 +1,331 @@
+//! Network plumbing shared by the provider modules: TLS settings, the HTTP
+//! agent, connection error classification and public-address checks.
+use crate::Result;
+use rustls::{
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    pki_types::{pem::PemObject, CertificateDer, ServerName, UnixTime},
+    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+};
+use std::{
+    io::{self, Read, Write},
+    net::{IpAddr, TcpStream, ToSocketAddrs},
+    sync::Arc,
+    time::Duration,
+};
+
+/// Socket timeout for IMAP and SMTP reads and writes, as the Python helper used.
+pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(25);
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// TLS for ordinary mail servers: the Mozilla root store and normal hostname checks.
+pub fn public_tls() -> Result<Arc<ClientConfig>> {
+    let roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    Ok(Arc::new(
+        ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+/// Accepts exactly the certificate the user exported from Proton Mail Bridge.
+/// Bridge listens on loopback under names that need not match the
+/// certificate, so the pin replaces the hostname check, not the signature check.
+#[derive(Debug)]
+struct Pinned {
+    certs: Vec<CertificateDer<'static>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if self.certs.iter().any(|c| c.as_ref() == end_entity.as_ref()) {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General(
+                "Proton Mail Bridge presented a different certificate. Export it again from Bridge.".into(),
+            ))
+        }
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+pub fn pinned_tls(pem: &str) -> Result<Arc<ClientConfig>> {
+    let certs = CertificateDer::pem_slice_iter(pem.as_bytes())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| "The Bridge certificate is not a valid PEM file.")?;
+    if certs.is_empty() {
+        return Err("The Bridge certificate file has no certificate.".into());
+    }
+    let provider = provider();
+    Ok(Arc::new(
+        ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Pinned { certs, provider }))
+            .with_no_client_auth(),
+    ))
+}
+
+/// A mail connection that starts in plain text and may be upgraded by STARTTLS.
+pub enum Stream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+impl Stream {
+    pub fn connect(host: &str, port: u16) -> Result<TcpStream> {
+        let mut last = None;
+        for addr in (host, port).to_socket_addrs()? {
+            match TcpStream::connect_timeout(&addr, SOCKET_TIMEOUT) {
+                Ok(s) => {
+                    s.set_read_timeout(Some(SOCKET_TIMEOUT))?;
+                    s.set_write_timeout(Some(SOCKET_TIMEOUT))?;
+                    return Ok(s);
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| format!("Could not find {host}."))
+            .into())
+    }
+    pub fn tls(tcp: TcpStream, host: &str, config: Arc<ClientConfig>) -> Result<Self> {
+        let name = ServerName::try_from(host.to_owned()).map_err(|_| "Invalid server name.")?;
+        let mut conn = rustls::ClientConnection::new(config, name)?;
+        let mut tcp = tcp;
+        // Finish the handshake now so certificate problems surface before login.
+        while conn.is_handshaking() {
+            conn.complete_io(&mut tcp)?;
+        }
+        Ok(Stream::Tls(Box::new(rustls::StreamOwned::new(conn, tcp))))
+    }
+    pub fn is_tls(&self) -> bool {
+        matches!(self, Stream::Tls(_))
+    }
+    pub fn into_plain(self) -> Result<TcpStream> {
+        match self {
+            Stream::Plain(s) => Ok(s),
+            Stream::Tls(_) => Err("The connection is already encrypted.".into()),
+        }
+    }
+}
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.read(buf),
+            Stream::Tls(s) => s.read(buf),
+        }
+    }
+}
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Stream::Plain(s) => s.write(buf),
+            Stream::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Stream::Plain(s) => s.flush(),
+            Stream::Tls(s) => s.flush(),
+        }
+    }
+}
+
+/// HTTP for Microsoft and autoconfig: no redirects (a token must never follow
+/// one), statuses returned rather than raised, bounded time.
+fn http_config(seconds: u64, https_only: bool) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    ureq::Agent::config_builder()
+        .https_only(https_only)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(seconds)))
+        .user_agent(concat!("Bareed/", env!("CARGO_PKG_VERSION")))
+}
+pub fn http(seconds: u64, https_only: bool) -> ureq::Agent {
+    http_config(seconds, https_only).build().into()
+}
+/// Resolves through the system, then refuses the whole host if any address
+/// is private. The connection uses exactly these addresses, so a second DNS
+/// answer can't swap in a private one.
+#[derive(Debug, Default)]
+struct PublicResolver(ureq::unversioned::resolver::DefaultResolver);
+impl ureq::unversioned::resolver::Resolver for PublicResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let addrs = self.0.resolve(uri, config, timeout)?;
+        if addrs.iter().all(|a| is_public(a.ip())) {
+            Ok(addrs)
+        } else {
+            Err(ureq::Error::HostNotFound)
+        }
+    }
+}
+/// An HTTPS agent for hosts named by untrusted input (autoconfig): public
+/// addresses only, no proxy, and name resolution inside the request timeout.
+pub fn public_http(seconds: u64) -> ureq::Agent {
+    let config = http_config(seconds, true).proxy(None).build();
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        PublicResolver::default(),
+    )
+}
+/// True when a failed request certainly never reached the server, so
+/// repeating it cannot duplicate its effect.
+pub fn never_sent(error: &ureq::Error) -> bool {
+    use std::io::ErrorKind;
+    use ureq::{Error, Timeout};
+    if let Error::Io(e) = error {
+        // These only happen while connecting, before a byte of the request.
+        return matches!(
+            e.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::AddrNotAvailable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+        );
+    }
+    matches!(
+        error,
+        Error::HostNotFound
+            | Error::ConnectionFailed
+            | Error::Timeout(Timeout::Resolve | Timeout::Connect)
+            | Error::Tls(_)
+            | Error::Rustls(_)
+            | Error::BadUri(_)
+            | Error::RequireHttpsOnly(_)
+    )
+}
+
+/// True only for addresses on the public internet. Settings lookups may only
+/// reach these, so an email domain cannot point Bareed at the local network.
+pub fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b == 18 || b == 19)))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || (s[0] == 0x0064 && s[1] == 0xff9b))
+        }
+    }
+}
+
+/// Opens a web page in the user's browser.
+pub fn open_browser(url: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                wide("open").as_ptr(),
+                wide(url).as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result as isize <= 32 {
+            return Err("Could not open your web browser.".into());
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::process::{Command, Stdio};
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        // Our stdin and stdout carry the provider protocol: the opener must
+        // not read from or print into them.
+        Command::new(opener)
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_public;
+    #[test]
+    fn only_public_addresses_pass() {
+        for ip in ["127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "2001:db8::1"] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+}

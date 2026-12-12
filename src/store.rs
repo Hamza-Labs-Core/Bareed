@@ -139,7 +139,96 @@ impl Store {
                 store.db.delete(demo)?;
             }
         }
+        // A token cache that can't be read only means that account signs in again.
+        #[cfg(windows)]
+        let _ = store.adopt_msal_tokens();
         Ok(store)
+    }
+    /// Bareed 0.4 and earlier kept Microsoft sign-ins in a DPAPI-protected
+    /// MSAL cache next to the profile. Carry each Outlook account's refresh
+    /// token over once, so upgrading doesn't ask everyone to sign in again,
+    /// then clear the old copies. Runs at every open, so a cleanup that
+    /// failed (a locked file, say) is simply tried again.
+    #[cfg(windows)]
+    fn adopt_msal_tokens(&self) -> Result<()> {
+        let mut waiting = std::collections::HashSet::new();
+        for row in self.rows(key(&["account"])) {
+            let config = self.unpack(&row?.1)?;
+            let client = val(&config, "/clientId");
+            let home = val(&config, "/homeId");
+            if config["provider"] != "outlook" || Uuid::parse_str(&client).is_err() || home.is_empty() {
+                continue;
+            }
+            if !config["oauth"]["refreshToken"].is_string() {
+                let token = self.read_msal(&client).ok().and_then(|cache| {
+                    cache["RefreshToken"].as_object()?.values().find_map(|t| {
+                        (t["home_account_id"] == home.as_str() && t["client_id"] == client.as_str())
+                            .then(|| t["secret"].as_str().map(str::to_owned))
+                            .flatten()
+                    })
+                });
+                let Some(secret) = token else {
+                    // Keep the cache for an account whose token can't be read yet.
+                    waiting.insert(client);
+                    continue;
+                };
+                let oauth = json!({"oauth":{"refreshToken":secret}});
+                self.merge_credentials(&val(&config, "/id"), &oauth, None)?;
+            }
+            // The token lives only in the encrypted account record now.
+            let _ = self.forget_msal_account(&config);
+        }
+        // Whole caches nobody waits on any more, including entries of
+        // mailboxes removed since, and interrupted rewrites.
+        for entry in fs::read_dir(&self.root)?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix("msal-") else { continue };
+            let client = rest.strip_suffix(".tmp").unwrap_or(rest);
+            if rest.ends_with(".tmp") || !waiting.contains(client) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    fn read_msal(&self, client: &str) -> Result<Value> {
+        let blob = fs::read(self.root.join(format!("msal-{client}")))?;
+        Ok(serde_json::from_slice(&vault::unprotect(&blob)?)?)
+    }
+    /// Removes one account's entries from the old MSAL cache, keeping the
+    /// other accounts it holds, and deletes the file once it holds none.
+    #[cfg(windows)]
+    fn forget_msal_account(&self, config: &Value) -> Result<()> {
+        let client = val(config, "/clientId");
+        let home = val(config, "/homeId");
+        if config["provider"] != "outlook" || Uuid::parse_str(&client).is_err() || home.is_empty() {
+            return Ok(());
+        }
+        let path = self.root.join(format!("msal-{client}"));
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut cache = self.read_msal(&client)?;
+        let mut left = 0;
+        for section in ["AccessToken", "RefreshToken", "IdToken", "Account"] {
+            if let Some(entries) = cache[section].as_object_mut() {
+                entries.retain(|_, e| e["home_account_id"] != home.as_str());
+                left += entries.len();
+            }
+        }
+        if left == 0 {
+            fs::remove_file(&path)?;
+            return Ok(());
+        }
+        let plain = Zeroizing::new(cache.to_string().into_bytes());
+        let tmp = path.with_extension("tmp");
+        let written = vault::protect(&plain)
+            .and_then(|blob| Ok(fs::write(&tmp, &*blob)?))
+            .and_then(|()| Ok(fs::rename(&tmp, &path)?));
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        written
     }
     fn pack(&self, v: &Value) -> Vec<u8> {
         self.cipher.encrypt(v.to_string().as_bytes()).into_bytes()
@@ -185,7 +274,7 @@ impl Store {
         }
         let tx = self.db.transaction();
         tx.put(key(&["account","sample"]),self.pack(&json!({"id":"sample","email":"Sample mailbox","provider":"sample","folders":folders()})))?;
-        let rows: Vec<Value> = serde_json::from_str(include_str!("../bareed/sample.json"))?;
+        let rows: Vec<Value> = serde_json::from_str(include_str!("../assets/sample.json"))?;
         for row in rows {
             let id = row["id"].to_string();
             let sender = val(&row, "/sender");
@@ -258,6 +347,30 @@ impl Store {
         tx.put(key(&["account", id]), self.pack(config))?;
         self.commit(tx)
     }
+    /// Saves rotated sign-in tokens from a provider job into the account
+    /// record. A mailbox removed meanwhile stays removed.
+    /// `previous` is the refresh token the job started from. If the account
+    /// holds a different one by now (a reconnect, or another job's rotation),
+    /// that newer sign-in wins and this patch is dropped.
+    pub fn merge_credentials(&self, account: &str, patch: &Value, previous: Option<&str>) -> Result<()> {
+        let k = key(&["account", account]);
+        let tx = self.db.transaction();
+        let Some(raw) = tx.get_for_update(&k, true)? else {
+            return Ok(());
+        };
+        let mut config = self.unpack(&raw)?;
+        if config["oauth"]["refreshToken"].as_str() != previous {
+            return Ok(());
+        }
+        for (name, value) in patch.as_object().ok_or("Invalid credentials")? {
+            if !matches!(name.as_str(), "oauth") {
+                return Err("Unexpected credential field".into());
+            }
+            config[name] = value.clone();
+        }
+        tx.put(k, self.pack(&config))?;
+        self.commit(tx)
+    }
     pub fn connect_account(&self, mut config: Value) -> Result<String> {
         let provider = val(&config, "/provider");
         let identity = if provider == "outlook" {
@@ -311,7 +424,11 @@ impl Store {
                 tx.delete(k)?;
             }
         }
-        self.commit(tx)
+        self.commit(tx)?;
+        // A mailbox removed before Bareed ever adopted its old sign-in.
+        #[cfg(windows)]
+        let _ = self.forget_msal_account(&config);
+        Ok(())
     }
     pub fn change_folders(
         &self,

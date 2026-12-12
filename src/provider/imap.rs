@@ -1,0 +1,893 @@
+//! A small blocking IMAP4rev1 client with only the commands Bareed uses, and
+//! the IMAP side of account sync, the change queue and folder creation.
+use super::{mime, net, Io};
+use crate::{store::val, Result};
+use chrono::DateTime;
+use serde_json::{json, Map, Value};
+use std::{
+    collections::{BTreeMap, HashSet},
+    io::{BufRead, BufReader, Read, Write},
+};
+
+/// Largest single server response Bareed accepts (a whole message included).
+const MAX_RESPONSE: usize = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    Atom(String),
+    Str(Vec<u8>),
+    List(Vec<Item>),
+    Nil,
+}
+impl Item {
+    fn text(&self) -> String {
+        match self {
+            Item::Atom(a) => a.clone(),
+            Item::Str(s) => String::from_utf8_lossy(s).into_owned(),
+            _ => String::new(),
+        }
+    }
+    fn number(&self) -> Option<u64> {
+        match self {
+            Item::Atom(a) => a.parse().ok(),
+            _ => None,
+        }
+    }
+}
+/// Parses one response line, literals inline, into items.
+struct Parser<'a> {
+    b: &'a [u8],
+    i: usize,
+    depth: usize,
+}
+impl<'a> Parser<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        Self { b, i: 0, depth: 0 }
+    }
+    fn space(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\r' | b'\n') {
+            self.i += 1;
+        }
+    }
+    fn all(&mut self) -> Result<Vec<Item>> {
+        let mut out = vec![];
+        loop {
+            self.space();
+            if self.i >= self.b.len() {
+                return Ok(out);
+            }
+            out.push(self.item()?);
+        }
+    }
+    fn item(&mut self) -> Result<Item> {
+        self.space();
+        let Some(&c) = self.b.get(self.i) else {
+            return Err("The mail server sent an incomplete response.".into());
+        };
+        match c {
+            b'(' => {
+                // FETCH responses nest a few levels; anything deeper is hostile.
+                if self.depth >= 32 {
+                    return Err("The mail server sent a response nested too deeply.".into());
+                }
+                self.depth += 1;
+                self.i += 1;
+                let mut list = vec![];
+                loop {
+                    self.space();
+                    match self.b.get(self.i) {
+                        Some(b')') => {
+                            self.i += 1;
+                            self.depth -= 1;
+                            return Ok(Item::List(list));
+                        }
+                        Some(_) => list.push(self.item()?),
+                        None => return Err("The mail server sent an unfinished list.".into()),
+                    }
+                }
+            }
+            b'"' => {
+                self.i += 1;
+                let mut s = vec![];
+                while let Some(&c) = self.b.get(self.i) {
+                    self.i += 1;
+                    match c {
+                        b'\\' => {
+                            if let Some(&n) = self.b.get(self.i) {
+                                s.push(n);
+                                self.i += 1;
+                            }
+                        }
+                        b'"' => return Ok(Item::Str(s)),
+                        _ => s.push(c),
+                    }
+                }
+                Err("The mail server sent an unfinished string.".into())
+            }
+            b'{' => {
+                let close = self.b[self.i..]
+                    .iter()
+                    .position(|&c| c == b'}')
+                    .ok_or("Bad literal")?
+                    + self.i;
+                let digits = std::str::from_utf8(&self.b[self.i + 1..close])?.trim_end_matches('+');
+                let n: usize = digits.parse()?;
+                // "}\r\n" (a bare "\n" from lax servers is accepted too).
+                let mut start = close + 1;
+                if self.b.get(start) == Some(&b'\r') {
+                    start += 1;
+                }
+                if self.b.get(start) == Some(&b'\n') {
+                    start += 1;
+                }
+                let end = start.checked_add(n).ok_or("Bad literal")?;
+                if end > self.b.len() {
+                    return Err("The mail server sent a short literal.".into());
+                }
+                self.i = end;
+                Ok(Item::Str(self.b[start..end].to_vec()))
+            }
+            _ => {
+                let start = self.i;
+                let mut depth = 0;
+                while let Some(&c) = self.b.get(self.i) {
+                    match c {
+                        b'[' => depth += 1,
+                        b']' => depth -= 1,
+                        b' ' | b'(' | b')' | b'\r' | b'\n' if depth <= 0 => break,
+                        _ => {}
+                    }
+                    self.i += 1;
+                }
+                // A stray ")" (say in a status line's free text) becomes its
+                // own atom, so parsing always moves forward.
+                if self.i == start {
+                    self.i += 1;
+                }
+                let atom = String::from_utf8_lossy(&self.b[start..self.i]).into_owned();
+                Ok(if atom.eq_ignore_ascii_case("NIL") {
+                    Item::Nil
+                } else {
+                    Item::Atom(atom)
+                })
+            }
+        }
+    }
+}
+/// An IMAP nz-number: decimal digits without a sign or leading zero.
+fn uid_number(text: &str) -> Option<u32> {
+    let digits = text.bytes().all(|b| b.is_ascii_digit()) && !text.starts_with('0');
+    digits.then(|| text.parse().ok()).flatten()
+}
+/// "[UIDVALIDITY 42]" style response codes found in status text.
+fn code(text: &str, name: &str) -> Option<String> {
+    let upper = text.to_ascii_uppercase();
+    let start = upper.find(&format!("[{name}"))? + name.len() + 1;
+    let end = text[start..].find(']')? + start;
+    Some(text[start..end].trim().to_owned())
+}
+
+/// IMAP's modified UTF-7 for mailbox names (RFC 3501 5.1.3).
+pub fn utf7_decode(name: &str) -> String {
+    use base64::Engine;
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(dash) = after.find('-') else {
+            out.push_str(&rest[amp..]);
+            return out;
+        };
+        let chunk = &after[..dash];
+        if chunk.is_empty() {
+            out.push('&');
+        } else {
+            let decoded = base64::engine::general_purpose::STANDARD_NO_PAD
+                .decode(chunk.replace(',', "/"))
+                .ok()
+                .filter(|b| b.len() % 2 == 0)
+                .and_then(|b| {
+                    String::from_utf16(
+                        &b.chunks(2).map(|p| u16::from_be_bytes([p[0], p[1]])).collect::<Vec<_>>(),
+                    )
+                    .ok()
+                });
+            match decoded {
+                Some(s) => out.push_str(&s),
+                None => out.push_str(&rest[amp..amp + dash + 2]),
+            }
+        }
+        rest = &after[dash + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+pub fn utf7_encode(name: &str) -> String {
+    use base64::Engine;
+    let mut out = String::new();
+    let mut pending: Vec<u16> = vec![];
+    let flush = |pending: &mut Vec<u16>, out: &mut String| {
+        if !pending.is_empty() {
+            let bytes: Vec<u8> = pending.iter().flat_map(|u| u.to_be_bytes()).collect();
+            out.push('&');
+            out.push_str(
+                &base64::engine::general_purpose::STANDARD_NO_PAD
+                    .encode(bytes)
+                    .replace('/', ","),
+            );
+            out.push('-');
+            pending.clear();
+        }
+    };
+    for c in name.chars() {
+        if (' '..='~').contains(&c) {
+            flush(&mut pending, &mut out);
+            if c == '&' {
+                out.push_str("&-");
+            } else {
+                out.push(c);
+            }
+        } else {
+            let mut buf = [0u16; 2];
+            pending.extend_from_slice(c.encode_utf16(&mut buf));
+        }
+    }
+    flush(&mut pending, &mut out);
+    out
+}
+
+/// A command argument: either sent as typed, or as an IMAP string.
+pub enum Arg<'a> {
+    Raw(&'a str),
+    Str(&'a [u8]),
+}
+pub struct Response {
+    pub untagged: Vec<Vec<u8>>,
+    pub text: String,
+}
+#[derive(Default, Debug)]
+pub struct Fetched {
+    /// None when the response carried no FLAGS item at all, which is not
+    /// the same answer as an explicit empty "FLAGS ()".
+    pub flags: Option<Vec<String>>,
+    pub body: Option<Vec<u8>>,
+    pub internal_date: Option<String>,
+}
+pub struct Mailbox {
+    pub validity: u64,
+    pub permanent_flags: Vec<String>,
+}
+
+pub struct Imap {
+    conn: BufReader<net::Stream>,
+    tag: u32,
+    pub caps: HashSet<String>,
+}
+impl Imap {
+    /// Connects with implicit TLS ("TLS") or STARTTLS. Nothing is sent in
+    /// plain text except the STARTTLS command itself.
+    pub fn connect(
+        host: &str,
+        port: u16,
+        security: &str,
+        tls: std::sync::Arc<rustls::ClientConfig>,
+    ) -> Result<Self> {
+        let tcp = net::Stream::connect(host, port)?;
+        let stream = match security {
+            "TLS" => net::Stream::tls(tcp, host, tls.clone())?,
+            "STARTTLS" => net::Stream::Plain(tcp),
+            _ => return Err("Choose TLS or STARTTLS for the incoming server.".into()),
+        };
+        let mut imap = Self {
+            conn: BufReader::new(stream),
+            tag: 0,
+            caps: HashSet::new(),
+        };
+        let greeting = imap.read_line()?;
+        if !(greeting.starts_with(b"* OK") || greeting.starts_with(b"* PREAUTH")) {
+            return Err("The incoming mail server refused the connection.".into());
+        }
+        if security == "STARTTLS" {
+            imap.command(&[Arg::Raw("STARTTLS")])?;
+            let Imap { conn, tag, .. } = imap;
+            if !conn.buffer().is_empty() {
+                return Err("The incoming mail server sent data before encryption started.".into());
+            }
+            let tcp = conn.into_inner().into_plain()?;
+            imap = Self {
+                conn: BufReader::new(net::Stream::tls(tcp, host, tls)?),
+                tag,
+                caps: HashSet::new(),
+            };
+        }
+        imap.capabilities()?;
+        Ok(imap)
+    }
+    pub fn login(&mut self, user: &str, password: &str) -> Result<()> {
+        if !self.conn.get_ref().is_tls() {
+            return Err("Refusing to send a password without encryption.".into());
+        }
+        self.command(&[
+            Arg::Raw("LOGIN"),
+            Arg::Str(user.as_bytes()),
+            Arg::Str(password.as_bytes()),
+        ])
+        .map_err(|e| format!("The incoming mail server rejected the sign-in: {e}"))?;
+        self.capabilities()?;
+        Ok(())
+    }
+    fn capabilities(&mut self) -> Result<()> {
+        let r = self.command(&[Arg::Raw("CAPABILITY")])?;
+        for line in r.untagged {
+            let items = Parser::new(&line).all()?;
+            if items.first().is_some_and(|i| i.text().eq_ignore_ascii_case("CAPABILITY")) {
+                self.caps = items[1..].iter().map(|i| i.text().to_ascii_uppercase()).collect();
+            }
+        }
+        Ok(())
+    }
+    pub fn has(&self, cap: &str) -> bool {
+        self.caps.contains(&cap.to_ascii_uppercase())
+    }
+    /// One logical response line, CRLF removed, with literals kept inline.
+    fn read_line(&mut self) -> Result<Vec<u8>> {
+        let mut line = vec![];
+        loop {
+            let before = line.len();
+            let n = (&mut self.conn)
+                .take((MAX_RESPONSE - line.len()) as u64 + 1)
+                .read_until(b'\n', &mut line)?;
+            if n == 0 {
+                return Err("The mail server closed the connection.".into());
+            }
+            if line.len() > MAX_RESPONSE {
+                return Err("The mail server sent a response that is too large.".into());
+            }
+            let physical = &line[before..];
+            let trimmed = physical.strip_suffix(b"\r\n").or(physical.strip_suffix(b"\n"));
+            let Some(trimmed) = trimmed else {
+                return Err("The mail server closed the connection.".into());
+            };
+            // "{123}" or "{123+}" at the end announces a literal of that many bytes.
+            let literal = trimmed
+                .strip_suffix(b"}")
+                .and_then(|t| t.iter().rposition(|&c| c == b'{').map(|p| &t[p + 1..]))
+                .and_then(|d| std::str::from_utf8(d).ok())
+                .and_then(|d| d.trim_end_matches('+').parse::<usize>().ok());
+            match literal {
+                Some(size) => {
+                    if line.len() + size > MAX_RESPONSE {
+                        return Err("The mail server sent a message that is too large.".into());
+                    }
+                    let start = line.len();
+                    line.resize(start + size, 0);
+                    self.conn.read_exact(&mut line[start..])?;
+                }
+                None => {
+                    let cut = line.len() - (physical.len() - trimmed.len());
+                    line.truncate(cut);
+                    return Ok(line);
+                }
+            }
+        }
+    }
+    fn write_str(&mut self, out: &mut Vec<u8>, s: &[u8]) -> Result<()> {
+        let plain = !s.is_empty()
+            && s.iter().all(|&c| (0x20..0x7f).contains(&c));
+        if plain {
+            out.push(b'"');
+            for &c in s {
+                if c == b'"' || c == b'\\' {
+                    out.push(b'\\');
+                }
+                out.push(c);
+            }
+            out.push(b'"');
+            return Ok(());
+        }
+        // Anything else goes as a literal once the server is ready for it.
+        out.extend_from_slice(format!("{{{}}}\r\n", s.len()).as_bytes());
+        self.conn.get_mut().write_all(out)?;
+        self.conn.get_mut().flush()?;
+        out.clear();
+        let reply = self.read_line()?;
+        if !reply.starts_with(b"+") {
+            return Err(format!("The mail server refused: {}", String::from_utf8_lossy(&reply)).into());
+        }
+        out.extend_from_slice(s);
+        Ok(())
+    }
+    pub fn command(&mut self, args: &[Arg]) -> Result<Response> {
+        self.tag += 1;
+        let tag = format!("b{}", self.tag);
+        let mut out = tag.clone().into_bytes();
+        for a in args {
+            out.push(b' ');
+            match a {
+                Arg::Raw(r) => out.extend_from_slice(r.as_bytes()),
+                Arg::Str(s) => self.write_str(&mut out, s)?,
+            }
+        }
+        out.extend_from_slice(b"\r\n");
+        self.conn.get_mut().write_all(&out)?;
+        self.conn.get_mut().flush()?;
+        let mut untagged = vec![];
+        loop {
+            let line = self.read_line()?;
+            if let Some(rest) = line.strip_prefix(b"* ") {
+                untagged.push(rest.to_vec());
+            } else if line.starts_with(b"+") {
+                continue;
+            } else if let Some(rest) = line.strip_prefix(format!("{tag} ").as_bytes()) {
+                let text = String::from_utf8_lossy(rest).into_owned();
+                let (status, detail) = text.split_once(' ').unwrap_or((&text, ""));
+                if status.eq_ignore_ascii_case("OK") {
+                    return Ok(Response {
+                        untagged,
+                        text: detail.to_owned(),
+                    });
+                }
+                return Err(detail.trim().to_owned().into());
+            }
+        }
+    }
+    pub fn list(&mut self) -> Result<Vec<(Vec<String>, String, String)>> {
+        let r = self.command(&[Arg::Raw("LIST"), Arg::Raw("\"\""), Arg::Raw("\"*\"")])?;
+        let mut out = vec![];
+        for line in r.untagged {
+            let items = Parser::new(&line).all()?;
+            if items.len() >= 4 && items[0].text().eq_ignore_ascii_case("LIST") {
+                let flags = match &items[1] {
+                    Item::List(l) => l.iter().map(Item::text).collect(),
+                    _ => vec![],
+                };
+                let delim = if items[2] == Item::Nil { String::new() } else { items[2].text() };
+                out.push((flags, delim, utf7_decode(&items[3].text())));
+            }
+        }
+        Ok(out)
+    }
+    pub fn select(&mut self, name: &str, readonly: bool) -> Result<Mailbox> {
+        let encoded = utf7_encode(name);
+        let r = self.command(&[
+            Arg::Raw(if readonly { "EXAMINE" } else { "SELECT" }),
+            Arg::Str(encoded.as_bytes()),
+        ])?;
+        let mut validity = None;
+        let mut permanent = vec![];
+        for line in &r.untagged {
+            let text = String::from_utf8_lossy(line);
+            if let Some(v) = code(&text, "UIDVALIDITY") {
+                validity = v.parse().ok();
+            }
+            if let Some(p) = code(&text, "PERMANENTFLAGS") {
+                permanent = p
+                    .trim_matches(['(', ')'])
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect();
+            }
+        }
+        Ok(Mailbox {
+            validity: validity.ok_or("The mail server did not report UIDVALIDITY.")?,
+            permanent_flags: permanent,
+        })
+    }
+    pub fn search_all(&mut self) -> Result<Vec<u32>> {
+        let r = self.command(&[Arg::Raw("UID SEARCH ALL")])?;
+        // RFC 3501 sends "* SEARCH" even for an empty mailbox. Without it, or
+        // with a UID that doesn't parse, the answer is incomplete, and sync
+        // would otherwise take it as "everything was deleted".
+        let mut ids = vec![];
+        let mut answered = false;
+        for line in r.untagged {
+            let items = Parser::new(&line).all()?;
+            if matches!(items.first(), Some(Item::Atom(a)) if a.eq_ignore_ascii_case("SEARCH")) {
+                answered = true;
+                for item in &items[1..] {
+                    let uid = match item {
+                        Item::Atom(a) => uid_number(a),
+                        _ => None,
+                    }
+                    .ok_or("The mail server sent an unreadable search result.")?;
+                    ids.push(uid);
+                }
+            }
+        }
+        if !answered {
+            return Err("The mail server didn't list the folder's messages.".into());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+    fn fetches(untagged: &[Vec<u8>]) -> Result<BTreeMap<u32, Fetched>> {
+        let mut out = BTreeMap::new();
+        for line in untagged {
+            let items = Parser::new(line).all()?;
+            if items.len() < 3 || !items[1].text().eq_ignore_ascii_case("FETCH") {
+                continue;
+            }
+            let Item::List(pairs) = &items[2] else { continue };
+            let mut uid = None;
+            let mut f = Fetched::default();
+            for pair in pairs.chunks(2) {
+                let [key, value] = pair else { continue };
+                match key.text().to_ascii_uppercase().as_str() {
+                    "UID" => uid = value.number(),
+                    "FLAGS" => {
+                        if let Item::List(l) = value {
+                            f.flags = Some(l.iter().map(Item::text).collect());
+                        }
+                    }
+                    "INTERNALDATE" => f.internal_date = Some(value.text()),
+                    "BODY[]" | "RFC822" => {
+                        if let Item::Str(s) = value {
+                            f.body = Some(s.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(uid) = uid {
+                let entry: &mut Fetched = out.entry(uid as u32).or_default();
+                if f.flags.is_some() {
+                    entry.flags = f.flags;
+                }
+                entry.body = f.body.or(entry.body.take());
+                entry.internal_date = f.internal_date.or(entry.internal_date.take());
+            }
+        }
+        Ok(out)
+    }
+    fn set(uids: &[u32]) -> String {
+        uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+    }
+    pub fn fetch(&mut self, uids: &[u32], items: &str) -> Result<BTreeMap<u32, Fetched>> {
+        if uids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let r = self.command(&[Arg::Raw(&format!("UID FETCH {} {items}", Self::set(uids)))])?;
+        Self::fetches(&r.untagged)
+    }
+    /// Adds or removes one flag; returns the flags the server reported back.
+    pub fn store(&mut self, uid: u32, add: bool, flag: &str) -> Result<Option<Vec<String>>> {
+        let r = self.command(&[Arg::Raw(&format!(
+            "UID STORE {uid} {}FLAGS ({flag})",
+            if add { "+" } else { "-" }
+        ))])?;
+        Ok(Self::fetches(&r.untagged)?.remove(&uid).and_then(|f| f.flags))
+    }
+    /// Moves one message; returns (destination UIDVALIDITY, new UID) from COPYUID.
+    pub fn move_to(&mut self, uid: u32, target: &str) -> Result<Option<(u64, u64)>> {
+        let encoded = utf7_encode(target);
+        let r = self.command(&[Arg::Raw(&format!("UID MOVE {uid}")), Arg::Str(encoded.as_bytes())])?;
+        let texts = std::iter::once(r.text.clone())
+            .chain(r.untagged.iter().map(|l| String::from_utf8_lossy(l).into_owned()));
+        for text in texts {
+            if let Some(c) = code(&text, "COPYUID") {
+                let parts: Vec<&str> = c.split_whitespace().collect();
+                if let [v, _, new] = parts[..] {
+                    if let (Ok(v), Ok(new)) = (v.parse(), new.parse()) {
+                        return Ok(Some((v, new)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+    pub fn copy(&mut self, uid: u32, target: &str) -> Result<()> {
+        let encoded = utf7_encode(target);
+        self.command(&[Arg::Raw(&format!("UID COPY {uid}")), Arg::Str(encoded.as_bytes())])?;
+        Ok(())
+    }
+    pub fn create(&mut self, name: &str) -> Result<()> {
+        let encoded = utf7_encode(name);
+        self.command(&[Arg::Raw("CREATE"), Arg::Str(encoded.as_bytes())])?;
+        Ok(())
+    }
+    pub fn logout(mut self) {
+        let _ = self.command(&[Arg::Raw("LOGOUT")]);
+    }
+}
+
+// ---- Account operations -------------------------------------------------------
+
+fn port(config: &Value, key: &str) -> Result<u16> {
+    let v = &config[key];
+    let n = v
+        .as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        .filter(|n| (1..65536).contains(n))
+        .ok_or("Check the incoming and outgoing TLS settings and ports.")?;
+    Ok(n as u16)
+}
+/// TLS for this account: the pinned Bridge certificate for Proton, public roots otherwise.
+pub fn tls(config: &Value) -> Result<std::sync::Arc<rustls::ClientConfig>> {
+    if config["provider"] == "proton" {
+        for k in ["imapHost", "smtpHost"] {
+            if !matches!(val(config, &format!("/{k}")).as_str(), "localhost" | "127.0.0.1" | "::1") {
+                return Err("Proton Mail Bridge must be on this computer.".into());
+            }
+        }
+        return net::pinned_tls(&val(config, "/certificate"));
+    }
+    net::public_tls()
+}
+/// Validates the server settings and stores both ports as JSON numbers, as
+/// earlier versions did: the account identity hashes the incoming port, so a
+/// reconnect must produce the same value to find the same mailbox.
+pub fn check(config: &mut Value) -> Result<()> {
+    for p in ["imap", "smtp"] {
+        let name = format!("{p}Port");
+        config[&name] = json!(port(config, &name)?);
+        if !matches!(val(config, &format!("/{p}Tls")).as_str(), "TLS" | "STARTTLS") {
+            return Err("Check the incoming and outgoing TLS settings and ports.".into());
+        }
+    }
+    Ok(())
+}
+pub fn open(config: &Value) -> Result<Imap> {
+    let mut c = Imap::connect(
+        &val(config, "/imapHost"),
+        port(config, "imapPort")?,
+        &val(config, "/imapTls"),
+        tls(config)?,
+    )?;
+    c.login(&val(config, "/username"), &val(config, "/password"))?;
+    Ok(c)
+}
+/// The remote identity of an IMAP message: [folder, UIDVALIDITY, UID] as
+/// compact JSON with non-ASCII escaped, byte for byte as earlier versions
+/// stored it.
+pub fn remote_key(folder: &str, validity: u64, uid: u64) -> String {
+    let mut out = String::new();
+    for c in json!([folder, validity, uid]).to_string().chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
+    let proton = config["provider"] == "proton";
+    let mut out = vec![];
+    for (flags, delim, name) in c.list()? {
+        let tags: HashSet<String> = flags
+            .iter()
+            .map(|f| f.trim_start_matches('\\').to_lowercase())
+            .collect();
+        if tags.contains("noselect") {
+            continue;
+        }
+        let mut role = ["trash", "archive", "sent", "drafts", "junk"]
+            .into_iter()
+            .find(|r| tags.contains(*r))
+            .unwrap_or("")
+            .to_owned();
+        let lower = name.to_lowercase();
+        if role.is_empty() && ["inbox", "archive", "trash", "drafts", "sent", "spam"].contains(&lower.as_str()) {
+            role = lower.clone();
+        }
+        if proton && !delim.is_empty() && lower.starts_with(&format!("labels{}", delim.to_lowercase())) {
+            role = "label".into();
+        }
+        out.push(json!({"id":name,"name":name,"role":role}));
+    }
+    Ok(out)
+}
+fn received(f: &Fetched) -> DateTime<chrono::FixedOffset> {
+    f.internal_date
+        .as_deref()
+        .and_then(|d| DateTime::parse_from_str(d.trim(), "%d-%b-%Y %H:%M:%S %z").ok())
+        .unwrap_or_else(|| chrono::Utc::now().fixed_offset())
+}
+/// Streams every folder to the desktop process, asking which bodies it lacks.
+pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursors: &Value) -> Result<()> {
+    let proton = config["provider"] == "proton";
+    let mut labels: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for folder in folders.iter().filter(|f| f["role"] == "label") {
+        let id = val(folder, "/id");
+        let validity = c.select(&id, true)?.validity;
+        let ids = c.search_all()?;
+        let previous = &cursors[&id];
+        let cached: Map<String, Value> = if previous["validity"].as_u64() == Some(validity) {
+            previous["keys"].as_object().cloned().unwrap_or_default()
+        } else {
+            Map::new()
+        };
+        let mut keys = Map::new();
+        for uid in &ids {
+            if let Some(k) = cached.get(&uid.to_string()) {
+                keys.insert(uid.to_string(), k.clone());
+            }
+        }
+        let missing: Vec<u32> = ids.iter().copied().filter(|u| !keys.contains_key(&u.to_string())).collect();
+        for chunk in missing.chunks(16) {
+            for (uid, row) in c.fetch(chunk, "(BODY.PEEK[])")? {
+                if let Some(body) = &row.body {
+                    keys.insert(uid.to_string(), json!(mime::bridge_key(body)));
+                }
+            }
+        }
+        for digest in keys.values() {
+            labels.entry(digest.as_str().unwrap_or("").to_owned()).or_default().push(id.clone());
+        }
+        if keys != cached || previous["validity"].as_u64() != Some(validity) {
+            io.emit(&json!({"cursor":id,"value":{"validity":validity,"keys":keys}}))?;
+        }
+    }
+    if proton {
+        // Send only label metadata; already cached messages keep their downloaded body.
+        io.emit(&json!({"labels":labels}))?;
+    }
+    for folder in folders.iter().filter(|f| f["role"] != "label") {
+        let fid = val(folder, "/id");
+        let validity = c.select(&fid, true)?.validity;
+        let ids = c.search_all()?;
+        io.emit(&json!({"begin":fid}))?;
+        for chunk in ids.chunks(64) {
+            let heads: Vec<Value> = c
+                .fetch(chunk, "(FLAGS)")?
+                .into_iter()
+                .map(|(uid, row)| {
+                    let mut head = mime::flags(row.flags.as_deref().unwrap_or_default());
+                    head["remote"] = json!(remote_key(&fid, validity, uid as u64));
+                    head["folder"] = json!(fid);
+                    if proton {
+                        head.as_object_mut().unwrap().remove("categories");
+                    }
+                    head
+                })
+                .collect();
+            io.emit(&json!({"heads":heads}))?;
+            let needed = io.receive()?;
+            let uids: Vec<u32> = needed
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| serde_json::from_str::<Value>(r.as_str()?).ok())
+                .filter(|r| r[0] == json!(fid) && r[1].as_u64() == Some(validity))
+                .filter_map(|r| r[2].as_u64().map(|u| u as u32))
+                .collect();
+            for (uid, row) in c.fetch(&uids, "(BODY.PEEK[] FLAGS INTERNALDATE)")? {
+                let Some(raw) = &row.body else { continue };
+                let mut msg = mime::read(raw, received(&row));
+                let state = mime::flags(row.flags.as_deref().unwrap_or_default());
+                for k in ["isRead", "flagged", "categories"] {
+                    msg[k] = state[k].clone();
+                }
+                msg["folder"] = json!(fid);
+                msg["remote"] = json!(remote_key(&fid, validity, uid as u64));
+                if proton {
+                    let key = mime::bridge_key(raw);
+                    msg["categories"] = json!(labels.get(&key).cloned().unwrap_or_default());
+                    msg["bridgeKey"] = json!(key);
+                }
+                io.emit(&json!({"message":msg,"incoming":folder["role"] == "inbox"}))?;
+            }
+        }
+        io.emit(&json!({"end":fid}))?;
+    }
+    Ok(())
+}
+/// Replays one queued local change on the server; returns the message's
+/// remote key afterwards (a move gives it a new one).
+pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Result<String> {
+    let r: Value = serde_json::from_str(remote).map_err(|_| "Invalid remote message key.")?;
+    let (folder, validity, uid) = (
+        r[0].as_str().ok_or("Invalid remote message key.")?.to_owned(),
+        r[1].as_u64().ok_or("Invalid remote message key.")?,
+        r[2].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("Invalid remote message key.")?,
+    );
+    let kind = val(action, "/type");
+    let value = val(action, "/value");
+    let label = kind == "categorize" && config["provider"] == "proton";
+    // Look the label up first: the UID check below must be the last thing
+    // before the change, with no other SELECT in between.
+    if label && !folders(config, c)?.iter().any(|f| f["role"] == "label" && f["id"] == json!(value)) {
+        return Err("Choose a label exposed by Proton Mail Bridge.".into());
+    }
+    let meta = c.select(&folder, false)?;
+    if meta.validity != validity || c.fetch(&[uid], "(UID)")?.is_empty() {
+        return Err("The source UID changed or disappeared. Check the server copy.".into());
+    }
+    if label {
+        // Copy into the virtual label mailbox while keeping the physical source.
+        c.copy(uid, &value)?;
+        return Ok(remote.to_owned());
+    }
+    if kind == "move" {
+        if !c.has("MOVE") || !c.has("UIDPLUS") {
+            return Err("This server lacks MOVE or UIDPLUS. Move the message in webmail.".into());
+        }
+        let Some((v, new)) = c.move_to(uid, &value)? else {
+            return Err("Move was submitted without a destination UID. Check the destination folder.".into());
+        };
+        return Ok(remote_key(&value, v, new));
+    }
+    let mark = match kind.as_str() {
+        "categorize" => {
+            let mark = mime::category_flag(&value);
+            let allowed: HashSet<String> = meta.permanent_flags.iter().map(|f| f.to_lowercase()).collect();
+            if !allowed.contains("\\*") && !allowed.contains(&mark.to_lowercase()) {
+                return Err("This server does not accept custom IMAP flags.".into());
+            }
+            mark
+        }
+        "mark read" | "mark unread" => "\\Seen".into(),
+        "flag" | "unflag" => "\\Flagged".into(),
+        _ => return Err("Unknown change.".into()),
+    };
+    let add = !matches!(kind.as_str(), "mark unread" | "unflag");
+    let marks = match c.store(uid, add, &mark)? {
+        Some(m) => Some(m),
+        None => c.fetch(&[uid], "(FLAGS)")?.remove(&uid).and_then(|f| f.flags),
+    };
+    // No answer at all confirms nothing, removals included.
+    let Some(marks) = marks else {
+        return Err("The server did not confirm the change. Check the server copy.".into());
+    };
+    let has = marks.iter().any(|f| f.eq_ignore_ascii_case(&mark));
+    if has != add {
+        return Err("The server did not retain the requested flag.".into());
+    }
+    Ok(remote.to_owned())
+}
+pub fn create_folder(config: &Value, c: &mut Imap, name: &str) -> Result<()> {
+    if config["provider"] == "proton" {
+        c.create(&format!("Folders/{name}"))
+    } else {
+        c.create(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_fetch_lines_with_literals_and_codes() {
+        let line = b"1 FETCH (UID 7 FLAGS (\\Seen $Junk) INTERNALDATE \"10-Dec-2026 08:00:00 +0000\" BODY[] {5}\r\nhello)";
+        let f = Imap::fetches(&[line.to_vec()]).unwrap();
+        assert_eq!(f[&7].flags.as_deref().unwrap(), ["\\Seen", "$Junk"]);
+        assert_eq!(f[&7].body.as_deref(), Some(&b"hello"[..]));
+        assert_eq!(received(&f[&7]).to_rfc3339(), "2026-12-10T08:00:00+00:00");
+        // A UID alone confirms no flags; "FLAGS ()" confirms there are none.
+        let g = Imap::fetches(&[b"1 FETCH (UID 7)".to_vec(), b"2 FETCH (UID 8 FLAGS ())".to_vec()]).unwrap();
+        assert_eq!(g[&7].flags, None);
+        assert_eq!(g[&8].flags.as_deref(), Some(&[][..]));
+        let items = Parser::new(br#"LIST (\HasNoChildren \Sent) "/" {4}
+Sent"#).all().unwrap();
+        assert_eq!(items[3], Item::Str(b"Sent".to_vec()));
+        assert_eq!(code("[COPYUID 9 7 12] Done", "COPYUID").as_deref(), Some("9 7 12"));
+        assert_eq!(code("OK [PERMANENTFLAGS (\\Seen \\*)] Ok", "PERMANENTFLAGS").as_deref(), Some("(\\Seen \\*)"));
+    }
+    #[test]
+    fn uids_follow_imap_number_syntax() {
+        assert_eq!(uid_number("7"), Some(7));
+        for bad in ["", "0", "01", "+7", "-7", "7a", "4294967296"] {
+            assert_eq!(uid_number(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn hostile_lines_end_instead_of_looping_or_recursing() {
+        let items = Parser::new(b"OK [ALERT] closing ) paren").all().unwrap();
+        assert_eq!(items[3], Item::Atom(")".into()));
+        assert!(Parser::new(&[b'('; 10_000]).all().is_err());
+    }
+    #[test]
+    fn modified_utf7_mailbox_names() {
+        for (plain, wire) in [("Entwürfe", "Entw&APw-rfe"), ("A&B", "A&-B"), ("日本語", "&ZeVnLIqe-"), ("INBOX", "INBOX")] {
+            assert_eq!(utf7_encode(plain), wire);
+            assert_eq!(utf7_decode(wire), plain);
+        }
+        assert_eq!(utf7_decode("broken&"), "broken&");
+        // Matches Python's json.dumps([...], separators=(",", ":")).
+        assert_eq!(remote_key("Entwürfe", 42, 7), r#"["Entw\u00fcrfe",42,7]"#);
+    }
+}

@@ -1,0 +1,219 @@
+//! Provider mode: `bareed-desktop --provider`. One short-lived process per
+//! network job. It reads a request line from stdin, talks to the mail
+//! service and writes newline-delimited JSON events to stdout. It never
+//! opens the mailbox database; the desktop process owns all storage.
+pub mod autoconfig;
+pub mod graph;
+pub mod imap;
+pub mod mime;
+pub mod net;
+pub mod oauth;
+pub mod smtp;
+#[cfg(test)]
+pub mod fixtures;
+#[cfg(test)]
+mod tests;
+
+use crate::{store::val, Result};
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+
+/// The provider may have delivered a message even though the call failed.
+#[derive(Debug)]
+pub struct Uncertain(pub String);
+impl std::fmt::Display for Uncertain {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Uncertain {}
+
+/// Newline-delimited JSON to and from the desktop process.
+pub struct Io {
+    input: Box<dyn BufRead + Send>,
+    output: Box<dyn Write + Send>,
+}
+impl Io {
+    pub fn new(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static) -> Self {
+        Self {
+            input: Box::new(input),
+            output: Box::new(output),
+        }
+    }
+    pub fn emit(&mut self, v: &Value) -> Result<()> {
+        serde_json::to_writer(&mut self.output, v)?;
+        self.output.write_all(b"\n")?;
+        self.output.flush()?;
+        Ok(())
+    }
+    pub fn receive(&mut self) -> Result<Value> {
+        let mut line = String::new();
+        if self.input.read_line(&mut line)? == 0 {
+            return Err("Bareed closed the provider connection.".into());
+        }
+        Ok(serde_json::from_str(&line)?)
+    }
+}
+
+/// Where the provider connects. Tests point these at loopback fixtures.
+pub struct Env {
+    pub graph: String,
+    pub authority: String,
+    pub https_only: bool,
+    pub browser: fn(&str) -> Result<()>,
+}
+impl Default for Env {
+    fn default() -> Self {
+        Self {
+            graph: graph::BASE.into(),
+            authority: oauth::AUTHORITY.into(),
+            https_only: true,
+            browser: net::open_browser,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Env {
+    /// Unit tests put fixture endpoints in the account config.
+    pub fn for_tests(req: &Value) -> Self {
+        let t = &req["config"]["testEnv"];
+        Self {
+            graph: t["graph"].as_str().unwrap_or(graph::BASE).to_owned(),
+            authority: t["authority"].as_str().unwrap_or(oauth::AUTHORITY).to_owned(),
+            https_only: false,
+            browser: oauth::tests::follow_redirect,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn watch_parent() {
+    // Exit as soon as Bareed closes our stdin, even mid network call.
+    std::thread::spawn(|| loop {
+        let mut fd = libc::pollfd {
+            fd: 0,
+            events: 0,
+            revents: 0,
+        };
+        let r = unsafe { libc::poll(&mut fd, 1, -1) };
+        if r > 0 && fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            std::process::exit(0);
+        }
+        if r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+    });
+}
+
+/// Entry point for `--provider`. Never returns.
+pub fn main() -> ! {
+    #[cfg(unix)]
+    watch_parent();
+    let mut io = Io::new(std::io::BufReader::new(std::io::stdin()), std::io::stdout());
+    let outcome = io.receive().and_then(|req| run(&mut io, req, &Env::default()));
+    if let Err(e) = outcome {
+        let message: String = e.to_string().chars().take(300).collect();
+        let _ = io.emit(&json!({"error":message,"uncertain":e.downcast_ref::<Uncertain>().is_some()}));
+    }
+    std::process::exit(0)
+}
+
+fn queue(io: &mut Io, mut apply: impl FnMut(&str, &Value) -> Result<String>) -> Result<()> {
+    io.emit(&json!({"ready":true}))?;
+    loop {
+        let job = io.receive()?;
+        if job.is_null() {
+            break;
+        }
+        // Report each failure and keep going, so one bad message cannot
+        // reorder or block later changes.
+        match apply(&val(&job, "/remote"), &job["action"]) {
+            Ok(remote) => io.emit(&json!({"remote":remote}))?,
+            Err(e) => io.emit(&json!({"error":e.to_string().chars().take(300).collect::<String>()}))?,
+        }
+    }
+    io.emit(&json!({"ok":true}))
+}
+
+pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
+    let op = val(&data, "/op");
+    if op == "autoconfig" {
+        return io.emit(&autoconfig::lookup(&val(&data, "/email"))?);
+    }
+    let mut config = data["config"].clone();
+    match val(&config, "/provider").as_str() {
+        "outlook" => {
+            if op == "connect" {
+                config = oauth::sign_in(&config, env)?;
+            }
+            let (token, fresh) = oauth::access(&config, env)?;
+            if let Some(fresh) = fresh {
+                if op == "connect" {
+                    config["oauth"] = fresh;
+                } else {
+                    // The desktop process saves rotated tokens before anything else.
+                    io.emit(&json!({"credentials":{"oauth":fresh}}))?;
+                }
+            }
+            let g = graph::Graph::new(&token, env);
+            match op.as_str() {
+                "send" => {
+                    g.send(&data["body"])?;
+                    io.emit(&json!({"ok":true}))
+                }
+                "queue" => queue(io, |remote, action| g.apply(remote, action)),
+                "folder" => {
+                    g.req("POST", "/me/mailFolders", &[], Some(&json!({"displayName":val(&data, "/name")})))?;
+                    io.emit(&json!({"folders":g.folders()?}))
+                }
+                "list-organizer" => g.list_organizer(io, &data),
+                "organizer" => io.emit(&g.organizer(&data)?),
+                "connect" => {
+                    config["folders"] = json!(g.folders()?);
+                    io.emit(&json!({"account":config}))
+                }
+                "sync" => {
+                    let folders = g.folders()?;
+                    io.emit(&json!({"folders":folders}))?;
+                    graph::sync(io, &g, &folders, &data["cursors"])?;
+                    io.emit(&json!({"ok":true}))
+                }
+                _ => Err("Unknown provider operation.".into()),
+            }
+        }
+        "imap" | "proton" => {
+            imap::check(&mut config)?;
+            if op == "send" {
+                smtp::send(&config, &data["body"])?;
+                return io.emit(&json!({"ok":true}));
+            }
+            if matches!(op.as_str(), "list-organizer" | "organizer") {
+                return Err("Calendar, contacts and tasks sync with Microsoft accounts only.".into());
+            }
+            let mut c = imap::open(&config)?;
+            let result = match op.as_str() {
+                "queue" => queue(io, |remote, action| imap::apply(&config, &mut c, remote, action)),
+                "folder" => {
+                    imap::create_folder(&config, &mut c, &val(&data, "/name"))?;
+                    let folders = imap::folders(&config, &mut c)?;
+                    io.emit(&json!({"folders":folders}))
+                }
+                "connect" => {
+                    config["folders"] = json!(imap::folders(&config, &mut c)?);
+                    io.emit(&json!({"account":config}))
+                }
+                "sync" => {
+                    let folders = imap::folders(&config, &mut c)?;
+                    io.emit(&json!({"folders":folders}))?;
+                    imap::sync(io, &config, &mut c, &folders, &data["cursors"])?;
+                    io.emit(&json!({"ok":true}))
+                }
+                _ => Err("Unknown provider operation.".into()),
+            };
+            c.logout();
+            result
+        }
+        _ => Err("Unknown mail provider.".into()),
+    }
+}

@@ -1,0 +1,380 @@
+//! Microsoft Graph for Outlook.com and Microsoft 365 mailboxes.
+use super::{mime, net, Env, Io, Uncertain};
+use crate::{store::val, Result};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use serde_json::{json, Value};
+
+pub const BASE: &str = "https://graph.microsoft.com/v1.0";
+/// Fields Bareed keeps for each message during sync.
+const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,replyTo,body,receivedDateTime,\
+isRead,flag,categories,importance,hasAttachments,internetMessageId";
+/// Like Python's quote(id, safe=""): everything but unreserved characters.
+const ID: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+pub fn quote(id: &str) -> String {
+    utf8_percent_encode(id, ID).to_string()
+}
+
+/// Graph answered with a status outside 2xx.
+#[derive(Debug)]
+pub struct Status(pub u16, pub String);
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Microsoft Graph returned HTTP {}.", self.0)?;
+        if !self.1.is_empty() {
+            write!(f, " {}", self.1)?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for Status {}
+pub fn status_of(e: &(dyn std::error::Error + 'static)) -> Option<u16> {
+    e.downcast_ref::<Status>().map(|s| s.0)
+}
+
+pub struct Graph {
+    agent: ureq::Agent,
+    base: String,
+    token: String,
+}
+type Response = ureq::http::Response<ureq::Body>;
+impl Graph {
+    pub fn new(token: &str, env: &Env) -> Self {
+        Self {
+            agent: net::http(60, env.https_only),
+            base: env.graph.clone(),
+            token: token.to_owned(),
+        }
+    }
+    fn url(&self, path: &str) -> Result<String> {
+        let url = if path.starts_with('/') {
+            format!("{}{path}", self.base)
+        } else {
+            path.to_owned()
+        };
+        // Paging links come from the server; never send the token elsewhere.
+        if !url.starts_with(&format!("{}/", self.base)) {
+            return Err("Invalid Graph continuation URL.".into());
+        }
+        Ok(url)
+    }
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<std::result::Result<Response, ureq::Error>> {
+        let url = self.url(path)?;
+        let auth = format!("Bearer {}", self.token);
+        let prefer = r#"IdType="ImmutableId", outlook.body-content-type="text""#;
+        macro_rules! go {
+            ($b:expr) => {{
+                let mut b = $b.header("Authorization", &auth).header("Prefer", prefer);
+                for (k, v) in query {
+                    b = b.query(*k, *v);
+                }
+                b
+            }};
+        }
+        let json = body.map(|b| b.to_string()).unwrap_or_else(|| "{}".into());
+        Ok(match method {
+            "GET" => go!(self.agent.get(&url)).call(),
+            "DELETE" => go!(self.agent.delete(&url)).call(),
+            "POST" => go!(self.agent.post(&url))
+                .content_type("application/json")
+                .send(json.as_bytes()),
+            "PATCH" => go!(self.agent.patch(&url))
+                .content_type("application/json")
+                .send(json.as_bytes()),
+            _ => return Err("Unsupported request.".into()),
+        })
+    }
+    fn read(mut r: Response) -> Result<Value> {
+        let status = r.status().as_u16();
+        let bytes = r.body_mut().with_config().limit(256 << 20).read_to_vec()?;
+        // An empty body reads as null, which no caller mistakes for content.
+        let parsed = if bytes.is_empty() {
+            Ok(Value::Null)
+        } else {
+            serde_json::from_slice::<Value>(&bytes)
+        };
+        if !(200..300).contains(&status) {
+            let code = parsed.map(|b| val(&b, "/error/code")).unwrap_or_default();
+            return Err(Box::new(Status(status, code)));
+        }
+        // A garbled success must never read as "nothing there": sync would
+        // take an empty page for an empty folder and prune the local copy.
+        parsed.map_err(|_| "Microsoft returned a response Bareed couldn't read.".into())
+    }
+    /// The items of one collection page, refusing a page without them.
+    fn items(page: &Value) -> Result<&Vec<Value>> {
+        page["value"]
+            .as_array()
+            .ok_or_else(|| "Microsoft returned an incomplete list.".into())
+    }
+    pub fn req(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value> {
+        let value = Self::read(self.call(method, path, query, body)??)?;
+        // Every GET Bareed makes returns a JSON object. Without one, a change
+        // built on it (such as adding a category) would erase what was there.
+        if method == "GET" && !value.is_object() {
+            return Err("Microsoft returned an empty answer. Try again.".into());
+        }
+        Ok(value)
+    }
+    /// Every item of a paged collection, following @odata.nextLink.
+    pub fn pages(&self, path: &str, query: &[(&str, &str)], mut each: impl FnMut(Value) -> Result<()>) -> Result<()> {
+        let mut next = Some(path.to_owned());
+        let mut first = true;
+        while let Some(path) = next {
+            let page = self.req("GET", &path, if first { query } else { &[] }, None)?;
+            first = false;
+            for item in Self::items(&page)? {
+                each(item.clone())?;
+            }
+            next = page["@odata.nextLink"].as_str().map(str::to_owned);
+        }
+        Ok(())
+    }
+    pub fn folders(&self) -> Result<Vec<Value>> {
+        let mut roles = std::collections::HashMap::new();
+        for (name, role) in [
+            ("inbox", "inbox"),
+            ("deleteditems", "trash"),
+            ("sentitems", "sent"),
+            ("archive", "archive"),
+            ("drafts", "drafts"),
+        ] {
+            match self.req("GET", &format!("/me/mailFolders/{name}"), &[("$select", "id")], None) {
+                Ok(r) => {
+                    roles.insert(val(&r, "/id"), role);
+                }
+                Err(e) if status_of(e.as_ref()) == Some(404) && role != "inbox" => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut out = vec![];
+        self.visit("/me/mailFolders", "", &roles, &mut out)?;
+        Ok(out)
+    }
+    fn visit(
+        &self,
+        path: &str,
+        prefix: &str,
+        roles: &std::collections::HashMap<String, &str>,
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
+        let mut children = vec![];
+        self.pages(path, &[], |f| {
+            let id = val(&f, "/id");
+            let name = format!("{prefix}{}", val(&f, "/displayName"));
+            out.push(json!({"id":id,"name":name,"role":roles.get(&id).copied().unwrap_or("")}));
+            if f["childFolderCount"].as_u64().unwrap_or(0) > 0 {
+                children.push((id, name));
+            }
+            Ok(())
+        })?;
+        for (id, name) in children {
+            self.visit(
+                &format!("/me/mailFolders/{}/childFolders", quote(&id)),
+                &format!("{name} / "),
+                roles,
+                out,
+            )?;
+        }
+        Ok(())
+    }
+    /// Replays one queued local change; returns the message's ID afterwards.
+    pub fn apply(&self, remote: &str, action: &Value) -> Result<String> {
+        let path = format!("/me/messages/{}", quote(remote));
+        let value = val(action, "/value");
+        let patch = match val(action, "/type").as_str() {
+            "move" => {
+                let current = self.req("GET", &path, &[("$select", "parentFolderId")], None)?;
+                if val(&current, "/parentFolderId") != value {
+                    let moved = self.req("POST", &format!("{path}/move"), &[], Some(&json!({"destinationId":value})))?;
+                    return Ok(val(&moved, "/id"));
+                }
+                return Ok(remote.to_owned());
+            }
+            "categorize" => {
+                let current = self.req("GET", &path, &[("$select", "categories")], None)?;
+                let mut cats: Vec<Value> = current["categories"]
+                    .as_array()
+                    .cloned()
+                    .ok_or("Microsoft didn't return the message's categories. Try again.")?;
+                if !cats.contains(&json!(value)) {
+                    cats.push(json!(value));
+                }
+                json!({"categories":cats})
+            }
+            "flag" => json!({"flag":{"flagStatus":"flagged"}}),
+            "unflag" => json!({"flag":{"flagStatus":"notFlagged"}}),
+            "mark read" => json!({"isRead":true}),
+            "mark unread" => json!({"isRead":false}),
+            _ => return Err("Unknown change.".into()),
+        };
+        self.req("PATCH", &path, &[], Some(&patch))?;
+        Ok(remote.to_owned())
+    }
+    /// Sends a draft. Errors that might hide a delivered message are Uncertain.
+    pub fn send(&self, draft: &Value) -> Result<()> {
+        let mut msg = json!({"subject":val(draft, "/subject"),"body":{"contentType":"Text","content":val(draft, "/body")}});
+        if !val(draft, "/html").is_empty() {
+            msg["body"] = json!({"contentType":"HTML","content":val(draft, "/html")});
+        }
+        for field in ["to", "cc", "bcc"] {
+            msg[format!("{field}Recipients")] = mime::graph_recipients(&val(draft, &format!("/{field}")))?;
+        }
+        msg["attachments"] = json!(draft["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| json!({"@odata.type":"#microsoft.graph.fileAttachment","name":a["name"],
+                "contentType":a["contentType"].as_str().unwrap_or("application/octet-stream"),
+                "contentBytes":a["contentBytes"]}))
+            .collect::<Vec<_>>());
+        let path = match draft["replyRemote"].as_str().filter(|r| !r.is_empty()) {
+            Some(source) => {
+                let method = val(draft, "/replyMethod");
+                let method = if method.is_empty() { "reply".to_owned() } else { method };
+                if !matches!(method.as_str(), "reply" | "replyAll") {
+                    return Err("Invalid reply type.".into());
+                }
+                format!("/me/messages/{}/{method}", quote(source))
+            }
+            None => "/me/sendMail".into(),
+        };
+        match self.call("POST", &path, &[], Some(&json!({"message":msg})))? {
+            Ok(r) => match r.status().as_u16() {
+                202 => Ok(()),
+                s @ 200..=299 => Err(Box::new(Uncertain(format!(
+                    "Microsoft returned an unexpected send status ({s}). Check Sent before resending."
+                )))),
+                s if s >= 500 => Err(Box::new(Uncertain(
+                    "Microsoft returned a server error. Check Sent before resending.".into(),
+                ))),
+                _ => Self::read(r).map(|_| ()),
+            },
+            Err(e) if net::never_sent(&e) => Err(e.into()),
+            Err(_) => Err(Box::new(Uncertain(
+                "Delivery is uncertain. Check Sent before resending.".into(),
+            ))),
+        }
+    }
+    fn item_path(&self, kind: &str) -> Result<String> {
+        Ok(match kind {
+            "tasks" => {
+                let mut default = None;
+                self.pages("/me/todo/lists", &[], |l| {
+                    if default.is_none() && l["wellknownListName"] == "defaultList" {
+                        default = Some(val(&l, "/id"));
+                    }
+                    Ok(())
+                })?;
+                format!("/me/todo/lists/{}/tasks", quote(&default.ok_or("Microsoft To Do has no default list.")?))
+            }
+            "people" => "/me/contacts".into(),
+            "calendar" => "/me/events".into(),
+            _ => return Err("Unknown collection.".into()),
+        })
+    }
+    pub fn list_organizer(&self, io: &mut Io, data: &Value) -> Result<()> {
+        let kind = val(data, "/kind");
+        let (start, end) = (val(data, "/start"), val(data, "/end"));
+        let (path, query): (String, Vec<(&str, &str)>) = match kind.as_str() {
+            // calendarView expands recurring series into the occurrences a month grid shows.
+            "calendar" => (
+                "/me/calendarView".into(),
+                vec![
+                    ("$select", "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId"),
+                    ("startDateTime", &start),
+                    ("endDateTime", &end),
+                    ("$top", "200"),
+                ],
+            ),
+            "people" => (self.item_path("people")?, vec![("$select", "id,displayName,companyName,emailAddresses")]),
+            "tasks" => (self.item_path("tasks")?, vec![("$select", "id,title,status,dueDateTime")]),
+            _ => return Err("Unknown collection.".into()),
+        };
+        self.pages(&path, &query, |item| io.emit(&json!({"item":item})))?;
+        io.emit(&json!({"ok":true}))
+    }
+    pub fn organizer(&self, data: &Value) -> Result<Value> {
+        let kind = val(data, "/kind");
+        let mut path = if kind == "calendar" {
+            "/me/calendar/events".to_owned()
+        } else {
+            self.item_path(&kind)?
+        };
+        let id = val(data, "/id");
+        if !id.is_empty() {
+            path = format!("{path}/{}", quote(&id));
+        }
+        if data["remove"] == true {
+            self.req("DELETE", &path, &[], None)?;
+            return Ok(json!({"ok":true}));
+        }
+        let mut body = data["body"].clone();
+        if let Some(o) = body.as_object_mut() {
+            o.remove("id");
+        }
+        let result = self.req(if id.is_empty() { "POST" } else { "PATCH" }, &path, &[], Some(&body))?;
+        if !id.is_empty() && result.as_object().is_none_or(|o| o.is_empty()) {
+            body["id"] = json!(id);
+            return Ok(body);
+        }
+        Ok(result)
+    }
+}
+/// Streams each folder's delta to the desktop process. An expired delta
+/// cursor restarts that folder in full so deletions are never missed.
+pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Result<()> {
+    for folder in folders {
+        let fid = val(folder, "/id");
+        let entry = format!("/me/mailFolders/{}/messages/delta", quote(&fid));
+        let mut path = cursors[&fid].as_str().filter(|c| !c.is_empty()).unwrap_or(&entry).to_owned();
+        let mut full = path == entry;
+        io.emit(&json!({"begin":fid}))?;
+        loop {
+            let query: &[(&str, &str)] = if path == entry { &[("$select", SYNC_FIELDS)] } else { &[] };
+            let page = match g.req("GET", &path, query, None) {
+                Ok(p) => p,
+                Err(e) if status_of(e.as_ref()) == Some(410) && path != entry => {
+                    path = entry.clone();
+                    full = true;
+                    io.emit(&json!({"begin":fid}))?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            for mut m in Graph::items(&page)?.clone() {
+                if m.get("@removed").is_some() {
+                    io.emit(&json!({"removed":m["id"],"folder":fid}))?;
+                    continue;
+                }
+                m["remote"] = m["id"].clone();
+                m["folder"] = json!(fid);
+                if m.get("flag").is_some() {
+                    m["flagged"] = json!(m["flag"]["flagStatus"] == "flagged");
+                }
+                io.emit(&json!({"message":m,"incoming":folder["role"] == "inbox"}))?;
+            }
+            match page["@odata.nextLink"].as_str() {
+                Some(next) => path = next.to_owned(),
+                None => {
+                    // The last page of a delta round always carries the next cursor.
+                    let cursor = page["@odata.deltaLink"].as_str().unwrap_or_default();
+                    if !cursor.starts_with(&format!("{}/", g.base)) {
+                        return Err("Microsoft ended the mail list without a usable sync cursor.".into());
+                    }
+                    if full {
+                        io.emit(&json!({"end":fid}))?;
+                    }
+                    io.emit(&json!({"cursor":fid,"value":cursor}))?;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}

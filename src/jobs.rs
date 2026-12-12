@@ -1,12 +1,8 @@
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 use std::os::windows::{
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
     process::CommandExt,
 };
-#[cfg(windows)]
-pub const PYTHON: &str = ".venv/Scripts/python.exe";
-#[cfg(unix)]
-pub const PYTHON: &str = ".venv/bin/python";
 use crate::{
     store::{val, Store},
     Result,
@@ -16,9 +12,10 @@ use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     io::{BufRead, BufReader, Write},
-    process::{Child, Command, Stdio},
     sync::{LazyLock, Mutex},
 };
+#[cfg(not(test))]
+use std::process::{Child, Command, Stdio};
 
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// One lifecycle lock per mailbox. Every job for an account holds it shared;
@@ -50,13 +47,22 @@ impl Drop for AccountSync {
         ACTIVE.lock().unwrap().remove(&self.0);
     }
 }
-struct Transport {
+/// A running provider job: `bareed-desktop --provider` speaking
+/// newline-delimited JSON. Unit tests run the same code on a thread.
+struct Transport<'a> {
+    store: &'a Store,
+    account: String,
+    /// The refresh token this job started with; a rotation is saved only
+    /// over that same token, never over a newer reconnect.
+    refresh: Option<String>,
+    input: Box<dyn Write>,
+    reader: Box<dyn BufRead>,
+    #[cfg(not(test))]
     child: Child,
-    reader: BufReader<std::process::ChildStdout>,
-    #[cfg(windows)]
+    #[cfg(all(windows, not(test)))]
     _job: OwnedHandle,
 }
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn provider_job() -> Result<OwnedHandle> {
     use windows_sys::Win32::System::JobObjects::*;
     unsafe {
@@ -79,64 +85,29 @@ fn provider_job() -> Result<OwnedHandle> {
         Ok(handle)
     }
 }
-impl Drop for Transport {
+impl Drop for Transport<'_> {
     fn drop(&mut self) {
-        drop(self.child.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-#[cfg(not(test))]
-fn provider_directory() -> Result<std::path::PathBuf> {
-    let exe = std::env::current_exe()?;
-    let directory = exe.parent().ok_or("Missing install directory")?;
-    #[cfg(target_os = "macos")]
-    if directory.ends_with("Contents/MacOS") {
-        return Ok(directory.with_file_name("Resources"));
-    }
-    if !directory.join("desktop_transport.py").exists()
-        && (directory.ends_with("target/release") || directory.ends_with("target/debug"))
-    {
-        return Ok(directory.ancestors().nth(2).unwrap().to_owned());
-    }
-    Ok(directory.to_owned())
-}
-impl Transport {
-    fn open(store: &Store, config: &Value, mut request: Value) -> Result<Self> {
-        #[cfg(test)]
-        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        // Closing stdin ends the worker; the kill covers one stuck in network I/O.
+        self.input = Box::new(std::io::sink());
         #[cfg(not(test))]
-        let repo = provider_directory()?;
-        let python = repo.join(PYTHON);
-        #[cfg(windows)]
-        let python = if !python.exists() && repo.join(".bareed-version").is_file() {
-            repo.parent()
-                .ok_or("Missing install directory")?
-                .join("providers/Scripts/python.exe")
-        } else {
-            python
-        };
-        #[cfg(unix)]
-        let python = if python.exists() {
-            python
-        } else {
-            crate::unix::profile()?.join("providers/bin/python")
-        };
-        if !python.exists() {
-            return Err(
-                "Run the mail provider setup script before connecting a live mailbox.".into(),
-            );
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        request["root"] = json!(store.root);
-        request["config"] = config.clone();
+    }
+}
+impl<'a> Transport<'a> {
+    #[cfg(not(test))]
+    fn open(store: &'a Store, config: &Value, request: Value) -> Result<Self> {
+        let exe = std::env::current_exe()?;
         #[cfg(windows)]
         let job = provider_job()?;
-        let mut command = Command::new(python);
+        let mut command = Command::new(exe);
         #[cfg(windows)]
         command.creation_flags(0x08000000);
         #[allow(unused_mut)]
         let mut child = command
-            .arg(repo.join("desktop_transport.py"))
+            .arg("--provider")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -155,28 +126,79 @@ impl Transport {
             return Err(error.into());
         }
         let reader = BufReader::new(child.stdout.take().ok_or("Missing provider output")?);
+        let input = child.stdin.take().ok_or("Missing provider input")?;
         let mut io = Self {
+            store,
+            account: val(config, "/id"),
+            refresh: None,
+            input: Box::new(input),
+            reader: Box::new(reader),
             child,
-            reader,
             #[cfg(windows)]
             _job: job,
         };
-        io.write(&request)?;
+        io.start(config, request)?;
         Ok(io)
     }
+    #[cfg(test)]
+    fn open(store: &'a Store, config: &Value, request: Value) -> Result<Self> {
+        let (from_parent, to_worker) = std::io::pipe()?;
+        let (from_worker, to_parent) = std::io::pipe()?;
+        std::thread::spawn(move || {
+            let mut io = crate::provider::Io::new(BufReader::new(from_parent), to_parent);
+            if let Err(e) = io.receive().and_then(|req| {
+                let env = crate::provider::Env::for_tests(&req);
+                crate::provider::run(&mut io, req, &env)
+            }) {
+                let uncertain = e.downcast_ref::<crate::provider::Uncertain>().is_some();
+                let _ = io.emit(&json!({"error":e.to_string(),"uncertain":uncertain}));
+            }
+        });
+        let mut io = Self {
+            store,
+            account: val(config, "/id"),
+            refresh: None,
+            input: Box::new(to_worker),
+            reader: Box::new(BufReader::new(from_worker)),
+        };
+        io.start(config, request)?;
+        Ok(io)
+    }
+    fn start(&mut self, config: &Value, mut request: Value) -> Result<()> {
+        let mut config = config.clone();
+        // Callers may hold a copy from before an earlier job rotated the
+        // tokens; always hand over the sign-in the store holds now.
+        if !self.account.is_empty() {
+            if let Ok(current) = self.store.config(&self.account) {
+                config["oauth"] = current["oauth"].clone();
+            }
+        }
+        self.refresh = config["oauth"]["refreshToken"].as_str().map(str::to_owned);
+        request["config"] = config;
+        self.write(&request)
+    }
     fn write(&mut self, v: &Value) -> Result<()> {
-        let input = self.child.stdin.as_mut().ok_or("Provider input closed")?;
-        serde_json::to_writer(&mut *input, v)?;
-        input.write_all(b"\n")?;
-        input.flush()?;
+        serde_json::to_writer(&mut self.input, v)?;
+        self.input.write_all(b"\n")?;
+        self.input.flush()?;
         Ok(())
     }
     fn read(&mut self) -> Result<Value> {
-        let mut line = String::new();
-        if self.reader.read_line(&mut line)? == 0 {
-            return Err("The mail provider process ended before confirming the operation.".into());
+        loop {
+            let mut line = String::new();
+            if self.reader.read_line(&mut line)? == 0 {
+                return Err("The mail provider process ended before confirming the operation.".into());
+            }
+            let event: Value = serde_json::from_str(&line)?;
+            // Rotated sign-in tokens are saved before anything that depends on them.
+            if let Some(patch) = event.get("credentials") {
+                if !self.account.is_empty() {
+                    self.store.merge_credentials(&self.account, patch, self.refresh.as_deref())?;
+                }
+                continue;
+            }
+            return Ok(event);
         }
-        Ok(serde_json::from_str(&line)?)
     }
 }
 fn checked(v: Value) -> Result<Value> {
@@ -386,12 +408,7 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                 .map(|k| AccountSync::claim(s, &format!("{account}{k}")))
                 .collect::<Result<Vec<_>>>()
                 .map_err(|_| "Wait for this mailbox to finish syncing, then try again.")?;
-            let config = s.config(account)?;
             s.remove_account(account)?;
-            if config["provider"] == "outlook" {
-                // Best effort: also drop this account's cached Microsoft sign-in.
-                let _ = call(s, &config, json!({"op":"forget"}));
-            }
         }
         "autoconfig" => {
             let email = required(b, "/email")?;

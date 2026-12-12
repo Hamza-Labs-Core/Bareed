@@ -20,16 +20,10 @@ dist.mkdir(exist_ok=True)
 folder = dist / f"Bareed-{version}-{args.target}"
 windows = args.target == "windows-x64"
 if windows:
-    (folder / "bareed").mkdir(parents=True, exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)
     shutil.copy2("target/release/bareed-desktop.exe", folder / "Bareed.exe")
     for name in [
         "README.md",
-        "Setup mail providers.cmd",
-        "desktop_transport.py",
-        "requirements.txt",
-        "bareed/graph.py",
-        "bareed/imap_mail.py",
-        "bareed/formatting.py",
     ]:
         shutil.copy2(name, folder / name)
     (folder / ".bareed-version").write_text(version)
@@ -42,12 +36,6 @@ with tarfile.open(payload, "w:gz") as tar:
             "Bareed.exe",
             ".bareed-version",
             "README.md",
-            "Setup mail providers.cmd",
-            "desktop_transport.py",
-            "requirements.txt",
-            "bareed/graph.py",
-            "bareed/imap_mail.py",
-            "bareed/formatting.py",
         ]:
             tar.add(folder / name, "app/" + name)
     else:
