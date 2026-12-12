@@ -2,7 +2,7 @@
 name = "bareed-desktop"
 version = "0.5.1"
 edition = "2021"
-rust-version = "1.90"
+rust-version = "1.92"
 publish = false
 default-run = "bareed-desktop"
 
@@ -47,12 +47,13 @@ rustls = { version = "0.23.49", default-features = false, features = ["std", "aw
 
 [target.'cfg(unix)'.dependencies]
 keyring = {version="3.6", features=["apple-native","sync-secret-service","crypto-rust"]}
-tray-icon = {version="0.21",default-features=false}
+tray-icon = { version = "0.28", default-features = false }
 png = "0.17"
 libc = "0.2.191"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.18"
+gtk = "0.19"
+tray-icon = { version = "0.28", default-features = false, features = ["libappindicator"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
