@@ -1,0 +1,171 @@
+//! Month layout for the calendar view. Pure data: the reader thread builds a
+//! `Month` from stored events and the UI thread only renders it.
+use crate::{store::val, Result};
+use chrono::{
+    DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc,
+};
+use serde_json::Value;
+
+/// Profile key for calendar, task and contact records kept on this computer
+/// when no mailbox is connected. Never stored as an account.
+pub const LOCAL: &str = "local";
+
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub id: String,
+    pub subject: String,
+    pub location: String,
+    pub start: NaiveDateTime,
+    pub end: NaiveDateTime,
+    pub raw: Value,
+}
+#[derive(Clone, Debug)]
+pub struct Day {
+    pub date: NaiveDate,
+    /// Events overlapping this local day, ordered by start.
+    pub events: Vec<Event>,
+}
+#[derive(Clone, Debug)]
+pub struct Month {
+    /// Any date in the displayed month.
+    pub anchor: NaiveDate,
+    /// Six full weeks starting on the Monday on or before the 1st.
+    pub days: Vec<Day>,
+}
+impl Month {
+    pub fn day(&self, date: NaiveDate) -> Option<&Day> {
+        self.days.iter().find(|d| d.date == date)
+    }
+}
+pub fn first_of_month(date: NaiveDate) -> NaiveDate {
+    date.with_day(1).unwrap_or(date)
+}
+pub fn shift_month(date: NaiveDate, months: i32) -> NaiveDate {
+    let index = date.year() * 12 + date.month0() as i32 + months;
+    NaiveDate::from_ymd_opt(index.div_euclid(12), index.rem_euclid(12) as u32 + 1, 1)
+        .unwrap_or(date)
+}
+pub fn grid_start(anchor: NaiveDate) -> NaiveDate {
+    let first = first_of_month(anchor);
+    first - Duration::days(first.weekday().num_days_from_monday() as i64)
+}
+/// Reads an event boundary as (wall-clock time in `tz`, absolute instant when
+/// known). Stored times are UTC unless they carry their own offset; all-day
+/// events and unknown zone names keep the date and time as written.
+fn boundary<Tz: TimeZone>(
+    tz: &Tz,
+    v: &Value,
+    key: &str,
+) -> Option<(NaiveDateTime, Option<DateTime<Utc>>)> {
+    let text = val(v, &format!("/{key}/dateTime"));
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(t) = DateTime::parse_from_rfc3339(&text) {
+        return Some((t.with_timezone(tz).naive_local(), Some(t.with_timezone(&Utc))));
+    }
+    let naive = NaiveDateTime::parse_from_str(text.trim_end_matches('Z'), "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(&text, "%Y-%m-%dT%H:%M"))
+        .ok()?;
+    if v["isAllDay"] == true {
+        return Some((naive, None));
+    }
+    let zone = val(v, &format!("/{key}/timeZone"));
+    if zone.is_empty() || zone.eq_ignore_ascii_case("UTC") || text.ends_with('Z') {
+        let utc = Utc.from_utc_datetime(&naive);
+        Some((utc.with_timezone(tz).naive_local(), Some(utc)))
+    } else {
+        Some((naive, None))
+    }
+}
+pub fn event_in<Tz: TimeZone>(tz: &Tz, v: Value) -> Option<Event> {
+    let (start, start_at) = boundary(tz, &v, "start")?;
+    // Compare absolute instants when both are known: across a DST fall-back the
+    // wall-clock end can read earlier than the start for a valid event.
+    let end = match (boundary(tz, &v, "end"), start_at) {
+        (Some((end, Some(end_at))), Some(start_at)) if end_at > start_at => end.max(start),
+        (Some((end, _)), _) if end > start => end,
+        _ => start,
+    };
+    Some(Event {
+        id: val(&v, "/id"),
+        subject: val(&v, "/subject"),
+        location: val(&v, "/location/displayName"),
+        start,
+        end,
+        raw: v,
+    })
+}
+pub fn month(
+    anchor: NaiveDate,
+    query: &str,
+    events: impl Iterator<Item = Result<Value>>,
+) -> Result<Month> {
+    month_in(&Local, anchor, query, events)
+}
+pub fn month_in<Tz: TimeZone>(
+    tz: &Tz,
+    anchor: NaiveDate,
+    query: &str,
+    events: impl Iterator<Item = Result<Value>>,
+) -> Result<Month> {
+    let first = grid_start(anchor);
+    let mut days: Vec<Day> = (0..42)
+        .map(|i| Day {
+            date: first + Duration::days(i),
+            events: vec![],
+        })
+        .collect();
+    let range_start = first.and_time(NaiveTime::MIN);
+    let range_end = range_start + Duration::days(42);
+    let query = query.trim().to_lowercase();
+    for v in events {
+        let Some(e) = event_in(tz, v?) else { continue };
+        if !query.is_empty()
+            && !format!("{} {}", e.subject, e.location)
+                .to_lowercase()
+                .contains(&query)
+        {
+            continue;
+        }
+        if e.end < range_start || e.start >= range_end {
+            continue;
+        }
+        for day in &mut days {
+            let lo = day.date.and_time(NaiveTime::MIN);
+            let hi = lo + Duration::days(1);
+            // Half-open overlap; an instant event still belongs to its start day.
+            let overlaps = if e.end == e.start {
+                e.start >= lo && e.start < hi
+            } else {
+                e.start < hi && e.end > lo
+            };
+            if overlaps {
+                day.events.push(e.clone());
+            }
+        }
+    }
+    for day in &mut days {
+        day.events
+            .sort_by(|a, b| a.start.cmp(&b.start).then(a.subject.cmp(&b.subject)));
+    }
+    Ok(Month { anchor, days })
+}
+/// "09:00 – 10:30", or how a multi-day event looks on one of its days.
+pub fn time_label(e: &Event, day: NaiveDate) -> String {
+    let starts = e.start.date() == day;
+    let ends = e.end.date() == day || (e.end.time() == NaiveTime::MIN && e.end.date() == day + Duration::days(1));
+    match (starts, ends) {
+        _ if e.start.time() == NaiveTime::MIN
+            && e.end.time() == NaiveTime::MIN
+            && e.end > e.start =>
+        {
+            "All day".into()
+        }
+        (true, true) if e.end == e.start => e.start.format("%H:%M").to_string(),
+        (true, true) => format!("{} – {}", e.start.format("%H:%M"), e.end.format("%H:%M")),
+        (true, false) => format!("{} – {}", e.start.format("%H:%M"), e.end.format("%a %H:%M")),
+        (false, true) => format!("Until {}", e.end.format("%H:%M")),
+        (false, false) => "All day (continues)".into(),
+    }
+}

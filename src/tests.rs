@@ -101,6 +101,7 @@ fn duplicate_receive_and_send_claim_are_idempotent() {
 fn native_sample_workflows_and_theme_survive_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
     s.set_theme("Dark").unwrap();
     jobs::execute(&s,"sample",json!({"op":"send","body":{"to":"me@example.test","subject":"native compose","body":"sample"}})).unwrap();
     assert_eq!(
@@ -354,7 +355,8 @@ fn native_window_responds_and_closes_during_stalled_provider_io() {
     native_drag(300, 16);
     click(25, rect.bottom * 96 / dpi - 24);
     native_drag(2, 220);
-    click(494, 175);
+    // Settings → Appearance → Dark (one connected account row above it).
+    click(272, 362);
     unsafe {
         SetThreadDpiAwarenessContext(previous);
     }
@@ -488,7 +490,7 @@ fn concurrent_reconnects_share_only_the_same_provider_identity() {
     let mut other = c;
     other["imapHost"] = json!("b.example.test");
     store.connect_account(other).unwrap();
-    assert_eq!(store.accounts().unwrap().len(), 3);
+    assert_eq!(store.accounts().unwrap().len(), 2);
 }
 #[test]
 fn stale_organizer_refresh_cannot_revert_an_edit_or_resurrect_a_deleted_item() {
@@ -518,4 +520,103 @@ fn stale_organizer_refresh_cannot_revert_an_edit_or_resurrect_a_deleted_item() {
         .cache_organizer("sample", "tasks", &next, "a", Some(&old))
         .unwrap();
     assert!(store.record("sample", "tasks", "a").is_err());
+}
+
+
+#[test]
+fn empty_profile_and_sample_migration_keep_user_records() {
+    let tmp=tempfile::tempdir().unwrap();
+    let s=Store::open(tmp.path()).unwrap();
+    assert!(s.accounts().unwrap().is_empty());
+    s.seed().unwrap();
+    s.set_sync_minutes(5).unwrap();
+    let draft=s.save_item("sample","drafts",json!({"subject":"Keep this"})).unwrap();
+    s.save_config("real",&json!({"id":"real","provider":"imap","email":"test@example.test"})).unwrap();
+    drop(s);
+    for _ in 0..2 {
+        let s=Store::open(tmp.path()).unwrap();
+        assert!(s.config("sample").is_err());
+        assert_eq!(s.accounts().unwrap().len(),1);
+        assert_eq!(s.accounts().unwrap()[0].id,"real");
+        assert_eq!(s.record("sample","drafts",&draft).unwrap()["subject"],"Keep this");
+        assert_eq!(s.sync_minutes().unwrap(),5);
+    }
+}
+
+#[test]
+fn month_grid_places_events_in_local_days_including_across_midnight() {
+    use crate::calendar::{month_in, time_label};
+    use chrono::{FixedOffset, NaiveDate};
+    let tz = FixedOffset::east_opt(3 * 3600).unwrap();
+    let events = vec![
+        // 21:30–23:30 UTC is 00:30–02:30 the next local day.
+        json!({"id":"late","subject":"Late call","start":{"dateTime":"2026-12-14T21:30:00","timeZone":"UTC"},"end":{"dateTime":"2026-12-14T23:30:00","timeZone":"UTC"}}),
+        // 22:00 local Dec 20 → 01:00 local Dec 21 crosses midnight.
+        json!({"id":"night","subject":"Night shift","location":{"displayName":"Ward 3"},"start":{"dateTime":"2026-12-20T19:00:00","timeZone":"UTC"},"end":{"dateTime":"2026-12-20T22:00:00","timeZone":"UTC"}}),
+        json!({"id":"other","subject":"Next year","start":{"dateTime":"2027-03-01T10:00:00+03:00"},"end":{"dateTime":"2027-03-01T11:00:00+03:00"}}),
+        json!({"id":"broken","subject":"No dates"}),
+    ];
+    let anchor = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+    let m = month_in(&tz, anchor, "", events.clone().into_iter().map(Ok)).unwrap();
+    assert_eq!(m.days.len(), 42);
+    assert_eq!(m.days[0].date, NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()); // Monday
+    let ids = |d: u32| {
+        m.day(NaiveDate::from_ymd_opt(2026, 12, d).unwrap()).unwrap().events.iter().map(|e| e.id.clone()).collect::<Vec<_>>()
+    };
+    assert!(ids(14).is_empty());
+    assert_eq!(ids(15), ["late"]);
+    assert_eq!(ids(20), ["night"]);
+    assert_eq!(ids(21), ["night"]);
+    let night = &m.day(NaiveDate::from_ymd_opt(2026, 12, 21).unwrap()).unwrap().events[0];
+    assert_eq!(time_label(night, NaiveDate::from_ymd_opt(2026, 12, 21).unwrap()), "Until 01:00");
+    assert!(m.days.iter().all(|d| d.events.iter().all(|e| e.id != "other" && e.id != "broken")));
+    let filtered = month_in(&tz, anchor, "ward", events.into_iter().map(Ok)).unwrap();
+    assert_eq!(filtered.days.iter().map(|d| d.events.len()).sum::<usize>(), 2);
+    assert_eq!(crate::calendar::shift_month(NaiveDate::from_ymd_opt(2026, 1, 31).unwrap(), -1), NaiveDate::from_ymd_opt(2025, 12, 1).unwrap());
+    assert_eq!(crate::calendar::shift_month(NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(), 1), NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
+}
+
+#[test]
+fn local_calendar_items_need_no_account_and_removal_deletes_only_that_mailbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    jobs::execute(&s, crate::calendar::LOCAL, json!({"op":"item","kind":"calendar","body":{"title":"Dentist","start":"2026-12-12T09:00:00+03:00","end":"2026-12-12T10:00:00+03:00","location":"Clinic"}})).unwrap();
+    let m = s.month(crate::calendar::LOCAL, chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), "", &|| false).unwrap();
+    assert_eq!(m.days.iter().map(|d| d.events.len()).sum::<usize>(), 1);
+    s.seed().unwrap();
+    s.save_config("keep", &json!({"id":"keep","provider":"imap","email":"keep@example.test"})).unwrap();
+    s.save_item("keep", "tasks", json!({"title":"keep me"})).unwrap();
+    jobs::execute(&s, "sample", json!({"op":"remove-account"})).unwrap();
+    assert!(s.config("sample").is_err());
+    assert!(s.mail("sample", "Inbox", "", 0, false, false, &|| false).unwrap().is_empty());
+    assert!(s.items("sample", "Rules", "", 0, &|| false).unwrap().is_empty());
+    assert_eq!(s.items("keep", "tasks", "", 0, &|| false).unwrap().len(), 1);
+    assert_eq!(s.accounts().unwrap().len(), 1);
+    assert!(jobs::execute(&s, "sample", json!({"op":"remove-account"})).is_err());
+}
+
+#[test]
+fn dst_fallback_and_all_day_events_keep_their_extent() {
+    use crate::calendar::event_in;
+    use chrono::FixedOffset;
+    let tz = FixedOffset::east_opt(0).unwrap();
+    // 01:45 EDT → 01:15 EST is a real 30-minute event whose wall-clock end reads earlier.
+    let e = event_in(&tz, json!({"id":"d","start":{"dateTime":"2026-11-01T01:45:00-04:00"},"end":{"dateTime":"2026-11-01T01:15:00-05:00"}})).unwrap();
+    assert!(e.end > e.start);
+    // All-day events keep their written dates instead of shifting by the UTC offset.
+    let tz = FixedOffset::west_opt(5 * 3600).unwrap();
+    let a = event_in(&tz, json!({"id":"a","isAllDay":true,"start":{"dateTime":"2026-12-24T00:00:00.0000000","timeZone":"UTC"},"end":{"dateTime":"2026-12-25T00:00:00.0000000","timeZone":"UTC"}})).unwrap();
+    assert_eq!(a.start.date(), chrono::NaiveDate::from_ymd_opt(2026, 12, 24).unwrap());
+    assert_eq!(crate::calendar::time_label(&a, a.start.date()), "All day");
+}
+
+#[test]
+fn queued_work_for_a_removed_mailbox_cannot_recreate_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    jobs::execute(&s, "sample", json!({"op":"remove-account"})).unwrap();
+    assert!(jobs::execute(&s, "sample", json!({"op":"item","kind":"tasks","body":{"title":"late"}})).is_err());
+    assert!(jobs::execute(&s, "sample", json!({"op":"draft","body":{"subject":"late"}})).is_err());
+    assert!(s.items("sample", "tasks", "", 0, &|| false).unwrap().is_empty());
 }

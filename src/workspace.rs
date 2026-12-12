@@ -1,7 +1,9 @@
 use crate::{
+    calendar::{self, Month},
     store::{val, Account, Entry, PAGE},
-    Desktop, Field, Nav, Result, Row,
+    Agenda, CalDay, Desktop, Field, Nav, Result, Row,
 };
+use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use serde_json::{json, Value};
 use slint::{ModelRc, SharedString, VecModel};
 use std::rc::Rc;
@@ -41,6 +43,18 @@ pub struct Workspace {
     pub fields: Vec<Field>,
     editing: String,
     draft_base: Value,
+    /// Stand-in used when no mailbox is connected. Calendar, people and tasks
+    /// still work on this computer; mail views ask the user to add an account.
+    local: Account,
+    anchor: NaiveDate,
+    day: NaiveDate,
+    month: Option<Month>,
+    /// Account the Accounts page has selected, which may differ from `current`.
+    pub picked_account: String,
+    setup_email: String,
+    /// Settings behind the open setup form, and which config key each field edits.
+    setup: Value,
+    setup_keys: Vec<&'static str>,
 }
 impl Workspace {
     pub fn new(reader: crate::reader::Reader, accounts: Vec<Account>) -> Result<Self> {
@@ -60,12 +74,32 @@ impl Workspace {
             fields: vec![],
             editing: String::new(),
             draft_base: Value::Null,
+            local: Account {
+                id: calendar::LOCAL.into(),
+                email: "No account connected".into(),
+                provider: "local".into(),
+                folders: vec![],
+            },
+            anchor: Local::now().date_naive(),
+            day: Local::now().date_naive(),
+            month: None,
+            picked_account: String::new(),
+            setup_email: String::new(),
+            setup: Value::Null,
+            setup_keys: vec![],
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
     }
     pub fn current(&self) -> &Account {
-        &self.accounts[self.account]
+        self.accounts.get(self.account).unwrap_or(&self.local)
+    }
+    fn connected(&self) -> bool {
+        self.account < self.accounts.len()
+    }
+    /// Views that only make sense with a mailbox behind them.
+    fn needs_mailbox(&self) -> bool {
+        matches!(self.section.as_str(), "Mail" | "Drafts" | "Rules")
     }
     fn role(&self, role: &str) -> Option<String> {
         self.current()
@@ -106,7 +140,14 @@ impl Workspace {
         ui.set_tools(strings(&[]));
         ui.set_search("".into());
         ui.set_status("".into());
+        self.clear_calendar(ui);
         self.refresh(ui)
+    }
+    fn clear_calendar(&mut self, ui: &Desktop) {
+        self.month = None;
+        ui.set_cal_days(model(vec![]));
+        ui.set_agenda(model(vec![]));
+        ui.set_agenda_picked(-1);
     }
     fn sidebar(&self) -> Vec<(String, String, String)> {
         let mut folders = self.current().folders.clone();
@@ -149,15 +190,9 @@ impl Workspace {
     pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
         let acc = self.current();
         ui.set_account_name(acc.email.clone().into());
-        ui.set_account_provider(
-            match acc.provider.as_str() {
-                "proton" => "Proton Mail Bridge",
-                "outlook" => "Outlook.com",
-                "sample" => "Local mailbox",
-                _ => "IMAP / SMTP",
-            }
-            .into(),
-        );
+        ui.set_account_provider(provider_label(&acc.provider).into());
+        ui.set_has_account(self.connected());
+        ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
         ui.set_account_names(model(
             self.accounts
                 .iter()
@@ -193,9 +228,26 @@ impl Workspace {
             .into(),
         );
         let query = ui.get_search();
+        if self.section == "Calendar" {
+            ui.set_cal_title(self.anchor.format("%B %Y").to_string().into());
+            ui.set_cal_account(if self.connected() {
+                format!("{} · {}", acc.email, provider_label(&acc.provider))
+            } else {
+                "On this computer".into()
+            }.into());
+            self.reader.request(crate::reader::Query::Month {
+                account: acc.id.clone(),
+                anchor: self.anchor,
+                query: query.to_string(),
+            });
+            return Ok(());
+        }
+        // Without a mailbox, still read the account list: it supersedes any
+        // outstanding read and notices a mailbox connected from this view.
+        let disconnected = self.needs_mailbox() && !self.connected();
         let job = crate::reader::Query::List {
             account: acc.id.clone(),
-            kind: self.kind().to_owned(),
+            kind: if disconnected { "none".into() } else { self.kind().to_owned() },
             folder: self.folder.clone(),
             query: query.to_string(),
             page: self.page,
@@ -204,13 +256,11 @@ impl Workspace {
         self.reader.request(job);
         Ok(())
     }
-    pub fn present(
-        &mut self,
-        mut entries: Vec<Entry>,
-        accounts: Vec<Account>,
-        ui: &Desktop,
-    ) -> Result<()> {
+    /// Installs a fresh account list. Returns true when the shown mailbox changed,
+    /// in which case the caller must discard its result and re-read.
+    fn set_accounts(&mut self, accounts: Vec<Account>, ui: &Desktop) -> bool {
         let aid = self.current().id.clone();
+        let had = self.connected();
         self.accounts = accounts;
         self.account = self.accounts.iter().position(|a| a.id == aid).unwrap_or(0);
         ui.set_account_names(model(
@@ -219,6 +269,136 @@ impl Workspace {
                 .map(|a| a.email.clone().into())
                 .collect(),
         ));
+        if had != self.connected() || self.current().id != aid {
+            // The shown mailbox was added or removed: redraw chrome for the new one.
+            if self.folder.is_empty() || !self.current().folders.iter().any(|f| f.0 == self.folder) {
+                self.folder = self.role("inbox").unwrap_or_default();
+            }
+            let acc = self.current();
+            ui.set_account_name(acc.email.clone().into());
+            ui.set_account_provider(provider_label(&acc.provider).into());
+            ui.set_has_account(self.connected());
+            ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
+            return true;
+        }
+        false
+    }
+    pub fn present_month(
+        &mut self,
+        account: &str,
+        month: Month,
+        accounts: Vec<Account>,
+        ui: &Desktop,
+    ) -> Result<()> {
+        if self.set_accounts(accounts, ui) {
+            self.clear_calendar(ui);
+            return self.refresh(ui);
+        }
+        if self.section != "Calendar" || account != self.current().id || month.anchor != self.anchor {
+            return Ok(());
+        }
+        self.month = Some(month);
+        self.draw_month(ui);
+        self.show_day(ui);
+        Ok(())
+    }
+    fn draw_month(&self, ui: &Desktop) {
+        let Some(month) = &self.month else { return };
+        let today = Local::now().date_naive();
+        ui.set_cal_days(model(
+            month
+                .days
+                .iter()
+                .map(|d| CalDay {
+                    label: d.date.day().to_string().into(),
+                    in_month: d.date.month() == month.anchor.month(),
+                    today: d.date == today,
+                    selected: d.date == self.day,
+                    chips: model(
+                        d.events
+                            .iter()
+                            .take(3)
+                            .map(|e| {
+                                if e.start.date() == d.date && e.start != e.end && calendar::time_label(e, d.date) != "All day" {
+                                    format!("{} {}", e.start.format("%H:%M"), e.subject)
+                                } else if e.start.date() < d.date {
+                                    format!("… {}", e.subject)
+                                } else {
+                                    e.subject.clone()
+                                }
+                                .into()
+                            })
+                            .collect(),
+                    ),
+                    more: d.events.len().saturating_sub(3) as i32,
+                })
+                .collect(),
+        ));
+    }
+    fn show_day(&mut self, ui: &Desktop) {
+        let day = self.day;
+        let events = self
+            .month
+            .as_ref()
+            .and_then(|m| m.day(day))
+            .map(|d| d.events.clone())
+            .unwrap_or_default();
+        ui.set_agenda_title(day.format("%A, %B %-d").to_string().into());
+        ui.set_agenda(model(
+            events
+                .iter()
+                .map(|e| Agenda {
+                    time: calendar::time_label(e, day).into(),
+                    title: if e.subject.is_empty() { "(No title)".into() } else { e.subject.clone().into() },
+                    place: e.location.clone().into(),
+                })
+                .collect(),
+        ));
+        let picked = events.iter().position(|e| e.id == self.selected_id);
+        match picked {
+            Some(i) => self.selected = events[i].raw.clone(),
+            None => {
+                self.selected = Value::Null;
+                self.selected_id.clear();
+            }
+        }
+        ui.set_agenda_picked(picked.map_or(-1, |i| i as i32));
+        ui.set_tools(strings(if picked.is_some() {
+            &["New event", "Edit", "Delete"]
+        } else {
+            &["New event"]
+        }));
+    }
+    pub fn pick_day(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        let Some(date) = self.month.as_ref().and_then(|m| m.days.get(i)).map(|d| d.date) else {
+            return Ok(());
+        };
+        self.day = date;
+        if date.month() != self.anchor.month() || date.year() != self.anchor.year() {
+            self.anchor = date;
+            return self.refresh(ui);
+        }
+        self.draw_month(ui);
+        self.show_day(ui);
+        Ok(())
+    }
+    pub fn pick_event(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        let day = self.day;
+        if let Some(e) = self.month.as_ref().and_then(|m| m.day(day)).and_then(|d| d.events.get(i)) {
+            self.selected_id = e.id.clone();
+        }
+        self.show_day(ui);
+        Ok(())
+    }
+    pub fn present(
+        &mut self,
+        mut entries: Vec<Entry>,
+        accounts: Vec<Account>,
+        ui: &Desktop,
+    ) -> Result<()> {
+        if self.set_accounts(accounts, ui) {
+            return self.navigate(&self.section.clone(), ui);
+        }
         ui.set_has_next(entries.len() > PAGE);
         ui.set_has_prev(self.page > 0);
         entries.truncate(PAGE);
@@ -278,11 +458,11 @@ impl Workspace {
             title = row.title.clone();
             sender = row.subtitle.clone();
             if self.section == "Accounts" {
-                body = if sender == "sample" {
-                    "Local sample mailbox".into()
-                } else {
-                    "Connected mailbox".into()
-                };
+                self.picked_account = row.id.clone();
+                sender = provider_label(&row.subtitle).into();
+                body = format!(
+                    "Signed in as {title}.\n\nMail, folders, rules and pending changes for this mailbox are stored encrypted on this computer. Removing the account deletes that local copy; mail on the server is not touched."
+                );
             } else {
                 match self.kind() {
                     "Mail" => {
@@ -334,7 +514,14 @@ impl Workspace {
                 ui.set_text_next(v["moreText"] == true);
                 self.selected = v;
             }
-        } else if self.section != "Appearance" {
+        } else if self.needs_mailbox() && !self.connected() {
+            title = "Connect a mailbox".into();
+            body = "Add your email account to read and send mail, keep drafts and run rules. Calendar, People and Tasks already work on this computer.".into();
+        } else if self.section == "Accounts" {
+            self.picked_account.clear();
+            title = "No accounts yet".into();
+            body = "Add Outlook.com, Microsoft 365, Gmail, iCloud, Yahoo, Proton or any other IMAP mailbox. Start with your email address.".into();
+        } else if self.section != "Settings" {
             title = if ui.get_search().is_empty() {
                 format!("No items in {}", ui.get_heading())
             } else {
@@ -345,16 +532,21 @@ impl Workspace {
         ui.set_sender(sender.into());
         ui.set_info(info.into());
         ui.set_body(body.into());
-        let has = !self.selected_id.is_empty();
+        let has = !self.selected_id.is_empty() || (self.section == "Accounts" && !self.picked_account.is_empty());
+        if self.needs_mailbox() && !self.connected() {
+            ui.set_tools(strings(&[]));
+            return Ok(());
+        }
         ui.set_tools(strings(match (self.section.as_str(), has) {
             ("Mail", true) => &["Reply", "Forward", "Archive", "Trash", "More"],
             ("Mail", false) => &["Compose", "New folder"],
-            ("Accounts", _) => &["Add account", "Refresh"],
+            ("Accounts", true) => &["Add account", "Remove account"],
+            ("Accounts", false) => &["Add account"],
             ("Rules", true) => &["New", "Edit", "Toggle", "Run on folder", "Delete"],
             ("Rules", false) => &["New"],
             ("Drafts", true) => &["Compose", "Edit", "Delete"],
             ("Drafts", false) => &["Compose"],
-            ("Appearance", _) => &[],
+            ("Settings", _) => &[],
             ("Tasks", true) => &["New", "Edit", "Complete", "Delete"],
             (_, true) => &["New", "Edit", "Delete"],
             (_, false) => &["New"],
@@ -371,6 +563,10 @@ impl Workspace {
     ) {
         self.form_version += 1;
         self.fields = fields;
+        // Size the dialog to its content: title, actions, fields and an optional body.
+        let height = 150.0 + 75.0 * self.fields.len() as f32 + if body.is_some() { 190.0 } else { 0.0 };
+        ui.set_form_height(height.clamp(240.0, 600.0));
+        ui.set_form_title(name.into());
         ui.set_fields(model(self.fields.clone()));
         ui.set_form(name.into());
         ui.set_has_body(body.is_some());
@@ -398,9 +594,13 @@ impl Workspace {
         let v = self.selected.clone();
         let id = self.selected_id.clone();
         match action {
-            "Mail" | "Rules" | "Tasks" | "People" | "Calendar" | "Accounts" | "Appearance" => {
+            "Mail" | "Rules" | "Tasks" | "People" | "Calendar" | "Accounts" | "Settings" => {
                 if action == "Mail" {
                     self.folder = self.role("inbox").unwrap_or_default();
+                }
+                if action == "Calendar" && self.section != "Calendar" {
+                    self.day = Local::now().date_naive();
+                    self.anchor = self.day;
                 }
                 self.navigate(action, ui)?;
                 if self.current().provider == "outlook"
@@ -419,9 +619,36 @@ impl Workspace {
                     self.pick(i, ui)?;
                 }
             }
+            "Previous month" | "Next month" | "Today" => {
+                self.anchor = match action {
+                    "Today" => Local::now().date_naive(),
+                    "Next month" => calendar::shift_month(self.anchor, 1),
+                    _ => calendar::shift_month(self.anchor, -1),
+                };
+                self.day = if action == "Today" { self.anchor } else { calendar::first_of_month(self.anchor) };
+                self.selected_id.clear();
+                self.selected = Value::Null;
+                self.clear_calendar(ui);
+                ui.set_tools(strings(&["New event"]));
+                self.refresh(ui)?;
+            }
+            "Edit" | "Delete" | "Complete" | "Toggle" | "Archive" | "Trash" | "Reply" | "Forward" | "More"
+                if id.is_empty() =>
+            {
+                return Err("Select an item first.".into());
+            }
+            "New event" => return self.command("New", ui),
+            "Remove account" => {
+                let Some(acc) = self.accounts.iter().find(|a| a.id == self.picked_account) else {
+                    return Err("Select an account first.".into());
+                };
+                let email = acc.email.clone();
+                self.dialog(ui, "Remove account", vec![], None, &["Cancel", "Remove"]);
+                ui.set_status(format!("Remove {email} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.").into());
+            }
             "Refresh" => {
                 self.refresh(ui)?;
-                if self.current().provider != "sample" {
+                if self.connected() {
                     return Ok(Some(json!({"op":"sync"})));
                 }
             }
@@ -487,6 +714,9 @@ impl Workspace {
                 None,
                 &["Cancel", "Create"],
             ),
+            "Compose" | "Reply" | "Forward" if !self.connected() => {
+                return Err("Add an email account before writing messages.".into());
+            }
             "Compose" | "Reply" | "Forward" | "Edit"
                 if action != "Edit" || self.section == "Drafts" =>
             {
@@ -567,16 +797,17 @@ impl Workspace {
                 rule["id"] = json!(id);
                 return Ok(Some(json!({"op":"rule","body":rule})));
             }
-            "Add account" => self.dialog(
-                ui,
-                "Add account",
-                vec![choose(
-                    "Provider",
-                    &["Outlook.com", "Proton Mail Bridge", "IMAP / SMTP"],
-                )],
-                None,
-                &["Cancel", "Continue"],
-            ),
+            "Add account" => {
+                self.setup_email.clear();
+                self.dialog(
+                    ui,
+                    "Add account",
+                    vec![field("Email address", String::new())],
+                    None,
+                    &["Cancel", "Advanced setup", "Continue"],
+                );
+                ui.set_status("Enter your email address. Bareed finds the right settings.".into());
+            }
             "New" | "Edit" => {
                 self.editing = if action == "Edit" { id } else { String::new() };
                 let v = if action == "Edit" { v } else { Value::Null };
@@ -586,17 +817,27 @@ impl Workspace {
                 {
                     return Err("Recurring series need the existing calendar editor.".into());
                 }
+                // Times are edited as local date + clock times, like Outlook.
+                let existing = if action == "Edit" { calendar::event_in(&Local, v.clone()) } else { None };
+                let all_day = existing.as_ref().is_some_and(|e| calendar::time_label(e, e.start.date()) == "All day");
+                let (date, start, end) = match &existing {
+                    Some(e) => (
+                        e.start.date().format("%Y-%m-%d").to_string(),
+                        e.start.format("%H:%M").to_string(),
+                        e.end.format("%H:%M").to_string(),
+                    ),
+                    None => (self.day.format("%Y-%m-%d").to_string(), "09:00".into(), "10:00".into()),
+                };
                 let (name, mut fields) = match self.kind() {
                     "calendar" => (
                         "Event",
                         vec![
                             field("Subject", val(&v, "/subject")),
-                            field(
-                                "Start (ISO date and time, with offset)",
-                                utc_time(&v, "/start"),
-                            ),
-                            field("End (ISO date and time, with offset)", utc_time(&v, "/end")),
+                            field("Date (YYYY-MM-DD)", date),
+                            field("Starts (HH:MM)", start),
+                            field("Ends (HH:MM, earlier than the start means the next day)", end),
                             field("Location", val(&v, "/location/displayName")),
+                            choose("All day", if all_day { &["Yes", "No"] } else { &["No", "Yes"] }),
                         ],
                     ),
                     "people" => (
@@ -746,69 +987,92 @@ impl Workspace {
                     json!({"op":if action=="Send"{"send"}else{"draft"},"body":d}),
                 ));
             }
-            "Add account" => {
-                let provider = f(0);
-                let fields = if provider == "Outlook.com" {
-                    vec![field("Microsoft application client ID", String::new())]
-                } else {
-                    let proton = provider == "Proton Mail Bridge";
-                    let host = if proton { "127.0.0.1" } else { "" };
-                    let mut fields = vec![
-                        field("Email", String::new()),
-                        field("Username", String::new()),
-                        Field {
-                            secret: true,
-                            ..field(
-                                if proton {
-                                    "Bridge password"
-                                } else {
-                                    "App password"
-                                },
-                                String::new(),
-                            )
-                        },
-                        field("IMAP host", host.into()),
-                        field("IMAP port", if proton { "1143" } else { "993" }.into()),
-                        choose(
-                            "IMAP security",
-                            if proton {
-                                &["STARTTLS", "TLS"]
-                            } else {
-                                &["TLS", "STARTTLS"]
-                            },
-                        ),
-                        field("SMTP host", host.into()),
-                        field("SMTP port", if proton { "1025" } else { "465" }.into()),
-                        choose(
-                            "SMTP security",
-                            if proton {
-                                &["STARTTLS", "TLS"]
-                            } else {
-                                &["TLS", "STARTTLS"]
-                            },
-                        ),
-                    ];
-                    if proton {
-                        fields.push(field(
-                            "Exported public Bridge certificate (.pem path)",
-                            String::new(),
-                        ));
-                    }
-                    fields
-                };
-                self.dialog(ui, &provider, fields, None, &["Cancel", "Connect"]);
-                return Ok(None);
+            "Remove account" => {
+                return Ok(Some(json!({"op":"remove-account","account":self.picked_account})));
             }
-            "Outlook.com" => {
-                return Ok(Some(
-                    json!({"op":"account","body":{"provider":"outlook","clientId":f(0)}}),
-                ))
+            "Add account" => {
+                let email = f(0);
+                if action == "Advanced setup" {
+                    self.setup_email = email;
+                    self.dialog(
+                        ui,
+                        "Advanced setup",
+                        vec![choose("Account type", &[MICROSOFT, "IMAP / SMTP", "Proton Mail Bridge"])],
+                        None,
+                        &["Cancel", "Continue"],
+                    );
+                    return Ok(None);
+                }
+                let Some((local, domain)) = email.rsplit_once('@').filter(|(l, d)| !l.is_empty() && d.contains('.')) else {
+                    return Err("Enter your full email address, like name@example.com.".into());
+                };
+                let _ = local;
+                self.setup_email = email.clone();
+                return match preset(&domain.to_lowercase()) {
+                    Preset::Microsoft => Ok(Some(
+                        json!({"op":"account","body":{"provider":"outlook","loginHint":email}}),
+                    )),
+                    Preset::Proton => {
+                        self.setup_form("Proton Mail Bridge", &json!({}), false, ui);
+                        Ok(None)
+                    }
+                    Preset::Imap(settings) => {
+                        self.setup_form("IMAP / SMTP", &settings, false, ui);
+                        Ok(None)
+                    }
+                    Preset::Unknown => {
+                        ui.set_status("Looking up settings for this address...".into());
+                        Ok(Some(json!({"op":"autoconfig","body":{"email":email}})))
+                    }
+                };
+            }
+            "Advanced setup" => {
+                return match f(0).as_str() {
+                    MICROSOFT => Ok(Some(
+                        json!({"op":"account","body":{"provider":"outlook","loginHint":self.setup_email}}),
+                    )),
+                    kind => {
+                        // Manual setup: show every field, prefilled only with guesses.
+                        let guess = if kind == "Proton Mail Bridge" { json!({}) } else { guess_servers(&self.setup_email) };
+                        self.setup_form(kind, &guess, true, ui);
+                        Ok(None)
+                    }
+                };
             }
             "IMAP / SMTP" | "Proton Mail Bridge" => {
-                let proton = form == "Proton Mail Bridge";
-                let mut config = json!({"provider":if proton{"proton"}else{"imap"},"email":f(0),"username":f(1),"password":self.fields[2].value.as_str(),"imapHost":f(3),"imapPort":f(4),"imapTls":f(5),"smtpHost":f(6),"smtpPort":f(7),"smtpTls":f(8)});
-                if proton {
-                    config["certificateFile"] = json!(f(9));
+                let values = self.setup_values();
+                match action {
+                    "Back" => {
+                        let email = val(&values, "/email");
+                        self.close_form(ui);
+                        self.command("Add account", ui)?;
+                        if let Some(f) = self.fields.get_mut(0) {
+                            f.value = email.into();
+                            ui.set_fields(model(self.fields.clone()));
+                        }
+                        return Ok(None);
+                    }
+                    "Server settings" => {
+                        let kind = form.clone();
+                        self.setup_form(&kind, &values, true, ui);
+                        return Ok(None);
+                    }
+                    _ => {}
+                }
+                for (key, label) in [("email", "your email address"), ("password", "your password"),
+                                     ("imapHost", "the incoming (IMAP) server"), ("smtpHost", "the outgoing (SMTP) server")] {
+                    if val(&values, &format!("/{key}")).trim().is_empty() {
+                        return Err(format!("Enter {label}.").into());
+                    }
+                }
+                let mut config = json!({"provider":if form == "Proton Mail Bridge" {"proton"} else {"imap"}});
+                for key in ["email", "username", "password", "imapHost", "imapPort", "imapTls", "smtpHost", "smtpPort", "smtpTls", "certificateFile"] {
+                    if !values[key].is_null() {
+                        config[key] = values[key].clone();
+                    }
+                }
+                if val(&config, "/username").is_empty() {
+                    config["username"] = config["email"].clone();
                 }
                 return Ok(Some(json!({"op":"account","body":config})));
             }
@@ -837,7 +1101,10 @@ impl Workspace {
                 rule["actions"][0] = change;
                 return Ok(Some(json!({"op":"rule","body":rule})));
             }
-            "Event" => json!({"title":f(0),"start":f(1),"end":f(2),"location":f(3)}),
+            "Event" => {
+                let (start, end) = event_times(&f(1), &f(2), &f(3), f(5) == "Yes")?;
+                json!({"title":f(0),"start":start,"end":end,"location":f(4)})
+            }
             "Contact" => json!({"name":f(0),"email":f(1),"company":f(2)}),
             "Task" => {
                 json!({"title":f(0),"due":f(1),"done":!self.editing.is_empty()&&self.selected["status"]=="completed"})
@@ -849,21 +1116,199 @@ impl Workspace {
         }
         Ok(Some(json!({"op":"item","kind":self.kind(),"body":body})))
     }
+    /// Password step of account setup. Known settings show only email and
+    /// password; `full` (or anything missing) shows every server field.
+    fn setup_form(&mut self, kind: &str, preset: &Value, full: bool, ui: &Desktop) {
+        let proton = kind == "Proton Mail Bridge";
+        let mut settings = if proton {
+            json!({"imapHost":"127.0.0.1","imapPort":"1143","imapTls":"STARTTLS",
+                   "smtpHost":"127.0.0.1","smtpPort":"1025","smtpTls":"STARTTLS"})
+        } else {
+            json!({"imapPort":"993","imapTls":"TLS","smtpPort":"465","smtpTls":"TLS"})
+        };
+        for (k, v) in preset.as_object().into_iter().flatten() {
+            if !(v.is_string() && v.as_str() == Some("")) {
+                settings[k] = v.clone();
+            }
+        }
+        if val(&settings, "/email").is_empty() {
+            settings["email"] = json!(self.setup_email);
+        }
+        if val(&settings, "/username").is_empty() {
+            settings["username"] = settings["email"].clone();
+        }
+        let known = !val(&settings, "/imapHost").is_empty() && !val(&settings, "/smtpHost").is_empty();
+        let full = full || !known;
+        let security = |label: &str, v: String| {
+            if v == "STARTTLS" { choose(label, &["STARTTLS", "TLS"]) } else { choose(label, &["TLS", "STARTTLS"]) }
+        };
+        let password = Field {
+            secret: true,
+            ..field(
+                if proton { "Bridge password (shown in the Proton Mail Bridge app)" } else { "Password" },
+                String::new(),
+            )
+        };
+        let mut rows: Vec<(&'static str, Field)> = vec![("email", field("Email", val(&settings, "/email")))];
+        if full {
+            rows.push(("username", field("Username", val(&settings, "/username"))));
+        }
+        rows.push(("password", password));
+        if full {
+            rows.extend([
+                ("imapHost", field("Incoming (IMAP) server", val(&settings, "/imapHost"))),
+                ("imapPort", field("IMAP port", val(&settings, "/imapPort"))),
+                ("imapTls", security("IMAP security", val(&settings, "/imapTls"))),
+                ("smtpHost", field("Outgoing (SMTP) server", val(&settings, "/smtpHost"))),
+                ("smtpPort", field("SMTP port", val(&settings, "/smtpPort"))),
+                ("smtpTls", security("SMTP security", val(&settings, "/smtpTls"))),
+            ]);
+        }
+        if proton {
+            rows.push(("certificateFile", field("Bridge certificate (.pem file exported from Bridge)", String::new())));
+        }
+        let note = val(&settings, "/note");
+        self.setup = settings;
+        self.setup_keys = rows.iter().map(|r| r.0).collect();
+        let actions: &[&str] = if full { &["Cancel", "Back", "Connect"] } else { &["Cancel", "Back", "Server settings", "Connect"] };
+        self.dialog(ui, kind, rows.into_iter().map(|r| r.1).collect(), None, actions);
+        let who = val(&self.setup, "/email");
+        if !who.is_empty() {
+            ui.set_form_title(format!("Connect {who}").into());
+        }
+        ui.set_status(
+            if !note.is_empty() {
+                note
+            } else if proton {
+                "Proton Mail needs the Proton Mail Bridge app running on this computer.".into()
+            } else if known {
+                "Enter your password to connect.".into()
+            } else {
+                "Enter the incoming (IMAP) and outgoing (SMTP) server names from your email provider, then your password.".into()
+            }
+            .into(),
+        );
+    }
+    /// Current setup values: the hidden settings overlaid with what the form shows.
+    fn setup_values(&self) -> Value {
+        let mut config = self.setup.clone();
+        for (key, f) in self.setup_keys.iter().zip(&self.fields) {
+            config[*key] = json!(if *key == "password" { f.value.to_string() } else { f.value.trim().to_owned() });
+        }
+        config
+    }
+    /// The email-first lookup came back (or failed): continue to the password step.
+    pub fn autoconfig_done(&mut self, found: std::result::Result<Value, String>, ui: &Desktop) {
+        ui.set_busy(false);
+        let mut settings = match found {
+            Ok(v) if v["found"] == true => {
+                let mut v = v;
+                v["note"] = json!(format!("Found settings published by {}. Enter your password.", val(&v, "/source")));
+                v
+            }
+            Ok(v) if v["imapHost"].is_string() => v,
+            _ => guess_servers(&self.setup_email),
+        };
+        let found = settings["note"].is_string();
+        if !found {
+            settings["note"] = json!("Couldn't find settings for this address automatically. These are common defaults; check them with your email provider.");
+        }
+        self.setup_form("IMAP / SMTP", &settings, !found, ui);
+    }
     pub fn failed_draft(&mut self, id: &str) {
         self.editing = id.into();
     }
 }
-fn utc_time(v: &Value, key: &str) -> String {
-    let s = val(v, &format!("{key}/dateTime"));
-    if !s.is_empty()
-        && val(v, &format!("{key}/timeZone")) == "UTC"
-        && !s.ends_with('Z')
-        && !s.contains('+')
-    {
-        format!("{s}Z")
-    } else {
-        s
+const MICROSOFT: &str = "Microsoft (Outlook.com, Hotmail, Live, Microsoft 365)";
+pub fn provider_label(provider: &str) -> &'static str {
+    match provider {
+        "proton" => "Proton Mail Bridge",
+        "outlook" => "Microsoft (Outlook.com / Microsoft 365)",
+        "local" => "On this computer",
+        _ => "IMAP / SMTP",
     }
+}
+enum Preset {
+    Microsoft,
+    Proton,
+    Imap(Value),
+    Unknown,
+}
+/// Built-in settings for the big consumer providers, so most people only type a password.
+fn preset(domain: &str) -> Preset {
+    let label = domain.split('.').next().unwrap_or("");
+    if matches!(domain, "msn.com" | "passport.com" | "windowslive.com")
+        || matches!(label, "outlook" | "hotmail" | "live")
+    {
+        return Preset::Microsoft;
+    }
+    if matches!(domain, "proton.me" | "protonmail.com" | "protonmail.ch" | "pm.me") {
+        return Preset::Proton;
+    }
+    let imap = |imap: &str, smtp: &str, smtp_port: &str, note: &str| {
+        Preset::Imap(json!({
+            "imapHost": imap, "imapPort": "993", "imapTls": "TLS",
+            "smtpHost": smtp, "smtpPort": smtp_port,
+            "smtpTls": if smtp_port == "587" { "STARTTLS" } else { "TLS" },
+            "note": note,
+        }))
+    };
+    match domain {
+        "gmail.com" | "googlemail.com" => imap("imap.gmail.com", "smtp.gmail.com", "465",
+            "Gmail: enter a Google app password (Google Account → Security → 2-Step Verification → App passwords at myaccount.google.com/apppasswords). Your normal Google password won't work here."),
+        "icloud.com" | "me.com" | "mac.com" => imap("imap.mail.me.com", "smtp.mail.me.com", "587",
+            "iCloud: enter an app-specific password from account.apple.com → Sign-In and Security."),
+        "aol.com" => imap("imap.aol.com", "smtp.aol.com", "465",
+            "AOL: enter an app password from AOL Account Security."),
+        "fastmail.com" | "fastmail.fm" => imap("imap.fastmail.com", "smtp.fastmail.com", "465",
+            "Fastmail: enter an app password from Settings → Privacy & Security."),
+        "zoho.com" | "zohomail.com" => imap("imap.zoho.com", "smtp.zoho.com", "465",
+            "Zoho: make sure IMAP access is on in Zoho Mail settings, then enter your password or app password."),
+        "gmx.com" => imap("imap.gmx.com", "mail.gmx.com", "587", "GMX: turn on IMAP access in GMX settings first."),
+        "gmx.net" | "gmx.de" => imap("imap.gmx.net", "mail.gmx.net", "587", "GMX: turn on IMAP access in GMX settings first."),
+        "yandex.com" | "yandex.ru" | "ya.ru" => imap("imap.yandex.com", "smtp.yandex.com", "465",
+            "Yandex: enter an app password from Yandex ID → Security."),
+        _ if matches!(label, "yahoo" | "ymail" | "rocketmail") => imap("imap.mail.yahoo.com", "smtp.mail.yahoo.com", "465",
+            "Yahoo: enter an app password from Yahoo Account Security → Generate app password."),
+        _ => Preset::Unknown,
+    }
+}
+fn guess_servers(email: &str) -> Value {
+    let domain = email.rsplit_once('@').map(|(_, d)| d.to_lowercase()).unwrap_or_default();
+    match preset(&domain) {
+        Preset::Imap(v) => v,
+        _ if domain.is_empty() => json!({}),
+        _ => json!({"imapHost":format!("imap.{domain}"),"imapPort":"993","imapTls":"TLS",
+                    "smtpHost":format!("smtp.{domain}"),"smtpPort":"465","smtpTls":"TLS"}),
+    }
+}
+/// Turns the event form's local date and clock times into RFC 3339 instants.
+/// An end at or before the start runs into the next day (overnight events).
+fn event_times(date: &str, start: &str, end: &str, all_day: bool) -> Result<(String, String)> {
+    let day = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d")
+        .map_err(|_| "Enter the date as YYYY-MM-DD, for example 2026-12-24.")?;
+    let clock = |t: &str| {
+        chrono::NaiveTime::parse_from_str(t.trim(), "%H:%M")
+            .map_err(|_| format!("Enter times as HH:MM, for example 09:30 (got \"{}\").", t.trim()))
+    };
+    let (from, mut to) = if all_day {
+        (day.and_time(chrono::NaiveTime::MIN), (day + chrono::Duration::days(1)).and_time(chrono::NaiveTime::MIN))
+    } else {
+        (day.and_time(clock(start)?), day.and_time(clock(end)?))
+    };
+    if to <= from {
+        to += chrono::Duration::days(1);
+    }
+    // In a DST gap, take the first valid instant after the missing hour.
+    let local = |t: chrono::NaiveDateTime| {
+        Local
+            .from_local_datetime(&t)
+            .earliest()
+            .or_else(|| Local.from_local_datetime(&(t + chrono::Duration::hours(1))).earliest())
+            .map(|t| t.format("%Y-%m-%dT%H:%M:%S%:z").to_string())
+            .ok_or("That time doesn't exist in your time zone.")
+    };
+    Ok((local(from)?, local(to)?))
 }
 fn format_rule(v: &Value) -> String {
     let mut lines = vec![];
@@ -890,4 +1335,36 @@ fn format_rule(v: &Value) -> String {
         }
     }
     lines.join("\n")
+}
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+    #[test]
+    fn email_domains_pick_the_right_setup() {
+        for d in ["outlook.com", "hotmail.co.uk", "live.com", "msn.com", "outlook.sa"] {
+            assert!(matches!(preset(d), Preset::Microsoft), "{d}");
+        }
+        assert!(matches!(preset("pm.me"), Preset::Proton));
+        let Preset::Imap(g) = preset("gmail.com") else { panic!("gmail") };
+        assert_eq!(g["imapHost"], "imap.gmail.com");
+        let Preset::Imap(i) = preset("icloud.com") else { panic!("icloud") };
+        assert_eq!((i["smtpPort"].as_str(), i["smtpTls"].as_str()), (Some("587"), Some("STARTTLS")));
+        assert!(matches!(preset("yahoo.co.jp"), Preset::Imap(_)));
+        assert!(matches!(preset("example.org"), Preset::Unknown));
+        assert!(matches!(preset("liveevents.org"), Preset::Unknown));
+        assert_eq!(guess_servers("me@example.org")["smtpHost"], "smtp.example.org");
+    }
+}
+#[cfg(test)]
+mod event_form_tests {
+    #[test]
+    fn overnight_and_all_day_times_from_the_form() {
+        let (s, e) = super::event_times("2026-12-12", "22:00", "01:00", false).unwrap();
+        let (s, e) = (chrono::DateTime::parse_from_rfc3339(&s).unwrap(), chrono::DateTime::parse_from_rfc3339(&e).unwrap());
+        assert_eq!((e - s).num_hours(), 3);
+        let (s, e) = super::event_times("2026-12-24", "", "", true).unwrap();
+        assert!(s.starts_with("2026-12-24T00:00:00") && e.starts_with("2026-12-25T00:00:00"));
+        assert!(super::event_times("24/12/2026", "09:00", "10:00", false).is_err());
+        assert!(super::event_times("2026-12-24", "9am", "10:00", false).is_err());
+    }
 }

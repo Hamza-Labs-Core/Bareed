@@ -21,6 +21,18 @@ use std::{
 };
 
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// One lifecycle lock per mailbox. Every job for an account holds it shared;
+/// removal holds it exclusively, so no write can land after the account is gone.
+static LIFECYCLE: LazyLock<Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::RwLock<()>>>>> =
+    LazyLock::new(Default::default);
+fn lifecycle(account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
+    LIFECYCLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(account.to_owned())
+        .or_default()
+        .clone()
+}
 struct AccountSync(String);
 impl AccountSync {
     fn claim(account: &str) -> Result<Self> {
@@ -171,6 +183,20 @@ fn checked(v: Value) -> Result<Value> {
     }
     Ok(v)
 }
+/// Bareed's own Microsoft identity platform registration (a public client ID,
+/// not a secret). BAREED_MS_CLIENT_ID overrides it for test registrations.
+const MICROSOFT_CLIENT_ID: &str = "5182090e-0573-4349-9975-bb5106527f51";
+pub fn microsoft_client_id() -> Result<String> {
+    let id = std::env::var("BAREED_MS_CLIENT_ID")
+        .ok()
+        .or(option_env!("BAREED_MS_CLIENT_ID").map(str::to_owned))
+        .unwrap_or_else(|| MICROSOFT_CLIENT_ID.to_owned());
+    let id = id.trim();
+    if uuid::Uuid::parse_str(id).is_err() {
+        return Err("Microsoft sign-in isn't available in this build of Bareed yet.".into());
+    }
+    Ok(id.to_owned())
+}
 fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
     let mut t = Transport::open(s, c, req)?;
     checked(t.read()?)
@@ -178,7 +204,17 @@ fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
 fn required(v: &Value, path: &str) -> Result<String> {
     let s = val(v, path);
     if s.trim().is_empty() {
-        return Err(format!("{} is required.", path.trim_start_matches('/')).into());
+        let name = match path {
+            "/title" => "a title or subject",
+            "/to" => "at least one recipient",
+            "/name" => "a name",
+            "/email" => "an email address",
+            "/start" => "a start time",
+            "/end" => "an end time",
+            "/folder" => "a folder",
+            other => other.trim_start_matches('/'),
+        };
+        return Err(format!("Enter {name}.").into());
     }
     Ok(s)
 }
@@ -297,6 +333,23 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
 }
 pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     let op = val(&req, "/op");
+    if matches!(op.as_str(), "theme" | "account" | "autoconfig") || account == crate::calendar::LOCAL {
+        return run(s, account, req);
+    }
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    if op == "remove-account" {
+        let _only = lock
+            .try_write()
+            .map_err(|_| "Wait for this mailbox to finish its current work, then try again.")?;
+        return run(s, account, req);
+    }
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    // Queued work for a mailbox removed while it waited must not recreate its data.
+    s.config(account)?;
+    run(s, account, req)
+}
+fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
+    let op = val(&req, "/op");
     let b = &req["body"];
     let id = val(&req, "/id");
     let kind = val(&req, "/kind");
@@ -304,6 +357,9 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
         "theme" => s.set_theme(&required(b, "/value")?)?,
         "account" => {
             let mut c = b.clone();
+            if c["provider"] == "outlook" {
+                c["clientId"] = json!(microsoft_client_id()?);
+            }
             if c["provider"] == "proton" {
                 let path = required(&c, "/certificateFile")?;
                 if std::fs::metadata(&path)?.len() > 65536 {
@@ -321,6 +377,28 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
             let aid = s.connect_account(c)?;
             return Ok(json!({"account":aid}));
         }
+        "remove-account" => {
+            // Hold every sync claim for the mailbox so nothing writes behind the delete.
+            let _claims = ["", "/calendar", "/people", "/tasks"]
+                .iter()
+                .map(|k| AccountSync::claim(&format!("{account}{k}")))
+                .collect::<Result<Vec<_>>>()
+                .map_err(|_| "Wait for this mailbox to finish syncing, then try again.")?;
+            let config = s.config(account)?;
+            s.remove_account(account)?;
+            if config["provider"] == "outlook" {
+                // Best effort: also drop this account's cached Microsoft sign-in.
+                let _ = call(s, &config, json!({"op":"forget"}));
+            }
+        }
+        "autoconfig" => {
+            let email = required(b, "/email")?;
+            return call(
+                s,
+                &json!({"provider":"lookup"}),
+                json!({"op":"autoconfig","email":email}),
+            );
+        }
         "refresh-organizer" => {
             if !matches!(kind.as_str(), "calendar" | "people" | "tasks") {
                 return Err("Unknown collection.".into());
@@ -329,7 +407,16 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
             let version = s.organizer_version(account, &kind)?;
             let config = s.config(account)?;
             let mut seen = HashSet::new();
-            let mut t = Transport::open(s, &config, json!({"op":"list-organizer","kind":kind}))?;
+            // Calendar sync covers a window; only events starting inside it may be pruned.
+            let now = Utc::now();
+            let window = (now - chrono::Duration::days(120), now + chrono::Duration::days(400));
+            let mut t = Transport::open(
+                s,
+                &config,
+                json!({"op":"list-organizer","kind":kind,
+                       "start":window.0.format("%Y-%m-%dT00:00:00Z").to_string(),
+                       "end":window.1.format("%Y-%m-%dT00:00:00Z").to_string()}),
+            )?;
             loop {
                 let event = checked(t.read()?)?;
                 if event["ok"] == true {
@@ -340,7 +427,15 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
                 s.cache_organizer(account, &kind, &version, &id, Some(item))?;
                 seen.insert(id);
             }
-            s.prune_organizer(account, &kind, &version, &seen)?;
+            let in_window = |v: &Value| {
+                kind != "calendar"
+                    || crate::calendar::event_in(&Utc, v.clone()).is_some_and(|e| {
+                        let (start, end) = (e.start.and_utc(), e.end.and_utc());
+                        end >= window.0.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc()
+                            && start < window.1.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc()
+                    })
+            };
+            s.prune_organizer(account, &kind, &version, &seen, &in_window)?;
         }
         "sync" => return sync(s, account),
         "mail" => s.mail_action(account, &id, b.clone())?,
@@ -404,13 +499,16 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
                     v["id"] = b["id"].clone();
                 }
             }
-            let c = s.config(account)?;
-            if c["provider"] == "outlook" && kind != "drafts" {
-                v = call(
-                    s,
-                    &c,
-                    json!({"op":"organizer","kind":kind,"id":if op=="item"{val(&v,"/id")}else{id.clone()},"remove":op=="remove-item","body":v}),
-                )?;
+            // Items kept on this computer without a mailbox have no provider copy.
+            if account != crate::calendar::LOCAL && kind != "drafts" {
+                let c = s.config(account)?;
+                if c["provider"] == "outlook" {
+                    v = call(
+                        s,
+                        &c,
+                        json!({"op":"organizer","kind":kind,"id":if op=="item"{val(&v,"/id")}else{id.clone()},"remove":op=="remove-item","body":v}),
+                    )?;
+                }
             }
             if op == "remove-item" {
                 s.remove(account, &kind, &id)?;

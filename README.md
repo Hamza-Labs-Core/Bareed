@@ -12,25 +12,25 @@ Run Bareed Setup for your platform, choose **Install**, then **Launch Bareed**. 
 | macOS Apple Silicon | `~/Applications/Bareed.app` | `~/Library/Application Support/Bareed/Desktop` and Keychain |
 | Linux x64 | `~/.local/opt/Bareed/current/Bareed` | `$XDG_DATA_HOME/Bareed/Desktop` (defaults to `~/.local/share/Bareed/Desktop`) and Secret Service |
 
-Installed copies check the Bareed website for a signed preview release at startup. Open **Appearance** (bottom left) to check manually. Choose **Install** for the offered version, save your work and close Bareed. Setup waits for installed copies to exit before replacing files. Select **Launch Bareed** when complete. No mail content or credentials are required for update checks. The app verifies the signed version, platform, length and SHA-256 digest before starting the same per-user installer. Failed registration restores the previous application. Setup refuses downgrades and unmanaged destination folders. For unattended installation run the setup binary with `--quiet` while Bareed is closed.
+Installed copies check the Bareed website for a signed preview release at startup. Open **Settings** (the gear, bottom left) to check manually. Choose **Install** for the offered version, save your work and close Bareed. Setup waits for installed copies to exit before replacing files. Select **Launch Bareed** when complete. No mail content or credentials are required for update checks. The app verifies the signed version, platform, length and SHA-256 digest before starting the same per-user installer. Failed registration restores the previous application. Setup refuses downgrades and unmanaged destination folders. For unattended installation run the setup binary with `--quiet` while Bareed is closed.
 
-The sample mailbox works offline. Live accounts require Python 3.12. Run `Setup mail providers.cmd` from the Windows installation directory, `sh ~/Applications/Bareed.app/Contents/Resources/setup-providers.sh` on macOS or `sh ~/.local/opt/Bareed/current/setup-providers.sh` on Linux. Run this once when moving from a portable Windows copy and again if provider dependencies change. Setup keeps the installed provider environment outside the application directory.
+Bareed starts with no account. Calendar, People and Tasks work on this computer until you add one. Live accounts require Python 3.12. Run `Setup mail providers.cmd` from the Windows installation directory, `sh ~/Applications/Bareed.app/Contents/Resources/setup-providers.sh` on macOS or `sh ~/.local/opt/Bareed/current/setup-providers.sh` on Linux. Run this once when moving from a portable Windows copy and again if provider dependencies change. Setup keeps the installed provider environment outside the application directory.
 
 Windows builds have no Authenticode signature. The macOS app is ad hoc signed and has no Apple notarization. Linux targets Ubuntu 24.04 with GTK 3, `libxkbcommon-x11-0`, Ayatana AppIndicator and an unlocked Secret Service keyring. For Outlook on Ubuntu install `python3-gi gir1.2-secret-1 python3.12-venv` before running setup. Tray visibility depends on the desktop environment.
 
 ## Run from source
 
-Use `cargo run --release --locked` or double-click **Start Bareed.cmd** on Windows. Bareed uses Rust, Slint and RocksDB TransactionDB. Choose **Appearance** for Light, Dark or Follow system.
+Use `cargo run --release --locked` or double-click **Start Bareed.cmd** on Windows. Bareed uses Rust, Slint and RocksDB TransactionDB. Open **Settings** for Light, Dark or Follow system, the background sync interval, accounts and updates.
 
 ## Mail and accounts
 
 Use the sidebar to switch mailboxes. The desktop app can compose and save plain-text drafts, reply, forward, search the selected folder by subject or sender, file messages, flag them, and mark them read. **Rules** supports offline evaluation, including subject wildcards. Local filing and its pending provider operation commit together. Sync replays changes in order per message when Bareed is running and the provider is reachable. A failed change stays queued. Later changes to that message wait, while other messages can continue. The native UI currently reports the error and retries on sync. Closing the desktop app stops background work.
 
-Open **Add account** under **Accounts**. Provider work runs in short-lived Python processes. The sample mailbox, UI, rule engine, search, and mailbox database run in Rust.
+Choose **Add account** (Mail, Accounts or Settings) and enter your email address. Bareed picks the setup like Outlook does: Outlook.com, Hotmail, Live and MSN addresses go to Microsoft sign-in; Gmail, iCloud, Yahoo, AOL, Fastmail, Zoho, GMX, Yandex and Proton have built-in server settings, so you only enter a password or app password; any other domain is looked up through its published autoconfig and Mozilla's ISP database, with plaintext servers refused. **Server settings** and **Advanced setup** remain available. **Remove account** on the Accounts page deletes that mailbox's local copy and its cached Microsoft sign-in; nothing is deleted on the server. Provider work runs in short-lived Python processes. The UI, rule engine, search, and mailbox database run in Rust.
 
 | Account | Desktop setup |
 | --- | --- |
-| Outlook.com or Microsoft 365 Family | Use a personal-account Microsoft desktop application registration with the loopback redirect URI `http://localhost`. Enter its client ID and sign in as the mailbox owner. Each family member can connect separately. |
+| Outlook.com or Microsoft 365 Family | Enter the address and sign in with Microsoft. Bareed ships its own public client registration (override with `BAREED_MS_CLIENT_ID` for testing). Each family member can connect separately. Work or school tenants may need an administrator to approve Bareed until its publisher is verified. |
 | Proton Mail | Run Proton Mail Bridge on the same computer. Use the Bridge username, password, ports and TLS settings, and its exported public TLS certificate. Bridge handles Proton encryption and decryption. Bareed reads the decrypted messages locally. |
 | IMAP and SMTP | Enter the provider's server names, TLS settings, ports and credentials. Use an app password when the provider requires one. |
 
@@ -51,7 +51,7 @@ cargo build --release --locked
 cargo test --release --locked -- --include-ignored --nocapture
 ```
 
-The desktop port is in progress. Calendar, People and Tasks have basic editors. Opening these views on Outlook refreshes the default calendar, contacts or default task list in the background. Shared calendars, advanced recurrence, scheduled delivery, rich compose, attachment management, OAuth setup for generic IMAP, and password-protected Proton composition still lack native feature parity. Live provider behavior needs verification with authorized accounts. The browser client and its own verification instructions follow below.
+The desktop port is in progress. Calendar shows a month grid with a day agenda; events that cross midnight appear on each day, and Outlook recurring series are expanded into occurrences for about four months back and thirteen months ahead. People and Tasks have basic editors. Opening these views on Outlook refreshes the default calendar, contacts or default task list in the background. Shared calendars, advanced recurrence, scheduled delivery, rich compose, attachment management, Google sign-in for Gmail (app passwords work today), multi-day event bars, OAuth setup for generic IMAP, and password-protected Proton composition still lack native feature parity. Live provider behavior needs verification with authorized accounts. The browser client and its own verification instructions follow below.
 
 ## Legacy browser client
 

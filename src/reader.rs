@@ -25,10 +25,16 @@ pub enum Query {
         index: usize,
         part: usize,
     },
+    Month {
+        account: String,
+        anchor: chrono::NaiveDate,
+        query: String,
+    },
 }
 pub enum Data {
     List(Vec<Entry>, Vec<Account>),
     Detail(usize, Value),
+    Month(String, crate::calendar::Month, Vec<Account>),
 }
 pub struct Reader {
     epoch: Arc<AtomicU64>,
@@ -67,6 +73,11 @@ impl Reader {
                                     ui.set_status(e.to_string().into());
                                 }
                             }
+                            Ok(Data::Month(account, month, accounts)) => {
+                                if let Err(e) = w.present_month(&account, month, accounts, &ui) {
+                                    ui.set_status(e.to_string().into());
+                                }
+                            }
                             Ok(Data::Detail(i, value)) => {
                                 if let Err(e) = w.show_detail(i, value, &ui) {
                                     ui.set_status(e.to_string().into());
@@ -92,6 +103,15 @@ impl Reader {
 }
 fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
     match q {
+        Query::Month {
+            account,
+            anchor,
+            query,
+        } => Ok(Data::Month(
+            account.clone(),
+            store.month(&account, anchor, &query, &cancelled)?,
+            store.accounts()?,
+        )),
         Query::Detail {
             account,
             kind,
@@ -134,7 +154,7 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
         } => {
             let accounts = store.accounts()?;
             let rows = match kind.as_str() {
-                "Appearance" => vec![],
+                "Settings" | "none" => vec![],
                 "Accounts" => accounts
                     .iter()
                     .filter(|a| a.email.to_lowercase().contains(&query.to_lowercase()))

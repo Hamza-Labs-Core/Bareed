@@ -59,6 +59,7 @@ fn key(parts: &[&str]) -> Vec<u8> {
     }
     out
 }
+#[cfg(test)]
 fn folders() -> Value {
     json!(["Inbox", "Sent", "Archive", "Trash"]
         .map(|name| json!({"id":name,"name":name,"role":name.to_lowercase()})))
@@ -69,6 +70,7 @@ fn latest_id() -> String {
 impl Store {
     #[cfg(test)]
     pub fn test_held_write(&self) {
+        self.seed().unwrap();
         let (tx_ready, rx_ready) = std::sync::mpsc::channel();
         let (release, held) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
@@ -129,7 +131,14 @@ impl Store {
             revision: AtomicU64::new(0),
             search_key,
         };
-        store.seed()?;
+        // Retire only the built-in account. Keep any user-created drafts and
+        // organizer records in the encrypted profile, outside the account list.
+        let demo = key(&["account", "sample"]);
+        if let Some(data) = store.db.get(&demo)? {
+            if store.unpack(&data)?["provider"] == "sample" {
+                store.db.delete(demo)?;
+            }
+        }
         Ok(store)
     }
     fn pack(&self, v: &Value) -> Vec<u8> {
@@ -169,7 +178,8 @@ impl Store {
     fn record_key(account: &str, kind: &str, id: &str) -> Vec<u8> {
         key(&["record", account, kind, id])
     }
-    fn seed(&self) -> Result<()> {
+    #[cfg(test)]
+    pub fn seed(&self) -> Result<()> {
         if self.db.get(key(&["account", "sample"]))?.is_some() {
             return Ok(());
         }
@@ -280,6 +290,29 @@ impl Store {
         self.commit(tx)?;
         Ok(id)
     }
+    /// Deletes a mailbox and everything cached for it in one transaction.
+    /// Callers must hold the account's sync claims so no sync writes behind it.
+    pub fn remove_account(&self, account: &str) -> Result<()> {
+        let tx = self.db.transaction();
+        let k = key(&["account", account]);
+        let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
+        tx.delete(&k)?;
+        for family in [
+            "brief", "cursor", "dirty", "label", "list", "organizer-version", "pending", "record",
+            "remote", "search", "sequence",
+        ] {
+            for row in self.rows(key(&[family, account])) {
+                tx.delete(row?.0)?;
+            }
+        }
+        for row in self.rows(key(&["identity", &val(&config, "/provider")])) {
+            let (k, v) = row?;
+            if &*v == account.as_bytes() {
+                tx.delete(k)?;
+            }
+        }
+        self.commit(tx)
+    }
     pub fn change_folders(
         &self,
         account: &str,
@@ -352,10 +385,12 @@ impl Store {
         kind: &str,
         version: &[u8],
         seen: &std::collections::HashSet<String>,
+        covered: &dyn Fn(&Value) -> bool,
     ) -> Result<()> {
         for row in self.rows(key(&["record", account, kind])) {
-            let id = val(&self.unpack(&row?.1)?, "/id");
-            if !seen.contains(&id) {
+            let v = self.unpack(&row?.1)?;
+            let id = val(&v, "/id");
+            if !seen.contains(&id) && covered(&v) {
                 self.cache_organizer(account, kind, version, &id, None)?;
             }
         }
@@ -523,6 +558,20 @@ impl Store {
             }
         }
         Ok(out)
+    }
+    pub fn month(&self,account:&str,date:chrono::NaiveDate,query:&str,cancelled:&dyn Fn()->bool)->Result<crate::calendar::Month>{
+        let events=self.rows(key(&["record",account,"calendar"])).take_while(|_|!cancelled()).map(|row| self.unpack(&row?.1));
+        crate::calendar::month(date,query,events)
+    }
+    pub fn sync_minutes(&self)->Result<i32>{
+        Ok(match self.db.get(key(&["settings","sync-minutes"]))?.as_deref() {
+            Some([v @ (0|1|5|15)])=>*v as i32,_=>1,
+        })
+    }
+    pub fn set_sync_minutes(&self,n:i32)->Result<()>{
+        if !matches!(n,0|1|5|15){return Err("Unsupported sync interval".into())}
+        self.db.put(key(&["settings","sync-minutes"]),[n as u8])?;
+        Ok(())
     }
     pub fn items(
         &self,

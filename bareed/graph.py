@@ -26,7 +26,7 @@ FIELDS = (
 def public_client(store, client_id):
     cache = PersistedTokenCache(build_encrypted_persistence(str(store.root / ("msal-" + client_id))))
     return msal.PublicClientApplication(
-        client_id, authority="https://login.microsoftonline.com/consumers", token_cache=cache, timeout=25
+        client_id, authority="https://login.microsoftonline.com/common", token_cache=cache, timeout=25
     )
 
 

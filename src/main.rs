@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod calendar;
 mod install_paths;
 mod jobs;
 mod reader;
@@ -32,7 +33,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { export {Desktop, Row, Nav, Field} from "src/ui/desktop.slint"; }
+slint::slint! { export {Desktop, Row, Nav, Field, CalDay, Agenda} from "src/ui/desktop.slint"; }
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -135,7 +136,7 @@ struct WorkQueues {
 impl WorkQueues {
     fn submit(&self, work: Work, network_account: bool) -> bool {
         let network = match work.request["op"].as_str() {
-            Some("account" | "sync" | "refresh-organizer") => true,
+            Some("account" | "autoconfig" | "sync" | "refresh-organizer") => true,
             Some("send" | "folder" | "item" | "remove-item") => network_account,
             _ => false,
         };
@@ -149,12 +150,16 @@ fn dispatch(sender: &WorkQueues, w: &Workspace, ui: &Desktop, req: Result<Option
         Ok(Some(request)) => {
             let form = w.form_version;
             let work = Work {
-                account: w.current().id.clone(),
+                // A request may name another mailbox (Accounts page actions).
+                account: request["account"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| w.current().id.clone()),
                 view: w.view_version,
                 form,
                 request,
             };
-            if !sender.submit(work, w.current().provider != "sample") {
+            if !sender.submit(work, w.current().provider != "local") {
                 ui.set_status("Background workers are busy. Try again shortly.".into());
             } else {
                 if !ui.get_form().is_empty() {
@@ -194,13 +199,19 @@ fn workers(
                         }
                         return;
                     }
-                    if w.current().id != work.account
+                    // Removing a mailbox other than the one shown is still this view's action.
+                    let other_account = op == "remove-account";
+                    if (w.current().id != work.account && !other_account)
                         || w.view_version != work.view
                         || w.form_version != work.form
                     {
                         return;
                     }
                     ui.set_busy(false);
+                    if op == "autoconfig" {
+                        w.autoconfig_done(result, &ui);
+                        return;
+                    }
                     match result {
                         Err(e) => ui.set_status(e.into()),
                         Ok(v) if v["error"].is_string() => {
@@ -217,6 +228,7 @@ fn workers(
                                 "draft" => "Draft saved.".into(),
                                 "sync" | "refresh-organizer" => "Sync complete.".into(),
                                 "account" => "Account connected.".into(),
+                                "remove-account" => "Account removed from this computer.".into(),
                                 "run" => format!("{} messages matched.", v["matched"]),
                                 _ => "Saved.".into(),
                             };
@@ -268,17 +280,19 @@ fn start() -> Result<()> {
             let store = Arc::new(store::Store::open(&root)?);
             let accounts = store.accounts()?;
             let theme = store.theme()?;
+            let sync = store.sync_minutes()?;
             #[cfg(windows)]
             let dark = windows_dark();
             #[cfg(unix)]
             let dark = false;
-            Ok((store, accounts, theme, dark))
+            Ok((store, accounts, theme, dark, sync))
         })()
         .map_err(|e| e.to_string());
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => ui.set_status(e.into()),
-            Ok((store, accounts, theme, system_dark)) => {
+            Ok((store, accounts, theme, system_dark, sync)) => {
                 SYSTEM_DARK.with(|c| c.set(system_dark));
+                ui.set_sync_minutes(sync);
                 let settings_store = store.clone();
                 let settings_ui = ui.as_weak();
                 std::thread::spawn(move || {
@@ -287,7 +301,15 @@ fn start() -> Result<()> {
                     loop {
                         match theme_rx.recv_timeout(Duration::from_secs(3)) {
                             Ok(mode) => {
-                                if let Err(error) = settings_store.set_theme(&mode) {
+                                // Settings writes stay off the UI thread; "sync:N" is the sync interval.
+                                let saved = match mode.strip_prefix("sync:") {
+                                    Some(n) => n
+                                        .parse()
+                                        .map_err(|_| "Unsupported sync interval".into())
+                                        .and_then(|n| settings_store.set_sync_minutes(n)),
+                                    None => settings_store.set_theme(&mode),
+                                };
+                                if let Err(error) = saved {
                                     let message = error.to_string();
                                     let _ = settings_ui.upgrade_in_event_loop(move |ui| {
                                         ui.set_status(message.into())
@@ -336,6 +358,16 @@ fn start() -> Result<()> {
                 chrome(&ui, &s);
                 #[cfg(unix)]
                 unix::chrome(&ui, &s);
+            }
+        }
+    });
+    ui.on_sync_every({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |n| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_sync_minutes(n);
+                let _ = theme_tx.send(format!("sync:{n}"));
             }
         }
     });
@@ -404,6 +436,8 @@ fn start() -> Result<()> {
     nav!(on_select_account, switch_account);
     nav!(on_select_folder, pick_folder);
     nav!(on_select_row, pick);
+    nav!(on_pick_day, pick_day);
+    nav!(on_pick_event, pick_event);
     let search_timer = Rc::new(Timer::default());
     ui.on_search_now({
         let weak = ui.as_weak();
@@ -446,13 +480,10 @@ fn start() -> Result<()> {
                             let _ = w.refresh(&ui);
                         }
                         let mut queue = scheduled.borrow_mut();
-                        if clock % 30 == 0 && queue.is_empty() {
-                            queue.extend(
-                                w.accounts
-                                    .iter()
-                                    .filter(|a| a.provider != "sample")
-                                    .map(|a| a.id.clone()),
-                            );
+                        // The timer ticks every 2 s; 0 minutes means sync only on Refresh.
+                        let every = ui.get_sync_minutes().max(0) as u32 * 30;
+                        if every > 0 && clock % every == 0 && queue.is_empty() {
+                            queue.extend(w.accounts.iter().map(|a| a.id.clone()));
                         }
                         while let Some(account) = queue.front() {
                             if !send.submit(

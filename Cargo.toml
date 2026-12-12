@@ -1,6 +1,6 @@
 [package]
 name = "bareed-desktop"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.90"
 publish = false
@@ -21,7 +21,7 @@ semver = "1"
 tar = {version="0.4", optional=true}
 flate2 = {version="1", optional=true}
 fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }
-slint = { version = "=1.13.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "raw-window-handle-06", "unstable-winit-030"] }
+slint = { version = "=1.13.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "raw-window-handle-06", "unstable-winit-030", "accessibility"] }
 raw-window-handle = "0.6"
 rocksdb = { version = "0.24", default-features = false, features = ["bindgen-runtime", "lz4"] }
 uuid = { version = "1", features = ["v4"] }

@@ -117,6 +117,75 @@ def sync_graph(adapter, client, folders, cursors):
                 break
 
 
+def autoconfig(email):
+    """Find IMAP/SMTP settings the way Thunderbird does: the ISP's own autoconfig, then Mozilla's ISPDB."""
+    import xml.etree.ElementTree as ET
+
+    import ipaddress
+    import re
+    import socket
+    import time
+
+    local, _, domain = email.strip().rpartition("@")
+    domain = domain.lower().strip(".")
+    label = r"(?!-)[a-z0-9-]{1,63}(?<!-)"
+    if not local or not re.fullmatch(rf"{label}(\.{label})+", domain):
+        raise ValueError("Enter a valid email address.")
+    deadline = time.monotonic() + 15
+
+    def public(host):
+        try:
+            addresses = {info[4][0] for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
+        except OSError:
+            return False
+        return bool(addresses) and all(ipaddress.ip_address(a.split("%")[0]).is_global for a in addresses)
+
+    def fetch(url):
+        host = url.split("/")[2]
+        if time.monotonic() > deadline or not public(host):
+            return None
+        with requests.get(url, timeout=(4, 6), allow_redirects=False, stream=True) as response:
+            if response.status_code != 200:
+                return None
+            body = b""
+            for chunk in response.iter_content(16384):
+                body += chunk
+                if len(body) > 200_000 or time.monotonic() > deadline:
+                    return None
+            return body
+    urls = (
+        f"https://autoconfig.{domain}/mail/config-v1.1.xml?emailaddress={quote(email)}",
+        f"https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml",
+        f"https://autoconfig.thunderbird.net/v1.1/{domain}",
+    )
+    for url in urls:
+        try:
+            body = fetch(url)
+            if body is None:
+                continue
+            root = ET.fromstring(body)
+        except (requests.RequestException, ET.ParseError):
+            continue
+        found = {}
+        for tag, kind, prefix in (("incomingServer", "imap", "imap"), ("outgoingServer", "smtp", "smtp")):
+            for server in root.iter(tag):
+                if server.get("type") != kind:
+                    continue
+                socket = (server.findtext("socketType") or "").upper()
+                if socket not in ("SSL", "STARTTLS"):
+                    continue  # never offer plaintext servers
+                user = (server.findtext("username") or "%EMAILADDRESS%")
+                found[prefix + "Host"] = (server.findtext("hostname") or "").strip()
+                found[prefix + "Port"] = (server.findtext("port") or "").strip()
+                found[prefix + "Tls"] = "TLS" if socket == "SSL" else "STARTTLS"
+                found["username"] = user.replace("%EMAILADDRESS%", email).replace("%EMAILLOCALPART%", local).replace("%EMAILDOMAIN%", domain)
+                break
+        if found.get("imapHost") and found.get("smtpHost"):
+            return dict(found, found=True, source=url.split("/")[2])
+    return {"found": False, "imapHost": "imap." + domain, "imapPort": "993", "imapTls": "TLS",
+            "smtpHost": "smtp." + domain, "smtpPort": "465", "smtpTls": "TLS", "username": email}
+
+
 def watch_parent():
     """Terminate stalled network calls when the desktop process closes its pipe."""
     import select
@@ -133,6 +202,16 @@ def main():
     data = receive()
     config, op = data["config"], data["op"]
     root = SimpleNamespace(root=Path(data["root"]))
+    if op == "autoconfig":
+        emit(autoconfig(data["email"]))
+        return
+    if op == "forget" and config.get("provider") == "outlook":
+        client = public_client(root, str(uuid.UUID(config["clientId"])))
+        for account in client.get_accounts():
+            if account.get("home_account_id") == config.get("homeId"):
+                client.remove_account(account)
+        emit({"ok": True})
+        return
     if config["provider"] in ("imap", "proton"):
         for protocol in ("imap", "smtp"):
             config[protocol + "Port"] = int(config[protocol + "Port"])
@@ -144,7 +223,9 @@ def main():
     if op == "connect" and config["provider"] == "outlook":
         config["clientId"] = str(uuid.UUID(config["clientId"]))
         client = public_client(root, config["clientId"])
-        token = client.acquire_token_interactive(SCOPES, prompt="select_account", timeout=180)
+        token = client.acquire_token_interactive(
+            SCOPES, prompt="select_account", login_hint=config.get("loginHint") or None, timeout=180
+        )
         if "access_token" not in token:
             raise ValueError("Microsoft sign-in did not complete.")
         claims = token["id_token_claims"]
@@ -176,12 +257,19 @@ def main():
         elif op == "list-organizer":
             kind = data["kind"]
             fields = {
-                "calendar": "id,subject,start,end,location,recurrence,seriesMasterId",
+                "calendar": "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId",
                 "people": "id,displayName,companyName,emailAddresses",
                 "tasks": "id,title,status,dueDateTime",
             }
-            path = "/me/calendar/events" if kind == "calendar" else adapter.item_path(client, kind)
-            for item in adapter.pages(client, path, {"$select": fields[kind]}):
+            params = {"$select": fields[kind]}
+            if kind == "calendar":
+                # calendarView expands recurring series into the occurrences a month grid shows.
+                # The window comes from Rust, which prunes only inside the same range.
+                path = "/me/calendarView"
+                params.update(startDateTime=data["start"], endDateTime=data["end"], **{"$top": "200"})
+            else:
+                path = adapter.item_path(client, kind)
+            for item in adapter.pages(client, path, params):
                 emit({"item": item})
             emit({"ok": True})
         elif op == "organizer":
