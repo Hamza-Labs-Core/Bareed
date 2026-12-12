@@ -853,6 +853,23 @@ impl Store {
         }
         self.commit(tx)
     }
+    /// Keeps the files downloaded for a message (and notes on any skipped),
+    /// unless the message changed remote copy in the meantime.
+    pub fn set_attachments(&self, account: &str, id: &str, remote: &str, files: &Value, skipped: &Value) -> Result<()> {
+        let tx = self.db.transaction();
+        let bytes = tx
+            .get_for_update(Self::record_key(account, "Mail", id), true)?
+            .ok_or("This message is no longer available.")?;
+        let old = self.unpack(&bytes)?;
+        if val(&old, "/remote") != remote {
+            return Err("This message moved while its attachments downloaded. Try again.".into());
+        }
+        let mut msg = old.clone();
+        msg["attachments"] = files.clone();
+        msg["attachmentsSkipped"] = skipped.clone();
+        self.write_mail(&tx, account, id, Some(&old), &msg)?;
+        self.commit(tx)
+    }
     pub fn save_item(&self, account: &str, kind: &str, item: Value) -> Result<String> {
         Ok(val(&self.store_item(account, kind, item, false)?, "/id"))
     }

@@ -1304,3 +1304,125 @@ fn new_mail_notifications_name_one_message_and_sum_up_several() {
         ("5 new messages in me@x.test".to_owned(), "From Ann, Bo, Cy and 1 more".to_owned())
     );
 }
+
+#[test]
+fn outlook_attachments_download_on_request_then_forward_open_and_save() {
+    let (url, log) = graph_fixture(|method, path, _, _, _| match (method, path) {
+        ("GET", "/v1.0/me/messages/remote-1/attachments") => (200, json!({"value":[
+            {"@odata.type":"#microsoft.graph.fileAttachment","id":"a","name":"invoice.pdf","size":5},
+            {"@odata.type":"#microsoft.graph.itemAttachment","id":"i","name":"Fwd: notes","size":50}]})),
+        ("GET", "/v1.0/me/messages/remote-1/attachments/a") =>
+            (200, json!({"name":"invoice.pdf","contentType":"application/pdf","contentBytes":"JVBERi0="})),
+        ("GET", "/v1.0/me/messages/remote-2/attachments") => graph_error(503, "ServiceUnavailable"),
+        ("POST", "/v1.0/me/sendMail") => (202, Value::Null),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    for (local, remote) in [("m1", "remote-1"), ("m2", "remote-2")] {
+        let mut m = mail("Invoice");
+        m["hasAttachments"] = json!(true);
+        m["remote"] = json!(remote);
+        s.ingest(&id, local, m, &[]).unwrap();
+    }
+    let forward = json!({"op":"send","body":{"to":"friend@example.test","subject":"Fwd: Invoice","body":"FYI",
+        "forwardSource":"m1","includeOriginal":false,
+        "attachmentPlan":[{"keep":0},{"name":"notes.txt","contentType":"","contentBytes":"aGk="}]}});
+    // Synced Graph mail knows only that it has files: forwarding waits for them.
+    let err = jobs::execute(&s, &id, forward.clone()).unwrap_err();
+    assert!(err.to_string().contains("Download"), "{err}");
+
+    let done = jobs::execute(&s, &id, json!({"op":"download-attachments","id":"m1"})).unwrap();
+    let note = val(&done, "/message");
+    assert!(note.contains("Downloaded 1 attachment") && note.contains("Fwd: notes"), "{note}");
+    let stored = s.record(&id, "Mail", "m1").unwrap();
+    assert_eq!(stored["attachments"][0]["name"], "invoice.pdf");
+    assert_eq!(stored["attachmentsSkipped"].as_array().unwrap().len(), 1);
+    // A second request does not go back to Microsoft.
+    let before = log.lock().unwrap().len();
+    jobs::execute(&s, &id, json!({"op":"download-attachments","id":"m1"})).unwrap();
+    assert_eq!(log.lock().unwrap().len(), before);
+    // A failed download stores nothing and says why.
+    let err = jobs::execute(&s, &id, json!({"op":"download-attachments","id":"m2"})).unwrap_err();
+    assert!(err.to_string().contains("HTTP 503"), "{err}");
+    assert!(s.record(&id, "Mail", "m2").unwrap().get("attachments").is_none());
+
+    // Forward now carries the downloaded file and one the user added.
+    jobs::execute(&s, &id, forward).unwrap();
+    let sent = writes(&log);
+    let msg = &sent.last().unwrap().2["message"];
+    assert_eq!(msg["attachments"], json!([
+        {"@odata.type":"#microsoft.graph.fileAttachment","name":"invoice.pdf","contentType":"application/pdf","contentBytes":"JVBERi0="},
+        {"@odata.type":"#microsoft.graph.fileAttachment","name":"notes.txt","contentType":"text/plain","contentBytes":"aGk="}]));
+    // The user removed the forwarded file: it is not sent.
+    jobs::execute(&s, &id, json!({"op":"send","body":{"to":"friend@example.test","subject":"Fwd","body":"x",
+        "forwardSource":"m1","attachmentPlan":[]}})).unwrap();
+    assert_eq!(writes(&log).last().unwrap().2["message"]["attachments"], json!([]));
+
+    // Saving writes the decoded file where the user chose.
+    let target = tmp.path().join("saved invoice.pdf");
+    let saved = jobs::execute(&s, &id, json!({"op":"save-attachment","kind":"Mail","id":"m1","index":0,
+        "path":target.to_string_lossy()})).unwrap();
+    assert!(val(&saved, "/message").starts_with("Saved"));
+    assert_eq!(std::fs::read(&target).unwrap(), b"%PDF-");
+    // Programs are never opened, only saved.
+    let mut risky = mail("Run me");
+    risky["attachments"] = json!([{"name":"invoice.pdf.exe","contentType":"application/octet-stream","contentBytes":"TVo="}]);
+    s.ingest(&id, "m3", risky, &[]).unwrap();
+    let err = jobs::execute(&s, &id, json!({"op":"open-attachment","kind":"Mail","id":"m3","index":0})).unwrap_err();
+    assert!(err.to_string().contains("won't open"), "{err}");
+    let err = jobs::execute(&s, &id, json!({"op":"open-attachment","kind":"Mail","id":"m2","index":0})).unwrap_err();
+    assert!(err.to_string().contains("Download"), "{err}");
+    let err = jobs::execute(&s, &id, json!({"op":"open-attachment","kind":"tasks","id":"m1","index":0})).unwrap_err();
+    assert!(err.to_string().contains("Only messages"), "{err}");
+}
+
+#[test]
+fn compose_attachments_reach_smtp_and_drafts_keep_them() {
+    use crate::provider::fixtures;
+    use mail_parser::MimeHeaders;
+    let cert = fixtures::cert();
+    let server = std::sync::Arc::new(std::sync::Mutex::new(fixtures::SmtpState::default()));
+    let port = fixtures::smtp(cert.server.clone(), server.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = s.connect_account(json!({"provider":"proton","email":"fixture@example.test","username":"x","password":"fixture",
+        "imapHost":"127.0.0.1","imapPort":1,"smtpHost":"127.0.0.1","smtpPort":port,"smtpTls":"STARTTLS","imapTls":"STARTTLS",
+        "certificate":cert.pem,"folders":[]})).unwrap();
+    let report = json!({"name":"C:\\Users\\me\\report.pdf","contentType":"application/pdf","contentBytes":"JVBERi0xLjQ="});
+    // Save a draft with one file, then edit it: keep that file and add another.
+    let saved = jobs::execute(&s, &id, json!({"op":"draft","body":{"to":"friend@example.test","subject":"Report","body":"Attached",
+        "attachmentPlan":[report]}})).unwrap();
+    let draft_id = val(&saved, "/id");
+    let draft = s.record(&id, "drafts", &draft_id).unwrap();
+    assert_eq!(draft["attachments"], json!([{"name":"report.pdf","contentType":"application/pdf","contentBytes":"JVBERi0xLjQ="}]));
+    assert!(draft.get("attachmentPlan").is_none());
+    // Saving again without touching the files keeps them.
+    jobs::execute(&s, &id, json!({"op":"draft","body":{"id":draft_id,"to":"friend@example.test","subject":"Report v2","body":"Attached"}})).unwrap();
+    assert_eq!(s.record(&id, "drafts", &draft_id).unwrap()["attachments"].as_array().unwrap().len(), 1);
+    // Too much for one message: refused before anything is sent or saved.
+    let huge = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![0u8; (crate::attachments::SEND_LIMIT + 1) as usize]);
+    let err = jobs::execute(&s, &id, json!({"op":"send","body":{"id":draft_id,"to":"friend@example.test","subject":"Report","body":"x",
+        "attachmentPlan":[{"keep":0},{"name":"big.bin","contentBytes":huge}]}})).unwrap_err();
+    assert!(err.to_string().contains("limit"), "{err}");
+    assert!(server.lock().unwrap().message.is_empty());
+    assert_eq!(s.record(&id, "drafts", &draft_id).unwrap()["subject"], "Report v2");
+
+    jobs::execute(&s, &id, json!({"op":"send","body":{"id":draft_id,"to":"friend@example.test","subject":"Report","body":"Attached",
+        "attachmentPlan":[{"keep":0},{"name":"notes.txt","contentType":"","contentBytes":"aGk="}]}})).unwrap();
+    let raw = String::from_utf8_lossy(&server.lock().unwrap().message).into_owned();
+    let parsed = mail_parser::MessageParser::default().parse(raw.as_bytes()).unwrap();
+    let files: Vec<(String, String, Vec<u8>)> = parsed
+        .attachments()
+        .map(|a| {
+            let kind = a.content_type().map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or(""))).unwrap_or_default();
+            (a.attachment_name().unwrap_or("").to_owned(), kind, a.contents().to_vec())
+        })
+        .collect();
+    assert_eq!(files, [
+        ("report.pdf".to_owned(), "application/pdf".to_owned(), b"%PDF-1.4".to_vec()),
+        ("notes.txt".to_owned(), "text/plain".to_owned(), b"hi".to_vec()),
+    ]);
+    assert!(s.items(&id, "drafts", "", 0, &|| false).unwrap().is_empty(), "a sent draft is gone");
+}

@@ -1,7 +1,7 @@
 use crate::{
     calendar::{self, Month},
     store::{val, Account, Entry, PAGE},
-    Agenda, CalBar, CalDay, Desktop, Field, Nav, Result, Row,
+    Agenda, Attachment, CalBar, CalDay, Desktop, Field, Nav, Result, Row,
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use serde_json::{json, Value};
@@ -55,6 +55,11 @@ pub struct Workspace {
     /// Settings behind the open setup form, and which config key each field edits.
     setup: Value,
     setup_keys: Vec<&'static str>,
+    /// Files listed in the compose form, in order: `{"keep":i,...}` keeps a
+    /// stored file, anything else carries a new file's bytes.
+    compose_files: Vec<Value>,
+    /// File pickers and reads still running for the open compose form.
+    pub attaching: usize,
 }
 impl Workspace {
     pub fn new(reader: crate::reader::Reader, accounts: Vec<Account>) -> Result<Self> {
@@ -87,6 +92,8 @@ impl Workspace {
             setup_email: String::new(),
             setup: Value::Null,
             setup_keys: vec![],
+            compose_files: vec![],
+            attaching: 0,
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
@@ -457,6 +464,9 @@ impl Workspace {
         ui.set_text_previous(false);
         ui.set_text_next(false);
         ui.set_picked(-1);
+        ui.set_attachments(model(vec![]));
+        ui.set_attachment_note("".into());
+        ui.set_attachment_download(false);
         let mut title = String::new();
         let mut sender = String::new();
         let mut info = String::new();
@@ -488,6 +498,7 @@ impl Workspace {
                                 .unwrap_or_default()
                         );
                         body = val(&v, "/body/content");
+                        self.show_attachments(&v, ui);
                         let formatted = val(&v, "/richBody");
                         if !formatted.is_empty() {
                             rich = Some(formatted);
@@ -496,6 +507,7 @@ impl Workspace {
                     "drafts" => {
                         info = format!("To {}", val(&v, "/to"));
                         body = val(&v, "/body");
+                        self.show_attachments(&v, ui);
                         if v["delivery"].is_string() {
                             info.push_str(" · Check Sent before resending");
                         }
@@ -599,6 +611,10 @@ impl Workspace {
         ui.set_editor_body(body.unwrap_or_default().into());
         ui.set_form_actions(strings(actions));
         ui.set_status("".into());
+        self.compose_files.clear();
+        self.attaching = 0;
+        ui.set_form_attach(false);
+        ui.set_form_files(model(vec![]));
     }
     pub fn close_form(&mut self, ui: &Desktop) {
         self.form_version += 1;
@@ -606,6 +622,10 @@ impl Workspace {
         self.fields.clear();
         self.editing.clear();
         self.draft_base = Value::Null;
+        self.compose_files.clear();
+        self.attaching = 0;
+        ui.set_form_attach(false);
+        ui.set_form_files(model(vec![]));
         ui.set_fields(model(vec![]));
         ui.set_form("".into());
         ui.set_editor_body("".into());
@@ -659,12 +679,16 @@ impl Workspace {
                 self.refresh(ui)?;
             }
             "Edit" | "Delete" | "Complete" | "Toggle" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
-            | "More"
+            | "More" | "Download attachments"
                 if id.is_empty() =>
             {
                 return Err("Select an item first.".into());
             }
             "New event" => return self.command("New", ui),
+            "Download attachments" => {
+                ui.set_status("Downloading attachments...".into());
+                return Ok(Some(json!({"op":"download-attachments","id":id})));
+            }
             "Remove account" => {
                 let Some(acc) = self.accounts.iter().find(|a| a.id == self.picked_account) else {
                     return Err("Select an account first.".into());
@@ -769,7 +793,7 @@ impl Workspace {
                     "Forward" => {
                         if v["hasAttachments"] == true && v["attachmentsCached"] != true {
                             return Err(
-                                "Download the message attachments before forwarding.".into()
+                                "Download this message's attachments before forwarding it.".into()
                             );
                         }
                         json!({"forwardSource":id,"includeOriginal":long})
@@ -814,6 +838,29 @@ impl Workspace {
                     Some(body),
                     &["Cancel", "Save draft", "Send"],
                 );
+                // Forwarded files and a draft's own files start out attached.
+                if matches!(action, "Forward" | "Edit") {
+                    self.compose_files = v["attachmentList"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                        .map(|(i, a)| json!({"keep":i,"name":a["name"],"size":a["size"]}))
+                        .collect();
+                }
+                ui.set_form_attach(true);
+                self.show_compose_files(ui);
+                if action == "Forward" {
+                    let skipped: Vec<String> = v["attachmentsSkipped"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|n| n.as_str().map(str::to_owned))
+                        .collect();
+                    if !skipped.is_empty() {
+                        ui.set_status(format!("Not included: {}", skipped.join(" ")).into());
+                    }
+                }
             }
             "Delete" => self.dialog(
                 ui,
@@ -1009,7 +1056,18 @@ impl Workspace {
                 ))
             }
             "New message" => {
+                if self.attaching > 0 {
+                    return Err("Wait for the files to finish attaching.".into());
+                }
                 let mut d = self.draft_base.clone();
+                d["attachmentPlan"] = json!(self
+                    .compose_files
+                    .iter()
+                    .map(|f| match f.get("keep") {
+                        Some(i) => json!({"keep":i}),
+                        None => json!({"name":f["name"],"contentType":f["contentType"],"contentBytes":f["contentBytes"]}),
+                    })
+                    .collect::<Vec<_>>());
                 d["to"] = json!(f(0));
                 d["cc"] = json!(f(1));
                 d["bcc"] = json!(f(2));
@@ -1255,6 +1313,102 @@ impl Workspace {
     }
     pub fn failed_draft(&mut self, id: &str) {
         self.editing = id.into();
+        // The draft now holds the files in the order the form lists them.
+        for (i, f) in self.compose_files.iter_mut().enumerate() {
+            *f = json!({"keep":i,"name":f["name"],"size":f["size"]});
+        }
+    }
+    /// The reading pane's file list: names and sizes only, never the bytes.
+    fn show_attachments(&self, v: &Value, ui: &Desktop) {
+        ui.set_attachments(model(
+            v["attachmentList"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| Attachment {
+                    name: val(a, "/name").into(),
+                    size: crate::attachments::size_label(a["size"].as_u64().unwrap_or(0)).into(),
+                    risky: a["risky"] == true,
+                })
+                .collect(),
+        ));
+        // Microsoft Graph sync keeps only that files exist; they download on request.
+        ui.set_attachment_download(
+            v["hasAttachments"] == true && v["attachmentsCached"] != true && self.current().provider == "outlook",
+        );
+        let skipped: Vec<String> = v["attachmentsSkipped"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| n.as_str().map(str::to_owned))
+            .collect();
+        ui.set_attachment_note(skipped.join(" ").into());
+    }
+    pub fn selected_id(&self) -> String {
+        self.selected_id.clone()
+    }
+    /// The name of a file in the reading pane, for the Save dialog.
+    pub fn attachment_name(&self, i: usize) -> Option<String> {
+        self.selected["attachmentList"].get(i).map(|a| val(a, "/name"))
+    }
+    /// A job that opens or saves file `i` of the selected message.
+    pub fn attachment_job(&self, i: usize, path: Option<String>) -> Option<Value> {
+        if self.selected_id.is_empty() || self.attachment_name(i).is_none() {
+            return None;
+        }
+        let mut job = json!({"op":"open-attachment","kind":self.kind(),"id":self.selected_id,"index":i});
+        if let Some(path) = path {
+            job["op"] = json!("save-attachment");
+            job["path"] = json!(path);
+        }
+        Some(job)
+    }
+    /// What the open compose form already carries, in bytes.
+    pub fn compose_size(&self) -> u64 {
+        self.compose_files.iter().map(|f| f["size"].as_u64().unwrap_or(0)).sum()
+    }
+    /// Files read from disk for the compose form `form`, if it is still open.
+    pub fn add_files(&mut self, form: u64, files: Vec<Value>, mut problems: Vec<String>, ui: &Desktop) {
+        if form != self.form_version {
+            return;
+        }
+        self.attaching = self.attaching.saturating_sub(1);
+        for f in files {
+            let size = f["size"].as_u64().unwrap_or(0);
+            // Two pickers may have run at once: check the total again here.
+            if self.compose_size() + size > crate::attachments::SEND_LIMIT {
+                problems.push(format!(
+                    "{} would take this message past the {} limit.",
+                    val(&f, "/name"),
+                    crate::attachments::size_label(crate::attachments::SEND_LIMIT)
+                ));
+                continue;
+            }
+            self.compose_files.push(f);
+        }
+        self.show_compose_files(ui);
+        ui.set_status(problems.join(" ").into());
+    }
+    pub fn remove_file(&mut self, i: usize, ui: &Desktop) {
+        if i < self.compose_files.len() {
+            self.compose_files.remove(i);
+            self.show_compose_files(ui);
+        }
+    }
+    fn show_compose_files(&self, ui: &Desktop) {
+        ui.set_form_files(model(
+            self.compose_files
+                .iter()
+                .map(|f| Attachment {
+                    name: val(f, "/name").into(),
+                    size: crate::attachments::size_label(f["size"].as_u64().unwrap_or(0)).into(),
+                    risky: false,
+                })
+                .collect(),
+        ));
+        // Room for the attach row and each file under the message body.
+        let height = 150.0 + 75.0 * self.fields.len() as f32 + 190.0 + 44.0 + 34.0 * self.compose_files.len() as f32;
+        ui.set_form_height(height.clamp(240.0, 760.0));
     }
 }
 const MICROSOFT: &str = "Microsoft (Outlook.com, Hotmail, Live, Microsoft 365)";

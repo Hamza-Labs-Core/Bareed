@@ -382,6 +382,34 @@ fn worth_notifying(stored: &Value, synced: &Value, now: chrono::DateTime<chrono:
 fn first_text(v: &Value, pointers: &[&str]) -> String {
     pointers.iter().map(|p| val(v, p)).find(|t| !t.trim().is_empty()).unwrap_or_default()
 }
+const NOT_DOWNLOADED: &str = "Download this message's attachments before forwarding it.";
+
+/// Fetches the files of a Microsoft Graph message on demand. IMAP mail
+/// already arrives with its files.
+fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
+    let message = s.record(account, "Mail", id)?;
+    if message["attachments"].is_array() {
+        return Ok(json!({"message":"Attachments are already on this computer."}));
+    }
+    let config = s.config(account)?;
+    if config["provider"] != "outlook" {
+        return Err("This message has no attachments to download.".into());
+    }
+    let remote = required(&message, "/remote")?;
+    let found = call(s, &config, json!({"op":"attachments","remote":remote}))?;
+    let files = found["attachments"].as_array().ok_or("Microsoft returned an incomplete attachment list.")?;
+    let skipped = found["skipped"].as_array().cloned().unwrap_or_default();
+    s.set_attachments(account, id, &remote, &json!(files), &json!(skipped))?;
+    let mut note = match files.len() {
+        1 => "Downloaded 1 attachment.".to_owned(),
+        n => format!("Downloaded {n} attachments."),
+    };
+    for skip in &skipped {
+        note.push(' ');
+        note.push_str(skip.as_str().unwrap_or(""));
+    }
+    Ok(json!({"message":note}))
+}
 pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     let op = val(&req, "/op");
     if matches!(op.as_str(), "theme" | "account" | "autoconfig") || account == crate::calendar::LOCAL {
@@ -484,6 +512,27 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             s.prune_organizer(account, &kind, &version, &seen, &in_window)?;
         }
         "sync" => return sync(s, account),
+        "download-attachments" => return download_attachments(s, account, &id),
+        "open-attachment" | "save-attachment" => {
+            if !matches!(kind.as_str(), "Mail" | "drafts") {
+                return Err("Only messages have attachments.".into());
+            }
+            let record = s.record(account, &kind, &id)?;
+            let index = req["index"].as_u64().ok_or("Select an attachment.")? as usize;
+            let file = record["attachments"]
+                .as_array()
+                .and_then(|f| f.get(index))
+                .ok_or("This attachment isn't on this computer. Download the attachments first.")?;
+            if op == "open-attachment" {
+                let path = crate::attachments::open(file)?;
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                return Ok(json!({"message":format!("Opened {name}.")}));
+            }
+            let path = std::path::PathBuf::from(required(&req, "/path")?);
+            let (_, bytes) = crate::attachments::decode(file)?;
+            crate::attachments::write(&path, &bytes)?;
+            return Ok(json!({"message":format!("Saved {}.", path.display())}));
+        }
         "mail" => s.mail_action(account, &id, b.clone())?,
         "run" => return Ok(json!({"matched":s.run_rules(account,&required(b,"/folder")?)?})),
         "folder" => {
@@ -594,11 +643,15 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                     return Err("Check the recipients and subject.".into());
                 }
             }
+            let plan = draft.as_object_mut().and_then(|d| d.remove("attachmentPlan"));
+            // Files the compose form keeps come from this draft as last saved,
+            // or else from the forwarded message.
+            let mut base = vec![];
             if let Some(source) = draft["forwardSource"].as_str() {
                 let original = s.record(account, "Mail", source)?;
                 // Sync keeps only hasAttachments; forwarding without the files would drop them.
                 if original["hasAttachments"] == true && !original["attachments"].is_array() {
-                    return Err("Download the message attachments before forwarding.".into());
+                    return Err(NOT_DOWNLOADED.into());
                 }
                 if draft["includeOriginal"] == true {
                     draft["body"] = json!(format!(
@@ -607,13 +660,25 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                         val(&original, "/body/content")
                     ));
                 }
-                if let Some(files) = original.get("attachments") {
-                    draft["attachments"] = files.clone();
+                base = original["attachments"].as_array().cloned().unwrap_or_default();
+                if plan.is_none() {
+                    draft["attachments"] = json!(base);
                 }
                 draft.as_object_mut().unwrap().remove("forwardSource");
                 draft.as_object_mut().unwrap().remove("includeOriginal");
             }
-            for field in ["moreText", "textPart", "attachmentsCached"] {
+            // A draft saved before (or a send that failed and kept it) holds the
+            // files in the order the form lists them.
+            if let Some(saved) = draft["id"].as_str().and_then(|id| s.record(account, "drafts", id).ok()) {
+                base = saved["attachments"].as_array().cloned().unwrap_or_default();
+            }
+            if let Some(plan) = plan {
+                let plan = plan.as_array().ok_or("Malformed attachment list.")?;
+                draft["attachments"] = json!(crate::attachments::resolve(plan, &base)?);
+            } else if let Some(files) = draft["attachments"].as_array() {
+                crate::attachments::check_send_size(files)?;
+            }
+            for field in ["moreText", "textPart", "attachmentsCached", "attachmentList"] {
                 draft.as_object_mut().unwrap().remove(field);
             }
             let config = s.config(account)?;

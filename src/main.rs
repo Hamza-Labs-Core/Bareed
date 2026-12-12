@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod attachments;
 mod calendar;
 mod install_paths;
 mod jobs;
@@ -35,7 +36,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda} from "src/ui/desktop.slint"; }
+slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda, Attachment} from "src/ui/desktop.slint"; }
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -139,7 +140,7 @@ impl WorkQueues {
     fn submit(&self, work: Work, network_account: bool) -> bool {
         let network = match work.request["op"].as_str() {
             Some("account" | "autoconfig" | "sync" | "refresh-organizer") => true,
-            Some("send" | "folder" | "item" | "remove-item") => network_account,
+            Some("send" | "folder" | "item" | "remove-item" | "download-attachments") => network_account,
             _ => false,
         };
         (if network { &self.provider } else { &self.local })
@@ -226,6 +227,13 @@ fn workers(
                                 w.failed_draft(id);
                             }
                             ui.set_status(store::val(&v, "/error").into());
+                        }
+                        // Opening, saving and downloading files leave any open form alone.
+                        Ok(v) if v["message"].is_string() => {
+                            ui.set_status(store::val(&v, "/message").into());
+                            if op == "download-attachments" {
+                                let _ = w.refresh(&ui);
+                            }
                         }
                         Ok(v) => {
                             w.close_form(&ui);
@@ -448,6 +456,85 @@ fn start() -> Result<()> {
             std::thread::spawn(move || {
                 let _ = provider::net::open_browser(&url);
             });
+        }
+    });
+    ui.on_attachment({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |action, i| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_form().is_empty() {
+                return;
+            }
+            let i = i.max(0) as usize;
+            with_state(|w| {
+                if action == "Open" {
+                    let job = w.attachment_job(i, None).ok_or("Select an attachment.");
+                    dispatch(&send, w, &ui, job.map(Some).map_err(Into::into));
+                    return;
+                }
+                let Some(name) = w.attachment_name(i) else { return };
+                // The dialog is started here, on the UI thread (macOS needs that),
+                // and awaited on another thread so the window keeps responding.
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Save attachment")
+                    .set_file_name(&name)
+                    .set_parent(&ui.window().window_handle())
+                    .save_file();
+                let weak = ui.as_weak();
+                let send = send.clone();
+                let (view, id) = (w.view_version, w.selected_id());
+                std::thread::spawn(move || {
+                    let Some(file) = attachments::block_on(dialog) else { return };
+                    let path = file.path().to_string_lossy().into_owned();
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        with_state(|w| {
+                            // Save the file the dialog was opened for, not whatever is shown now.
+                            if w.view_version != view || w.selected_id() != id {
+                                ui.set_status("The message changed before the file was saved. Try again.".into());
+                                return;
+                            }
+                            let job = w.attachment_job(i, Some(path)).ok_or("Select an attachment.");
+                            dispatch(&send, w, &ui, job.map(Some).map_err(Into::into));
+                        })
+                    });
+                });
+            })
+        }
+    });
+    ui.on_attach_files({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_form().is_empty() {
+                return;
+            }
+            with_state(|w| {
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_title("Attach files")
+                    .set_parent(&ui.window().window_handle())
+                    .pick_files();
+                w.attaching += 1;
+                let (form, used) = (w.form_version, w.compose_size());
+                let weak = ui.as_weak();
+                // Files are read here, off the UI thread.
+                std::thread::spawn(move || {
+                    let picked = attachments::block_on(dialog).unwrap_or_default();
+                    let paths: Vec<PathBuf> = picked.iter().map(|f| f.path().to_owned()).collect();
+                    let (files, problems) = attachments::read_picked(&paths, used);
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        with_state(|w| w.add_files(form, files, problems, &ui))
+                    });
+                });
+            })
+        }
+    });
+    ui.on_remove_file({
+        let weak = ui.as_weak();
+        move |i| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| w.remove_file(i.max(0) as usize, &ui))
+            }
         }
     });
     ui.on_cmd({

@@ -156,12 +156,18 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"credentials":{"oauth":fresh}}))?;
                 }
             }
-            let g = graph::Graph::new(&token, env);
+            // Sending and downloading files may move tens of megabytes.
+            let g = if matches!(op.as_str(), "send" | "attachments") {
+                graph::Graph::with_timeout(&token, env, 900)
+            } else {
+                graph::Graph::new(&token, env)
+            };
             match op.as_str() {
                 "send" => {
                     g.send(&data["body"])?;
                     io.emit(&json!({"ok":true}))
                 }
+                "attachments" => io.emit(&g.attachments(&val(&data, "/remote"))?),
                 "queue" => queue(io, |remote, action| g.apply(remote, action)),
                 "folder" => {
                     g.req("POST", "/me/mailFolders", &[], Some(&json!({"displayName":val(&data, "/name")})))?;
@@ -187,6 +193,9 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             if op == "send" {
                 smtp::send(&config, &data["body"])?;
                 return io.emit(&json!({"ok":true}));
+            }
+            if op == "attachments" {
+                return Err("IMAP messages arrive with their attachments.".into());
             }
             if matches!(op.as_str(), "list-organizer" | "organizer") {
                 return Err("Calendar, contacts and tasks sync with Microsoft accounts only.".into());
