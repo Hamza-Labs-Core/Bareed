@@ -373,11 +373,9 @@ pub fn build(from: &str, draft: &Value) -> Result<Vec<u8>> {
         let data = B64
             .decode(a["contentBytes"].as_str().unwrap_or(""))
             .map_err(|_| "An attachment is damaged.")?;
-        b = b.attachment(
-            "application/octet-stream",
-            a["name"].as_str().unwrap_or("attachment").to_owned(),
-            data,
-        );
+        let name = crate::attachments::safe_name(a["name"].as_str().unwrap_or("attachment"));
+        let kind = crate::attachments::content_type_or(a["contentType"].as_str().unwrap_or(""), &name).to_owned();
+        b = b.attachment(kind, name, data);
     }
     Ok(b.write_to_vec()?)
 }

@@ -8,6 +8,11 @@ pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.
 const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,replyTo,body,receivedDateTime,\
 isRead,flag,categories,importance,hasAttachments,internetMessageId";
+/// Files up to this size travel inside one Graph request; larger messages
+/// use upload sessions (Graph refuses request bodies over about 4 MB).
+const INLINE_LIMIT: u64 = 3 << 20;
+/// Upload session chunks must be multiples of 320 KiB.
+const UPLOAD_CHUNK: usize = 320 * 1024 * 12;
 /// Like Python's quote(id, safe=""): everything but unreserved characters.
 const ID: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 pub fn quote(id: &str) -> String {
@@ -42,8 +47,12 @@ pub struct Graph {
 type Response = ureq::http::Response<ureq::Body>;
 impl Graph {
     pub fn new(token: &str, env: &Env) -> Self {
+        Self::with_timeout(token, env, 60)
+    }
+    /// A connection allowed `seconds` per request, for moving large files.
+    pub fn with_timeout(token: &str, env: &Env, seconds: u64) -> Self {
         Self {
-            agent: net::http(60, env.https_only),
+            agent: net::http(seconds, env.https_only),
             base: env.graph.clone(),
             token: token.to_owned(),
             body: "text",
@@ -224,8 +233,73 @@ impl Graph {
         self.req("PATCH", &path, &[], Some(&patch))?;
         Ok(remote.to_owned())
     }
+    /// Downloads the files of one message. Graph lists a message's
+    /// attachments with their sizes first; each file within the size limit is
+    /// then fetched on its own, so an oversized file is never transferred.
+    /// Attached Outlook items and cloud links are reported as skipped.
+    pub fn attachments(&self, remote: &str) -> Result<Value> {
+        let base = format!("/me/messages/{}/attachments", quote(remote));
+        let mut listed = vec![];
+        self.pages(&base, &[("$select", "id,name,contentType,size,isInline")], |a| {
+            listed.push(a);
+            Ok(())
+        })?;
+        let mut files = vec![];
+        let mut skipped = vec![];
+        for a in listed {
+            // Shown in messages only; files on disk get crate::attachments::safe_name.
+            let name: String = val(&a, "/name").chars().filter(|c| !c.is_control()).take(120).collect();
+            let size = a["size"].as_u64().unwrap_or(0);
+            match val(&a, "/@odata.type").as_str() {
+                "#microsoft.graph.fileAttachment" => {}
+                "#microsoft.graph.itemAttachment" => {
+                    skipped.push(format!("{name} is an attached Outlook item. Open it in Outlook on the web."));
+                    continue;
+                }
+                "#microsoft.graph.referenceAttachment" => {
+                    skipped.push(format!("{name} is a link to a file in the cloud, not a copy."));
+                    continue;
+                }
+                _ => {
+                    skipped.push(format!("{name} is a kind of attachment Bareed can't download."));
+                    continue;
+                }
+            }
+            if size > crate::attachments::DOWNLOAD_LIMIT {
+                skipped.push(format!(
+                    "{name} ({}) is larger than the {} Bareed downloads.",
+                    crate::attachments::size_label(size),
+                    crate::attachments::size_label(crate::attachments::DOWNLOAD_LIMIT)
+                ));
+                continue;
+            }
+            let file = self.req("GET", &format!("{base}/{}", quote(&val(&a, "/id"))), &[], None)?;
+            let Some(bytes) = file["contentBytes"].as_str() else {
+                return Err(format!("Microsoft didn't return the contents of {name}. Try again.").into());
+            };
+            // The listed size counts the whole attachment record; check the file itself too.
+            if crate::attachments::decoded_size(bytes) > crate::attachments::DOWNLOAD_LIMIT {
+                skipped.push(format!("{name} is larger than the {} Bareed downloads.",
+                    crate::attachments::size_label(crate::attachments::DOWNLOAD_LIMIT)));
+                continue;
+            }
+            files.push(json!({"name":val(&file, "/name"),
+                "contentType":crate::attachments::content_type_or(&val(&file, "/contentType"), &name),
+                "contentBytes":bytes,"isInline":file["isInline"] == true}));
+        }
+        Ok(json!({"attachments":files,"skipped":skipped}))
+    }
     /// Sends a draft. Errors that might hide a delivered message are Uncertain.
+    /// Small messages go in one request; files past what one Graph request
+    /// may carry go through a draft and upload sessions.
     pub fn send(&self, draft: &Value) -> Result<()> {
+        let files: Vec<Value> = draft["attachments"].as_array().cloned().unwrap_or_default();
+        if crate::attachments::total(&files) > INLINE_LIMIT {
+            return self.send_large(draft, &files);
+        }
+        self.send_inline(draft)
+    }
+    fn message(draft: &Value) -> Result<Value> {
         let mut msg = json!({"subject":val(draft, "/subject"),"body":{"contentType":"Text","content":val(draft, "/body")}});
         if !val(draft, "/html").is_empty() {
             msg["body"] = json!({"contentType":"HTML","content":val(draft, "/html")});
@@ -233,6 +307,107 @@ impl Graph {
         for field in ["to", "cc", "bcc"] {
             msg[format!("{field}Recipients")] = mime::graph_recipients(&val(draft, &format!("/{field}")))?;
         }
+        Ok(msg)
+    }
+    fn reply_method(draft: &Value) -> Result<Option<(String, String)>> {
+        match draft["replyRemote"].as_str().filter(|r| !r.is_empty()) {
+            Some(source) => {
+                let method = val(draft, "/replyMethod");
+                let method = if method.is_empty() { "reply".to_owned() } else { method };
+                if !matches!(method.as_str(), "reply" | "replyAll") {
+                    return Err("Invalid reply type.".into());
+                }
+                Ok(Some((source.to_owned(), method)))
+            }
+            None => Ok(None),
+        }
+    }
+    /// Large files: save a draft on the server, upload each file into it,
+    /// then send it. Until the final send nothing has been delivered, so
+    /// earlier failures are plain errors and the server draft is removed.
+    fn send_large(&self, draft: &Value, files: &[Value]) -> Result<()> {
+        let msg = Self::message(draft)?;
+        let created = match Self::reply_method(draft)? {
+            Some((source, method)) => {
+                let create = if method == "replyAll" { "createReplyAll" } else { "createReply" };
+                self.req("POST", &format!("/me/messages/{}/{create}", quote(&source)), &[], Some(&json!({"message":msg})))?
+            }
+            None => self.req("POST", "/me/messages", &[], Some(&msg))?,
+        };
+        let id = val(&created, "/id");
+        if id.is_empty() {
+            return Err("Microsoft didn't create the draft for this message. Try again.".into());
+        }
+        let path = format!("/me/messages/{}", quote(&id));
+        let upload = || -> Result<()> {
+            for file in files {
+                self.upload(&path, file)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = upload() {
+            let _ = self.req("DELETE", &path, &[], None);
+            return Err(e);
+        }
+        match self.call("POST", &format!("{path}/send"), &[], None)? {
+            Ok(r) => match r.status().as_u16() {
+                202 => Ok(()),
+                s @ 200..=299 => Err(Box::new(Uncertain(format!(
+                    "Microsoft returned an unexpected send status ({s}). Check Sent before resending."
+                )))),
+                s if s >= 500 => Err(Box::new(Uncertain(
+                    "Microsoft returned a server error. Check Sent before resending.".into(),
+                ))),
+                _ => Self::read(r).map(|_| ()),
+            },
+            Err(e) if net::never_sent(&e) => Err(e.into()),
+            Err(_) => Err(Box::new(Uncertain(
+                "Delivery is uncertain. Check Sent before resending.".into(),
+            ))),
+        }
+    }
+    /// Adds one file to a server draft: small files in one request, larger
+    /// ones through an upload session in chunks.
+    fn upload(&self, message: &str, file: &Value) -> Result<()> {
+        let name = val(file, "/name");
+        let kind = crate::attachments::content_type_or(&val(file, "/contentType"), &name).to_owned();
+        let b64 = val(file, "/contentBytes");
+        let size = crate::attachments::decoded_size(&b64);
+        if size < INLINE_LIMIT {
+            self.req("POST", &format!("{message}/attachments"), &[], Some(&json!({
+                "@odata.type":"#microsoft.graph.fileAttachment","name":name,"contentType":kind,"contentBytes":b64})))?;
+            return Ok(());
+        }
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
+            .map_err(|_| "An attachment is damaged.")?;
+        let session = self.req("POST", &format!("{message}/attachments/createUploadSession"), &[],
+            Some(&json!({"AttachmentItem":{"attachmentType":"file","name":name,"size":bytes.len(),"contentType":kind}})))?;
+        let url = val(&session, "/uploadUrl");
+        if url.is_empty() {
+            return Err("Microsoft didn't start the upload. Try again.".into());
+        }
+        let total = bytes.len();
+        for (i, chunk) in bytes.chunks(UPLOAD_CHUNK).enumerate() {
+            let start = i * UPLOAD_CHUNK;
+            let end = start + chunk.len() - 1;
+            // The upload URL carries its own authorization: the token is never sent there.
+            let mut r = self
+                .agent
+                .put(&url)
+                .header("Content-Range", &format!("bytes {start}-{end}/{total}"))
+                .content_type("application/octet-stream")
+                .send(chunk)?;
+            let status = r.status().as_u16();
+            if !(200..300).contains(&status) {
+                let body = r.body_mut().with_config().limit(1 << 20).read_to_vec().unwrap_or_default();
+                let code = serde_json::from_slice::<Value>(&body).map(|b| val(&b, "/error/code")).unwrap_or_default();
+                return Err(Box::new(Status(status, code)));
+            }
+        }
+        Ok(())
+    }
+    fn send_inline(&self, draft: &Value) -> Result<()> {
+        let mut msg = Self::message(draft)?;
         msg["attachments"] = json!(draft["attachments"]
             .as_array()
             .into_iter()
@@ -241,15 +416,8 @@ impl Graph {
                 "contentType":a["contentType"].as_str().unwrap_or("application/octet-stream"),
                 "contentBytes":a["contentBytes"]}))
             .collect::<Vec<_>>());
-        let path = match draft["replyRemote"].as_str().filter(|r| !r.is_empty()) {
-            Some(source) => {
-                let method = val(draft, "/replyMethod");
-                let method = if method.is_empty() { "reply".to_owned() } else { method };
-                if !matches!(method.as_str(), "reply" | "replyAll") {
-                    return Err("Invalid reply type.".into());
-                }
-                format!("/me/messages/{}/{method}", quote(source))
-            }
+        let path = match Self::reply_method(draft)? {
+            Some((source, method)) => format!("/me/messages/{}/{method}", quote(&source)),
             None => "/me/sendMail".into(),
         };
         match self.call("POST", &path, &[], Some(&json!({"message":msg})))? {

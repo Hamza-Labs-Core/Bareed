@@ -446,3 +446,134 @@ fn graph_mail_actions_send_exact_changes_and_report_failures() {
         assert_eq!((got.0.as_str(), got.1.clone(), got.2.as_str(), body), want);
     }
 }
+
+#[test]
+fn graph_attachment_download_pages_skips_items_and_caps_size() {
+    let base = Arc::new(Mutex::new(String::new()));
+    let b2 = base.clone();
+    let (url, log) = http(move |r| {
+        let base = b2.lock().unwrap().clone();
+        let list = "/v1.0/me/messages/m%2F1/attachments";
+        let answer = match (r.method.as_str(), r.path.split('?').next().unwrap()) {
+            ("GET", p) if p == list && r.path.contains("skiptoken") => json!({"value":[
+                {"@odata.type":"#microsoft.graph.referenceAttachment","id":"ref","name":"Plan.docx","size":10},
+                {"@odata.type":"#microsoft.graph.fileAttachment","id":"huge","name":"disk.iso","size":60u64 << 20},
+                {"@odata.type":"#microsoft.graph.fileAttachment","id":"b","name":"../photo.png","size":4}]}),
+            ("GET", p) if p == list => json!({"value":[
+                {"@odata.type":"#microsoft.graph.fileAttachment","id":"a","name":"invoice.pdf","size":5},
+                {"@odata.type":"#microsoft.graph.itemAttachment","id":"item","name":"Meeting notes","size":900}],
+                "@odata.nextLink":format!("{base}/v1.0/me/messages/m%2F1/attachments?$skiptoken=2")}),
+            ("GET", "/v1.0/me/messages/m%2F1/attachments/a") =>
+                json!({"name":"invoice.pdf","contentType":"application/pdf","contentBytes":"JVBERi0="}),
+            ("GET", "/v1.0/me/messages/m%2F1/attachments/b") =>
+                json!({"name":"../photo.png","contentType":"not a type","contentBytes":"iVBORw==","isInline":true}),
+            ("GET", "/v1.0/me/messages/broken/attachments") => return (500, r#"{"error":{"code":"ServerBusy"}}"#.into()),
+            ("GET", "/v1.0/me/messages/nobytes/attachments") =>
+                json!({"value":[{"@odata.type":"#microsoft.graph.fileAttachment","id":"x","name":"x.txt","size":1}]}),
+            ("GET", "/v1.0/me/messages/nobytes/attachments/x") => json!({"name":"x.txt"}),
+            _ => return (404, r#"{"error":{"code":"ErrorItemNotFound"}}"#.into()),
+        };
+        (200, answer.to_string())
+    });
+    *base.lock().unwrap() = url.clone();
+    let g = graph::Graph::new("live", &test_env(&url));
+    let found = g.attachments("m/1").unwrap();
+    assert_eq!(found["attachments"], json!([
+        {"name":"invoice.pdf","contentType":"application/pdf","contentBytes":"JVBERi0=","isInline":false},
+        {"name":"../photo.png","contentType":"image/png","contentBytes":"iVBORw==","isInline":true}]));
+    let skipped: Vec<String> = found["skipped"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_owned()).collect();
+    assert_eq!(skipped.len(), 3, "{skipped:?}");
+    assert!(skipped[0].contains("Meeting notes") && skipped[0].contains("Outlook item"));
+    assert!(skipped[1].contains("Plan.docx") && skipped[1].contains("link"));
+    assert!(skipped[2].contains("disk.iso") && skipped[2].contains("50.0 MB"));
+    let requested: Vec<String> = log.lock().unwrap().iter().map(|r| r.path.clone()).collect();
+    assert!(requested[0].contains("%24select=id%2Cname%2CcontentType%2Csize%2CisInline") || requested[0].contains("select="), "{requested:?}");
+    // The oversized file, the item and the link are never downloaded.
+    for never in ["/huge", "/item", "/ref"] {
+        assert!(!requested.iter().any(|p| p.ends_with(never)), "{never} in {requested:?}");
+    }
+    assert!(log.lock().unwrap().iter().all(|r| r.headers.contains("Bearer live")));
+    // Failures surface instead of reading as "no attachments".
+    let err = g.attachments("broken").unwrap_err();
+    assert!(err.to_string().contains("HTTP 500") && err.to_string().contains("ServerBusy"), "{err}");
+    let err = g.attachments("nobytes").unwrap_err();
+    assert!(err.to_string().contains("x.txt"), "{err}");
+    assert!(g.attachments("missing").unwrap_err().to_string().contains("HTTP 404"));
+    // The provider operation reports the same through the protocol.
+    let (events, result) = run_with(json!({"op":"attachments","remote":"m/1","config":outlook(&url, &url)}), &[]);
+    result.unwrap();
+    assert_eq!(events[0]["attachments"][0]["name"], "invoice.pdf");
+}
+
+#[test]
+fn graph_large_attachments_upload_into_a_draft_before_sending() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    let fail_upload = Arc::new(Mutex::new(false));
+    let fail = fail_upload.clone();
+    let base = Arc::new(Mutex::new(String::new()));
+    let b2 = base.clone();
+    let (url, log) = http(move |r| {
+        let base = b2.lock().unwrap().clone();
+        let answer = match (r.method.as_str(), r.path.as_str()) {
+            ("POST", "/v1.0/me/messages") => json!({"id":"draft/1"}),
+            ("POST", "/v1.0/me/messages/orig/createReplyAll") => json!({"id":"draft/1"}),
+            ("POST", "/v1.0/me/messages/draft%2F1/attachments") => json!({"id":"small"}),
+            ("POST", "/v1.0/me/messages/draft%2F1/attachments/createUploadSession") => {
+                if *fail.lock().unwrap() {
+                    return (500, r#"{"error":{"code":"ServerBusy"}}"#.into());
+                }
+                json!({"uploadUrl":format!("{base}/upload/abc?sig=1")})
+            }
+            ("PUT", "/upload/abc?sig=1") => json!({}),
+            ("POST", "/v1.0/me/messages/draft%2F1/send") => return (202, String::new()),
+            ("DELETE", "/v1.0/me/messages/draft%2F1") => return (204, String::new()),
+            _ => return (404, r#"{"error":{"code":"ErrorItemNotFound"}}"#.into()),
+        };
+        (if r.method == "POST" && !r.path.ends_with("/send") { 201 } else { 200 }, answer.to_string())
+    });
+    *base.lock().unwrap() = url.clone();
+    let g = graph::Graph::new("live", &test_env(&url));
+    let big: Vec<u8> = (0..(5u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let draft = json!({"to":"ann@x.test","subject":"Big","body":"See attached","attachments":[
+        {"name":"small.txt","contentType":"text/plain","contentBytes":"aGk="},
+        {"name":"video.mp4","contentType":"video/mp4","contentBytes":B64.encode(&big)}]});
+    g.send(&draft).unwrap();
+    let reqs = log.lock().unwrap().clone();
+    let calls: Vec<(String, String)> = reqs.iter().map(|r| (r.method.clone(), r.path.clone())).collect();
+    assert_eq!(calls[0], ("POST".into(), "/v1.0/me/messages".into()));
+    assert_eq!(calls[1], ("POST".into(), "/v1.0/me/messages/draft%2F1/attachments".into()));
+    assert_eq!(calls[2], ("POST".into(), "/v1.0/me/messages/draft%2F1/attachments/createUploadSession".into()));
+    let puts: Vec<_> = reqs.iter().filter(|r| r.method == "PUT").collect();
+    assert_eq!(puts.len(), 2, "5 MB goes up in two chunks");
+    assert!(puts[0].headers.to_lowercase().contains(&format!("content-range: bytes 0-3932159/{}", big.len())), "{}", puts[0].headers);
+    assert!(puts[1].headers.to_lowercase().contains(&format!("content-range: bytes 3932160-{}/{}", big.len() - 1, big.len())));
+    let uploaded: usize = puts.iter().map(|p| p.body.len()).sum::<usize>();
+    assert!(uploaded > 0);
+    // The upload URL carries its own authorization; the sign-in token never goes there.
+    assert!(puts.iter().all(|p| !p.headers.to_lowercase().contains("authorization")));
+    assert_eq!(calls.last().unwrap(), &("POST".to_owned(), "/v1.0/me/messages/draft%2F1/send".to_owned()));
+    let created: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(created["toRecipients"][0]["emailAddress"]["address"], "ann@x.test");
+    assert!(created.get("attachments").is_none(), "files go up separately");
+    let small: Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(small["name"], "small.txt");
+    let session: Value = serde_json::from_str(&reqs[2].body).unwrap();
+    assert_eq!(session["AttachmentItem"], json!({"attachmentType":"file","name":"video.mp4","size":big.len(),"contentType":"video/mp4"}));
+
+    // Replies start from Graph's own reply draft.
+    log.lock().unwrap().clear();
+    let mut reply = draft.clone();
+    reply["replyRemote"] = json!("orig");
+    reply["replyMethod"] = json!("replyAll");
+    g.send(&reply).unwrap();
+    assert_eq!(log.lock().unwrap()[0].path, "/v1.0/me/messages/orig/createReplyAll");
+
+    // A failed upload sends nothing, is safe to retry and removes the server draft.
+    log.lock().unwrap().clear();
+    *fail_upload.lock().unwrap() = true;
+    let err = g.send(&draft).unwrap_err();
+    assert!(err.downcast_ref::<Uncertain>().is_none(), "{err}");
+    let calls: Vec<(String, String)> = log.lock().unwrap().iter().map(|r| (r.method.clone(), r.path.clone())).collect();
+    assert!(!calls.iter().any(|c| c.1.ends_with("/send")), "{calls:?}");
+    assert_eq!(calls.last().unwrap(), &("DELETE".to_owned(), "/v1.0/me/messages/draft%2F1".to_owned()));
+}

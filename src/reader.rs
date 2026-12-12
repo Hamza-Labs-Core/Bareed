@@ -122,8 +122,12 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
             let mut record = store.record(&account, &kind, &id)?;
             if kind == "Mail" || kind == "drafts" {
                 if let Some(fields) = record.as_object_mut() {
-                    let loaded = fields.remove("attachments").is_some_and(|v| v.is_array());
+                    // The UI thread gets names and sizes; the files stay in the store.
+                    let files = fields.remove("attachments");
+                    let loaded = files.as_ref().is_some_and(Value::is_array);
                     fields.insert("attachmentsCached".into(), Value::Bool(loaded));
+                    let list = files.map(|f| crate::attachments::summary(&f)).unwrap_or_else(|| Value::Array(vec![]));
+                    fields.insert("attachmentList".into(), list);
                     // Formatting is worked out here, off the UI thread. A very long
                     // message stays plain text, read a page at a time.
                     let html = fields.remove("html");

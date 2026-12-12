@@ -6,6 +6,7 @@ export struct Field { label: string, value: string, secret: bool, choices:[strin
 export struct CalDay { label: string, in-month: bool, today: bool, selected: bool, more: int }
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool }
 export struct Agenda { time: string, title: string, place: string }
+export struct Attachment { name: string, size: string, risky: bool }
 
 global Colors {
     in property <bool> dark;
@@ -71,6 +72,10 @@ export component Desktop inherits Window {
     in property <string> subject; in property <string> sender; in property <string> info; in property <string> body;
     in property <styled-text> rich-body; in property <bool> rich; callback open-link(string);
     in property <bool> text-next; in property <bool> text-previous;
+    in property <[Attachment]> attachments; in property <string> attachment-note; in property <bool> attachment-download;
+    callback attachment(string, int);
+    in property <[Attachment]> form-files; in property <bool> form-attach;
+    callback attach-files(); callback remove-file(int);
     in property <[string]> tools;
     in property <string> status;
     in property <string> sync-state: "Local";
@@ -298,6 +303,24 @@ export component Desktop inherits Window {
                             Label{text:root.sender;font-weight:600;font-size:14px;}
                             Label{text:root.info;font-size:12px;color:Colors.muted;wrap:word-wrap;}
                             Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;}
+                            if root.attachments.length > 0 || root.attachment-download || root.attachment-note != "": VerticalLayout {spacing:6px;
+                                for a[i] in root.attachments: Rectangle {height:44px;border-radius:6px;border-width:1px;border-color:Colors.edge;background:Colors.list;
+                                    HorizontalLayout {padding-left:10px;padding-right:6px;spacing:8px;
+                                        Rectangle {width:18px; Image {width:16px;height:16px;source:@image-url("icons/attach.svg");colorize:Colors.muted;} }
+                                        VerticalLayout {alignment:center;spacing:0px;horizontal-stretch:1;
+                                            Label {text:a.name;font-weight:600;height:18px;}
+                                            Label {text:a.risky ? a.size + " · Can run programs, so it can only be saved" : a.size;font-size:11px;color:Colors.muted;height:16px;}
+                                        }
+                                        if !a.risky: Action {text:"Open";hint:"Open " + a.name;height:30px;trigger=>{root.attachment("Open",i);}}
+                                        Action {text:"Save";hint:"Save " + a.name;height:30px;trigger=>{root.attachment("Save",i);}}
+                                    }
+                                }
+                                if root.attachment-download: HorizontalLayout {alignment:start;spacing:8px;height:32px;
+                                    Label {text:"This message has attachments on the server.";color:Colors.muted;}
+                                    Action {text:"Download attachments";trigger=>{root.cmd("Download attachments");}}
+                                }
+                                if root.attachment-note != "": Text {text:root.attachment-note;color:Colors.muted;font-size:12px;wrap:word-wrap;}
+                            }
                             if !root.rich: Text{text:root.body;color:Colors.body;font-size:14px;wrap:word-wrap;}
                             if root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:Colors.accent;default-font-size:14px;selectable:true;
                                 accessible-role:text;accessible-label:root.body;link-clicked(url)=>{root.open-link(url);}}
@@ -363,6 +386,17 @@ export component Desktop inherits Window {
                             if field.choices.length>0: ComboBox{model:field.choices;current-value:field.value;accessible-label:field.label;selected(s)=>{root.change-field(i,s);}}
                         }
                         if root.has-body: TextEdit{preferred-height:170px;text<=>root.editor-body;wrap:word-wrap;accessible-label:"Message body";}
+                        if root.form-attach: VerticalLayout{spacing:4px;
+                            for f[i] in root.form-files: HorizontalLayout{height:30px;spacing:8px;
+                                Rectangle {width:18px; Image {width:15px;height:15px;source:@image-url("icons/attach.svg");colorize:Colors.muted;} }
+                                Label{text:f.name;horizontal-stretch:1;}
+                                Label{text:f.size;color:Colors.muted;font-size:11px;horizontal-alignment:right;width:72px;}
+                                Action{text:"Remove";hint:"Remove " + f.name;trigger=>{if (!root.busy){root.remove-file(i);}}}
+                            }
+                            HorizontalLayout{alignment:start;height:32px;
+                                Action{text:"Attach files";hint:"Attach files";trigger=>{if (!root.busy){root.attach-files();}}}
+                            }
+                        }
                     }
                 }
                 if root.status!="": Label{text:root.status;color:Colors.muted;wrap:word-wrap;}
