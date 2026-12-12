@@ -1,6 +1,6 @@
 # Bareed desktop
 
-[Website](https://bareed.mahmoud-s-darwish.workers.dev) ? [Desktop releases](https://github.com/Hamza-Labs-Core/Bareed/releases)
+[Website](https://bareed.mahmoud-s-darwish.workers.dev) | [Desktop releases](https://github.com/Hamza-Labs-Core/Bareed/releases)
 
 Extract the archive for your platform. The sample mailbox works offline. For live providers install Python 3.12 and run the setup script once from the extracted folder.
 
@@ -10,7 +10,7 @@ Extract the archive for your platform. The sample mailbox works offline. For liv
 | macOS Apple Silicon | Bareed.app | `sh setup-providers.sh` | `~/Library/Application Support/Bareed/Desktop` and Keychain |
 | Linux x64 | `./Bareed` | `sh setup-providers.sh` | `$XDG_DATA_HOME/Bareed/Desktop` (defaults to `~/.local/share/Bareed/Desktop`) and Secret Service |
 
-The Windows preview is unsigned. The macOS app is ad hoc signed and has no Apple notarization. Linux targets Ubuntu 24.04 with GTK 3, Ayatana AppIndicator and an unlocked Secret Service keyring. For Outlook on Ubuntu install `python3-gi gir1.2-secret-1 python3.12-venv` before running setup. Tray visibility depends on the desktop environment. Keep the extracted provider files with the app. On macOS, run setup before moving the app to Applications.
+The Windows preview is unsigned. The macOS app is ad hoc signed and has no Apple notarization. Linux targets Ubuntu 24.04 with GTK 3, `libxkbcommon-x11-0`, Ayatana AppIndicator and an unlocked Secret Service keyring. For Outlook on Ubuntu install `python3-gi gir1.2-secret-1 python3.12-venv` before running setup. Tray visibility depends on the desktop environment. Keep the extracted provider files with the app. On macOS, run setup before moving the app to Applications.
 
 ## Run from source
 
