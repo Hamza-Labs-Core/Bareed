@@ -670,6 +670,12 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             return Ok(json!({"message":format!("Saved {}.", path.display())}));
         }
         "mail" => s.mail_action(account, &id, b.clone())?,
+        // One change to every message of a conversation in one folder.
+        "conversation" => {
+            let covered =
+                s.conversation_action(account, &required(b, "/folder")?, &required(b, "/conversation")?, &b["action"])?;
+            return Ok(json!({"messages":covered}));
+        }
         "run" => return Ok(json!({"matched":s.run_rules(account,&required(b,"/folder")?)?})),
         "folder" => {
             let name = required(b, "/name")?;

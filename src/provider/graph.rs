@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.
 const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,replyTo,body,receivedDateTime,\
-isRead,flag,categories,importance,hasAttachments,internetMessageId";
+isRead,flag,categories,importance,hasAttachments,internetMessageId,conversationId";
 /// A message whose request, files in base64 included, stays under this
 /// travels in one Graph request (Graph refuses bodies over about 4 MB);
 /// larger ones go through a draft.

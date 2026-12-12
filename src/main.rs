@@ -293,6 +293,7 @@ fn workers(
                                 "account" => "Account connected.".into(),
                                 "remove-account" => "Account removed from this computer.".into(),
                                 "run" => format!("{} messages matched.", v["matched"]),
+                                "conversation" => String::new(),
                                 "rsvp" => match v["response"].as_str() {
                                     Some("decline") => "Meeting declined.".into(),
                                     Some("tentativelyAccept") => "Answered tentatively.".into(),
@@ -533,18 +534,30 @@ fn start() -> Result<()> {
             let accounts = store.accounts()?;
             let theme = store.theme()?;
             let sync = store.sync_minutes()?;
+            let conversations = store.conversations_view()?;
             #[cfg(windows)]
             let dark = windows_dark();
             #[cfg(unix)]
             let dark = false;
-            Ok((store, accounts, theme, dark, sync))
+            Ok((store, accounts, theme, dark, (sync, conversations)))
         })()
         .map_err(|e| e.to_string());
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => ui.set_status(e.into()),
-            Ok((store, accounts, theme, system_dark, sync)) => {
+            Ok((store, accounts, theme, system_dark, (sync, conversations))) => {
                 SYSTEM_DARK.with(|c| c.set(system_dark));
                 ui.set_sync_minutes(sync);
+                ui.set_conversations(conversations);
+                // Mail stored before conversations were kept joins the index
+                // once, off the UI thread; lists group as soon as it is done.
+                let indexer = store.clone();
+                let indexer_ui = ui.as_weak();
+                std::thread::spawn(move || {
+                    if let Err(e) = indexer.index_conversations() {
+                        let message = e.to_string();
+                        let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_status(message.into()));
+                    }
+                });
                 let settings_store = store.clone();
                 let settings_ui = ui.as_weak();
                 std::thread::spawn(move || {
@@ -554,12 +567,13 @@ fn start() -> Result<()> {
                         match theme_rx.recv_timeout(Duration::from_secs(3)) {
                             Ok(mode) => {
                                 // Settings writes stay off the UI thread; "sync:N" is the sync interval.
-                                let saved = match mode.strip_prefix("sync:") {
-                                    Some(n) => n
+                                let saved = match (mode.strip_prefix("sync:"), mode.strip_prefix("conversations:")) {
+                                    (Some(n), _) => n
                                         .parse()
                                         .map_err(|_| "Unsupported sync interval".into())
                                         .and_then(|n| settings_store.set_sync_minutes(n)),
-                                    None => settings_store.set_theme(&mode),
+                                    (_, Some(on)) => settings_store.set_conversations_view(on == "1"),
+                                    _ => settings_store.set_theme(&mode),
                                 };
                                 if let Err(error) = saved {
                                     let message = error.to_string();
@@ -615,6 +629,7 @@ fn start() -> Result<()> {
                 let reader = reader::Reader::new(store.clone(), ui.as_weak());
                 match Workspace::new(reader, accounts) {
                     Ok(mut w) => {
+                        w.conversations = conversations;
                         apply_theme(&ui, &theme);
                         ui.set_status("".into());
                         let _ = w.refresh(&ui);
@@ -644,6 +659,21 @@ fn start() -> Result<()> {
             if let Some(ui) = weak.upgrade() {
                 ui.set_sync_minutes(n);
                 let _ = theme_tx.send(format!("sync:{n}"));
+            }
+        }
+    });
+    ui.on_show_conversations({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_conversations(on);
+                with_state(|w| {
+                    if let Err(e) = w.show_conversations(on, &ui) {
+                        ui.set_status(e.to_string().into());
+                    }
+                });
+                let _ = theme_tx.send(format!("conversations:{}", u8::from(on)));
             }
         }
     });
@@ -803,6 +833,7 @@ fn start() -> Result<()> {
     nav!(on_select_account, switch_account);
     nav!(on_select_folder, pick_folder);
     nav!(on_select_row, pick);
+    nav!(on_thread_pick, thread_pick);
     nav!(on_pick_day, pick_day);
     nav!(on_pick_event, pick_event);
     ui.on_pick_bar({

@@ -19,6 +19,84 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub const PAGE: usize = 50;
+/// A reply without threading headers joins a conversation with its subject
+/// only if that conversation had mail this close to it.
+pub const SUBJECT_WINDOW_HOURS: i64 = 72;
+/// A grouped list row reads this many of its conversation's newest
+/// summaries (for senders, unread and the expanded rows) and counts its
+/// messages up to `MEMBERS_COUNTED`, so a huge conversation costs no more.
+const MEMBERS_READ: usize = 100;
+const MEMBERS_COUNTED: usize = 10_000;
+/// Messages of one conversation the reading pane lists.
+pub const THREAD_SHOWN: usize = 50;
+/// The components of a store key.
+fn split_key(mut bytes: &[u8]) -> Vec<&[u8]> {
+    let mut out = vec![];
+    while bytes.len() >= 4 {
+        let n = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        if bytes.len() < 4 + n {
+            break;
+        }
+        out.push(&bytes[4..4 + n]);
+        bytes = &bytes[4 + n..];
+    }
+    out
+}
+fn received_micros(msg: &Value) -> i64 {
+    DateTime::parse_from_rfc3339(&val(msg, "/receivedDateTime"))
+        .map(|d| d.timestamp_micros())
+        .unwrap_or(0)
+}
+/// Message-IDs named in a header, without angle brackets, lowercased.
+pub fn message_ids(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .split('<')
+        .skip(1)
+        .filter_map(|p| p.split('>').next())
+        .map(|id| id.trim().to_lowercase())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if out.is_empty() {
+        out = text.split_whitespace().map(str::to_lowercase).collect();
+    }
+    out
+}
+/// A subject without its reply and forward prefixes, in lowercase with
+/// single spaces, and whether it had such a prefix.
+pub fn topic(subject: &str) -> (String, bool) {
+    const PREFIXES: [&str; 12] = ["re", "fw", "fwd", "aw", "wg", "sv", "vs", "tr", "antw", "rif", "odp", "ref"];
+    let mut rest = subject.trim();
+    let mut reply = false;
+    while let Some(colon) = rest.find(':').filter(|&c| c <= 10) {
+        let head = rest[..colon].trim();
+        let word = head.split(['[', '(']).next().unwrap_or("").trim();
+        let tail_ok = head[word.len()..].chars().all(|c| c.is_ascii_digit() || "[]() ".contains(c));
+        if !tail_ok || !PREFIXES.iter().any(|p| word.eq_ignore_ascii_case(p)) {
+            break;
+        }
+        reply = true;
+        rest = rest[colon + 1..].trim_start();
+    }
+    (rest.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(), reply)
+}
+/// A message's conversation: the one stored with it, or for a message
+/// stored before Bareed kept conversations, the one its headers name.
+fn conversation_of(msg: &Value, id: &str) -> String {
+    let stored = val(msg, "/conversation");
+    if !stored.is_empty() {
+        return stored;
+    }
+    let microsoft = val(msg, "/conversationId");
+    if !microsoft.is_empty() {
+        return format!("g:{microsoft}");
+    }
+    let named = message_ids(&val(msg, "/references"))
+        .into_iter()
+        .chain(message_ids(&val(msg, "/inReplyTo")))
+        .chain(message_ids(&val(msg, "/internetMessageId")))
+        .next();
+    named.map_or_else(|| format!("m:{id}"), |root| format!("h:{root}"))
+}
 #[derive(Clone, Default, Debug)]
 pub struct Entry {
     pub id: String,
@@ -27,6 +105,12 @@ pub struct Entry {
     pub meta: String,
     pub unread: bool,
     pub preview: String,
+    /// The conversation's tag in a grouped mail list; empty otherwise.
+    pub conversation: String,
+    /// Messages of the conversation in this folder (0 in an ungrouped list).
+    pub count: usize,
+    /// One message listed under its expanded conversation.
+    pub child: bool,
 }
 #[derive(Clone, Debug)]
 pub struct Account {
@@ -220,7 +304,36 @@ impl Store {
         #[cfg(windows)]
         let _ = store.adopt_msal_tokens();
         store.resync_outlook_for_html()?;
+        store.resync_outlook_for_conversations()?;
+        // A profile without mail has nothing to index.
+        let indexed = key(&["settings", "conversation-index"]);
+        if store.db.get(&indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
+            store.db.put(indexed, b"1")?;
+        }
         Ok(store)
+    }
+    /// Bareed 0.6.1 and earlier did not keep Outlook's conversation IDs.
+    /// Fetch every Outlook message once more, so each joins its conversation.
+    fn resync_outlook_for_conversations(&self) -> Result<()> {
+        let done = key(&["settings", "outlook-conversations"]);
+        if self.db.get(&done)?.is_some() {
+            return Ok(());
+        }
+        for row in self.rows(key(&["account"])) {
+            let config = self.unpack(&row?.1)?;
+            if config["provider"] != "outlook" {
+                continue;
+            }
+            let cursors: Vec<Box<[u8]>> = self
+                .rows(key(&["cursor", &val(&config, "/id")]))
+                .map(|r| r.map(|(k, _)| k))
+                .collect::<std::result::Result<_, _>>()?;
+            for cursor in cursors {
+                self.db.delete(cursor)?;
+            }
+        }
+        self.db.put(done, b"1")?;
+        Ok(())
     }
     /// Bareed 0.5.2 and earlier synced Outlook mail as plain text. Forget each
     /// Outlook account's sync checkpoints once, so the next sync fetches every
@@ -513,8 +626,8 @@ impl Store {
         let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
         tx.delete(&k)?;
         for family in [
-            "brief", "calendars", "cursor", "dirty", "label", "list", "organizer-version", "pending", "record",
-            "reminded", "remote", "search", "sequence",
+            "brief", "calendars", "conv", "cursor", "dirty", "label", "list", "members", "msgid", "organizer-version",
+            "pending", "record", "reminded", "remote", "search", "sequence", "thread", "topic",
         ] {
             for row in self.rows(key(&[family, account])) {
                 tx.delete(row?.0)?;
@@ -716,7 +829,309 @@ impl Store {
         for t in self.tokens(&format!("{title} {sender} {address}")) {
             keys.push(key(&["search", account, &folder, &t, &sort, id]));
         }
+        keys.extend(self.thread_keys(account, id, msg));
         (keys, brief)
+    }
+    /// The conversation index entries of one message, each pointing at its
+    /// summary: the folder's messages newest first, with the conversation
+    /// tag in the key so a grouped list reads no records to group; one
+    /// conversation's messages in one folder; and in every folder.
+    fn thread_keys(&self, account: &str, id: &str, msg: &Value) -> Vec<Vec<u8>> {
+        let folder = val(msg, "/folder");
+        let sort = format!("{:016x}", !(received_micros(msg).max(0) as u64));
+        let tag = self.tag(&conversation_of(msg, id));
+        vec![
+            key(&["thread", account, &folder, &sort, &tag, id]),
+            key(&["conv", account, &folder, &tag, &sort, id]),
+            key(&["members", account, &tag, &sort, id]),
+        ]
+    }
+    /// A conversation as it appears in index keys: keyed with the search
+    /// key, so the profile on disk does not show which messages are replies.
+    fn tag(&self, conversation: &str) -> String {
+        use hmac::{Hmac, Mac};
+        let mut tag = Hmac::<Sha256>::new_from_slice(&self.search_key).unwrap();
+        tag.update(b"conversation\0");
+        tag.update(conversation.as_bytes());
+        format!("{:x}", tag.finalize().into_bytes())[..24].to_owned()
+    }
+    /// Works out the conversation of a message about to be stored, unless it
+    /// already has one: Microsoft's conversation ID; else the conversation of
+    /// a stored copy or of the first stored message its headers name; else the
+    /// first message its References name; else, for a reply without those
+    /// headers, a conversation with the same subject that had mail within
+    /// `SUBJECT_WINDOW_HOURS`; else a conversation of its own. Returns the
+    /// conversation to store, or None to keep the message's own.
+    fn assign_conversation(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<Option<String>> {
+        let current = val(msg, "/conversation");
+        let microsoft = val(msg, "/conversationId");
+        if !microsoft.is_empty() {
+            let c = format!("g:{microsoft}");
+            return Ok((c != current).then_some(c));
+        }
+        if !current.is_empty() {
+            return Ok(None);
+        }
+        let own = message_ids(&val(msg, "/internetMessageId")).into_iter().next();
+        let mut refs = message_ids(&val(msg, "/references"));
+        refs.extend(message_ids(&val(msg, "/inReplyTo")));
+        let stamp = received_micros(msg);
+        let (subject, reply) = topic(&val(msg, "/subject"));
+        let mut found = None;
+        // A stored copy first, then the thread's root and on down its replies.
+        for r in own.iter().chain(refs.iter()) {
+            if let Some(v) = tx.get(key(&["msgid", account, &self.tag(r)]))? {
+                found = Some(val(&self.unpack(&v)?, "/conversation"));
+                break;
+            }
+        }
+        if found.is_none() {
+            found = refs.first().map(|root| format!("h:{root}"));
+        }
+        if found.is_none() && reply && !subject.is_empty() {
+            if let Some(v) = tx.get(key(&["topic", account, &self.tag(&subject)]))? {
+                let seen = self.unpack(&v)?;
+                let gap = (stamp - seen["at"].as_i64().unwrap_or(i64::MIN / 2)).unsigned_abs();
+                if gap <= SUBJECT_WINDOW_HOURS as u64 * 3_600_000_000 {
+                    found = Some(val(&seen, "/conversation"));
+                }
+            }
+        }
+        let conversation = found
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| own.as_ref().map_or_else(|| format!("m:{id}"), |o| format!("h:{o}")));
+        self.remember_conversation(tx, account, own.as_deref(), &subject, stamp, &conversation)?;
+        Ok(Some(conversation))
+    }
+    /// Notes a message's ID and subject, so later replies find its conversation.
+    fn remember_conversation(
+        &self,
+        tx: &Tx,
+        account: &str,
+        own: Option<&str>,
+        subject: &str,
+        stamp: i64,
+        conversation: &str,
+    ) -> Result<()> {
+        if let Some(own) = own {
+            let k = key(&["msgid", account, &self.tag(own)]);
+            if tx.get(&k)?.is_none() {
+                tx.put(k, self.pack(&json!({"conversation":conversation})))?;
+            }
+        }
+        if !subject.is_empty() {
+            let k = key(&["topic", account, &self.tag(subject)]);
+            let newer = match tx.get(&k)? {
+                Some(v) => self.unpack(&v)?["at"].as_i64().unwrap_or(i64::MIN) <= stamp,
+                None => true,
+            };
+            if newer {
+                tx.put(k, self.pack(&json!({"conversation":conversation,"at":stamp})))?;
+            }
+        }
+        Ok(())
+    }
+    /// Whether every stored message is in the conversation index. Until
+    /// then mail lists show single messages.
+    pub fn conversations_ready(&self) -> Result<bool> {
+        Ok(self.db.get(key(&["settings", "conversation-index"]))?.is_some())
+    }
+    /// Adds messages stored by Bareed 0.6.1 and earlier to the conversation
+    /// index, a batch at a time, once. Runs on a worker at startup; a
+    /// message written meanwhile is indexed by that write. Returns whether
+    /// it indexed anything.
+    pub fn index_conversations(&self) -> Result<bool> {
+        let done = key(&["settings", "conversation-index"]);
+        if self.db.get(&done)?.is_some() {
+            return Ok(false);
+        }
+        let mut batch: Vec<(String, String)> = vec![];
+        for row in self.rows(key(&["brief"])) {
+            let (k, _) = row?;
+            let parts = split_key(&k);
+            if parts.len() == 3 {
+                batch.push((
+                    String::from_utf8_lossy(parts[1]).into_owned(),
+                    String::from_utf8_lossy(parts[2]).into_owned(),
+                ));
+            }
+            if batch.len() == 256 {
+                self.index_batch(&batch)?;
+                batch.clear();
+            }
+        }
+        self.index_batch(&batch)?;
+        self.db.put(done, b"1")?;
+        self.revision.fetch_add(1, Ordering::Release);
+        Ok(true)
+    }
+    fn index_batch(&self, batch: &[(String, String)]) -> Result<()> {
+        let tx = self.db.transaction();
+        for (account, id) in batch {
+            let Some(data) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+                continue;
+            };
+            let msg = self.unpack(&data)?;
+            let summary = key(&["brief", account, id]);
+            for k in self.thread_keys(account, id, &msg) {
+                tx.put(k, &summary)?;
+            }
+            let own = message_ids(&val(&msg, "/internetMessageId")).into_iter().next();
+            let (subject, _) = topic(&val(&msg, "/subject"));
+            let conversation = conversation_of(&msg, id);
+            self.remember_conversation(&tx, account, own.as_deref(), &subject, received_micros(&msg), &conversation)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    /// One page of a folder grouped into conversations, newest first: a row
+    /// per conversation, standing for its newest message in the folder,
+    /// and under the `expanded` one a row per message. Paging walks the
+    /// folder's index keys, which carry the conversation, and reads only
+    /// the summaries of the rows shown, so the cost is linear in the page's
+    /// depth and bounded per row.
+    pub fn conversations(
+        &self,
+        account: &str,
+        folder: &str,
+        page: usize,
+        expanded: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Entry>> {
+        let snapshot = self.db.snapshot();
+        let prefix = key(&["thread", account, folder]);
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        let mut seen = std::collections::HashSet::new();
+        let mut skip = page * PAGE;
+        let (mut out, mut rows) = (vec![], 0);
+        for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
+            if cancelled() {
+                break;
+            }
+            let (k, _) = hit?;
+            let Some(tag) = split_key(&k).get(4).map(|t| String::from_utf8_lossy(t).into_owned()) else {
+                continue;
+            };
+            if !seen.insert(tag.clone()) {
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            // One conversation's members, newest first; only the first few are read.
+            let members = key(&["conv", account, folder, &tag]);
+            let mut bounds = ReadOptions::default();
+            bounds.set_iterate_range(rocksdb::PrefixRange(members.as_slice()));
+            let (mut count, mut row, mut children, mut senders) = (0, None::<Entry>, vec![], Vec::<String>::new());
+            for member in snapshot.iterator_opt(IteratorMode::Start, bounds) {
+                count += 1;
+                if count > MEMBERS_COUNTED {
+                    break;
+                }
+                if count > MEMBERS_READ {
+                    continue;
+                }
+                let Some(bytes) = snapshot.get(member?.1)? else {
+                    continue;
+                };
+                let v = self.unpack(&bytes)?;
+                let sender = val(&v, "/sender");
+                if !sender.is_empty() && !senders.contains(&sender) {
+                    senders.push(sender.clone());
+                }
+                let entry = Entry {
+                    id: val(&v, "/id"),
+                    title: val(&v, "/title"),
+                    subtitle: sender,
+                    meta: val(&v, "/date").chars().take(10).collect(),
+                    unread: v["read"] != true,
+                    preview: val(&v, "/preview"),
+                    conversation: tag.clone(),
+                    count: 1,
+                    child: true,
+                };
+                match &mut row {
+                    None => row = Some(Entry { child: false, ..entry.clone() }),
+                    Some(r) => r.unread |= entry.unread,
+                }
+                children.push(entry);
+            }
+            let Some(mut row) = row else { continue };
+            row.count = count.min(MEMBERS_COUNTED);
+            if senders.len() > 1 {
+                let mut names = senders.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+                if senders.len() > 3 {
+                    names.push_str("; …");
+                }
+                row.subtitle = names;
+            }
+            out.push(row);
+            if count > 1 && tag == expanded {
+                out.extend(children);
+            }
+            rows += 1;
+            if rows > PAGE {
+                break;
+            }
+        }
+        Ok(out)
+    }
+    /// The messages of one conversation in every folder, newest first, as
+    /// the reading pane lists them: at most `THREAD_SHOWN`.
+    pub fn thread(&self, account: &str, tag: &str) -> Result<Vec<Value>> {
+        let mut out = vec![];
+        for row in self.rows(key(&["members", account, tag])).take(THREAD_SHOWN) {
+            let (k, _) = row?;
+            let Some(id) = split_key(&k).get(4).map(|t| String::from_utf8_lossy(t).into_owned()) else {
+                continue;
+            };
+            let Some(data) = self.db.get(Self::record_key(account, "Mail", &id))? else {
+                continue;
+            };
+            let msg = self.unpack(&data)?;
+            let mut sender = val(&msg, "/from/emailAddress/name");
+            if sender.is_empty() {
+                sender = val(&msg, "/from/emailAddress/address");
+            }
+            let text: String = val(&msg, "/body/content").chars().take(4000).collect();
+            out.push(json!({"id":id,"folder":msg["folder"],"subject":msg["subject"],"sender":sender,
+                "address":val(&msg, "/from/emailAddress/address"),"date":msg["receivedDateTime"],
+                "read":msg["isRead"] == true,"flagged":msg["flagged"] == true,"text":text}));
+        }
+        Ok(out)
+    }
+    /// Applies one change to every message of a conversation in one folder,
+    /// in one transaction. Returns how many messages it covered.
+    pub fn conversation_action(&self, account: &str, folder: &str, tag: &str, action: &Value) -> Result<usize> {
+        if !matches!(val(action, "/type").as_str(), "mark read" | "mark unread" | "flag" | "unflag" | "move") {
+            return Err("Unknown conversation action".into());
+        }
+        let ids: Vec<String> = self
+            .rows(key(&["conv", account, folder, tag]))
+            .map(|r| r.map(|(k, _)| split_key(&k).get(5).map(|t| String::from_utf8_lossy(t).into_owned())))
+            .filter_map(|r| r.transpose())
+            .collect::<std::result::Result<_, _>>()?;
+        let tx = self.db.transaction();
+        let mut covered = 0;
+        for id in &ids {
+            let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+                continue;
+            };
+            let old = self.unpack(&bytes)?;
+            if old["folder"] != folder {
+                continue;
+            }
+            covered += 1;
+            let mut msg = old.clone();
+            self.apply(&tx, account, id, &mut msg, action)?;
+            if old != msg {
+                self.write_mail(&tx, account, id, Some(&old), &msg)?;
+            }
+        }
+        self.commit(tx)?;
+        Ok(covered)
     }
     fn write_mail(
         &self,
@@ -726,6 +1141,16 @@ impl Store {
         old: Option<&Value>,
         msg: &Value,
     ) -> Result<()> {
+        let assigned;
+        let msg = match self.assign_conversation(tx, account, id, msg)? {
+            Some(conversation) => {
+                let mut m = msg.clone();
+                m["conversation"] = json!(conversation);
+                assigned = m;
+                &assigned
+            }
+            None => msg,
+        };
         if let Some(old) = old {
             for k in self.listing(account, id, old).0 {
                 tx.delete(k)?;
@@ -815,6 +1240,7 @@ impl Store {
                 meta: val(&v, "/date").chars().take(10).collect(),
                 unread: v["read"] != true,
                 preview: val(&v, "/preview"),
+                ..Default::default()
             });
             if out.len() > PAGE {
                 break;
@@ -920,6 +1346,14 @@ impl Store {
     pub fn set_sync_minutes(&self,n:i32)->Result<()>{
         if !matches!(n,0|1|5|15){return Err("Unsupported sync interval".into())}
         self.db.put(key(&["settings","sync-minutes"]),[n as u8])?;
+        Ok(())
+    }
+    /// Show as conversations (on unless turned off, as in Outlook).
+    pub fn conversations_view(&self) -> Result<bool> {
+        Ok(self.db.get(key(&["settings", "conversations"]))?.as_deref() != Some(b"0"))
+    }
+    pub fn set_conversations_view(&self, on: bool) -> Result<()> {
+        self.db.put(key(&["settings", "conversations"]), if on { b"1" } else { b"0" })?;
         Ok(())
     }
     pub fn items(
@@ -1162,6 +1596,41 @@ impl Store {
         }
         self.write_mail(&tx, account, id, None, &msg)?;
         self.commit(tx)
+    }
+    /// Stores many new messages, a transaction per thousand, for large fixtures.
+    #[cfg(test)]
+    pub fn ingest_many(&self, account: &str, messages: Vec<(String, Value)>) -> Result<()> {
+        for chunk in messages.chunks(1000) {
+            let tx = self.db.transaction();
+            for (id, msg) in chunk {
+                let mut msg = msg.clone();
+                msg["id"] = json!(id);
+                self.write_mail(&tx, account, id, None, &msg)?;
+            }
+            self.commit(tx)?;
+        }
+        Ok(())
+    }
+    /// Makes the profile look as Bareed 0.6.1 left it: no conversation index,
+    /// and messages stored without their conversation.
+    #[cfg(test)]
+    pub fn forget_conversation_index(&self) -> Result<()> {
+        for family in ["thread", "conv", "members", "msgid", "topic"] {
+            for row in self.rows(key(&[family])) {
+                self.db.delete(row?.0)?;
+            }
+        }
+        for row in self.rows(key(&["record"])) {
+            let (k, v) = row?;
+            let mut msg = self.unpack(&v)?;
+            if let Some(fields) = msg.as_object_mut() {
+                if fields.remove("conversation").is_some() {
+                    self.db.put(&k, self.pack(&msg))?;
+                }
+            }
+        }
+        self.db.delete(key(&["settings", "conversation-index"]))?;
+        Ok(())
     }
     pub fn rules(&self, account: &str) -> Result<Vec<Value>> {
         self.rows(key(&["record", account, "Rules"]))

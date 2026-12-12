@@ -17,6 +17,10 @@ pub enum Query {
         query: String,
         page: usize,
         label: bool,
+        /// Group the folder into conversations (Show as conversations).
+        conversations: bool,
+        /// The conversation whose messages are listed under it.
+        expanded: String,
     },
     Detail {
         account: String,
@@ -24,6 +28,8 @@ pub enum Query {
         id: String,
         index: usize,
         part: usize,
+        /// The conversation to list with the message; empty for none.
+        thread: String,
     },
     Month {
         account: String,
@@ -118,8 +124,12 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
             id,
             index,
             part,
+            thread,
         } => {
             let mut record = store.record(&account, &kind, &id)?;
+            if kind == "Mail" && !thread.is_empty() {
+                record["thread"] = Value::Array(store.thread(&account, &thread)?);
+            }
             if kind == "Mail" || kind == "drafts" {
                 if let Some(fields) = record.as_object_mut() {
                     // The UI thread gets names and sizes; the files stay in the store.
@@ -162,6 +172,8 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
             query,
             page,
             label,
+            conversations,
+            expanded,
         } => {
             let accounts = store.accounts()?;
             let rows = match kind.as_str() {
@@ -176,6 +188,16 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
                         ..Default::default()
                     })
                     .collect(),
+                // Search, Starred and labels list single messages.
+                "Mail"
+                    if conversations
+                        && query.trim().is_empty()
+                        && folder != "@star"
+                        && !label
+                        && store.conversations_ready()? =>
+                {
+                    store.conversations(&account, &folder, page, &expanded, &cancelled)?
+                }
                 "Mail" => store.mail(
                     &account,
                     &folder,

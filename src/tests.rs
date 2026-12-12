@@ -2167,3 +2167,244 @@ fn reminders_due_together_each_get_a_banner_dismissed_on_its_own() {
     crate::dismiss_banners(&list);
     assert_eq!(list.row_count(), 0);
 }
+
+// ---- Show as conversations ----
+
+/// A downloaded IMAP message as `mime::read` stores it.
+fn imap_mail(folder: &str, subject: &str, at: &str, from: &str, own: &str, in_reply_to: &str, references: &str) -> Value {
+    json!({"folder":folder,"subject":subject,"isRead":false,"categories":[],"from":{"emailAddress":{"name":from,"address":format!("{}@example.test",from.to_lowercase())}},
+        "body":{"content":format!("{subject} from {from}")},"receivedDateTime":at,"internetMessageId":own,"inReplyTo":in_reply_to,"references":references})
+}
+fn grouped(s: &Store, account: &str, folder: &str, expanded: &str) -> Vec<store::Entry> {
+    s.conversations(account, folder, 0, expanded, &|| false).unwrap()
+}
+/// The rows of a grouped list as (subject, count), conversations only.
+fn rows_of(s: &Store, account: &str, folder: &str) -> Vec<(String, usize)> {
+    grouped(s, account, folder, "").into_iter().map(|e| (e.title, e.count)).collect()
+}
+
+#[test]
+fn imap_replies_join_their_conversation_by_message_id_headers_in_any_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(s.conversations_ready().unwrap(), "an empty profile needs no indexing");
+    // The second reply names only its parent, and arrives before it.
+    s.ingest("a", "3", imap_mail("Inbox", "Re: Re: Budget", "2026-12-10T12:00:00Z", "Cy", "<c@x>", "<b@x>", ""), &[]).unwrap();
+    s.ingest("a", "1", imap_mail("Inbox", "Budget", "2026-12-10T09:00:00Z", "Ann", "<A@x>", "", ""), &[]).unwrap();
+    s.ingest("a", "2", imap_mail("Inbox", "Re: Budget", "2026-12-10T10:00:00Z", "Bo", "<b@x>", "<a@x>", "<a@x>"), &[]).unwrap();
+    // Same subject, own thread: headers win over subjects.
+    s.ingest("a", "4", imap_mail("Inbox", "Re: Budget", "2026-12-10T11:00:00Z", "Di", "<d@x>", "<other@x>", "<other@x>"), &[]).unwrap();
+    // A later message in the thread, written before `3` named its parent.
+    s.ingest("a", "5", imap_mail("Inbox", "Re: Budget", "2026-12-10T13:00:00Z", "Ann", "<e@x>", "<c@x>", "<a@x> <b@x> <c@x>"), &[]).unwrap();
+    let rows = grouped(&s, "a", "Inbox", "");
+    let summary: Vec<_> = rows.iter().map(|e| (e.id.as_str(), e.count, e.child)).collect();
+    let thread_of = |id: &str| s.record("a", "Mail", id).unwrap()["conversation"].clone();
+    assert_eq!(thread_of("1"), json!("h:a@x"));
+    assert_eq!(thread_of("2"), json!("h:a@x"));
+    assert_eq!(thread_of("5"), json!("h:a@x"));
+    assert_eq!(thread_of("4"), json!("h:other@x"));
+    // `3` arrived with nothing stored to join: it keeps its parent's ID.
+    assert_eq!(thread_of("3"), json!("h:b@x"));
+    assert_eq!(summary, vec![("5", 3, false), ("3", 1, false), ("4", 1, false)]);
+    let top = &rows[0];
+    assert!(top.unread);
+    assert_eq!(top.subtitle, "Ann; Bo", "senders newest first, once each");
+    // Expanded: its messages, newest first, under it.
+    let open = grouped(&s, "a", "Inbox", &top.conversation);
+    let ids: Vec<_> = open.iter().map(|e| (e.id.as_str(), e.child)).collect();
+    assert_eq!(ids, vec![("5", false), ("5", true), ("2", true), ("1", true), ("3", false), ("4", false)]);
+    // The reading pane lists the conversation in every folder, newest first.
+    s.ingest("a", "6", imap_mail("Sent", "Re: Budget", "2026-12-10T14:00:00Z", "Me", "<f@x>", "<e@x>", "<a@x> <e@x>"), &[]).unwrap();
+    let thread: Vec<_> = s.thread("a", &top.conversation).unwrap().iter().map(|m| val(m, "/id")).collect();
+    assert_eq!(thread, ["6", "5", "2", "1"]);
+    assert_eq!(rows_of(&s, "a", "Inbox")[0].1, 3, "a Sent reply is not counted in Inbox");
+    // A message that answers a stored reply finds that reply's conversation.
+    s.ingest("a", "7", imap_mail("Inbox", "Re: Budget", "2026-12-10T15:00:00Z", "Bo", "<g@x>", "<f@x>", ""), &[]).unwrap();
+    assert_eq!(thread_of("7"), json!("h:a@x"));
+}
+
+#[test]
+fn replies_without_headers_join_by_subject_only_within_the_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    assert_eq!(store::topic("RE: Fwd:  Lunch   Plans"), ("lunch plans".to_owned(), true));
+    assert_eq!(store::topic("AW[2]: Lunch plans"), ("lunch plans".to_owned(), true));
+    assert_eq!(store::topic("Re-Lunch: today"), ("re-lunch: today".to_owned(), false));
+    assert_eq!(store::message_ids("<A@x> <b@y>"), ["a@x", "b@y"]);
+    let plain = |id: &str, subject: &str, at: &str| {
+        s.ingest("a", id, imap_mail("Inbox", subject, at, "Ann", "", "", ""), &[]).unwrap();
+        s.record("a", "Mail", id).unwrap()["conversation"].as_str().unwrap().to_owned()
+    };
+    let lunch = plain("1", "Lunch plans", "2026-12-01T09:00:00Z");
+    assert_eq!(plain("2", "Re: lunch PLANS", "2026-12-03T09:00:00Z"), lunch, "a reply two days later joins");
+    // The window runs from the conversation's latest message.
+    assert_eq!(plain("3", "RE: Lunch plans", "2026-12-05T20:00:00Z"), lunch, "within 72 hours of the reply");
+    assert_ne!(plain("4", "Re: Lunch plans", "2026-12-20T09:00:00Z"), lunch, "two weeks later starts anew");
+    assert_ne!(plain("5", "Lunch plans", "2026-12-01T10:00:00Z"), lunch, "a new message with the same subject is not a reply");
+    assert_ne!(plain("6", "Re: Dinner plans", "2026-12-01T10:00:00Z"), lunch);
+    // A reply whose headers name an unknown thread never joins by subject.
+    s.ingest("a", "7", imap_mail("Inbox", "Re: Lunch plans", "2026-12-20T10:00:00Z", "Bo", "<h@x>", "<elsewhere@x>", ""), &[]).unwrap();
+    assert_eq!(s.record("a", "Mail", "7").unwrap()["conversation"], json!("h:elsewhere@x"));
+}
+
+#[test]
+fn outlook_messages_group_by_microsoft_conversation_id() {
+    let (url, log) = graph_fixture(move |method, path, _query, _body, base| {
+        let folder = |id: &str, name: &str| json!({"id":id,"displayName":name,"childFolderCount":0});
+        match (method, path) {
+            ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id"})),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => {
+                graph_error(404, "ErrorFolderNotFound")
+            }
+            ("GET", "/v1.0/me/mailFolders") => (200, json!({"value":[folder("inbox-id", "Inbox")]})),
+            ("GET", p) if p.ends_with("/messages/delta") => {
+                let mail = |id: &str, subject: &str, conversation: &str, hour: u32| {
+                    json!({"id":id,"subject":subject,"isRead":id != "m2","flag":{"flagStatus":"notFlagged"},"conversationId":conversation,
+                    "categories":[],"receivedDateTime":format!("2026-12-10T{hour:02}:00:00Z"),"from":{"emailAddress":{"name":id,"address":"a@example.test"}},
+                    "body":{"contentType":"text","content":"Hello"}})
+                };
+                // Outlook keeps a conversation together even when its subject changes,
+                // and keeps two conversations with one subject apart.
+                let value = vec![
+                    mail("m1", "Quarterly report", "conv-1", 8),
+                    mail("m2", "Updated: quarterly numbers", "conv-1", 10),
+                    mail("m3", "Quarterly report", "conv-2", 9),
+                ];
+                (200, json!({"value":value,"@odata.deltaLink":format!("{base}/v1.0/cursor/inbox")}))
+            }
+            ("GET", p) if p.starts_with("/v1.0/cursor/") => (200, json!({"value":[],"@odata.deltaLink":format!("{base}{p}")})),
+            _ => graph_error(404, "ErrorItemNotFound"),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    jobs::execute(&s, &id, json!({"op":"sync"})).unwrap();
+    let asked = log.lock().unwrap().iter().map(call_of).find(|c| c.1.ends_with("/messages/delta")).unwrap();
+    assert!(asked.2.contains("conversationId"), "the delta asks for conversation IDs: {}", asked.2);
+    let rows = grouped(&s, &id, "inbox-id", "");
+    let shown: Vec<_> = rows.iter().map(|e| (e.title.as_str(), e.count, e.unread)).collect();
+    assert_eq!(shown, vec![("Updated: quarterly numbers", 2, true), ("Quarterly report", 1, false)]);
+    let m1 = s.remote_id(&id, "m1").unwrap().unwrap();
+    assert_eq!(s.record(&id, "Mail", &m1).unwrap()["conversation"], json!("g:conv-1"));
+}
+
+#[test]
+fn conversation_actions_change_its_messages_in_that_folder_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("a", &json!({"id":"a","email":"a@example.test","provider":"fixture","folders":[]})).unwrap();
+    let thread = [("1", "Inbox", "<a@x>", ""), ("2", "Inbox", "<b@x>", "<a@x>"), ("3", "Inbox", "<c@x>", "<a@x>"), ("4", "Sent", "<d@x>", "<a@x>")];
+    for (i, (id, folder, own, parent)) in thread.iter().enumerate() {
+        let at = format!("2026-12-10T0{}:00:00Z", i + 1);
+        s.ingest("a", id, imap_mail(folder, "Trip", &at, "Ann", own, parent, parent), &[]).unwrap();
+    }
+    s.ingest("a", "9", imap_mail("Inbox", "Other", "2026-12-10T08:00:00Z", "Bo", "<z@x>", "", ""), &[]).unwrap();
+    let rows = grouped(&s, "a", "Inbox", "");
+    let trip = rows.iter().find(|e| e.title == "Trip").unwrap().clone();
+    assert_eq!(trip.count, 3);
+    let conversation = |change: Value| {
+        jobs::execute(&s, "a", json!({"op":"conversation","body":{"folder":"Inbox","conversation":trip.conversation,"action":change}})).unwrap()
+    };
+    assert_eq!(conversation(json!({"type":"mark read"}))["messages"], 3);
+    let read = |id: &str| s.record("a", "Mail", id).unwrap()["isRead"] == true;
+    assert!(read("1") && read("2") && read("3"));
+    assert!(!read("4"), "the reply in Sent is another folder's");
+    assert!(!read("9"), "other conversations stay as they were");
+    assert_eq!(s.pending("a").unwrap().len(), 3, "each message's change goes to the server");
+    assert!(!grouped(&s, "a", "Inbox", "").iter().find(|e| e.title == "Trip").unwrap().unread);
+    conversation(json!({"type":"flag"}));
+    assert_eq!(s.mail("a", "@star", "", 0, true, false, &|| false).unwrap().len(), 3);
+    // Delete moves the conversation's messages to Trash, as Outlook does.
+    assert_eq!(conversation(json!({"type":"move","value":"Trash"}))["messages"], 3);
+    assert_eq!(rows_of(&s, "a", "Inbox"), vec![("Other".to_owned(), 1)]);
+    assert_eq!(rows_of(&s, "a", "Trash"), vec![("Trip".to_owned(), 3)]);
+    assert_eq!(rows_of(&s, "a", "Sent"), vec![("Trip".to_owned(), 1)]);
+    assert!(jobs::execute(&s, "a", json!({"op":"conversation","body":{"folder":"Inbox","conversation":trip.conversation,"action":{"type":"categorize","value":"x"}}})).is_err());
+    // Search still lists single messages.
+    assert_eq!(s.mail("a", "Trash", "trip", 0, false, false, &|| false).unwrap().len(), 3);
+}
+
+#[test]
+fn show_as_conversations_is_on_by_default_and_survives_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(s.conversations_view().unwrap());
+    s.set_conversations_view(false).unwrap();
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(!s.conversations_view().unwrap());
+    s.set_conversations_view(true).unwrap();
+    drop(s);
+    assert!(Store::open(tmp.path()).unwrap().conversations_view().unwrap());
+}
+
+#[test]
+fn mail_stored_before_conversations_is_indexed_once_and_keeps_working() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.ingest("a", "1", imap_mail("Inbox", "Hello", "2026-12-10T09:00:00Z", "Ann", "<a@x>", "", ""), &[]).unwrap();
+    s.ingest("a", "2", imap_mail("Inbox", "Re: Hello", "2026-12-10T10:00:00Z", "Bo", "<b@x>", "<a@x>", "<a@x>"), &[]).unwrap();
+    s.forget_conversation_index().unwrap();
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(!s.conversations_ready().unwrap(), "stored mail waits for the index");
+    assert!(grouped(&s, "a", "Inbox", "").is_empty());
+    assert!(s.index_conversations().unwrap());
+    assert!(s.conversations_ready().unwrap());
+    assert!(!s.index_conversations().unwrap(), "only once");
+    assert_eq!(rows_of(&s, "a", "Inbox"), vec![("Re: Hello".to_owned(), 2)]);
+    // A change to an old message moves its index entries with it.
+    s.mail_action("a", "1", json!({"type":"move","value":"Archive"})).unwrap();
+    assert_eq!(rows_of(&s, "a", "Inbox"), vec![("Re: Hello".to_owned(), 1)]);
+    assert_eq!(rows_of(&s, "a", "Archive"), vec![("Hello".to_owned(), 1)]);
+    // A new reply finds the old conversation.
+    s.ingest("a", "3", imap_mail("Inbox", "Re: Hello", "2026-12-10T11:00:00Z", "Cy", "<c@x>", "<b@x>", ""), &[]).unwrap();
+    assert_eq!(rows_of(&s, "a", "Inbox"), vec![("Re: Hello".to_owned(), 2)]);
+}
+
+#[test]
+fn a_fifty_thousand_message_folder_groups_in_bounded_linear_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    // 10,000 conversations of five messages, interleaved in time.
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let messages: Vec<(String, Value)> = (0..50_000)
+        .map(|i| {
+            let (c, n) = (i % 10_000, i / 10_000);
+            let at = (start + chrono::Duration::seconds(i as i64 * 60)).to_rfc3339();
+            let own = format!("<c{c}-{n}@x>");
+            let root = format!("<c{c}-0@x>");
+            let parent = if n == 0 { String::new() } else { root };
+            (format!("{i:06}"), imap_mail("Inbox", &format!("T{c}"), &at, "Ann", &own, &parent, &parent))
+        })
+        .collect();
+    let t = Instant::now();
+    s.ingest_many("a", messages).unwrap();
+    let stored = t.elapsed();
+    let time = |page: usize| {
+        (0..3)
+            .map(|_| {
+                let t = Instant::now();
+                let rows = s.conversations("a", "Inbox", page, "", &|| false).unwrap();
+                assert_eq!(rows.len(), store::PAGE + usize::from(page < 199), "page {page}");
+                assert!(rows.iter().all(|r| r.count == 5));
+                t.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    use std::time::Duration;
+    // Pages 49 and 198 start 2,450 and 9,900 conversations in; the last one
+    // also walks the rest of the folder to find there is no next page.
+    let (first, quarter, deep, last) = (time(0), time(49), time(198), time(199));
+    println!("50,000 messages stored in {stored:?}; grouped pages: first {first:?}, 49th {quarter:?}, 198th {deep:?}, last {last:?}");
+    assert!(first < Duration::from_millis(250), "the first page stays quick: {first:?}");
+    assert!(last < Duration::from_secs(5), "the whole folder groups in bounded time: {last:?}");
+    // Linear in the page's depth: four times deeper costs about four times as
+    // much, far from the sixteen a quadratic grouping would.
+    assert!(deep < quarter * 9 + Duration::from_millis(20), "49th {quarter:?}, 198th {deep:?}");
+    // Expanding a conversation reads only that conversation.
+    let tag = s.conversations("a", "Inbox", 0, "", &|| false).unwrap()[0].conversation.clone();
+    assert_eq!(s.conversations("a", "Inbox", 0, &tag, &|| false).unwrap().len(), store::PAGE + 1 + 5);
+}

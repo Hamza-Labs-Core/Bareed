@@ -1,7 +1,7 @@
 use crate::{
     calendar::{self, Month},
     store::{val, Account, Entry, PAGE},
-    Agenda, Attachment, CalBar, CalDay, CalSource, Desktop, Field, Nav, Result, Row,
+    Agenda, Attachment, CalBar, CalDay, CalSource, Desktop, Field, Nav, Result, Row, ThreadItem,
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use serde_json::{json, Value};
@@ -147,6 +147,22 @@ pub struct Workspace {
     pub attaching: usize,
     /// Messages already sent to Microsoft to confirm a meeting request.
     pub invitation_checks: std::collections::HashSet<String>,
+    /// Show as conversations: mail folders list one row per conversation.
+    pub conversations: bool,
+    /// The conversation whose messages the list shows under it.
+    expanded: String,
+    /// The list row picked: its message id and whether it is a message
+    /// under an expanded conversation.
+    row_id: String,
+    row_child: bool,
+    /// The conversation the reading pane shows, newest first, and which of
+    /// its messages are open. `focus` is the one shown in full, which the
+    /// reply actions answer; empty means the picked row's message.
+    thread: Vec<Value>,
+    thread_tag: String,
+    thread_open: std::collections::HashSet<String>,
+    focus: String,
+    focus_open: bool,
 }
 impl Workspace {
     pub fn new(reader: crate::reader::Reader, accounts: Vec<Account>) -> Result<Self> {
@@ -185,6 +201,15 @@ impl Workspace {
             writes_pending: 0,
             written_drafts: Default::default(),
             invitation_checks: Default::default(),
+            conversations: true,
+            expanded: String::new(),
+            row_id: String::new(),
+            row_child: false,
+            thread: vec![],
+            thread_tag: String::new(),
+            thread_open: Default::default(),
+            focus: String::new(),
+            focus_open: true,
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
@@ -230,6 +255,10 @@ impl Workspace {
         self.entries.clear();
         self.selected = Value::Null;
         self.selected_id.clear();
+        self.expanded.clear();
+        self.row_id.clear();
+        self.row_child = false;
+        self.clear_thread(ui);
         ui.set_rows(model(vec![]));
         ui.set_body("".into());
         ui.set_rich(false);
@@ -355,6 +384,8 @@ impl Workspace {
             query: query.to_string(),
             page: self.page,
             label: folder.is_some_and(|f| f.2 == "label"),
+            conversations: self.conversations && mail,
+            expanded: self.expanded.clone(),
         };
         self.reader.request(job);
         Ok(())
@@ -544,9 +575,22 @@ impl Workspace {
         if self.set_accounts(accounts, ui) {
             return self.navigate(&self.section.clone(), ui);
         }
-        ui.set_has_next(entries.len() > PAGE);
+        // A page holds PAGE rows, not counting messages listed under their
+        // conversation; one more tells there is a next page.
+        let mut tops = 0;
+        let end = entries
+            .iter()
+            .position(|e| {
+                tops += usize::from(!e.child);
+                tops > PAGE
+            })
+            .unwrap_or(entries.len());
+        ui.set_has_next(end < entries.len());
         ui.set_has_prev(self.page > 0);
-        entries.truncate(PAGE);
+        entries.truncate(end);
+        if !entries.iter().any(|e| !e.child && e.conversation == self.expanded) {
+            self.expanded.clear();
+        }
         ui.set_rows(model(
             entries
                 .iter()
@@ -556,6 +600,9 @@ impl Workspace {
                     meta: e.meta.clone().into(),
                     unread: e.unread,
                     preview: e.preview.clone().into(),
+                    count: e.count.min(i32::MAX as usize) as i32,
+                    child: e.child,
+                    expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
                 })
                 .collect(),
         ));
@@ -563,22 +610,63 @@ impl Workspace {
         let idx = self
             .entries
             .iter()
-            .position(|e| e.id == self.selected_id)
+            .position(|e| e.id == self.row_id && e.child == self.row_child)
+            .or_else(|| self.entries.iter().position(|e| e.id == self.row_id))
             .unwrap_or(0);
-        self.pick(idx, ui)
+        self.open_row(idx, ui)
     }
+    /// A click on a list row. A conversation's row also shows or hides its
+    /// messages under it; picking one of those shows that message.
     pub fn pick(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        let Some(row) = self.entries.get(i).cloned() else {
+            return self.open_row(i, ui);
+        };
+        let again = self.row_id == row.id && self.row_child == row.child;
+        self.focus.clear();
+        self.focus_open = true;
+        if !again {
+            self.thread_open.clear();
+        }
+        self.row_id = row.id.clone();
+        self.row_child = row.child;
+        if self.section == "Mail" && !row.child && row.count > 1 {
+            if self.expanded == row.conversation && again {
+                self.expanded.clear();
+            } else {
+                self.expanded = row.conversation.clone();
+            }
+            // The list reads again with the messages under the row, then opens it.
+            ui.set_picked(i as i32);
+            return self.refresh(ui);
+        }
+        self.open_row(i, ui)
+    }
+    /// Reads row `i` into the reading pane, with its conversation for mail.
+    fn open_row(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         if let Some(row) = self.entries.get(i) {
             if self.section != "Accounts" {
-                if row.id != self.selected_id {
+                self.row_id = row.id.clone();
+                self.row_child = row.child;
+                let thread = if self.section == "Mail" && !row.conversation.is_empty() {
+                    row.conversation.clone()
+                } else {
+                    String::new()
+                };
+                let id = if !thread.is_empty() && thread == self.thread_tag && !self.focus.is_empty() {
+                    self.focus.clone()
+                } else {
+                    row.id.clone()
+                };
+                if id != self.selected_id {
                     self.text_part = 0;
                 }
                 self.reader.request(crate::reader::Query::Detail {
                     account: self.current().id.clone(),
                     kind: self.kind().into(),
-                    id: row.id.clone(),
+                    id,
                     index: i,
                     part: self.text_part,
+                    thread,
                 });
                 ui.set_picked(i as i32);
                 ui.set_tools(strings(&[]));
@@ -596,17 +684,35 @@ impl Workspace {
         ui.set_attachments(model(vec![]));
         ui.set_attachment_note("".into());
         ui.set_attachment_download(false);
+        // Mail shows its conversation again below; anything else shows none.
+        ui.set_thread_before(model(vec![]));
+        ui.set_thread_after(model(vec![]));
+        ui.set_thread_focus(-1);
+        ui.set_focus_open(true);
         let mut title = String::new();
         let mut sender = String::new();
         let mut info = String::new();
         let mut body = String::new();
         let mut rich: Option<String> = None;
         let mut styled: Option<slint::StyledText> = None;
-        if let Some(row) = self.entries.get(i) {
+        if let Some(row) = self.entries.get(i).cloned() {
             self.selected_id = row.id.clone();
             ui.set_picked(i as i32);
             title = row.title.clone();
             sender = row.subtitle.clone();
+            if self.kind() == "Mail" && v.is_object() {
+                // The message shown may be another of the row's conversation.
+                let shown = val(&v, "/id");
+                if !shown.is_empty() {
+                    self.selected_id = shown;
+                }
+                title = val(&v, "/subject");
+                sender = val(&v, "/from/emailAddress/name");
+                if sender.is_empty() {
+                    sender = val(&v, "/from/emailAddress/address");
+                }
+                self.show_thread(&row.conversation, &v, ui);
+            }
             if self.section == "Accounts" {
                 self.picked_account = row.id.clone();
                 sender = provider_label(&row.subtitle).into();
@@ -813,8 +919,8 @@ impl Workspace {
                 } else {
                     self.text_part.saturating_sub(1)
                 };
-                if let Some(i) = self.entries.iter().position(|e| e.id == id) {
-                    self.pick(i, ui)?;
+                if let Some(i) = self.picked_row() {
+                    self.open_row(i, ui)?;
                 }
             }
             "Previous month" | "Next month" | "Today" => {
@@ -893,6 +999,17 @@ impl Workspace {
                 self.refresh(ui)?;
             }
             "Archive" | "Trash" | "Toggle read" | "Toggle star" => {
+                if let Some(row) = self.conversation_row() {
+                    // A conversation's row: the change covers its messages in this folder.
+                    let change = match action {
+                        "Toggle read" => json!({"type":if row.unread{"mark read"}else{"mark unread"}}),
+                        "Toggle star" => json!({"type":if v["flagged"]==true{"unflag"}else{"flag"}}),
+                        _ => {
+                            json!({"type":"move","value":self.role(if action=="Trash"{"trash"}else{"archive"}).ok_or("This mailbox has no matching destination folder")?})
+                        }
+                    };
+                    return Ok(Some(self.conversation_job(&row, change)));
+                }
                 let change = match action {
                     "Toggle read" => {
                         json!({"type":if v["isRead"]==true{"mark unread"}else{"mark read"}})
@@ -1251,6 +1368,9 @@ impl Workspace {
                     .0
                     .clone();
                 if form == "Move" {
+                    if let Some(row) = self.conversation_row() {
+                        return Ok(Some(self.conversation_job(&row, json!({"type":"move","value":target}))));
+                    }
                     return Ok(Some(
                         json!({"op":"mail","id":id,"body":{"type":"move","value":target}}),
                     ));
@@ -1603,6 +1723,114 @@ impl Workspace {
             .filter_map(|n| n.as_str().map(str::to_owned))
             .collect();
         ui.set_attachment_note(skipped.join(" ").into());
+    }
+    /// View: Show as conversations on or off; the folder lists again from
+    /// its first page.
+    pub fn show_conversations(&mut self, on: bool, ui: &Desktop) -> Result<()> {
+        self.conversations = on;
+        self.expanded.clear();
+        self.page = 0;
+        if self.section == "Mail" {
+            self.refresh(ui)?;
+        }
+        Ok(())
+    }
+    /// The list row picked, by its message and kind.
+    fn picked_row(&self) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|e| e.id == self.row_id && e.child == self.row_child)
+    }
+    /// The picked row when it stands for a conversation of several messages.
+    fn conversation_row(&self) -> Option<Entry> {
+        let row = self.entries.get(self.picked_row()?)?;
+        (self.section == "Mail" && !row.child && row.count > 1).then(|| row.clone())
+    }
+    fn conversation_job(&self, row: &Entry, change: Value) -> Value {
+        json!({"op":"conversation","body":{"folder":self.folder,"conversation":row.conversation,"action":change}})
+    }
+    fn clear_thread(&mut self, ui: &Desktop) {
+        self.thread.clear();
+        self.thread_tag.clear();
+        self.thread_open.clear();
+        self.focus.clear();
+        self.focus_open = true;
+        ui.set_thread_before(model(vec![]));
+        ui.set_thread_after(model(vec![]));
+        ui.set_thread_focus(-1);
+        ui.set_focus_open(true);
+    }
+    /// Lists the conversation of the message shown, newest first, around it.
+    fn show_thread(&mut self, tag: &str, shown: &Value, ui: &Desktop) {
+        let items = shown["thread"].as_array().cloned().unwrap_or_default();
+        if tag != self.thread_tag {
+            self.thread_open.clear();
+            self.focus_open = true;
+        }
+        self.thread_tag = tag.to_owned();
+        let id = val(shown, "/id");
+        let at = items.iter().position(|m| val(m, "/id") == id);
+        let (Some(at), true) = (at, items.len() > 1) else {
+            self.thread = items;
+            ui.set_thread_before(model(vec![]));
+            ui.set_thread_after(model(vec![]));
+            ui.set_thread_focus(-1);
+            ui.set_focus_open(true);
+            return;
+        };
+        let folders = &self.current().folders;
+        let card = |m: &Value| {
+            let date = chrono::DateTime::parse_from_rfc3339(&val(m, "/date"))
+                .map(|d| d.with_timezone(&chrono::Local).format("%b %d, %H:%M").to_string())
+                .unwrap_or_default();
+            let folder = val(m, "/folder");
+            let place = folders.iter().find(|f| f.0 == folder).map(|f| f.1.clone()).unwrap_or_default();
+            let info = if place.is_empty() { date } else { format!("{date} · {place}") };
+            let text = val(m, "/text");
+            ThreadItem {
+                sender: val(m, "/sender").into(),
+                info: info.into(),
+                preview: text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect::<String>().into(),
+                text: text.into(),
+                open: self.thread_open.contains(&val(m, "/id")),
+                unread: m["read"] != true,
+            }
+        };
+        let before: Vec<ThreadItem> = items[..at].iter().map(card).collect();
+        let after: Vec<ThreadItem> = items[at + 1..].iter().map(card).collect();
+        ui.set_thread_before(model(before));
+        ui.set_thread_after(model(after));
+        ui.set_thread_focus(at as i32);
+        ui.set_focus_open(self.focus_open);
+        self.thread = items;
+    }
+    /// A click on message `j` of the conversation in the reading pane: the
+    /// message shown in full folds or unfolds; another one opens, the first
+    /// click shows it in full and makes it the one replies answer.
+    pub fn thread_pick(&mut self, j: usize, ui: &Desktop) -> Result<()> {
+        let Some(id) = self.thread.get(j).map(|m| val(m, "/id")) else {
+            return Ok(());
+        };
+        if id == self.selected_id {
+            self.focus_open = !self.focus_open;
+            ui.set_focus_open(self.focus_open);
+            return Ok(());
+        }
+        if self.thread_open.contains(&id) {
+            self.thread_open.remove(&id);
+            let shown = self.selected.clone();
+            self.show_thread(&self.thread_tag.clone(), &json!({"id":shown["id"],"thread":self.thread}), ui);
+            return Ok(());
+        }
+        // The message shown before stays open above or below.
+        self.thread_open.insert(self.selected_id.clone());
+        self.thread_open.insert(id.clone());
+        self.focus = id;
+        self.focus_open = true;
+        match self.picked_row() {
+            Some(i) => self.open_row(i, ui),
+            None => Ok(()),
+        }
     }
     pub fn selected_id(&self) -> String {
         self.selected_id.clone()
