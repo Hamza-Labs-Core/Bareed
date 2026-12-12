@@ -1,11 +1,12 @@
 """Run after cargo build --release (and package.sh on Unix)."""
+
 import argparse
-from pathlib import Path
 import os
 import shutil
 import subprocess
 import tarfile
 import tomllib
+from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 os.chdir(root)
@@ -21,8 +22,15 @@ windows = args.target == "windows-x64"
 if windows:
     (folder / "bareed").mkdir(parents=True, exist_ok=True)
     shutil.copy2("target/release/bareed-desktop.exe", folder / "Bareed.exe")
-    for name in ["README.md", "Setup mail providers.cmd", "desktop_transport.py",
-                 "requirements.txt", "bareed/graph.py", "bareed/imap_mail.py", "bareed/formatting.py"]:
+    for name in [
+        "README.md",
+        "Setup mail providers.cmd",
+        "desktop_transport.py",
+        "requirements.txt",
+        "bareed/graph.py",
+        "bareed/imap_mail.py",
+        "bareed/formatting.py",
+    ]:
         shutil.copy2(name, folder / name)
     (folder / ".bareed-version").write_text(version)
 if args.target == "macos-arm64":
@@ -30,9 +38,17 @@ if args.target == "macos-arm64":
 payload = dist / f"{args.target}.tgz"
 with tarfile.open(payload, "w:gz") as tar:
     if windows:
-        for name in ["Bareed.exe", ".bareed-version", "README.md", "Setup mail providers.cmd",
-                     "desktop_transport.py", "requirements.txt", "bareed/graph.py",
-                     "bareed/imap_mail.py", "bareed/formatting.py"]:
+        for name in [
+            "Bareed.exe",
+            ".bareed-version",
+            "README.md",
+            "Setup mail providers.cmd",
+            "desktop_transport.py",
+            "requirements.txt",
+            "bareed/graph.py",
+            "bareed/imap_mail.py",
+            "bareed/formatting.py",
+        ]:
             tar.add(folder / name, "app/" + name)
     else:
         tar.add(folder, "app")
@@ -54,8 +70,15 @@ if not windows:
         shutil.copy2(out, mac / "BareedSetup")
         resources = app / "Contents/Resources"
         resources.mkdir(exist_ok=True)
-        shutil.copy2(folder / "Contents/Resources/Bareed.icns", resources / "Bareed.icns")
-        info = Path("packaging/Info.plist").read_text().replace("dev.hamzalabs.bareed", "dev.hamzalabs.bareed.setup").replace("<string>Bareed</string>", "<string>BareedSetup</string>")
+        shutil.copy2(
+            folder / "Contents/Resources/Bareed.icns", resources / "Bareed.icns"
+        )
+        info = (
+            Path("packaging/Info.plist")
+            .read_text()
+            .replace("dev.hamzalabs.bareed", "dev.hamzalabs.bareed.setup")
+            .replace("<string>Bareed</string>", "<string>BareedSetup</string>")
+        )
         (app / "Contents/Info.plist").write_text(info)
         subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
         subprocess.run(["codesign", "--verify", app], check=True)
@@ -66,4 +89,3 @@ if not windows:
 if args.test:
     subprocess.run(["cargo", "test", *flags], env=env, check=True)
 print(out)
-

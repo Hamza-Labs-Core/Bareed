@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check public assets
         run: |
+          python3 packaging/verify_feed.py
           test -s website/index.html
           for image in inbox inbox-light rules search accounts appearance reading; do
             test -s "website/$image.png"
