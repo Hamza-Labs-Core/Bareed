@@ -134,6 +134,7 @@ impl Workspace {
         self.selected_id.clear();
         ui.set_rows(model(vec![]));
         ui.set_body("".into());
+        ui.set_rich(false);
         ui.set_subject("".into());
         ui.set_sender("".into());
         ui.set_info("".into());
@@ -460,6 +461,7 @@ impl Workspace {
         let mut sender = String::new();
         let mut info = String::new();
         let mut body = String::new();
+        let mut rich: Option<String> = None;
         if let Some(row) = self.entries.get(i) {
             self.selected_id = row.id.clone();
             ui.set_picked(i as i32);
@@ -485,6 +487,10 @@ impl Workspace {
                                 .unwrap_or_default()
                         );
                         body = val(&v, "/body/content");
+                        let formatted = val(&v, "/richBody");
+                        if !formatted.is_empty() {
+                            rich = Some(formatted);
+                        }
                     }
                     "drafts" => {
                         info = format!("To {}", val(&v, "/to"));
@@ -518,8 +524,9 @@ impl Workspace {
                     }
                     _ => {}
                 }
-                ui.set_text_previous(v["textPart"].as_u64().unwrap_or(0) > 0);
-                ui.set_text_next(v["moreText"] == true);
+                // Formatted mail is shown whole; only plain text is paged.
+                ui.set_text_previous(rich.is_none() && v["textPart"].as_u64().unwrap_or(0) > 0);
+                ui.set_text_next(rich.is_none() && v["moreText"] == true);
                 self.selected = v;
             }
         } else if self.needs_mailbox() && !self.connected() {
@@ -540,6 +547,14 @@ impl Workspace {
         ui.set_sender(sender.into());
         ui.set_info(info.into());
         ui.set_body(body.into());
+        // A message whose HTML StyledText cannot hold still reads as plain text.
+        match rich.and_then(|md| slint::StyledText::from_markdown(&md).ok()) {
+            Some(text) => {
+                ui.set_rich_body(text);
+                ui.set_rich(true);
+            }
+            None => ui.set_rich(false),
+        }
         let has = !self.selected_id.is_empty() || (self.section == "Accounts" && !self.picked_account.is_empty());
         if self.needs_mailbox() && !self.connected() {
             ui.set_tools(strings(&[]));

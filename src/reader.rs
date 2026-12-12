@@ -124,7 +124,15 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
                 if let Some(fields) = record.as_object_mut() {
                     let loaded = fields.remove("attachments").is_some_and(|v| v.is_array());
                     fields.insert("attachmentsCached".into(), Value::Bool(loaded));
-                    fields.remove("html");
+                    // Formatting is worked out here, off the UI thread. A very long
+                    // message stays plain text, read a page at a time.
+                    let html = fields.remove("html");
+                    if let Some(html) = html.as_ref().and_then(Value::as_str).filter(|h| part == 0 && !h.trim().is_empty()) {
+                        let rich = crate::rich::markdown(html);
+                        if !rich.is_empty() && rich.len() <= crate::rich::MAX_LEN {
+                            fields.insert("richBody".into(), Value::String(rich));
+                        }
+                    }
                 }
                 let path = if kind == "Mail" {
                     "/body/content"

@@ -4,6 +4,7 @@ mod install_paths;
 mod jobs;
 mod provider;
 mod reader;
+mod rich;
 mod rules;
 mod store;
 #[cfg(test)]
@@ -387,6 +388,16 @@ fn start() -> Result<()> {
                 f.value = v;
             }
         })
+    });
+    ui.on_open_link(|url| {
+        let url = url.to_string();
+        let lower = url.to_ascii_lowercase();
+        if ["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
+            // Starting a browser can take a moment; never on the UI thread.
+            std::thread::spawn(move || {
+                let _ = provider::net::open_browser(&url);
+            });
+        }
     });
     ui.on_cmd({
         let weak = ui.as_weak();

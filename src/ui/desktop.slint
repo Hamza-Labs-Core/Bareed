@@ -69,6 +69,7 @@ export component Desktop inherits Window {
     in property <int> picked: -1;
     in property <bool> has-prev; in property <bool> has-next;
     in property <string> subject; in property <string> sender; in property <string> info; in property <string> body;
+    in property <styled-text> rich-body; in property <bool> rich; callback open-link(string);
     in property <bool> text-next; in property <bool> text-previous;
     in property <[string]> tools;
     in property <string> status;
@@ -297,7 +298,9 @@ export component Desktop inherits Window {
                             Label{text:root.sender;font-weight:600;font-size:14px;}
                             Label{text:root.info;font-size:12px;color:Colors.muted;wrap:word-wrap;}
                             Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;}
-                            Text{text:root.body;color:Colors.body;font-size:14px;wrap:word-wrap;}
+                            if !root.rich: Text{text:root.body;color:Colors.body;font-size:14px;wrap:word-wrap;}
+                            if root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:Colors.accent;default-font-size:14px;selectable:true;
+                                accessible-role:text;accessible-label:root.body;link-clicked(url)=>{root.open-link(url);}}
                             if root.needs-mailbox && !root.has-account: HorizontalLayout { alignment:start; spacing:8px;
                                 Action { text:"Add account"; primary:true; height:36px; trigger=>{root.cmd("Add account");} }
                             }

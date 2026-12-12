@@ -209,7 +209,9 @@ fn graph_delta_pages_and_expired_cursor_restarts_the_folder() {
             p if p.starts_with("/v1.0/expired") => (410, json!({"error":{"code":"SyncStateNotFound"}}).to_string()),
             p if p.contains("/messages/delta") => (
                 200,
-                json!({"value":[{"id":"new-message","flag":{"flagStatus":"flagged"}}],"@odata.nextLink":format!("{base}/v1.0/page2")}).to_string(),
+                json!({"value":[{"id":"new-message","flag":{"flagStatus":"flagged"},
+                    "body":{"contentType":"html","content":"<p>Hello <b>Sam</b></p><script>steal()</script><img src=\"https://t.test/p.gif\"><p onclick=\"x()\">Bye</p>"}}],
+                    "@odata.nextLink":format!("{base}/v1.0/page2")}).to_string(),
             ),
             p if p.starts_with("/v1.0/page2") => (200, json!({"value":[{"id":"gone","@removed":{}}],"@odata.deltaLink":format!("{base}/v1.0/new")}).to_string()),
             _ => (404, "{}".into()),
@@ -224,6 +226,11 @@ fn graph_delta_pages_and_expired_cursor_restarts_the_folder() {
     assert!(requests[1].path.contains("/me/mailFolders/inbox/messages/delta?%24select="));
     assert!(requests[1].headers.contains("Bearer live"));
     assert!(requests[1].headers.contains("ImmutableId"));
+    // Mail bodies come as HTML: a sanitized copy for reading, plain text for everything else.
+    assert!(requests[1].headers.contains(r#"outlook.body-content-type="html""#));
+    let message = &events[2]["message"];
+    assert_eq!(message["html"], "<p>Hello <b>Sam</b></p><p>Bye</p>");
+    assert_eq!(message["body"], json!({"contentType":"text","content":"Hello Sam\n\nBye"}));
     assert_eq!(events[0], json!({"begin":"inbox"}));
     assert_eq!(events[1], json!({"begin":"inbox"}), "the folder restarts after 410");
     assert_eq!(events[2]["message"]["flagged"], true);

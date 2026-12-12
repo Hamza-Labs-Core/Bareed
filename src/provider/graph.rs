@@ -31,10 +31,13 @@ pub fn status_of(e: &(dyn std::error::Error + 'static)) -> Option<u16> {
     e.downcast_ref::<Status>().map(|s| s.0)
 }
 
+#[derive(Clone)]
 pub struct Graph {
     agent: ureq::Agent,
     base: String,
     token: String,
+    /// The body format Graph returns: "text", or "html" for mail sync.
+    body: &'static str,
 }
 type Response = ureq::http::Response<ureq::Body>;
 impl Graph {
@@ -43,7 +46,12 @@ impl Graph {
             agent: net::http(60, env.https_only),
             base: env.graph.clone(),
             token: token.to_owned(),
+            body: "text",
         }
+    }
+    /// The same connection, asking for message bodies as HTML.
+    pub fn html(&self) -> Self {
+        Self { body: "html", ..self.clone() }
     }
     fn url(&self, path: &str) -> Result<String> {
         let url = if path.starts_with('/') {
@@ -66,10 +74,10 @@ impl Graph {
     ) -> Result<std::result::Result<Response, ureq::Error>> {
         let url = self.url(path)?;
         let auth = format!("Bearer {}", self.token);
-        let prefer = r#"IdType="ImmutableId", outlook.body-content-type="text""#;
+        let prefer = format!(r#"IdType="ImmutableId", outlook.body-content-type="{}""#, self.body);
         macro_rules! go {
             ($b:expr) => {{
-                let mut b = $b.header("Authorization", &auth).header("Prefer", prefer);
+                let mut b = $b.header("Authorization", &auth).header("Prefer", &prefer);
                 for (k, v) in query {
                     b = b.query(*k, *v);
                 }
@@ -328,7 +336,12 @@ impl Graph {
 }
 /// Streams each folder's delta to the desktop process. An expired delta
 /// cursor restarts that folder in full so deletions are never missed.
+///
+/// Bodies arrive as HTML. Bareed keeps a sanitized copy in `html` for the
+/// reading pane and plain text in `body` for search, previews and replies,
+/// the same shape IMAP mail has.
 pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Result<()> {
+    let g = &g.html();
     for folder in folders {
         let fid = val(folder, "/id");
         let entry = format!("/me/mailFolders/{}/messages/delta", quote(&fid));
@@ -354,6 +367,7 @@ pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Resul
                 }
                 m["remote"] = m["id"].clone();
                 m["folder"] = json!(fid);
+                html_body(&mut m);
                 if m.get("flag").is_some() {
                     m["flagged"] = json!(m["flag"]["flagStatus"] == "flagged");
                 }
@@ -377,4 +391,14 @@ pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Resul
         }
     }
     Ok(())
+}
+
+/// Moves an HTML message body into `html`, sanitized, and leaves plain text in `body`.
+fn html_body(m: &mut Value) {
+    if !val(m, "/body/contentType").eq_ignore_ascii_case("html") {
+        return;
+    }
+    let html = mime::safe_html(&val(m, "/body/content"));
+    m["body"] = json!({"contentType":"text","content":crate::rich::plain(&html)});
+    m["html"] = json!(html);
 }

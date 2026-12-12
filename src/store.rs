@@ -142,7 +142,32 @@ impl Store {
         // A token cache that can't be read only means that account signs in again.
         #[cfg(windows)]
         let _ = store.adopt_msal_tokens();
+        store.resync_outlook_for_html()?;
         Ok(store)
+    }
+    /// Bareed 0.5.2 and earlier synced Outlook mail as plain text. Forget each
+    /// Outlook account's sync checkpoints once, so the next sync fetches every
+    /// message again, with its formatting.
+    fn resync_outlook_for_html(&self) -> Result<()> {
+        let done = key(&["settings", "outlook-html-bodies"]);
+        if self.db.get(&done)?.is_some() {
+            return Ok(());
+        }
+        for row in self.rows(key(&["account"])) {
+            let config = self.unpack(&row?.1)?;
+            if config["provider"] != "outlook" {
+                continue;
+            }
+            let cursors: Vec<Box<[u8]>> = self
+                .rows(key(&["cursor", &val(&config, "/id")]))
+                .map(|r| r.map(|(k, _)| k))
+                .collect::<std::result::Result<_, _>>()?;
+            for cursor in cursors {
+                self.db.delete(cursor)?;
+            }
+        }
+        self.db.put(done, b"1")?;
+        Ok(())
     }
     /// Bareed 0.4 and earlier kept Microsoft sign-ins in a DPAPI-protected
     /// MSAL cache next to the profile. Carry each Outlook account's refresh
@@ -1158,5 +1183,38 @@ impl Store {
             }
         }
         self.commit(tx)
+    }
+}
+
+#[cfg(test)]
+mod outlook_html_tests {
+    use super::*;
+
+    #[test]
+    fn outlook_accounts_resync_once_for_formatted_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let outlook = store
+            .connect_account(json!({"provider":"outlook","clientId":"5182090e-0573-4349-9975-bb5106527f51",
+                "email":"me@outlook.com","homeId":"u.t","folders":[],"oauth":{"refreshToken":"r"}}))
+            .unwrap();
+        let imap = store
+            .connect_account(json!({"email":"a@b.test","provider":"imap","imapHost":"i.b.test","smtpHost":"s.b.test",
+                "imapPort":993,"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"a","password":"p","folders":[]}))
+            .unwrap();
+        for account in [&outlook, &imap] {
+            store.set_cursor(account, "inbox", &json!("https://cursor")).unwrap();
+        }
+        // A profile from before formatted mail: the migration has not run yet.
+        store.db.delete(key(&["settings", "outlook-html-bodies"])).unwrap();
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.cursors(&outlook).unwrap(), json!({}), "Outlook mail is fetched again");
+        assert_eq!(store.cursors(&imap).unwrap(), json!({"inbox":"https://cursor"}), "IMAP already had formatting");
+        // Only once: later checkpoints survive reopening.
+        store.set_cursor(&outlook, "inbox", &json!("https://next")).unwrap();
+        drop(store);
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(store.cursors(&outlook).unwrap(), json!({"inbox":"https://next"}));
     }
 }

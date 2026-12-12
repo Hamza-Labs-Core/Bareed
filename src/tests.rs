@@ -1275,3 +1275,4 @@ fn outlook_forward_keeps_the_original_body_and_attachments() {
     assert!(log.lock().unwrap().is_empty());
     assert!(s.items(&id, "drafts", "", 0, &|| false).unwrap().is_empty());
 }
+
