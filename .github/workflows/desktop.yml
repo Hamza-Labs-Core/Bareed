@@ -52,8 +52,12 @@ jobs:
           cargo test --release --locked -- --include-ignored
           bash packaging/smoke.sh
       - run: bash packaging/package.sh ${{ matrix.platform }}
+      - run: python packaging/build_setup.py ${{ matrix.platform }} --test
+      - run: bash packaging/test-setup.sh ${{ matrix.platform }}
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.platform }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/BareedSetup-*-${{ matrix.platform }}
           if-no-files-found: error

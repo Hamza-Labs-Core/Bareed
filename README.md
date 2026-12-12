@@ -2,15 +2,21 @@
 
 [Website](https://bareed.mahmoud-s-darwish.workers.dev) | [Desktop releases](https://github.com/Hamza-Labs-Core/Bareed/releases)
 
-Extract the archive for your platform. The sample mailbox works offline. For live providers install Python 3.12 and run the setup script once from the extracted folder.
+## Install and update
 
-| Platform | Open | Provider setup | Profile and key storage |
-| --- | --- | --- | --- |
-| Windows x64 | Bareed.exe | Setup mail providers.cmd | `%LOCALAPPDATA%\Bareed\Desktop` and Windows DPAPI |
-| macOS Apple Silicon | Bareed.app | `sh setup-providers.sh` | `~/Library/Application Support/Bareed/Desktop` and Keychain |
-| Linux x64 | `./Bareed` | `sh setup-providers.sh` | `$XDG_DATA_HOME/Bareed/Desktop` (defaults to `~/.local/share/Bareed/Desktop`) and Secret Service |
+Run Bareed Setup for your platform, choose **Install**, then **Launch Bareed**. On Linux and macOS extract the setup archive first. Windows starts from the Start menu, Linux from the applications menu, and macOS from the Applications folder in your home directory. No administrator access is required. Existing portable users can close the old copy and install using the same OS account. The default mail profile is shared.
 
-The Windows preview is unsigned. The macOS app is ad hoc signed and has no Apple notarization. Linux targets Ubuntu 24.04 with GTK 3, `libxkbcommon-x11-0`, Ayatana AppIndicator and an unlocked Secret Service keyring. For Outlook on Ubuntu install `python3-gi gir1.2-secret-1 python3.12-venv` before running setup. Tray visibility depends on the desktop environment. Keep the extracted provider files with the app. On macOS, run setup before moving the app to Applications.
+| Platform | Application | Profile and key storage |
+| --- | --- | --- |
+| Windows x64 | `%LOCALAPPDATA%\Programs\Bareed\current\Bareed.exe` | `%LOCALAPPDATA%\Bareed\Desktop` and Windows DPAPI |
+| macOS Apple Silicon | `~/Applications/Bareed.app` | `~/Library/Application Support/Bareed/Desktop` and Keychain |
+| Linux x64 | `~/.local/opt/Bareed/current/Bareed` | `$XDG_DATA_HOME/Bareed/Desktop` (defaults to `~/.local/share/Bareed/Desktop`) and Secret Service |
+
+Installed copies check the Bareed website for a signed preview release at startup. Open **Appearance** (bottom left) to check manually. Choose **Install** for the offered version, save your work and close Bareed. Setup waits for installed copies to exit before replacing files. Select **Launch Bareed** when complete. No mail content or credentials are required for update checks. The app verifies the signed version, platform, length and SHA-256 digest before starting the same per-user installer. Failed registration restores the previous application. Setup refuses downgrades and unmanaged destination folders. For unattended installation run the setup binary with `--quiet` while Bareed is closed.
+
+The sample mailbox works offline. Live accounts require Python 3.12. Run `Setup mail providers.cmd` from the Windows installation directory, `sh ~/Applications/Bareed.app/Contents/Resources/setup-providers.sh` on macOS or `sh ~/.local/opt/Bareed/current/setup-providers.sh` on Linux. Run this once when moving from a portable Windows copy and again if provider dependencies change. Setup keeps the installed provider environment outside the application directory.
+
+Windows builds have no Authenticode signature. The macOS app is ad hoc signed and has no Apple notarization. Linux targets Ubuntu 24.04 with GTK 3, `libxkbcommon-x11-0`, Ayatana AppIndicator and an unlocked Secret Service keyring. For Outlook on Ubuntu install `python3-gi gir1.2-secret-1 python3.12-venv` before running setup. Tray visibility depends on the desktop environment.
 
 ## Run from source
 

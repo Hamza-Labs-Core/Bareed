@@ -94,6 +94,14 @@ impl Transport {
         #[cfg(not(test))]
         let repo = provider_directory()?;
         let python = repo.join(PYTHON);
+        #[cfg(windows)]
+        let python = if !python.exists() && repo.join(".bareed-version").is_file() {
+            repo.parent()
+                .ok_or("Missing install directory")?
+                .join("providers/Scripts/python.exe")
+        } else {
+            python
+        };
         #[cfg(unix)]
         let python = if python.exists() {
             python

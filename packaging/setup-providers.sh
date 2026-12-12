@@ -3,6 +3,7 @@ set -eu
 cd "$(dirname "$0")"
 case "$(uname -s)" in
   Darwin) base="$HOME/Library/Application Support"; files="Bareed.app/Contents/Resources"
+    if [ -f "./requirements.txt" ]; then files="."; fi
     if [ ! -f "$files/requirements.txt" ]; then files="/Applications/Bareed.app/Contents/Resources"; fi;;
   Linux) base="${XDG_DATA_HOME:-$HOME/.local/share}"; files=".";;
 esac

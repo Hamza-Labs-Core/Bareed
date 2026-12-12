@@ -1,0 +1,59 @@
+component Button inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary;
+    in property <bool> active: true;
+    callback clicked;
+    height:36px;width:max(77px, caption.preferred-width + 32px);
+    clip:true;border-radius:18px;border-width:1px;
+    border-color:primary ? #a086fa : #303037;
+    background:primary ? @linear-gradient(180deg,#ac90fa,#4c2fe0) : #1c1b20;
+    opacity:!active ? 0.55 : hit.has-hover ? 0.86 : 1;
+    accessible-role:button;accessible-label:label;
+    accessible-action-default=>{if active {root.clicked();}}
+    caption:=Text{text:root.label;color:#ededf0;font-size:13px;font-weight:600;horizontal-alignment:center;vertical-alignment:center;}
+    hit:=TouchArea{enabled:root.active;mouse-cursor:pointer;clicked=>{root.clicked();}}
+}
+export component Setup inherits Window {
+    title:"Bareed Setup";no-frame:true;width:540px;height:380px;
+    background:#0b0b0e;icon:@image-url("../website/logo.png");
+    in property <string> version;
+    in property <string> location;
+    in property <string> message;
+    in property <bool> updating;
+    in property <bool> busy;
+    in property <bool> finished;
+    in property <bool> can-cancel:true;
+    callback go();callback cancel();callback drag();
+    Rectangle{border-width:1px;border-color:#242429;
+        background:@radial-gradient(circle,#16122b 0%, #0b0b0e 85%);
+        Text{x:27px;y:22px;text:"bareed";font-size:16px;font-weight:700;color:#ededf0;}
+        Rectangle{x:88px;y:23px;width:54px;height:20px;border-radius:10px;border-color:#4c4c55;border-width:1px;background:#2e2e35;
+            Text{text:"v"+root.version;color:#ededf0;font-size:11px;horizontal-alignment:center;vertical-alignment:center;}}
+        Text{x:152px;y:25px;text:"For this user";font-size:11px;color:#93939b;}
+        TouchArea{height:58px;pointer-event(e)=>{if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {root.drag();}}}
+        Rectangle{x:482px;y:14px;width:36px;height:36px;
+            Text{text:"\u{00d7}";color:#93939b;font-size:19px;horizontal-alignment:center;vertical-alignment:center;}
+            TouchArea{enabled:root.can-cancel;mouse-cursor:pointer;clicked=>{root.cancel();}}}
+        Rectangle{x:27px;y:65px;width:52px;height:52px;background:#111115;border-radius:12px;border-width:1px;border-color:#26262b;
+            Image{source:@image-url("../website/logo.png");width:29px;height:29px;}}
+        Text{x:95px;y:68px;color:#ededf0;font-size:21px;text:root.finished ? "Bareed is ready" : root.updating ? "Update Bareed Desktop" : "Install Bareed Desktop";}
+        Text{x:95px;y:99px;color:#96969e;font-size:13px;text:"Bareed v"+root.version+" for your account. No administrator prompt.";}
+        Rectangle{x:27px;y:135px;width:486px;height:168px;background:#111115;border-radius:10px;border-width:1px;border-color:#26262b;
+            Text{x:17px;y:17px;color:#9999a3;letter-spacing:1px;font-size:10px;text:"INSTALLATION PATH";}
+            Text{x:438px;y:17px;color:#77777f;font-size:10px;text:"FIXED";}
+            Rectangle{x:17px;y:38px;width:452px;height:34px;border-radius:7px;background:#0b0b0e;border-color:#25252c;border-width:1px;
+                Text{x:13px;width:428px;text:root.location;color:#ededf0;font-size:12px;vertical-alignment:center;overflow:elide;}}
+            Rectangle{x:17px;y:84px;width:452px;height:1px;background:#202025;}
+            Rectangle{x:17px;y:98px;width:24px;height:24px;border-radius:12px;border-color:#42424a;border-width:1px;
+                Text{text:"+";color:#b698fb;font-size:13px;horizontal-alignment:center;vertical-alignment:center;}}
+            Text{x:51px;y:97px;font-size:13px;color:#ededf0;font-weight:600;text:root.busy ? "Bareed Setup" : "Mail and settings stay separate";}
+            Text{x:51px;y:116px;width:419px;height:46px;font-size:12px;wrap:word-wrap;overflow:elide;color:#96969e;
+                text:root.message=="" ? "Your messages, accounts, and preferences remain in your user profile, untouched by installs or updates." : root.message;}
+        }
+        Text{x:28px;y:331px;color:#93939b;font-size:11px;text:"Same installer handles updates";}
+        HorizontalLayout{x:225px;y:321px;width:288px;height:36px;spacing:10px;alignment:end;
+            Button{label:root.finished ? "Close" : "Cancel";active:root.can-cancel;clicked=>{root.cancel();}}
+            Button{primary:true;active:!root.busy;label:root.finished ? "Launch Bareed" : root.busy ? "Installing..." : root.updating ? "Update" : "\u{2192}  Install";clicked=>{root.go();}}
+        }
+    }
+}

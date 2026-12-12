@@ -19,12 +19,14 @@ else
   cp target/release/bareed-desktop "$dir/Bareed"
   cp website/logo.png "$dir/"
 fi
+sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml > "$assets/.bareed-version"
 mkdir -p "$assets/bareed"
 cp bareed/{graph,imap_mail,formatting}.py "$assets/bareed/"
 cp requirements.txt desktop_transport.py "$assets/"
 cp README.md packaging/setup-providers.sh "$dir/"
 chmod +x "$dir/setup-providers.sh"
 if [ "$1" = macos-arm64 ]; then
+  cp packaging/setup-providers.sh "$assets/"
   codesign --force --sign - "$dir/Bareed.app"
   codesign --verify "$dir/Bareed.app"
 fi

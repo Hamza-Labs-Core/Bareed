@@ -66,6 +66,11 @@ export component Desktop inherits Window {
     in-out property <string> search;
     in property <string> form; in property <[Field]> fields; in property <bool> has-body;
     in-out property <string> editor-body; in property <[string]> form-actions;
+    in property <string> release-version;
+    in property <string> update-status;
+    in property <string> available;
+    in property <bool> update-busy;
+    callback update(bool);
     callback cmd(string); callback select-row(int); callback select-folder(int); callback select-account(int);
     callback change-field(int,string); callback submit(string); callback search-now(string);
     callback chrome(string); callback theme(string);
@@ -86,6 +91,7 @@ export component Desktop inherits Window {
                 Image { width: 24px; height: 24px; source: @image-url("../../website/logo.png"); }
                 Label { text: "Bareed"; width: 54px; font-weight: 700; font-size: 16px; }
                 Label { text: root.sync-state; color: Colors.muted; width: 95px; font-size: 11px; }
+                if root.available!="": Action { text:"Update"; primary:true; trigger=>{ root.cmd("Appearance"); } }
                 Rectangle { }
                 search-input := LineEdit { preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
                     placeholder-text: "Search " + root.heading.to-lowercase(); accessible-label: "Search current view";
@@ -190,6 +196,13 @@ export component Desktop inherits Window {
                     Label{text:"Color theme";height:25px;}
                     HorizontalLayout{alignment:start;spacing:6px;
                         for choice in ["System","Light","Dark"]: Action{text:choice=="System"?"Follow system":choice;primary:root.theme-mode==choice;trigger=>{root.theme(choice);}}
+                    }
+                    Rectangle{height:1px;background:Colors.edge;}
+                    Label{text:"Bareed " + root.release-version;font-size:16px;font-weight:600;height:24px;}
+                    Label{text:root.update-status=="" ? "Installed copies check for updates at startup." : root.update-status;wrap:word-wrap;height:44px;}
+                    HorizontalLayout{alignment:start;
+                        Action{text:root.update-busy ? "Please wait..." : root.available=="" ? "Check for updates" : "Install " + root.available;
+                            primary:root.available!="";trigger=>{if (!root.update-busy){root.update(root.available!="");}}}
                     }
                 }
             }

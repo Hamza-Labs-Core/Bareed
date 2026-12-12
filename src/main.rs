@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod install_paths;
 mod jobs;
 mod reader;
 mod rules;
@@ -9,6 +10,7 @@ mod tests;
 mod tray;
 #[cfg(unix)]
 mod unix;
+mod update;
 mod vault;
 mod workspace;
 #[cfg(windows)]
@@ -247,7 +249,13 @@ fn start() -> Result<()> {
         .backend_name("winit".into())
         .renderer_name("software".into())
         .select()?;
+    let guard = install_paths::installed_lock()?;
     let ui = Desktop::new()?;
+    update::bind(
+        &ui,
+        guard.is_some() && env::args_os().len() == 1,
+        root.clone(),
+    );
     let (local, rx) = mpsc::sync_channel::<Work>(16);
     let (provider, provider_rx) = mpsc::sync_channel::<Work>(16);
     let send = WorkQueues { local, provider };
