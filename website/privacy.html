@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy statement — Bareed</title>
+<link rel="icon" href="bareed.ico">
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #151316; color: #a8a1aa; font: 16px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 48px 24px 72px; }
+  header a { display: inline-flex; align-items: center; gap: 10px; color: #f5f3f4; text-decoration: none; font-weight: 600; }
+  h1 { color: #f5f3f4; font-size: 2rem; margin: 40px 0 4px; }
+  h2 { color: #f5f3f4; font-size: 1.15rem; margin: 32px 0 8px; }
+  p, li { margin: 0 0 12px; }
+  ul { padding-left: 22px; }
+  a { color: #b8a4ef; }
+  .date { color: #6f6772; margin-bottom: 24px; }
+  footer { margin-top: 48px; padding-top: 16px; border-top: 1px solid #232026; color: #6f6772; font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<main>
+<header><a href="/"><img src="logo.svg" width="28" height="28" alt="">Bareed</a></header>
+<h1>Privacy statement</h1>
+<p class="date">Effective 12 December 2026</p>
+<p>Bareed is a desktop mail, calendar, contacts and tasks app published by Hamza Labs Core. It runs on your computer. We do not run servers that receive your mail, your contacts, your calendar or your passwords, and Bareed contains no analytics, advertising or tracking.</p>
+
+<h2>What stays on your computer</h2>
+<p>Messages, folders, rules, calendar events, contacts, tasks, account settings, passwords and Microsoft sign-in tokens are stored in your Bareed profile on your computer. Message content and credentials are encrypted, and the key is protected by your operating system: Windows Data Protection, the macOS Keychain or the Linux Secret Service. Removing an account in Bareed deletes its local copy and its stored sign-in. Uninstalling Bareed leaves your profile in place until you delete it.</p>
+
+<h2>Who Bareed connects to</h2>
+<ul>
+<li><strong>Your mail provider.</strong> Bareed connects directly from your computer to the services you add: Microsoft (sign-in at login.microsoftonline.com and Microsoft Graph for Outlook.com and Microsoft 365), IMAP and SMTP servers, or Proton Mail Bridge on your own computer. Those providers handle your data under their own privacy policies.</li>
+<li><strong>Account setup.</strong> When you type an email address that Bareed doesn't recognize, it looks up the server settings published by your email domain (autoconfig.&lt;your domain&gt; and &lt;your domain&gt;/.well-known), which receive your email address, and Mozilla's public ISP database (autoconfig.thunderbird.net), which receives the domain name only.</li>
+<li><strong>Updates.</strong> Installed copies download a signed update file from this website at startup and when you check for updates. This request contains no account information. Like any web request it reveals your IP address and the Bareed version to our host, Cloudflare.</li>
+</ul>
+
+<h2>Microsoft accounts</h2>
+<p>When you connect a Microsoft account, Microsoft asks you to allow Bareed to read and update your mail, calendars, contacts and tasks, to send mail as you, and to stay signed in. Bareed uses that access only to show and manage that data on your computer and to carry out the changes you make, such as sending a message, moving mail or editing an event. The tokens Microsoft issues are stored encrypted on your computer and are never sent to us. You can remove Bareed's access at any time at <a href="https://account.microsoft.com/privacy/app-access">account.microsoft.com</a> or, for work and school accounts, through your organization.</p>
+
+<h2>This website</h2>
+<p>This website sets no cookies and runs no analytics. It is hosted on Cloudflare, which processes standard request information such as IP addresses to deliver and protect the site. The home page loads fonts from Google Fonts. Downloads come from GitHub.</p>
+
+<h2>Children</h2>
+<p>Bareed is not directed at children under 13, and we do not knowingly collect information from anyone.</p>
+
+<h2>Changes and contact</h2>
+<p>If this statement changes, the new version will be posted here with a new effective date. Questions can be raised through <a href="https://github.com/Hamza-Labs-Core/Bareed/issues">Bareed's issue tracker on GitHub</a>.</p>
+
+<footer><a href="/">Home</a> · <a href="/privacy">Privacy statement</a> · <a href="/terms">Terms of service</a> · © 2026 Hamza Labs Core</footer>
+</main>
+</body>
+</html>
