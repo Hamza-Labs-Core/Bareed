@@ -1172,6 +1172,7 @@ impl Store {
         })?;
         self.category_accounts.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
         self.auto_reply_versions.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
+        self.override_versions.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
         self.event_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1264,7 +1265,7 @@ impl Store {
                 } else {
                     false
                 };
-                let renamed = self.rename_synced_item(&tx, account, id, &mut item, migration.as_ref(), true)?;
+                let renamed = self.rename_synced_item(&tx, account, id, &mut item, migration.as_ref(), None)?;
                 if unchanged && !renamed {
                     return Ok(());
                 }
@@ -2947,7 +2948,6 @@ impl Store {
             };
             let v = self.unpack(&bytes)?;
             let mut entry = Self::entry(&v);
-            entry.categories = self.brief_categories(&snapshot, account, &v);
             if tab.is_some_and(|t| t != entry.tab) {
                 continue;
             }
@@ -2955,6 +2955,7 @@ impl Store {
                 skip -= 1;
                 continue;
             }
+            entry.categories = self.brief_categories(&snapshot, account, &v);
             entry.cursor = Some(Cursor(tail));
             out.push(entry);
             if out.len() > PAGE {
@@ -4032,7 +4033,7 @@ impl Store {
 
     fn rename_synced_item(
         &self, tx: &Tx, account: &str, id: &str, item: &mut Value,
-        migration: Option<&CategoryRenameMigration>, calendar: bool,
+        migration: Option<&CategoryRenameMigration>, mail_ctx: Option<&mut WriteBatchCtx>,
     ) -> Result<bool> {
         let Some(m) = migration else { return Ok(false) };
         let mut names = crate::categories::names_of(item);
@@ -4042,17 +4043,16 @@ impl Store {
         let removed = std::mem::replace(old, m.new_name.clone());
         item["categories"] = json!(crate::categories::dedupe_names(names));
         let provider = self.provider_of_tx(tx, account)?;
-        if calendar {
-            if provider == "outlook" {
-                self.queue_calendar(tx, account, id, &val(item, "/calendarId"),
-                    &json!({"type":"rename-category","old":removed,"new":m.new_name}))?;
-            }
-        } else {
+        if let Some(ctx) = mail_ctx {
+            // Preserve the order of any rule actions already queued for this message.
             for (kind, name) in [("uncategorize", &removed), ("categorize", &m.new_name)] {
                 if Self::should_queue_mail_category(&provider, name) {
-                    self.queued(tx, account, id, &json!({"type":kind,"value":name}))?;
+                    ctx.queued.push((account.to_owned(), id.to_owned(), json!({"type":kind,"value":name})));
                 }
             }
+        } else if provider == "outlook" {
+            self.queue_calendar(tx, account, id, &val(item, "/calendarId"),
+                &json!({"type":"rename-category","old":removed,"new":m.new_name}))?;
         }
         Ok(true)
     }
@@ -4350,11 +4350,16 @@ impl Store {
                 // LIFECYCLE protects account removal. Lock the migration before
                 // records in the same order as incoming sync writes.
                 tx.get_for_update(key(&["cat-rename", account]), true)?;
-                let mut affected = 0usize;
+                // Lock all sorted records before taking any shared conversation locks.
+                let mut records = Vec::with_capacity(msg_ids.len());
                 for mid in &msg_ids {
-                    let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", mid), true)? else {
-                        continue;
-                    };
+                    if let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", mid), true)? {
+                        records.push((mid, bytes));
+                    }
+                }
+                let mut affected = 0usize;
+                let mut ctx = WriteBatchCtx::default();
+                for (mid, bytes) in records {
                     let old = self.unpack(&bytes)?;
                     let raw_cats: Vec<String> = old["categories"]
                         .as_array()
@@ -4395,19 +4400,20 @@ impl Store {
                         // merge_remote preserves over-limit names across server refreshes.
                         for r in &removed {
                             if Self::should_queue_mail_category(&provider, r) {
-                                self.queued(&tx, account, mid, &json!({"type":"uncategorize","value":r}))?;
+                                ctx.queued.push((account.to_owned(), mid.clone(), json!({"type":"uncategorize","value":r})));
                             }
                         }
                         // Providers remove all case variants, including an existing exact target.
                         if (!had_new_exact || crate::categories::same_name(&old_name, &new_name))
                             && Self::should_queue_mail_category(&provider, &new_name)
                         {
-                            self.queued(&tx, account, mid, &json!({"type":"categorize","value":new_name}))?;
+                            ctx.queued.push((account.to_owned(), mid.clone(), json!({"type":"categorize","value":new_name})));
                         }
                         affected += 1;
                     }
-                    self.write_mail(&tx, account, mid, Some(&old), &msg)?;
+                    self.write_mail_with(&tx, account, mid, Some(&old), &msg, &mut ctx)?;
                 }
+                self.flush_batch_ctx(&tx, &mut ctx)?;
                 let mut next = next.clone();
                 next.affected_messages += affected;
                 tx.put(key(&["cat-rename", account]), self.pack(&serde_json::to_value(&next)?))?;
@@ -4693,30 +4699,6 @@ impl Store {
             tx.delete(k)?;
             self.commit(tx)
         })
-    }
-    fn queued(&self, tx: &Tx, account: &str, id: &str, action: &Value) -> Result<()> {
-        let seq_key = key(&["sequence", account]);
-        let prev = tx
-            .get_for_update(&seq_key, true)?
-            .map(|b| b.try_into().map(u64::from_be_bytes))
-            .transpose()
-            .map_err(|_| "Invalid queue sequence")?
-            .unwrap_or(0);
-        let seq = prev.checked_add(1).ok_or("Queue sequence overflow")?;
-        tx.put(seq_key, seq.to_be_bytes())?;
-        let dirty = key(&["dirty", account, id]);
-        let count = tx
-            .get_for_update(&dirty, true)?
-            .map(|b| b.try_into().map(u64::from_be_bytes))
-            .transpose()
-            .map_err(|_| "Invalid queue count")?
-            .unwrap_or(0);
-        tx.put(dirty, (count + 1).to_be_bytes())?;
-        tx.put(
-            key(&["pending", account, &format!("{seq:016x}")]),
-            self.pack(&json!({"message":id,"action":action,"sequence":seq})),
-        )?;
-        Ok(())
     }
     fn apply_with(
         &self,
@@ -5540,7 +5522,7 @@ impl Store {
                 self.apply_with(&tx, account, &id, &mut msg, &action, &mut ctx)?;
             }
         }
-        let renamed = self.rename_synced_item(&tx, account, &id, &mut msg, migration.as_ref(), false)?;
+        let renamed = self.rename_synced_item(&tx, account, &id, &mut msg, migration.as_ref(), Some(&mut ctx))?;
         if !renamed && old.as_ref() == Some(&msg) {
             return Ok(());
         }
@@ -5993,9 +5975,7 @@ mod category_concurrency_tests {
         let config = json!({"provider":"outlook","homeId":"test"});
         let a = s.connect_account(config.clone()).unwrap();
         s.ingest(&a, "m", json!({"folder":"Inbox","remote":"r"}), &[]).unwrap();
-        let queue = s.tx();
-        s.queued(&queue, &a, "m", &json!({"type":"read"})).unwrap();
-        s.commit(queue).unwrap();
+        s.mail_action(&a, "m", json!({"type":"mark read"})).unwrap();
         let k = s.pending(&a).unwrap().remove(0).0;
         let tx = s.tx();
         tx.get_for_update(key(&["account",&a]), true).unwrap();
@@ -6014,13 +5994,14 @@ mod category_concurrency_tests {
     }
 
     #[test]
-    fn rename_checks_queue_sequence_before_locking_conversation_counts() {
+    fn rename_locks_conversation_counts_before_checking_queue_sequence() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::open(dir.path()).unwrap();
         s.save_config("a", &json!({"provider":"outlook","id":"a"})).unwrap();
         s.create_category("a", "Old", "preset0", Some("c")).unwrap();
         s.ingest("a", "m", json!({"folder":"Inbox","categories":["Old"]}), &[]).unwrap();
-        let group = s.grouped_as("a", "m").unwrap();
+        let group = s.tag(&s.grouped_as("a", "m").unwrap());
+        assert_eq!(s.conversation_counts("a", "Inbox", &group).unwrap().0, 1);
         s.db.put(key(&["sequence", "a"]), [1]).unwrap();
         let tx = s.tx();
         tx.get_for_update(key(&["convstat", "a", "Inbox", &group]), true).unwrap();
@@ -6031,9 +6012,10 @@ mod category_concurrency_tests {
                 let error = store.rename_category("a", "c", "New", None, None).unwrap_err();
                 send.send(error.to_string()).unwrap();
             });
-            let result = recv.recv_timeout(Duration::from_secs(2));
+            // A malformed sequence must remain unobserved while convstat is held.
+            assert!(matches!(recv.recv_timeout(Duration::from_millis(500)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
             drop(tx);
-            assert_eq!(result.unwrap(), "Invalid queue sequence");
+            assert_eq!(recv.recv().unwrap(), "Invalid queue sequence");
         });
         assert_eq!(s.record("a", "Mail", "m").unwrap()["categories"], json!(["Old"]));
     }

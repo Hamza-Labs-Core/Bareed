@@ -4546,6 +4546,83 @@ fn terminal_graph_categories_release_mail_and_calendar_updates() {
     }
 }
 
+fn active_old_to_new_rename() -> crate::store::CategoryRenameMigration {
+    crate::store::CategoryRenameMigration {
+        old_name: "Old".into(),
+        new_name: "New".into(),
+        master_updated: true,
+        ..case_checkpoint()
+    }
+}
+
+#[test]
+fn sync_replays_rule_before_category_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    s.save_config("a", &json!({"id":"a","provider":"outlook"})).unwrap();
+    s.save_category_rename_migration("a", &active_old_to_new_rename()).unwrap();
+    let rule = json!({
+        "enabled":true,
+        "conditions":[{"field":"subject","op":"equals","value":"Match"}],
+        "actions":[{"type":"categorize","value":"Old"}]
+    });
+    s.merge_remote("a", "r", &json!({"folder":"Inbox","subject":"Match"}), &[rule]).unwrap();
+    let id = s.remote_id("a", "r").unwrap().unwrap();
+    assert_eq!(s.record("a", "Mail", &id).unwrap()["categories"], json!(["New"]));
+    let actions: Vec<_> = s.pending("a").unwrap().into_iter().map(|(_, entry)| {
+        assert_eq!(entry["message"], id);
+        entry["action"].clone()
+    }).collect();
+    assert_eq!(actions, [
+        json!({"type":"categorize","value":"Old"}),
+        json!({"type":"uncategorize","value":"Old"}),
+        json!({"type":"categorize","value":"New"}),
+    ]);
+}
+
+#[test]
+fn rename_batches_reclassify_and_mail_action_share_conversation_without_deadlocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    s.save_config("a", &json!({"id":"a","provider":"outlook"})).unwrap();
+    for i in 0..66 {
+        let sender = if i == 0 { "alice@example.test" } else { "bob@example.test" };
+        let categories = if i < 2 { vec![] } else { vec!["Old"] };
+        s.ingest("a", &format!("m{i:02}"), json!({
+            "folder":"Inbox","conversationId":"shared","categories":categories,
+            "inferenceClassification":"focused","from":{"emailAddress":{"address":sender}}
+        }), &[]).unwrap();
+    }
+    let rows = s.conversations("a", "Inbox", 0, "", &|| false).unwrap();
+    assert_eq!(rows[0].count, 66);
+    let mut migration = active_old_to_new_rename();
+    s.save_category_rename_migration("a", &migration).unwrap();
+    let gate = Barrier::new(3);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            gate.wait();
+            s.apply_rename_batches("a", &mut migration, 2, usize::MAX).unwrap();
+        });
+        scope.spawn(|| {
+            gate.wait();
+            for i in 0..64 {
+                let tab = if i % 2 == 0 { "other" } else { "focused" };
+                assert_eq!(s.reclassify_sender_in_inbox("a", "Inbox", "alice@example.test", tab, true).unwrap(), 1);
+            }
+        });
+        scope.spawn(|| {
+            gate.wait();
+            for i in 0..64 {
+                let op = if i % 2 == 0 { "flag" } else { "unflag" };
+                s.mail_action("a", "m01", json!({"type":op})).unwrap();
+            }
+        });
+    });
+    assert_eq!(migration.affected_messages, 64);
+    assert_eq!(s.deadlocks.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(s.conversation_counts("a", "Inbox", &rows[0].conversation).unwrap().0, 66);
+}
+
 #[test]
 fn over_limit_imap_rename_removes_old_keyword_and_keeps_local_target() {
     use crate::provider::mime::category_flag_checked;
@@ -5009,8 +5086,10 @@ fn imap_focused_inbox_local_classifier_correspondence_and_override_persistence()
     })).unwrap();
     assert_eq!(s.inbox_unread_counts(&acct, "INBOX").unwrap(), (3, 3));
 
-    // Removing the account deletes overrides, correspondents, and tab counters.
+    // Removing the account deletes overrides, their version, correspondents, and tab counters.
+    assert_ne!(s.override_version(&acct), 0);
     s.remove_account(&acct).unwrap();
+    assert_eq!(s.override_version(&acct), 0);
     assert!(s.list_sender_overrides(&acct).unwrap().is_empty());
     assert!(!s.is_correspondent(&acct, "partner@example.test").unwrap());
     assert_eq!(s.inbox_unread_counts(&acct, "INBOX").unwrap(), (0, 0));

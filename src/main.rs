@@ -1134,7 +1134,7 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
-                if !ui.get_form().is_empty() {
+                if !workspace_available(&ui) {
                     return;
                 }
                 ui.set_focused_enabled(on);
@@ -1151,7 +1151,7 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move |tab| {
             if let Some(ui) = weak.upgrade() {
-                if ui.get_form().is_empty() {
+                if workspace_available(&ui) {
                     with_state(|w| {
                         if let Err(e) = w.select_inbox_tab(&tab, &ui) {
                             ui.set_status(e.to_string().into());
