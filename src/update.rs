@@ -102,6 +102,7 @@ fn check() -> Result<Option<Update>> {
     )
 }
 fn stage(reader: impl Read, asset: &Asset, folder: &std::path::Path) -> Result<tempfile::TempPath> {
+    crate::security::directory(folder)?;
     let mut file = tempfile::Builder::new()
         .prefix("BareedSetup-")
         .suffix(std::env::consts::EXE_SUFFIX)
@@ -137,7 +138,6 @@ fn download(expected: &str, cache: PathBuf) -> Result<()> {
         return Err("Available version changed. Check again.".into());
     }
     let url=format!("https://github.com/Hamza-Labs-Core/Bareed/releases/download/v{expected}/BareedSetup-{expected}-{TARGET}{}",std::env::consts::EXE_SUFFIX);
-    fs::create_dir_all(&cache)?;
     let path = stage(get(&url, 180)?, &release.asset, &cache)?;
     // Not from Bareed's own folder, which setup has to move.
     Command::new(&*path).arg("--update").current_dir(&cache).spawn()?;
@@ -155,6 +155,11 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf) {
     if installed {
         let cache = cache.clone();
         std::thread::spawn(move || {
+            if !matches!(crate::security::plain(&cache, true), Ok(true))
+                || crate::security::directory(&cache).is_err()
+            {
+                return;
+            }
             if let Ok(files) = fs::read_dir(cache) {
                 for file in files.flatten() {
                     let name = file.file_name();

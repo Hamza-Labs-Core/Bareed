@@ -1,4 +1,6 @@
 use crate::{vault, Result};
+#[cfg(windows)]
+use std::fs;
 use chrono::{DateTime, Utc};
 use fernet::Fernet;
 use rocksdb::{
@@ -9,7 +11,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     sync::{Condvar, Mutex},
@@ -409,6 +410,7 @@ pub struct Store {
     db: TransactionDB,
     cipher: Fernet,
     pub root: PathBuf,
+    pub kept_at_startup: bool,
     pub revision: AtomicU64,
     /// Bumped on calendar changes only; see `Signal`.
     pub calendar: Signal,
@@ -503,8 +505,14 @@ impl Store {
         });
     }
     pub fn open(root: &Path) -> Result<Self> {
-        fs::create_dir_all(root)?;
+        Self::open_profile(root, true)
+    }
+    pub fn open_profile(root: &Path, custom: bool) -> Result<Self> {
+        #[cfg(windows)]
+        let _ = crate::security::windows::prefer_user_owner();
+        crate::security::profile(root, custom)?;
         let cipher = vault::open(root)?;
+        crate::security::database(&root.join("mail.rocks"))?;
         let mut opts = Options::default();
         opts.create_if_missing(true);
         opts.set_write_buffer_size(2 << 20);
@@ -519,10 +527,11 @@ impl Store {
         let mut txn = TransactionDBOptions::default();
         txn.set_default_lock_timeout(2000);
         let db = TransactionDB::open(&opts, &txn, root.join("mail.rocks"))?;
+        crate::security::database(&root.join("mail.rocks"))?;
         let tag_key = key(&["settings", "search-key"]);
         let bytes = match db.get(&tag_key)? {
             Some(e) => cipher
-                .decrypt(std::str::from_utf8(&e)?)
+                .decrypt(std::str::from_utf8(&e).map_err(|_| "Cannot open search key")?)
                 .map_err(|_| "Cannot open search key")?,
             None => {
                 let bytes = Zeroizing::new(Fernet::generate_key());
@@ -531,7 +540,8 @@ impl Store {
             }
         };
         let search_key = Sha256::digest(Zeroizing::new(bytes).as_slice()).into();
-        let store = Self {
+        let mut store = Self {
+            kept_at_startup: false,
             db,
             cipher,
             root: root.to_owned(),
@@ -579,7 +589,7 @@ impl Store {
             store.db.put(focused_indexed, b"1")?;
         }
         // Clean up expired print files from earlier runs at startup (Store::open runs off the UI thread).
-        crate::print::sweep_root(root, crate::print::PRINT_LIFETIME);
+        store.kept_at_startup = crate::print::sweep_root(root, crate::print::PRINT_LIFETIME);
         // Open runs on the storage worker before any provider job can claim a draft.
         for account in store.accounts()? {
             for row in store.rows(key(&["record", &account.id, "drafts"])) {
@@ -1151,7 +1161,7 @@ impl Store {
     }
     /// Deletes a mailbox and everything cached for it in one transaction.
     /// Callers must hold the account's sync claims so no sync writes behind it.
-    pub fn remove_account(&self, account: &str) -> Result<()> {
+    pub fn remove_account(&self, account: &str) -> Result<bool> {
         self.mail_retries.forget(account);
         let config = self.retrying(|| {
             let tx = self.tx();
@@ -1185,12 +1195,11 @@ impl Store {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(acc, _), _| acc != account);
         self.calendar.bump();
-        // Purge generated print files when a mailbox is removed so deleted mail never lingers on disk.
-        crate::print::sweep_root(&self.root, Duration::ZERO);
+        let kept = crate::security::handoff::remove_account(&self.root, account);
         // A mailbox removed before Bareed ever adopted its old sign-in.
         #[cfg(windows)]
         let _ = self.forget_msal_account(&config);
-        Ok(())
+        Ok(kept)
     }
     pub fn change_folders(
         &self,
@@ -3310,7 +3319,7 @@ impl Store {
         let attach = whole.as_ref().map_or(v["attach"] == true, |m| m["hasAttachments"] == true);
         Ok((!f.attachment || attach) && f.to.iter().all(|w| to.contains(w)))
     }
-    pub fn month(&self,account:&str,date:chrono::NaiveDate,query:&str,cancelled:&dyn Fn()->bool)->Result<crate::calendar::Month>{
+    pub fn month(&self,account: &str,date:chrono::NaiveDate,query:&str,cancelled:&dyn Fn()->bool)->Result<crate::calendar::Month>{
         // Events in calendars switched off in the calendar list stay out of the grid.
         let hidden=self.hidden_calendars(account)?;
         let events=self.rows(key(&["record",account,"calendar"])).take_while(|_|!cancelled()).map(|row| self.unpack(&row?.1))
