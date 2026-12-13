@@ -1606,6 +1606,12 @@ impl Workspace {
     }
     /// Picks a month (1..=12) in the year picker, jumping both mini-month and main view there.
     pub fn mini_pick_month(&mut self, month: u32, ui: &Desktop) -> Result<()> {
+        // A year typed in the box counts even before Enter or Go.
+        if let Ok(year) = ui.get_mini_picker_year().trim().parse::<i32>() {
+            if (calendar::MIN_YEAR..=calendar::MAX_YEAR).contains(&year) {
+                self.mini_picker_year = year;
+            }
+        }
         let mut target = calendar::date_in_month(self.mini_picker_year, month, self.day.day());
         if self.cal_view == CalendarView::WorkWeek {
             target = calendar::snap_work_week(target);
@@ -6059,6 +6065,17 @@ mod view_tests {
         assert_eq!(v.ui.get_mini_picker_year(), "2030");
         v.w.mini_pick_month(7, &v.ui).unwrap();
         assert!(!v.ui.get_mini_picker_open());
+        assert!(v.run(Lane::List));
+        assert_eq!((v.w.anchor.year(), v.w.anchor.month()), (2030, 7));
+        // A year typed but not yet submitted still applies to a month click.
+        v.w.mini_toggle_picker(&v.ui);
+        v.ui.set_mini_picker_year("2042".into());
+        v.w.mini_pick_month(3, &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!((v.w.anchor.year(), v.w.anchor.month()), (2042, 3));
+        v.w.mini_toggle_picker(&v.ui);
+        v.ui.set_mini_picker_year("2030".into());
+        v.w.mini_pick_month(7, &v.ui).unwrap();
         assert!(v.run(Lane::List));
         assert_eq!((v.w.anchor.year(), v.w.anchor.month()), (2030, 7));
         assert_eq!(v.ui.get_cal_title(), "July 2030");

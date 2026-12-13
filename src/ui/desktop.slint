@@ -975,7 +975,7 @@ export component Desktop inherits Window {
                                     eh := TouchArea { mouse-cursor:pointer; clicked => { root.pick-event(i); } double-clicked => { root.pick-event(i); root.cmd("Edit"); } }
                                 }
                                 // The picked event: organizer, responses, reminder, categories, and RSVP for invitations.
-                                if root.cal-detail != "" || root.cal-chips.length > 0 || root.agenda-picked >= 0: Rectangle { border-radius:6px; background:Colors.paper; border-width:1px; border-color:Colors.edge;
+                                if root.cal-detail != "" || root.cal-chips.length > 0 || (root.agenda-picked >= 0 && root.cal-can-categorize) || root.cal-invite: Rectangle { border-radius:6px; background:Colors.paper; border-width:1px; border-color:Colors.edge;
                                     VerticalLayout { padding:10px; spacing:8px;
                                         if root.cal-chips.length > 0: HorizontalLayout { spacing:5px; alignment:start; height:22px;
                                             for c in root.cal-chips: Rectangle {
