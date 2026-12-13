@@ -24,14 +24,29 @@ fn version(dir: &Path) -> Result<semver::Version> {
 }
 /// Windows keeps a folder busy for a moment after Bareed, its helper
 /// processes or a virus scan let go of a file in it. Retry sharing and
-/// access errors for a while before giving up.
-fn settle(path: &Path, mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+/// access errors for a while before giving up. `hold` hears about each retry
+/// with whether stopping is still safe there, and returns true to stop.
+type Hold<'a> = &'a mut dyn FnMut(&Path, bool, u32) -> bool;
+fn settle(
+    path: &Path,
+    stoppable: bool,
+    hold: Hold,
+    mut step: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
         match step() {
             Err(e) if tries < 120 && busy(&e) => {
                 tries += 1;
                 thread::sleep(Duration::from_millis(250));
+                // Asked right before the next try, so a Cancel during the
+                // pause is never followed by a rename that goes ahead.
+                if hold(path, stoppable, tries) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "Installation cancelled",
+                    ));
+                }
             }
             // Name the folder, so a copied error says what was in the way.
             Err(e) => return Err(std::io::Error::new(e.kind(), format!("{e} ({})", path.display()))),
@@ -43,12 +58,17 @@ fn busy(e: &std::io::Error) -> bool {
     // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
     cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
 }
-fn switch(current: &Path, next: &Path, register: impl FnOnce() -> Result<()>) -> Result<()> {
+fn switch(
+    current: &Path,
+    next: &Path,
+    register: impl FnOnce() -> Result<()>,
+    hold: Hold,
+) -> Result<()> {
     let previous = current.parent().unwrap().join(".bareed-previous");
     if previous.try_exists()? || previous.is_symlink() {
         version(&previous)?;
         if !current.try_exists()? {
-            settle(&previous, || fs::rename(&previous, current))?;
+            settle(&previous, false, hold, || fs::rename(&previous, current))?;
         }
     }
     let desired = version(next)?;
@@ -61,20 +81,22 @@ fn switch(current: &Path, next: &Path, register: impl FnOnce() -> Result<()>) ->
             return Err("A newer version is already installed.".into());
         }
         if previous.try_exists()? {
-            settle(&previous, || fs::remove_dir_all(&previous))?;
+            settle(&previous, false, hold, || fs::remove_dir_all(&previous))?;
         }
-        settle(current, || fs::rename(current, &previous))?;
+        // Only this step may stop: the rename either happened or it did not.
+        settle(current, true, hold, || fs::rename(current, &previous))?;
+        hold(current, false, 0);
     }
-    if let Err(e) = settle(current, || fs::rename(next, current)) {
+    if let Err(e) = settle(current, false, hold, || fs::rename(next, current)) {
         if upgrade {
-            settle(&previous, || fs::rename(&previous, current))?
+            settle(&previous, false, hold, || fs::rename(&previous, current))?
         }
         return Err(e.into());
     }
     if let Err(e) = register() {
-        settle(current, || fs::rename(current, next))?;
+        settle(current, false, hold, || fs::rename(current, next))?;
         if upgrade {
-            settle(&previous, || fs::rename(&previous, current))?
+            settle(&previous, false, hold, || fs::rename(&previous, current))?
         }
         return Err(e);
     }
@@ -143,7 +165,24 @@ pub fn run(
         return Err("Installation cancelled".into());
     }
     notify("Finishing installation...", false);
-    switch(dir, &next, || Ok(()))?;
+    // A file still in use is retried; after a moment say what setup waits on,
+    // and let Cancel stop it while nothing has been changed yet.
+    let mut hold = |path: &Path, stoppable: bool, tries: u32| {
+        if tries == 0 {
+            // Past the point of no return: Cancel goes away again.
+            notify("Finishing installation...", false);
+            return false;
+        }
+        if tries == 1 {
+            let message = format!(
+                "Waiting for Windows to release {}. Close any window or program using it.",
+                path.display()
+            );
+            notify(&message, stoppable);
+        }
+        stoppable && cancelled()
+    };
+    switch(dir, &next, || Ok(()), &mut hold)?;
     // Bareed is installed and runs without the menu entry; only report it.
     Ok(register(dir).err().map(|e| e.to_string()))
 }
@@ -292,9 +331,33 @@ mod tests {
             thread::sleep(Duration::from_millis(900));
             drop(held);
         });
-        switch(&dir, &next, || Ok(())).unwrap();
+        switch(&dir, &next, || Ok(()), &mut |_, _, _| false).unwrap();
         release.join().unwrap();
         assert_eq!(version(&dir).unwrap().to_string(), VERSION);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn cancel_stops_a_wait_for_a_file_in_use_and_leaves_the_install_alone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("current");
+        let next = tmp.path().join("new");
+        fixture(&dir, "0.2.1");
+        fixture(&next, VERSION);
+        // Something that never lets go, like a locked-down folder.
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(executable(&dir)).unwrap();
+        let mut heard = Vec::new();
+        let result = switch(&dir, &next, || Ok(()), &mut |_, stoppable, tries| {
+            heard.push((stoppable, tries));
+            tries == 3
+        });
+        drop(held);
+        assert_eq!(result.unwrap_err().to_string(), "Installation cancelled");
+        assert_eq!(heard, [(true, 1), (true, 2), (true, 3)]);
+        // Nothing moved: the old version is still in place and the new one untouched.
+        assert_eq!(version(&dir).unwrap().to_string(), "0.2.1");
+        assert_eq!(version(&next).unwrap().to_string(), VERSION);
+        assert!(!dir.parent().unwrap().join(".bareed-previous").exists());
     }
     #[test]
     fn install_upgrade_restore_and_refuse_downgrade() {
@@ -302,18 +365,18 @@ mod tests {
         let dir = tmp.path().join("current");
         let next = tmp.path().join("new");
         fixture(&next, VERSION);
-        switch(&dir, &next, || Ok(())).unwrap();
+        switch(&dir, &next, || Ok(()), &mut |_, _, _| false).unwrap();
         fixture(&dir, "0.2.1");
         fixture(&next, VERSION);
-        assert!(switch(&dir, &next, || Err("shortcut failed".into())).is_err());
+        assert!(switch(&dir, &next, || Err("shortcut failed".into()), &mut |_, _, _| false).is_err());
         assert_eq!(version(&dir).unwrap().to_string(), "0.2.1");
-        switch(&dir, &next, || Ok(())).unwrap();
+        switch(&dir, &next, || Ok(()), &mut |_, _, _| false).unwrap();
         assert_eq!(version(&dir).unwrap().to_string(), VERSION);
         fixture(&next, VERSION);
         fixture(&dir, "99.0.0");
-        assert!(switch(&dir, &next, || Ok(())).is_err());
+        assert!(switch(&dir, &next, || Ok(()), &mut |_, _, _| false).is_err());
         fs::remove_file(marker(&dir)).unwrap();
-        assert!(switch(&dir, &next, || Ok(())).is_err());
+        assert!(switch(&dir, &next, || Ok(()), &mut |_, _, _| false).is_err());
         assert_eq!(fs::read_to_string(executable(&dir)).unwrap(), "99.0.0");
     }
 }
