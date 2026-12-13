@@ -257,10 +257,11 @@ pub fn access(config: &Value, env: &Env) -> Result<(String, Option<Value>)> {
 }
 
 /// A fresh access token that may also manage mailbox settings (automatic
-/// replies), with the new credentials to store. Always refreshed: a cached
-/// token may predate the permission. A mailbox signed in before Bareed asked
-/// for that permission is told to reconnect; its other work is unaffected.
-pub fn settings_access(config: &Value, env: &Env) -> Result<(String, Value)> {
+/// replies or Outlook categories), with the new credentials to store. Always
+/// refreshed: a cached token may predate the permission. A mailbox signed in
+/// before Bareed asked for that permission is told to reconnect with
+/// `needs_consent`; its other work is unaffected.
+pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result<(String, Value)> {
     let refresh = config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
     let client = client_id(config)?;
     let token = token_request(
@@ -272,7 +273,7 @@ pub fn settings_access(config: &Value, env: &Env) -> Result<(String, Value)> {
             ("scope", SIGN_IN_SCOPES),
         ],
     )
-    .map_err(|e| if e.to_string() == EXPIRED { crate::autoreply::NEEDS_CONSENT.into() } else { e })?;
+    .map_err(|e| if e.to_string() == EXPIRED { needs_consent.into() } else { e })?;
     let fresh = credentials(&token, Some(refresh))?;
     Ok((val(&fresh, "/accessToken"), fresh))
 }

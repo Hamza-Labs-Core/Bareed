@@ -131,6 +131,12 @@ pub struct ImapState {
     pub forget_flags: bool,
     /// When true, advertises PERMANENTFLAGS (\Seen \Flagged \*) and persists custom keywords.
     pub allow_keywords: bool,
+    /// Optional override for the SELECT PERMANENTFLAGS response:
+    /// `None` uses `allow_keywords`; `Some(None)` omits PERMANENTFLAGS;
+    /// `Some(Some(flags))` sends `* OK [PERMANENTFLAGS (<flags>)]`.
+    pub permanent_flags_override: Option<Option<String>>,
+    /// When true, `-FLAGS` removes keywords only on exact case match.
+    pub exact_remove_case: bool,
     pub keywords: std::collections::BTreeSet<String>,
     pub stored: Vec<String>,
 }
@@ -174,10 +180,15 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     let (n, v) = if selected == "INBOX" { (1, 42) } else { (0, 99) };
                     c.say(&format!("* {n} EXISTS"));
                     c.say(&format!("* OK [UIDVALIDITY {v}] valid"));
-                    if s.allow_keywords {
-                        c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged \*)] keywords allowed");
-                    } else {
-                        c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged)] limited");
+                    match &s.permanent_flags_override {
+                        Some(None) => {}
+                        Some(Some(flags)) => c.say(&format!("* OK [PERMANENTFLAGS ({flags})] custom")),
+                        None if s.allow_keywords => {
+                            c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged \*)] keywords allowed");
+                        }
+                        None => {
+                            c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged)] limited");
+                        }
                     }
                 }
                 ("UID", "SEARCH") => c.say(if selected == "INBOX" { "* SEARCH 7" } else { "* SEARCH" }),
@@ -209,6 +220,8 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         } else if !flag.is_empty() && s.allow_keywords {
                             if add {
                                 s.keywords.insert(flag.to_owned());
+                            } else if s.exact_remove_case {
+                                s.keywords.remove(flag);
                             } else {
                                 s.keywords.retain(|k| !k.eq_ignore_ascii_case(flag));
                             }

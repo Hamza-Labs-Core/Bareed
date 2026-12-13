@@ -136,6 +136,30 @@ fn queue(io: &mut Io, mut apply: impl FnMut(&str, &Value) -> Result<String>) -> 
     io.emit(&json!({"ok":true}))
 }
 
+/// Runs one Graph call that may require `MailboxSettings.ReadWrite`. On
+/// 401/403, refreshes using the latest rotated `config`, persists the new
+/// credentials, updates `config` and `g`, and retries only this single call.
+fn with_settings<T>(
+    io: &mut Io,
+    config: &mut Value,
+    g: &mut graph::Graph,
+    env: &Env,
+    needs_consent: &str,
+    f: impl Fn(&graph::Graph) -> Result<T>,
+) -> Result<T> {
+    match f(g) {
+        Ok(v) => Ok(v),
+        Err(e) if matches!(graph::status_of(e.as_ref()), Some(401 | 403)) => {
+            let (token, fresh) = oauth::settings_access(config, env, needs_consent)?;
+            config["oauth"] = fresh.clone();
+            io.emit(&json!({"credentials":{"oauth":fresh}}))?;
+            *g = graph::Graph::new(&token, env);
+            f(g)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
     let op = val(&data, "/op");
     if op == "autoconfig" {
@@ -149,7 +173,8 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             }
             // Automatic replies need a token that may manage mailbox settings.
             if matches!(op.as_str(), "auto-replies" | "set-auto-replies") {
-                let (token, fresh) = oauth::settings_access(&config, env)?;
+                let (token, fresh) = oauth::settings_access(&config, env, crate::autoreply::NEEDS_CONSENT)?;
+                config["oauth"] = fresh.clone();
                 io.emit(&json!({"credentials":{"oauth":fresh}}))?;
                 let g = graph::Graph::new(&token, env);
                 let setting = if op == "auto-replies" { g.auto_replies()? } else { g.set_auto_replies(&data["setting"])? };
@@ -157,29 +182,19 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             }
             let (token, fresh) = oauth::access(&config, env)?;
             if let Some(fresh) = fresh {
-                if op == "connect" {
-                    config["oauth"] = fresh;
-                } else {
+                // Keep config in sync with rotated tokens so a later settings
+                // upgrade in this same job uses the latest refresh token.
+                config["oauth"] = fresh.clone();
+                if op != "connect" {
                     // The desktop process saves rotated tokens before anything else.
                     io.emit(&json!({"credentials":{"oauth":fresh}}))?;
                 }
             }
             // Sending and downloading files may move tens of megabytes.
-            let g = if matches!(op.as_str(), "send" | "attachments") {
+            let mut g = if matches!(op.as_str(), "send" | "attachments") {
                 graph::Graph::with_timeout(&token, env, 900)
             } else {
                 graph::Graph::new(&token, env)
-            };
-            let run_settings = |io: &mut Io, f: &dyn Fn(&graph::Graph) -> Result<Value>| -> Result<Value> {
-                match f(&g) {
-                    Ok(v) => Ok(v),
-                    Err(e) if matches!(graph::status_of(e.as_ref()), Some(401 | 403)) => {
-                        let (token, fresh) = oauth::settings_access(&config, env)?;
-                        io.emit(&json!({"credentials":{"oauth":fresh}}))?;
-                        f(&graph::Graph::new(&token, env))
-                    }
-                    Err(e) => Err(e),
-                }
             };
             match op.as_str() {
                 "send" => {
@@ -193,27 +208,47 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"folders":g.folders()?}))
                 }
                 "categories" => {
-                    let list = run_settings(io, &|g| Ok(json!(g.master_categories()?)))?;
+                    let list = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
+                        Ok(json!(g.master_categories()?))
+                    })?;
                     io.emit(&json!({"categories":list}))
                 }
                 "category-create" => {
-                    let created = run_settings(io, &|g| g.create_category(&val(&data, "/name"), &val(&data, "/color")))?;
-                    io.emit(&json!({"category":created}))
-                }
-                "category-recolor" => {
-                    let updated = run_settings(io, &|g| g.recolor_category(&val(&data, "/id"), &val(&data, "/color")))?;
-                    io.emit(&json!({"category":updated}))
-                }
-                "category-rename" => {
-                    let created = run_settings(io, &|g| {
-                        g.rename_category(&val(&data, "/id"), &val(&data, "/name"), &val(&data, "/color"))
+                    let name = val(&data, "/name");
+                    let color = val(&data, "/color");
+                    let created = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
+                        g.create_category(&name, &color)
                     })?;
                     io.emit(&json!({"category":created}))
                 }
+                "category-recolor" => {
+                    let id = val(&data, "/id");
+                    let color = val(&data, "/color");
+                    let updated = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
+                        g.recolor_category(&id, &color)
+                    })?;
+                    io.emit(&json!({"category":updated}))
+                }
+                "category-rename" => {
+                    // Each remote step retries its own 401/403 independently so
+                    // an auth retry on DELETE never repeats POST.
+                    let old_id = val(&data, "/id");
+                    let name = val(&data, "/name");
+                    let color = val(&data, "/color");
+                    let created = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
+                        g.create_category(&name, &color)
+                    })?;
+                    if !old_id.is_empty() {
+                        with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
+                            g.delete_category(&old_id)
+                        })?;
+                    }
+                    io.emit(&json!({"category":created}))
+                }
                 "category-delete" => {
-                    run_settings(io, &|g| {
-                        g.delete_category(&val(&data, "/id"))?;
-                        Ok(json!({"ok":true}))
+                    let id = val(&data, "/id");
+                    with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
+                        g.delete_category(&id)
                     })?;
                     io.emit(&json!({"ok":true}))
                 }
@@ -228,7 +263,9 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 "sync" => {
                     let folders = g.folders()?;
                     io.emit(&json!({"folders":folders}))?;
-                    if let Ok(list) = run_settings(io, &|g| Ok(json!(g.master_categories()?))) {
+                    if let Ok(list) = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
+                        Ok(json!(g.master_categories()?))
+                    }) {
                         io.emit(&json!({"masterCategories":list}))?;
                     }
                     graph::sync(io, &g, &folders, &data["cursors"])?;

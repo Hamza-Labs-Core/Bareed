@@ -265,25 +265,22 @@ impl Graph {
             }
             "categorize" => {
                 let current = self.req("GET", &path, &[("$select", "categories")], None)?;
-                let mut cats: Vec<Value> = current["categories"]
-                    .as_array()
-                    .cloned()
-                    .ok_or("Microsoft didn't return the message's categories. Try again.")?;
-                if !cats
-                    .iter()
-                    .any(|c| c.as_str().is_some_and(|s| crate::categories::same_name(s, &value)))
-                {
-                    cats.push(json!(value));
+                if !current["categories"].is_array() {
+                    return Err("Microsoft didn't return the message's categories. Try again.".into());
+                }
+                let mut cats = crate::categories::names_of(&current);
+                if !cats.iter().any(|s| crate::categories::same_name(s, &value)) {
+                    cats.push(value);
                 }
                 json!({"categories":cats})
             }
             "uncategorize" => {
                 let current = self.req("GET", &path, &[("$select", "categories")], None)?;
-                let mut cats: Vec<Value> = current["categories"]
-                    .as_array()
-                    .cloned()
-                    .ok_or("Microsoft didn't return the message's categories. Try again.")?;
-                cats.retain(|c| !c.as_str().is_some_and(|s| crate::categories::same_name(s, &value)));
+                if !current["categories"].is_array() {
+                    return Err("Microsoft didn't return the message's categories. Try again.".into());
+                }
+                let mut cats = crate::categories::names_of(&current);
+                cats.retain(|s| !crate::categories::same_name(s, &value));
                 json!({"categories":cats})
             }
             "flag" => json!({"flag":{"flagStatus":"flagged"}}),
@@ -803,20 +800,6 @@ impl Graph {
             &[],
             Some(&json!({"color":color})),
         )
-    }
-    /// Renames an Outlook master category. Microsoft Graph treats `displayName`
-    /// as read-only on PATCH, so a rename creates the new master category and
-    /// removes the old one.
-    pub fn rename_category(&self, old_id: &str, name: &str, color: &str) -> Result<Value> {
-        let created = self.create_category(name, color)?;
-        if !old_id.is_empty() {
-            match self.delete_category(old_id) {
-                Ok(()) => {}
-                Err(e) if status_of(e.as_ref()) == Some(404) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(created)
     }
     /// Deletes an Outlook master category: DELETE /me/outlook/masterCategories/{id}.
     pub fn delete_category(&self, id: &str) -> Result<()> {

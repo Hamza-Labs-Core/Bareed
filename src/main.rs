@@ -135,6 +135,8 @@ struct Work {
     view: u64,
     form: u64,
     request: Value,
+    /// Optimistic category toggle to revert if the job is rejected or fails.
+    category_toggle: Option<workspace::CategoryToggle>,
     /// Files picked for the message being saved or sent: held until the job
     /// is done with them, even if the form closes first.
     _files: Vec<Arc<attachments::Picked>>,
@@ -158,6 +160,7 @@ impl WorkQueues {
     }
 }
 fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Option<Value>>) {
+    let category_toggle = w.take_last_category_toggle();
     match req {
         Ok(Some(request)) => {
             let form = w.form_version;
@@ -170,10 +173,14 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                     .unwrap_or_else(|| w.current().id.clone()),
                 view: w.view_version,
                 form,
+                category_toggle: category_toggle.clone(),
                 _files: if writes { w.held_files() } else { vec![] },
                 request,
             };
             if !sender.submit(work, w.current().provider != "local", w.current().provider == "outlook") {
+                if let Some(toggle) = &category_toggle {
+                    w.revert_category_toggle(toggle, true, ui);
+                }
                 ui.set_status("Background workers are busy. Try again shortly.".into());
             } else {
                 if writes {
@@ -185,7 +192,12 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 ui.set_status("Working...".into());
             }
         }
-        Err(e) => ui.set_status(e.to_string().into()),
+        Err(e) => {
+            if let Some(toggle) = &category_toggle {
+                w.revert_category_toggle(toggle, true, ui);
+            }
+            ui.set_status(e.to_string().into());
+        }
         _ => {}
     }
 }
@@ -216,7 +228,7 @@ fn workers(
                 Err(e) => e.downcast_ref::<jobs::CalendarsFailed>().map(|f| f.ids.clone()),
             };
             let result = result.map_err(|e| e.to_string());
-            let (account, view, form) = (work.account, work.view, work.form);
+            let (account, view, form, category_toggle) = (work.account, work.view, work.form, work.category_toggle);
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 with_state(|w| {
                     if op == "check-invitation" {
@@ -291,8 +303,18 @@ fn workers(
                         return;
                     }
                     match result {
-                        Err(e) => ui.set_status(e.into()),
+                        Err(e) => {
+                            if let Some(toggle) = &category_toggle {
+                                w.revert_category_toggle(toggle, false, &ui);
+                                let _ = w.refresh(&ui);
+                            }
+                            ui.set_status(e.into());
+                        }
                         Ok(v) if v["error"].is_string() => {
+                            if let Some(toggle) = &category_toggle {
+                                w.revert_category_toggle(toggle, false, &ui);
+                                let _ = w.refresh(&ui);
+                            }
                             if let Some(id) = v["draftId"].as_str() {
                                 w.failed_draft(id, v["revision"].as_u64());
                             }
@@ -306,6 +328,11 @@ fn workers(
                             }
                         }
                         Ok(v) => {
+                            if op == "event-categories" && v["categories"].is_array() {
+                                if let Some(toggle) = &category_toggle {
+                                    w.reconcile_selected_categories(&toggle.item_id, &v["categories"], &ui);
+                                }
+                            }
                             let is_cat_op = matches!(
                                 op.as_str(),
                                 "categories-create" | "categories-recolor" | "categories-rename" | "categories-delete" | "categories-sync"
@@ -314,35 +341,40 @@ fn workers(
                                 w.close_form(&ui);
                             }
                             let result = w.refresh(&ui);
-                            let status = match op.as_str() {
-                                "send" => "Message submitted.".into(),
-                                "draft" => "Draft saved.".into(),
-                                "sync" | "refresh-organizer" => "Sync complete.".into(),
-                                "account" => "Account connected.".into(),
-                                "remove-account" => "Account removed from this computer.".into(),
-                                "run" => format!("{} messages matched.", v["matched"]),
-                                "conversation" | "event-categories" => String::new(),
-                                "categories-create" => "Category created.".into(),
-                                "categories-recolor" => "Category updated.".into(),
-                                "categories-rename" => match v["affected"].as_u64().unwrap_or(0) {
-                                    0 => "Category saved.".into(),
-                                    1 => "Category renamed and updated 1 message.".into(),
-                                    n => format!("Category renamed and updated {n} messages."),
-                                },
-                                "categories-delete" => "Category deleted.".into(),
-                                "categories-sync" => String::new(),
-                                "rsvp" => match v["response"].as_str() {
-                                    Some("decline") => "Meeting declined.".into(),
-                                    Some("tentativelyAccept") => "Answered tentatively.".into(),
-                                    _ => "Meeting accepted.".into(),
-                                },
-                                "calendar-visibility" => String::new(),
-                                "signature" => "Signature saved.".into(),
-                                "auto-replies" => match v["autoReplies"]["status"].as_str() {
-                                    Some("disabled") => "Automatic replies are off.".into(),
-                                    _ => "Automatic replies saved.".into(),
-                                },
-                                _ => "Saved.".into(),
+                            let note = v["note"].as_str().filter(|s| !s.is_empty());
+                            let status = if let Some(note) = note {
+                                note.to_owned()
+                            } else {
+                                match op.as_str() {
+                                    "send" => "Message submitted.".into(),
+                                    "draft" => "Draft saved.".into(),
+                                    "sync" | "refresh-organizer" => "Sync complete.".into(),
+                                    "account" => "Account connected.".into(),
+                                    "remove-account" => "Account removed from this computer.".into(),
+                                    "run" => format!("{} messages matched.", v["matched"]),
+                                    "conversation" | "event-categories" => String::new(),
+                                    "categories-create" => "Category created.".into(),
+                                    "categories-recolor" => "Category updated.".into(),
+                                    "categories-rename" => match v["affected"].as_u64().unwrap_or(0) {
+                                        0 => "Category saved.".into(),
+                                        1 => "Category renamed and updated 1 message.".into(),
+                                        n => format!("Category renamed and updated {n} messages."),
+                                    },
+                                    "categories-delete" => "Category deleted.".into(),
+                                    "categories-sync" => String::new(),
+                                    "rsvp" => match v["response"].as_str() {
+                                        Some("decline") => "Meeting declined.".into(),
+                                        Some("tentativelyAccept") => "Answered tentatively.".into(),
+                                        _ => "Meeting accepted.".into(),
+                                    },
+                                    "calendar-visibility" => String::new(),
+                                    "signature" => "Signature saved.".into(),
+                                    "auto-replies" => match v["autoReplies"]["status"].as_str() {
+                                        Some("disabled") => "Automatic replies are off.".into(),
+                                        _ => "Automatic replies saved.".into(),
+                                    },
+                                    _ => "Saved.".into(),
+                                }
                             };
                             ui.set_status(
                                 result.err().map(|e| e.to_string()).unwrap_or(status).into(),
@@ -1003,6 +1035,22 @@ fn start() -> Result<()> {
             }
         }
     });
+    ui.on_start_delete_category({
+        let weak = ui.as_weak();
+        move |id| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| w.start_delete_category(&id, &ui));
+            }
+        }
+    });
+    ui.on_cancel_delete_category({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| w.cancel_delete_category(&ui));
+            }
+        }
+    });
     ui.on_delete_category({
         let weak = ui.as_weak();
         let send = send.clone();
@@ -1075,6 +1123,7 @@ fn start() -> Result<()> {
                                     view: u64::MAX,
                                     form: u64::MAX,
                                     request: request.clone(),
+                                    category_toggle: None,
                                     _files: vec![],
                                 },
                                 true,
@@ -1143,7 +1192,7 @@ fn start() -> Result<()> {
 pub(crate) fn background(account: &str, request: Value) -> bool {
     QUEUES.with(|q| {
         q.borrow().as_ref().is_some_and(|q| {
-            q.submit(Work { account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, _files: vec![] }, true, true)
+            q.submit(Work { account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, category_toggle: None, _files: vec![] }, true, true)
         })
     })
 }

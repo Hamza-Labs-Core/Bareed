@@ -8,6 +8,12 @@ use serde_json::Value;
 /// Maximum length of a category display name (matches Outlook/Exchange).
 pub const MAX_NAME_LEN: usize = 255;
 
+/// Shown when a Microsoft account signed in before Bareed asked for `MailboxSettings.ReadWrite`.
+pub const NEEDS_CONSENT: &str = "Bareed needs your permission to manage Outlook categories. Reconnect this account (Settings → Add account) and allow it, then try again.";
+
+/// Shown before deleting a category from the master list (matches Outlook).
+pub const DELETE_NOTE: &str = "Deleting this category removes it from your master list only. Existing assignments on messages and calendar events remain.";
+
 /// One of Outlook's 25 preset category colours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Preset {
@@ -123,17 +129,47 @@ pub fn next_unused_color(master: &[Category]) -> &'static str {
         .unwrap_or(PRESETS[master.len() % PRESETS.len()].code)
 }
 
-/// Extracts category names from a JSON record's `categories` array.
+/// Deduplicates category names case-insensitively, trimming whitespace and
+/// skipping empties while preserving the first spelling and order.
+pub fn dedupe_names<I, S>(names: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out: Vec<String> = vec![];
+    for raw in names {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.iter().any(|existing| same_name(existing, trimmed)) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+/// Deduplicates a master category list case-insensitively by name, keeping the first entry.
+pub fn dedupe_master(cats: Vec<Category>) -> Vec<Category> {
+    let mut out: Vec<Category> = vec![];
+    for cat in cats {
+        if !out.iter().any(|existing| same_name(&existing.name, &cat.name)) {
+            out.push(cat);
+        }
+    }
+    out
+}
+
+/// Extracts category names from a JSON record's `categories` array,
+/// deduplicated case-insensitively.
 pub fn names_of(record: &Value) -> Vec<String> {
-    record["categories"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
+    dedupe_names(
+        record["categories"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str),
+    )
 }
 
 #[cfg(test)]

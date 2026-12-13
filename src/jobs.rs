@@ -192,8 +192,12 @@ impl<'a> Transport<'a> {
             let event: Value = serde_json::from_str(&line)?;
             // Rotated sign-in tokens are saved before anything that depends on them.
             if let Some(patch) = event.get("credentials") {
-                if !self.account.is_empty() {
-                    self.store.merge_credentials(&self.account, patch, self.refresh.as_deref())?;
+                if !self.account.is_empty()
+                    && self.store.merge_credentials(&self.account, patch, self.refresh.as_deref())?
+                {
+                    if let Some(next) = patch["oauth"]["refreshToken"].as_str() {
+                        self.refresh = Some(next.to_owned());
+                    }
                 }
                 continue;
             }
@@ -258,6 +262,21 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
             if failed.contains(&id) {
                 continue;
             }
+            let action = &job["action"];
+            let action_type = val(action, "/type");
+            let provider = val(config, "/provider");
+            let local_only_category = matches!(action_type.as_str(), "categorize" | "uncategorize")
+                && (provider == "proton"
+                    || (provider == "imap"
+                        && crate::provider::mime::category_flag_checked(&val(action, "/value")).is_none()));
+            if local_only_category {
+                let remote = s
+                    .record(account, "Mail", &id)
+                    .map(|m| val(&m, "/remote"))
+                    .unwrap_or_default();
+                s.ack(account, &id, &key, &remote)?;
+                continue;
+            }
             if transport.is_none() {
                 let mut t = Transport::open(s, config, json!({"op":"queue"}))?;
                 checked(t.read()?)?;
@@ -265,7 +284,7 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
             }
             let t = transport.as_mut().unwrap();
             let m = s.record(account, "Mail", &id)?;
-            t.write(&json!({"remote":m["remote"],"action":job["action"],"message":m}))?;
+            t.write(&json!({"remote":m["remote"],"action":action,"message":m}))?;
             let ack = t.read()?;
             if let Some(error) = ack["error"].as_str() {
                 failed.insert(id);
@@ -284,6 +303,143 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
     }
     Ok(())
 }
+/// Drains queued calendar category updates to Microsoft Graph, serialized per
+/// event and PATCHing only the `categories` field computed from latest state.
+fn drain_calendar_queue(s: &Store, account: &str, config: &Value) -> Result<()> {
+    if config["provider"] != "outlook" {
+        return Ok(());
+    }
+    let mut after: Option<Vec<u8>> = None;
+    let mut failed = HashSet::new();
+    let mut first_error = None;
+    loop {
+        let batch = s.pending_calendar_after(account, after.as_deref())?;
+        if batch.is_empty() {
+            break;
+        }
+        for (key, job) in batch {
+            let eid = required(&job, "/event")?;
+            after = Some(key.clone());
+            if failed.contains(&eid) {
+                continue;
+            }
+            let _ev_lock = s.lock_event(account, &eid);
+            let Ok(ev) = s.record(account, "calendar", &eid) else {
+                s.ack_calendar(account, &eid, &key)?;
+                continue;
+            };
+            let cats = crate::categories::names_of(&ev);
+            let mut request = json!({
+                "op":"organizer",
+                "kind":"calendar",
+                "id":eid,
+                "remove":false,
+                "body":{"categories":cats}
+            });
+            let cal = val(&ev, "/calendarId");
+            let cal = if cal.is_empty() { val(&job, "/calendar") } else { cal };
+            if !cal.is_empty() {
+                request["calendar"] = json!(cal);
+            }
+            match call(s, config, request) {
+                Ok(patched) => {
+                    if patched["categories"].is_array() {
+                        let reconciled = crate::categories::names_of(&patched);
+                        if reconciled != cats {
+                            let _ = s.update_event_categories(account, &eid, &reconciled);
+                        }
+                    }
+                    s.ack_calendar(account, &eid, &key)?;
+                }
+                Err(e) => {
+                    failed.insert(eid);
+                    first_error.get_or_insert_with(|| e.to_string());
+                }
+            }
+        }
+    }
+    if let Some(e) = first_error {
+        return Err(e.into());
+    }
+    Ok(())
+}
+/// Resumes a persisted `CategoryRenameMigration` from its last completed step.
+/// Caller must hold `s.begin_category_change(account)`.
+fn resume_category_rename(
+    s: &Store,
+    account: &str,
+    config: Option<&Value>,
+) -> Result<(crate::categories::Category, usize)> {
+    let mut m = s
+        .category_rename_migration(account)?
+        .ok_or("No category rename in progress.")?;
+    if let Some(cfg) = config.filter(|c| c["provider"] == "outlook") {
+        if !m.remote_created {
+            // If a prior attempt may have created the category on Graph before
+            // failing, check the server list first so we never POST duplicates.
+            if m.remote_attempted {
+                let answer = call(s, cfg, json!({"op":"categories"}))?;
+                let list = answer["categories"]
+                    .as_array()
+                    .ok_or("Microsoft didn't return the category list.")?;
+                let remote_cats: Vec<crate::categories::Category> =
+                    list.iter().filter_map(crate::categories::from_graph).collect();
+                if let Some(existing) = remote_cats
+                    .iter()
+                    .find(|c| c.id != m.old_id && crate::categories::same_name(&c.name, &m.new_name))
+                {
+                    if !existing.id.is_empty() {
+                        m.new_id = Some(existing.id.clone());
+                    }
+                    m.remote_created = true;
+                }
+                if !m.old_id.is_empty() && !remote_cats.iter().any(|c| c.id == m.old_id) {
+                    m.remote_deleted = true;
+                }
+                s.save_category_rename_migration(account, &m)?;
+            }
+            if !m.remote_created {
+                m.remote_attempted = true;
+                s.save_category_rename_migration(account, &m)?;
+                let answer = call(
+                    s,
+                    cfg,
+                    json!({"op":"category-create","name":m.new_name,"color":m.color}),
+                )?;
+                let nid = val(&answer, "/category/id");
+                if !nid.is_empty() {
+                    m.new_id = Some(nid);
+                }
+                m.remote_created = true;
+                s.save_category_rename_migration(account, &m)?;
+            }
+        }
+        if !m.remote_deleted {
+            if !m.old_id.is_empty() && m.new_id.as_deref() != Some(m.old_id.as_str()) {
+                call(s, cfg, json!({"op":"category-delete","id":m.old_id}))?;
+            }
+            m.remote_deleted = true;
+            s.save_category_rename_migration(account, &m)?;
+        }
+    } else {
+        m.remote_attempted = true;
+        m.remote_created = true;
+        m.remote_deleted = true;
+    }
+    let updated = s.apply_rename_master_step(account, &mut m)?;
+    s.apply_rename_batches(account, &mut m, crate::store::CATEGORY_RENAME_BATCH, usize::MAX)?;
+    Ok((updated, m.affected_messages))
+}
+fn label_folder_ids(folders: &Value) -> HashSet<String> {
+    folders
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["role"] == "label")
+        .map(|f| val(f, "/id"))
+        .filter(|id| !id.is_empty())
+        .collect()
+}
 fn sync(s: &Store, account: &str) -> Result<Value> {
     let _guard = AccountSync::claim(s, account)?;
     let config = s.config(account)?;
@@ -291,11 +447,18 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
         return Ok(json!({}));
     }
     let queue_result = drain(s, account, &config);
+    if config["provider"] == "outlook" && s.category_rename_migration(account)?.is_some() {
+        if let Some(_edit) = s.try_begin_category_change(account) {
+            let _ = resume_category_rename(s, account, Some(&config));
+        }
+    }
+    let cal_queue_result = drain_calendar_queue(s, account, &config);
     let cat_version = s.category_version(account);
     let rules = s.rules(account)?;
     let mut seen = HashSet::new();
     let mut fresh = vec![];
     let mut labels = Value::Null;
+    let mut bridge_label_folders = label_folder_ids(&config["folders"]);
     let mut t = Transport::open(
         s,
         &config,
@@ -307,6 +470,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
             break;
         }
         if event["folders"].is_array() {
+            bridge_label_folders = label_folder_ids(&event["folders"]);
             s.change_folders(account, Some(&event["folders"]), None)?;
         } else if let Some(list) = event["masterCategories"].as_array() {
             let cats: Vec<crate::categories::Category> =
@@ -333,7 +497,20 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
                             need.push(remote);
                             continue;
                         };
-                        patch["categories"] = labels.get(key).cloned().unwrap_or_else(|| json!([]));
+                        // Preserve local Bareed colour categories on Proton while
+                        // refreshing Bridge virtual label memberships.
+                        let mut merged: Vec<String> = crate::categories::names_of(&old)
+                            .into_iter()
+                            .filter(|c| !bridge_label_folders.contains(c))
+                            .collect();
+                        if let Some(remote_labels) = labels.get(key).and_then(Value::as_array) {
+                            for lbl in remote_labels.iter().filter_map(Value::as_str) {
+                                if !merged.iter().any(|c| crate::categories::same_name(c, lbl)) {
+                                    merged.push(lbl.to_owned());
+                                }
+                            }
+                        }
+                        patch["categories"] = json!(merged);
                     }
                     s.merge_remote(account, &remote, &patch, &[])?;
                 } else {
@@ -377,6 +554,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
         }
     }
     queue_result?;
+    cal_queue_result?;
     Ok(json!({"newMail": fresh}))
 }
 
@@ -416,8 +594,13 @@ fn refresh_organizer(s: &Store, account: &str, kind: &str) -> Result<()> {
         return Err("Unknown collection.".into());
     }
     let _guard = AccountSync::claim(s, &format!("{account}/{kind}"))?;
-    let version = s.organizer_version(account, kind)?;
     let config = s.config(account)?;
+    let cal_queue_result = if kind == "calendar" {
+        drain_calendar_queue(s, account, &config)
+    } else {
+        Ok(())
+    };
+    let version = s.organizer_version(account, kind)?;
     let mut seen = HashSet::new();
     // Calendar sync covers a window; only events starting inside it may be pruned.
     let now = Utc::now();
@@ -491,6 +674,7 @@ fn refresh_organizer(s: &Store, account: &str, kind: &str) -> Result<()> {
             message: format!("Some calendars couldn't be refreshed: {}.", text.join("; ")),
         }));
     }
+    cal_queue_result?;
     Ok(())
 }
 
@@ -680,7 +864,20 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             crate::attachments::write(&path, &bytes)?;
             return Ok(json!({"message":format!("Saved {}.", path.display())}));
         }
-        "mail" => s.mail_action(account, &id, b.clone())?,
+        "mail" => {
+            s.mail_action(account, &id, b.clone())?;
+            if val(b, "/type") == "categorize" && account != crate::calendar::LOCAL {
+                let name = val(b, "/value");
+                if s.config(account).ok().is_some_and(|c| c["provider"] == "imap")
+                    && crate::provider::mime::category_flag_checked(&name).is_none()
+                {
+                    return Ok(json!({
+                        "ok":true,
+                        "note":"Saved locally only: category name is too long to sync as an IMAP keyword."
+                    }));
+                }
+            }
+        }
         // One change to the messages of a conversation the user saw in one folder.
         "conversation" => {
             let ids: Vec<String> = b["messages"]
@@ -731,6 +928,11 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             if account != crate::calendar::LOCAL {
                 let config = s.config(account)?;
                 if config["provider"] == "outlook" {
+                    if s.category_rename_migration(account)?.is_some() {
+                        if let Some(_edit) = s.try_begin_category_change(account) {
+                            resume_category_rename(s, account, Some(&config))?;
+                        }
+                    }
                     let version = s.category_version(account);
                     let answer = call(s, &config, json!({"op":"categories"}))?;
                     let list = answer["categories"]
@@ -746,39 +948,47 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
         "categories-create" => {
             let name = crate::categories::clean_name(&val(b, "/name"))?;
             let color = crate::categories::normalize_color(&val(b, "/color"))?;
+            let _edit = s.begin_category_change(account);
+            let config = if account != crate::calendar::LOCAL { Some(s.config(account)?) } else { None };
+            if s.category_rename_migration(account)?.is_some() {
+                resume_category_rename(s, account, config.as_ref())?;
+            }
             if s.categories(account)?
                 .iter()
                 .any(|c| crate::categories::same_name(&c.name, &name))
             {
                 return Err("A category with that name already exists.".into());
             }
-            s.begin_category_change(account);
             let mut remote_id: Option<String> = None;
-            if account != crate::calendar::LOCAL {
-                let config = s.config(account)?;
-                if config["provider"] == "outlook" {
-                    let answer = call(s, &config, json!({"op":"category-create","name":name,"color":color}))?;
-                    let cid = val(&answer, "/category/id");
-                    if !cid.is_empty() {
-                        remote_id = Some(cid);
-                    }
+            if let Some(cfg) = config.as_ref().filter(|c| c["provider"] == "outlook") {
+                let answer = call(s, cfg, json!({"op":"category-create","name":name,"color":color}))?;
+                let cid = val(&answer, "/category/id");
+                if !cid.is_empty() {
+                    remote_id = Some(cid);
                 }
             }
             let created = s.create_category(account, &name, &color, remote_id.as_deref())?;
-            return Ok(json!({"ok":true,"category":created,"categories":s.categories(account)?}));
+            let mut out = json!({"ok":true,"category":created,"categories":s.categories(account)?});
+            if config.as_ref().is_some_and(|c| c["provider"] == "imap")
+                && crate::provider::mime::category_flag_checked(&name).is_none()
+            {
+                out["note"] = json!("Category created locally only: name is too long to sync as an IMAP keyword.");
+            }
+            return Ok(out);
         }
         "categories-recolor" => {
             let cid = required(b, "/id")?;
             let color = crate::categories::normalize_color(&val(b, "/color"))?;
+            let _edit = s.begin_category_change(account);
+            let config = if account != crate::calendar::LOCAL { Some(s.config(account)?) } else { None };
+            if s.category_rename_migration(account)?.is_some() {
+                resume_category_rename(s, account, config.as_ref())?;
+            }
             if !s.categories(account)?.iter().any(|c| c.id == cid) {
                 return Err("Category not found.".into());
             }
-            s.begin_category_change(account);
-            if account != crate::calendar::LOCAL {
-                let config = s.config(account)?;
-                if config["provider"] == "outlook" {
-                    call(s, &config, json!({"op":"category-recolor","id":cid,"color":color}))?;
-                }
+            if let Some(cfg) = config.as_ref().filter(|c| c["provider"] == "outlook") {
+                call(s, cfg, json!({"op":"category-recolor","id":cid,"color":color}))?;
             }
             let updated = s.recolor_category(account, &cid, &color)?;
             return Ok(json!({"ok":true,"category":updated,"categories":s.categories(account)?}));
@@ -786,6 +996,23 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
         "categories-rename" => {
             let cid = required(b, "/id")?;
             let new_name = crate::categories::clean_name(&val(b, "/name"))?;
+            let _edit = s.begin_category_change(account);
+            let config = if account != crate::calendar::LOCAL { Some(s.config(account)?) } else { None };
+            if let Some(existing) = s.category_rename_migration(account)? {
+                let same_target = (existing.old_id == cid || existing.new_id.as_deref() == Some(cid.as_str()))
+                    && crate::categories::same_name(&existing.new_name, &new_name);
+                if same_target {
+                    let (updated, affected) = resume_category_rename(s, account, config.as_ref())?;
+                    let mut out = json!({"ok":true,"category":updated,"affected":affected,"categories":s.categories(account)?});
+                    if config.as_ref().is_some_and(|c| c["provider"] == "imap")
+                        && crate::provider::mime::category_flag_checked(&new_name).is_none()
+                    {
+                        out["note"] = json!("Category saved locally only: name is too long to sync as an IMAP keyword.");
+                    }
+                    return Ok(out);
+                }
+                resume_category_rename(s, account, config.as_ref())?;
+            }
             let list = s.categories(account)?;
             let Some(old) = list.iter().find(|c| c.id == cid).cloned() else {
                 return Err("Category not found.".into());
@@ -801,60 +1028,63 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             } else {
                 old.color.clone()
             };
-            s.begin_category_change(account);
-            let mut new_id: Option<String> = None;
             if old.name == new_name {
                 if color != old.color {
-                    if account != crate::calendar::LOCAL {
-                        let config = s.config(account)?;
-                        if config["provider"] == "outlook" {
-                            call(s, &config, json!({"op":"category-recolor","id":cid,"color":color}))?;
-                        }
+                    if let Some(cfg) = config.as_ref().filter(|c| c["provider"] == "outlook") {
+                        call(s, cfg, json!({"op":"category-recolor","id":cid,"color":color}))?;
                     }
                     let updated = s.recolor_category(account, &cid, &color)?;
                     return Ok(json!({"ok":true,"category":updated,"affected":0,"categories":s.categories(account)?}));
                 }
                 return Ok(json!({"ok":true,"category":old,"affected":0,"categories":list}));
             }
-            if account != crate::calendar::LOCAL {
-                let config = s.config(account)?;
-                if config["provider"] == "outlook" {
-                    let answer = call(
-                        s,
-                        &config,
-                        json!({"op":"category-rename","id":cid,"name":new_name,"color":color}),
-                    )?;
-                    let nid = val(&answer, "/category/id");
-                    if !nid.is_empty() {
-                        new_id = Some(nid);
-                    }
-                }
+            let migration = crate::store::CategoryRenameMigration {
+                old_id: cid.clone(),
+                old_name: old.name.clone(),
+                new_name: new_name.clone(),
+                color: color.clone(),
+                new_id: None,
+                remote_attempted: false,
+                remote_created: false,
+                remote_deleted: false,
+                master_updated: false,
+                messages_done: false,
+                events_done: false,
+                affected_messages: 0,
+            };
+            s.save_category_rename_migration(account, &migration)?;
+            let (updated, affected) = resume_category_rename(s, account, config.as_ref())?;
+            let mut out = json!({"ok":true,"category":updated,"affected":affected,"categories":s.categories(account)?});
+            if config.as_ref().is_some_and(|c| c["provider"] == "imap")
+                && crate::provider::mime::category_flag_checked(&new_name).is_none()
+            {
+                out["note"] = json!("Category saved locally only: name is too long to sync as an IMAP keyword.");
             }
-            let (updated, affected) =
-                s.rename_category(account, &cid, &new_name, Some(&color), new_id.as_deref())?;
-            return Ok(json!({"ok":true,"category":updated,"affected":affected,"categories":s.categories(account)?}));
+            return Ok(out);
         }
         "categories-delete" => {
             let cid = required(b, "/id")?;
+            let _edit = s.begin_category_change(account);
+            let config = if account != crate::calendar::LOCAL { Some(s.config(account)?) } else { None };
+            if s.category_rename_migration(account)?.is_some() {
+                resume_category_rename(s, account, config.as_ref())?;
+            }
             if !s.categories(account)?.iter().any(|c| c.id == cid) {
                 return Err("Category not found.".into());
             }
-            s.begin_category_change(account);
-            if account != crate::calendar::LOCAL {
-                let config = s.config(account)?;
-                if config["provider"] == "outlook" {
-                    call(s, &config, json!({"op":"category-delete","id":cid}))?;
-                }
+            if let Some(cfg) = config.as_ref().filter(|c| c["provider"] == "outlook") {
+                call(s, cfg, json!({"op":"category-delete","id":cid}))?;
             }
             s.delete_category(account, &cid)?;
             return Ok(json!({"ok":true,"categories":s.categories(account)?}));
         }
         "event-categories" => {
             let eid = required(b, "/id")?;
-            let mut ev = s.record(account, "calendar", &eid)?;
-            let mut cats = crate::categories::names_of(&ev);
             let change = val(b, "/type");
             let name = crate::categories::clean_name(&val(b, "/value"))?;
+            let _ev_lock = s.lock_event(account, &eid);
+            let ev = s.record(account, "calendar", &eid)?;
+            let mut cats = crate::categories::names_of(&ev);
             match change.as_str() {
                 "categorize" => {
                     if !cats.iter().any(|c| crate::categories::same_name(c, &name)) {
@@ -866,6 +1096,7 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                 }
                 _ => return Err("Unknown category change.".into()),
             }
+            let mut reconciled = cats.clone();
             if account != crate::calendar::LOCAL {
                 let config = s.config(account)?;
                 if config["provider"] == "outlook" {
@@ -880,12 +1111,14 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                     if !cal.is_empty() {
                         request["calendar"] = json!(cal);
                     }
-                    call(s, &config, request)?;
+                    let patched = call(s, &config, request)?;
+                    if patched["categories"].is_array() {
+                        reconciled = crate::categories::names_of(&patched);
+                    }
                 }
             }
-            ev["categories"] = json!(cats);
-            s.save_item(account, "calendar", ev)?;
-            return Ok(json!({"ok":true}));
+            let saved = s.update_event_categories(account, &eid, &reconciled)?;
+            return Ok(json!({"ok":true,"categories":saved}));
         }
         "signature" => {
             let signature = crate::signature::Signature {
@@ -936,6 +1169,16 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
         }
         "item" | "remove-item" => {
             let mut v = b.clone();
+            let existing_event_id = if kind == "calendar" {
+                if op == "item" { val(b, "/id") } else { id.clone() }
+            } else {
+                String::new()
+            };
+            let _ev_lock = if !existing_event_id.is_empty() {
+                Some(s.lock_event(account, &existing_event_id))
+            } else {
+                None
+            };
             // Items kept on this computer without a mailbox have no provider copy.
             let provider = if account != crate::calendar::LOCAL && kind != "drafts" {
                 Some(s.config(account)?)

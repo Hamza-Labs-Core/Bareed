@@ -153,6 +153,9 @@ export component Desktop inherits Window {
     in-out property <string> cat-edit-name;
     in-out property <string> cat-edit-color: "preset0";
     in property <string> cat-edit-color-label: "Red";
+    in-out property <string> cat-delete-id;
+    in-out property <string> cat-delete-name;
+    in property <string> cat-delete-note;
     callback toggle-category(string, bool);
     callback open-category-dialog(bool);
     callback close-category-dialog();
@@ -160,6 +163,8 @@ export component Desktop inherits Window {
     callback start-edit-category(string);
     callback cancel-edit-category();
     callback save-category();
+    callback start-delete-category(string);
+    callback cancel-delete-category();
     callback delete-category(string);
     property <[string]> pages: ["Mail","Calendar","People","Tasks","Rules","Accounts"];
     property <[image]> folder-icons: [@image-url("icons/inbox.svg"), @image-url("icons/starred.svg"), @image-url("icons/sent.svg"), @image-url("icons/drafts.svg"), @image-url("icons/archive.svg"), @image-url("icons/trash.svg")];
@@ -600,8 +605,18 @@ export component Desktop inherits Window {
                                 Rectangle { y:11px; width:12px; height:12px; border-radius:6px; background: c.has-color ? c.swatch : Colors.chip-ink; }
                                 Label { text:c.name; horizontal-stretch:1; font-weight:500; }
                                 Action { text:"Edit"; hint:"Edit " + c.name; height:26px; trigger => { if (!root.busy) { root.start-edit-category(c.id); } } }
-                                Action { text:"Delete"; hint:"Delete " + c.name; height:26px; trigger => { if (!root.busy) { root.delete-category(c.id); } } }
+                                Action { text:"Delete"; hint:"Delete " + c.name; height:26px; trigger => { if (!root.busy) { root.start-delete-category(c.id); } } }
                             }
+                        }
+                    }
+                }
+                if root.cat-delete-id != "": Rectangle { background:Colors.list; border-radius:6px; border-width:1px; border-color:Colors.accent;
+                    VerticalLayout { padding:10px; spacing:6px;
+                        Label { text:"Delete \"" + root.cat-delete-name + "\"?"; font-weight:600; font-size:13px; height:20px; }
+                        Label { text:root.cat-delete-note; color:Colors.body; font-size:12px; wrap:word-wrap; }
+                        HorizontalLayout { alignment:end; spacing:8px;
+                            Action { text:"Cancel"; height:28px; trigger => { if (!root.busy) { root.cancel-delete-category(); } } }
+                            Action { text:"Delete category"; primary:true; height:28px; trigger => { if (!root.busy) { root.delete-category(root.cat-delete-id); } } }
                         }
                     }
                 }

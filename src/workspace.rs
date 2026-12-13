@@ -185,6 +185,54 @@ fn choose(label: &str, options: &[&str]) -> Field {
         ..field(label, options[0].into())
     }
 }
+/// Captures an optimistic category toggle so the UI can revert it if the
+/// background worker queue rejects the job or the provider call fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CategoryToggle {
+    pub item_id: String,
+    pub previous: Vec<String>,
+    pub name: String,
+    pub added: bool,
+}
+
+/// Applies one category toggle (`add` or remove) to a category list.
+pub(crate) fn apply_category_toggle(current: &[String], name: &str, add: bool) -> Vec<String> {
+    let mut assigned = categories::dedupe_names(current.iter().cloned());
+    if add {
+        if !assigned.iter().any(|c| categories::same_name(c, name)) {
+            assigned.push(name.to_owned());
+        }
+    } else {
+        assigned.retain(|c| !categories::same_name(c, name));
+    }
+    assigned
+}
+
+/// Computes the reverted category list when an optimistic toggle fails.
+/// On immediate queue rejection (`exact_previous == true`), restores the exact
+/// snapshot from before the click. On asynchronous provider failure, undoes
+/// only this failed toggle so any earlier succeeded toggle stays intact.
+pub(crate) fn revert_category_toggle_list(
+    current: &[String],
+    toggle: &CategoryToggle,
+    exact_previous: bool,
+) -> Vec<String> {
+    if exact_previous {
+        return toggle.previous.clone();
+    }
+    if toggle.added {
+        apply_category_toggle(current, &toggle.name, false)
+    } else {
+        let original = toggle
+            .previous
+            .iter()
+            .find(|c| categories::same_name(c, &toggle.name))
+            .map(String::as_str)
+            .unwrap_or(&toggle.name);
+        apply_category_toggle(current, original, true)
+    }
+}
+
 pub struct Workspace {
     pub reader: crate::reader::Reader,
     pub view_version: u64,
@@ -250,6 +298,8 @@ pub struct Workspace {
     auto_reply_versions: std::collections::HashMap<String, u64>,
     /// When the banner next changes on its own (a schedule starting or ending).
     auto_reply_due: std::cell::Cell<Option<chrono::DateTime<chrono::Utc>>>,
+    /// Optimistic category toggle awaiting dispatch, for rollback on rejection/failure.
+    last_category_toggle: Option<CategoryToggle>,
 }
 impl Workspace {
     pub fn new(reader: crate::reader::Reader, accounts: Vec<Account>) -> Result<Self> {
@@ -300,6 +350,7 @@ impl Workspace {
             settings_account: String::new(),
             auto_reply_versions: Default::default(),
             auto_reply_due: Default::default(),
+            last_category_toggle: None,
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
@@ -1922,6 +1973,7 @@ impl Workspace {
                 }
                 if ui.get_cat_manage_open() && self.current().id == account && op != "categories-sync" {
                     self.cancel_edit_category(ui);
+                    self.cancel_delete_category(ui);
                 }
                 self.sync_category_ui(ui);
             }
@@ -1973,17 +2025,17 @@ impl Workspace {
             return Err("Select an item first.".into());
         }
         let name = categories::clean_name(name)?;
-        let mut assigned = categories::names_of(&self.selected);
-        if add {
-            if !assigned.iter().any(|c| categories::same_name(c, &name)) {
-                assigned.push(name.clone());
-            }
-        } else {
-            assigned.retain(|c| !categories::same_name(c, &name));
-        }
+        let previous = categories::names_of(&self.selected);
+        let assigned = apply_category_toggle(&previous, &name, add);
         if let Some(obj) = self.selected.as_object_mut() {
             obj.insert("categories".into(), json!(assigned));
         }
+        self.last_category_toggle = Some(CategoryToggle {
+            item_id: id.clone(),
+            previous,
+            name: name.clone(),
+            added: add,
+        });
         let master = self.current().categories.clone();
         ui.set_cat_options(model(category_options(&assigned, &master)));
         if self.section == "Calendar" {
@@ -2000,16 +2052,46 @@ impl Workspace {
             "body":{"type":if add {"categorize"} else {"uncategorize"},"value":name}
         })))
     }
+    pub fn take_last_category_toggle(&mut self) -> Option<CategoryToggle> {
+        self.last_category_toggle.take()
+    }
+    /// Reverts an optimistic category toggle on the currently selected item and
+    /// immediately updates visible chips and popover checkboxes.
+    pub fn revert_category_toggle(&mut self, toggle: &CategoryToggle, exact_previous: bool, ui: &Desktop) {
+        if self.selected_id != toggle.item_id || !self.selected.is_object() {
+            return;
+        }
+        let current = categories::names_of(&self.selected);
+        let reverted = revert_category_toggle_list(&current, toggle, exact_previous);
+        if let Some(obj) = self.selected.as_object_mut() {
+            obj.insert("categories".into(), json!(reverted));
+        }
+        self.sync_category_ui(ui);
+    }
+    /// Reconciles the currently selected item's visible categories with what
+    /// the provider confirmed.
+    pub fn reconcile_selected_categories(&mut self, item_id: &str, cats: &Value, ui: &Desktop) {
+        if self.selected_id != item_id || !self.selected.is_object() || !cats.is_array() {
+            return;
+        }
+        let normalized = categories::names_of(&json!({"categories": cats}));
+        if let Some(obj) = self.selected.as_object_mut() {
+            obj.insert("categories".into(), json!(normalized));
+        }
+        self.sync_category_ui(ui);
+    }
     /// Opens the Manage / New Category dialog behind the Categorize menu.
     pub fn open_category_dialog(&mut self, _new_only: bool, ui: &Desktop) {
         ui.set_cat_menu_open(false);
         ui.set_cat_manage_account(self.current().email.clone().into());
         ui.set_cat_manage_list(model(category_options(&[], &self.current().categories)));
         self.cancel_edit_category(ui);
+        self.cancel_delete_category(ui);
         ui.set_status("".into());
         ui.set_cat_manage_open(true);
     }
     pub fn close_category_dialog(&mut self, ui: &Desktop) {
+        self.cancel_delete_category(ui);
         ui.set_cat_manage_open(false);
         ui.set_busy(false);
         ui.set_status("".into());
@@ -2024,6 +2106,7 @@ impl Workspace {
         let Some(cat) = self.current().categories.iter().find(|c| c.id == id) else {
             return;
         };
+        self.cancel_delete_category(ui);
         ui.set_cat_edit_id(cat.id.clone().into());
         ui.set_cat_edit_name(cat.name.clone().into());
         let code = categories::preset(&cat.color).map(|p| p.code).unwrap_or("preset0");
@@ -2035,6 +2118,20 @@ impl Workspace {
         ui.set_cat_edit_name("".into());
         let next = categories::next_unused_color(&self.current().categories);
         self.pick_category_color(next, ui);
+    }
+    pub fn start_delete_category(&self, id: &str, ui: &Desktop) {
+        let Some(cat) = self.current().categories.iter().find(|c| c.id == id) else {
+            return;
+        };
+        ui.set_cat_delete_id(cat.id.clone().into());
+        ui.set_cat_delete_name(cat.name.clone().into());
+        ui.set_cat_delete_note(categories::DELETE_NOTE.into());
+        ui.set_status("".into());
+    }
+    pub fn cancel_delete_category(&self, ui: &Desktop) {
+        ui.set_cat_delete_id("".into());
+        ui.set_cat_delete_name("".into());
+        ui.set_cat_delete_note("".into());
     }
     pub fn save_category(&self, ui: &Desktop) -> Result<Option<Value>> {
         let name = categories::clean_name(ui.get_cat_edit_name().as_str())?;
@@ -2055,10 +2152,11 @@ impl Workspace {
             })))
         }
     }
-    pub fn delete_category(&self, id: &str, _ui: &Desktop) -> Result<Option<Value>> {
+    pub fn delete_category(&self, id: &str, ui: &Desktop) -> Result<Option<Value>> {
         if id.is_empty() {
             return Ok(None);
         }
+        self.cancel_delete_category(ui);
         Ok(Some(json!({
             "op":"categories-delete",
             "account":self.current().id,
@@ -3020,5 +3118,46 @@ mod account_settings_tests {
         assert!(opts[0].checked && opts[0].has_color, "case-insensitive check for Bills");
         assert!(!opts[1].checked, "Work unchecked");
         assert!(opts[4].checked && !opts[4].has_color && opts[4].name == "Legacy", "non-master assigned category still uncheckable");
+    }
+
+    #[test]
+    fn optimistic_category_toggle_reverts_on_queue_rejection_and_provider_failure() {
+        let initial = vec!["Bills".to_owned()];
+        let after_add = apply_category_toggle(&initial, "VIP", true);
+        assert_eq!(after_add, vec!["Bills", "VIP"]);
+        let toggle_add = CategoryToggle {
+            item_id: "ev1".into(),
+            previous: initial.clone(),
+            name: "VIP".into(),
+            added: true,
+        };
+        // Queue rejection restores the exact pre-toggle snapshot.
+        assert_eq!(revert_category_toggle_list(&after_add, &toggle_add, true), initial);
+
+        // Async provider failure on a second toggle ("Travel") removes only "Travel"
+        // and preserves the earlier succeeded toggle ("VIP").
+        let after_second = apply_category_toggle(&after_add, "Travel", true);
+        let toggle_second = CategoryToggle {
+            item_id: "ev1".into(),
+            previous: after_add.clone(),
+            name: "Travel".into(),
+            added: true,
+        };
+        assert_eq!(revert_category_toggle_list(&after_second, &toggle_second, false), after_add);
+
+        // Async failure when uncategorizing restores the removed category with its prior spelling.
+        let after_remove = apply_category_toggle(&after_add, "bills", false);
+        assert_eq!(after_remove, vec!["VIP"]);
+        let toggle_remove = CategoryToggle {
+            item_id: "ev1".into(),
+            previous: after_add.clone(),
+            name: "bills".into(),
+            added: false,
+        };
+        assert_eq!(revert_category_toggle_list(&after_remove, &toggle_remove, false), vec!["VIP", "Bills"]);
+
+        // Delete dialog explanation clarifies that existing assignments remain (as in Outlook).
+        assert!(categories::DELETE_NOTE.to_lowercase().contains("existing"));
+        assert!(categories::DELETE_NOTE.to_lowercase().contains("remain"));
     }
 }

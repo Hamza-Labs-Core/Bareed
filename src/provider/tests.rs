@@ -72,8 +72,8 @@ fn imap_uses_starttls_pinned_certificate_and_confirms_changes() {
     assert_eq!(events[0], json!({"ready":true}));
     assert_eq!(events[1], json!({"remote":key}));
     assert!(val(&events[2], "/error").contains("UID changed"));
-    // Proton categories are labels; "Bills" is not one Bridge exposes.
-    assert!(val(&events[3], "/error").contains("label"));
+    // Proton keeps colour categories local-only and acks locally instead of failing the queue.
+    assert_eq!(events[3], json!({"remote":key}));
     assert_eq!(events[4], json!({"remote":r#"["Archive",99,12]"#}));
     assert_eq!(state.lock().unwrap().moved_to.as_deref(), Some("Archive"));
     assert_eq!(events[5], json!({"ok":true}));
@@ -993,5 +993,145 @@ fn imap_keywords_round_trip_with_permanentflags_and_stay_local_without() {
         .find_map(|e| e["heads"].as_array().and_then(|h| h.first()).cloned())
         .unwrap();
     assert!(head.get("categories").is_none(), "sync without PERMANENTFLAGS \\* must not wipe local categories");
+    c.logout();
+}
+
+#[test]
+fn graph_rename_auth_retry_on_delete_never_repeats_post_and_consent_error_names_categories() {
+    let delete_attempts = Arc::new(Mutex::new(0usize));
+    let da2 = delete_attempts.clone();
+    let fail_consent = Arc::new(Mutex::new(false));
+    let fc2 = fail_consent.clone();
+    let (url, log) = http(move |r| {
+        let (method, path, _, body) = parts(r);
+        if method == "POST" && path == "/token" {
+            if *fc2.lock().unwrap() {
+                return (400, json!({"error":"invalid_grant"}).to_string());
+            }
+            return (
+                200,
+                json!({"access_token":"upgraded-token","refresh_token":"r-upgraded","expires_in":3600}).to_string(),
+            );
+        }
+        match (method.as_str(), path.as_str()) {
+            ("POST", "/v1.0/me/outlook/masterCategories") => (
+                201,
+                json!({"id":"g-new","displayName":body["displayName"],"color":body["color"]}).to_string(),
+            ),
+            ("DELETE", "/v1.0/me/outlook/masterCategories/g-old") => {
+                let mut n = da2.lock().unwrap();
+                *n += 1;
+                if *n == 1 && !r.headers.contains("Bearer upgraded-token") {
+                    return (403, json!({"error":{"code":"ErrorAccessDenied"}}).to_string());
+                }
+                (204, String::new())
+            }
+            ("GET", "/v1.0/me/outlook/masterCategories") => {
+                (403, json!({"error":{"code":"ErrorAccessDenied"}}).to_string())
+            }
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+
+    // POST succeeds on initial token; DELETE gets 403 -> retries ONLY DELETE after token upgrade.
+    let (events, result) = run_with(
+        json!({"op":"category-rename","id":"g-old","name":"Finance","color":"preset4","config":outlook(&url, &url)}),
+        &[],
+    );
+    result.unwrap();
+    assert_eq!(events[0]["credentials"]["oauth"]["refreshToken"], "r-upgraded");
+    assert_eq!(events[1]["category"]["id"], "g-new");
+    let posts = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == "/v1.0/me/outlook/masterCategories")
+        .count();
+    let deletes = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "DELETE" && r.path == "/v1.0/me/outlook/masterCategories/g-old")
+        .count();
+    assert_eq!(posts, 1, "403 on DELETE must not repeat POST");
+    assert_eq!(deletes, 2, "DELETE retried once with upgraded token");
+
+    // Missing MailboxSettings.ReadWrite consent produces category-specific error, not automatic replies.
+    *fail_consent.lock().unwrap() = true;
+    let (_, err) = run_with(json!({"op":"categories","config":outlook(&url, &url)}), &[]);
+    let msg = err.unwrap_err().to_string();
+    assert_eq!(msg, crate::categories::NEEDS_CONSENT);
+    assert!(msg.to_lowercase().contains("categories"), "{msg}");
+    assert!(!msg.to_lowercase().contains("automatic replies"), "{msg}");
+}
+
+#[test]
+fn imap_empty_omitted_specific_permanentflags_oversized_unicode_and_stored_spelling() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        allow_keywords: true,
+        exact_remove_case: true,
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = json!({
+        "provider":"imap","email":"user@example.test","username":"user","password":"pw",
+        "imapHost":"127.0.0.1","imapPort":port,"imapTls":"STARTTLS",
+        "smtpHost":"127.0.0.1","smtpPort":1,"smtpTls":"STARTTLS"
+    });
+    let mut c = imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
+    c.login("user", "pw").unwrap();
+    let folders = imap::folders(&config, &mut c).unwrap();
+    let key = imap::remote_key("INBOX", 42, 7);
+
+    // 1. Omitted PERMANENTFLAGS, empty PERMANENTFLAGS (), and specific-only PERMANENTFLAGS (no \*):
+    //    apply keeps local-only (no STORE) and sync omits categories so local categories survive.
+    let specific = format!(r"\Seen \Flagged {}", mime::category_flag("Bills"));
+    for ov in [None, Some(String::new()), Some(specific)] {
+        {
+            let mut s = state.lock().unwrap();
+            s.permanent_flags_override = Some(ov.clone());
+            s.stored.clear();
+        }
+        assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Bills"})).unwrap(), key);
+        assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Bills"})).unwrap(), key);
+        assert!(state.lock().unwrap().stored.is_empty(), "must not STORE for {ov:?}");
+        let (mut io, out) = capture(&[json!([key])]);
+        imap::sync(&mut io, &config, &mut c, &folders, &json!({})).unwrap();
+        let evs = events(&out);
+        let head = evs.iter().find_map(|e| e["heads"].as_array().and_then(|h| h.first()).cloned()).unwrap();
+        assert!(head.get("categories").is_none(), "head must omit categories for {ov:?}");
+        let msg = evs.iter().find_map(|e| e.get("message").cloned()).unwrap();
+        assert!(msg.get("categories").is_none(), "message must omit categories for {ov:?}");
+    }
+
+    // 2. Oversized Unicode category name exceeds MAX_IMAP_KEYWORD_LEN -> kept local-only, no STORE.
+    let long_unicode = "🚀".repeat(60); // 240 UTF-8 bytes -> >384 Base32 bytes (>200 limit)
+    assert!(mime::category_flag(&long_unicode).len() > mime::MAX_IMAP_KEYWORD_LEN);
+    assert!(mime::category_flag_checked(&long_unicode).is_none());
+    {
+        let mut s = state.lock().unwrap();
+        s.permanent_flags_override = None;
+        s.stored.clear();
+    }
+    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":long_unicode})).unwrap(), key);
+    assert!(state.lock().unwrap().stored.is_empty(), "oversized keyword must never be sent to IMAP STORE");
+
+    // 3. Removal uses the exact stored keyword spelling (both lowercase keyword and case-variant name).
+    let stored_lower_flag = mime::category_flag("bills").to_lowercase();
+    {
+        let mut s = state.lock().unwrap();
+        s.keywords.clear();
+        s.keywords.insert(stored_lower_flag.clone());
+        s.stored.clear();
+    }
+    // Uncategorizing "Bills" removes the server's exact "bareed-<base32('bills')>" spelling!
+    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Bills"})).unwrap(), key);
+    assert!(state.lock().unwrap().keywords.is_empty(), "stored keyword removed with exact spelling");
+    assert!(
+        state.lock().unwrap().stored.iter().any(|cmd| cmd.contains(&format!("-FLAGS ({stored_lower_flag})"))),
+        "STORE must use exact stored spelling: {:?}",
+        state.lock().unwrap().stored
+    );
     c.logout();
 }
