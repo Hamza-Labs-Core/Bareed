@@ -369,6 +369,8 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
             s.backfilled_folder(account, fid)?;
         } else if event["backfillFinished"] == true {
             s.backfill_finished(account)?;
+        } else if let Some(overrides) = event["classificationOverrides"].as_array() {
+            s.sync_sender_overrides(account, overrides)?;
         }
     }
     queue_result?;
@@ -676,6 +678,78 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             return Ok(json!({"message":format!("Saved {}.", path.display())}));
         }
         "mail" => s.mail_action(account, &id, b.clone())?,
+        "classification-override" => {
+            let address = required(b, "/address")?;
+            let name = val(b, "/name");
+            let tab = crate::focused::normalize(&val(b, "/classifyAs"))
+                .ok_or("Unknown inbox tab.")?;
+            let config = s.config(account)?;
+            let is_outlook = config["provider"] == "outlook";
+            let mut remote_id = String::new();
+            if is_outlook {
+                let ans = call(
+                    s,
+                    &config,
+                    json!({"op":"classification-override","address":address,"name":name,"classifyAs":tab}),
+                )?;
+                remote_id = val(&ans, "/override/id");
+            }
+            s.set_sender_override(
+                account,
+                &address,
+                &name,
+                tab,
+                (!remote_id.is_empty()).then_some(remote_id.as_str()),
+            )?;
+            let inbox = {
+                let explicit = val(b, "/folder");
+                if !explicit.is_empty() {
+                    explicit
+                } else {
+                    config["folders"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|f| val(f, "/role") == "inbox")
+                        .map(|f| val(f, "/id"))
+                        .unwrap_or_else(|| "Inbox".into())
+                }
+            };
+            let moved = s.reclassify_sender_in_inbox(account, &inbox, &address, tab, is_outlook)?;
+            return Ok(json!({"ok":true,"address":address,"classifyAs":tab,"moved":moved}));
+        }
+        "print-message" => {
+            if !matches!(kind.as_str(), "Mail" | "drafts") {
+                return Err("Only messages can be printed here.".into());
+            }
+            let record = s.record(account, &kind, &id)?;
+            let html = crate::print::render_message(&record, kind == "drafts");
+            let path = crate::print::write_document(&s.root, &html)?;
+            let note = crate::print::launch(&path)?;
+            return Ok(json!({"message":note,"path":path.to_string_lossy()}));
+        }
+        "print-calendar" => {
+            let day = NaiveDate::parse_from_str(&required(b, "/day")?, "%Y-%m-%d")?;
+            let week = b["week"] == true;
+            let hidden = s.hidden_calendars(account)?;
+            let events: Vec<crate::calendar::Event> = s
+                .events(account)?
+                .into_iter()
+                .filter(|v| !hidden.contains(&val(v, "/calendarId")))
+                .filter_map(|v| crate::calendar::event_in(&chrono::Local, v))
+                .collect();
+            let label = if account == crate::calendar::LOCAL {
+                "On this computer".to_owned()
+            } else {
+                s.config(account)
+                    .map(|c| val(&c, "/email"))
+                    .unwrap_or_default()
+            };
+            let html = crate::print::render_calendar(day, week, &label, &events);
+            let path = crate::print::write_document(&s.root, &html)?;
+            let note = crate::print::launch(&path)?;
+            return Ok(json!({"ok":true,"status":note,"path":path.to_string_lossy()}));
+        }
         // One change to the messages of a conversation the user saw in one folder.
         "conversation" => {
             let ids: Vec<String> = b["messages"]
@@ -999,6 +1073,15 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                 "failed"
             };
             s.finish_send(account,&id,status,json!({"folder":"Sent","subject":draft["subject"],"body":{"content":draft["body"]},"isRead":true,"receivedDateTime":Utc::now().to_rfc3339(),"from":{"emailAddress":{"name":config["email"]}}}))?;
+            if status == "ok" {
+                let mut sent_to = vec![];
+                for field in ["to", "cc", "bcc"] {
+                    if let Ok(list) = crate::provider::mime::recipients(&val(&draft, &format!("/{field}"))) {
+                        sent_to.extend(list.into_iter().map(|(_, addr)| addr));
+                    }
+                }
+                let _ = s.note_correspondents(account, &sent_to);
+            }
             if status != "ok" {
                 return Ok(json!({"error":result["error"],"draftId":id,"revision":revision}));
             }

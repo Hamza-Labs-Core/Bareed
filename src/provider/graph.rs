@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.
 const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,replyTo,body,receivedDateTime,\
-isRead,flag,categories,importance,hasAttachments,internetMessageId,conversationId";
+isRead,flag,categories,importance,hasAttachments,internetMessageId,conversationId,inferenceClassification";
 /// A message whose request, files in base64 included, stays under this
 /// travels in one Graph request (Graph refuses bodies over about 4 MB);
 /// larger ones go through a draft.
@@ -278,6 +278,12 @@ impl Graph {
             "unflag" => json!({"flag":{"flagStatus":"notFlagged"}}),
             "mark read" => json!({"isRead":true}),
             "mark unread" => json!({"isRead":false}),
+            "classify" => {
+                let Some(tab) = crate::focused::normalize(&value) else {
+                    return Err("Unknown inbox tab.".into());
+                };
+                json!({"inferenceClassification":tab})
+            }
             _ => return Err("Unknown change.".into()),
         };
         self.req("PATCH", &path, &[], Some(&patch))?;
@@ -746,6 +752,51 @@ impl Graph {
         }
         Ok(result)
     }
+    /// Lists the user's Focused Inbox sender overrides from Microsoft Graph.
+    pub fn classification_overrides(&self) -> Result<Vec<Value>> {
+        let mut out = vec![];
+        self.pages("/me/inferenceClassification/overrides", &[], |item| {
+            out.push(item);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+    /// Creates or updates a Focused Inbox override ("Always move to Focused/Other")
+    /// for a sender via `/me/inferenceClassification/overrides`.
+    pub fn set_classification_override(&self, address: &str, name: &str, classify_as: &str) -> Result<Value> {
+        let address = address.trim();
+        if address.is_empty() {
+            return Err("Missing sender address.".into());
+        }
+        let Some(classify_as) = crate::focused::normalize(classify_as) else {
+            return Err("Unknown inbox tab.".into());
+        };
+        let existing = self.classification_overrides()?.into_iter().find(|o| {
+            val(o, "/senderEmailAddress/address").eq_ignore_ascii_case(address)
+                && !val(o, "/id").is_empty()
+        });
+        if let Some(found) = existing {
+            let id = val(&found, "/id");
+            let answer = self.req(
+                "PATCH",
+                &format!("/me/inferenceClassification/overrides/{}", quote(&id)),
+                &[],
+                Some(&json!({"classifyAs":classify_as})),
+            )?;
+            if answer.is_object() && !val(&answer, "/id").is_empty() {
+                return Ok(answer);
+            }
+            let mut updated = found;
+            updated["classifyAs"] = json!(classify_as);
+            return Ok(updated);
+        }
+        let sender_name = if name.trim().is_empty() { address } else { name.trim() };
+        let body = json!({
+            "classifyAs": classify_as,
+            "senderEmailAddress": {"name": sender_name, "address": address}
+        });
+        self.req("POST", "/me/inferenceClassification/overrides", &[], Some(&body))
+    }
     /// The automatic replies setting: GET /me/mailboxSettings, in Bareed's
     /// shape (see `autoreply`).
     pub fn auto_replies(&self) -> Result<Value> {
@@ -808,6 +859,11 @@ pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Resul
                 html_body(&mut m);
                 if m.get("flag").is_some() {
                     m["flagged"] = json!(m["flag"]["flagStatus"] == "flagged");
+                }
+                if let Some(raw) = m["inferenceClassification"].as_str() {
+                    if let Some(tab) = crate::focused::normalize(raw) {
+                        m["inferenceClassification"] = json!(tab);
+                    }
                 }
                 io.emit(&json!({"message":m,"incoming":folder["role"] == "inbox"}))?;
             }

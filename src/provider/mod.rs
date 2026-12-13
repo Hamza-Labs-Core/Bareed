@@ -185,6 +185,14 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 "organizer" => io.emit(&g.organizer(&data)?),
                 "rsvp" => io.emit(&g.respond(&data)?),
                 "meeting" => io.emit(&g.meeting(&val(&data, "/message"))?),
+                "classification-override" => {
+                    let item = g.set_classification_override(
+                        &val(&data, "/address"),
+                        &val(&data, "/name"),
+                        &val(&data, "/classifyAs"),
+                    )?;
+                    io.emit(&json!({"override":item}))
+                }
                 "connect" => {
                     config["folders"] = json!(g.folders()?);
                     io.emit(&json!({"account":config}))
@@ -193,6 +201,9 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     let folders = g.folders()?;
                     io.emit(&json!({"folders":folders}))?;
                     graph::sync(io, &g, &folders, &data["cursors"])?;
+                    if let Ok(overrides) = g.classification_overrides() {
+                        io.emit(&json!({"classificationOverrides":overrides}))?;
+                    }
                     if let Some(done) = data["backfill"].as_array() {
                         graph::backfill_conversations(io, &g, &folders, done)?;
                     }

@@ -787,6 +787,9 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
     );
     let kind = val(action, "/type");
     let value = val(action, "/value");
+    if kind == "classify" {
+        return Ok(remote.to_owned());
+    }
     let label = kind == "categorize" && config["provider"] == "proton";
     // Look the label up first: the UID check below must be the last thing
     // before the change, with no other SELECT in between.

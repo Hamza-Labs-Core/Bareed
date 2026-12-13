@@ -259,7 +259,7 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
         .header_raw("Importance")
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_else(|| "normal".into());
-    json!({
+    let mut record = json!({
         "html": html,
         "subject": m.subject().unwrap_or(""),
         "internetMessageId": m.message_id().map(|i| format!("<{i}>")).unwrap_or_default(),
@@ -274,7 +274,23 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
         "hasAttachments": !attachments.is_empty(),
         "attachments": attachments,
         "importance": if importance.is_empty() { "normal".into() } else { importance },
-    })
+    });
+    if m.header_raw("List-Unsubscribe")
+        .or_else(|| m.header_raw("List-Unsubscribe-Post"))
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        record["listUnsubscribe"] = json!(true);
+    }
+    if m.header_raw("List-Id").is_some_and(|s| !s.trim().is_empty()) {
+        record["listId"] = json!(true);
+    }
+    if let Some(p) = m.header_raw("Precedence").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+        record["precedence"] = json!(p);
+    }
+    if let Some(a) = m.header_raw("Auto-Submitted").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+        record["autoSubmitted"] = json!(a);
+    }
+    record
 }
 
 /// Bridge exposes one message under several folders and labels. Its internal

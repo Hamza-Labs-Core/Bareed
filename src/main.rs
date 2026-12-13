@@ -2,8 +2,10 @@
 mod attachments;
 mod autoreply;
 mod calendar;
+mod focused;
 mod install_paths;
 mod jobs;
+mod print;
 mod provider;
 mod reader;
 mod reminders;
@@ -147,7 +149,7 @@ impl WorkQueues {
     fn submit(&self, work: Work, network_account: bool) -> bool {
         let network = match work.request["op"].as_str() {
             Some("account" | "autoconfig" | "sync" | "refresh-organizer" | "check-invitation" | "auto-replies-read" | "auto-replies") => true,
-            Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => network_account,
+            Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp" | "classification-override") => network_account,
             _ => false,
         };
         (if network { &self.provider } else { &self.local })
@@ -325,6 +327,12 @@ fn workers(
                                     Some("disabled") => "Automatic replies are off.".into(),
                                     _ => "Automatic replies saved.".into(),
                                 },
+                                "print-calendar" => store::val(&v, "/status"),
+                                "classification-override" => format!(
+                                    "Always moving {} to {}.",
+                                    store::val(&v, "/address"),
+                                    if store::val(&v, "/classifyAs") == "other" { "Other" } else { "Focused" }
+                                ),
                                 _ => "Saved.".into(),
                             };
                             ui.set_status(
@@ -560,19 +568,21 @@ fn start() -> Result<()> {
             let theme = store.theme()?;
             let sync = store.sync_minutes()?;
             let conversations = store.conversations_view()?;
+            let focused = store.focused_inbox()?;
             #[cfg(windows)]
             let dark = windows_dark();
             #[cfg(unix)]
             let dark = false;
-            Ok((store, accounts, theme, dark, (sync, conversations)))
+            Ok((store, accounts, theme, dark, (sync, conversations, focused)))
         })()
         .map_err(|e| e.to_string());
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => ui.set_status(e.into()),
-            Ok((store, accounts, theme, system_dark, (sync, conversations))) => {
+            Ok((store, accounts, theme, system_dark, (sync, conversations, focused))) => {
                 SYSTEM_DARK.with(|c| c.set(system_dark));
                 ui.set_sync_minutes(sync);
                 ui.set_conversations(conversations);
+                ui.set_focused_enabled(focused);
                 // Mail stored before conversations were kept joins the index
                 // once, off the UI thread; lists group as soon as it is done.
                 let indexer = store.clone();
@@ -594,6 +604,7 @@ fn start() -> Result<()> {
                             }
                         }
                     }
+                    let _ = indexer.index_focused();
                 });
                 let settings_store = store.clone();
                 let settings_ui = ui.as_weak();
@@ -604,12 +615,17 @@ fn start() -> Result<()> {
                         match theme_rx.recv_timeout(Duration::from_secs(3)) {
                             Ok(mode) => {
                                 // Settings writes stay off the UI thread; "sync:N" is the sync interval.
-                                let saved = match (mode.strip_prefix("sync:"), mode.strip_prefix("conversations:")) {
-                                    (Some(n), _) => n
+                                let saved = match (
+                                    mode.strip_prefix("sync:"),
+                                    mode.strip_prefix("conversations:"),
+                                    mode.strip_prefix("focused:"),
+                                ) {
+                                    (Some(n), _, _) => n
                                         .parse()
                                         .map_err(|_| "Unsupported sync interval".into())
                                         .and_then(|n| settings_store.set_sync_minutes(n)),
-                                    (_, Some(on)) => settings_store.set_conversations_view(on == "1"),
+                                    (_, Some(on), _) => settings_store.set_conversations_view(on == "1"),
+                                    (_, _, Some(on)) => settings_store.set_focused_inbox(on == "1"),
                                     _ => settings_store.set_theme(&mode),
                                 };
                                 if let Err(error) = saved {
@@ -667,6 +683,7 @@ fn start() -> Result<()> {
                 match Workspace::new(reader, accounts) {
                     Ok(mut w) => {
                         w.conversations = conversations;
+                        w.focused_enabled = focused;
                         apply_theme(&ui, &theme);
                         ui.set_status("".into());
                         let _ = w.refresh(&ui);
@@ -711,6 +728,35 @@ fn start() -> Result<()> {
                     }
                 });
                 let _ = theme_tx.send(format!("conversations:{}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_toggle_focused({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_focused_enabled(on);
+                with_state(|w| {
+                    if let Err(e) = w.toggle_focused(on, &ui) {
+                        ui.set_status(e.to_string().into());
+                    }
+                });
+                let _ = theme_tx.send(format!("focused:{}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_select_inbox_tab({
+        let weak = ui.as_weak();
+        move |tab| {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_form().is_empty() {
+                    with_state(|w| {
+                        if let Err(e) = w.select_inbox_tab(&tab, &ui) {
+                            ui.set_status(e.to_string().into());
+                        }
+                    });
+                }
             }
         }
     });

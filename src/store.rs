@@ -350,6 +350,10 @@ impl Store {
         if store.db.get(&indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
             store.db.put(indexed, b"1")?;
         }
+        let focused_indexed = key(&["settings", "focused-index"]);
+        if store.db.get(&focused_indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
+            store.db.put(focused_indexed, b"1")?;
+        }
         Ok(store)
     }
     /// Bareed 0.6.1 and earlier did not keep Outlook's conversation IDs.
@@ -757,9 +761,9 @@ impl Store {
         let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
         tx.delete(&k)?;
         for family in [
-            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "cursor", "dirty", "label", "list",
-            "members", "msgid", "organizer-version", "pending", "record", "refby", "reindex", "reminded", "remote", "search",
-            "sequence", "signature", "thread", "topic",
+            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "correspondent", "cursor", "dirty", "label", "list",
+            "members", "msgid", "organizer-version", "override", "pending", "record", "refby", "reindex", "reminded", "remote", "search",
+            "sequence", "signature", "tablist", "tabstat", "tabthread", "thread", "topic",
         ] {
             for row in self.rows(key(&[family, account])) {
                 tx.delete(row?.0)?;
@@ -945,8 +949,13 @@ impl Store {
             .take(120)
             .map(|c| if c.is_whitespace() { ' ' } else { c })
             .collect();
-        let brief = json!({"id":id,"title":title,"sender":sender,"address":address,"date":date,"read":msg["isRead"],"flagged":msg["flagged"] == true,"preview":preview});
-        let mut keys = vec![key(&["list", account, &folder, &sort, id])];
+        let tab = crate::focused::classification_of(msg);
+        let brief = json!({"id":id,"title":title,"sender":sender,"address":address,"date":date,"read":msg["isRead"],"flagged":msg["flagged"] == true,"preview":preview,"tab":tab});
+        let mut keys = vec![
+            key(&["list", account, &folder, &sort, id]),
+            self.tab_key(account, id, msg),
+            key(&["tabthread", account, &folder, tab, &sort, group, id]),
+        ];
         if msg["flagged"] == true {
             keys.push(key(&["list", account, "@star", &sort, id]));
         }
@@ -979,6 +988,45 @@ impl Store {
             self.member_key(account, id, msg, group),
             key(&["members", account, group, &sort, id, &folder]),
         ]
+    }
+    /// A message's entry under its folder and Focused/Other tab. While it is
+    /// there, the message is counted in that tab's counters.
+    fn tab_key(&self, account: &str, id: &str, msg: &Value) -> Vec<u8> {
+        let sort = format!("{:016x}", !(received_micros(msg).max(0) as u64));
+        let tab = crate::focused::classification_of(msg);
+        key(&["tablist", account, &val(msg, "/folder"), tab, &sort, id])
+    }
+    /// Applies (total, unread) counter deltas to `tabstat` keys in sorted
+    /// `(folder, tab)` order so opposite-direction tab moves cannot deadlock.
+    fn adjust_tabstat(
+        &self,
+        tx: &Tx,
+        account: &str,
+        deltas: &[(String, &'static str, i64, i64)],
+    ) -> Result<()> {
+        let mut merged: std::collections::BTreeMap<(&str, &str), (i64, i64)> = Default::default();
+        for (folder, tab, dt, du) in deltas {
+            let entry = merged.entry((folder.as_str(), *tab)).or_insert((0, 0));
+            entry.0 += dt;
+            entry.1 += du;
+        }
+        for ((folder, tab), (dt, du)) in merged {
+            if dt == 0 && du == 0 {
+                continue;
+            }
+            let k = key(&["tabstat", account, folder, tab]);
+            let (total, unread) = counts(tx.get_for_update(&k, true)?);
+            let total = total.saturating_add_signed(dt);
+            let unread = unread.saturating_add_signed(du).min(total);
+            if total == 0 {
+                tx.delete(k)?;
+            } else {
+                let mut bytes = total.to_be_bytes().to_vec();
+                bytes.extend(unread.to_be_bytes());
+                tx.put(k, bytes)?;
+            }
+        }
+        Ok(())
     }
     /// A message's entry under its conversation in its folder. While it is
     /// there, the message is counted in that conversation's counters.
@@ -1017,15 +1065,25 @@ impl Store {
     /// Takes a message out of the lists, search and conversation index, and
     /// off its conversation's counters if it was counted there.
     fn unlist(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<()> {
+        if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, msg)? {
+            self.adjust_tabstat(tx, account, &[(folder, tab, -1, if unread { -1 } else { 0 })])?;
+        }
+        Ok(())
+    }
+    /// Like `unlist`, but returns the removed `(folder, tab, unread)` counter
+    /// delta so `write_mail` can merge and apply old+new tabstat updates in
+    /// sorted key order.
+    fn unlist_inner(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<Option<(String, &'static str, bool)>> {
         let group = self.group(tx, account, id, msg)?;
         let counted = tx.get_for_update(self.member_key(account, id, msg, &group), true)?.is_some();
+        let tab_counted = tx.get_for_update(self.tab_key(account, id, msg), true)?.is_some();
         for k in self.listing(account, id, msg, &group).0 {
             tx.delete(k)?;
         }
         if counted {
             self.count(tx, account, msg, &group, -1)?;
         }
-        Ok(())
+        Ok(tab_counted.then(|| (val(msg, "/folder"), crate::focused::classification_of(msg), msg["isRead"] != true)))
     }
     /// The tag of the conversation a message groups under: its own, or the
     /// one that was merged with it (`root`).
@@ -1227,6 +1285,14 @@ impl Store {
                     tx.put(new, &summary)?;
                 }
             }
+            for tab in [crate::focused::FOCUSED, crate::focused::OTHER] {
+                let old = key(&["tabthread", account, folder, tab, sort, &child, id]);
+                let new = key(&["tabthread", account, folder, tab, sort, &to, id]);
+                if tx.get_for_update(&old, true)?.is_some() {
+                    tx.delete(old)?;
+                    tx.put(new, &summary)?;
+                }
+            }
             folders.insert(folder.clone());
             #[cfg(test)]
             self.moved.fetch_add(1, Ordering::Relaxed);
@@ -1422,6 +1488,67 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    /// Whether every stored message is in the Focused/Other tab index.
+    pub fn focused_index_ready(&self) -> Result<bool> {
+        Ok(self.db.get(key(&["settings", "focused-index"]))?.is_some())
+    }
+    /// Indexes messages stored by Bareed 0.6.3 and earlier into `tablist`,
+    /// `tabthread` and `tabstat`, in batches on a startup worker.
+    pub fn index_focused(&self) -> Result<bool> {
+        let done = key(&["settings", "focused-index"]);
+        if self.db.get(&done)?.is_some() {
+            return Ok(false);
+        }
+        let mut batch: Vec<(String, String)> = vec![];
+        let mut indexed = false;
+        let flush = |batch: &mut Vec<(String, String)>, indexed: &mut bool| -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let items = std::mem::take(batch);
+            if self.retrying(|| self.index_focused_batch(&items)).is_err() {
+                for item in &items {
+                    let _ = self.retrying(|| self.index_focused_batch(std::slice::from_ref(item)));
+                }
+            }
+            *indexed = true;
+            Ok(())
+        };
+        for row in self.rows(key(&["brief"])) {
+            let (k, _) = row?;
+            let parts = split_key(&k);
+            if parts.len() == 3 {
+                batch.push((
+                    String::from_utf8_lossy(parts[1]).into_owned(),
+                    String::from_utf8_lossy(parts[2]).into_owned(),
+                ));
+            }
+            if batch.len() >= INDEX_BATCH {
+                flush(&mut batch, &mut indexed)?;
+            }
+        }
+        flush(&mut batch, &mut indexed)?;
+        self.db.put(&done, b"1")?;
+        self.revision.fetch_add(1, Ordering::Release);
+        Ok(indexed)
+    }
+    fn index_focused_batch(&self, batch: &[(String, String)]) -> Result<()> {
+        let mut batch = batch.to_vec();
+        batch.sort();
+        let tx = self.tx();
+        for (account, id) in &batch {
+            let Some(data) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+                continue;
+            };
+            let msg = self.unpack(&data)?;
+            if tx.get_for_update(self.tab_key(account, id, &msg), true)?.is_some() {
+                continue;
+            }
+            self.write_mail(&tx, account, id, Some(&msg), &msg)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
     /// One page of a folder grouped into conversations, newest first: a row
     /// per conversation, standing for its newest message in the folder,
     /// and under the `expanded` one a row per message. Paging walks the
@@ -1430,6 +1557,7 @@ impl Store {
     /// depth and bounded per row. Counts come from the conversation's
     /// counters; each row carries the IDs of the messages it stands for,
     /// which its actions cover.
+    #[cfg(test)]
     pub fn conversations(
         &self,
         account: &str,
@@ -1438,8 +1566,27 @@ impl Store {
         expanded: &str,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<Entry>> {
+        self.conversations_tab(account, folder, page, expanded, None, cancelled)
+    }
+    /// Like [`Self::conversations`], optionally restricted to a Focused Inbox
+    /// tab (`Some("focused")` or `Some("other")`).
+    pub fn conversations_tab(
+        &self,
+        account: &str,
+        folder: &str,
+        page: usize,
+        expanded: &str,
+        tab: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Entry>> {
+        let tab = tab.and_then(crate::focused::normalize);
+        let use_tab_index = tab.is_some() && self.focused_index_ready()?;
         let snapshot = self.db.snapshot();
-        let prefix = key(&["thread", account, folder]);
+        let prefix = match (tab, use_tab_index) {
+            (Some(t), true) => key(&["tabthread", account, folder, t]),
+            _ => key(&["thread", account, folder]),
+        };
+        let tag_index = if use_tab_index { 5 } else { 4 };
         let mut bounds = ReadOptions::default();
         bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
         let mut seen = std::collections::HashSet::new();
@@ -1450,65 +1597,130 @@ impl Store {
                 break;
             }
             let (k, _) = hit?;
-            let Some(tag) = split_key(&k).get(4).map(|t| String::from_utf8_lossy(t).into_owned()) else {
+            let Some(tag) = split_key(&k).get(tag_index).map(|t| String::from_utf8_lossy(t).into_owned()) else {
                 continue;
             };
             if !seen.insert(tag.clone()) {
                 continue;
             }
-            if skip > 0 {
+            if tab.is_none() && skip > 0 {
                 skip -= 1;
                 continue;
             }
-            let (total, unread) = counts(snapshot.get(key(&["convstat", account, folder, &tag]))?);
+            let (total, unread) = if tab.is_none() {
+                counts(snapshot.get(key(&["convstat", account, folder, &tag]))?)
+            } else {
+                (0, 0)
+            };
             // One conversation's members, newest first; only the first few are read.
             let members = key(&["conv", account, folder, &tag]);
             let mut bounds = ReadOptions::default();
             bounds.set_iterate_range(rocksdb::PrefixRange(members.as_slice()));
             let (mut row, mut children, mut senders, mut ids) = (None::<Entry>, vec![], Vec::<String>::new(), vec![]);
+            let mut tab_unread = false;
             // Every member's ID, so the row's actions cover all it counts.
             for member in snapshot.iterator_opt(IteratorMode::Start, bounds) {
                 let (k, summary) = member?;
-                if let Some(id) = split_key(&k).get(5) {
-                    ids.push(String::from_utf8_lossy(id).into_owned());
-                }
-                if ids.len() > MEMBERS_READ {
-                    continue;
-                }
-                let Some(bytes) = snapshot.get(summary)? else {
+                let parts = split_key(&k);
+                let Some(id_bytes) = parts.get(5) else {
                     continue;
                 };
-                let v = self.unpack(&bytes)?;
-                let sender = val(&v, "/sender");
-                if !sender.is_empty() && !senders.contains(&sender) {
-                    senders.push(sender.clone());
-                }
-                let entry = Entry {
-                    id: val(&v, "/id"),
-                    title: val(&v, "/title"),
-                    subtitle: sender,
-                    meta: val(&v, "/date").chars().take(10).collect(),
-                    unread: v["read"] != true,
-                    flagged: v["flagged"] == true,
-                    preview: val(&v, "/preview"),
-                    conversation: tag.clone(),
-                    count: 1,
-                    child: true,
-                    members: vec![],
-                };
-                match &mut row {
-                    None => row = Some(Entry { child: false, ..entry.clone() }),
-                    Some(r) => {
-                        r.unread |= entry.unread;
-                        r.flagged |= entry.flagged;
+                let id_str = String::from_utf8_lossy(id_bytes).into_owned();
+                if let Some(t) = tab {
+                    if ids.len() >= MEMBERS_READ && use_tab_index {
+                        let sort = parts.get(4).map(|p| String::from_utf8_lossy(p)).unwrap_or_default();
+                        if snapshot.get(key(&["tablist", account, folder, t, &sort, &id_str]))?.is_some() {
+                            ids.push(id_str);
+                        }
+                        continue;
                     }
+                    let Some(bytes) = snapshot.get(summary)? else {
+                        continue;
+                    };
+                    let v = self.unpack(&bytes)?;
+                    let member_tab = crate::focused::normalize(&val(&v, "/tab")).unwrap_or(crate::focused::FOCUSED);
+                    if member_tab != t {
+                        continue;
+                    }
+                    ids.push(id_str);
+                    tab_unread |= v["read"] != true;
+                    if ids.len() > MEMBERS_READ {
+                        continue;
+                    }
+                    let sender = val(&v, "/sender");
+                    if !sender.is_empty() && !senders.contains(&sender) {
+                        senders.push(sender.clone());
+                    }
+                    let entry = Entry {
+                        id: val(&v, "/id"),
+                        title: val(&v, "/title"),
+                        subtitle: sender,
+                        meta: val(&v, "/date").chars().take(10).collect(),
+                        unread: v["read"] != true,
+                        flagged: v["flagged"] == true,
+                        preview: val(&v, "/preview"),
+                        conversation: tag.clone(),
+                        count: 1,
+                        child: true,
+                        members: vec![],
+                    };
+                    match &mut row {
+                        None => row = Some(Entry { child: false, ..entry.clone() }),
+                        Some(r) => {
+                            r.unread |= entry.unread;
+                            r.flagged |= entry.flagged;
+                        }
+                    }
+                    children.push(entry);
+                } else {
+                    ids.push(id_str);
+                    if ids.len() > MEMBERS_READ {
+                        continue;
+                    }
+                    let Some(bytes) = snapshot.get(summary)? else {
+                        continue;
+                    };
+                    let v = self.unpack(&bytes)?;
+                    let sender = val(&v, "/sender");
+                    if !sender.is_empty() && !senders.contains(&sender) {
+                        senders.push(sender.clone());
+                    }
+                    let entry = Entry {
+                        id: val(&v, "/id"),
+                        title: val(&v, "/title"),
+                        subtitle: sender,
+                        meta: val(&v, "/date").chars().take(10).collect(),
+                        unread: v["read"] != true,
+                        flagged: v["flagged"] == true,
+                        preview: val(&v, "/preview"),
+                        conversation: tag.clone(),
+                        count: 1,
+                        child: true,
+                        members: vec![],
+                    };
+                    match &mut row {
+                        None => row = Some(Entry { child: false, ..entry.clone() }),
+                        Some(r) => {
+                            r.unread |= entry.unread;
+                            r.flagged |= entry.flagged;
+                        }
+                    }
+                    children.push(entry);
                 }
-                children.push(entry);
             }
             let Some(mut row) = row else { continue };
+            if tab.is_some() && skip > 0 {
+                skip -= 1;
+                continue;
+            }
             // Messages indexed before the counters existed count by their entries.
-            row.count = if total > 0 { total as usize } else { ids.len() };
-            row.unread = if total > 0 { unread > 0 } else { row.unread };
+            if tab.is_some() {
+                row.count = ids.len();
+                row.unread = tab_unread;
+            } else {
+                row.count = if total > 0 { total as usize } else { ids.len() };
+                row.unread = if total > 0 { unread > 0 } else { row.unread };
+            }
             row.members = ids;
             if senders.len() > 1 {
                 let mut names = senders.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
@@ -1560,7 +1772,7 @@ impl Store {
     /// order, and a lock conflict is retried. Returns how many messages it
     /// covered.
     pub fn conversation_action(&self, account: &str, folder: &str, tag: &str, ids: &[String], action: &Value) -> Result<usize> {
-        if !matches!(val(action, "/type").as_str(), "mark read" | "mark unread" | "flag" | "unflag" | "move") {
+        if !matches!(val(action, "/type").as_str(), "mark read" | "mark unread" | "flag" | "unflag" | "move" | "classify") {
             return Err("Unknown conversation action".into());
         }
         let mut ids = ids.to_vec();
@@ -1609,11 +1821,15 @@ impl Store {
             }
             None => msg,
         };
+        let mut tab_deltas = vec![];
         if let Some(old) = old {
-            self.unlist(tx, account, id, old)?;
+            if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, old)? {
+                tab_deltas.push((folder, tab, -1, if unread { -1 } else { 0 }));
+            }
         }
         let group = self.group(tx, account, id, msg)?;
         let counted = tx.get_for_update(self.member_key(account, id, msg, &group), true)?.is_some();
+        let tab_counted = tx.get_for_update(self.tab_key(account, id, msg), true)?.is_some();
         let (keys, brief) = self.listing(account, id, msg, &group);
         let encoded = self.pack(&brief);
         let summary_key = key(&["brief", account, id]);
@@ -1624,9 +1840,35 @@ impl Store {
         if !counted {
             self.count(tx, account, msg, &group, 1)?;
         }
+        if !tab_counted {
+            tab_deltas.push((
+                val(msg, "/folder"),
+                crate::focused::classification_of(msg),
+                1,
+                if msg["isRead"] == true { 0 } else { 1 },
+            ));
+        }
+        if !tab_deltas.is_empty() {
+            self.adjust_tabstat(tx, account, &tab_deltas)?;
+        }
+        // Track correspondents from Sent messages for IMAP Focused Inbox classification.
+        if self.is_sent_folder(account, &val(msg, "/folder")) {
+            for field in ["toRecipients", "ccRecipients"] {
+                for r in msg[field].as_array().into_iter().flatten() {
+                    let addr = val(r, "/emailAddress/address").trim().to_lowercase();
+                    if !addr.is_empty() {
+                        let k = key(&["correspondent", account, &self.tag(&addr)]);
+                        if tx.get(&k)?.is_none() {
+                            tx.put(k, b"1")?;
+                        }
+                    }
+                }
+            }
+        }
         tx.put(Self::record_key(account, "Mail", id), self.pack(msg))?;
         Ok(())
     }
+    #[cfg(test)]
     pub fn mail(
         &self,
         account: &str,
@@ -1637,8 +1879,25 @@ impl Store {
         label: bool,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<Entry>> {
+        self.mail_tab(account, folder, query, page, flagged, label, None, cancelled)
+    }
+    /// Like [`Self::mail`], optionally filtered to a Focused Inbox tab
+    /// (`Some("focused")` or `Some("other")`).
+    pub fn mail_tab(
+        &self,
+        account: &str,
+        folder: &str,
+        query: &str,
+        page: usize,
+        flagged: bool,
+        label: bool,
+        tab: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Entry>> {
+        let tab = if !flagged && !label { tab.and_then(crate::focused::normalize) } else { None };
         let query = query.to_lowercase();
         let tokens = self.tokens(&query);
+        let use_tab_index = tab.is_some() && query.is_empty() && self.focused_index_ready()?;
         let prefix = if !flagged && !label && !tokens.is_empty() {
             // Probe a few entries per trigram to choose a selective posting list.
             // Actual matches are always verified against the authenticated summary.
@@ -1656,6 +1915,8 @@ impl Store {
                 }
             }
             best
+        } else if let (Some(t), true) = (tab, use_tab_index) {
+            key(&["tablist", account, folder, t])
         } else {
             key(&[
                 if label { "label" } else { "list" },
@@ -1668,12 +1929,13 @@ impl Store {
         let snapshot = self.db.snapshot();
         let mut bounds = ReadOptions::default();
         bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        let direct_skip = query.is_empty() && (tab.is_none() || use_tab_index);
         for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
             if cancelled() {
                 break;
             }
             let ptr = hit?.1;
-            if query.is_empty() && skip > 0 {
+            if direct_skip && skip > 0 {
                 skip -= 1;
                 continue;
             }
@@ -1681,6 +1943,12 @@ impl Store {
                 continue;
             };
             let v = self.unpack(&bytes)?;
+            if let Some(t) = tab {
+                let row_tab = crate::focused::normalize(&val(&v, "/tab")).unwrap_or(crate::focused::FOCUSED);
+                if row_tab != t {
+                    continue;
+                }
+            }
             let title = val(&v, "/title");
             let sender = val(&v, "/sender");
             if !query.is_empty()
@@ -1709,6 +1977,35 @@ impl Store {
             }
         }
         Ok(out)
+    }
+    /// Unread counts for the Focused and Other tabs of `folder` (usually Inbox).
+    pub fn inbox_unread_counts(&self, account: &str, folder: &str) -> Result<(u64, u64)> {
+        if folder.is_empty() {
+            return Ok((0, 0));
+        }
+        if self.focused_index_ready()? {
+            let focused = counts(self.db.get(key(&["tabstat", account, folder, crate::focused::FOCUSED]))?).1;
+            let other = counts(self.db.get(key(&["tabstat", account, folder, crate::focused::OTHER]))?).1;
+            return Ok((focused, other));
+        }
+        let snapshot = self.db.snapshot();
+        let prefix = key(&["list", account, folder]);
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        let (mut focused, mut other) = (0u64, 0u64);
+        for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
+            let Some(bytes) = snapshot.get(hit?.1)? else { continue };
+            let v = self.unpack(&bytes)?;
+            if v["read"] == true {
+                continue;
+            }
+            if crate::focused::normalize(&val(&v, "/tab")) == Some(crate::focused::OTHER) {
+                other += 1;
+            } else {
+                focused += 1;
+            }
+        }
+        Ok((focused, other))
     }
     pub fn month(&self,account:&str,date:chrono::NaiveDate,query:&str,cancelled:&dyn Fn()->bool)->Result<crate::calendar::Month>{
         // Events in calendars switched off in the calendar list stay out of the grid.
@@ -1816,6 +2113,243 @@ impl Store {
     }
     pub fn set_conversations_view(&self, on: bool) -> Result<()> {
         self.db.put(key(&["settings", "conversations"]), if on { b"1" } else { b"0" })?;
+        Ok(())
+    }
+    /// Focused Inbox (on unless turned off, as in Outlook).
+    pub fn focused_inbox(&self) -> Result<bool> {
+        Ok(self.db.get(key(&["settings", "focused-inbox"]))?.as_deref() != Some(b"0"))
+    }
+    pub fn set_focused_inbox(&self, on: bool) -> Result<()> {
+        self.db.put(key(&["settings", "focused-inbox"]), if on { b"1" } else { b"0" })?;
+        Ok(())
+    }
+    /// The provider name of an account ("outlook", "imap", "proton", ...), if stored.
+    fn provider_of(&self, account: &str) -> Option<String> {
+        self.db
+            .get(key(&["account", account]))
+            .ok()
+            .flatten()
+            .and_then(|b| self.unpack(&b).ok())
+            .map(|c| val(&c, "/provider"))
+            .filter(|p| !p.is_empty())
+    }
+    /// True if `folder` is a Sent folder for `account`.
+    fn is_sent_folder(&self, account: &str, folder: &str) -> bool {
+        if folder.eq_ignore_ascii_case("sent")
+            || folder.eq_ignore_ascii_case("sent items")
+            || folder.eq_ignore_ascii_case("sent mail")
+        {
+            return true;
+        }
+        self.db
+            .get(key(&["account", account]))
+            .ok()
+            .flatten()
+            .and_then(|b| self.unpack(&b).ok())
+            .is_some_and(|c| {
+                c["folders"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|f| val(f, "/id") == folder && val(f, "/role") == "sent")
+            })
+    }
+    /// Stored Focused/Other sender override ("focused" or "other") for `address`.
+    #[cfg(test)]
+    pub fn sender_override(&self, account: &str, address: &str) -> Result<Option<String>> {
+        let addr = address.trim().to_lowercase();
+        if addr.is_empty() {
+            return Ok(None);
+        }
+        match self.db.get(key(&["override", account, &self.tag(&addr)]))? {
+            Some(raw) => {
+                let v = self.unpack(&raw)?;
+                Ok(crate::focused::normalize(&val(&v, "/classifyAs")).map(str::to_owned))
+            }
+            None => Ok(None),
+        }
+    }
+    fn sender_override_tx(&self, tx: &Tx, account: &str, address: &str) -> Result<Option<String>> {
+        let addr = address.trim().to_lowercase();
+        if addr.is_empty() {
+            return Ok(None);
+        }
+        match tx.get(key(&["override", account, &self.tag(&addr)]))? {
+            Some(raw) => {
+                let v = self.unpack(&raw)?;
+                Ok(crate::focused::normalize(&val(&v, "/classifyAs")).map(str::to_owned))
+            }
+            None => Ok(None),
+        }
+    }
+    /// Persists a per-sender Focused/Other override ("Always move to Focused/Other").
+    pub fn set_sender_override(
+        &self,
+        account: &str,
+        address: &str,
+        name: &str,
+        classify_as: &str,
+        remote_id: Option<&str>,
+    ) -> Result<()> {
+        let addr = address.trim().to_lowercase();
+        if addr.is_empty() {
+            return Err("Missing sender address.".into());
+        }
+        let Some(classify_as) = crate::focused::normalize(classify_as) else {
+            return Err("Unknown inbox tab.".into());
+        };
+        let tx = self.tx();
+        let k = key(&["override", account, &self.tag(&addr)]);
+        let mut record = json!({
+            "address": addr,
+            "name": name.trim(),
+            "classifyAs": classify_as,
+        });
+        if let Some(rid) = remote_id.filter(|r| !r.is_empty()) {
+            record["remoteId"] = json!(rid);
+        }
+        tx.put(k, self.pack(&record))?;
+        self.commit(tx)
+    }
+    /// Replaces cached sender overrides for `account` with the list returned by Microsoft Graph.
+    pub fn sync_sender_overrides(&self, account: &str, overrides: &[Value]) -> Result<()> {
+        let tx = self.tx();
+        for row in self.rows(key(&["override", account])) {
+            tx.delete(row?.0)?;
+        }
+        for item in overrides {
+            let addr = val(item, "/senderEmailAddress/address").trim().to_lowercase();
+            let Some(tab) = crate::focused::normalize(&val(item, "/classifyAs")) else {
+                continue;
+            };
+            if addr.is_empty() {
+                continue;
+            }
+            let mut record = json!({
+                "address": addr,
+                "name": val(item, "/senderEmailAddress/name"),
+                "classifyAs": tab,
+            });
+            let rid = val(item, "/id");
+            if !rid.is_empty() {
+                record["remoteId"] = json!(rid);
+            }
+            tx.put(key(&["override", account, &self.tag(&addr)]), self.pack(&record))?;
+        }
+        self.commit(tx)
+    }
+    /// Lists every stored Focused Inbox sender override for `account`.
+    #[cfg(test)]
+    pub fn list_sender_overrides(&self, account: &str) -> Result<Vec<Value>> {
+        self.rows(key(&["override", account]))
+            .map(|row| self.unpack(&row?.1))
+            .collect()
+    }
+    /// Moves every message in `folder` (Inbox) from `address` to `classify_as`.
+    /// Locks matching records in key order and retries lock conflicts.
+    pub fn reclassify_sender_in_inbox(
+        &self,
+        account: &str,
+        folder: &str,
+        address: &str,
+        classify_as: &str,
+        queue_remote: bool,
+    ) -> Result<usize> {
+        let addr = address.trim().to_lowercase();
+        let Some(target) = crate::focused::normalize(classify_as) else {
+            return Err("Unknown inbox tab.".into());
+        };
+        if addr.is_empty() || folder.is_empty() {
+            return Ok(0);
+        }
+        let mut ids = vec![];
+        for hit in self.rows(key(&["list", account, folder])) {
+            let Some(bytes) = self.db.get(hit?.1)? else { continue };
+            let brief = self.unpack(&bytes)?;
+            if val(&brief, "/address").trim().eq_ignore_ascii_case(&addr) {
+                let id = val(&brief, "/id");
+                if !id.is_empty() {
+                    ids.push(id);
+                }
+            }
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        ids.sort();
+        ids.dedup();
+        self.retrying(|| {
+            let tx = self.tx();
+            let mut changed = 0;
+            for id in &ids {
+                let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+                    continue;
+                };
+                let old = self.unpack(&bytes)?;
+                if old["folder"] != folder
+                    || !val(&old, "/from/emailAddress/address").trim().eq_ignore_ascii_case(&addr)
+                {
+                    continue;
+                }
+                if crate::focused::classification_of(&old) == target
+                    && old["inferenceClassification"].as_str() == Some(target)
+                {
+                    continue;
+                }
+                let mut msg = old.clone();
+                msg["inferenceClassification"] = json!(target);
+                if queue_remote && account != "sample" {
+                    self.queued(&tx, account, id, &json!({"type":"classify","value":target}))?;
+                }
+                self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                changed += 1;
+            }
+            if changed > 0 {
+                self.commit(tx)?;
+            }
+            Ok(changed)
+        })
+    }
+    /// True if the user has previously sent mail to `address` from `account`.
+    #[cfg(test)]
+    pub fn is_correspondent(&self, account: &str, address: &str) -> Result<bool> {
+        let addr = address.trim().to_lowercase();
+        if addr.is_empty() {
+            return Ok(false);
+        }
+        Ok(self.db.get(key(&["correspondent", account, &self.tag(&addr)]))?.is_some())
+    }
+    fn is_correspondent_tx(&self, tx: &Tx, account: &str, address: &str) -> Result<bool> {
+        let addr = address.trim().to_lowercase();
+        if addr.is_empty() {
+            return Ok(false);
+        }
+        Ok(tx.get(key(&["correspondent", account, &self.tag(&addr)]))?.is_some())
+    }
+    /// Records recipients the user sent mail to as correspondents for `account`.
+    pub fn note_correspondents(&self, account: &str, addresses: &[String]) -> Result<()> {
+        let mut clean: Vec<String> = addresses
+            .iter()
+            .map(|a| a.trim().to_lowercase())
+            .filter(|a| !a.is_empty())
+            .collect();
+        clean.sort();
+        clean.dedup();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let tx = self.tx();
+        let mut added = false;
+        for addr in clean {
+            let k = key(&["correspondent", account, &self.tag(&addr)]);
+            if tx.get(&k)?.is_none() {
+                tx.put(k, b"1")?;
+                added = true;
+            }
+        }
+        if added {
+            tx.commit()?;
+        }
         Ok(())
     }
     pub fn items(
@@ -1991,11 +2525,24 @@ impl Store {
                 }
                 ("categories", json!(cats))
             }
+            "classify" => {
+                let Some(tab) = crate::focused::normalize(&val(action, "/value")) else {
+                    return Err("Unknown inbox tab".into());
+                };
+                ("inferenceClassification", json!(tab))
+            }
             _ => return Err("Unknown mail action".into()),
         };
         if msg[field] != value {
             msg[field] = value;
-            if account != "sample" {
+            let should_queue = if account == "sample" {
+                false
+            } else if val(action, "/type") == "classify" {
+                !matches!(self.provider_of(account).as_deref(), Some("imap" | "proton"))
+            } else {
+                true
+            };
+            if should_queue {
                 self.queued(tx, account, id, action)?;
             }
         }
@@ -2140,7 +2687,7 @@ impl Store {
     /// and messages stored without their conversation.
     #[cfg(test)]
     pub fn forget_conversation_index(&self) -> Result<()> {
-        for family in ["thread", "conv", "members", "msgid", "topic", "convstat", "refby", "alias"] {
+        for family in ["thread", "tabthread", "conv", "members", "msgid", "topic", "convstat", "refby", "alias"] {
             for row in self.rows(key(&[family])) {
                 self.db.delete(row?.0)?;
             }
@@ -2155,6 +2702,18 @@ impl Store {
             }
         }
         self.db.delete(key(&["settings", "conversation-index"]))?;
+        Ok(())
+    }
+    /// Makes the profile look as Bareed 0.6.3 left it: no Focused Inbox tab
+    /// index or counters.
+    #[cfg(test)]
+    pub fn forget_focused_index(&self) -> Result<()> {
+        for family in ["tablist", "tabthread", "tabstat"] {
+            for row in self.rows(key(&[family])) {
+                self.db.delete(row?.0)?;
+            }
+        }
+        self.db.delete(key(&["settings", "focused-index"]))?;
         Ok(())
     }
     pub fn rules(&self, account: &str) -> Result<Vec<Value>> {
@@ -2359,6 +2918,14 @@ impl Store {
             return Ok(());
         }
         if old.is_none() {
+            if msg["inferenceClassification"].is_null()
+                && matches!(self.provider_of(account).as_deref(), Some("imap" | "proton"))
+            {
+                let sender = crate::focused::sender_address(&msg);
+                let ov = self.sender_override_tx(&tx, account, &sender)?;
+                let corr = self.is_correspondent_tx(&tx, account, &sender)?;
+                msg["inferenceClassification"] = json!(crate::focused::classify_imap(&msg, ov.as_deref(), corr));
+            }
             for action in crate::rules::actions(rules, &msg) {
                 self.apply(&tx, account, &id, &mut msg, &action)?;
             }

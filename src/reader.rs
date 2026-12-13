@@ -21,6 +21,10 @@ pub enum Query {
         conversations: bool,
         /// The conversation whose messages are listed under it.
         expanded: String,
+        /// Optional Focused Inbox tab ("focused" or "other").
+        tab: Option<String>,
+        /// Inbox folder ID to read Focused/Other unread counts for, when in Inbox.
+        inbox_folder: Option<String>,
     },
     Detail {
         account: String,
@@ -38,7 +42,7 @@ pub enum Query {
     },
 }
 pub enum Data {
-    List(Vec<Entry>, Vec<Account>),
+    List(Vec<Entry>, Vec<Account>, (u64, u64)),
     Detail(usize, Value),
     Month(String, crate::calendar::Month, Vec<Account>),
 }
@@ -74,8 +78,8 @@ impl Reader {
                             return;
                         }
                         crate::with_state(|w| match result {
-                            Ok(Data::List(entries, accounts)) => {
-                                if let Err(e) = w.present(entries, accounts, &ui) {
+                            Ok(Data::List(entries, accounts, unread)) => {
+                                if let Err(e) = w.present(entries, accounts, unread, &ui) {
                                     ui.set_status(e.to_string().into());
                                 }
                             }
@@ -174,6 +178,8 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
             label,
             conversations,
             expanded,
+            tab,
+            inbox_folder,
         } => {
             let accounts = store.accounts()?;
             let rows = match kind.as_str() {
@@ -196,20 +202,25 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
                         && !label
                         && store.conversations_ready()? =>
                 {
-                    store.conversations(&account, &folder, page, &expanded, &cancelled)?
+                    store.conversations_tab(&account, &folder, page, &expanded, tab.as_deref(), &cancelled)?
                 }
-                "Mail" => store.mail(
+                "Mail" => store.mail_tab(
                     &account,
                     &folder,
                     &query,
                     page,
                     folder == "@star",
                     label,
+                    tab.as_deref(),
                     &cancelled,
                 )?,
                 k => store.items(&account, k, &query, page, &cancelled)?,
             };
-            Ok(Data::List(rows, accounts))
+            let unread = match inbox_folder.as_deref() {
+                Some(f) => store.inbox_unread_counts(&account, f)?,
+                None => (0, 0),
+            };
+            Ok(Data::List(rows, accounts, unread))
         }
     }
 }

@@ -2909,3 +2909,367 @@ fn merged_conversations_list_and_act_through_their_aliases() {
     s.remove_account("a").unwrap();
     assert!(s.thread("a", &root.conversation).unwrap().is_empty());
 }
+
+#[test]
+fn outlook_focused_inbox_sync_tabs_unread_counts_and_overrides() {
+    let overrides_state = Arc::new(Mutex::new(vec![json!({
+        "id": "ov-initial",
+        "classifyAs": "other",
+        "senderEmailAddress": {"name": "Promo", "address": "promo@shop.test"}
+    })]));
+    let ov_ref = overrides_state.clone();
+    let (url, log) = graph_fixture(move |method, path, _query, body, base| {
+        let folder = |id: &str, name: &str| json!({"id":id,"displayName":name,"childFolderCount":0});
+        match (method, path) {
+            ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id"})),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => {
+                graph_error(404, "ErrorFolderNotFound")
+            }
+            ("GET", "/v1.0/me/mailFolders") => (200, json!({"value":[folder("inbox-id", "Inbox")]})),
+            ("GET", p) if p.ends_with("/messages/delta") => {
+                let mail = |id: &str, subject: &str, sender: &str, tab: &str, read: bool, hour: u32| {
+                    json!({
+                        "id": id,
+                        "subject": subject,
+                        "isRead": read,
+                        "flag": {"flagStatus": "notFlagged"},
+                        "conversationId": format!("conv-{id}"),
+                        "inferenceClassification": tab,
+                        "categories": [],
+                        "receivedDateTime": format!("2026-12-10T{hour:02}:00:00Z"),
+                        "from": {"emailAddress": {"name": sender, "address": sender}},
+                        "body": {"contentType": "text", "content": "Body"}
+                    })
+                };
+                (
+                    200,
+                    json!({
+                        "value": [
+                            mail("m1", "Board deck", "boss@corp.test", "focused", false, 10),
+                            mail("m2", "Lunch", "friend@corp.test", "focused", true, 9),
+                            mail("m3", "Weekly deals", "deals@shop.test", "other", false, 8),
+                            mail("m4", "More deals", "deals@shop.test", "other", false, 7),
+                        ],
+                        "@odata.deltaLink": format!("{base}/v1.0/cursor/inbox")
+                    }),
+                )
+            }
+            ("GET", p) if p.starts_with("/v1.0/cursor/") => {
+                (200, json!({"value":[],"@odata.deltaLink":format!("{base}{p}")}))
+            }
+            ("GET", "/v1.0/me/inferenceClassification/overrides") => {
+                (200, json!({"value": ov_ref.lock().unwrap().clone()}))
+            }
+            ("POST", "/v1.0/me/inferenceClassification/overrides") => {
+                let mut created = body.clone();
+                created["id"] = json!("ov-deals");
+                ov_ref.lock().unwrap().push(created.clone());
+                (201, created)
+            }
+            ("PATCH", p) if p.starts_with("/v1.0/me/messages/") => {
+                (200, json!({"id": p.rsplit('/').next().unwrap_or("")}))
+            }
+            _ => graph_error(404, "ErrorItemNotFound"),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    jobs::execute(&s, &id, json!({"op":"sync"})).unwrap();
+
+    // Synced override from Graph is persisted locally.
+    assert_eq!(s.sender_override(&id, "promo@shop.test").unwrap().as_deref(), Some("other"));
+    // Unread counts per tab: 1 unread in Focused (m1), 2 unread in Other (m3, m4).
+    assert_eq!(s.inbox_unread_counts(&id, "inbox-id").unwrap(), (1, 2));
+
+    let focused_rows = s.mail_tab(&id, "inbox-id", "", 0, false, false, Some("focused"), &|| false).unwrap();
+    let other_rows = s.mail_tab(&id, "inbox-id", "", 0, false, false, Some("other"), &|| false).unwrap();
+    let all_rows = s.mail_tab(&id, "inbox-id", "", 0, false, false, None, &|| false).unwrap();
+    assert_eq!(focused_rows.len(), 2);
+    assert_eq!(other_rows.len(), 2);
+    assert_eq!(all_rows.len(), 4);
+
+    // Conversation view also filters by tab.
+    let focused_convs = s.conversations_tab(&id, "inbox-id", 0, "", Some("focused"), &|| false).unwrap();
+    let other_convs = s.conversations_tab(&id, "inbox-id", 0, "", Some("other"), &|| false).unwrap();
+    assert_eq!(focused_convs.len(), 2);
+    assert_eq!(other_convs.len(), 2);
+
+    // Moving m1 from Focused to Other queues PATCH inferenceClassification and updates counts.
+    let m1_local = s.remote_id(&id, "m1").unwrap().unwrap();
+    jobs::execute(&s, &id, json!({"op":"mail","id":m1_local,"body":{"type":"classify","value":"other"}})).unwrap();
+    assert_eq!(s.inbox_unread_counts(&id, "inbox-id").unwrap(), (0, 3));
+    assert_eq!(s.pending(&id).unwrap().len(), 1);
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, json!({"op":"sync"})).unwrap();
+    assert!(s.pending(&id).unwrap().is_empty(), "queued classify PATCH drained on sync");
+    let patch_call = log.lock().unwrap().iter().map(call_of).find(|c| c.0 == "PATCH" && c.1 == "/v1.0/me/messages/m1").unwrap();
+    assert_eq!(patch_call.3, json!({"inferenceClassification":"other"}));
+
+    // "Always move to Focused" for deals@shop.test calls Graph overrides + moves both m3 & m4 locally & queues PATCHes.
+    log.lock().unwrap().clear();
+    let res = jobs::execute(&s, &id, json!({
+        "op": "classification-override",
+        "body": {"address":"deals@shop.test","name":"Deals","classifyAs":"focused","folder":"inbox-id"}
+    })).unwrap();
+    assert_eq!(res["moved"], 2);
+    assert_eq!(s.inbox_unread_counts(&id, "inbox-id").unwrap(), (2, 1));
+    assert_eq!(s.pending(&id).unwrap().len(), 2);
+    let post = log.lock().unwrap().iter().map(call_of).find(|c| c.0 == "POST" && c.1 == "/v1.0/me/inferenceClassification/overrides").unwrap();
+    assert_eq!(post.3, json!({"classifyAs":"focused","senderEmailAddress":{"name":"Deals","address":"deals@shop.test"}}));
+
+    // Toggle setting and overrides persist across restart.
+    s.set_focused_inbox(false).unwrap();
+    drop(s);
+    let reopened = Store::open(tmp.path()).unwrap();
+    assert!(!reopened.focused_inbox().unwrap());
+    assert_eq!(reopened.sender_override(&id, "deals@shop.test").unwrap().as_deref(), Some("focused"));
+    assert_eq!(reopened.inbox_unread_counts(&id, "inbox-id").unwrap(), (2, 1));
+}
+
+#[test]
+fn imap_focused_inbox_local_classifier_correspondence_and_override_persistence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = s.connect_account(json!({
+        "email": "me@example.test",
+        "provider": "imap",
+        "imapHost": "imap.example.test",
+        "imapPort": 993,
+        "imapTls": "TLS",
+        "smtpHost": "smtp.example.test",
+        "smtpPort": 465,
+        "smtpTls": "TLS",
+        "username": "me@example.test",
+        "password": "secret",
+        "folders": [
+            {"id":"INBOX","name":"INBOX","role":"inbox"},
+            {"id":"Sent","name":"Sent","role":"sent"}
+        ]
+    })).unwrap();
+
+    // Record a Sent email to partner@example.test so prior correspondence is known.
+    s.merge_remote(&acct, "sent-1", &json!({
+        "folder": "Sent",
+        "subject": "Quick question",
+        "isRead": true,
+        "from": {"emailAddress": {"address": "me@example.test"}},
+        "toRecipients": [{"emailAddress": {"name": "Partner", "address": "partner@example.test"}}],
+        "body": {"content": "Hi"},
+        "receivedDateTime": "2026-12-09T10:00:00Z"
+    }), &[]).unwrap();
+    assert!(s.is_correspondent(&acct, "partner@example.test").unwrap());
+
+    let mk = |remote: &str, addr: &str, subject: &str, extra: Value| {
+        let mut m = json!({
+            "folder": "INBOX",
+            "subject": subject,
+            "isRead": false,
+            "categories": [],
+            "from": {"emailAddress": {"name": addr, "address": addr}},
+            "body": {"content": "Hello"},
+            "receivedDateTime": "2026-12-10T10:00:00Z"
+        });
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                m[k] = v.clone();
+            }
+        }
+        s.merge_remote(&acct, remote, &m, &[]).unwrap();
+        let local = s.remote_id(&acct, remote).unwrap().unwrap();
+        s.record(&acct, "Mail", &local).unwrap()
+    };
+
+    // Personal email with no bulk headers -> Focused.
+    assert_eq!(mk("r1", "alice@example.test", "Coffee?", json!({}))["inferenceClassification"], "focused");
+    // List-Unsubscribe -> Other.
+    assert_eq!(mk("r2", "news@shop.test", "Sale", json!({"listUnsubscribe":true}))["inferenceClassification"], "other");
+    // Precedence: bulk -> Other.
+    assert_eq!(mk("r3", "digest@list.test", "Weekly", json!({"precedence":"bulk"}))["inferenceClassification"], "other");
+    // noreply sender -> Other.
+    assert_eq!(mk("r4", "noreply@bank.test", "Statement ready", json!({}))["inferenceClassification"], "other");
+    // Prior correspondence keeps sender in Focused even with List-Unsubscribe.
+    assert_eq!(mk("r5", "partner@example.test", "Update", json!({"listUnsubscribe":true}))["inferenceClassification"], "focused");
+
+    assert_eq!(s.inbox_unread_counts(&acct, "INBOX").unwrap(), (2, 3));
+
+    // User override "Always move to Focused" for noreply@bank.test: stored locally, no IMAP queue item.
+    let res = jobs::execute(&s, &acct, json!({
+        "op": "classification-override",
+        "body": {"address":"noreply@bank.test","name":"Bank","classifyAs":"focused","folder":"INBOX"}
+    })).unwrap();
+    assert_eq!(res["moved"], 1);
+    assert!(s.pending(&acct).unwrap().is_empty(), "IMAP overrides are purely local");
+    assert_eq!(s.inbox_unread_counts(&acct, "INBOX").unwrap(), (3, 2));
+
+    // Reopen store: override persists and governs new incoming IMAP mail.
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    assert_eq!(s.sender_override(&acct, "noreply@bank.test").unwrap().as_deref(), Some("focused"));
+    assert_eq!(s.list_sender_overrides(&acct).unwrap().len(), 1);
+    s.merge_remote(&acct, "r6", &json!({
+        "folder": "INBOX",
+        "subject": "Next statement",
+        "isRead": false,
+        "listUnsubscribe": true,
+        "from": {"emailAddress": {"address": "noreply@bank.test"}},
+        "body": {"content": "Ready"},
+        "receivedDateTime": "2026-12-11T10:00:00Z"
+    }), &[]).unwrap();
+    let r6_id = s.remote_id(&acct, "r6").unwrap().unwrap();
+    assert_eq!(s.record(&acct, "Mail", &r6_id).unwrap()["inferenceClassification"], "focused");
+    assert_eq!(s.inbox_unread_counts(&acct, "INBOX").unwrap(), (4, 2));
+
+    // Override to Other beats prior correspondence.
+    jobs::execute(&s, &acct, json!({
+        "op": "classification-override",
+        "body": {"address":"partner@example.test","name":"Partner","classifyAs":"other","folder":"INBOX"}
+    })).unwrap();
+    assert_eq!(s.inbox_unread_counts(&acct, "INBOX").unwrap(), (3, 3));
+
+    // Removing the account deletes overrides, correspondents, and tab counters.
+    s.remove_account(&acct).unwrap();
+    assert!(s.list_sender_overrides(&acct).unwrap().is_empty());
+    assert!(!s.is_correspondent(&acct, "partner@example.test").unwrap());
+    assert_eq!(s.inbox_unread_counts(&acct, "INBOX").unwrap(), (0, 0));
+}
+
+#[test]
+fn focused_inbox_concurrent_tab_moves_keep_exact_unread_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    for i in 0..40 {
+        let mut m = mail(&format!("Msg {i}"));
+        m["inferenceClassification"] = json!(if i % 2 == 0 { "focused" } else { "other" });
+        s.ingest("acct", &format!("m{i:02}"), m, &[]).unwrap();
+    }
+    assert_eq!(s.inbox_unread_counts("acct", "Inbox").unwrap(), (20, 20));
+    let gate = Barrier::new(4);
+    std::thread::scope(|scope| {
+        for worker in 0..4 {
+            let s = &s;
+            let gate = &gate;
+            scope.spawn(move || {
+                gate.wait();
+                for round in 0..20 {
+                    let idx = (worker * 10 + round) % 40;
+                    let target = if (worker + round) % 2 == 0 { "other" } else { "focused" };
+                    s.mail_action("acct", &format!("m{idx:02}"), json!({"type":"classify","value":target})).unwrap();
+                    if round % 3 == 0 {
+                        let read_op = if worker % 2 == 0 { "mark read" } else { "mark unread" };
+                        s.mail_action("acct", &format!("m{idx:02}"), json!({"type":read_op})).unwrap();
+                    }
+                }
+            });
+        }
+    });
+    let (mut want_f, mut want_o) = (0u64, 0u64);
+    for i in 0..40 {
+        let r = s.record("acct", "Mail", &format!("m{i:02}")).unwrap();
+        if r["isRead"] != true {
+            if r["inferenceClassification"] == "other" {
+                want_o += 1;
+            } else {
+                want_f += 1;
+            }
+        }
+    }
+    assert_eq!(s.inbox_unread_counts("acct", "Inbox").unwrap(), (want_f, want_o));
+}
+
+#[test]
+fn focused_index_migration_indexes_legacy_profile_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut f_msg = mail("Important");
+    f_msg["inferenceClassification"] = json!("focused");
+    let mut o_msg = mail("Newsletter");
+    o_msg["inferenceClassification"] = json!("other");
+    s.ingest("a", "1", f_msg, &[]).unwrap();
+    s.ingest("a", "2", o_msg, &[]).unwrap();
+    s.forget_focused_index().unwrap();
+    assert!(!s.focused_index_ready().unwrap());
+    // Fallback counts and tab filtering still work before migration completes.
+    assert_eq!(s.inbox_unread_counts("a", "Inbox").unwrap(), (1, 1));
+    assert_eq!(s.mail_tab("a", "Inbox", "", 0, false, false, Some("other"), &|| false).unwrap().len(), 1);
+    assert_eq!(s.conversations_tab("a", "Inbox", 0, "", Some("focused"), &|| false).unwrap().len(), 1);
+    // Migration populates the tab index and counters cleanly.
+    assert!(s.index_focused().unwrap());
+    assert!(s.focused_index_ready().unwrap());
+    assert_eq!(s.inbox_unread_counts("a", "Inbox").unwrap(), (1, 1));
+    assert_eq!(s.mail_tab("a", "Inbox", "", 0, false, false, Some("other"), &|| false).unwrap().len(), 1);
+}
+
+#[test]
+fn print_jobs_generate_sanitized_message_and_calendar_files_without_launching_printer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let msg = json!({
+        "folder": "Inbox",
+        "subject": "Tax <2026> & Notes",
+        "isRead": false,
+        "categories": [],
+        "from": {"emailAddress": {"name": "Accountant", "address": "cpa@example.test"}},
+        "toRecipients": [{"emailAddress": {"name": "Me", "address": "me@example.test"}}],
+        "ccRecipients": [{"emailAddress": {"name": "Spouse", "address": "spouse@example.test"}}],
+        "body": {"content": "See <script>bad()</script> attached"},
+        "html": "<p>See <b>attached</b><script>bad()</script><img src=\"https://evil.test/x.png\"></p>",
+        "attachments": [{"name": "return_<2026>.pdf", "contentBytes": "JVBERi0="}],
+        "receivedDateTime": "2026-12-10T15:00:00Z"
+    });
+    s.ingest("sample", "print-msg-1", msg, &[]).unwrap();
+
+    // Print message job generates sanitized HTML inside tempdir/Print without launching OS printer.
+    let ans = jobs::execute(&s, "sample", json!({"op":"print-message","kind":"Mail","id":"print-msg-1"})).unwrap();
+    let path = std::path::PathBuf::from(val(&ans, "/path"));
+    assert!(path.starts_with(tmp.path().join("Print")));
+    let html = std::fs::read_to_string(&path).unwrap();
+    assert!(html.contains("Content-Security-Policy"));
+    assert!(html.contains("Tax &lt;2026&gt; &amp; Notes"));
+    assert!(html.contains("Accountant &lt;cpa@example.test&gt;"));
+    assert!(html.contains("Me &lt;me@example.test&gt;"));
+    assert!(html.contains("Spouse &lt;spouse@example.test&gt;"));
+    assert!(html.contains("return_&lt;2026&gt;.pdf"));
+    assert!(html.contains("<b>attached</b>"));
+    assert!(!html.contains("<script>"));
+    assert!(!html.contains("evil.test"));
+
+    // Print calendar day and week, respecting hidden calendars.
+    s.save_item(calendar::LOCAL, "calendar", json!({
+        "id": "ev-visible",
+        "subject": "Design <Review>",
+        "calendarId": "cal-work",
+        "calendarName": "Work",
+        "start": {"dateTime": "2026-12-16T10:00:00Z", "timeZone": "UTC"},
+        "end": {"dateTime": "2026-12-16T11:00:00Z", "timeZone": "UTC"},
+        "location": {"displayName": "Room 4"}
+    })).unwrap();
+    s.save_item(calendar::LOCAL, "calendar", json!({
+        "id": "ev-hidden",
+        "subject": "Secret Event",
+        "calendarId": "cal-private",
+        "calendarName": "Private",
+        "start": {"dateTime": "2026-12-16T14:00:00Z", "timeZone": "UTC"},
+        "end": {"dateTime": "2026-12-16T15:00:00Z", "timeZone": "UTC"}
+    })).unwrap();
+    s.show_calendar(calendar::LOCAL, "cal-private", false).unwrap();
+
+    let day_ans = jobs::execute(&s, calendar::LOCAL, json!({
+        "op": "print-calendar",
+        "body": {"day": "2026-12-16", "week": false}
+    })).unwrap();
+    let day_html = std::fs::read_to_string(val(&day_ans, "/path")).unwrap();
+    assert!(day_html.contains("Design &lt;Review&gt;"));
+    assert!(day_html.contains("Room 4"));
+    assert!(!day_html.contains("Secret Event"), "hidden calendars stay out of printed schedule");
+
+    let week_ans = jobs::execute(&s, calendar::LOCAL, json!({
+        "op": "print-calendar",
+        "body": {"day": "2026-12-16", "week": true}
+    })).unwrap();
+    let week_html = std::fs::read_to_string(val(&week_ans, "/path")).unwrap();
+    assert!(week_html.contains("Week of December 14, 2026"));
+    assert!(week_html.contains("Design &lt;Review&gt;"));
+    assert!(!week_html.contains("Secret Event"));
+}

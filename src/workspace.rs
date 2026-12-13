@@ -149,6 +149,10 @@ pub struct Workspace {
     pub invitation_checks: std::collections::HashSet<String>,
     /// Show as conversations: mail folders list one row per conversation.
     pub conversations: bool,
+    /// Focused Inbox: split Inbox into Focused and Other tabs.
+    pub focused_enabled: bool,
+    /// Active Inbox tab when Focused Inbox is on ("focused" or "other").
+    pub inbox_tab: String,
     /// The conversation whose messages the list shows under it.
     expanded: String,
     /// The list row picked: its message id and whether it is a message
@@ -209,6 +213,8 @@ impl Workspace {
             written_drafts: Default::default(),
             invitation_checks: Default::default(),
             conversations: true,
+            focused_enabled: true,
+            inbox_tab: crate::focused::FOCUSED.into(),
             expanded: String::new(),
             row_id: String::new(),
             row_child: false,
@@ -249,6 +255,51 @@ impl Workspace {
             "People" => "people",
             s => s,
         }
+    }
+    fn in_inbox(&self) -> bool {
+        self.section == "Mail"
+            && self.connected()
+            && self.role("inbox").as_deref() == Some(self.folder.as_str())
+    }
+    fn active_tab(&self) -> Option<String> {
+        (self.in_inbox() && self.focused_enabled).then(|| self.inbox_tab.clone())
+    }
+    fn selected_tab(&self) -> &'static str {
+        if self.selected.is_object() {
+            crate::focused::classification_of(&self.selected)
+        } else {
+            crate::focused::normalize(&self.inbox_tab).unwrap_or(crate::focused::FOCUSED)
+        }
+    }
+    /// View: Focused Inbox on or off.
+    pub fn toggle_focused(&mut self, on: bool, ui: &Desktop) -> Result<()> {
+        self.focused_enabled = on;
+        self.expanded.clear();
+        self.page = 0;
+        ui.set_focused_enabled(on);
+        if self.section == "Mail" {
+            self.refresh(ui)?;
+        }
+        Ok(())
+    }
+    /// Switches between Focused and Other tabs on the Inbox.
+    pub fn select_inbox_tab(&mut self, tab: &str, ui: &Desktop) -> Result<()> {
+        let Some(tab) = crate::focused::normalize(tab) else {
+            return Ok(());
+        };
+        if self.inbox_tab == tab {
+            return Ok(());
+        }
+        self.inbox_tab = tab.to_owned();
+        self.page = 0;
+        self.expanded.clear();
+        self.row_id.clear();
+        self.row_child = false;
+        self.selected = Value::Null;
+        self.selected_id.clear();
+        self.clear_thread(ui);
+        ui.set_inbox_tab(tab.into());
+        self.refresh(ui)
     }
     pub fn switch_account(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         if i >= self.accounts.len() {
@@ -362,6 +413,14 @@ impl Workspace {
         self.show_auto_replies(ui);
         let mail = self.section == "Mail";
         let folder = folders.iter().find(|f| f.0 == self.folder);
+        let in_inbox = self.in_inbox();
+        ui.set_is_inbox(in_inbox);
+        ui.set_focused_enabled(self.focused_enabled);
+        ui.set_inbox_tab(self.inbox_tab.clone().into());
+        if !in_inbox || !self.focused_enabled {
+            ui.set_focused_unread(0);
+            ui.set_other_unread(0);
+        }
         ui.set_heading(
             if mail {
                 folder.map(|f| f.1.as_str()).unwrap_or("Inbox")
@@ -397,6 +456,8 @@ impl Workspace {
             label: folder.is_some_and(|f| f.2 == "label"),
             conversations: self.conversations && mail,
             expanded: self.expanded.clone(),
+            tab: self.active_tab(),
+            inbox_folder: (in_inbox && self.focused_enabled).then(|| self.folder.clone()),
         };
         self.reader.request(job);
         Ok(())
@@ -582,11 +643,14 @@ impl Workspace {
         &mut self,
         mut entries: Vec<Entry>,
         accounts: Vec<Account>,
+        unread_counts: (u64, u64),
         ui: &Desktop,
     ) -> Result<()> {
         if self.set_accounts(accounts, ui) {
             return self.navigate(&self.section.clone(), ui);
         }
+        ui.set_focused_unread(unread_counts.0.min(i32::MAX as u64) as i32);
+        ui.set_other_unread(unread_counts.1.min(i32::MAX as u64) as i32);
         // A page holds PAGE rows, not counting messages listed under their
         // conversation; one more tells there is a next page.
         let mut tops = 0;
@@ -953,9 +1017,65 @@ impl Workspace {
             }
             "Edit" | "Delete" | "Complete" | "Toggle" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
             | "More" | "Download attachments" | "Accept" | "Tentative" | "Decline"
+            | "Move to Focused" | "Move to Other" | "Always move to Focused" | "Always move to Other"
                 if id.is_empty() =>
             {
                 return Err("Select an item first.".into());
+            }
+            "Print" => {
+                if self.section == "Calendar" {
+                    let monday = crate::print::week_start(self.day);
+                    let sunday = monday + chrono::Duration::days(6);
+                    self.dialog(
+                        ui,
+                        "Print calendar",
+                        vec![choose("Range", &["Selected week", "Selected day"])],
+                        None,
+                        &["Cancel", "Print"],
+                    );
+                    ui.set_status(
+                        format!(
+                            "Day: {} · Week: {} – {}",
+                            self.day.format("%b %-d, %Y"),
+                            monday.format("%b %-d"),
+                            sunday.format("%b %-d, %Y")
+                        )
+                        .into(),
+                    );
+                    return Ok(None);
+                }
+                if matches!(self.section.as_str(), "Mail" | "Drafts") {
+                    if id.is_empty() {
+                        return Err("Select a message to print first.".into());
+                    }
+                    return Ok(Some(json!({"op":"print-message","kind":self.kind(),"id":id})));
+                }
+                return Err("Print is available for messages and the calendar.".into());
+            }
+            "Move to Focused" | "Move to Other" => {
+                let target = self.list_target().ok_or("Select an item first.")?;
+                let tab = if action == "Move to Focused" {
+                    crate::focused::FOCUSED
+                } else {
+                    crate::focused::OTHER
+                };
+                return Ok(Some(target.job(&self.folder, json!({"type":"classify","value":tab}))));
+            }
+            "Always move to Focused" | "Always move to Other" => {
+                let address = val(&v, "/from/emailAddress/address");
+                if address.trim().is_empty() {
+                    return Err("This message has no sender address.".into());
+                }
+                let name = val(&v, "/from/emailAddress/name");
+                let tab = if action == "Always move to Focused" {
+                    crate::focused::FOCUSED
+                } else {
+                    crate::focused::OTHER
+                };
+                return Ok(Some(json!({
+                    "op": "classification-override",
+                    "body": {"address": address, "name": name, "classifyAs": tab, "folder": self.folder}
+                })));
             }
             "New event" => return self.command("New", ui),
             "Download attachments" => {
@@ -1037,22 +1157,26 @@ impl Workspace {
                 };
                 return Ok(Some(target.job(&self.folder, change)));
             }
-            "More" => self.dialog(
-                ui,
-                "Message actions",
-                vec![choose(
-                    "Action",
-                    &[
-                        "Toggle read",
-                        "Toggle star",
-                        "Move",
-                        "New folder",
-                        "Run on folder",
-                    ],
-                )],
-                None,
-                &["Cancel", "Continue"],
-            ),
+            "More" => {
+                let mut actions = vec!["Toggle read", "Toggle star", "Move"];
+                if self.in_inbox() {
+                    if self.selected_tab() == crate::focused::OTHER {
+                        actions.push("Move to Focused");
+                        actions.push("Always move to Focused");
+                    } else {
+                        actions.push("Move to Other");
+                        actions.push("Always move to Other");
+                    }
+                }
+                actions.extend(["Print", "New folder", "Run on folder"]);
+                self.dialog(
+                    ui,
+                    "Message actions",
+                    vec![choose("Action", &actions)],
+                    None,
+                    &["Cancel", "Continue"],
+                );
+            }
             "Move" | "Run on folder" => {
                 let fs: Vec<_> = self
                     .current()
@@ -1374,6 +1498,13 @@ impl Workspace {
                 let action = f(0);
                 self.close_form(ui);
                 return self.command(&action, ui);
+            }
+            "Print calendar" => {
+                let week = f(0) != "Selected day";
+                return Ok(Some(json!({
+                    "op": "print-calendar",
+                    "body": {"day": self.day.format("%Y-%m-%d").to_string(), "week": week}
+                })));
             }
             "Move" | "Run on folder" => {
                 let target = self
