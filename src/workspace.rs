@@ -1400,6 +1400,10 @@ impl Workspace {
             return Ok(None);
         }
         let form = ui.get_form().to_string();
+        if form == "New message" && self.attaching == 0 {
+            // A picture deleted by an edit not yet reported must leave the plan too.
+            self.edit_body(ui.get_editor_body().as_str(), ui);
+        }
         let f = |i| self.form_value(i);
         let id = self.selected_id.clone();
         let mut body = match form.as_str() {

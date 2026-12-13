@@ -199,7 +199,7 @@ fn read() -> Result<Vec<u8>> {
         }
         let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
         clipboard.request_contents(&gtk::gdk::Atom::intern("image/png"), move |_, data| {
-            let _ = tx.send(valid_size(data.length() as usize, BYTES).then(|| data.data()));
+            let _ = tx.send(usize::try_from(data.length()).is_ok_and(|n| valid_size(n, BYTES)).then(|| data.data()));
         });
     });
     receive(rx)

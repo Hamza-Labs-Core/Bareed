@@ -702,21 +702,22 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
                             if !missing.remove(&cid.to_ascii_lowercase()) { continue; }
                             // Legacy Graph records have no remote attachment ID. Match
                             // the payload as well as the name to preserve the form's ID.
-                            let file = if let Some(old) = files.iter_mut().find(|f| {
+                            if let Some(old) = files.iter_mut().find(|f| {
                                 crate::pictures::inline_id(f).is_none()
                                     && f["name"] == image["name"]
                                     && f["contentBytes"] == image["contentBytes"]
                             }) {
+                                // Already in the form's plan: the user's choice to keep
+                                // or remove it stands.
                                 old["contentId"] = image["contentId"].take();
                                 old["isInline"] = json!(true);
-                                old
+                                old["fetchedInline"] = json!(true);
                             } else {
                                 image["fileId"] = json!(crate::attachments::file_id(&image, files.len()));
+                                image["fetchedInline"] = json!(true);
+                                fetched.push(json!({"keep":image["fileId"]}));
                                 files.push(image);
-                                files.last_mut().unwrap()
-                            };
-                            file["fetchedInline"] = json!(true);
-                            fetched.push(json!({"keep":file["fileId"]}));
+                            }
                         }
                         original["attachments"] = Value::Array(files);
                     }

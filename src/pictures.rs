@@ -24,6 +24,25 @@ pub const BYTES: usize = 8 << 20;
 pub const HTML_LIMIT: usize = 512 * 1024;
 const PIXELS: u64 = 12_000_000;
 const COUNT: usize = 16;
+/// Pixels all of one message's pictures may decode to, before thumbnails.
+const MESSAGE_PIXELS: u64 = 32_000_000;
+
+thread_local! {
+    /// The decode budget left for the message this thread is showing.
+    static PIXELS_LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+/// Runs `work` with one message's picture budget, restoring "no budget" after.
+fn per_message<T>(work: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PIXELS_LEFT.with(|p| p.set(u64::MAX));
+        }
+    }
+    PIXELS_LEFT.with(|p| p.set(MESSAGE_PIXELS));
+    let _reset = Reset;
+    work()
+}
 type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
 pub fn inline_id(file: &Value) -> Option<&str> {
@@ -84,6 +103,12 @@ fn read_image(bytes: &[u8], format: ImageFormat) -> Result<image::DynamicImage> 
     use image::ImageDecoder;
     let (w, h) = decoder.dimensions();
     dimensions(w, h)?;
+    let needed = u64::from(w) * u64::from(h);
+    let left = PIXELS_LEFT.with(|p| p.get());
+    if needed > left {
+        return Err("This message's pictures are too large to show.".into());
+    }
+    PIXELS_LEFT.with(|p| p.set(left - needed));
     if decoder.total_bytes() > 96 << 20 {
         return Err("Picture is too large.".into());
     }
@@ -179,9 +204,17 @@ pub fn https(src: &str) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
+/// Standard base64: alphabet characters, then at most two `=` at the end.
+fn base64_text(data: &str) -> bool {
+    let body = data.trim_end_matches('=');
+    data.len() % 4 == 0
+        && data.len() - body.len() <= 2
+        && body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+}
+
 pub fn data_image(src: &str) -> Option<(ImageFormat, &str)> {
     let (header, data) = src.split_once(',')?;
-    if header.len() > 24 || data.is_empty() || data.len() > BYTES.div_ceil(3) * 4 {
+    if header.len() > 24 || data.is_empty() || data.len() > HTML_LIMIT || !base64_text(data) {
         return None;
     }
     let format = match header.to_ascii_lowercase().as_str() {
@@ -308,7 +341,8 @@ impl Block {
     fn resolve(&mut self, load: impl FnOnce(&str) -> Option<Pixels>) {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&self.src))) {
             Ok(pixels) => self.pixels = pixels,
-            Err(_) => self.failed = true,
+            // A local (cid: or data:) picture cannot be retried over HTTPS.
+            Err(_) => self.failed = https(&self.src),
         }
     }
 
@@ -534,11 +568,13 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
             }]
         });
     let mut cache = Cache::default();
-    for b in &mut blocks {
-        if !b.src.is_empty() {
-            b.pixels = cache.load(files, &b.src, false, "");
+    per_message(|| {
+        for b in &mut blocks {
+            if !b.src.is_empty() {
+                b.resolve(|src| cache.load(files, src, false, ""));
+            }
         }
-    }
+    });
     blocks
 }
 
@@ -699,19 +735,21 @@ impl Worker {
                         }
                     }
                     let start = std::time::Instant::now();
-                    for block in &mut blocks {
-                        if stale() || start.elapsed() > Duration::from_secs(15) {
-                            break;
+                    per_message(|| {
+                        for block in &mut blocks {
+                            if stale() || start.elapsed() > Duration::from_secs(15) {
+                                break;
+                            }
+                            if !block.src.is_empty() {
+                                block.resolve(|src| {
+                                    cache.load_with(&job.files, src, allowed, &job.account, || {
+                                        let src = src.to_owned();
+                                        network(stale, move || download(&src))
+                                    })
+                                });
+                            }
                         }
-                        if !block.src.is_empty() {
-                            block.resolve(|src| {
-                                cache.load_with(&job.files, src, allowed, &job.account, || {
-                                    let src = src.to_owned();
-                                    network(stale, move || download(&src))
-                                })
-                            });
-                        }
-                    }
+                    });
                     if stale() {
                         return;
                     }
@@ -786,6 +824,54 @@ mod tests {
         )
         .unwrap();
         output.into_inner()
+    }
+    fn sized_png(w: u32, h: u32) -> Vec<u8> {
+        let mut output = Cursor::new(Vec::new());
+        image::write_buffer_with_format(
+            &mut output,
+            &vec![0u8; (w * h) as usize],
+            w,
+            h,
+            image::ExtendedColorType::L8,
+            ImageFormat::Png,
+        )
+        .unwrap();
+        output.into_inner()
+    }
+    #[test]
+    fn data_images_must_be_real_base64() {
+        assert!(data_image("data:image/png;base64,iVBORw0KGgo=").is_some());
+        assert!(data_image("data:image/png;base64,abc").is_none(), "length not a multiple of 4");
+        assert!(data_image(r#"data:image/png;base64,""""""""#).is_none(), "quotes would grow sixfold when escaped");
+        assert!(data_image("data:image/png;base64,ab=c").is_none(), "padding only at the end");
+        assert!(data_image("data:image/png;base64,a===").is_none(), "at most two padding characters");
+        assert!(data_image("data:image/svg+xml;base64,PHN2Zz4=").is_none());
+        let long = format!("data:image/png;base64,{}", "A".repeat(HTML_LIMIT + 4));
+        assert!(data_image(&long).is_none(), "no payload longer than the message limit");
+    }
+    #[test]
+    fn one_message_cannot_decode_more_than_its_picture_budget() {
+        // 4000x3000 is 12 MP, the most one picture may be; three exceed the 32 MP budget.
+        let big = sized_png(4000, 3000);
+        let decoded = per_message(|| {
+            (0..3)
+                .map(|_| read_image(&big, ImageFormat::Png).is_ok())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(decoded, [true, true, false]);
+        // The budget is per message: the next one starts fresh, and outside a
+        // message (pasting or inserting a picture) there is no budget.
+        assert!(per_message(|| read_image(&big, ImageFormat::Png).is_ok()));
+        assert!((0..3).all(|_| read_image(&big, ImageFormat::Png).is_ok()));
+    }
+    #[test]
+    fn a_local_picture_that_fails_never_offers_the_https_retry() {
+        for (src, retry) in [("cid:a@b", false), ("data:image/png;base64,AAAA", false), ("https://example.test/a.png", true)] {
+            let mut b = Block::plain(String::new());
+            b.src = src.into();
+            b.resolve(|_| panic!("codec failure"));
+            assert_eq!(b.failed, retry, "{src}");
+        }
     }
     #[test]
     fn cid_resolves_inside_body_and_cache_is_content_addressed() {
@@ -871,11 +957,14 @@ mod tests {
     }
     #[test]
     fn codec_panic_only_fails_one_picture() {
-        let mut blocks = layout(r#"<img src="cid:a"><img src="cid:b">"#).unwrap();
+        let mut blocks = layout(r#"<img src="https://x.test/a.png"><img src="cid:b"><img src="cid:c">"#).unwrap();
         blocks[0].resolve(|_| panic!("codec"));
         blocks[1].resolve(|_| Some(decode(&png()).unwrap().0));
+        blocks[2].resolve(|_| panic!("codec"));
+        // A web picture offers its retry; a local one has nothing to retry.
         assert!(blocks[0].failed && !blocks[0].has_picture());
         assert!(!blocks[1].failed && blocks[1].has_picture());
+        assert!(!blocks[2].failed && !blocks[2].has_picture());
     }
 
     #[test]

@@ -27,7 +27,12 @@ pub fn picture_html(html: &str) -> String {
     if html.len() > crate::pictures::HTML_LIMIT || !html.to_ascii_lowercase().contains("<img") {
         return String::new();
     }
-    clean(html, true, true)
+    let cleaned = clean(html, true, true);
+    // Escaping can grow the copy; past the limit the layout would drop every picture.
+    if cleaned.len() > crate::pictures::HTML_LIMIT {
+        return String::new();
+    }
+    cleaned
 }
 
 fn clean(html: &str, images: bool, remote: bool) -> String {
