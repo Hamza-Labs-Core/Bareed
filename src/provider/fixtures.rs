@@ -129,6 +129,10 @@ pub struct ImapState {
     pub moved_to: Option<String>,
     /// The server acknowledges STORE but forgets the flag.
     pub forget_flags: bool,
+    /// When true, advertises PERMANENTFLAGS (\Seen \Flagged \*) and persists custom keywords.
+    pub allow_keywords: bool,
+    pub keywords: std::collections::BTreeSet<String>,
+    pub stored: Vec<String>,
 }
 pub const INVOICE: &[u8] = b"From: Bills <bills@example.test>\r\nSubject: Invoice-07.pdf\r\n\r\nAmount due";
 /// One INBOX message (UID 7, UIDVALIDITY 42) and an empty Archive.
@@ -141,6 +145,16 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
             let (tag, cmd, rest) = (parts[0], parts.get(1).copied().unwrap_or("").to_uppercase(), parts.get(2).copied().unwrap_or(""));
             let sub = rest.split(' ').next().unwrap_or("").to_uppercase();
             let mut s = state.lock().unwrap();
+            let current_flags = |s: &ImapState| -> String {
+                let mut list: Vec<String> = vec![];
+                if s.seen {
+                    list.push(r"\Seen".into());
+                }
+                for kw in &s.keywords {
+                    list.push(kw.clone());
+                }
+                list.join(" ")
+            };
             match (cmd.as_str(), sub.as_str()) {
                 ("CAPABILITY", _) => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE"),
                 ("STARTTLS", _) => {
@@ -160,11 +174,15 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     let (n, v) = if selected == "INBOX" { (1, 42) } else { (0, 99) };
                     c.say(&format!("* {n} EXISTS"));
                     c.say(&format!("* OK [UIDVALIDITY {v}] valid"));
-                    c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged)] limited");
+                    if s.allow_keywords {
+                        c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged \*)] keywords allowed");
+                    } else {
+                        c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged)] limited");
+                    }
                 }
                 ("UID", "SEARCH") => c.say(if selected == "INBOX" { "* SEARCH 7" } else { "* SEARCH" }),
                 ("UID", "FETCH") if selected == "INBOX" => {
-                    let flags = if s.seen { r"\Seen" } else { "" };
+                    let flags = current_flags(&s);
                     if rest.to_uppercase().contains("BODY.PEEK[]") {
                         c.say(&format!(
                             "* 1 FETCH (UID 7 FLAGS ({flags}) INTERNALDATE \"10-Dec-2026 08:00:00 +0000\" BODY[] {{{}}}",
@@ -177,9 +195,25 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     }
                 }
                 ("UID", "STORE") => {
+                    s.stored.push(rest.to_owned());
                     if !s.forget_flags {
-                        s.seen = rest.contains("+FLAGS");
-                        let flags = if s.seen { r"\Seen" } else { "" };
+                        let add = rest.contains("+FLAGS");
+                        let flag = rest
+                            .split('(')
+                            .nth(1)
+                            .and_then(|f| f.split(')').next())
+                            .unwrap_or("")
+                            .trim();
+                        if flag.eq_ignore_ascii_case(r"\Seen") {
+                            s.seen = add;
+                        } else if !flag.is_empty() && s.allow_keywords {
+                            if add {
+                                s.keywords.insert(flag.to_owned());
+                            } else {
+                                s.keywords.retain(|k| !k.eq_ignore_ascii_case(flag));
+                            }
+                        }
+                        let flags = current_flags(&s);
                         c.say(&format!("* 1 FETCH (UID 7 FLAGS ({flags}))"));
                     }
                 }

@@ -2909,3 +2909,196 @@ fn merged_conversations_list_and_act_through_their_aliases() {
     s.remove_account("a").unwrap();
     assert!(s.thread("a", &root.conversation).unwrap().is_empty());
 }
+
+#[test]
+fn store_master_categories_crud_assignment_and_rename_propagation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("a", &json!({"id":"a","email":"a@example.test","provider":"imap","folders":[]})).unwrap();
+    s.save_config("b", &json!({"id":"b","email":"b@example.test","provider":"imap","folders":[]})).unwrap();
+
+    // Master list CRUD: create, duplicate rejection (case-insensitive), invalid colour, recolour, account isolation.
+    assert!(s.categories("a").unwrap().is_empty());
+    let bills = s.create_category("a", "Bills", "preset0", None).unwrap();
+    let urgent = s.create_category("a", "Urgent", "preset1", None).unwrap();
+    assert!(s.create_category("a", "bills", "preset2", None).is_err(), "duplicate name");
+    assert!(s.create_category("a", "   ", "preset2", None).is_err(), "empty name");
+    assert!(s.create_category("a", "Bad", "preset99", None).is_err(), "invalid colour");
+    assert!(s.categories("b").unwrap().is_empty(), "categories are per-account");
+
+    let bills = s.recolor_category("a", &bills.id, "preset4").unwrap();
+    assert_eq!(bills.color, "preset4");
+    assert_eq!(s.accounts().unwrap().iter().find(|a| a.id == "a").unwrap().categories.len(), 2);
+
+    // Assign & unassign on messages go through the offline pending queue and appear on Entry.categories.
+    s.ingest("a", "m1", imap_mail("Inbox", "Power bill", "2026-12-10T01:00:00Z", "Ann", "<1@x>", "", ""), &[]).unwrap();
+    s.ingest("a", "m2", imap_mail("Inbox", "Re: Power bill", "2026-12-10T02:00:00Z", "Bo", "<2@x>", "<1@x>", "<1@x>"), &[]).unwrap();
+    s.ingest("a", "m3", imap_mail("Inbox", "Hello", "2026-12-10T03:00:00Z", "Cy", "<3@x>", "", ""), &[]).unwrap();
+    s.save_item("a", "calendar", json!({"id":"ev1","subject":"Pay bill","categories":["Bills"],
+        "start":{"dateTime":"2026-12-15T10:00:00Z"},"end":{"dateTime":"2026-12-15T11:00:00Z"}})).unwrap();
+
+    s.mail_action("a", "m1", json!({"type":"categorize","value":"Bills"})).unwrap();
+    s.mail_action("a", "m1", json!({"type":"categorize","value":"bills"})).unwrap(); // case-insensitive no-op
+    s.mail_action("a", "m1", json!({"type":"categorize","value":"Urgent"})).unwrap();
+    s.mail_action("a", "m2", json!({"type":"categorize","value":"Bills"})).unwrap();
+    assert_eq!(s.pending("a").unwrap().len(), 3, "no-op duplicate does not queue");
+
+    let listed = s.mail("a", "Inbox", "", 0, false, false, &|| false).unwrap();
+    assert_eq!(listed.iter().find(|e| e.id == "m1").unwrap().categories, ["Bills", "Urgent"]);
+    assert_eq!(listed.iter().find(|e| e.id == "m2").unwrap().categories, ["Bills"]);
+    assert!(listed.iter().find(|e| e.id == "m3").unwrap().categories.is_empty());
+
+    // Grouped conversation aggregates categories from its messages.
+    let convs = grouped(&s, "a", "Inbox", "");
+    assert_eq!(convs.iter().find(|e| e.title == "Re: Power bill").unwrap().categories, ["Bills", "Urgent"]);
+
+    // Uncategorize removes locally and queues offline change.
+    s.mail_action("a", "m1", json!({"type":"uncategorize","value":"urgent"})).unwrap();
+    s.mail_action("a", "m1", json!({"type":"uncategorize","value":"Urgent"})).unwrap(); // no-op
+    assert_eq!(s.record("a", "Mail", "m1").unwrap()["categories"], json!(["Bills"]));
+    assert_eq!(s.pending("a").unwrap().len(), 4);
+
+    // Rename propagates to every message carrying the old name (and calendar events) and queues server updates.
+    let before_pending = s.pending("a").unwrap().len();
+    let (renamed, affected) = s.rename_category("a", &bills.id, "Invoices", Some("preset7"), None).unwrap();
+    assert_eq!((renamed.name.as_str(), renamed.color.as_str(), affected), ("Invoices", "preset7", 2));
+    assert_eq!(s.record("a", "Mail", "m1").unwrap()["categories"], json!(["Invoices"]));
+    assert_eq!(s.record("a", "Mail", "m2").unwrap()["categories"], json!(["Invoices"]));
+    assert_eq!(s.record("a", "Mail", "m3").unwrap()["categories"], json!([]));
+    assert_eq!(s.record("a", "calendar", "ev1").unwrap()["categories"], json!(["Invoices"]));
+    // Label index moved from Bills to Invoices.
+    assert!(s.mail("a", "Bills", "", 0, false, true, &|| false).unwrap().is_empty());
+    assert_eq!(s.mail("a", "Invoices", "", 0, false, true, &|| false).unwrap().len(), 2);
+    // Each of the 2 affected messages queued uncategorize(Bills) + categorize(Invoices).
+    let added_pending = &s.pending("a").unwrap()[before_pending..];
+    assert_eq!(added_pending.len(), 4);
+    assert_eq!(added_pending[0].1["action"], json!({"type":"uncategorize","value":"Bills"}));
+    assert_eq!(added_pending[1].1["action"], json!({"type":"categorize","value":"Invoices"}));
+
+    // Stale sync guard: a sync that started before a user edit cannot overwrite it.
+    let v = s.category_version("a");
+    let _ = s.begin_category_change("a");
+    assert!(!s.store_synced_categories("a", &[], v).unwrap());
+    assert_eq!(s.categories("a").unwrap().len(), 2);
+
+    // Delete removes from master list; removing account wipes categories.
+    s.delete_category("a", &urgent.id).unwrap();
+    assert_eq!(s.categories("a").unwrap().len(), 1);
+    s.remove_account("a").unwrap();
+    assert!(s.categories("a").unwrap().is_empty());
+}
+
+#[test]
+fn outlook_master_categories_sync_edit_rename_and_calendar_categories() {
+    use std::sync::{Arc, Mutex};
+    let master = Arc::new(Mutex::new(vec![
+        json!({"id":"g-red","displayName":"Bills","color":"preset0"}),
+    ]));
+    let msg_cats = Arc::new(Mutex::new(vec![json!("Bills")]));
+    let ev_cats = Arc::new(Mutex::new(vec![json!("Bills")]));
+    let (m2, mc2, ec2) = (master.clone(), msg_cats.clone(), ev_cats.clone());
+    let (url, log) = graph_fixture(move |method, path, query, body, base| {
+        let folder = |id: &str, name: &str| json!({"id":id,"displayName":name,"childFolderCount":0});
+        match (method, path) {
+            ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id"})),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => {
+                graph_error(404, "ErrorItemNotFound")
+            }
+            ("GET", "/v1.0/me/mailFolders") => (200, json!({"value":[folder("inbox-id", "Inbox")]})),
+            ("GET", "/v1.0/me/outlook/masterCategories") => (200, json!({"value":m2.lock().unwrap().clone()})),
+            ("POST", "/v1.0/me/outlook/masterCategories") => {
+                let mut list = m2.lock().unwrap();
+                let item = json!({"id":format!("g-{}", list.len() + 1),"displayName":body["displayName"],"color":body["color"]});
+                list.push(item.clone());
+                (201, item)
+            }
+            ("PATCH", p) if p.starts_with("/v1.0/me/outlook/masterCategories/") => {
+                let id = p.rsplit('/').next().unwrap();
+                let mut list = m2.lock().unwrap();
+                if let Some(c) = list.iter_mut().find(|c| val(c, "/id") == id) {
+                    c["color"] = body["color"].clone();
+                    (200, c.clone())
+                } else {
+                    graph_error(404, "ErrorItemNotFound")
+                }
+            }
+            ("DELETE", p) if p.starts_with("/v1.0/me/outlook/masterCategories/") => {
+                let id = p.rsplit('/').next().unwrap();
+                m2.lock().unwrap().retain(|c| val(c, "/id") != id);
+                (204, Value::Null)
+            }
+            ("GET", "/v1.0/me/mailFolders/inbox-id/messages/delta") => (
+                200,
+                json!({
+                    "value":[{"id":"m1","subject":"Invoice","isRead":false,"flag":{"flagStatus":"notFlagged"},
+                        "categories":mc2.lock().unwrap().clone(),"receivedDateTime":"2026-12-10T09:00:00Z",
+                        "from":{"emailAddress":{"address":"a@example.test"}},"body":{"contentType":"text","content":"Pay"}}],
+                    "@odata.deltaLink":format!("{base}/v1.0/cursor/inbox")
+                }),
+            ),
+            ("GET", "/v1.0/cursor/inbox") => (200, json!({"value":[],"@odata.deltaLink":format!("{base}/v1.0/cursor/inbox")})),
+            ("GET", "/v1.0/me/messages/m1") if query == "$select=categories" => {
+                (200, json!({"categories":mc2.lock().unwrap().clone()}))
+            }
+            ("PATCH", "/v1.0/me/messages/m1") => {
+                if let Some(a) = body["categories"].as_array() {
+                    *mc2.lock().unwrap() = a.clone();
+                }
+                (200, json!({"id":"m1"}))
+            }
+            ("GET", "/v1.0/me/calendars") => {
+                (200, json!({"value":[{"id":"cal1","name":"Calendar","isDefaultCalendar":true,"canEdit":true}]}))
+            }
+            ("GET", "/v1.0/me/calendars/cal1/calendarView") => (
+                200,
+                json!({"value":[{"id":"ev1","subject":"Budget","categories":ec2.lock().unwrap().clone(),
+                    "start":{"dateTime":"2026-12-15T10:00:00","timeZone":"UTC"},
+                    "end":{"dateTime":"2026-12-15T11:00:00","timeZone":"UTC"}}]}),
+            ),
+            ("PATCH", "/v1.0/me/calendars/cal1/events/ev1") => {
+                if let Some(a) = body["categories"].as_array() {
+                    *ec2.lock().unwrap() = a.clone();
+                }
+                (200, json!({"id":"ev1","categories":body["categories"]}))
+            }
+            _ => graph_error(404, "ErrorItemNotFound"),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acc = outlook_account(&s, &url);
+
+    // Sync pulls masterCategories and message categories.
+    jobs::execute(&s, &acc, json!({"op":"sync"})).unwrap();
+    assert_eq!(s.categories(&acc).unwrap().len(), 1);
+    assert_eq!(s.categories(&acc).unwrap()[0].name, "Bills");
+
+    // Create, recolor, and rename through jobs::execute -> Graph -> local store + message propagation.
+    let created = jobs::execute(&s, &acc, json!({"op":"categories-create","body":{"name":"VIP","color":"preset8"}})).unwrap();
+    let vip_id = val(&created, "/category/id");
+    assert_eq!(vip_id, "g-2");
+
+    jobs::execute(&s, &acc, json!({"op":"categories-recolor","body":{"id":vip_id,"color":"preset23"}})).unwrap();
+    assert_eq!(s.categories(&acc).unwrap().iter().find(|c| c.id == vip_id).unwrap().color, "preset23");
+
+    let renamed = jobs::execute(&s, &acc, json!({"op":"categories-rename","body":{"id":"g-red","name":"Finance","color":"preset4"}})).unwrap();
+    assert_eq!(renamed["affected"], 1);
+    assert_eq!(s.pending(&acc).unwrap().len(), 2);
+
+    // Next sync drains uncategorize(Bills) + categorize(Finance) to Graph /me/messages/m1!
+    jobs::execute(&s, &acc, json!({"op":"sync"})).unwrap();
+    assert!(s.pending(&acc).unwrap().is_empty());
+    assert_eq!(*msg_cats.lock().unwrap(), vec![json!("Finance")]);
+
+    // Calendar refresh pulls event categories; event-categories PATCHes Graph and updates store.
+    jobs::execute(&s, &acc, json!({"op":"refresh-organizer","kind":"calendar"})).unwrap();
+    assert_eq!(s.record(&acc, "calendar", "ev1").unwrap()["categories"], json!(["Bills"]));
+    jobs::execute(&s, &acc, json!({"op":"event-categories","body":{"id":"ev1","type":"categorize","value":"VIP"}})).unwrap();
+    assert_eq!(*ev_cats.lock().unwrap(), vec![json!("Bills"), json!("VIP")]);
+    assert_eq!(s.record(&acc, "calendar", "ev1").unwrap()["categories"], json!(["Bills", "VIP"]));
+
+    // Delete removes category on Graph and locally.
+    jobs::execute(&s, &acc, json!({"op":"categories-delete","body":{"id":vip_id}})).unwrap();
+    assert!(!s.categories(&acc).unwrap().iter().any(|c| c.id == vip_id));
+    assert!(log.lock().unwrap().iter().any(|r| r.method == "DELETE" && r.path.contains("/masterCategories/g-2")));
+}

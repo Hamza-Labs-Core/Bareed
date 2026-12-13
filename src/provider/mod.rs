@@ -170,6 +170,17 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             } else {
                 graph::Graph::new(&token, env)
             };
+            let run_settings = |io: &mut Io, f: &dyn Fn(&graph::Graph) -> Result<Value>| -> Result<Value> {
+                match f(&g) {
+                    Ok(v) => Ok(v),
+                    Err(e) if matches!(graph::status_of(e.as_ref()), Some(401 | 403)) => {
+                        let (token, fresh) = oauth::settings_access(&config, env)?;
+                        io.emit(&json!({"credentials":{"oauth":fresh}}))?;
+                        f(&graph::Graph::new(&token, env))
+                    }
+                    Err(e) => Err(e),
+                }
+            };
             match op.as_str() {
                 "send" => {
                     g.send(&data["body"])?;
@@ -180,6 +191,31 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 "folder" => {
                     g.req("POST", "/me/mailFolders", &[], Some(&json!({"displayName":val(&data, "/name")})))?;
                     io.emit(&json!({"folders":g.folders()?}))
+                }
+                "categories" => {
+                    let list = run_settings(io, &|g| Ok(json!(g.master_categories()?)))?;
+                    io.emit(&json!({"categories":list}))
+                }
+                "category-create" => {
+                    let created = run_settings(io, &|g| g.create_category(&val(&data, "/name"), &val(&data, "/color")))?;
+                    io.emit(&json!({"category":created}))
+                }
+                "category-recolor" => {
+                    let updated = run_settings(io, &|g| g.recolor_category(&val(&data, "/id"), &val(&data, "/color")))?;
+                    io.emit(&json!({"category":updated}))
+                }
+                "category-rename" => {
+                    let created = run_settings(io, &|g| {
+                        g.rename_category(&val(&data, "/id"), &val(&data, "/name"), &val(&data, "/color"))
+                    })?;
+                    io.emit(&json!({"category":created}))
+                }
+                "category-delete" => {
+                    run_settings(io, &|g| {
+                        g.delete_category(&val(&data, "/id"))?;
+                        Ok(json!({"ok":true}))
+                    })?;
+                    io.emit(&json!({"ok":true}))
                 }
                 "list-organizer" => g.list_organizer(io, &data),
                 "organizer" => io.emit(&g.organizer(&data)?),
@@ -192,6 +228,9 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 "sync" => {
                     let folders = g.folders()?;
                     io.emit(&json!({"folders":folders}))?;
+                    if let Ok(list) = run_settings(io, &|g| Ok(json!(g.master_categories()?))) {
+                        io.emit(&json!({"masterCategories":list}))?;
+                    }
                     graph::sync(io, &g, &folders, &data["cursors"])?;
                     if let Some(done) = data["backfill"].as_array() {
                         graph::backfill_conversations(io, &g, &folders, done)?;

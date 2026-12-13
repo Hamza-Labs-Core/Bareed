@@ -137,6 +137,8 @@ pub struct Entry {
     /// A conversation's row: the IDs of all its messages in the folder when
     /// it was listed, newest first. Its actions cover these and no others.
     pub members: Vec<String>,
+    /// Category names assigned to the message (or aggregated across a conversation's newest).
+    pub categories: Vec<String>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Account {
@@ -149,6 +151,8 @@ pub struct Account {
     /// The automatic replies setting last read from or saved to Microsoft
     /// (see `autoreply`); null when never read.
     pub auto_replies: Value,
+    /// Per-account Outlook-style master category list.
+    pub categories: Vec<crate::categories::Category>,
 }
 pub fn val(v: &Value, path: &str) -> String {
     v.pointer(path)
@@ -245,6 +249,9 @@ pub struct Store {
     /// Per account, bumped when a change to automatic replies starts and
     /// when it is stored; see `store_auto_replies`.
     auto_reply_versions: Mutex<std::collections::HashMap<String, u64>>,
+    /// Per account, bumped when a user edits master categories so an older
+    /// background sync cannot overwrite it; see `store_synced_categories`.
+    category_versions: Mutex<std::collections::HashMap<String, u64>>,
 }
 type Tx<'a> = Transaction<'a, TransactionDB>;
 // Length-prefixed components keep arbitrary provider IDs and folder names distinct.
@@ -331,6 +338,7 @@ impl Store {
             #[cfg(test)]
             moved: AtomicU64::new(0),
             auto_reply_versions: Default::default(),
+            category_versions: Default::default(),
         };
         // Retire only the built-in account. Keep any user-created drafts and
         // organizer records in the encrypted profile, outside the account list.
@@ -666,6 +674,7 @@ impl Store {
             out.push(Account {
                 signature: self.signature(&id)?,
                 auto_replies: self.auto_replies(&id)?,
+                categories: self.categories(&id)?,
                 id,
                 email: val(&v, "/email"),
                 provider: val(&v, "/provider"),
@@ -757,7 +766,7 @@ impl Store {
         let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
         tx.delete(&k)?;
         for family in [
-            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "cursor", "dirty", "label", "list",
+            "alias", "auto-replies", "backfill", "brief", "calendars", "categories", "conv", "convstat", "cursor", "dirty", "label", "list",
             "members", "msgid", "organizer-version", "pending", "record", "refby", "reindex", "reminded", "remote", "search",
             "sequence", "signature", "thread", "topic",
         ] {
@@ -945,7 +954,8 @@ impl Store {
             .take(120)
             .map(|c| if c.is_whitespace() { ' ' } else { c })
             .collect();
-        let brief = json!({"id":id,"title":title,"sender":sender,"address":address,"date":date,"read":msg["isRead"],"flagged":msg["flagged"] == true,"preview":preview});
+        let cats: Vec<String> = crate::categories::names_of(msg);
+        let brief = json!({"id":id,"title":title,"sender":sender,"address":address,"date":date,"read":msg["isRead"],"flagged":msg["flagged"] == true,"preview":preview,"categories":cats});
         let mut keys = vec![key(&["list", account, &folder, &sort, id])];
         if msg["flagged"] == true {
             keys.push(key(&["list", account, "@star", &sort, id]));
@@ -1483,6 +1493,7 @@ impl Store {
                 if !sender.is_empty() && !senders.contains(&sender) {
                     senders.push(sender.clone());
                 }
+                let cats = self.brief_categories(&snapshot, account, &v);
                 let entry = Entry {
                     id: val(&v, "/id"),
                     title: val(&v, "/title"),
@@ -1495,12 +1506,18 @@ impl Store {
                     count: 1,
                     child: true,
                     members: vec![],
+                    categories: cats,
                 };
                 match &mut row {
                     None => row = Some(Entry { child: false, ..entry.clone() }),
                     Some(r) => {
                         r.unread |= entry.unread;
                         r.flagged |= entry.flagged;
+                        for c in &entry.categories {
+                            if !r.categories.iter().any(|seen| crate::categories::same_name(seen, c)) {
+                                r.categories.push(c.clone());
+                            }
+                        }
                     }
                 }
                 children.push(entry);
@@ -1549,7 +1566,8 @@ impl Store {
             let text: String = val(&msg, "/body/content").chars().take(4000).collect();
             out.push(json!({"id":id,"folder":msg["folder"],"subject":msg["subject"],"sender":sender,
                 "address":val(&msg, "/from/emailAddress/address"),"date":msg["receivedDateTime"],
-                "read":msg["isRead"] == true,"flagged":msg["flagged"] == true,"text":text}));
+                "read":msg["isRead"] == true,"flagged":msg["flagged"] == true,"text":text,
+                "categories":crate::categories::names_of(&msg)}));
         }
         Ok(out)
     }
@@ -1702,6 +1720,7 @@ impl Store {
                 unread: v["read"] != true,
                 flagged: v["flagged"] == true,
                 preview: val(&v, "/preview"),
+                categories: self.brief_categories(&snapshot, account, &v),
                 ..Default::default()
             });
             if out.len() > PAGE {
@@ -1926,6 +1945,322 @@ impl Store {
         }
         Ok((true, *v))
     }
+    /// Reads category names from a list summary (`brief`), falling back to the
+    /// full message record once for summaries stored before categories were cached.
+    fn brief_categories(&self, snapshot: &rocksdb::SnapshotWithThreadMode<'_, TransactionDB>, account: &str, brief: &Value) -> Vec<String> {
+        if brief.get("categories").is_some() {
+            return crate::categories::names_of(brief);
+        }
+        let id = val(brief, "/id");
+        if id.is_empty() {
+            return vec![];
+        }
+        snapshot
+            .get(Self::record_key(account, "Mail", &id))
+            .ok()
+            .flatten()
+            .and_then(|bytes| self.unpack(&bytes).ok())
+            .map(|msg| crate::categories::names_of(&msg))
+            .unwrap_or_default()
+    }
+    /// An account's Outlook-style master category list.
+    pub fn categories(&self, account: &str) -> Result<Vec<crate::categories::Category>> {
+        match self.db.get(key(&["categories", account]))? {
+            Some(raw) => Ok(serde_json::from_value(self.unpack(&raw)?)?),
+            None => Ok(vec![]),
+        }
+    }
+    /// The master category version of `account`: a sync started at this version
+    /// may store the list it read only while it is still current.
+    pub fn category_version(&self, account: &str) -> u64 {
+        self.category_versions.lock().unwrap().get(account).copied().unwrap_or(0)
+    }
+    /// Marks that a user edit to `account`'s master categories is starting so
+    /// an in-flight background sync cannot overwrite it.
+    pub fn begin_category_change(&self, account: &str) -> u64 {
+        let mut versions = self.category_versions.lock().unwrap();
+        let v = versions.entry(account.to_owned()).or_insert(0);
+        *v += 1;
+        *v
+    }
+    /// Stores the master category list synced from the provider, unless a user
+    /// edit overtook the sync (`read_at` no longer matches).
+    pub fn store_synced_categories(
+        &self,
+        account: &str,
+        list: &[crate::categories::Category],
+        read_at: u64,
+    ) -> Result<bool> {
+        let mut versions = self.category_versions.lock().unwrap();
+        let v = versions.entry(account.to_owned()).or_insert(0);
+        if *v != read_at {
+            return Ok(false);
+        }
+        self.retrying(|| {
+            let tx = self.tx();
+            if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Ok(());
+            }
+            let k = key(&["categories", account]);
+            let encoded = serde_json::to_value(list)?;
+            if let Some(old) = tx.get_for_update(&k, true)? {
+                if self.unpack(&old)? == encoded {
+                    return Ok(());
+                }
+            }
+            tx.put(k, self.pack(&encoded))?;
+            self.commit(tx)
+        })?;
+        Ok(true)
+    }
+    /// Adds a category to `account`'s master list. Rejects empty or duplicate names.
+    pub fn create_category(
+        &self,
+        account: &str,
+        name: &str,
+        color: &str,
+        id: Option<&str>,
+    ) -> Result<crate::categories::Category> {
+        let name = crate::categories::clean_name(name)?;
+        let color = crate::categories::normalize_color(color)?;
+        let mut versions = self.category_versions.lock().unwrap();
+        let created = self.retrying(|| {
+            let tx = self.tx();
+            if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Err("Account not found".into());
+            }
+            let k = key(&["categories", account]);
+            let mut list: Vec<crate::categories::Category> = match tx.get_for_update(&k, true)? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                None => vec![],
+            };
+            if list.iter().any(|c| crate::categories::same_name(&c.name, &name)) {
+                return Err("A category with that name already exists.".into());
+            }
+            let cat = crate::categories::Category {
+                id: id.filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(uid),
+                name: name.clone(),
+                color: color.clone(),
+            };
+            list.push(cat.clone());
+            tx.put(k, self.pack(&serde_json::to_value(&list)?))?;
+            self.commit(tx)?;
+            Ok(cat)
+        })?;
+        *versions.entry(account.to_owned()).or_insert(0) += 1;
+        Ok(created)
+    }
+    /// Changes the preset colour of one category in `account`'s master list.
+    pub fn recolor_category(&self, account: &str, id: &str, color: &str) -> Result<crate::categories::Category> {
+        let color = crate::categories::normalize_color(color)?;
+        let mut versions = self.category_versions.lock().unwrap();
+        let updated = self.retrying(|| {
+            let tx = self.tx();
+            if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Err("Account not found".into());
+            }
+            let k = key(&["categories", account]);
+            let mut list: Vec<crate::categories::Category> = match tx.get_for_update(&k, true)? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                None => vec![],
+            };
+            let Some(cat) = list.iter_mut().find(|c| c.id == id) else {
+                return Err("Category not found.".into());
+            };
+            cat.color = color.clone();
+            let result = cat.clone();
+            tx.put(k, self.pack(&serde_json::to_value(&list)?))?;
+            self.commit(tx)?;
+            Ok(result)
+        })?;
+        *versions.entry(account.to_owned()).or_insert(0) += 1;
+        Ok(updated)
+    }
+    /// Renames (and optionally recolours / updates provider ID of) a category
+    /// in `account`'s master list, propagating the new name to every message
+    /// (and local calendar event) carrying the old name and queueing provider
+    /// updates in the same transaction. Returns the updated category and how
+    /// many messages were updated.
+    pub fn rename_category(
+        &self,
+        account: &str,
+        id: &str,
+        new_name: &str,
+        new_color: Option<&str>,
+        new_id: Option<&str>,
+    ) -> Result<(crate::categories::Category, usize)> {
+        let new_name = crate::categories::clean_name(new_name)?;
+        let new_color = new_color.map(crate::categories::normalize_color).transpose()?;
+        let mut versions = self.category_versions.lock().unwrap();
+        let (updated, affected, cal_changed) = self.retrying(|| {
+            let tx = self.tx();
+            if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Err("Account not found".into());
+            }
+            let k = key(&["categories", account]);
+            let mut list: Vec<crate::categories::Category> = match tx.get_for_update(&k, true)? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                None => vec![],
+            };
+            let Some(pos) = list.iter().position(|c| c.id == id) else {
+                return Err("Category not found.".into());
+            };
+            if list
+                .iter()
+                .enumerate()
+                .any(|(i, c)| i != pos && crate::categories::same_name(&c.name, &new_name))
+            {
+                return Err("A category with that name already exists.".into());
+            }
+            let old_name = list[pos].name.clone();
+            list[pos].name = new_name.clone();
+            if let Some(color) = &new_color {
+                list[pos].color = color.clone();
+            }
+            if let Some(nid) = new_id.filter(|s| !s.is_empty()) {
+                list[pos].id = nid.to_owned();
+            }
+            let result = list[pos].clone();
+            tx.put(k, self.pack(&serde_json::to_value(&list)?))?;
+
+            let mut affected = 0usize;
+            let mut cal_changed = false;
+            if old_name != new_name {
+                // Gather every message indexed under any case variant of old_name,
+                // then lock their records in sorted key order to prevent deadlocks.
+                let mut msg_ids = vec![];
+                for row in self.rows(key(&["label", account])) {
+                    let (rk, _) = row?;
+                    let parts = split_key(&rk);
+                    if parts.len() == 5 {
+                        let cat = String::from_utf8_lossy(parts[2]);
+                        if crate::categories::same_name(&cat, &old_name) {
+                            msg_ids.push(String::from_utf8_lossy(parts[4]).into_owned());
+                        }
+                    }
+                }
+                msg_ids.sort();
+                msg_ids.dedup();
+                for mid in &msg_ids {
+                    let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", mid), true)? else {
+                        continue;
+                    };
+                    let old = self.unpack(&bytes)?;
+                    let old_cats = crate::categories::names_of(&old);
+                    let mut removed: Vec<String> = vec![];
+                    let mut next_cats: Vec<String> = vec![];
+                    let mut had_new_exact = false;
+                    for c in &old_cats {
+                        if crate::categories::same_name(c, &old_name) {
+                            if c == &new_name {
+                                had_new_exact = true;
+                            } else if !removed.contains(c) {
+                                removed.push(c.clone());
+                            }
+                            if !next_cats.iter().any(|n| crate::categories::same_name(n, &new_name)) {
+                                next_cats.push(new_name.clone());
+                            }
+                        } else if !next_cats.iter().any(|n| crate::categories::same_name(n, c)) {
+                            if c == &new_name {
+                                had_new_exact = true;
+                            }
+                            next_cats.push(c.clone());
+                        }
+                    }
+                    if removed.is_empty() {
+                        continue;
+                    }
+                    let mut msg = old.clone();
+                    msg["categories"] = json!(next_cats);
+                    self.write_mail(&tx, account, mid, Some(&old), &msg)?;
+                    if account != "sample" && account != crate::calendar::LOCAL {
+                        for r in &removed {
+                            self.queued(&tx, account, mid, &json!({"type":"uncategorize","value":r}))?;
+                        }
+                        if !had_new_exact {
+                            self.queued(&tx, account, mid, &json!({"type":"categorize","value":new_name}))?;
+                        }
+                    }
+                    affected += 1;
+                }
+                // Propagate rename to local calendar events carrying old_name as well.
+                let mut ev_ids = vec![];
+                for row in self.rows(key(&["record", account, "calendar"])) {
+                    let (_, bytes) = row?;
+                    let ev = self.unpack(&bytes)?;
+                    if crate::categories::names_of(&ev)
+                        .iter()
+                        .any(|c| crate::categories::same_name(c, &old_name))
+                    {
+                        let eid = val(&ev, "/id");
+                        if !eid.is_empty() {
+                            ev_ids.push(eid);
+                        }
+                    }
+                }
+                ev_ids.sort();
+                ev_ids.dedup();
+                for eid in &ev_ids {
+                    let ek = Self::record_key(account, "calendar", eid);
+                    let Some(bytes) = tx.get_for_update(&ek, true)? else {
+                        continue;
+                    };
+                    let mut ev = self.unpack(&bytes)?;
+                    let old_cats = crate::categories::names_of(&ev);
+                    let mut next_cats: Vec<String> = vec![];
+                    let mut changed = false;
+                    for c in &old_cats {
+                        if crate::categories::same_name(c, &old_name) {
+                            if c != &new_name {
+                                changed = true;
+                            }
+                            if !next_cats.iter().any(|n| crate::categories::same_name(n, &new_name)) {
+                                next_cats.push(new_name.clone());
+                            }
+                        } else if !next_cats.iter().any(|n| crate::categories::same_name(n, c)) {
+                            next_cats.push(c.clone());
+                        }
+                    }
+                    if changed {
+                        ev["categories"] = json!(next_cats);
+                        tx.put(ek, self.pack(&ev))?;
+                        cal_changed = true;
+                    }
+                }
+            }
+            self.commit(tx)?;
+            Ok((result, affected, cal_changed))
+        })?;
+        *versions.entry(account.to_owned()).or_insert(0) += 1;
+        if cal_changed {
+            self.calendar_changed();
+        }
+        Ok((updated, affected))
+    }
+    /// Removes a category from `account`'s master list.
+    pub fn delete_category(&self, account: &str, id: &str) -> Result<crate::categories::Category> {
+        let mut versions = self.category_versions.lock().unwrap();
+        let removed = self.retrying(|| {
+            let tx = self.tx();
+            if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Err("Account not found".into());
+            }
+            let k = key(&["categories", account]);
+            let mut list: Vec<crate::categories::Category> = match tx.get_for_update(&k, true)? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                None => vec![],
+            };
+            let Some(pos) = list.iter().position(|c| c.id == id) else {
+                return Err("Category not found.".into());
+            };
+            let gone = list.remove(pos);
+            tx.put(k, self.pack(&serde_json::to_value(&list)?))?;
+            self.commit(tx)?;
+            Ok(gone)
+        })?;
+        *versions.entry(account.to_owned()).or_insert(0) += 1;
+        Ok(removed)
+    }
     /// Writes one encrypted per-account setting, only while the account exists.
     fn put_account_setting(&self, family: &str, account: &str, v: &Value) -> Result<()> {
         let tx = self.db.transaction();
@@ -1985,10 +2320,17 @@ impl Store {
             "unflag" => ("flagged", json!(false)),
             "move" => ("folder", action["value"].clone()),
             "categorize" => {
+                let name = crate::categories::clean_name(&val(action, "/value"))?;
                 let mut cats = msg["categories"].as_array().cloned().unwrap_or_default();
-                if !cats.contains(&action["value"]) {
-                    cats.push(action["value"].clone());
+                if !cats.iter().any(|c| c.as_str().is_some_and(|s| crate::categories::same_name(s, &name))) {
+                    cats.push(json!(name));
                 }
+                ("categories", json!(cats))
+            }
+            "uncategorize" => {
+                let name = val(action, "/value");
+                let mut cats = msg["categories"].as_array().cloned().unwrap_or_default();
+                cats.retain(|c| !c.as_str().is_some_and(|s| crate::categories::same_name(s, &name)));
                 ("categories", json!(cats))
             }
             _ => return Err("Unknown mail action".into()),

@@ -2,6 +2,7 @@
 mod attachments;
 mod autoreply;
 mod calendar;
+mod categories;
 mod install_paths;
 mod jobs;
 mod provider;
@@ -40,7 +41,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda, CalSource, Attachment} from "src/ui/desktop.slint"; }
+slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda, CalSource, Attachment, ThreadItem, CategoryChip, CategoryOption, ColorPreset} from "src/ui/desktop.slint"; }
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -144,9 +145,10 @@ struct WorkQueues {
     provider: mpsc::SyncSender<Work>,
 }
 impl WorkQueues {
-    fn submit(&self, work: Work, network_account: bool) -> bool {
+    fn submit(&self, work: Work, network_account: bool, outlook: bool) -> bool {
         let network = match work.request["op"].as_str() {
             Some("account" | "autoconfig" | "sync" | "refresh-organizer" | "check-invitation" | "auto-replies-read" | "auto-replies") => true,
+            Some("categories-create" | "categories-recolor" | "categories-rename" | "categories-delete" | "categories-sync" | "event-categories") => outlook,
             Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => network_account,
             _ => false,
         };
@@ -171,13 +173,13 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 _files: if writes { w.held_files() } else { vec![] },
                 request,
             };
-            if !sender.submit(work, w.current().provider != "local") {
+            if !sender.submit(work, w.current().provider != "local", w.current().provider == "outlook") {
                 ui.set_status("Background workers are busy. Try again shortly.".into());
             } else {
                 if writes {
                     w.writes_pending += 1;
                 }
-                if !ui.get_form().is_empty() {
+                if !ui.get_form().is_empty() || ui.get_cat_manage_open() {
                     ui.set_busy(true);
                 }
                 ui.set_status("Working...".into());
@@ -304,7 +306,13 @@ fn workers(
                             }
                         }
                         Ok(v) => {
-                            w.close_form(&ui);
+                            let is_cat_op = matches!(
+                                op.as_str(),
+                                "categories-create" | "categories-recolor" | "categories-rename" | "categories-delete" | "categories-sync"
+                            );
+                            if !is_cat_op {
+                                w.close_form(&ui);
+                            }
                             let result = w.refresh(&ui);
                             let status = match op.as_str() {
                                 "send" => "Message submitted.".into(),
@@ -313,7 +321,16 @@ fn workers(
                                 "account" => "Account connected.".into(),
                                 "remove-account" => "Account removed from this computer.".into(),
                                 "run" => format!("{} messages matched.", v["matched"]),
-                                "conversation" => String::new(),
+                                "conversation" | "event-categories" => String::new(),
+                                "categories-create" => "Category created.".into(),
+                                "categories-recolor" => "Category updated.".into(),
+                                "categories-rename" => match v["affected"].as_u64().unwrap_or(0) {
+                                    0 => "Category saved.".into(),
+                                    1 => "Category renamed and updated 1 message.".into(),
+                                    n => format!("Category renamed and updated {n} messages."),
+                                },
+                                "categories-delete" => "Category deleted.".into(),
+                                "categories-sync" => String::new(),
                                 "rsvp" => match v["response"].as_str() {
                                     Some("decline") => "Meeting declined.".into(),
                                     Some("tentativelyAccept") => "Answered tentatively.".into(),
@@ -523,6 +540,7 @@ fn start() -> Result<()> {
         .select()?;
     let guard = install_paths::installed_lock()?;
     let ui = Desktop::new()?;
+    ui.set_color_presets(workspace::color_presets());
     ui.set_reminders(slint::ModelRc::new(slint::VecModel::<slint::SharedString>::default()));
     ui.on_dismiss_reminder({
         let weak = ui.as_weak();
@@ -557,6 +575,7 @@ fn start() -> Result<()> {
         let open = (|| -> Result<_> {
             let store = Arc::new(store::Store::open(&root)?);
             let accounts = store.accounts()?;
+            let local_categories = store.categories(calendar::LOCAL)?;
             let theme = store.theme()?;
             let sync = store.sync_minutes()?;
             let conversations = store.conversations_view()?;
@@ -564,12 +583,12 @@ fn start() -> Result<()> {
             let dark = windows_dark();
             #[cfg(unix)]
             let dark = false;
-            Ok((store, accounts, theme, dark, (sync, conversations)))
+            Ok((store, accounts, local_categories, theme, dark, (sync, conversations)))
         })()
         .map_err(|e| e.to_string());
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => ui.set_status(e.into()),
-            Ok((store, accounts, theme, system_dark, (sync, conversations))) => {
+            Ok((store, accounts, local_categories, theme, system_dark, (sync, conversations))) => {
                 SYSTEM_DARK.with(|c| c.set(system_dark));
                 ui.set_sync_minutes(sync);
                 ui.set_conversations(conversations);
@@ -666,6 +685,7 @@ fn start() -> Result<()> {
                 let reader = reader::Reader::new(store.clone(), ui.as_weak());
                 match Workspace::new(reader, accounts) {
                     Ok(mut w) => {
+                        w.set_local_categories(local_categories);
                         w.conversations = conversations;
                         apply_theme(&ui, &theme);
                         ui.set_status("".into());
@@ -915,6 +935,86 @@ fn start() -> Result<()> {
             }
         }
     });
+    ui.on_toggle_category({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |name, add| {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_form().is_empty() && !ui.get_cat_manage_open() {
+                    with_state(|w| {
+                        let result = w.toggle_category(&name, add, &ui);
+                        dispatch(&send, w, &ui, result);
+                    })
+                }
+            }
+        }
+    });
+    ui.on_open_category_dialog({
+        let weak = ui.as_weak();
+        move |new_only| {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_form().is_empty() {
+                    with_state(|w| w.open_category_dialog(new_only, &ui));
+                }
+            }
+        }
+    });
+    ui.on_close_category_dialog({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| w.close_category_dialog(&ui));
+            }
+        }
+    });
+    ui.on_pick_category_color({
+        let weak = ui.as_weak();
+        move |code| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| w.pick_category_color(&code, &ui));
+            }
+        }
+    });
+    ui.on_start_edit_category({
+        let weak = ui.as_weak();
+        move |id| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| w.start_edit_category(&id, &ui));
+            }
+        }
+    });
+    ui.on_cancel_edit_category({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| w.cancel_edit_category(&ui));
+            }
+        }
+    });
+    ui.on_save_category({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    let result = w.save_category(&ui);
+                    dispatch(&send, w, &ui, result);
+                });
+            }
+        }
+    });
+    ui.on_delete_category({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |id| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    let result = w.delete_category(&id, &ui);
+                    dispatch(&send, w, &ui, result);
+                });
+            }
+        }
+    });
     let search_timer = Rc::new(Timer::default());
     ui.on_search_now({
         let weak = ui.as_weak();
@@ -977,6 +1077,7 @@ fn start() -> Result<()> {
                                     request: request.clone(),
                                     _files: vec![],
                                 },
+                                true,
                                 true,
                             ) {
                                 break;
@@ -1042,7 +1143,7 @@ fn start() -> Result<()> {
 pub(crate) fn background(account: &str, request: Value) -> bool {
     QUEUES.with(|q| {
         q.borrow().as_ref().is_some_and(|q| {
-            q.submit(Work { account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, _files: vec![] }, true)
+            q.submit(Work { account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, _files: vec![] }, true, true)
         })
     })
 }

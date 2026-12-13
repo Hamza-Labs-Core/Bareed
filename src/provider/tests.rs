@@ -786,3 +786,212 @@ fn graph_downloads_trust_no_listed_size() {
         assert!(!requested.iter().any(|p| p.ends_with(never)), "{never} in {requested:?}");
     }
 }
+
+#[test]
+fn graph_master_categories_crud_and_message_uncategorize() {
+    let base = Arc::new(Mutex::new(String::new()));
+    let b2 = base.clone();
+    let need_settings = Arc::new(Mutex::new(false));
+    let ns2 = need_settings.clone();
+    let (url, log) = http(move |r| {
+        let base = b2.lock().unwrap().clone();
+        let (method, path, query, body) = parts(r);
+        if method == "POST" && path == "/token" {
+            return (
+                200,
+                json!({"access_token":"settings-live","refresh_token":"r2","expires_in":3600}).to_string(),
+            );
+        }
+        if *ns2.lock().unwrap() && path.contains("masterCategories") && !r.headers.contains("Bearer settings-live") {
+            return (403, json!({"error":{"code":"ErrorAccessDenied"}}).to_string());
+        }
+        match (method.as_str(), path.as_str(), query.as_str()) {
+            ("GET", "/v1.0/me/outlook/masterCategories", "") => (
+                200,
+                json!({
+                    "value":[{"id":"cat-1","displayName":"Bills","color":"preset0"}],
+                    "@odata.nextLink":format!("{base}/v1.0/me/outlook/masterCategories?page=2")
+                })
+                .to_string(),
+            ),
+            ("GET", "/v1.0/me/outlook/masterCategories", "page=2") => (
+                200,
+                json!({"value":[{"id":"cat-2","displayName":"Travel","color":"preset7"}]}).to_string(),
+            ),
+            ("POST", "/v1.0/me/outlook/masterCategories", _) => {
+                let name = val(&body, "/displayName");
+                let color = val(&body, "/color");
+                (201, json!({"id":format!("id-{name}"),"displayName":name,"color":color}).to_string())
+            }
+            ("PATCH", "/v1.0/me/outlook/masterCategories/cat-1", _) => {
+                let color = val(&body, "/color");
+                (200, json!({"id":"cat-1","displayName":"Bills","color":color}).to_string())
+            }
+            ("DELETE", "/v1.0/me/outlook/masterCategories/cat-1", _) => (204, String::new()),
+            ("DELETE", "/v1.0/me/outlook/masterCategories/gone", _) => {
+                (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string())
+            }
+            ("GET", "/v1.0/me/messages/m1", "$select=categories") => {
+                (200, json!({"categories":["Bills","Urgent"]}).to_string())
+            }
+            ("PATCH", "/v1.0/me/messages/m1", _) => (200, json!({"id":"m1"}).to_string()),
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+    *base.lock().unwrap() = url.clone();
+
+    // GET masterCategories follows @odata.nextLink.
+    let (events, result) = run_with(json!({"op":"categories","config":outlook(&url, &url)}), &[]);
+    result.unwrap();
+    assert_eq!(
+        events[0]["categories"],
+        json!([
+            {"id":"cat-1","displayName":"Bills","color":"preset0"},
+            {"id":"cat-2","displayName":"Travel","color":"preset7"}
+        ])
+    );
+
+    // POST create, PATCH recolor, rename (POST + DELETE), DELETE (including 404 idempotent).
+    log.lock().unwrap().clear();
+    let (events, result) = run_with(
+        json!({"op":"category-create","name":"Finance","color":"preset24","config":outlook(&url, &url)}),
+        &[],
+    );
+    result.unwrap();
+    assert_eq!(events[0]["category"]["id"], "id-Finance");
+    let (events, result) = run_with(
+        json!({"op":"category-recolor","id":"cat-1","color":"preset4","config":outlook(&url, &url)}),
+        &[],
+    );
+    result.unwrap();
+    assert_eq!(events[0]["category"]["color"], "preset4");
+    let (events, result) = run_with(
+        json!({"op":"category-rename","id":"cat-1","name":"Invoices","color":"preset9","config":outlook(&url, &url)}),
+        &[],
+    );
+    result.unwrap();
+    assert_eq!(events[0]["category"], json!({"id":"id-Invoices","displayName":"Invoices","color":"preset9"}));
+    run_with(json!({"op":"category-delete","id":"gone","config":outlook(&url, &url)}), &[]).1.unwrap();
+
+    let calls: Vec<(String, String, Value)> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let (m, p, _, b) = parts(r);
+            (m, p, b)
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("POST".into(), "/v1.0/me/outlook/masterCategories".into(), json!({"displayName":"Finance","color":"preset24"})),
+            ("PATCH".into(), "/v1.0/me/outlook/masterCategories/cat-1".into(), json!({"color":"preset4"})),
+            ("POST".into(), "/v1.0/me/outlook/masterCategories".into(), json!({"displayName":"Invoices","color":"preset9"})),
+            ("DELETE".into(), "/v1.0/me/outlook/masterCategories/cat-1".into(), Value::Null),
+            ("DELETE".into(), "/v1.0/me/outlook/masterCategories/gone".into(), Value::Null),
+        ]
+    );
+
+    // A 403 triggers an automatic token upgrade with MailboxSettings.ReadWrite.
+    log.lock().unwrap().clear();
+    *need_settings.lock().unwrap() = true;
+    let (events, result) = run_with(json!({"op":"categories","config":outlook(&url, &url)}), &[]);
+    result.unwrap();
+    assert_eq!(events[0]["credentials"]["oauth"]["accessToken"], "settings-live");
+    assert_eq!(events[1]["categories"].as_array().unwrap().len(), 2);
+    assert!(log.lock().unwrap().iter().any(|r| r.path == "/token" && r.body.contains("MailboxSettings.ReadWrite")));
+    *need_settings.lock().unwrap() = false;
+
+    // Queue: categorize (case-insensitive dedup) and uncategorize PATCH exact category lists.
+    log.lock().unwrap().clear();
+    let (events, result) = run_with(
+        json!({"op":"queue","config":outlook(&url, &url)}),
+        &[
+            json!({"remote":"m1","action":{"type":"categorize","value":"bills"}}),
+            json!({"remote":"m1","action":{"type":"categorize","value":"Tax"}}),
+            json!({"remote":"m1","action":{"type":"uncategorize","value":"bills"}}),
+            Value::Null,
+        ],
+    );
+    result.unwrap();
+    assert_eq!(events, [json!({"ready":true}), json!({"remote":"m1"}), json!({"remote":"m1"}), json!({"remote":"m1"}), json!({"ok":true})]);
+    let patches: Vec<Value> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "PATCH")
+        .map(|r| parts(r).3)
+        .collect();
+    assert_eq!(
+        patches,
+        [
+            json!({"categories":["Bills","Urgent"]}),
+            json!({"categories":["Bills","Urgent","Tax"]}),
+            json!({"categories":["Urgent"]}),
+        ]
+    );
+}
+
+#[test]
+fn imap_keywords_round_trip_with_permanentflags_and_stay_local_without() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { allow_keywords: true, ..Default::default() }));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = json!({
+        "provider":"imap","email":"user@example.test","username":"user","password":"pw",
+        "imapHost":"127.0.0.1","imapPort":port,"imapTls":"STARTTLS",
+        "smtpHost":"127.0.0.1","smtpPort":1,"smtpTls":"STARTTLS"
+    });
+    let mut c = imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
+    c.login("user", "pw").unwrap();
+    let folders = imap::folders(&config, &mut c).unwrap();
+    let key = imap::remote_key("INBOX", 42, 7);
+
+    // With PERMANENTFLAGS \*: categorize adds Bareed-<base32>, sync reads it back, uncategorize removes it.
+    let res = imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Bills & Tax"})).unwrap();
+    assert_eq!(res, key);
+    let flag = mime::category_flag("Bills & Tax");
+    assert!(state.lock().unwrap().keywords.contains(&flag));
+
+    // Sync reads the keyword back as the category name.
+    let (mut io, out) = capture(&[json!([key])]);
+    imap::sync(&mut io, &config, &mut c, &folders, &json!({})).unwrap();
+    let evs = events(&out);
+    let head_cats = evs
+        .iter()
+        .find_map(|e| e["heads"].as_array().and_then(|h| h.first()).map(|h| h["categories"].clone()))
+        .unwrap();
+    assert_eq!(head_cats, json!(["Bills & Tax"]));
+    let msg_cats = evs.iter().find_map(|e| e.get("message").map(|m| m["categories"].clone())).unwrap();
+    assert_eq!(msg_cats, json!(["Bills & Tax"]));
+
+    // Uncategorize removes the keyword with -FLAGS.
+    let res = imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Bills & Tax"})).unwrap();
+    assert_eq!(res, key);
+    assert!(state.lock().unwrap().keywords.is_empty());
+
+    // A server advertising PERMANENTFLAGS \* that drops the keyword is reported.
+    state.lock().unwrap().forget_flags = true;
+    let err = imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Lost"})).unwrap_err();
+    assert!(err.to_string().contains("did not retain"), "{err}");
+    state.lock().unwrap().forget_flags = false;
+
+    // Without PERMANENTFLAGS \*: categorize/uncategorize succeed locally (no STORE sent) and sync omits categories.
+    {
+        let mut s = state.lock().unwrap();
+        s.allow_keywords = false;
+        s.stored.clear();
+    }
+    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Local Only"})).unwrap(), key);
+    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Local Only"})).unwrap(), key);
+    assert!(state.lock().unwrap().stored.is_empty(), "must not send custom STORE without PERMANENTFLAGS \\*");
+    let (mut io, out) = capture(&[json!([])]);
+    imap::sync(&mut io, &config, &mut c, &folders, &json!({})).unwrap();
+    let head = events(&out)
+        .iter()
+        .find_map(|e| e["heads"].as_array().and_then(|h| h.first()).cloned())
+        .unwrap();
+    assert!(head.get("categories").is_none(), "sync without PERMANENTFLAGS \\* must not wipe local categories");
+    c.logout();
+}

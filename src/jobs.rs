@@ -291,6 +291,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
         return Ok(json!({}));
     }
     let queue_result = drain(s, account, &config);
+    let cat_version = s.category_version(account);
     let rules = s.rules(account)?;
     let mut seen = HashSet::new();
     let mut fresh = vec![];
@@ -307,6 +308,10 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
         }
         if event["folders"].is_array() {
             s.change_folders(account, Some(&event["folders"]), None)?;
+        } else if let Some(list) = event["masterCategories"].as_array() {
+            let cats: Vec<crate::categories::Category> =
+                list.iter().filter_map(crate::categories::from_graph).collect();
+            s.store_synced_categories(account, &cats, cat_version)?;
         } else if let Some(fid) = event["cursor"].as_str() {
             s.set_cursor(account, fid, &event["value"])?;
         } else if let Some(remote) = event["removed"].as_str() {
@@ -722,6 +727,166 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
         "remove-rule" => s.remove(account, "Rules", &id)?,
         "calendar-visibility" => s.show_calendar(account, &required(b, "/id")?, b["shown"] != false)?,
         "rsvp" => return respond(s, account, b),
+        "categories-sync" => {
+            if account != crate::calendar::LOCAL {
+                let config = s.config(account)?;
+                if config["provider"] == "outlook" {
+                    let version = s.category_version(account);
+                    let answer = call(s, &config, json!({"op":"categories"}))?;
+                    let list = answer["categories"]
+                        .as_array()
+                        .ok_or("Microsoft didn't return the category list.")?;
+                    let cats: Vec<crate::categories::Category> =
+                        list.iter().filter_map(crate::categories::from_graph).collect();
+                    s.store_synced_categories(account, &cats, version)?;
+                }
+            }
+            return Ok(json!({"ok":true,"categories":s.categories(account)?}));
+        }
+        "categories-create" => {
+            let name = crate::categories::clean_name(&val(b, "/name"))?;
+            let color = crate::categories::normalize_color(&val(b, "/color"))?;
+            if s.categories(account)?
+                .iter()
+                .any(|c| crate::categories::same_name(&c.name, &name))
+            {
+                return Err("A category with that name already exists.".into());
+            }
+            s.begin_category_change(account);
+            let mut remote_id: Option<String> = None;
+            if account != crate::calendar::LOCAL {
+                let config = s.config(account)?;
+                if config["provider"] == "outlook" {
+                    let answer = call(s, &config, json!({"op":"category-create","name":name,"color":color}))?;
+                    let cid = val(&answer, "/category/id");
+                    if !cid.is_empty() {
+                        remote_id = Some(cid);
+                    }
+                }
+            }
+            let created = s.create_category(account, &name, &color, remote_id.as_deref())?;
+            return Ok(json!({"ok":true,"category":created,"categories":s.categories(account)?}));
+        }
+        "categories-recolor" => {
+            let cid = required(b, "/id")?;
+            let color = crate::categories::normalize_color(&val(b, "/color"))?;
+            if !s.categories(account)?.iter().any(|c| c.id == cid) {
+                return Err("Category not found.".into());
+            }
+            s.begin_category_change(account);
+            if account != crate::calendar::LOCAL {
+                let config = s.config(account)?;
+                if config["provider"] == "outlook" {
+                    call(s, &config, json!({"op":"category-recolor","id":cid,"color":color}))?;
+                }
+            }
+            let updated = s.recolor_category(account, &cid, &color)?;
+            return Ok(json!({"ok":true,"category":updated,"categories":s.categories(account)?}));
+        }
+        "categories-rename" => {
+            let cid = required(b, "/id")?;
+            let new_name = crate::categories::clean_name(&val(b, "/name"))?;
+            let list = s.categories(account)?;
+            let Some(old) = list.iter().find(|c| c.id == cid).cloned() else {
+                return Err("Category not found.".into());
+            };
+            if list
+                .iter()
+                .any(|c| c.id != cid && crate::categories::same_name(&c.name, &new_name))
+            {
+                return Err("A category with that name already exists.".into());
+            }
+            let color = if b["color"].as_str().is_some_and(|c| !c.trim().is_empty()) {
+                crate::categories::normalize_color(&val(b, "/color"))?
+            } else {
+                old.color.clone()
+            };
+            s.begin_category_change(account);
+            let mut new_id: Option<String> = None;
+            if old.name == new_name {
+                if color != old.color {
+                    if account != crate::calendar::LOCAL {
+                        let config = s.config(account)?;
+                        if config["provider"] == "outlook" {
+                            call(s, &config, json!({"op":"category-recolor","id":cid,"color":color}))?;
+                        }
+                    }
+                    let updated = s.recolor_category(account, &cid, &color)?;
+                    return Ok(json!({"ok":true,"category":updated,"affected":0,"categories":s.categories(account)?}));
+                }
+                return Ok(json!({"ok":true,"category":old,"affected":0,"categories":list}));
+            }
+            if account != crate::calendar::LOCAL {
+                let config = s.config(account)?;
+                if config["provider"] == "outlook" {
+                    let answer = call(
+                        s,
+                        &config,
+                        json!({"op":"category-rename","id":cid,"name":new_name,"color":color}),
+                    )?;
+                    let nid = val(&answer, "/category/id");
+                    if !nid.is_empty() {
+                        new_id = Some(nid);
+                    }
+                }
+            }
+            let (updated, affected) =
+                s.rename_category(account, &cid, &new_name, Some(&color), new_id.as_deref())?;
+            return Ok(json!({"ok":true,"category":updated,"affected":affected,"categories":s.categories(account)?}));
+        }
+        "categories-delete" => {
+            let cid = required(b, "/id")?;
+            if !s.categories(account)?.iter().any(|c| c.id == cid) {
+                return Err("Category not found.".into());
+            }
+            s.begin_category_change(account);
+            if account != crate::calendar::LOCAL {
+                let config = s.config(account)?;
+                if config["provider"] == "outlook" {
+                    call(s, &config, json!({"op":"category-delete","id":cid}))?;
+                }
+            }
+            s.delete_category(account, &cid)?;
+            return Ok(json!({"ok":true,"categories":s.categories(account)?}));
+        }
+        "event-categories" => {
+            let eid = required(b, "/id")?;
+            let mut ev = s.record(account, "calendar", &eid)?;
+            let mut cats = crate::categories::names_of(&ev);
+            let change = val(b, "/type");
+            let name = crate::categories::clean_name(&val(b, "/value"))?;
+            match change.as_str() {
+                "categorize" => {
+                    if !cats.iter().any(|c| crate::categories::same_name(c, &name)) {
+                        cats.push(name);
+                    }
+                }
+                "uncategorize" => {
+                    cats.retain(|c| !crate::categories::same_name(c, &name));
+                }
+                _ => return Err("Unknown category change.".into()),
+            }
+            if account != crate::calendar::LOCAL {
+                let config = s.config(account)?;
+                if config["provider"] == "outlook" {
+                    let mut request = json!({
+                        "op":"organizer",
+                        "kind":"calendar",
+                        "id":eid,
+                        "remove":false,
+                        "body":{"categories":cats}
+                    });
+                    let cal = val(&ev, "/calendarId");
+                    if !cal.is_empty() {
+                        request["calendar"] = json!(cal);
+                    }
+                    call(s, &config, request)?;
+                }
+            }
+            ev["categories"] = json!(cats);
+            s.save_item(account, "calendar", ev)?;
+            return Ok(json!({"ok":true}));
+        }
         "signature" => {
             let signature = crate::signature::Signature {
                 text: crate::signature::Signature::clean(&val(b, "/text")),
@@ -870,6 +1035,15 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                                 return Err("Inviting people needs a Microsoft account. This calendar can't send invitations.".into());
                             }
                             value["attendees"] = people;
+                        }
+                        if !outlook {
+                            if let Some(id) = b["id"].as_str() {
+                                if let Ok(existing) = s.record(account, "calendar", id) {
+                                    if existing["categories"].is_array() {
+                                        value["categories"] = existing["categories"].clone();
+                                    }
+                                }
+                            }
                         }
                         value
                     }

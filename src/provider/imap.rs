@@ -728,7 +728,13 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
     }
     for folder in folders.iter().filter(|f| f["role"] != "label") {
         let fid = val(folder, "/id");
-        let validity = c.select(&fid, true)?.validity;
+        let meta = c.select(&fid, true)?;
+        let validity = meta.validity;
+        let no_keywords = !meta.permanent_flags.is_empty()
+            && !meta
+                .permanent_flags
+                .iter()
+                .any(|f| f == "\\*" || f.to_lowercase().starts_with("bareed-"));
         let ids = c.search_all()?;
         io.emit(&json!({"begin":fid}))?;
         for chunk in ids.chunks(64) {
@@ -739,7 +745,7 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                     let mut head = mime::flags(row.flags.as_deref().unwrap_or_default());
                     head["remote"] = json!(remote_key(&fid, validity, uid as u64));
                     head["folder"] = json!(fid);
-                    if proton {
+                    if proton || no_keywords {
                         head.as_object_mut().unwrap().remove("categories");
                     }
                     head
@@ -788,6 +794,9 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
     let kind = val(action, "/type");
     let value = val(action, "/value");
     let label = kind == "categorize" && config["provider"] == "proton";
+    if kind == "uncategorize" && config["provider"] == "proton" {
+        return Err("Remove Proton labels in Proton Mail web or mobile.".into());
+    }
     // Look the label up first: the UID check below must be the last thing
     // before the change, with no other SELECT in between.
     if label && !folders(config, c)?.iter().any(|f| f["role"] == "label" && f["id"] == json!(value)) {
@@ -812,11 +821,12 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
         return Ok(remote_key(&value, v, new));
     }
     let mark = match kind.as_str() {
-        "categorize" => {
+        "categorize" | "uncategorize" => {
             let mark = mime::category_flag(&value);
             let allowed: HashSet<String> = meta.permanent_flags.iter().map(|f| f.to_lowercase()).collect();
             if !allowed.contains("\\*") && !allowed.contains(&mark.to_lowercase()) {
-                return Err("This server does not accept custom IMAP flags.".into());
+                // Server does not advertise PERMANENTFLAGS \*: keep category locally only.
+                return Ok(remote.to_owned());
             }
             mark
         }
@@ -824,7 +834,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
         "flag" | "unflag" => "\\Flagged".into(),
         _ => return Err("Unknown change.".into()),
     };
-    let add = !matches!(kind.as_str(), "mark unread" | "unflag");
+    let add = !matches!(kind.as_str(), "mark unread" | "unflag" | "uncategorize");
     let marks = match c.store(uid, add, &mark)? {
         Some(m) => Some(m),
         None => c.fetch(&[uid], "(FLAGS)")?.remove(&uid).and_then(|f| f.flags),

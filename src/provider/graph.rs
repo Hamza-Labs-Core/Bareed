@@ -22,7 +22,7 @@ const CALENDAR_FIELDS: &str = "id,name,color,hexColor,isDefaultCalendar,canEdit"
 pub const NO_DEFAULT_CALENDAR: &str =
     "Microsoft didn't say which calendar is your default, so the event wasn't created. Try again in a moment.";
 const EVENT_FIELDS: &str = "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees,\
-responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn";
+responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn,categories";
 /// Like Python's quote(id, safe=""): everything but unreserved characters.
 const ID: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 pub fn quote(id: &str) -> String {
@@ -269,9 +269,21 @@ impl Graph {
                     .as_array()
                     .cloned()
                     .ok_or("Microsoft didn't return the message's categories. Try again.")?;
-                if !cats.contains(&json!(value)) {
+                if !cats
+                    .iter()
+                    .any(|c| c.as_str().is_some_and(|s| crate::categories::same_name(s, &value)))
+                {
                     cats.push(json!(value));
                 }
+                json!({"categories":cats})
+            }
+            "uncategorize" => {
+                let current = self.req("GET", &path, &[("$select", "categories")], None)?;
+                let mut cats: Vec<Value> = current["categories"]
+                    .as_array()
+                    .cloned()
+                    .ok_or("Microsoft didn't return the message's categories. Try again.")?;
+                cats.retain(|c| !c.as_str().is_some_and(|s| crate::categories::same_name(s, &value)));
                 json!({"categories":cats})
             }
             "flag" => json!({"flag":{"flagStatus":"flagged"}}),
@@ -760,6 +772,58 @@ impl Graph {
         match crate::autoreply::from_graph(&answer) {
             Ok(setting) => Ok(setting),
             Err(_) => self.auto_replies(),
+        }
+    }
+    /// Lists the mailbox's Outlook master categories: GET /me/outlook/masterCategories.
+    pub fn master_categories(&self) -> Result<Vec<Value>> {
+        let mut out = vec![];
+        self.pages("/me/outlook/masterCategories", &[], |c| {
+            out.push(c);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+    /// Creates one category in the Outlook master list: POST /me/outlook/masterCategories.
+    pub fn create_category(&self, name: &str, color: &str) -> Result<Value> {
+        let name = crate::categories::clean_name(name)?;
+        let color = crate::categories::normalize_color(color)?;
+        self.req(
+            "POST",
+            "/me/outlook/masterCategories",
+            &[],
+            Some(&json!({"displayName":name,"color":color})),
+        )
+    }
+    /// Recolours an Outlook master category: PATCH /me/outlook/masterCategories/{id}.
+    pub fn recolor_category(&self, id: &str, color: &str) -> Result<Value> {
+        let color = crate::categories::normalize_color(color)?;
+        self.req(
+            "PATCH",
+            &format!("/me/outlook/masterCategories/{}", quote(id)),
+            &[],
+            Some(&json!({"color":color})),
+        )
+    }
+    /// Renames an Outlook master category. Microsoft Graph treats `displayName`
+    /// as read-only on PATCH, so a rename creates the new master category and
+    /// removes the old one.
+    pub fn rename_category(&self, old_id: &str, name: &str, color: &str) -> Result<Value> {
+        let created = self.create_category(name, color)?;
+        if !old_id.is_empty() {
+            match self.delete_category(old_id) {
+                Ok(()) => {}
+                Err(e) if status_of(e.as_ref()) == Some(404) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(created)
+    }
+    /// Deletes an Outlook master category: DELETE /me/outlook/masterCategories/{id}.
+    pub fn delete_category(&self, id: &str) -> Result<()> {
+        match self.req("DELETE", &format!("/me/outlook/masterCategories/{}", quote(id)), &[], None) {
+            Ok(_) => Ok(()),
+            Err(e) if status_of(e.as_ref()) == Some(404) => Ok(()),
+            Err(e) => Err(e),
         }
     }
 }
