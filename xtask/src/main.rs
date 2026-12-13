@@ -316,7 +316,9 @@ fn close_running_for_update(setup: &Path, h: &Path, app: &Path) -> Result {
     let profile = tempfile::tempdir()?;
     // A request file left by a setup that was killed must not close Bareed.
     fs::write(h.join("Local/Programs/Bareed/.bareed-quit"), b"")?;
+    // Started like the Start menu shortcut does, from its own folder.
     let mut running = Command::new(app)
+        .current_dir(app.parent().ok_or("No install folder")?)
         .arg("--data-dir")
         .arg(profile.path())
         .env("LOCALAPPDATA", h.join("Local"))
@@ -340,7 +342,9 @@ fn close_running_for_update(setup: &Path, h: &Path, app: &Path) -> Result {
         return Err(format!("A leftover setup request closed Bareed ({s})").into());
     }
     let mut c = Command::new(setup);
+    // Like an update Bareed started: setup begins inside the folder it moves.
     c.args(["--quiet", "--close"])
+        .current_dir(app.parent().ok_or("No install folder")?)
         .env("LOCALAPPDATA", h.join("Local"))
         .env("APPDATA", h.join("Roaming"));
     let mut update = c.spawn()?;

@@ -356,6 +356,9 @@ pub struct Workspace {
     /// Message saves and sends dispatched and not yet finished, including
     /// ones whose form was cancelled.
     pub writes_pending: usize,
+    /// Mail syncs running per mailbox, and how each mailbox's last one ended.
+    syncing: std::collections::HashMap<String, usize>,
+    sync_note: std::collections::HashMap<String, String>,
     pub category_ops: Vec<String>,
     /// Drafts written by a save or send, with the revision stored. A copy of
     /// one shown from before that write is stale: Edit waits for a fresh one.
@@ -479,6 +482,8 @@ impl Workspace {
             compose_bytes: 0,
             attaching: 0,
             writes_pending: 0,
+            syncing: Default::default(),
+            sync_note: Default::default(),
             category_ops: Vec::new(),
             written_drafts: Default::default(),
             invitation_checks: Default::default(),
@@ -512,6 +517,51 @@ impl Workspace {
     }
     pub fn current(&self) -> &Account {
         self.accounts.get(self.account).unwrap_or(&self.local)
+    }
+    /// A mail sync for `account` went to the background.
+    pub fn sync_started(&mut self, account: &str, ui: &Desktop) {
+        *self.syncing.entry(account.to_owned()).or_default() += 1;
+        self.show_sync_state(ui);
+    }
+    /// A mail sync for `account` ended, well or not.
+    /// `None` means the sync never ran because another one held the
+    /// mailbox; that one's own result decides the note.
+    pub fn sync_finished(&mut self, account: &str, ok: Option<bool>, ui: &Desktop) {
+        if let Some(n) = self.syncing.get_mut(account) {
+            *n = n.saturating_sub(1);
+        }
+        let Some(ok) = ok else {
+            self.show_sync_state(ui);
+            return;
+        };
+        let note = if ok {
+            format!("Synced {}", Local::now().format("%H:%M"))
+        } else {
+            "Sync failed".into()
+        };
+        self.sync_note.insert(account.to_owned(), note);
+        self.show_sync_state(ui);
+    }
+    /// The title bar says whether the shown mailbox is syncing and how its
+    /// last sync went.
+    pub fn show_sync_state(&self, ui: &Desktop) {
+        if !self.connected() {
+            ui.set_syncing(false);
+            ui.set_sync_state("On this computer".into());
+            return;
+        }
+        let id = &self.current().id;
+        let busy = self.syncing.get(id).copied().unwrap_or(0) > 0;
+        ui.set_syncing(busy);
+        ui.set_sync_state(if busy {
+            "Syncing...".into()
+        } else {
+            self.sync_note.get(id).cloned().unwrap_or_default().into()
+        });
+    }
+    /// Whether a mail sync for `account` is already in the background.
+    pub fn is_syncing(&self, account: &str) -> bool {
+        self.syncing.get(account).copied().unwrap_or(0) > 0
     }
     fn connected(&self) -> bool {
         self.account < self.accounts.len()
@@ -677,6 +727,26 @@ impl Workspace {
         if !folders.iter().any(|f|f.1.eq_ignore_ascii_case("Snoozed") || (self.current().provider=="proton" && f.1.eq_ignore_ascii_case("Folders/Snoozed"))){
             folders.push(("@snoozed".into(),"Snoozed".into(),String::new()));
         }
+        // Servers list folders in their own order (Outlook's is alphabetical).
+        // Show the standard folders first, in Outlook's order, then the rest
+        // as the server gave them, so a folder's subfolders stay together.
+        let rank = |f: &(String, String, String)| match f.2.as_str() {
+            "inbox" => 0,
+            "starred" => 1,
+            "draft" if f.0 == "@draft" => 2,
+            "drafts" => 3,
+            "sent" => 4,
+            "draft" => 5,
+            _ if f.0 == "@snoozed"
+                || f.1.eq_ignore_ascii_case("Snoozed")
+                || (self.current().provider == "proton" && f.1.eq_ignore_ascii_case("Folders/Snoozed")) => 6,
+            "archive" => 7,
+            "junk" | "spam" => 8,
+            "trash" => 9,
+            "label" => 11,
+            _ => 10,
+        };
+        folders.sort_by_key(rank);
         folders
     }
     pub fn pick_folder(&mut self, i: usize, ui: &Desktop) -> Result<()> {
@@ -703,6 +773,7 @@ impl Workspace {
         ui.set_account_name(acc.email.clone().into());
         ui.set_account_provider(provider_label(&acc.provider).into());
         ui.set_has_account(self.connected());
+        self.show_sync_state(ui);
         ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
         ui.set_account_names(model(
             self.accounts
@@ -4293,6 +4364,65 @@ mod list_target_tests {
         assert_eq!(ui.get_tools().row_count(), 0, "tools cleared on toggle_focused");
         assert!(w.selected_id.is_empty(), "selected_id cleared on toggle_focused");
         assert!(ui.get_subject().is_empty(), "reading pane subject cleared on toggle_focused");
+    }
+}
+#[cfg(test)]
+mod sidebar_tests {
+    use super::*;
+
+    #[test]
+    fn standard_folders_come_first_in_outlooks_order() {
+        use slint::ComponentHandle;
+        use std::sync::Once;
+        struct HeadlessPlatform;
+        impl slint::platform::Platform for HeadlessPlatform {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(crate::store::Store::open(tmp.path()).unwrap());
+        let ui = Desktop::new().unwrap();
+        let reader = crate::reader::Reader::new(store, ui.as_weak());
+        let f = |id: &str, name: &str, role: &str| (id.to_string(), name.to_string(), role.to_string());
+        // Outlook lists top-level folders alphabetically, then subfolders.
+        let account = Account {
+            id: "a1".into(),
+            email: "me@example.test".into(),
+            provider: "graph".into(),
+            folders: vec![
+                f("ar", "Archive", "archive"),
+                f("ch", "Conversation History", ""),
+                f("de", "Deleted Items", "trash"),
+                f("dr", "Drafts", "drafts"),
+                f("in", "Inbox", "inbox"),
+                f("ju", "Junk Email", "junk"),
+                f("ou", "Outbox", ""),
+                f("se", "Sent Items", "sent"),
+                f("pr", "Projects", ""),
+                f("in-a", "Inbox / Receipts", ""),
+                f("pr-a", "Projects / Bareed", ""),
+            ],
+            ..Default::default()
+        };
+        let w = Workspace::new(reader, vec![account]).unwrap();
+        let names: Vec<String> = w.sidebar().into_iter().map(|f| f.1).collect();
+        assert_eq!(
+            names,
+            [
+                "Inbox", "Starred", "Drafts", "Server drafts", "Sent Items", "Scheduled", "Snoozed",
+                "Archive", "Junk Email", "Deleted Items", "Conversation History", "Outbox", "Projects",
+                "Inbox / Receipts", "Projects / Bareed",
+            ]
+        );
     }
 }
 #[cfg(test)]
