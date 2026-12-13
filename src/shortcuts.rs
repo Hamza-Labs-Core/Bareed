@@ -105,14 +105,14 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
     let (s, a) = (p.shift, p.alt);
     if calendar && a && !s {
         // Outlook's Ctrl+Alt+1..5 calendar views (Ctrl+1..4 stays section switching).
-        return match letter.as_str() {
-            "1" => Some("Calendar day"),
-            "2" => Some("Calendar work week"),
-            "3" => Some("Calendar week"),
-            "4" => Some("Calendar month"),
-            "5" => Some("Calendar agenda"),
-            _ => None,
-        };
+        match letter.as_str() {
+            "1" => return Some("Calendar day"),
+            "2" => return Some("Calendar work week"),
+            "3" => return Some("Calendar week"),
+            "4" => return Some("Calendar month"),
+            "5" => return Some("Calendar agenda"),
+            _ => {}
+        }
     }
     if c.mac {
         // Mac Outlook: ⌘J forwards, ⌘T / ⇧⌘T mark read / unread, ⇧⌘M moves,
@@ -381,6 +381,17 @@ mod tests {
         assert_eq!(command(press("1", true, false), &c), Some("Mail"));
         let help = help(true);
         assert!(help.iter().any(|(k, _)| k == "⌘J") && !help.iter().any(|(k, _)| k.contains("Ctrl")));
+
+        // In Calendar mode, Ctrl+Alt+1..5 switches calendar views, while other
+        // Ctrl+Alt combinations (including macOS ⌘⌥F search) still fall through.
+        let cal_mac = Context { mode: "Calendar", mac: true, ..Default::default() };
+        assert_eq!(command(alt("f"), &cal_mac), Some("Search"), "⌘⌥F searches in Calendar");
+        assert_eq!(command(alt("1"), &cal_mac), Some("Calendar day"));
+        assert_eq!(command(alt("2"), &cal_mac), Some("Calendar work week"));
+        assert_eq!(command(alt("3"), &cal_mac), Some("Calendar week"));
+        assert_eq!(command(alt("4"), &cal_mac), Some("Calendar month"));
+        assert_eq!(command(alt("5"), &cal_mac), Some("Calendar agenda"));
+        assert_eq!(command(alt("z"), &cal_mac), None);
     }
 
     #[test]

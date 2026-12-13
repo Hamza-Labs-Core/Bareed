@@ -231,11 +231,10 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
     let shown = match (lane, result) {
         (_, Ok(Data::List(entries, accounts, local, unread))) => w.present_list(generation, entries, accounts, local, unread, ui),
         (_, Ok(Data::Month(account, month, accounts, local))) => {
-            w.present_month(&account, month, accounts, local, ui).map(|()| w.list_arrived(generation, ui))
+            w.present_month(generation, &account, month, accounts, local, ui)
         }
         (_, Ok(Data::CalendarRange(account, view, anchor, range, accounts, local))) => {
-            w.present_calendar(&account, view, anchor, range, accounts, local, ui)
-                .map(|()| w.list_arrived(generation, ui))
+            w.present_calendar(generation, &account, view, anchor, range, accounts, local, ui)
         }
         (_, Ok(Data::Detail(i, value))) => w.detail_arrived(generation, i, value, ui),
         (Lane::List, Err(error)) => {
@@ -493,7 +492,7 @@ fn resumed_local_rename_refreshes_both_readers_and_modal_state() {
     crate::jobs::execute(&store, LOCAL, serde_json::json!({"op":"continue-rename"})).unwrap();
     let month = Query::Month { account: LOCAL.into(), anchor: chrono::Local::now().date_naive(), query: String::new() };
     let Data::Month(id, month, accounts, local) = read(&store, month, 0, &mut None, || false).unwrap() else { panic!() };
-    w.present_month(&id, month, accounts, local, &ui).unwrap();
+    w.present_month(u64::MAX, &id, month, accounts, local, &ui).unwrap();
     assert_eq!(w.current().categories[0].name, "Work");
     let list = Query::List {
         account: LOCAL.into(), kind: "none".into(), tab: None, inbox_folder: None, all_folders: false, after: None, page: 0, label: false, conversations: false,

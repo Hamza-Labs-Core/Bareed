@@ -8,12 +8,12 @@ export struct Row { title: string, subtitle: string, meta: string, unread: bool,
 export struct ThreadItem { sender: string, info: string, preview: string, text: string, open: bool, unread: bool }
 export struct Nav { name: string, icon-index: int }
 export struct Field { label: string, value: string, secret: bool, choices:[string] }
-export struct CalDay { label: string, in-month: bool, today: bool, selected: bool, more: int }
+export struct CalDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
-export struct CalCol { label: string, sublabel: string, today: bool, selected: bool }
+export struct CalCol { label: string, sublabel: string, date-label: string, today: bool, selected: bool }
 export struct CalAllDay { id: string, date: string, text: string, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
 export struct CalBlock { id: string, date: string, title: string, time: string, place: string, day-col: int, start-min: int, end-min: int, col: int, cols: int, span: int, tint: color, tinted: bool }
-export struct AgendaRow { is-header: bool, header: string, is-today: bool, id: string, date: string, time: string, title: string, place: string, tint: color, tinted: bool }
+export struct AgendaRow { is-header: bool, header: string, is-today: bool, id: string, date: string, date-label: string, time: string, title: string, place: string, tint: color, tinted: bool }
 export struct MiniDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, in-range: bool, has-events: bool }
 export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
 export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool }
@@ -56,9 +56,11 @@ component Action inherits Rectangle {
     in property <bool> primary;
     in property <bool> selected;
     in property <bool> round;
+    in property <bool> checkable;
+    in property <bool> checked;
     in property <string> hint: text;
     callback trigger;
-    accessible-role: button; accessible-label: hint; accessible-action-default => { root.trigger(); }
+    accessible-role: button; accessible-label: hint; accessible-checkable: root.checkable; accessible-checked: root.checked; accessible-action-default => { root.trigger(); }
     preferred-height: 32px; preferred-width: text == "" ? 34px : max(52px, txt.preferred-width + 16px);
     border-radius: round ? self.height/2 : 6px;
     // Text buttons get an outline so they read as buttons; focus is a
@@ -172,6 +174,9 @@ export component Desktop inherits Window {
     in property <string> agenda-title; in property <[Agenda]> agenda;
     in property <int> agenda-picked: -1;
     in property <[CalSource]> cal-sources; in property <string> cal-detail; in property <bool> cal-invite;
+    in property <bool> cal-can-categorize;
+    in property <string> cal-sync-note;
+    in property <string> cal-empty-agenda: "No events scheduled.";
     callback toggle-calendar(string);
     callback set-calendar-view(string);
     callback pick-calendar-event(string, string);
@@ -241,11 +246,17 @@ export component Desktop inherits Window {
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
+    changed mode => { if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
     changed cat-manage-open => { if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed cat-menu-open => { if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed help-open => { if (root.help-open) { root.cat-menu-open = false; } }
     changed form => { if (root.form == "") { shortcuts.focus(); } }
-    changed mini-picker-open => { if (!root.mini-picker-open) { root.mini-year-focused = false; } }
+    changed mini-picker-open => {
+        if (!root.mini-picker-open) {
+            root.mini-year-focused = false;
+            if (root.form == "" && !root.cat-manage-open && !root.help-open) { shortcuts.focus(); }
+        }
+    }
     // A confirmation is for the version it named.
     changed available => { root.update-confirm = false; }
     property <[string]> pages: ["Mail","Calendar","People","Tasks","Rules","Accounts"];
@@ -254,13 +265,17 @@ export component Desktop inherits Window {
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
     shortcuts := FocusScope { key-pressed(e) => {
-        if (e.text == Key.Escape && root.cat-menu-open) { root.cat-menu-open = false; return accept; }
-        if (e.text == Key.Escape && root.mini-picker-open) { root.mini-toggle-picker(); return accept; }
+        if (e.text == Key.Escape && root.cat-menu-open && root.form == "" && !root.help-open && !root.cat-manage-open) { root.cat-menu-open = false; return accept; }
+        if (e.text == Key.Escape && root.mini-picker-open && root.mode == "Calendar" && root.form == "" && !root.help-open && !root.cat-manage-open && !search-input.has-focus) {
+            root.mini-toggle-picker();
+            shortcuts.focus();
+            return accept;
+        }
         if (root.cat-manage-open) {
             if (e.text == Key.Escape) { root.close-category-dialog(); }
             return accept;
         }
-        root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, search-input.has-focus || root.mini-year-focused);
+        root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, search-input.has-focus || (root.mini-picker-open && root.mini-year-focused));
         if (root.key-result == "") { return reject; }
         if (root.key-result == "Search") { search-input.focus(); search-input.select-all(); }
         if (root.key-result == "Clear search") { self.focus(); }
@@ -465,10 +480,10 @@ export component Desktop inherits Window {
                 }
             }
             if root.list-view: Rectangle {width:10px;background:Colors.paper;}
-            if root.mode=="Calendar": calendar := HorizontalLayout { horizontal-stretch:1; spacing:10px;
+            if root.mode=="Calendar": calendar := HorizontalLayout { horizontal-stretch:1; spacing:8px;
                 // Left pane: mini-month calendar (with year picker) + calendar visibility list.
-                Rectangle { width:224px; background:Colors.sidebar; border-width:1px; border-color:Colors.edge; border-radius:6px; clip:true;
-                    VerticalLayout { padding:10px; spacing:8px;
+                Rectangle { width: 196px; background:Colors.sidebar; border-width:1px; border-color:Colors.edge; border-radius:6px; clip:true;
+                    VerticalLayout { padding:8px; spacing:8px;
                         // Mini-month header: clickable month/year title opens the year picker.
                         HorizontalLayout { height:28px; spacing:2px;
                             Rectangle { horizontal-stretch:1; border-radius:6px;
@@ -521,8 +536,9 @@ export component Desktop inherits Window {
                         // Year & 12-month picker (fast jumps across years)
                         if root.mini-picker-open: VerticalLayout { spacing:6px;
                             HorizontalLayout { height:28px; spacing:3px;
-                                Action { text:"‹"; width:26px; height:28px; hint:"Previous year"; trigger=>{root.mini-shift-year(-1);} }
+                                Action { text:"‹"; width:24px; height:28px; hint:"Previous year"; trigger=>{root.mini-shift-year(-1);} }
                                 mini-year-input := LineEdit {
+                                    enabled: root.form == "" && !root.cat-manage-open;
                                     horizontal-stretch:1; height:28px;
                                     text <=> root.mini-picker-year;
                                     placeholder-text:"Year";
@@ -531,14 +547,25 @@ export component Desktop inherits Window {
                                     changed has-focus => { root.mini-year-focused = self.has-focus; }
                                 }
                                 Action { text:"Go"; width:32px; height:28px; hint:"Jump to entered year"; trigger=>{root.mini-jump-year(root.mini-picker-year);} }
-                                Action { text:"›"; width:26px; height:28px; hint:"Next year"; trigger=>{root.mini-shift-year(1);} }
+                                Action { text:"›"; width:24px; height:28px; hint:"Next year"; trigger=>{root.mini-shift-year(1);} }
                             }
-                            HorizontalLayout { height:24px; spacing:3px;
-                                Action { text:"-10y"; height:24px; preferred-width:36px; hint:"Back 10 years"; trigger=>{root.mini-shift-year(-10);} }
-                                Action { text:"-5y"; height:24px; preferred-width:32px; hint:"Back 5 years"; trigger=>{root.mini-shift-year(-5);} }
-                                Action { text:"Now"; height:24px; preferred-width:38px; hint:"Current year"; trigger=>{root.mini-shift-year(0);} }
-                                Action { text:"+5y"; height:24px; preferred-width:32px; hint:"Forward 5 years"; trigger=>{root.mini-shift-year(5);} }
-                                Action { text:"+10y"; height:24px; preferred-width:36px; hint:"Forward 10 years"; trigger=>{root.mini-shift-year(10);} }
+                            HorizontalLayout { height:24px; spacing:2px;
+                                for jump in [
+                                    { label: "-10y", delta: -10, hint: "Back 10 years" },
+                                    { label: "-5y", delta: -5, hint: "Back 5 years" },
+                                    { label: "Now", delta: 0, hint: "Current year" },
+                                    { label: "+5y", delta: 5, hint: "Forward 5 years" },
+                                    { label: "+10y", delta: 10, hint: "Forward 10 years" },
+                                ]: Rectangle {
+                                    horizontal-stretch: 1; height: 24px; border-radius: 5px;
+                                    border-width: 1px; border-color: Colors.edge;
+                                    background: jh.has-hover ? Colors.hover : Colors.paper;
+                                    accessible-role: button; accessible-label: jump.hint;
+                                    accessible-action-default => { root.mini-shift-year(jump.delta); }
+                                    jh := TouchArea { mouse-cursor: pointer; clicked => { root.mini-shift-year(jump.delta); } }
+                                    Text { text: jump.label; font-size: 11px; font-weight: 500; color: Colors.body;
+                                        horizontal-alignment: center; vertical-alignment: center; }
+                                }
                             }
                             month-picker-grid := Rectangle { height: 4 * 32px;
                                 property <length> cw: self.width / 3;
@@ -585,39 +612,52 @@ export component Desktop inherits Window {
                     }
                 }
                 // Main calendar workspace (toolbar + view switcher + Month / Day / Work week / Week / Agenda)
-                Rectangle { horizontal-stretch:1; background:Colors.paper; border-width:1px; border-color:Colors.edge; border-radius:6px; clip:true;
+                cal-main := Rectangle { horizontal-stretch:1; background:Colors.paper; border-width:1px; border-color:Colors.edge; border-radius:6px; clip:true;
+                    property <string> period-name: root.cal-view == "day" ? "day"
+                        : (root.cal-view == "work-week" || root.cal-view == "week") ? "week"
+                        : root.cal-view == "month" ? "month" : "period";
                     VerticalLayout {
-                        // Top toolbar: visible range title, Today, Prev/Next, Print, New event
-                        Rectangle { height:48px; background:Colors.toolbar;
-                            HorizontalLayout { padding-left:14px; padding-right:8px; spacing:5px;
+                        // Top toolbar: visible range title, Print, New event (fits cleanly at 870px min-width).
+                        Rectangle { height:46px; background:Colors.toolbar;
+                            HorizontalLayout { padding-left:12px; padding-right:8px; spacing:4px;
                                 VerticalLayout { alignment:center; spacing:0px; horizontal-stretch:1;
-                                    Label { text:root.cal-title; font-size:17px; font-weight:700; height:22px; }
+                                    Label { text:root.cal-title; font-size:16px; font-weight:700; height:21px; }
                                     Label { text:root.cal-account; font-size:11px; color:Colors.muted; height:15px; }
                                 }
-                                Action { text:"Today"; hint:"Go to today (T)"; trigger=>{root.cmd("Today");} }
-                                Action { text:"‹"; width:30px; hint:"Previous " + root.cal-view; trigger=>{root.cmd("Previous period");} }
-                                Action { text:"›"; width:30px; hint:"Next " + root.cal-view; trigger=>{root.cmd("Next period");} }
-                                Action { text:"Print"; hint:"Print calendar (Ctrl+P)"; trigger=>{root.cmd("Print");} }
-                                Action { text:"New event"; primary:true; hint:"New event (Ctrl+N)"; trigger=>{root.cmd("New event");} }
+                                Action { text:"Print"; preferred-width:48px; height:30px; y:8px; hint:"Print calendar (Ctrl+P)"; trigger=>{root.cmd("Print");} }
+                                Action { text:"New event"; primary:true; preferred-width:82px; height:30px; y:8px; hint:"New event (Ctrl+N)"; trigger=>{root.cmd("New event");} }
                             }
                         }
-                        // Second toolbar strip: Outlook-style view switcher
+                        // Second toolbar strip: Today, Prev/Next, and Outlook-style view switcher (fits inside 372px at 870px window).
                         Rectangle { height:36px; background:Colors.toolbar;
-                            HorizontalLayout { padding-left:14px; padding-right:8px; spacing:4px; alignment:start;
+                            HorizontalLayout { padding-left:8px; padding-right:8px; spacing:3px; alignment:start;
+                                Action { text:"Today"; preferred-width:46px; height:28px; y:3px; hint:"Go to today (T)"; trigger=>{root.cmd("Today");} }
+                                Action { text:"‹"; width:24px; height:28px; y:3px; hint:"Previous " + cal-main.period-name; trigger=>{root.cmd("Previous period");} }
+                                Action { text:"›"; width:24px; height:28px; y:3px; hint:"Next " + cal-main.period-name; trigger=>{root.cmd("Next period");} }
+                                Rectangle { width:4px; }
                                 for vw in [
-                                    { id: "day", label: "Day", key: "1" },
-                                    { id: "work-week", label: "Work week", key: "2" },
-                                    { id: "week", label: "Week", key: "3" },
-                                    { id: "month", label: "Month", key: "4" },
-                                    { id: "agenda", label: "Agenda", key: "5" },
+                                    { id: "day", label: "Day", key: "1", w: 38px },
+                                    { id: "work-week", label: "Work week", key: "2", w: 72px },
+                                    { id: "week", label: "Week", key: "3", w: 46px },
+                                    { id: "month", label: "Month", key: "4", w: 50px },
+                                    { id: "agenda", label: "Agenda", key: "5", w: 56px },
                                 ]: Action {
                                     text: vw.label;
                                     height: 28px;
                                     y: 3px;
+                                    preferred-width: vw.w;
                                     primary: root.cal-view == vw.id;
-                                    hint: vw.label + " view (" + vw.key + ")";
+                                    checkable: true;
+                                    checked: root.cal-view == vw.id;
+                                    hint: vw.label + " view (" + vw.key + ")" + (root.cal-view == vw.id ? ", selected" : "");
                                     trigger => { root.set-calendar-view(vw.id); }
                                 }
+                            }
+                            Rectangle { y:parent.height - 1px; height:1px; background:Colors.edge; }
+                        }
+                        if root.cal-sync-note != "": Rectangle { background: Colors.list;
+                            VerticalLayout { padding-left:14px; padding-right:14px; padding-top:5px; padding-bottom:5px;
+                                Text { text: root.cal-sync-note; color: Colors.body; font-size: 11.5px; wrap: word-wrap; }
                             }
                             Rectangle { y:parent.height - 1px; height:1px; background:Colors.edge; }
                         }
@@ -637,7 +677,7 @@ export component Desktop inherits Window {
                                     x: Math.mod(i, 7) * grid.cw; y: floor(i / 7) * grid.ch; width: grid.cw; height: grid.ch;
                                     background: d.selected ? Colors.hover : dh.has-hover ? Colors.list : transparent;
                                     border-width: 0.5px; border-color: Colors.edge; clip: true;
-                                    accessible-role: button; accessible-label: root.cal-title + " " + d.label;
+                                    accessible-role: button; accessible-label: d.date-label;
                                     accessible-action-default => { root.pick-day(i); }
                                     dh := TouchArea { mouse-cursor: pointer; clicked => { root.pick-day(i); } double-clicked => { root.pick-day(i); root.cmd("New event"); } }
                                     VerticalLayout { padding:5px; spacing:2px; alignment:start;
@@ -658,17 +698,21 @@ export component Desktop inherits Window {
                                     width: b.span * grid.cw - (b.starts ? 4px : 0px) - (b.ends ? 4px : 0px);
                                     height: 17px; clip: true;
                                     visible: self.y + self.height <= (b.week + 1) * grid.ch;
-                                    background: self.is-picked
-                                        ? (b.tinted ? b.tint.transparentize(Colors.dark ? 0.45 : 0.65) : Colors.accent.transparentize(Colors.dark ? 0.50 : 0.72))
-                                        : bh.has-hover
-                                            ? (b.tinted ? b.tint.transparentize(Colors.dark ? 0.55 : 0.72) : Colors.hover)
-                                            : (b.tinted ? b.tint.transparentize(Colors.dark ? 0.70 : 0.82) : Colors.chip);
+                                    background: Colors.paper;
                                     border-width: self.is-picked ? 1px : 0px;
                                     border-color: b.tinted ? b.tint : Colors.accent;
                                     border-top-left-radius: b.starts ? 4px : 0px; border-bottom-left-radius: b.starts ? 4px : 0px;
                                     border-top-right-radius: b.ends ? 4px : 0px; border-bottom-right-radius: b.ends ? 4px : 0px;
                                     accessible-role: button; accessible-label: b.text;
                                     accessible-action-default => { root.pick-bar(b.id, b.week * 7 + b.col); }
+                                    Rectangle {
+                                        width: parent.width; height: parent.height;
+                                        background: parent.is-picked
+                                            ? (b.tinted ? b.tint.transparentize(Colors.dark ? 0.70 : 0.76) : Colors.accent.transparentize(Colors.dark ? 0.70 : 0.76))
+                                            : bh.has-hover
+                                                ? (b.tinted ? b.tint.transparentize(Colors.dark ? 0.75 : 0.82) : Colors.hover)
+                                                : (b.tinted ? b.tint.transparentize(Colors.dark ? 0.80 : 0.86) : Colors.chip);
+                                    }
                                     bh := TouchArea { mouse-cursor: pointer;
                                         clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((self.mouse-x + (b.starts ? 4px : 0px)) / grid.cw)); }
                                         double-clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((self.mouse-x + (b.starts ? 4px : 0px)) / grid.cw)); root.cmd("Edit"); } }
@@ -688,7 +732,8 @@ export component Desktop inherits Window {
                                     for c[ci] in root.cal-cols: Rectangle { horizontal-stretch:1;
                                         background: c.selected ? Colors.hover : colh.has-hover ? Colors.list : transparent;
                                         Rectangle { x:0px; y:0px; width:1px; height:parent.height; background:Colors.edge; }
-                                        accessible-role: button; accessible-label: c.label + " " + c.sublabel;
+                                        accessible-role: button;
+                                        accessible-label: c.date-label + (c.today ? ", today" : "") + (c.selected ? ", selected" : "");
                                         accessible-action-default => { root.pick-grid-day(ci); }
                                         colh := TouchArea { mouse-cursor:pointer; clicked => { root.pick-grid-day(ci); } }
                                         VerticalLayout { alignment:center; spacing:1px;
@@ -707,42 +752,51 @@ export component Desktop inherits Window {
                                 }
                                 Rectangle { y:parent.height - 1px; height:1px; background:Colors.edge; }
                             }
-                            // All-day event strip
+                            // All-day event strip (capped at 96px with scrolling)
                             if root.cal-allday.length > 0: Rectangle {
-                                height: max(28px, root.cal-allday-lanes * 22px + 6px);
+                                height: min(96px, max(28px, root.cal-allday-lanes * 22px + 6px));
                                 background: Colors.list;
                                 HorizontalLayout {
                                     Rectangle { width:54px;
                                         Text { text:"All day"; font-size:10px; color:Colors.muted; horizontal-alignment:center; vertical-alignment:center; }
                                     }
-                                    ad-area := Rectangle { horizontal-stretch:1; clip:true;
-                                        property <length> cw: self.width / max(1, root.cal-cols.length);
-                                        for c[ci] in root.cal-cols: Rectangle {
-                                            x: ci * ad-area.cw; width: 1px; height: parent.height; background: Colors.edge;
-                                        }
-                                        for ab in root.cal-allday: Rectangle {
-                                            property <bool> is-picked: ab.id != "" && ab.id == root.cal-picked;
-                                            x: ab.col * ad-area.cw + (ab.starts ? 3px : 0px);
-                                            y: 3px + ab.lane * 22px;
-                                            width: ab.span * ad-area.cw - (ab.starts ? 3px : 0px) - (ab.ends ? 3px : 0px);
-                                            height: 19px; clip:true;
-                                            border-top-left-radius: ab.starts ? 4px : 0px; border-bottom-left-radius: ab.starts ? 4px : 0px;
-                                            border-top-right-radius: ab.ends ? 4px : 0px; border-bottom-right-radius: ab.ends ? 4px : 0px;
-                                            background: self.is-picked
-                                                ? (ab.tinted ? ab.tint.transparentize(Colors.dark ? 0.45 : 0.65) : Colors.accent.transparentize(Colors.dark ? 0.50 : 0.72))
-                                                : abh.has-hover
-                                                    ? (ab.tinted ? ab.tint.transparentize(Colors.dark ? 0.55 : 0.72) : Colors.hover)
-                                                    : (ab.tinted ? ab.tint.transparentize(Colors.dark ? 0.70 : 0.82) : Colors.chip);
-                                            border-width: self.is-picked ? 1px : 0px;
-                                            border-color: ab.tinted ? ab.tint : Colors.accent;
-                                            accessible-role: button; accessible-label: "All day: " + ab.text;
-                                            accessible-action-default => { root.pick-calendar-event(ab.id, ab.date); }
-                                            abh := TouchArea { mouse-cursor:pointer;
-                                                clicked => { root.pick-calendar-event(ab.id, ab.date); }
-                                                double-clicked => { root.pick-calendar-event(ab.id, ab.date); root.cmd("Edit"); } }
-                                            if ab.starts: Rectangle { x:0px; width:3px; background: ab.tinted ? ab.tint : Colors.accent; }
-                                            Text { x:6px; width:parent.width - 9px; text:ab.text; font-size:11px; font-weight:600;
-                                                color: ab.tinted ? Colors.ink : Colors.chip-ink; vertical-alignment:center; overflow:elide; }
+                                    ScrollView { horizontal-stretch:1; content-width:self.width;
+                                        ad-area := Rectangle {
+                                            width: parent.width;
+                                            height: max(28px, root.cal-allday-lanes * 22px + 6px);
+                                            clip: true;
+                                            property <length> cw: self.width / max(1, root.cal-cols.length);
+                                            for c[ci] in root.cal-cols: Rectangle {
+                                                x: ci * ad-area.cw; width: 1px; height: parent.height; background: Colors.edge;
+                                            }
+                                            for ab in root.cal-allday: Rectangle {
+                                                property <bool> is-picked: ab.id != "" && ab.id == root.cal-picked;
+                                                x: ab.col * ad-area.cw + (ab.starts ? 3px : 0px);
+                                                y: 3px + ab.lane * 22px;
+                                                width: ab.span * ad-area.cw - (ab.starts ? 3px : 0px) - (ab.ends ? 3px : 0px);
+                                                height: 19px; clip:true;
+                                                border-top-left-radius: ab.starts ? 4px : 0px; border-bottom-left-radius: ab.starts ? 4px : 0px;
+                                                border-top-right-radius: ab.ends ? 4px : 0px; border-bottom-right-radius: ab.ends ? 4px : 0px;
+                                                background: Colors.paper;
+                                                border-width: self.is-picked ? 1px : 0px;
+                                                border-color: ab.tinted ? ab.tint : Colors.accent;
+                                                accessible-role: button; accessible-label: "All day: " + ab.text;
+                                                accessible-action-default => { root.pick-calendar-event(ab.id, ab.date); }
+                                                Rectangle {
+                                                    width: parent.width; height: parent.height;
+                                                    background: parent.is-picked
+                                                        ? (ab.tinted ? ab.tint.transparentize(Colors.dark ? 0.70 : 0.76) : Colors.accent.transparentize(Colors.dark ? 0.70 : 0.76))
+                                                        : abh.has-hover
+                                                            ? (ab.tinted ? ab.tint.transparentize(Colors.dark ? 0.75 : 0.82) : Colors.hover)
+                                                            : (ab.tinted ? ab.tint.transparentize(Colors.dark ? 0.80 : 0.86) : Colors.chip);
+                                                }
+                                                abh := TouchArea { mouse-cursor:pointer;
+                                                    clicked => { root.pick-calendar-event(ab.id, ab.date); }
+                                                    double-clicked => { root.pick-calendar-event(ab.id, ab.date); root.cmd("Edit"); } }
+                                                if ab.starts: Rectangle { x:0px; width:3px; background: ab.tinted ? ab.tint : Colors.accent; }
+                                                Text { x:6px; width:parent.width - 9px; text:ab.text; font-size:11px; font-weight:600;
+                                                    color: ab.tinted ? Colors.ink : Colors.chip-ink; vertical-alignment:center; overflow:elide; }
+                                            }
                                         }
                                     }
                                 }
@@ -765,7 +819,7 @@ export component Desktop inherits Window {
                                             font-size:10.5px; color:Colors.muted; horizontal-alignment:right; visible: h > 0; }
                                     }
                                     // Columns, hour lines, empty slot click targets, timed event blocks, and "now" line
-                                    slots := Rectangle { x: 54px; y: 0px; width: parent.width - 54px; height: parent.height;
+                                    slots := Rectangle { x: 54px; y: 0px; width: parent.width - 54px; height: parent.height; clip: true;
                                         property <length> cw: self.width / max(1, root.cal-cols.length);
                                         // Column backgrounds & empty-slot click areas
                                         for c[ci] in root.cal-cols: Rectangle {
@@ -773,7 +827,7 @@ export component Desktop inherits Window {
                                             background: c.today ? Colors.chip.transparentize(Colors.dark ? 0.85 : 0.88) : transparent;
                                             Rectangle { x:0px; y:0px; width:1px; height:parent.height; background:Colors.edge; }
                                             accessible-role: button;
-                                            accessible-label: c.label + " " + c.sublabel + ", click a time slot to add an event";
+                                            accessible-label: c.date-label + ", click a time slot to add an event";
                                             accessible-action-default => { root.create-event-at(ci, 9); }
                                             TouchArea { mouse-cursor: pointer;
                                                 clicked => { root.create-event-at(ci, max(0, min(23, floor(self.mouse-y / 52px)))); }
@@ -787,19 +841,16 @@ export component Desktop inherits Window {
                                             x: 0px; y: h * 52px + 26px; width: parent.width; height: 1px;
                                             background: Colors.edge.transparentize(0.55);
                                         }
-                                        // Timed event blocks (overlapping events sit side-by-side)
+                                        // Timed event blocks (overlapping events sit side-by-side, clamped to 24h grid bottom)
                                         for b in root.cal-blocks: Rectangle {
                                             property <bool> is-picked: b.id != "" && b.id == root.cal-picked;
+                                            property <length> block-h: min(parent.height - 2px, max(22px, (b.end-min - b.start-min) * 52px / 60 - 2px));
                                             x: b.day-col * slots.cw + (b.col * slots.cw / max(1, b.cols)) + 2px;
-                                            y: b.start-min * 52px / 60 + 1px;
+                                            y: max(1px, min(b.start-min * 52px / 60 + 1px, parent.height - self.block-h - 1px));
                                             width: max(18px, (b.span * slots.cw / max(1, b.cols)) - 4px);
-                                            height: max(22px, (b.end-min - b.start-min) * 52px / 60 - 2px);
+                                            height: self.block-h;
                                             border-radius: 5px; clip: true;
-                                            background: self.is-picked
-                                                ? (b.tinted ? b.tint.transparentize(Colors.dark ? 0.45 : 0.65) : Colors.accent.transparentize(Colors.dark ? 0.50 : 0.72))
-                                                : tbh.has-hover
-                                                    ? (b.tinted ? b.tint.transparentize(Colors.dark ? 0.56 : 0.72) : Colors.hover)
-                                                    : (b.tinted ? b.tint.transparentize(Colors.dark ? 0.70 : 0.82) : Colors.chip);
+                                            background: Colors.paper;
                                             border-width: self.is-picked ? 1.5px : 1px;
                                             border-color: self.is-picked
                                                 ? (b.tinted ? b.tint : Colors.accent)
@@ -807,6 +858,14 @@ export component Desktop inherits Window {
                                             accessible-role: button;
                                             accessible-label: b.title + ", " + b.time + (b.place != "" ? ", " + b.place : "");
                                             accessible-action-default => { root.pick-calendar-event(b.id, b.date); }
+                                            Rectangle {
+                                                width: parent.width; height: parent.height;
+                                                background: parent.is-picked
+                                                    ? (b.tinted ? b.tint.transparentize(Colors.dark ? 0.70 : 0.76) : Colors.accent.transparentize(Colors.dark ? 0.70 : 0.76))
+                                                    : tbh.has-hover
+                                                        ? (b.tinted ? b.tint.transparentize(Colors.dark ? 0.75 : 0.82) : Colors.hover)
+                                                        : (b.tinted ? b.tint.transparentize(Colors.dark ? 0.80 : 0.86) : Colors.chip);
+                                            }
                                             tbh := TouchArea { mouse-cursor: pointer;
                                                 clicked => { root.pick-calendar-event(b.id, b.date); }
                                                 double-clicked => { root.pick-calendar-event(b.id, b.date); root.cmd("Edit"); }
@@ -818,7 +877,7 @@ export component Desktop inherits Window {
                                                 if parent.height >= 36px: Text { text:b.time; font-size:10px;
                                                     color: Colors.body; overflow:elide; }
                                                 if parent.height >= 54px && b.place != "": Text { text:b.place; font-size:10px;
-                                                    color: Colors.muted; overflow:elide; }
+                                                    color: Colors.body; overflow:elide; }
                                             }
                                         }
                                         // Current-time ("now") indicator on today's column
@@ -839,7 +898,7 @@ export component Desktop inherits Window {
                         if root.cal-view == "agenda": ScrollView { vertical-stretch:1; content-width:self.width;
                             VerticalLayout { alignment:start; padding:14px; spacing:6px;
                                 if root.cal-agenda-rows.length == 0: VerticalLayout { padding:20px; spacing:10px; alignment:start;
-                                    Label { text:"No events scheduled in the next " + root.cal-agenda-days + " days."; color:Colors.muted; font-size:14px; }
+                                    Text { text: root.cal-empty-agenda; color:Colors.muted; font-size:14px; wrap: word-wrap; }
                                     HorizontalLayout { alignment:start; spacing:8px;
                                         Action { text:"Add an event"; primary:true; trigger=>{root.cmd("New event");} }
                                         Action { text:"Load more"; hint:"Load 30 more days"; trigger=>{root.load-more-agenda();} }
@@ -863,7 +922,7 @@ export component Desktop inherits Window {
                                         border-width: 1px;
                                         border-color: parent.is-picked ? Colors.accent : Colors.edge;
                                         accessible-role: button;
-                                        accessible-label: row.title + ", " + row.time + (row.place != "" ? ", " + row.place : "");
+                                        accessible-label: row.date-label + ", " + row.title + ", " + row.time + (row.place != "" ? ", " + row.place : "");
                                         accessible-action-default => { root.pick-calendar-event(row.id, row.date); }
                                         arh := TouchArea { mouse-cursor:pointer;
                                             clicked => { root.pick-calendar-event(row.id, row.date); }
@@ -881,17 +940,17 @@ export component Desktop inherits Window {
                                     }
                                 }
                                 if root.cal-agenda-rows.length > 0: HorizontalLayout { alignment:center; padding-top:8px; padding-bottom:8px;
-                                    Action { text:"Load more"; hint:"Load 30 more days of upcoming events"; trigger=>{root.load-more-agenda();} }
+                                    Action { text:"Load more"; hint:"Load 30 more days"; trigger=>{root.load-more-agenda();} }
                                 }
                             }
                         }
                     }
                 }
                 // Right pane: selected day summary and event details (shared across all calendar views)
-                Rectangle { width:276px; background:Colors.list; border-width:1px; border-color:Colors.edge; border-radius:6px;
+                Rectangle { width: 224px; background:Colors.list; border-width:1px; border-color:Colors.edge; border-radius:6px;
                     VerticalLayout {
                         Rectangle { height:48px; background:Colors.toolbar;
-                            HorizontalLayout { padding-left:14px; padding-right:6px; spacing:3px;
+                            HorizontalLayout { padding-left:10px; padding-right:6px; spacing:3px;
                                 Label { text:root.agenda-title; font-size:13.5px; font-weight:700; horizontal-stretch:1; }
                                 for action in root.tools: Action { text:action; visible: action != "New event"; width: action == "New event" ? 0px : self.preferred-width; trigger=>{root.cmd(action);} }
                             }
@@ -931,7 +990,7 @@ export component Desktop inherits Window {
                                             }
                                         }
                                         if root.cal-detail != "": Text { text:root.cal-detail; color:Colors.body; font-size:12px; wrap:word-wrap; }
-                                        if root.agenda-picked >= 0: HorizontalLayout { alignment:start; spacing:6px;
+                                        if root.agenda-picked >= 0 && root.cal-can-categorize: HorizontalLayout { alignment:start; spacing:6px;
                                             Action { text:"Categorize"; hint:"Categorize event"; trigger=>{root.cmd("Categorize");} }
                                         }
                                         if root.cal-invite: HorizontalLayout { alignment:start; spacing:6px;

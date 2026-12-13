@@ -26,7 +26,7 @@ const CALENDAR_FIELDS: &str = "id,name,color,hexColor,isDefaultCalendar,canEdit"
 pub const NO_DEFAULT_CALENDAR: &str =
     "Microsoft didn't say which calendar is your default, so the event wasn't created. Try again in a moment.";
 const EVENT_FIELDS: &str = "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees,\
-responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn,categories";
+responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn,categories,type,originalStart";
 /// Maximum sub-requests in one Microsoft Graph JSON `$batch` call.
 pub const BATCH_LIMIT: usize = 20;
 /// Maximum retries on HTTP 429 / 503 throttling responses.

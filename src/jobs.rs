@@ -954,7 +954,10 @@ fn refresh_organizer(s: &Store, account: &str, kind: &str) -> Result<()> {
     let mut seen = HashSet::new();
     // Calendar sync covers a window; only events starting inside it may be pruned.
     let now = Utc::now();
-    let window = (now - chrono::Duration::days(120), now + chrono::Duration::days(400));
+    let window = (
+        now - chrono::Duration::days(crate::calendar::SYNC_WINDOW_BACK_DAYS),
+        now + chrono::Duration::days(crate::calendar::SYNC_WINDOW_AHEAD_DAYS),
+    );
     let mut t = Transport::open(
         s,
         &config,
@@ -1629,13 +1632,22 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         "print-calendar" => {
             let day = NaiveDate::parse_from_str(&required(b, "/day")?, "%Y-%m-%d")?;
             let week = b["week"] == true;
-            let hidden = s.hidden_calendars(account)?;
-            let events: Vec<crate::calendar::Event> = s
-                .events(account)?
-                .into_iter()
-                .filter(|v| !hidden.contains(&val(v, "/calendarId")))
-                .filter_map(|v| crate::calendar::event_in(&chrono::Local, v))
-                .collect();
+            let (start, end) = if week {
+                let monday = crate::print::week_start(day);
+                (monday, monday + chrono::Duration::days(7))
+            } else {
+                (day, day + chrono::Duration::days(1))
+            };
+            let range = s.calendar_range(account, start, end, day, "", &|| false)?;
+            let mut seen = HashSet::new();
+            let mut events: Vec<crate::calendar::Event> = vec![];
+            for d in range.days {
+                for e in d.events {
+                    if seen.insert((e.id.clone(), e.start, e.end, e.subject.clone())) {
+                        events.push(e);
+                    }
+                }
+            }
             let label = if account == crate::calendar::LOCAL {
                 "On this computer".to_owned()
             } else {
