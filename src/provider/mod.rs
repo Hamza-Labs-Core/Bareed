@@ -4,6 +4,7 @@
 //! opens the mailbox database; the desktop process owns all storage.
 pub mod autoconfig;
 pub mod graph;
+pub mod google;
 pub mod imap;
 pub mod mime;
 pub mod net;
@@ -370,9 +371,12 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             }
         }
         "imap" | "proton" => {
+            if op == "connect" && config["google"] == true {
+                config = google::sign_in(&config, env)?;
+            }
             imap::check(&mut config)?;
             if op == "send" {
-                let bytes = smtp::send(&config, &data["body"])?;
+                let bytes = google::with_auth(io, &mut config, env, |c| smtp::send(c, &data["body"]))?;
                 if data["due"] == true || data["replacement"] == true {
                     if let Err(e) = imap::append_sent(&config, &bytes) {
                         return io.emit(
@@ -394,7 +398,7 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             if matches!(op.as_str(), "list-organizer" | "organizer") {
                 return Err("Calendar, contacts and tasks sync with Microsoft accounts only.".into());
             }
-            let mut c = imap::open(&config)?;
+            let mut c = google::with_auth(io, &mut config, env, imap::open)?;
             let result = match op.as_str() {
                 "queue" => queue(io, |io, remote, action| imap::apply(&config, &mut c, remote, action, |event| io.emit(event))),
                 "folder" => {

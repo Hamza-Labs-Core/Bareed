@@ -2216,7 +2216,7 @@ impl Workspace {
                     self.dialog(
                         ui,
                         "Advanced setup",
-                        vec![choose("Account type", &[MICROSOFT, "IMAP / SMTP", "Proton Mail Bridge"])],
+                        vec![choose("Account type", &[MICROSOFT, "Google", "IMAP / SMTP", "Proton Mail Bridge"])],
                         None,
                         &["Cancel", "Continue"],
                     );
@@ -2235,6 +2235,10 @@ impl Workspace {
                         self.setup_form("Proton Mail Bridge", &json!({}), false, ui);
                         Ok(None)
                     }
+                    Preset::Imap(settings) if settings["imapHost"] == "imap.gmail.com" => {
+                        self.google_setup(ui);
+                        Ok(None)
+                    }
                     Preset::Imap(settings) => {
                         self.setup_form("IMAP / SMTP", &settings, false, ui);
                         Ok(None)
@@ -2247,6 +2251,10 @@ impl Workspace {
             }
             "Advanced setup" => {
                 return match f(0).as_str() {
+                    "Google" => {
+                        self.google_setup(ui);
+                        Ok(None)
+                    }
                     MICROSOFT => Ok(Some(
                         json!({"op":"account","body":{"provider":"outlook","loginHint":self.setup_email}}),
                     )),
@@ -2257,6 +2265,16 @@ impl Workspace {
                         Ok(None)
                     }
                 };
+            }
+            "Google" => {
+                self.setup_email = f(0);
+                if action == "Use an app password instead" {
+                    if let Preset::Imap(settings) = preset("gmail.com") {
+                        self.setup_form("IMAP / SMTP", &settings, false, ui);
+                    }
+                    return Ok(None);
+                }
+                return Ok(Some(json!({"op":"account","body":{"provider":"imap","google":true,"loginHint":self.setup_email}})));
             }
             "IMAP / SMTP" | "Proton Mail Bridge" => {
                 let values = self.setup_values();
@@ -2368,6 +2386,10 @@ impl Workspace {
             body["id"] = json!(self.editing);
         }
         Ok(Some(json!({"op":"item","kind":self.kind(),"body":body})))
+    }
+    fn google_setup(&mut self, ui: &Desktop) {
+        self.dialog(ui, "Google", vec![field("Email address", self.setup_email.clone())], None,
+            &["Cancel", "Sign in with Google", "Use an app password instead"]);
     }
     /// Password step of account setup. Known settings show only email and
     /// password; `full` (or anything missing) shows every server field.
@@ -5002,6 +5024,30 @@ mod view_tests {
         v.w.search_edited();
         for action in ["Download pictures", "Always allow pictures", "Block pictures"] {
             assert_eq!(v.command(action), Err(LIST_WAIT.into()), "{action}");
+        }
+    }
+
+    #[test]
+    fn google_setup_offers_browser_and_password_for_both_domains_and_advanced_setup() {
+        let mut v = View::new(false, &[]);
+        for domain in ["gmail.com", "googlemail.com", "example.test"] {
+            v.command("Add account").unwrap();
+            let email = format!("me@{domain}");
+            v.w.fields[0].value = email.clone().into();
+            if domain == "example.test" {
+                v.w.submit("Advanced setup", &v.ui).unwrap();
+                v.w.fields[0].value = "Google".into();
+            }
+            v.w.submit("Continue", &v.ui).unwrap();
+            assert_eq!(v.ui.get_form(), "Google");
+            assert_eq!(v.w.fields.len(), 1);
+            let job = v.w.submit("Sign in with Google", &v.ui).unwrap().unwrap();
+            assert_eq!(job["body"], json!({"provider":"imap","google":true,"loginHint":email}));
+            v.w.submit("Use an app password instead", &v.ui).unwrap();
+            assert_eq!(v.ui.get_form(), "IMAP / SMTP");
+            assert_eq!(v.w.setup_values()["imapHost"], "imap.gmail.com");
+            assert!(v.w.fields[1].secret);
+            v.w.submit("Cancel", &v.ui).unwrap();
         }
     }
 

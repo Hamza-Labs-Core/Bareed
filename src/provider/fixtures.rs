@@ -124,6 +124,7 @@ pub fn serve(tls: Arc<ServerConfig>, implicit: bool, handler: impl Fn(Conn) + Se
 
 #[derive(Default)]
 pub struct ImapState {
+    pub xoauth: Vec<String>,
     pub seen: bool,
     pub login_tls: Option<bool>,
     pub moved_to: Option<String>,
@@ -180,6 +181,16 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     drop(s);
                     c.secure();
                     continue;
+                }
+                ("AUTHENTICATE", "XOAUTH2") => {
+                    assert!(c.is_tls());
+                    s.xoauth.push(rest.to_owned());
+                    if s.xoauth.len() == 1 {
+                        c.say("+ eyJzdGF0dXMiOiI0MDEifQ==");
+                        assert_eq!(c.line().as_deref(), Some("\r\n"));
+                        c.say(&format!("{tag} NO [AUTHENTICATIONFAILED] expired"));
+                        continue;
+                    }
                 }
                 ("LOGIN", _) => s.login_tls = Some(c.is_tls()),
                 ("CREATE", _) if rest.contains("Denied") => {
@@ -337,6 +348,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
 
 #[derive(Default)]
 pub struct SmtpState {
+    pub auth: String,
     pub login_tls: Option<bool>,
     pub envelope: Vec<String>,
     pub message: Vec<u8>,
@@ -356,13 +368,14 @@ pub fn smtp(tls: Arc<ServerConfig>, state: Arc<Mutex<SmtpState>>) -> u16 {
                 "EHLO" => {
                     c.say("250-localhost");
                     c.say("250-STARTTLS");
-                    c.say("250 AUTH PLAIN LOGIN");
+                    c.say("250 AUTH PLAIN LOGIN XOAUTH2");
                 }
                 "STARTTLS" => {
                     c.say("220 begin TLS");
                     c.secure();
                 }
                 "AUTH" => {
+                    state.lock().unwrap().auth = data.trim().to_owned();
                     state.lock().unwrap().login_tls = Some(c.is_tls());
                     c.say("235 authenticated");
                 }

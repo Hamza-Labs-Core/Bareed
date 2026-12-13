@@ -1405,7 +1405,12 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 .map(|k| AccountSync::claim(s, &format!("{account}{k}")))
                 .collect::<Result<Vec<_>>>()
                 .map_err(|_| "Wait for this mailbox to finish syncing, then try again.")?;
+            let config = s.config(account)?;
             s.remove_account(account)?;
+            // This job runs on a worker. Local deletion succeeds even when offline.
+            if config["google"] == true {
+                crate::provider::google::revoke(&config);
+            }
         }
         "autoconfig" => {
             let email = required(b, "/email")?;
