@@ -9,6 +9,7 @@ pub mod imap;
 pub mod mime;
 pub mod net;
 pub mod oauth;
+mod proton;
 pub mod smtp;
 #[cfg(test)]
 pub mod fixtures;
@@ -29,18 +30,21 @@ impl std::fmt::Display for Uncertain {
 }
 impl std::error::Error for Uncertain {}
 
+use std::sync::{Arc, Mutex};
+
 /// Newline-delimited JSON to and from the desktop process.
+#[derive(Clone)]
 pub struct Io {
+    input: Arc<Mutex<Box<dyn BufRead + Send>>>,
+    output: Arc<Mutex<Box<dyn Write + Send>>>,
     coordinate_refresh: bool,
-    input: Box<dyn BufRead + Send>,
-    output: Box<dyn Write + Send>,
 }
 impl Io {
     pub fn new(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static) -> Self {
         Self {
+            input: Arc::new(Mutex::new(Box::new(input))),
+            output: Arc::new(Mutex::new(Box::new(output))),
             coordinate_refresh: false,
-            input: Box::new(input),
-            output: Box::new(output),
         }
     }
     /// Ask the desktop to serialize exchanges for this mailbox. A sibling
@@ -69,14 +73,21 @@ impl Io {
         }
     }
     pub fn emit(&mut self, v: &Value) -> Result<()> {
-        serde_json::to_writer(&mut self.output, v)?;
-        self.output.write_all(b"\n")?;
-        self.output.flush()?;
+        let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::to_writer(&mut *output, v)?;
+        output.write_all(b"\n")?;
+        output.flush()?;
         Ok(())
     }
     pub fn receive(&mut self) -> Result<Value> {
-        let mut line = String::new();
-        if self.input.read_line(&mut line)? == 0 {
+        let mut line = zeroize::Zeroizing::new(String::new());
+        if self
+            .input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_line(&mut line)?
+            == 0
+        {
             return Err("Bareed closed the provider connection.".into());
         }
         Ok(serde_json::from_str(&line)?)
@@ -196,6 +207,41 @@ fn bulk_error(items: &[Value], e: &(dyn std::error::Error + 'static)) -> Vec<Val
     items.iter().map(|item| json!({
         "sequence": item["sequence"], "error": message, "review": review, "status": graph::status_of(e)
     })).collect()
+}
+/// The per-message change queue for providers without folder batches (Proton).
+pub(crate) fn queue_with(io: &mut Io, mut apply: impl FnMut(&mut Io, &str, &Value) -> Result<Value>) -> Result<()> {
+    io.emit(&json!({"ready":true}))?;
+    loop {
+        let job = io.receive()?;
+        if job.is_null() {
+            break;
+        }
+        if job.get("bulk").is_some() {
+            // Whole-folder jobs pause for review instead of guessing.
+            let items = bulk_items(&job)?;
+            let e: Box<dyn std::error::Error> = "Review: folder actions are not available for this account yet".into();
+            io.emit(&json!({"results": bulk_error(&items, e.as_ref())}))?;
+            continue;
+        }
+        if let Some(items) = job["batch"].as_array() {
+            let list: Vec<Value> = items
+                .iter()
+                .map(|j| match apply(io, &val(j, "/remote"), &j["action"]) {
+                    Ok(reply) => reply,
+                    Err(e) => provider_error(e.as_ref()),
+                })
+                .collect();
+            io.emit(&json!({"results": list}))?;
+            continue;
+        }
+        // Report each failure and keep going, so one bad message cannot
+        // reorder or block later changes.
+        match apply(io, &val(&job, "/remote"), &job["action"]) {
+            Ok(reply) => io.emit(&reply)?,
+            Err(e) => io.emit(&provider_error(e.as_ref()))?,
+        }
+    }
+    io.emit(&json!({"ok":true}))
 }
 fn queue(io: &mut Io, config: &Value, c: &mut imap::Imap) -> Result<()> {
     io.emit(&json!({"ready":true}))?;
@@ -337,11 +383,16 @@ fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env)
     io.emit(&json!({"ok":true}))
 }
 
-pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
+pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
     io.coordinate_refresh = data["coordinateRefresh"] == true;
     let op = val(&data, "/op");
     if op == "autoconfig" {
         return io.emit(&autoconfig::lookup(&val(&data, "/email"))?);
+    }
+    if data["config"]["provider"] == "proton-native" {
+        let result = proton::run(io, &data, env);
+        proton::wipe(&mut data["config"]);
+        return result;
     }
     let mut config = data["config"].clone();
     match val(&config, "/provider").as_str() {

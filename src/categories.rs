@@ -84,8 +84,15 @@ pub fn normalize_color(input: &str) -> Result<String> {
         .ok_or_else(|| "Choose one of the 25 category colours.".into())
 }
 
-/// RGB colour for a preset code; `None` for `"none"` or unknown codes.
+/// RGB colour for a preset code or Proton label; `None` for `"none"` or unknown codes.
 pub fn rgb(code: &str) -> Option<(u8, u8, u8)> {
+    if let Some(hex) = code.strip_prefix('#') {
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+        return Some((r, g, b));
+    }
     preset(code).map(|p| p.rgb)
 }
 
@@ -176,6 +183,14 @@ pub fn names_of(record: &Value) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn proton_label_colours() {
+        assert_eq!(rgb("#aB018f"), Some((171, 1, 143)));
+        for bad in ["#abc", "#+00001", "#ffffff00", "#ffffffg"] {
+            assert_eq!(rgb(bad), None);
+        }
+    }
 
     #[test]
     fn all_25_presets_are_unique_and_resolvable() {

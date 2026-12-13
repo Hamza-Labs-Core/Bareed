@@ -1,0 +1,352 @@
+use super::*;
+use std::collections::{HashMap, HashSet};
+
+fn address(a: &Value) -> Value {
+    json!({"emailAddress":{"name":a["Name"],"address":a["Address"]}})
+}
+fn metadata(m: &Value, folders: &[Value], labels: &[Value]) -> Result<Value> {
+    let ids = list(m, "LabelIDs")?;
+    let has = |id: &str| ids.iter().any(|l| l == id);
+    let folder = folders
+        .iter()
+        .filter(|f| f["id"] == "5" || (f["role"] != "starred" && ids.contains(&f["id"])))
+        .min_by_key(|f| match f["id"].as_str() {
+            Some("3") => 0,
+            Some("4") => 1,
+            Some("6") => 3,
+            Some("0") => 4,
+            Some("7") => 5,
+            Some("8") => 6,
+            Some("5") => 7,
+            _ => 2,
+        })
+        .ok_or("Unknown Proton folder.")?;
+    let recipients = |key: &str| {
+        m[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(address)
+            .collect::<Vec<_>>()
+    };
+    let categories = labels
+        .iter()
+        .filter(|l| ids.contains(&l["ID"]))
+        .map(|l| &l["Name"])
+        .collect::<Vec<_>>();
+    let at =
+        chrono::DateTime::from_timestamp(m["Time"].as_i64().ok_or("Missing message time.")?, 0)
+            .ok_or("Invalid message date.")?;
+    Ok(
+        json!({"remote":required(m,"/ID")?,"folder":folder["id"],"subject":m["Subject"],"conversationId":m["ConversationID"],
+ "from":address(&m["Sender"]),"toRecipients":recipients("ToList"),"ccRecipients":recipients("CCList"),"bccRecipients":recipients("BCCList"),
+ "receivedDateTime":at.to_rfc3339(),"isRead":!yes(&m["Unread"]),"isDraft":has("8")||has("1"),
+ "protonSent":has("7"),"protonDraftFolder":has("8"),"flagged":has("10"),"categories":categories,
+ "hasAttachments":m["NumAttachments"].as_u64().unwrap_or(0)>0,"protonBody":true}),
+    )
+}
+impl Client {
+    fn page(&self, folder: &str, end: &str) -> Result<Value> {
+        let mut query = json!({"LabelID":folder,"Sort":"ID","Desc":1,"PageSize":100});
+        if !end.is_empty() {
+            query["EndID"] = json!(end);
+        }
+        for _ in 0..3 {
+            let page = self.request("LIST", "/mail/v4/messages", query.clone())?;
+            if !yes(&page["Stale"]) {
+                return Ok(page);
+            }
+        }
+        Err("Proton repeatedly returned a stale message page.".into())
+    }
+    // Restrict permanent deletion to messages still in Spam or Trash on the
+    // server. Snapshot all IDs before deleting so paging cannot skip rows.
+    pub(super) fn purge(&self, folder: &str, one: Option<&str>) -> Result<()> {
+        if !matches!(folder, "3" | "4") {
+            return Err("Only Trash or Spam can be emptied.".into());
+        }
+        let mut ids = HashSet::new();
+        let mut end = String::new();
+        loop {
+            let result = self.page(folder, &end)?;
+            let messages = list(&result, "Messages")?;
+            let before = ids.len();
+            for message in messages {
+                if list(message, "LabelIDs")?.iter().any(|id| id == folder) {
+                    ids.insert(required(message, "/ID")?);
+                }
+            }
+            if messages.len() < 100 || one.is_some_and(|id| ids.contains(id)) {
+                break;
+            }
+            end = required(&messages[99], "/ID")?;
+            if before == ids.len() {
+                return Err("Proton repeated a message page.".into());
+            }
+        }
+        if let Some(id) = one {
+            if !ids.contains(id) {
+                return Err("This message has moved. Refresh first.".into());
+            }
+            ids.retain(|s| s == id);
+        }
+        for batch in ids.into_iter().collect::<Vec<_>>().chunks(100) {
+            let res = self.request(
+                "PUT",
+                "/mail/v4/messages/delete",
+                json!({"IDs":batch,"CurrentLabelID":folder}),
+            )?;
+            if res["Responses"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|i| i["Response"]["Code"] != 1000))
+            {
+                return Err("Proton could not delete every message.".into());
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn labels(&self) -> Result<(Vec<Value>, Vec<Value>)> {
+        let mut folders = vec![];
+        for (id, name, role) in [
+            ("0", "Inbox", "inbox"),
+            ("8", "Drafts", "drafts"),
+            ("7", "Sent", "sent"),
+            ("6", "Archive", "archive"),
+            ("4", "Spam", "junk"),
+            ("3", "Trash", "trash"),
+            ("10", "Starred", "starred"),
+        ] {
+            folders.push(json!({"id":id,"name":name,"role":role}))
+        }
+        for f in list(&self.get("/core/v4/labels?Type=3")?, "Labels")? {
+            let name = f["Path"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(f["Name"].as_str().unwrap_or_default());
+            folders.push(json!({"id":required(f,"/ID")?,"name":name,"role":""}))
+        }
+        folders.push(json!({"id":"5","name":"All Mail","role":"all"}));
+        Ok((
+            folders,
+            list(&self.get("/core/v4/labels?Type=1")?, "Labels")?.to_vec(),
+        ))
+    }
+    fn catalogue(&self, io: &mut Io) -> Result<(Vec<Value>, Vec<Value>)> {
+        let (folders, labels) = self.labels()?;
+        io.emit(&json!({"folders":folders}))?;
+        let categories = labels
+            .iter()
+            .map(|l| json!({"id":l["ID"],"displayName":l["Name"],"color":l["Color"]}))
+            .collect::<Vec<_>>();
+        io.emit(&json!({"masterCategories":categories}))?;
+        Ok((folders, labels))
+    }
+    fn describe(
+        &self,
+        io: &mut Io,
+        item: &Value,
+        catalogue: &mut (Vec<Value>, Vec<Value>),
+    ) -> Result<Value> {
+        if list(item, "LabelIDs")?.iter().any(|id| {
+            !catalogue.0.iter().any(|f| f["id"] == *id)
+                && !catalogue.1.iter().any(|l| l["ID"] == *id)
+                && !matches!(
+                    id.as_str(),
+                    Some("1" | "2" | "9" | "11" | "12" | "13" | "14" | "15" | "16")
+                )
+        }) {
+            *catalogue = self.catalogue(io)?;
+        }
+        metadata(item, &catalogue.0, &catalogue.1)
+    }
+    pub(super) fn sync(&self, io: &mut Io, cursors: &Value) -> Result<()> {
+        let mut catalogue = self.catalogue(io)?;
+        let mut cursor = val(cursors, "/proton");
+        let mut reset = false;
+        loop {
+            if cursor.is_empty() {
+                cursor = required(&self.get("/core/v4/events/latest")?, "/EventID")?;
+                let mut seen = HashSet::new();
+                let mut by_folder: HashMap<String, Vec<String>> = HashMap::new();
+                for fid in ["5", "3", "4"] {
+                    let mut prev = String::new();
+                    let mut ends = HashSet::new();
+                    loop {
+                        let result = self.page(fid, &prev)?;
+                        let items = list(&result, "Messages")?;
+                        for item in items {
+                            let id = required(item, "/ID")?;
+                            if !seen.insert(id.clone()) {
+                                continue;
+                            }
+                            let msg = self.describe(io, item, &mut catalogue)?;
+                            by_folder
+                                .entry(required(&msg, "/folder")?)
+                                .or_default()
+                                .push(id);
+                            io.emit(&json!({"message":msg,"incoming":msg["folder"]=="0"}))?;
+                        }
+                        if items.len() < 100 {
+                            break;
+                        }
+                        let last = required(&items[99], "/ID")?;
+                        if !ends.insert(last.clone()) {
+                            return Err("Proton repeated a message page.".into());
+                        }
+                        prev = last;
+                    }
+                }
+                for folder in &catalogue.0 {
+                    let id = val(folder, "/id");
+                    io.emit(&json!({"protonSnapshot":id,"seen":by_folder.remove(&id).unwrap_or_default()}))?;
+                }
+                io.emit(&json!({"protonSnapshotComplete":true}))?;
+                io.emit(&json!({"cursor":"proton","value":cursor}))?;
+            }
+            let event = self.get(&format!("/core/v4/events/{}", quote(&cursor)))?;
+            if event["Refresh"].as_u64().unwrap_or(0) & 1 != 0 {
+                if reset {
+                    return Err("Proton repeatedly requested a mailbox rebuild.".into());
+                }
+                catalogue = self.catalogue(io)?;
+                reset = true;
+                cursor.clear();
+                continue;
+            }
+            if event["Labels"].as_array().is_some_and(|l| !l.is_empty()) {
+                catalogue = self.catalogue(io)?;
+            }
+            for change in event["Messages"].as_array().into_iter().flatten() {
+                let id = required(change, "/ID")?;
+                if change["Action"] == 0 {
+                    io.emit(&json!({"protonRemoved":id}))?;
+                    continue;
+                }
+                let mut item = change["Message"].clone();
+                if item.is_object() && !item["ID"].is_string() {
+                    item["ID"] = json!(id);
+                }
+                if matches!(change["Action"].as_u64(), Some(2 | 3))
+                    || !item["LabelIDs"].is_array()
+                    || !item["Time"].is_number()
+                {
+                    let (status, data) = self.raw(
+                        "GET",
+                        &format!("/mail/v4/messages/{}", quote(&id)),
+                        "application/json",
+                        &[],
+                    )?;
+                    if status == 404
+                        || (status == 422
+                            && serde_json::from_slice::<Value>(&data)
+                                .is_ok_and(|v| v["Code"] == 2501))
+                    {
+                        io.emit(&json!({"protonRemoved":id}))?;
+                        continue;
+                    }
+                    item = self.parse(status, &data)?["Message"].take();
+                    if item["ID"] != id
+                        || !item["Subject"].is_string()
+                        || !item["Sender"].is_object()
+                    {
+                        return Err("Incomplete Proton message.".into());
+                    }
+                }
+                let mut msg = self.describe(io, &item, &mut catalogue)?;
+                // Message updates can replace the encrypted draft body and files.
+                if change["Action"] == 2 {
+                    for field in [
+                        "body",
+                        "html",
+                        "pictureHtml",
+                        "attachments",
+                        "attachmentsSkipped",
+                        "protonSignature",
+                    ] {
+                        msg[field] = Value::Null;
+                    }
+                }
+                io.emit(
+                    &json!({"message":msg,"incoming":change["Action"]==1 && msg["folder"]=="0"}),
+                )?;
+            }
+            let next = required(&event, "/EventID")?;
+            if next == cursor && yes(&event["More"]) {
+                return Err("Proton event cursor did not advance.".into());
+            }
+            cursor = next;
+            io.emit(&json!({"cursor":"proton","value":cursor}))?;
+            if !yes(&event["More"]) {
+                return io.emit(&json!({"ok":true}));
+            }
+        }
+    }
+    pub(super) fn apply(&self, id: &str, a: &Value) -> Result<Value> {
+        let kind = val(a, "/type");
+        let mut label = val(a, "/value");
+        let mut body = json!({"IDs":[id]});
+        let action = match kind.as_str() {
+            "mark read" => "read",
+            "mark unread" => "unread",
+            "delete" => {
+                body["LabelID"] = json!("3");
+                "label"
+            }
+            "move" | "flag" | "unflag" | "categorize" | "uncategorize" => {
+                if matches!(kind.as_str(), "flag" | "unflag") {
+                    label = "10".into()
+                }
+                if matches!(kind.as_str(), "categorize" | "uncategorize") {
+                    let labels = self.get("/core/v4/labels?Type=1")?;
+                    label = if let Some(l) = list(&labels, "Labels")?
+                        .iter()
+                        .find(|l| crate::categories::same_name(&val(l, "/Name"), &label))
+                    {
+                        required(l, "/ID")?
+                    } else if kind == "uncategorize" {
+                        return Ok(json!({"remote":id}));
+                    } else {
+                        required(
+                            &self.request(
+                                "POST",
+                                "/core/v4/labels",
+                                json!({"Name":label,"Type":1,"Color":"#808080"}),
+                            )?,
+                            "/Label/ID",
+                        )?
+                    };
+                }
+                body["LabelID"] = json!(label);
+                if matches!(kind.as_str(), "unflag" | "uncategorize") {
+                    "unlabel"
+                } else {
+                    "label"
+                }
+            }
+            _ => return Err("Unsupported Proton action.".into()),
+        };
+        let result = self.request("PUT", &format!("/mail/v4/messages/{action}"), body)?;
+        if result["Responses"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|v| v["Response"]["Code"] != 1000))
+        {
+            return Err("Proton rejected this change.".into());
+        }
+        Ok(json!({"remote":id}))
+    }
+}
+
+#[test]
+fn primary_and_secondary_memberships() {
+    let folders = ["5", "8", "7", "0", "6", "custom", "4", "3"].map(|id| json!({"id":id}));
+    for (labels, folder) in [
+        (json!(["7", "6"]), "6"),
+        (json!(["0", "7"]), "0"),
+        (json!(["0", "7", "custom", "4", "3"]), "3"),
+        (json!(["12", "16", "2"]), "5"),
+    ] {
+        let result =
+            metadata(&json!({"ID":"m","Time":1,"LabelIDs":labels}), &folders, &[]).unwrap();
+        assert_eq!(result["folder"], folder);
+    }
+}
