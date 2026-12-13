@@ -258,12 +258,15 @@ impl Graph {
         let patch = match val(action, "/type").as_str() {
             "move" => {
                 let current = self.req("GET", &path, &[("$select", "parentFolderId")], None)?;
-                let mut id = remote.to_owned();
-                if val(&current, "/parentFolderId") != value {
-                    let moved = self.req("POST", &format!("{path}/move"), &[], Some(&json!({"destinationId":value})))?;
-                    id = val(&moved, "/id");
+                if val(&current, "/parentFolderId") == value {
+                    // Already there: a replay of a move that went through,
+                    // whose report (if any) was sent with it.
+                    return Ok(remote.to_owned());
                 }
-                // The user's own Junk or Not junk is also reported to Microsoft.
+                let moved = self.req("POST", &format!("{path}/move"), &[], Some(&json!({"destinationId":value})))?;
+                let id = val(&moved, "/id");
+                // The user's own Junk or Not junk is also reported to
+                // Microsoft, once: only by the attempt that moved it.
                 if let Some(report) = action["report"].as_str() {
                     self.report(&id, report);
                 }

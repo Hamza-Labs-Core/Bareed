@@ -242,7 +242,18 @@ fn required(v: &Value, path: &str) -> Result<String> {
     }
     Ok(s)
 }
+/// The change queue's entry for the server: a move to a Junk folder the
+/// server may not have yet asks for it to be created first, whatever made
+/// the move (the Junk command, Move, a rule or the blocked senders).
+fn for_server(action: &Value, synthetic_junk: Option<&str>) -> Value {
+    let mut action = action.clone();
+    if action["type"] == "move" && synthetic_junk.is_some_and(|j| action["value"] == j) {
+        action["create"] = json!(true);
+    }
+    action
+}
 fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
+    let synthetic_junk = crate::junk::synthetic(config);
     let mut after: Option<Vec<u8>> = None;
     let mut failed = HashSet::new();
     let mut first_error = None;
@@ -265,9 +276,22 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
             }
             let t = transport.as_mut().unwrap();
             let m = s.record(account, "Mail", &id)?;
-            t.write(&json!({"remote":m["remote"],"action":job["action"],"message":m}))?;
+            let action = for_server(&job["action"], synthetic_junk.as_deref());
+            t.write(&json!({"remote":m["remote"],"action":action,"message":m}))?;
             let ack = t.read()?;
             if let Some(error) = ack["error"].as_str() {
+                if ack["rejected"] == true && job["action"]["type"] == "move" {
+                    // Refused for good: the move is undone and leaves the
+                    // queue, so it blocks no later change of the message.
+                    let target = val(&job, "/action/value");
+                    let error = error.trim_end_matches('.');
+                    let message = match s.reject(account, &id, &key)? {
+                        Some(back) => format!("The server refused to move a message to {target}: {error}. It's back in {back}."),
+                        None => format!("The server refused to move a message to {target}: {error}."),
+                    };
+                    first_error.get_or_insert(message);
+                    continue;
+                }
                 failed.insert(id);
                 first_error.get_or_insert_with(|| error.to_owned());
             } else {
@@ -370,14 +394,17 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
             s.backfill_finished(account)?;
         }
     }
+    // Messages moved to Junk on sync are remembered for a while, not forever.
+    s.prune_junk_filtered(account, chrono::Utc::now().timestamp() - crate::junk::FILTERED_DAYS * 86_400)?;
     queue_result?;
     Ok(json!({"newMail": fresh}))
 }
 
 /// Block sender or Never block sender, from a message: the address joins
 /// one list and leaves the other. Blocking moves the sender's mail in the
-/// inbox and in the folder shown (`folder`) to Junk; trusting moves the
-/// `messages` acted on out of Junk to the inbox. Each move goes to the
+/// inbox and in the folder shown (`folder`) to Junk; trusting moves those
+/// of the `messages` acted on that are in Junk and from that sender (a
+/// conversation row carries everyone's) to the inbox. Each move goes to the
 /// server through the change queue.
 fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
     let address = val(b, "/address");
@@ -403,14 +430,8 @@ fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
             n => format!("Blocked {address} and moved {n} messages to Junk."),
         }
     } else {
-        let mut moved = 0;
-        for id in b["messages"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            let Ok(msg) = s.record(account, "Mail", id) else { continue };
-            if !junk.is_empty() && !inbox.is_empty() && val(&msg, "/folder") == junk {
-                s.mail_action(account, id, json!({"type":"move","value":inbox}))?;
-                moved += 1;
-            }
-        }
+        let ids: Vec<String> = b["messages"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        let moved = s.move_sender_mail(account, &address, &ids, &junk, &inbox)?;
         if moved > 0 {
             format!("Bareed won't move mail from {address} to Junk. Moved back to the inbox.")
         } else {

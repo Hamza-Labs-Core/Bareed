@@ -763,7 +763,7 @@ impl Store {
         let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
         tx.delete(&k)?;
         for family in [
-            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "cursor", "dirty", "junk-senders", "label", "list",
+            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "cursor", "dirty", "junk-filtered", "junk-senders", "label", "list",
             "members", "msgid", "organizer-version", "pending", "record", "refby", "reindex", "reminded", "remote", "search",
             "sequence", "signature", "thread", "topic",
         ] {
@@ -1994,26 +1994,52 @@ impl Store {
                     ids.push(val(&brief, "/id"));
                 }
             }
-            for id in ids {
-                let done = self.retrying(|| {
-                    let tx = self.tx();
-                    let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", &id), true)? else {
-                        return Ok(false);
-                    };
-                    let old = self.unpack(&bytes)?;
-                    if old["folder"] != json!(folder) || crate::junk::sender(&old) != address {
-                        return Ok(false);
-                    }
-                    let mut msg = old.clone();
-                    self.apply(&tx, account, &id, &mut msg, &crate::junk::move_to(junk, None))?;
-                    self.write_mail(&tx, account, &id, Some(&old), &msg)?;
-                    self.commit(tx)?;
-                    Ok(true)
-                })?;
-                moved += usize::from(done);
-            }
+            moved += self.move_sender_mail(account, &address, &ids, folder, junk)?;
         }
         Ok(moved)
+    }
+    /// Moves those of messages `ids` that are still in folder `from` and
+    /// were sent by `address` to folder `to`, each through the change queue;
+    /// the checks and the move share one transaction. Returns how many moved.
+    pub fn move_sender_mail(&self, account: &str, address: &str, ids: &[String], from: &str, to: &str) -> Result<usize> {
+        let address = address.trim().to_lowercase();
+        if address.is_empty() || from.is_empty() || to.is_empty() || from == to {
+            return Ok(0);
+        }
+        let mut moved = 0;
+        for id in ids {
+            let done = self.retrying(|| {
+                let tx = self.tx();
+                let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+                    return Ok(false);
+                };
+                let old = self.unpack(&bytes)?;
+                if old["folder"] != from || crate::junk::sender(&old) != address {
+                    return Ok(false);
+                }
+                let mut msg = old.clone();
+                self.apply(&tx, account, id, &mut msg, &json!({"type":"move","value":to}))?;
+                self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                self.commit(tx)?;
+                Ok(true)
+            })?;
+            moved += usize::from(done);
+        }
+        Ok(moved)
+    }
+    /// Forgets the messages Bareed moved to Junk on sync before `cutoff`
+    /// (Unix seconds), so the record stays bounded.
+    pub fn prune_junk_filtered(&self, account: &str, cutoff: i64) -> Result<usize> {
+        let mut gone = 0;
+        for row in self.rows(key(&["junk-filtered", account])) {
+            let (k, v) = row?;
+            let at = <[u8; 8]>::try_from(v.as_ref()).map(i64::from_be_bytes).unwrap_or(i64::MIN);
+            if at < cutoff {
+                self.db.delete(k)?;
+                gone += 1;
+            }
+        }
+        Ok(gone)
     }
     /// Writes one encrypted per-account setting, only while the account exists.
     fn put_account_setting(&self, family: &str, account: &str, v: &Value) -> Result<()> {
@@ -2035,7 +2061,9 @@ impl Store {
         self.db.put(key(&["settings", "theme"]), v.as_bytes())?;
         Ok(())
     }
-    fn queued(&self, tx: &Tx, account: &str, id: &str, action: &Value) -> Result<()> {
+    /// Queues one change for the server; `from` is where a move took the
+    /// message from, kept so a move the server refuses can be undone.
+    fn queued(&self, tx: &Tx, account: &str, id: &str, action: &Value, from: &Value) -> Result<()> {
         let seq_key = key(&["sequence", account]);
         let prev = tx
             .get_for_update(&seq_key, true)?
@@ -2055,7 +2083,7 @@ impl Store {
         tx.put(dirty, (count + 1).to_be_bytes())?;
         tx.put(
             key(&["pending", account, &format!("{seq:016x}")]),
-            self.pack(&json!({"message":id,"action":action,"sequence":seq})),
+            self.pack(&json!({"message":id,"action":action,"sequence":seq,"from":from})),
         )?;
         Ok(())
     }
@@ -2083,9 +2111,10 @@ impl Store {
             _ => return Err("Unknown mail action".into()),
         };
         if msg[field] != value {
+            let from = if field == "folder" { msg["folder"].clone() } else { Value::Null };
             msg[field] = value;
             if account != "sample" {
-                self.queued(tx, account, id, action)?;
+                self.queued(tx, account, id, action, &from)?;
             }
         }
         Ok(())
@@ -2410,6 +2439,43 @@ impl Store {
         tx.delete(k)?;
         self.commit(tx)
     }
+    /// Drops queued change `k` the server refused for good. A refused move is
+    /// undone, unless a later change moved the message again: the message
+    /// goes back to the folder it came from, where the server still has it.
+    /// Returns that folder when the message moved back.
+    pub fn reject(&self, account: &str, id: &str, k: &[u8]) -> Result<Option<String>> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let Some(job) = tx.get_for_update(k, true)? else {
+                return Ok(None);
+            };
+            let job = self.unpack(&job)?;
+            let mk = Self::record_key(account, "Mail", id);
+            let old = tx.get_for_update(&mk, true)?.map(|b| self.unpack(&b)).transpose()?;
+            let dirty = key(&["dirty", account, id]);
+            if let Some(bytes) = tx.get_for_update(&dirty, true)? {
+                let count = u64::from_be_bytes(bytes.try_into().map_err(|_| "Invalid queue count")?);
+                if count <= 1 {
+                    tx.delete(&dirty)?;
+                } else {
+                    tx.put(&dirty, (count - 1).to_be_bytes())?;
+                }
+            }
+            tx.delete(k)?;
+            let from = val(&job, "/from");
+            let mut restored = None;
+            if let Some(old) = old {
+                if job["action"]["type"] == "move" && !from.is_empty() && old["folder"] == job["action"]["value"] {
+                    let mut msg = old.clone();
+                    msg["folder"] = json!(from);
+                    self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                    restored = Some(from);
+                }
+            }
+            self.commit(tx)?;
+            Ok(restored)
+        })
+    }
     /// Stores a message as the provider has it, unless it has local changes
     /// still waiting for the server. A lock conflict is retried.
     pub fn merge_remote(&self, account: &str, remote: &str, patch: &Value, rules: &[Value]) -> Result<()> {
@@ -2481,7 +2547,15 @@ impl Store {
         if old.is_none() {
             let mut actions = crate::rules::actions(rules, &msg);
             if let Some((senders, folder)) = junk {
-                actions = crate::junk::filter(actions, &msg, senders, folder);
+                // A message Bareed already moved to Junk once, back in the
+                // inbox (by a server rule, say), stays where it is.
+                let mark = key(&["junk-filtered", account, &crate::junk::identity(&msg)]);
+                let before = tx.get_for_update(&mark, true)?.is_some();
+                let (filtered, moved) = crate::junk::filter(actions, &msg, senders, folder, before);
+                actions = filtered;
+                if moved {
+                    tx.put(&mark, Utc::now().timestamp().to_be_bytes())?;
+                }
             }
             for action in actions {
                 self.apply(&tx, account, &id, &mut msg, &action)?;

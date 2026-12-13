@@ -3066,6 +3066,142 @@ fn bridge_sync_moves_a_blocked_senders_mail_to_junk_and_creates_it_on_the_server
     jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
     assert_eq!(server.lock().unwrap().created, ["Junk"]);
     assert_eq!(server.lock().unwrap().moved_to.as_deref(), Some("Junk"));
-    // (The fixture keeps listing the message in INBOX; any copy it sends is filed again.)
-    assert!(store.mail(&id, "INBOX", "", 0, false, false, &|| false).unwrap().is_empty());
+    // The fixture keeps listing the message in INBOX, as if a server rule
+    // had moved it back: Bareed filed it once and leaves it there now.
+    assert_eq!(store.mail(&id, "INBOX", "", 0, false, false, &|| false).unwrap().len(), 1);
+    assert!(store.pending(&id).unwrap().is_empty());
+    server.lock().unwrap().moved_to = None;
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!(store.mail(&id, "INBOX", "", 0, false, false, &|| false).unwrap().len(), 1);
+    assert!(store.pending(&id).unwrap().is_empty());
+    assert_eq!(server.lock().unwrap().moved_to, None, "no move loop");
+}
+
+/// A Bridge fixture account, synced once: its invoice is in INBOX.
+fn fixture_account(server: &std::sync::Arc<std::sync::Mutex<crate::provider::fixtures::ImapState>>) -> (tempfile::TempDir, Store, String, String) {
+    use crate::provider::fixtures;
+    let cert = fixtures::cert();
+    let port = fixtures::imap(cert.server.clone(), server.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let config = json!({"provider":"proton","email":"fixture@example.test","username":"x","password":"fixture","imapHost":"127.0.0.1","imapPort":port,
+        "smtpHost":"127.0.0.1","smtpPort":1025,"smtpTls":"STARTTLS","imapTls":"STARTTLS","certificate":cert.pem,"folders":[]});
+    let id = store.connect_account(config).unwrap();
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    let invoice = store.remote_id(&id, &crate::provider::imap::remote_key("INBOX", 42, 7)).unwrap().unwrap();
+    (tmp, store, id, invoice)
+}
+
+#[test]
+fn any_move_to_a_junk_folder_the_server_lacks_creates_it_in_the_personal_namespace() {
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState {
+        namespace: Some(("INBOX.".into(), ".".into())),
+        ..Default::default()
+    }));
+    let (_tmp, store, id, invoice) = fixture_account(&server);
+    // The name the server's namespace calls for is kept with the account.
+    assert_eq!(store.junk_folder(&id).unwrap().as_deref(), Some("INBOX.Junk"));
+    drop(store);
+    let store = Store::open(_tmp.path()).unwrap();
+    assert_eq!(store.junk_folder(&id).unwrap().as_deref(), Some("INBOX.Junk"));
+    // An ordinary Move there (not the Junk command) also gets it created.
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"INBOX.Junk"})).unwrap();
+    assert_eq!(store.pending(&id).unwrap()[0].1["action"], json!({"type":"move","value":"INBOX.Junk"}));
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!(server.lock().unwrap().created, ["INBOX.Junk"]);
+    assert_eq!(server.lock().unwrap().moved_to.as_deref(), Some("INBOX.Junk"));
+    assert_eq!(store.junk_folder(&id).unwrap().as_deref(), Some("INBOX.Junk"), "now a real folder of that name");
+    assert!(store.pending(&id).unwrap().is_empty());
+}
+
+#[test]
+fn a_move_the_server_refuses_is_undone_and_blocks_no_later_change() {
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState { refuse_create: true, ..Default::default() }));
+    let (_tmp, store, id, invoice) = fixture_account(&server);
+    assert_eq!(store.junk_folder(&id).unwrap().as_deref(), Some("Junk"));
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"Junk"})).unwrap();
+    store.mail_action(&id, &invoice, json!({"type":"mark read"})).unwrap();
+    assert_eq!(val(&store.record(&id, "Mail", &invoice).unwrap(), "/folder"), "Junk");
+    let e = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap_err().to_string();
+    assert_eq!(e, "The server refused to move a message to Junk: [CANNOT] Mailbox can't be created. It's back in INBOX.");
+    // Back where the server has it, out of the queue; the next change went through.
+    let msg = store.record(&id, "Mail", &invoice).unwrap();
+    assert_eq!((val(&msg, "/folder"), msg["isRead"].clone()), ("INBOX".to_owned(), json!(true)));
+    assert!(store.pending(&id).unwrap().is_empty());
+    assert!(server.lock().unwrap().seen);
+    assert_eq!(server.lock().unwrap().moved_to, None);
+    assert_eq!(store.mail(&id, "INBOX", "", 0, false, false, &|| false).unwrap().len(), 1);
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+}
+
+#[test]
+fn a_message_moved_to_junk_once_is_not_moved_again_when_it_comes_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = junk_account(&s);
+    let senders = crate::junk::Senders { blocked: vec!["bad@x.test".into()], safe: vec![] };
+    let junk = s.junk_folder(&id).unwrap();
+    let offer = |subject: &str, message_id: &str| {
+        let mut m = from("bad@x.test", subject);
+        m["internetMessageId"] = json!(message_id);
+        m
+    };
+    let incoming = |remote: &str, m: Value| s.merge_incoming(&id, remote, &m, &[], &senders, junk.as_deref()).unwrap();
+    let junk_moves = || s.pending(&id).unwrap().into_iter().filter(|p| p.1["action"]["value"] == "Spam").count();
+    incoming("r1", offer("Offer", "<offer@x.test>"));
+    assert_eq!(folder_of(&s, &id, "r1"), "Spam");
+    // A server rule puts it back in the inbox: a new UID, the same message.
+    incoming("r2", offer("Offer", "<offer@x.test>"));
+    assert_eq!(folder_of(&s, &id, "r2"), "INBOX");
+    // Without a Message-ID, the sender, date and subject tell it apart.
+    incoming("r3", offer("Deal", ""));
+    incoming("r4", offer("Deal", ""));
+    incoming("r5", offer("Other deal", ""));
+    assert_eq!((folder_of(&s, &id, "r3"), folder_of(&s, &id, "r4"), folder_of(&s, &id, "r5")), ("Spam".into(), "INBOX".into(), "Spam".into()));
+    assert_eq!(junk_moves(), 3);
+    // The record is kept for a while, then forgotten.
+    let now = chrono::Utc::now().timestamp();
+    assert_eq!(s.prune_junk_filtered(&id, now - crate::junk::FILTERED_DAYS * 86_400).unwrap(), 0);
+    assert_eq!(s.prune_junk_filtered(&id, now + 10).unwrap(), 3);
+    incoming("r6", offer("Offer", "<offer@x.test>"));
+    assert_eq!(folder_of(&s, &id, "r6"), "Spam");
+    s.remove_account(&id).unwrap();
+}
+
+#[test]
+fn never_block_on_a_conversation_moves_back_only_the_trusted_senders_mail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = junk_account(&s);
+    s.set_junk_senders(&id, &crate::junk::Senders { blocked: vec!["spam@x.test".into(), "other@x.test".into()], safe: vec![] }).unwrap();
+    for (remote, address) in [("r1", "spam@x.test"), ("r2", "other@x.test"), ("r3", "Spam@X.test")] {
+        let mut m = from(address, "Re: offer");
+        m["folder"] = json!("Spam");
+        s.merge_remote(&id, remote, &m, &[]).unwrap();
+    }
+    // A collapsed conversation row carries every participant's messages.
+    let ids: Vec<String> = ["r1", "r2", "r3"].iter().map(|r| s.remote_id(&id, r).unwrap().unwrap()).collect();
+    let done = jobs::execute(&s, &id, json!({"op":"sender","body":{"address":"spam@x.test","list":"safe","folder":"Spam","messages":ids}})).unwrap();
+    assert_eq!(val(&done, "/status"), "Bareed won't move mail from spam@x.test to Junk. Moved back to the inbox.");
+    assert_eq!((folder_of(&s, &id, "r1"), folder_of(&s, &id, "r3")), ("INBOX".to_owned(), "INBOX".to_owned()));
+    assert_eq!(folder_of(&s, &id, "r2"), "Spam", "another participant's mail stays in Junk");
+    assert_eq!(done["junk"], json!({"blocked":["other@x.test"],"safe":["spam@x.test"]}));
+}
+
+#[test]
+fn block_and_never_block_report_a_full_list_and_change_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = junk_account(&s);
+    let full: Vec<String> = (0..crate::junk::MAX_ENTRIES).map(|i| format!("b{i}@full.test")).collect();
+    let lists = crate::junk::Senders { blocked: full, safe: vec!["pal@x.test".into()] };
+    s.set_junk_senders(&id, &lists).unwrap();
+    let mut m = from("pal@x.test", "hi");
+    m["folder"] = json!("INBOX");
+    s.merge_remote(&id, "r1", &m, &[]).unwrap();
+    let e = jobs::execute(&s, &id, json!({"op":"sender","body":{"address":"pal@x.test","list":"blocked","folder":"INBOX"}})).unwrap_err();
+    assert_eq!(e.to_string(), crate::junk::BLOCKED_FULL);
+    assert_eq!(s.junk_senders(&id).unwrap(), lists);
+    assert_eq!(folder_of(&s, &id, "r1"), "INBOX");
+    assert!(s.pending(&id).unwrap().is_empty());
 }

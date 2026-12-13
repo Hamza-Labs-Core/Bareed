@@ -28,6 +28,23 @@ impl std::fmt::Display for Uncertain {
 }
 impl std::error::Error for Uncertain {}
 
+/// The server refused a request outright (an IMAP NO or BAD), rather than
+/// failing to answer: trying the same change again won't help.
+#[derive(Debug)]
+pub struct Rejected(pub String);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Rejected {}
+/// Whether a failed change was refused for good: an IMAP NO or BAD, or a
+/// Graph answer that the request itself is wrong (bad request, forbidden,
+/// not found, gone). Connection trouble, throttling and server errors are not.
+pub fn rejected(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<Rejected>().is_some() || matches!(graph::status_of(e), Some(400 | 403 | 404 | 410))
+}
+
 /// Newline-delimited JSON to and from the desktop process.
 pub struct Io {
     input: Box<dyn BufRead + Send>,
@@ -130,7 +147,7 @@ fn queue(io: &mut Io, mut apply: impl FnMut(&str, &Value) -> Result<String>) -> 
         // reorder or block later changes.
         match apply(&val(&job, "/remote"), &job["action"]) {
             Ok(remote) => io.emit(&json!({"remote":remote}))?,
-            Err(e) => io.emit(&json!({"error":e.to_string().chars().take(300).collect::<String>()}))?,
+            Err(e) => io.emit(&json!({"error":e.to_string().chars().take(300).collect::<String>(),"rejected":rejected(e.as_ref())}))?,
         }
     }
     io.emit(&json!({"ok":true}))

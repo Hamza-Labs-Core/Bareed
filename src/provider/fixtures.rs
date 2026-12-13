@@ -133,6 +133,10 @@ pub struct ImapState {
     pub listed: Vec<String>,
     /// Mailboxes CREATEd, in order; each is listed from then on.
     pub created: Vec<String>,
+    /// The personal namespace (prefix, delimiter), offered with NAMESPACE.
+    pub namespace: Option<(String, String)>,
+    /// CREATE answers NO.
+    pub refuse_create: bool,
 }
 pub const INVOICE: &[u8] = b"From: Bills <bills@example.test>\r\nSubject: Invoice-07.pdf\r\n\r\nAmount due";
 /// One INBOX message (UID 7, UIDVALIDITY 42) and an empty Archive.
@@ -146,7 +150,14 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
             let sub = rest.split(' ').next().unwrap_or("").to_uppercase();
             let mut s = state.lock().unwrap();
             match (cmd.as_str(), sub.as_str()) {
-                ("CAPABILITY", _) => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE"),
+                ("CAPABILITY", _) => {
+                    c.say(if s.namespace.is_some() { "* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE NAMESPACE" } else { "* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE" })
+                }
+                ("NAMESPACE", _) => {
+                    if let Some((prefix, delim)) = &s.namespace {
+                        c.say(&format!(r#"* NAMESPACE (("{prefix}" "{delim}")) NIL NIL"#));
+                    }
+                }
                 ("STARTTLS", _) => {
                     c.say(&format!("{tag} OK begin TLS"));
                     drop(s);
@@ -161,9 +172,14 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     for line in &s.listed {
                         c.say(&format!("* LIST {line}"));
                     }
+                    let delim = s.namespace.as_ref().map_or("/", |n| n.1.as_str());
                     for name in &s.created {
-                        c.say(&format!(r#"* LIST (\HasNoChildren) "/" "{name}""#));
+                        c.say(&format!(r#"* LIST (\HasNoChildren) "{delim}" "{name}""#));
                     }
+                }
+                ("CREATE", _) if s.refuse_create => {
+                    c.say(&format!("{tag} NO [CANNOT] Mailbox can't be created"));
+                    continue;
                 }
                 ("CREATE", _) => s.created.push(rest.trim().trim_matches('"').to_owned()),
                 ("SELECT" | "EXAMINE", _) => {

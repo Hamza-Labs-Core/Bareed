@@ -112,7 +112,11 @@ fn imap_connect_lists_folders_with_roles() {
     assert_eq!(events[0]["account"]["imapPort"], json!(port));
     assert_eq!(events[0]["account"]["smtpPort"], json!(1));
     let folders = &events[0]["account"]["folders"];
-    assert_eq!(folders, &json!([{"id":"INBOX","name":"INBOX","role":"inbox"},{"id":"Archive","name":"Archive","role":"archive"}]));
+    assert_eq!(
+        folders,
+        &json!([{"id":"INBOX","name":"INBOX","role":"inbox"},{"id":"Archive","name":"Archive","role":"archive"},
+                {"id":"Junk","name":"Junk","role":"junk","synthetic":true}])
+    );
 }
 
 #[test]
@@ -788,24 +792,51 @@ fn graph_downloads_trust_no_listed_size() {
 }
 
 #[test]
-fn imap_junk_folder_is_the_special_use_one_else_one_named_junk_or_spam() {
+fn imap_junk_folder_is_the_special_use_one_else_a_top_level_one_named_junk_or_spam() {
     let cert = cert();
-    let connect = |listed: &[&str]| {
-        let state = Arc::new(Mutex::new(ImapState { listed: listed.iter().map(|l| l.to_string()).collect(), ..Default::default() }));
+    let connect = |listed: &[&str], namespace: Option<(&str, &str)>| {
+        let state = Arc::new(Mutex::new(ImapState {
+            listed: listed.iter().map(|l| l.to_string()).collect(),
+            namespace: namespace.map(|(p, d)| (p.to_owned(), d.to_owned())),
+            ..Default::default()
+        }));
         let port = imap(cert.server.clone(), state);
         let (events, result) = run_with(json!({"op":"connect","config":proton(&cert, port, 1)}), &[]);
         result.unwrap();
-        events[0]["account"]["folders"].as_array().unwrap().iter().map(|f| (val(f, "/id"), val(f, "/role"))).collect::<Vec<_>>()
+        events[0]["account"]["folders"].as_array().unwrap().clone()
     };
-    let role = |folders: &[(String, String)], id: &str| folders.iter().find(|f| f.0 == id).map(|f| f.1.clone()).unwrap();
+    let role = |folders: &[Value], id: &str| folders.iter().find(|f| f["id"] == id).map(|f| val(f, "/role")).unwrap();
+    let junk = |folders: &[Value]| folders.iter().filter(|f| f["role"] == "junk").cloned().collect::<Vec<_>>();
     // \Junk wins over a folder only named like one.
-    let flagged = connect(&[r#"(\HasNoChildren) "/" "Spam""#, r#"(\HasNoChildren \Junk) "/" "Bulk""#]);
+    let flagged = connect(&[r#"(\HasNoChildren) "/" "Spam""#, r#"(\HasNoChildren \Junk) "/" "Bulk""#], None);
     assert_eq!((role(&flagged, "Spam"), role(&flagged, "Bulk")), ("".to_owned(), "junk".to_owned()));
-    // Without one, the first folder named Junk or Spam, at any level.
-    let named = connect(&[r#"(\HasNoChildren) "/" "INBOX/Spam""#, r#"(\HasNoChildren) "/" "Junk""#]);
-    assert_eq!((role(&named, "INBOX/Spam"), role(&named, "Junk")), ("junk".to_owned(), "".to_owned()));
-    // None at all: the provider lists none; the store maps a local one (see junk::ensure_folder).
-    assert!(!connect(&[]).iter().any(|f| f.1 == "junk"));
+    // Without one, a top-level folder named Junk or Spam; never a user's nested folder.
+    let named = connect(&[r#"(\HasNoChildren) "/" "Projects/Spam""#, r#"(\HasNoChildren) "/" "INBOX/Spam""#, r#"(\HasNoChildren) "/" "Junk""#], None);
+    assert_eq!(role(&named, "Projects/Spam"), "");
+    assert_eq!(role(&named, "INBOX/Spam"), "");
+    assert_eq!(junk(&named), [json!({"id":"Junk","name":"Junk","role":"junk"})]);
+    // Only nested ones: none is Junk; Bareed names one to create when needed.
+    let nested = connect(&[r#"(\HasNoChildren) "/" "Projects/Spam""#], None);
+    assert_eq!(role(&nested, "Projects/Spam"), "");
+    assert_eq!(junk(&nested), [json!({"id":"Junk","name":"Junk","role":"junk","synthetic":true})]);
+    // Where the personal namespace is "INBOX.", Junk sits right under it.
+    let dotted = connect(&[r#"(\HasNoChildren) "." "INBOX.Projects.Spam""#, r#"(\HasNoChildren) "." "INBOX.Spam""#], Some(("INBOX.", ".")));
+    assert_eq!(role(&dotted, "INBOX.Projects.Spam"), "");
+    assert_eq!(role(&dotted, "INBOX.Spam"), "junk");
+    let missing = connect(&[r#"(\HasNoChildren) "." "INBOX.Projects.Spam""#], Some(("INBOX.", ".")));
+    assert_eq!(junk(&missing), [json!({"id":"INBOX.Junk","name":"INBOX.Junk","role":"junk","synthetic":true})]);
+}
+
+#[test]
+fn imap_sync_skips_a_junk_folder_the_server_lacks() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState::default()));
+    let port = imap(cert.server.clone(), state);
+    let (events, result) = run_with(json!({"op":"sync","config":proton(&cert, port, 1),"cursors":{}}), &[json!([]), json!([])]);
+    result.unwrap();
+    let begun: Vec<String> = events.iter().filter_map(|e| e["begin"].as_str().map(str::to_owned)).collect();
+    assert_eq!(begun, ["INBOX", "Archive"]);
+    assert_eq!(events[0]["folders"].as_array().unwrap().last().unwrap()["synthetic"], true);
 }
 
 #[test]
@@ -815,7 +846,7 @@ fn imap_junk_moves_create_the_junk_folder_only_when_it_is_missing() {
     let port = imap(cert.server.clone(), state.clone());
     let config = proton(&cert, port, 1);
     let key = imap::remote_key("INBOX", 42, 7);
-    let junk = json!({"remote":key,"action":crate::junk::move_to("Junk", Some("junk"))});
+    let junk = json!({"remote":key,"action":{"type":"move","value":"Junk","create":true}});
     let (events, result) = run_with(json!({"op":"queue","config":config}), &[junk.clone(), Value::Null]);
     result.unwrap();
     assert_eq!(events[1], json!({"remote":r#"["Junk",99,12]"#}));
@@ -836,6 +867,41 @@ fn imap_junk_moves_create_the_junk_folder_only_when_it_is_missing() {
 }
 
 #[test]
+fn imap_creates_junk_in_the_personal_namespace_and_reports_a_refusal_as_final() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { namespace: Some(("INBOX.".into(), ".".into())), ..Default::default() }));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = proton(&cert, port, 1);
+    let key = imap::remote_key("INBOX", 42, 7);
+    // A move queued before Bareed knew the namespace goes to INBOX.Junk.
+    let (events, result) = run_with(
+        json!({"op":"queue","config":config}),
+        &[json!({"remote":key,"action":{"type":"move","value":"Junk","create":true}}), Value::Null],
+    );
+    result.unwrap();
+    assert_eq!(events[1], json!({"remote":r#"["INBOX.Junk",99,12]"#}));
+    assert_eq!(state.lock().unwrap().created, ["INBOX.Junk"]);
+    assert_eq!(state.lock().unwrap().moved_to.as_deref(), Some("INBOX.Junk"));
+    // A server that refuses to create it: the refusal is final, unlike a lost connection.
+    let state = Arc::new(Mutex::new(ImapState { refuse_create: true, ..Default::default() }));
+    let port = imap(cert.server.clone(), state.clone());
+    let (events, result) = run_with(
+        json!({"op":"queue","config":proton(&cert, port, 1)}),
+        &[
+            json!({"remote":key,"action":{"type":"move","value":"Junk","create":true}}),
+            json!({"remote":imap::remote_key("INBOX", 41, 7),"action":{"type":"mark read"}}),
+            Value::Null,
+        ],
+    );
+    result.unwrap();
+    assert!(val(&events[1], "/error").contains("can't be created"), "{}", events[1]);
+    assert_eq!(events[1]["rejected"], true);
+    assert!(val(&events[2], "/error").contains("UID changed"));
+    assert_eq!(events[2]["rejected"], false, "a stale UID isn't a refusal by the server");
+    assert_eq!(state.lock().unwrap().moved_to, None);
+}
+
+#[test]
 fn graph_maps_junkemail_and_junk_actions_move_then_report() {
     let (url, log) = http(|r| {
         let (method, path, query, _) = parts(r);
@@ -849,6 +915,8 @@ fn graph_maps_junkemail_and_junk_actions_move_then_report() {
             ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") => (404, json!({"error":{"code":"ErrorFolderNotFound"}}).to_string()),
             ("GET", "/v1.0/me/messages/m1") if query == "$select=parentFolderId" => (200, json!({"parentFolderId":"inbox-id"}).to_string()),
             ("GET", "/v1.0/me/messages/m2") if query == "$select=parentFolderId" => (200, json!({"parentFolderId":"junk-id"}).to_string()),
+            // Already moved by an earlier attempt whose answer was lost.
+            ("GET", "/v1.0/me/messages/m3") if query == "$select=parentFolderId" => (200, json!({"parentFolderId":"junk-id"}).to_string()),
             ("POST", "/v1.0/me/messages/m1/move") => (201, json!({"id":"m1","parentFolderId":"junk-id"}).to_string()),
             ("POST", "/v1.0/me/messages/m2/move") => (201, json!({"id":"m2","parentFolderId":"inbox-id"}).to_string()),
             // Some mailboxes refuse reports: the move still stands.
@@ -868,11 +936,16 @@ fn graph_maps_junkemail_and_junk_actions_move_then_report() {
             json!({"remote":"m2","action":{"type":"move","value":"inbox-id","report":"notJunk"}}),
             // Blocked senders' mail moves without a report.
             json!({"remote":"m1","action":crate::junk::move_to("junk-id", None)}),
+            // A replay that finds the message moved already reports nothing again.
+            json!({"remote":"m3","action":crate::junk::move_to("junk-id", Some("junk"))}),
             Value::Null,
         ],
     );
     result.unwrap();
-    assert_eq!(&events[1..], [json!({"remote":"m1"}), json!({"remote":"m2"}), json!({"remote":"m1"}), json!({"ok":true})]);
+    assert_eq!(
+        &events[1..],
+        [json!({"remote":"m1"}), json!({"remote":"m2"}), json!({"remote":"m1"}), json!({"remote":"m3"}), json!({"ok":true})]
+    );
     let sent: Vec<(String, String, Value)> =
         log.lock().unwrap().iter().map(parts).filter(|p| p.0 == "POST").map(|p| (p.0, p.1, p.3)).collect();
     let post = |path: &str, body: Value| ("POST".to_owned(), path.to_owned(), body);

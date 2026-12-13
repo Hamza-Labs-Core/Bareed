@@ -428,7 +428,7 @@ impl Imap {
                         text: detail.to_owned(),
                     });
                 }
-                return Err(detail.trim().to_owned().into());
+                return Err(Box::new(super::Rejected(detail.trim().to_owned())));
             }
         }
     }
@@ -447,6 +447,29 @@ impl Imap {
             }
         }
         Ok(out)
+    }
+    /// The first personal namespace (RFC 2342): its prefix, such as "" or
+    /// "INBOX.", and its hierarchy delimiter. ("", "") when the server has
+    /// no NAMESPACE.
+    pub fn namespace(&mut self) -> Result<(String, String)> {
+        if !self.has("NAMESPACE") {
+            return Ok(Default::default());
+        }
+        let r = self.command(&[Arg::Raw("NAMESPACE")])?;
+        for line in r.untagged {
+            let items = Parser::new(&line).all()?;
+            if !items.first().is_some_and(|i| i.text().eq_ignore_ascii_case("NAMESPACE")) {
+                continue;
+            }
+            if let Some(Item::List(personal)) = items.get(1) {
+                if let Some(Item::List(first)) = personal.first() {
+                    let prefix = first.first().map(Item::text).unwrap_or_default();
+                    let delim = first.get(1).map(Item::text).unwrap_or_default();
+                    return Ok((utf7_decode(&prefix), delim));
+                }
+            }
+        }
+        Ok(Default::default())
     }
     pub fn select(&mut self, name: &str, readonly: bool) -> Result<Mailbox> {
         let encoded = utf7_encode(name);
@@ -656,8 +679,10 @@ pub fn remote_key(folder: &str, validity: u64, uid: u64) -> String {
 }
 pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
     let proton = config["provider"] == "proton";
+    let (prefix, _) = c.namespace()?;
     let mut out = vec![];
-    // Folders named like a junk folder, for a server that marks none \Junk.
+    // Folders named like a junk folder at the top of the personal namespace,
+    // for a server that marks none \Junk.
     let mut junk_named = vec![];
     for (flags, delim, name) in c.list()? {
         let tags: HashSet<String> = flags
@@ -679,15 +704,21 @@ pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
         if proton && !delim.is_empty() && lower.starts_with(&format!("labels{}", delim.to_lowercase())) {
             role = "label".into();
         }
-        if role.is_empty() && crate::junk::junk_name(&name, &delim) {
+        if role.is_empty() && crate::junk::junk_name(&name, &prefix) {
             junk_named.push(out.len());
         }
         out.push(json!({"id":name,"name":name,"role":role}));
     }
-    // The special-use \Junk folder wins; otherwise the first one named like it.
+    // The special-use \Junk folder wins; otherwise the first top-level one
+    // named like it; otherwise one named in the personal namespace, created
+    // on the server when mail is first moved there.
     if !out.iter().any(|f| f["role"] == crate::junk::ROLE) {
-        if let Some(&i) = junk_named.first() {
-            out[i]["role"] = json!(crate::junk::ROLE);
+        match junk_named.first() {
+            Some(&i) => out[i]["role"] = json!(crate::junk::ROLE),
+            None => {
+                let name = format!("{prefix}Junk");
+                out.push(json!({"id":name,"name":name,"role":crate::junk::ROLE,"synthetic":true}));
+            }
         }
     }
     Ok(out)
@@ -737,7 +768,8 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         // Send only label metadata; already cached messages keep their downloaded body.
         io.emit(&json!({"labels":labels}))?;
     }
-    for folder in folders.iter().filter(|f| f["role"] != "label") {
+    // A Junk folder the server doesn't have yet has nothing to sync.
+    for folder in folders.iter().filter(|f| f["role"] != "label" && f["synthetic"] != true) {
         let fid = val(folder, "/id");
         let validity = c.select(&fid, true)?.validity;
         let ids = c.search_all()?;
@@ -787,6 +819,7 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
     }
     Ok(())
 }
+const NO_MOVE: &str = "This server lacks MOVE or UIDPLUS. Move the message in webmail.";
 /// Replays one queued local change on the server; returns the message's
 /// remote key afterwards (a move gives it a new one).
 pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Result<String> {
@@ -797,7 +830,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
         r[2].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("Invalid remote message key.")?,
     );
     let kind = val(action, "/type");
-    let value = val(action, "/value");
+    let mut value = val(action, "/value");
     let label = kind == "categorize" && config["provider"] == "proton";
     // Look the label up first: the UID check below must be the last thing
     // before the change, with no other SELECT in between.
@@ -805,12 +838,22 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
         return Err("Choose a label exposed by Proton Mail Bridge.".into());
     }
     // A move to Junk on a server without a Junk folder creates it first
-    // (Bareed shows a Junk folder for every account).
-    if kind == "move" && action["create"] == true && !c.list()?.iter().any(|(_, _, name)| *name == value) {
-        if !c.has("MOVE") || !c.has("UIDPLUS") {
-            return Err("This server lacks MOVE or UIDPLUS. Move the message in webmail.".into());
+    // (Bareed shows a Junk folder for every account), in the personal
+    // namespace: "INBOX.Junk" where the server keeps folders under INBOX.
+    if kind == "move" && action["create"] == true {
+        let listed = c.list()?;
+        if !listed.iter().any(|(_, _, name)| *name == value) {
+            let (prefix, _) = c.namespace()?;
+            if value.get(..prefix.len()).is_none_or(|head| !head.eq_ignore_ascii_case(&prefix)) {
+                value = format!("{prefix}{value}");
+            }
+            if !listed.iter().any(|(_, _, name)| *name == value) {
+                if !c.has("MOVE") || !c.has("UIDPLUS") {
+                    return Err(Box::new(super::Rejected(NO_MOVE.into())));
+                }
+                c.create(&value)?;
+            }
         }
-        c.create(&value)?;
     }
     let meta = c.select(&folder, false)?;
     if meta.validity != validity || c.fetch(&[uid], "(UID)")?.is_empty() {
@@ -823,7 +866,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
     }
     if kind == "move" {
         if !c.has("MOVE") || !c.has("UIDPLUS") {
-            return Err("This server lacks MOVE or UIDPLUS. Move the message in webmail.".into());
+            return Err(Box::new(super::Rejected(NO_MOVE.into())));
         }
         let Some((v, new)) = c.move_to(uid, &value)? else {
             return Err("Move was submitted without a destination UID. Check the destination folder.".into());
