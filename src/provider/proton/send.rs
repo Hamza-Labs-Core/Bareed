@@ -203,8 +203,12 @@ impl Client {
         // The local draft contains the complete attachment set. The API
         // retains earlier uploads on PUT, including files removed in Bareed.
         // Replace them only after every new upload has succeeded.
-        let previous = res["Message"]["Attachments"].as_array().into_iter().flatten()
-            .map(|file| required(file, "/ID")).collect::<Result<Vec<_>>>()?;
+        let previous = res["Message"]["Attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|file| required(file, "/ID"))
+            .collect::<Result<Vec<_>>>()?;
         let mut attachments = BTreeMap::new();
         for file in d["attachments"].as_array().into_iter().flatten() {
             let (aid, key) = self.upload(&id, file, sender)?;
@@ -212,7 +216,15 @@ impl Client {
         }
         for aid in previous {
             if !attachments.contains_key(&aid) {
-                self.request("DELETE", &format!("/mail/v4/attachments/{}?MessageID={}", quote(&aid), quote(&id)), Value::Null)?;
+                self.request(
+                    "DELETE",
+                    &format!(
+                        "/mail/v4/attachments/{}?MessageID={}",
+                        quote(&aid),
+                        quote(&id)
+                    ),
+                    Value::Null,
+                )?;
             }
         }
         if !send {

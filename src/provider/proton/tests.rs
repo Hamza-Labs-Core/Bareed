@@ -144,8 +144,14 @@ fn folders_and_incremental_events() {
             "/core/v4/labels?Type=3" => json!({"Labels":[{"ID":"work","Name":"Work"}]}),
             "/core/v4/labels?Type=1" => json!({"Labels":[{"ID":"tag","Name":"Blue"}]}),
             "/core/v4/events/latest" => json!({"EventID":"one"}),
-            "/mail/v4/messages" if r.body.contains("\"LabelID\":\"work\"") && r.body.contains("\"Page\":0") => {
-                let messages = (0..100).map(|i|json!({"ID":format!("m{i}"),"Time":1700000000,"LabelIDs":["work","5"]})).collect::<Vec<_>>();
+            "/mail/v4/messages"
+                if r.body.contains("\"LabelID\":\"work\"") && r.body.contains("\"Page\":0") =>
+            {
+                let messages = (0..100)
+                    .map(
+                        |i| json!({"ID":format!("m{i}"),"Time":1700000000,"LabelIDs":["work","5"]}),
+                    )
+                    .collect::<Vec<_>>();
                 json!({"Messages":messages})
             }
             "/mail/v4/messages" if r.body.contains("\"LabelID\":\"work\"") => {
@@ -262,15 +268,27 @@ fn login_unlock_sign_and_send() {
         );
     let pk = plain.to_public_key();
     // Modern address keys use an encrypted token with a detached user signature.
-    let mut token=pgp::composed::MessageBuilder::from_bytes("", hash.as_bytes()[29..].to_vec())
-        .seipd_v1(rand::rngs::OsRng,pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
-    token.encrypt_to_key(rand::rngs::OsRng,&pk.public_subkeys[0].key).unwrap();
-    let mut address_key=key.clone();
-    address_key["Token"]=json!(token.to_armored_string(rand::rngs::OsRng,Default::default()).unwrap());
-    let signature=pgp::composed::DetachedSignature::sign_binary_data(rand::rngs::OsRng,
-        &plain.primary_key,&pgp::types::Password::empty(),pgp::crypto::hash::HashAlgorithm::Sha256,
-        &hash.as_bytes()[29..]).unwrap();
-    address_key["Signature"]=json!(signature.to_armored_string(Default::default()).unwrap());
+    let mut token = pgp::composed::MessageBuilder::from_bytes("", hash.as_bytes()[29..].to_vec())
+        .seipd_v1(
+            rand::rngs::OsRng,
+            pgp::crypto::sym::SymmetricKeyAlgorithm::AES256,
+        );
+    token
+        .encrypt_to_key(rand::rngs::OsRng, &pk.public_subkeys[0].key)
+        .unwrap();
+    let mut address_key = key.clone();
+    address_key["Token"] = json!(token
+        .to_armored_string(rand::rngs::OsRng, Default::default())
+        .unwrap());
+    let signature = pgp::composed::DetachedSignature::sign_binary_data(
+        rand::rngs::OsRng,
+        &plain.primary_key,
+        &pgp::types::Password::empty(),
+        pgp::crypto::hash::HashAlgorithm::Sha256,
+        &hash.as_bytes()[29..],
+    )
+    .unwrap();
+    address_key["Signature"] = json!(signature.to_armored_string(Default::default()).unwrap());
     encrypted
         .encrypt_to_key(rand::rngs::OsRng, &pk.public_subkeys[0].key)
         .unwrap();
@@ -317,8 +335,10 @@ fn login_unlock_sign_and_send() {
                 assert!(!r.body.contains("private attachment"));
                 json!({"Attachment":{"ID":"file"}})
             }
-            "/mail/v4/messages/draft" if r.method == "PUT" => json!({"Message":{"ID":"draft","Attachments":[{"ID":"old"}]}}),
-            "/mail/v4/attachments/old?MessageID=draft" if r.method=="DELETE"=>json!({}),
+            "/mail/v4/messages/draft" if r.method == "PUT" => {
+                json!({"Message":{"ID":"draft","Attachments":[{"ID":"old"}]}})
+            }
+            "/mail/v4/attachments/old?MessageID=draft" if r.method == "DELETE" => json!({}),
             "/mail/v4/messages/draft" if r.body.contains("lost@example.test") => {
                 return (0, String::new())
             }

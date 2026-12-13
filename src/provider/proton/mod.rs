@@ -135,6 +135,18 @@ impl Client {
         self.auth["refreshToken"] = json!(required(v, "/RefreshToken")?);
         Ok(())
     }
+    fn refresh(&mut self) -> Result<()> {
+        let reply = self.request(
+            "POST",
+            "/auth/v4/refresh",
+            json!({
+                "UID":self.auth["uid"], "RefreshToken":self.auth["refreshToken"],
+                "GrantType":"refresh_token", "ResponseType":"token",
+                "RedirectURI":"https://protonmail.ch", "State":uuid::Uuid::new_v4().to_string()
+            }),
+        )?;
+        self.tokens(&reply)
+    }
     fn login(&mut self, c: &Value) -> Result<Value> {
         let username = required(c, "/email")?;
         let password = Zeroizing::new(required(c, "/password")?);
@@ -146,12 +158,16 @@ impl Client {
             random.fill(42);
         }
         let (public, proof, expected) = srp::proof(&info, &password, &random)?;
-        let auth = self.request("POST", "/auth/v4", json!({
-            "Username": username,
-            "ClientEphemeral": public,
-            "ClientProof": proof,
-            "SRPSession": required(&info,"/SRPSession")?
-        }))?;
+        let auth = self.request(
+            "POST",
+            "/auth/v4",
+            json!({
+                "Username": username,
+                "ClientEphemeral": public,
+                "ClientProof": proof,
+                "SRPSession": required(&info,"/SRPSession")?
+            }),
+        )?;
         if !bool::from(
             expected
                 .as_bytes()
@@ -206,16 +222,19 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
             return io.emit(&json!({"account":result?}));
         }
         "revoke" => {
-            api.request("DELETE", "/auth/v4", Value::Null)?;
+            // The desktop holds the exclusive removal lock and has already
+            // deleted the local record. Never write credentials back here.
+            let (status, body) = api.raw("DELETE", "/auth/v4", "application/json", &[])?;
+            if status == 401 {
+                api.refresh()?;
+                api.request("DELETE", "/auth/v4", Value::Null)?;
+            } else {
+                api.parse(status, &body)?;
+            }
             return io.emit(&json!({"ok":true}));
         }
         "refresh" => {
-            let reply = api.request("POST", "/auth/v4/refresh", json!({
-                "UID":api.auth["uid"], "RefreshToken":api.auth["refreshToken"],
-                "GrantType":"refresh_token", "ResponseType":"token",
-                "RedirectURI":"https://protonmail.ch", "State":uuid::Uuid::new_v4().to_string()
-            }))?;
-            api.tokens(&reply)?;
+            api.refresh()?;
             return io.emit(&json!({"credentials":{"oauth":api.auth},"ok":true}));
         }
         _ => {}
