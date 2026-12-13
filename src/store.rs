@@ -2551,6 +2551,8 @@ impl Store {
                     let mut msg = old.clone();
                     msg["categories"] = json!(next_cats);
                     if !removed.is_empty() {
+                        // Remove obsolete IMAP keywords even for a local-only target.
+                        // merge_remote preserves over-limit names across server refreshes.
                         for r in &removed {
                             if Self::should_queue_mail_category(&provider, r) {
                                 self.queued(&tx, account, mid, &json!({"type":"uncategorize","value":r}))?;
@@ -2775,6 +2777,11 @@ impl Store {
         calendar_id: &str,
         action: &Value,
     ) -> Result<()> {
+        if !calendar_id.is_empty() && self.calendars(account)?.iter()
+            .any(|c| c["id"] == calendar_id && c["canEdit"] == false)
+        {
+            return Ok(());
+        }
         let seq_key = key(&["sequence", account]);
         let prev = tx
             .get_for_update(&seq_key, true)?

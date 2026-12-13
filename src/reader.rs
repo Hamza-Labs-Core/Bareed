@@ -245,6 +245,11 @@ fn resumed_local_rename_refreshes_both_readers_and_modal_state() {
     let work = rx.try_recv().unwrap();
     assert_eq!(work.request["op"], "categories-rename");
     assert!(ui.get_busy());
+    w.close_category_dialog(&ui);
+    assert!(!ui.get_busy());
+    assert_eq!(w.category_ops.len(), 1);
+    w.open_category_dialog(false, &ui);
+    assert!(ui.get_busy());
     w.view_version += 1;
     w.form_version += 1;
     assert!(!crate::finish_category_op(&mut w, &ui, LOCAL, "event-categories", false));

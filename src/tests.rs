@@ -4164,6 +4164,78 @@ fn graph_interrupted_restore_reuses_original_without_repeating_delete_or_create(
     assert_eq!(writes(&log).len(), 3);
 }
 
+#[test]
+fn terminal_graph_categories_release_mail_and_calendar_updates() {
+    for status in [403, 404] {
+        let (url, _) = graph_fixture(move |method, _, _, _, _| {
+            if method == "GET" && status == 403 {
+                return (200, json!({"categories":["Old"]}));
+            }
+            graph_error(status, "Denied")
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let a = outlook_account(&s, &url);
+        let config = s.config(&a).unwrap();
+        s.create_category(&a, "Old", "preset0", Some("old")).unwrap();
+        s.set_calendars(&a, &json!([{"id":"shared","canEdit":false}])).unwrap();
+        for cal in ["shared", "work"] {
+            s.save_item(&a, "calendar", json!({"id":cal,"calendarId":cal,"categories":["Old"]})).unwrap();
+        }
+        s.merge_remote(&a, "r", &json!({"folder":"Inbox","categories":["Old"]}), &[]).unwrap();
+        let id = s.remote_id(&a, "r").unwrap().unwrap();
+        s.rename_category(&a, "old", "New", None, None).unwrap();
+        assert_eq!(s.pending(&a).unwrap().len(), 2);
+        let calendar = s.pending_calendar(&a).unwrap();
+        assert_eq!(calendar.len(), 1);
+        assert_eq!(calendar[0].1["event"], "work");
+        jobs::drain(&s, &a, &config).unwrap();
+        jobs::drain_calendar_queue(&s, &a, &config).unwrap();
+        assert!(s.pending(&a).unwrap().is_empty());
+        assert!(s.pending_calendar(&a).unwrap().is_empty());
+        s.merge_remote(&a, "r", &json!({"subject":"Updated"}), &[]).unwrap();
+        assert_eq!(s.record(&a, "Mail", &id).unwrap()["subject"], "Updated");
+        let version = s.organizer_version(&a, "calendar").unwrap();
+        s.cache_organizer(&a, "calendar", &version, "work", Some(&json!({"id":"work","categories":[]}))).unwrap();
+        assert_eq!(s.record(&a, "calendar", "work").unwrap()["categories"], json!([]));
+    }
+}
+
+#[test]
+fn over_limit_imap_rename_removes_old_keyword_and_keeps_local_target() {
+    use crate::provider::mime::category_flag_checked;
+    assert!(category_flag_checked(&"x".repeat(26)).is_some());
+    let name = "x".repeat(27);
+    assert!(category_flag_checked(&name).is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    s.save_config("a", &json!({"id":"a","provider":"imap"})).unwrap();
+    s.create_category("a", "Old", "preset0", Some("old")).unwrap();
+    s.merge_remote("a", "r", &json!({"folder":"INBOX","categories":["Old"]}), &[]).unwrap();
+    let id = s.remote_id("a", "r").unwrap().unwrap();
+    s.rename_category("a", "old", &name, None, None).unwrap();
+    let queue = s.pending("a").unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].1["action"], json!({"type":"uncategorize","value":"Old"}));
+    s.ack("a", &id, &queue[0].0, "r").unwrap();
+    s.merge_remote("a", "r", &json!({"categories":[]}), &[]).unwrap();
+    assert_eq!(s.record("a", "Mail", &id).unwrap()["categories"], json!([name]));
+}
+
+#[test]
+fn missing_restore_source_releases_master_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = outlook_account(&s, "http://127.0.0.1:1");
+    let mut m = case_checkpoint();
+    m.remote_deleted = true;
+    m.restoring = true;
+    s.save_category_rename_migration(&a, &m).unwrap();
+    let e = jobs::execute(&s, &a, json!({"op":"continue-rename"})).unwrap_err();
+    assert_eq!(e.to_string(), "Category not found.");
+    assert!(s.category_rename_migration(&a).unwrap().is_none());
+}
+
 pub(crate) fn case_checkpoint() -> crate::store::CategoryRenameMigration {
     crate::store::CategoryRenameMigration {
         old_id: "old".into(), old_name: "work".into(), new_name: "Work".into(), color: "preset3".into(),
@@ -4364,7 +4436,7 @@ fn consent_after_delete_pauses_until_reconnect_then_creates_intended_name() {
     let saved = s.category_rename_migration(&a).unwrap().unwrap();
     assert!(!saved.restoring && !saved.remote_attempted);
     let count = writes(&log).len();
-    assert!(run().unwrap().is_null());
+    assert_eq!(run().unwrap_err().to_string(), crate::categories::NEEDS_CONSENT);
     assert_eq!(writes(&log).len(), count);
     let (fresh, requests) = graph_fixture(|_, _, _, _, _| {
         (201, json!({"id":"new","displayName":"Work","color":"preset3"}))

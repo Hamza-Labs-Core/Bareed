@@ -974,8 +974,22 @@ fn imap_keywords_round_trip_with_permanentflags_and_stay_local_without() {
 
     // A server advertising PERMANENTFLAGS \* that drops the keyword is reported.
     state.lock().unwrap().forget_flags = true;
-    let err = imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Lost"}), |_| Ok(())).unwrap_err();
-    assert!(err.to_string().contains("did not retain"), "{err}");
+    for refuse in [false, true] {
+        state.lock().unwrap().refuse_store = refuse;
+        let mut cursor = Value::Null;
+        let action = json!({"type":"categorize","value":"Lost"});
+        assert_eq!(imap::apply(&config, &mut c, &key, &action, |v| {
+            cursor = v.clone();
+            Ok(())
+        }).unwrap(), key);
+        assert_eq!(cursor["value"]["keywords"], false);
+    }
+    state.lock().unwrap().refuse_store = false;
+    for stale in [imap::remote_key("INBOX", 41, 7), imap::remote_key("INBOX", 42, 8)] {
+        let action = json!({"type":"uncategorize","value":"Lost"});
+        assert_eq!(imap::apply(&config, &mut c, &stale, &action, |_| Ok(())).unwrap(), stale);
+        assert!(imap::apply(&config, &mut c, &stale, &json!({"type":"flag"}), |_| Ok(())).is_err());
+    }
     state.lock().unwrap().forget_flags = false;
 
     // Without PERMANENTFLAGS \*: categorize/uncategorize succeed locally (no STORE sent) and sync retains local categories.

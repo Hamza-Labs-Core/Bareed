@@ -303,8 +303,8 @@ pub fn bridge_key(raw: &[u8]) -> String {
 }
 
 /// Maximum length (in bytes) of an IMAP keyword Bareed sends to a server.
-/// Longer Base32-encoded category names stay local-only so servers never reject STORE.
-pub const MAX_IMAP_KEYWORD_LEN: usize = 200;
+/// Match the default Dovecot limit. Longer encoded names stay local-only.
+pub const MAX_IMAP_KEYWORD_LEN: usize = 50;
 
 /// Bareed stores categories on IMAP servers as keywords: "Bareed-" + base32.
 pub fn category_flag(name: &str) -> String {

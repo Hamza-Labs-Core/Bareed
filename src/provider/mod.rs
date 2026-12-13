@@ -137,7 +137,7 @@ fn queue(io: &mut Io, mut apply: impl FnMut(&mut Io, &str, &Value) -> Result<Str
         // reorder or block later changes.
         match apply(io, &val(&job, "/remote"), &job["action"]) {
             Ok(remote) => io.emit(&json!({"remote":remote}))?,
-            Err(e) => io.emit(&json!({"error":e.to_string().chars().take(300).collect::<String>()}))?,
+            Err(e) => io.emit(&provider_error(e.as_ref()))?,
         }
     }
     io.emit(&json!({"ok":true}))

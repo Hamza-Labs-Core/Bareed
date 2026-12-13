@@ -9,6 +9,15 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
 };
 
+#[derive(Debug)]
+struct Refused(String);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Refused {}
+
 /// Largest single server response Bareed accepts (a whole message included).
 const MAX_RESPONSE: usize = 256 * 1024 * 1024;
 
@@ -429,6 +438,9 @@ impl Imap {
                         text: detail.to_owned(),
                     });
                 }
+                if status.eq_ignore_ascii_case("NO") || status.eq_ignore_ascii_case("BAD") {
+                    return Err(Box::new(Refused(detail.trim().to_owned())));
+                }
                 return Err(detail.trim().to_owned().into());
             }
         }
@@ -816,7 +828,7 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
 }
 /// Replays one queued local change on the server; returns the message's
 /// remote key afterwards (a move gives it a new one).
-pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, emit: impl FnOnce(&Value) -> Result<()>) -> Result<String> {
+pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emit: impl FnMut(&Value) -> Result<()>) -> Result<String> {
     let r: Value = serde_json::from_str(remote).map_err(|_| "Invalid remote message key.")?;
     let (folder, validity, uid) = (
         r[0].as_str().ok_or("Invalid remote message key.")?.to_owned(),
@@ -844,6 +856,9 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, emit: i
         c.fetch(&[uid], "(UID FLAGS)")?
     };
     let Some(current) = fetched.get(&uid) else {
+        if matches!(kind.as_str(), "categorize" | "uncategorize") {
+            return Ok(remote.to_owned());
+        }
         return Err("The source UID changed or disappeared. Check the server copy.".into());
     };
     let existing_flags = current.flags.clone().unwrap_or_default();
@@ -861,6 +876,23 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, emit: i
             // Server does not advertise PERMANENTFLAGS \*: keep category locally only.
             return Ok(remote.to_owned());
         }
+        // A tagged refusal or confirmed dropped flag means SELECT overstated
+        // keyword support. Transport and parsing errors still propagate for retry.
+        let mut store_keyword = |add: bool, flag: &str| -> Result<bool> {
+            let marks = match c.store(uid, add, flag) {
+                Err(e) if e.is::<Refused>() => None,
+                Err(e) => return Err(e),
+                Ok(Some(flags)) => Some(flags),
+                Ok(None) => c.fetch(&[uid], "(FLAGS)")?.remove(&uid).and_then(|f| f.flags),
+            };
+            if marks.is_some_and(|flags| flags.iter().any(|f| f.eq_ignore_ascii_case(flag)) == add) {
+                return Ok(true);
+            }
+            let mut cursor = keyword_cursor(&folder, &meta);
+            cursor["value"]["keywords"] = json!(false);
+            emit(&cursor)?;
+            Ok(false)
+        };
         if kind == "uncategorize" {
             let expected = mime::category_flag_checked(&value);
             // Remove every matching stored keyword using the exact spelling the server holds.
@@ -874,15 +906,8 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, emit: i
                 .cloned()
                 .collect();
             for exact in stored_matches {
-                let marks = match c.store(uid, false, &exact)? {
-                    Some(m) => Some(m),
-                    None => c.fetch(&[uid], "(FLAGS)")?.remove(&uid).and_then(|f| f.flags),
-                };
-                let Some(marks) = marks else {
-                    return Err("The server did not confirm the change. Check the server copy.".into());
-                };
-                if marks.iter().any(|f| f.eq_ignore_ascii_case(&exact)) {
-                    return Err("The server did not retain the requested flag.".into());
+                if !store_keyword(false, &exact)? {
+                    break;
                 }
             }
             return Ok(remote.to_owned());
@@ -894,16 +919,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, emit: i
         if existing_flags.iter().any(|f| f.eq_ignore_ascii_case(&mark)) {
             return Ok(remote.to_owned());
         }
-        let marks = match c.store(uid, true, &mark)? {
-            Some(m) => Some(m),
-            None => c.fetch(&[uid], "(FLAGS)")?.remove(&uid).and_then(|f| f.flags),
-        };
-        let Some(marks) = marks else {
-            return Err("The server did not confirm the change. Check the server copy.".into());
-        };
-        if !marks.iter().any(|f| f.eq_ignore_ascii_case(&mark)) {
-            return Err("The server did not retain the requested flag.".into());
-        }
+        store_keyword(true, &mark)?;
         return Ok(remote.to_owned());
     }
     let mark = match kind.as_str() {

@@ -131,6 +131,7 @@ pub struct ImapState {
     pub forget_flags: bool,
     /// When true, advertises PERMANENTFLAGS (\Seen \Flagged \*) and persists custom keywords.
     pub allow_keywords: bool,
+    pub refuse_store: bool,
     pub readonly: bool,
     pub refuse_select: bool,
     pub selects: usize,
@@ -218,6 +219,10 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 }
                 ("UID", "STORE") => {
                     s.stored.push(rest.to_owned());
+                    if s.refuse_store {
+                        c.say(&format!("{tag} NO [CANNOT] Keyword length too long"));
+                        continue;
+                    }
                     if !s.forget_flags {
                         let add = rest.contains("+FLAGS");
                         let flag = rest

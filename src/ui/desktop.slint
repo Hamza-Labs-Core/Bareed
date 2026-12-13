@@ -175,7 +175,7 @@ export component Desktop inherits Window {
         if (e.modifiers.control && (e.text == "f" || e.text == "F") && root.form == "" && !root.cat-manage-open) { search-input.focus(); return accept; }
         if (e.modifiers.control && (e.text == "n" || e.text == "N") && root.form == "" && !root.cat-manage-open) { root.cat-menu-open = false; root.cmd("Compose"); return accept; }
         if (e.text == Key.Escape && root.cat-menu-open) { root.cat-menu-open = false; return accept; }
-        if (e.text == Key.Escape && root.cat-manage-open && !root.busy) { root.close-category-dialog(); return accept; }
+        if (e.text == Key.Escape && root.cat-manage-open) { root.close-category-dialog(); return accept; }
         if (e.text == Key.Escape && root.form != "" && !root.busy) { root.submit("Cancel"); return accept; }
         return reject;
     }
@@ -648,7 +648,7 @@ export component Desktop inherits Window {
                 }
                 if root.status != "": Label { text:root.status; color:Colors.muted; wrap:word-wrap; }
                 HorizontalLayout { alignment:end; spacing:8px;
-                    Action { text:"Close"; trigger => { if (!root.busy) { root.close-category-dialog(); } } }
+                    Action { text:"Close"; trigger => { root.close-category-dialog(); } }
                 }
             }
         }

@@ -1160,7 +1160,7 @@ fn start() -> Result<()> {
     ui.on_close_category_dialog({
         let weak = ui.as_weak();
         move || {
-            if let Some(ui) = weak.upgrade().filter(category_dialog_ready) {
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.get_cat_manage_open()) {
                 with_state(|w| w.close_category_dialog(&ui));
             }
         }

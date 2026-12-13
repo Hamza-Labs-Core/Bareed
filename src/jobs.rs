@@ -245,7 +245,7 @@ fn required(v: &Value, path: &str) -> Result<String> {
     }
     Ok(s)
 }
-fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
+pub(crate) fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
     let mut after: Option<Vec<u8>> = None;
     let mut failed = HashSet::new();
     let mut first_error = None;
@@ -290,6 +290,12 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
                 ack = t.read()?;
             }
             if let Some(error) = ack["error"].as_str() {
+                if provider == "outlook" && matches!(action_type.as_str(), "categorize" | "uncategorize")
+                    && matches!(ack["status"].as_u64(), Some(403 | 404))
+                {
+                    s.ack(account, &id, &key, &val(&m, "/remote"))?;
+                    continue;
+                }
                 failed.insert(id);
                 first_error.get_or_insert_with(|| error.to_owned());
             } else {
@@ -347,7 +353,13 @@ pub(crate) fn drain_calendar_queue(s: &Store, account: &str, config: &Value) -> 
             if !cal.is_empty() {
                 request["calendar"] = json!(cal);
             }
-            match call(s, config, request) {
+            let response = Transport::open(s, config, request).and_then(|mut t| t.read());
+            match response.and_then(|v| {
+                if matches!(v["status"].as_u64(), Some(403 | 404)) {
+                    return Ok(Value::Null);
+                }
+                checked(v)
+            }) {
                 Ok(patched) => {
                     if patched["categories"].is_array() {
                         let reconciled = crate::categories::names_of(&patched);
@@ -396,8 +408,10 @@ fn refused(response: &Value) -> bool {
 fn reconcile_deleted(
     s: &Store, account: &str, m: &mut crate::store::CategoryRenameMigration,
 ) -> Result<()> {
-    let original = s.categories(account)?.into_iter().find(|c| c.id == m.old_id)
-        .ok_or("Category not found.")?;
+    let Some(original) = s.categories(account)?.into_iter().find(|c| c.id == m.old_id) else {
+        s.clear_category_rename_migration(account)?;
+        return Err("Category not found.".into());
+    };
     let matches = |c: &&crate::categories::Category| {
         !c.id.is_empty() && crate::categories::same_name(&c.name, &original.name)
     };
@@ -917,7 +931,7 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             if !migration.master_updated {
                 let config = if account == crate::calendar::LOCAL { None } else { Some(s.config(account)?) };
                 if config.as_ref().is_some_and(|c| c["categoryConsentMissing"] == true) {
-                    return Ok(Value::Null);
+                    return Err(crate::categories::NEEDS_CONSENT.into());
                 }
                 let (_, affected) = resume_category_rename(s, account, config.as_ref())?;
                 return Ok(json!({"done":s.category_rename_migration(account)?.is_none(),"affected":affected}));
