@@ -404,6 +404,17 @@ impl Graph {
     /// for a conditional snooze/wake action whose source folder changed to
     /// somewhere other than the move's destination).
     pub fn apply(&self, remote: &str, action: &Value) -> Result<Value> {
+        self.apply_with_checkpoint(remote, action, || Ok(()))
+    }
+    /// Like [`Self::apply`], invoking `before_move` after source verification
+    /// and immediately before issuing `POST .../move` for a conditional timed
+    /// move when `action["checkpoint"] == true` and `action["attempted"] != true`.
+    pub fn apply_with_checkpoint(
+        &self,
+        remote: &str,
+        action: &Value,
+        before_move: impl FnOnce() -> Result<()>,
+    ) -> Result<Value> {
         if let Some(source) = action["source"].as_str() {
             let lookup = || -> Result<Value> {
                 match self.req(
@@ -442,6 +453,9 @@ impl Graph {
             }
             let path = format!("/me/mailFolders/{}/messages/{}", quote(source), quote(remote));
             let result = if action["type"] == "move" {
+                if !attempted && action["checkpoint"] == true {
+                    before_move()?;
+                }
                 self.req(
                     "POST",
                     &format!("{path}/move"),

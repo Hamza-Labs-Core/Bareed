@@ -1902,9 +1902,18 @@ fn imap_keywords_round_trip_with_permanentflags_and_stay_local_without() {
     state.lock().unwrap().refuse_store = false;
     for stale in [imap::remote_key("INBOX", 41, 7), imap::remote_key("INBOX", 42, 8)] {
         let action = json!({"type":"uncategorize","value":"Lost"});
-        assert_eq!(imap::apply(&config, &mut c, &stale, &action, |_| Ok(())).unwrap()["remote"], stale);
+        let err = imap::apply(&config, &mut c, &stale, &action, |_| Ok(())).unwrap_err();
+        assert_eq!(super::outcome(err.as_ref()), super::Outcome::Gone);
+        let cat_err = imap::apply(&config, &mut c, &stale, &json!({"type":"categorize","value":"Lost"}), |_| Ok(())).unwrap_err();
+        assert_eq!(super::outcome(cat_err.as_ref()), super::Outcome::Gone);
         assert!(imap::apply(&config, &mut c, &stale, &json!({"type":"flag"}), |_| Ok(())).is_err());
     }
+    state.lock().unwrap().select_error = Some("NO [NONEXISTENT] Mailbox does not exist");
+    for kind in ["categorize", "uncategorize"] {
+        let err = imap::apply(&config, &mut c, &key, &json!({"type":kind,"value":"Lost"}), |_| Ok(())).unwrap_err();
+        assert_eq!(super::outcome(err.as_ref()), super::Outcome::Gone, "{kind} NONEXISTENT must be Gone");
+    }
+    state.lock().unwrap().select_error = None;
     state.lock().unwrap().forget_flags = false;
 
     // Without PERMANENTFLAGS \*: categorize/uncategorize succeed locally (no STORE sent) and sync retains local categories.

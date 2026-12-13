@@ -508,6 +508,11 @@ pub struct Store {
     /// ownership changes against `settle`.
     #[cfg(test)]
     pub settle_hook: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Runs inside `ack_with_folder` right after reading the unlocked
+    /// remote-ownership hint and locking `record(Mail, id)`, receiving the
+    /// 0-based retry attempt number.
+    #[cfg(test)]
+    pub ack_hook: Mutex<Option<Box<dyn Fn(usize) + Send>>>,
     /// RocksDB deadlock errors seen during retries, for lock-order regression tests.
     #[cfg(test)]
     pub deadlocks: AtomicU64,
@@ -659,6 +664,8 @@ impl Store {
             #[cfg(test)]
             settle_hook: Mutex::new(None),
             #[cfg(test)]
+            ack_hook: Mutex::new(None),
+            #[cfg(test)]
             deadlocks: AtomicU64::new(0),
             inline_cache: Default::default(),
             mail_retries: Default::default(),
@@ -702,6 +709,8 @@ impl Store {
                 #[cfg(test)]
                 settle_hook,
                 #[cfg(test)]
+                ack_hook,
+                #[cfg(test)]
                 deadlocks,
                 inline_cache,
                 mail_retries,
@@ -734,6 +743,8 @@ impl Store {
                 unqueue_hook,
                 #[cfg(test)]
                 settle_hook,
+                #[cfg(test)]
+                ack_hook,
                 #[cfg(test)]
                 deadlocks,
                 inline_cache,
@@ -1435,12 +1446,16 @@ impl Store {
                 .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
                 .map(u64::from_be_bytes)
                 .unwrap_or(0);
+            let categories = match snapshot.get(key(&["categories", &id]))? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                None => vec![],
+            };
             out.push(Account {
                 signature,
                 auto_replies,
                 junk,
                 junk_version,
-                categories: self.categories(&id)?,
+                categories,
                 id,
                 email: val(&v, "/email"),
                 provider: val(&v, "/provider"),
@@ -4934,6 +4949,86 @@ impl Store {
             _ => true,
         }
     }
+    /// Whether `name` on a message in `folder` of `account` is kept locally only
+    /// (not persisted on the mail server), so retiring a duplicate record must
+    /// transfer it to the surviving record instead of losing it.
+    fn is_local_only_category(
+        &self,
+        tx: &Tx,
+        account: &str,
+        config: &Value,
+        folder: &str,
+        name: &str,
+    ) -> Result<bool> {
+        let provider = val(config, "/provider");
+        match provider.as_str() {
+            "sample" => Ok(true),
+            "proton" => {
+                let is_bridge_label = config["folders"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|f| f["role"] == "label" && crate::categories::same_name(&val(f, "/id"), name));
+                Ok(!is_bridge_label)
+            }
+            "imap" => {
+                if crate::provider::mime::category_flag_checked(name).is_none() {
+                    return Ok(true);
+                }
+                if !folder.is_empty() {
+                    if let Some(raw) = tx.get(key(&["cursor", account, folder]))? {
+                        if let Ok(cur) = self.unpack(&raw) {
+                            if cur["value"]["keywords"] == false {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+    /// Collects local-only category names from a duplicate record being retired.
+    fn local_only_categories_of(
+        &self,
+        tx: &Tx,
+        account: &str,
+        config: &Value,
+        msg: &Value,
+    ) -> Result<Vec<String>> {
+        let folder = val(msg, "/folder");
+        let mut out = vec![];
+        for name in crate::categories::names_of(msg) {
+            if self.is_local_only_category(tx, account, config, &folder, &name)? {
+                out.push(name);
+            }
+        }
+        Ok(out)
+    }
+    /// Appends transferred local-only categories onto `msg["categories"]`,
+    /// deduplicating case-insensitively and skipping any category being removed
+    /// by a queued `uncategorize` on `msg`.
+    fn merge_transferred_categories(msg: &mut Value, transferred: Vec<String>, queued: &[(Box<[u8]>, Value)]) {
+        if transferred.is_empty() {
+            return;
+        }
+        let mut cats = crate::categories::names_of(msg);
+        let mut changed = false;
+        for cat in transferred {
+            let removing = queued.iter().any(|(_, j)| {
+                j["action"]["type"] == "uncategorize"
+                    && crate::categories::same_name(&val(&j["action"], "/value"), &cat)
+            });
+            if !removing && !cats.iter().any(|c| crate::categories::same_name(c, &cat)) {
+                cats.push(cat);
+                changed = true;
+            }
+        }
+        if changed {
+            msg["categories"] = json!(cats);
+        }
+    }
     /// Applies the master-list half of a `CategoryRenameMigration` in one small
     /// transaction and persists `master_updated = true`. Idempotent on resume.
     pub fn apply_rename_master_step(
@@ -5989,6 +6084,12 @@ impl Store {
             .map(String::from_utf8)
             .transpose()?)
     }
+    #[cfg(test)]
+    pub fn bind_remote(&self, account: &str, remote: &str, id: &str) -> Result<()> {
+        let tx = self.tx();
+        tx.put(key(&["remote", account, remote]), id.as_bytes())?;
+        self.commit(tx)
+    }
     pub fn needs_picture_sync(&self, account: &str) -> Result<bool> {
         Ok(self.db.get(key(&["picture-sync", account]))?.is_none())
     }
@@ -6092,7 +6193,7 @@ impl Store {
                 return Ok(false);
             }
             let queued = self.queued_for(&tx, account, id)?;
-            let is_timed = |a: &Value| a["source"].is_string() || a["value"] == "@snoozed";
+            let is_timed = |a: &Value| a["source"].is_string() || (a["type"] == "move" && a["value"] == "@snoozed");
             let plain: Vec<&Value> = queued
                 .iter()
                 .filter(|(_, pending)| !is_timed(&pending["action"]))
@@ -6111,7 +6212,6 @@ impl Store {
                         remaining += 1;
                     }
                 }
-                self.set_dirty(&tx, account, id, remaining)?;
                 tx.delete(Self::record_key(account, "wake", id))?;
                 let old_rk = key(&["remote", account, &val(&old, "/remote")]);
                 if tx.get_for_update(&old_rk, true)?.as_deref() == Some(id.as_bytes()) {
@@ -6132,7 +6232,10 @@ impl Store {
                     msg.as_object_mut().ok_or("Malformed message")?.remove(field);
                 }
                 tx.put(rk, id.as_bytes())?;
-                self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                let mut ctx = WriteBatchCtx::default();
+                self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
+                self.flush_batch_ctx(&tx, &mut ctx)?;
+                self.set_dirty(&tx, account, id, remaining)?;
                 self.commit(tx)?;
                 return Ok(false);
             }
@@ -6148,15 +6251,17 @@ impl Store {
                         remaining += 1;
                     }
                 }
-                self.set_dirty(&tx, account, id, remaining)?;
                 tx.delete(Self::record_key(account, "wake", id))?;
                 let mut msg = old.clone();
                 for field in ["wakeAt", "wokeAt"] {
                     msg.as_object_mut().ok_or("Malformed message")?.remove(field);
                 }
+                let mut ctx = WriteBatchCtx::default();
                 if msg != old {
-                    self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                    self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
                 }
+                self.flush_batch_ctx(&tx, &mut ctx)?;
+                self.set_dirty(&tx, account, id, remaining)?;
                 let marker = key(&["recheck", account, id]);
                 let note = tx
                     .get_for_update(&marker, true)?
@@ -6214,8 +6319,15 @@ impl Store {
     pub fn ack_with_folder(&self, account: &str, id: &str, k: &[u8], remote: &str, folder: Option<&str>) -> Result<bool> {
         self.retrying(|| {
             let mut hint_other: Option<String> = None;
-            for _ in 0..8 {
+            for _attempt in 0..8 {
                 let tx = self.tx();
+                // Lock account (shared) before Mail record, matching settle,
+                // discard_unplaced, merge_remote_once and remove_account.
+                let config = tx
+                    .get_for_update(key(&["account", account]), false)?
+                    .map(|b| self.unpack(&b))
+                    .transpose()?
+                    .unwrap_or_default();
                 let mk = Self::record_key(account, "Mail", id);
                 let rk = key(&["remote", account, remote]);
                 let prelocked = if !remote.is_empty() {
@@ -6233,6 +6345,10 @@ impl Store {
                     None
                 };
                 let record = tx.get_for_update(&mk, true)?;
+                #[cfg(test)]
+                if let Some(hook) = self.ack_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    hook(_attempt);
+                }
                 if tx.get_for_update(k, true)?.is_none() {
                     return Ok(true);
                 }
@@ -6241,6 +6357,7 @@ impl Store {
                     let old = self.unpack(&bytes)?;
                     let mut msg = old.clone();
                     let prev_remote = val(&old, "/remote");
+                    let mut retired_local_cats = vec![];
                     if prev_remote != remote {
                         if !remote.is_empty() {
                             match tx.get_for_update(&rk, true)?.map(String::from_utf8).transpose()? {
@@ -6258,31 +6375,36 @@ impl Store {
                                             return Ok(false);
                                         }
                                         Some(theirs) => {
-                                            self.forget_with(&tx, account, &other, &self.unpack(&theirs)?, &mut ctx)?;
+                                            let theirs = self.unpack(&theirs)?;
+                                            retired_local_cats =
+                                                self.local_only_categories_of(&tx, account, &config, &theirs)?;
+                                            self.forget_with(&tx, account, &other, &theirs, &mut ctx)?;
                                         }
                                         None => {}
                                     }
                                     self.rebind(&tx, account, id, &old, &rk)?;
                                 }
-                                Some(_) => {}
+                                Some(_) => self.rebind(&tx, account, id, &old, &rk)?,
                                 None => self.rebind(&tx, account, id, &old, &rk)?,
                             }
-                        } else {
+                        } else if !prev_remote.is_empty() {
                             let old_rk = key(&["remote", account, &prev_remote]);
                             if tx.get_for_update(&old_rk, true)?.as_deref() == Some(id.as_bytes()) {
                                 tx.delete(old_rk)?;
                             }
-                            tx.put(&rk, id.as_bytes())?;
                         }
                         msg["remote"] = json!(remote);
                     }
                     self.drop_queued(&tx, account, id, k)?;
                     let remaining = self.queued_for(&tx, account, id)?;
+                    Self::merge_transferred_categories(&mut msg, retired_local_cats, &remaining);
                     let refile = folder
                         .filter(|f| !f.is_empty() && msg["folder"] != *f)
                         .filter(|_| !remaining.iter().any(|(_, job)| job["action"]["type"] == "move"));
                     if let Some(real_folder) = refile {
                         msg["folder"] = json!(real_folder);
+                        self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
+                    } else if msg["categories"] != old["categories"] {
                         self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
                     } else if msg != old {
                         tx.put(&mk, self.pack(&msg))?;
@@ -6311,7 +6433,7 @@ impl Store {
                 return Ok(false);
             };
             let job = self.unpack(&bytes)?;
-            let is_timed = |a: &Value| a["source"].is_string() || a["value"] == "@snoozed";
+            let is_timed = |a: &Value| a["source"].is_string() || (a["type"] == "move" && a["value"] == "@snoozed");
             if job["action"]["type"] != "move" || is_timed(&job["action"]) {
                 return Ok(false);
             }
@@ -6702,7 +6824,7 @@ impl Store {
             for (k, _) in &queued {
                 self.drop_queued(&tx, account, id, k)?;
             }
-            self.set_dirty(&tx, account, id, 0)?;
+            let mut ctx = WriteBatchCtx::default();
             if provider == "outlook" {
                 // Keep a targeted recheck marker instead of resetting account-wide
                 // delta cursors: the next sync runs GET /me/messages/{remote} to
@@ -6755,15 +6877,17 @@ impl Store {
                                 fields.remove("wakeAt");
                                 fields.remove("wokeAt");
                             }
-                            self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                            self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
                         }
                     } else if is_unsynced_local {
-                        self.forget(&tx, account, id, &old)?;
+                        self.forget_with(&tx, account, id, &old, &mut ctx)?;
                     }
                     // Otherwise current_folder is either synced or merely missing from
                     // config["folders"] (e.g. a transient short LIST): never forget it.
                 }
             }
+            self.flush_batch_ctx(&tx, &mut ctx)?;
+            self.set_dirty(&tx, account, id, 0)?;
             self.commit(tx)?;
             Ok(Some(queued.len()))
         })
@@ -6866,13 +6990,14 @@ impl Store {
             let mut hint_other: Option<String> = None;
             for _ in 0..8 {
                 let tx = self.tx();
-                // Lock account (shared) before Mail record, matching discard_unplaced
-                // and remove_account lock order.
+                // Lock account (shared) and active rename (shared) before Mail
+                // record, matching merge_remote_once, discard_unplaced and remove_account.
                 let config = tx
                     .get_for_update(key(&["account", account]), false)?
                     .map(|b| self.unpack(&b))
                     .transpose()?
                     .unwrap_or_default();
+                let migration = self.active_rename(&tx, account)?;
                 let marker = key(&["recheck", account, id]);
                 let mk = Self::record_key(account, "Mail", id);
                 let rk = key(&["remote", account, &remote]);
@@ -6935,6 +7060,7 @@ impl Store {
                     }
                 }
                 let mut ctx = WriteBatchCtx::default();
+                let mut retired_local_cats = vec![];
                 match tx.get_for_update(&rk, true)?.map(String::from_utf8).transpose()? {
                     Some(other) if other != id => {
                         if other.as_str() < id && prelocked.as_deref() != Some(other.as_str()) {
@@ -6949,12 +7075,17 @@ impl Store {
                             // writer from changing `dirty/<account>/<other>`, so reading via
                             // `tx.get` avoids acquiring `dirty` before conversation/tabstat locks.
                             Some(_) if tx.get(key(&["dirty", account, &other]))?.is_some() => return Ok(false),
-                            Some(theirs) => self.forget_with(&tx, account, &other, &self.unpack(&theirs)?, &mut ctx)?,
+                            Some(theirs) => {
+                                let theirs = self.unpack(&theirs)?;
+                                retired_local_cats =
+                                    self.local_only_categories_of(&tx, account, &config, &theirs)?;
+                                self.forget_with(&tx, account, &other, &theirs, &mut ctx)?;
+                            }
                             None => {}
                         }
                         self.rebind(&tx, account, id, &old, &rk)?;
                     }
-                    Some(_) => {}
+                    Some(_) => self.rebind(&tx, account, id, &old, &rk)?,
                     None => self.rebind(&tx, account, id, &old, &rk)?,
                 }
                 let mut msg = old.clone();
@@ -6975,20 +7106,34 @@ impl Store {
                 if place["flagged"].is_boolean() && !has_queued(&["flag", "unflag"]) {
                     msg["flagged"] = place["flagged"].clone();
                 }
-                if place["categories"].is_array() && !has_queued(&["categorize"]) {
-                    msg["categories"] = place["categories"].clone();
+                if place["categories"].is_array() && !has_queued(&["categorize", "uncategorize"]) {
+                    let mut merged = crate::categories::names_of(place);
+                    let old_folder = val(&old, "/folder");
+                    for local in crate::categories::names_of(&old) {
+                        if self.is_local_only_category(&tx, account, &config, &old_folder, &local)?
+                            && !merged.iter().any(|c| crate::categories::same_name(c, &local))
+                        {
+                            merged.push(local);
+                        }
+                    }
+                    msg["categories"] = json!(merged);
                 }
+                Self::merge_transferred_categories(&mut msg, retired_local_cats, &queued);
                 if let Some(tab) = place["inferenceClassification"].as_str().and_then(crate::focused::normalize) {
                     if !has_queued(&["classify"]) {
                         msg["inferenceClassification"] = json!(tab);
                     }
                 }
-                if msg != old {
+                let renamed =
+                    self.rename_synced_item(&tx, account, id, &mut msg, migration.as_ref(), Some(&mut ctx))?;
+                if renamed || msg != old {
                     self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
                 }
                 self.flush_batch_ctx(&tx, &mut ctx)?;
-                // Only changes still queued keep it apart from the server's copy.
-                self.set_dirty(&tx, account, id, queued.len())?;
+                // Only changes still queued (including any queued by an active rename)
+                // keep it apart from the server's copy.
+                let total_queued = self.queued_for(&tx, account, id)?.len();
+                self.set_dirty(&tx, account, id, total_queued)?;
                 tx.delete(marker)?;
                 self.commit(tx)?;
                 return Ok(true);
@@ -6998,9 +7143,12 @@ impl Store {
     }
     /// Points remote key `rk` at message `id`, dropping its previous one.
     fn rebind(&self, tx: &Tx, account: &str, id: &str, old: &Value, rk: &[u8]) -> Result<()> {
-        let previous = key(&["remote", account, &val(old, "/remote")]);
-        if *previous != *rk && tx.get_for_update(&previous, true)?.as_deref() == Some(id.as_bytes()) {
-            tx.delete(previous)?;
+        let prev_remote = val(old, "/remote");
+        if !prev_remote.is_empty() {
+            let previous = key(&["remote", account, &prev_remote]);
+            if *previous != *rk && tx.get_for_update(&previous, true)?.as_deref() == Some(id.as_bytes()) {
+                tx.delete(previous)?;
+            }
         }
         tx.put(rk, id.as_bytes())?;
         Ok(())

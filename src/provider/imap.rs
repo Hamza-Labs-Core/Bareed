@@ -1569,7 +1569,12 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         return locate_timed(config, c, action, Some(&folder), false);
     }
     let meta = if matches!(kind.as_str(), "categorize" | "uncategorize") {
-        c.select_for_keywords(&folder)?
+        match c.select_for_keywords(&folder) {
+            Err(e) if has_code(e.as_ref(), "NONEXISTENT") => {
+                return Err(Box::new(super::Gone(SOURCE_GONE.into())));
+            }
+            other => other?,
+        }
     } else {
         match c.select(&folder, false) {
             Err(e) if timed && has_code(e.as_ref(), "NONEXISTENT") => {
@@ -1596,9 +1601,6 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     let Some(current) = fetched.get(&uid) else {
         if timed {
             return locate_timed(config, c, action, Some(&folder), false);
-        }
-        if matches!(kind.as_str(), "categorize" | "uncategorize") {
-            return Ok(json!({"remote":remote}));
         }
         return Err(Box::new(super::Gone(SOURCE_GONE.into())));
     };
@@ -1631,6 +1633,9 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         }
         if !c.has("MOVE") || !c.has("UIDPLUS") {
             return Err(Box::new(super::Refused(NO_MOVE.into())));
+        }
+        if timed && action["attempted"] != true && action["checkpoint"] == true {
+            emit(&json!({"prepared": true}))?;
         }
         let moved = match c.move_to(uid, &value) {
             // Bareed's own Junk folder doesn't exist yet: create it, then

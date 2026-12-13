@@ -368,7 +368,13 @@ fn queue_graph(io: &mut Io, g: &graph::Graph) -> Result<()> {
         let result = if job["reconcile"] == true {
             g.locate(&remote)
         } else {
-            g.apply(&remote, &job["action"])
+            g.apply_with_checkpoint(&remote, &job["action"], || {
+                io.emit(&json!({"prepared": true}))?;
+                if io.receive()?["continue"] != true {
+                    return Err("Timed move interrupted.".into());
+                }
+                Ok(())
+            })
         };
         match result {
             Ok(response) => io.emit(&response)?,
@@ -555,7 +561,13 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     let res = if job["reconcile"] == true {
                         imap::locate(&config, &mut c, &remote, &job["message"])
                     } else {
-                        imap::apply(&config, &mut c, &remote, &job["action"], |event| io.emit(event))
+                        imap::apply(&config, &mut c, &remote, &job["action"], |event| {
+                            io.emit(event)?;
+                            if event["prepared"] == true && io.receive()?["continue"] != true {
+                                return Err("Timed move interrupted.".into());
+                            }
+                            Ok(())
+                        })
                     };
                     (res, c.is_poisoned())
                 }),

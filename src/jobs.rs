@@ -300,6 +300,8 @@ fn apply_batch_ack(
     ack: &Value,
     failed: &mut HashSet<String>,
     unplaced: &mut HashSet<String>,
+    deferred_acks: &mut Vec<(String, Vec<u8>, String, Option<String>)>,
+    deferred_ids: &mut HashSet<String>,
     first_error: &mut Option<String>,
     classify_throttled: &mut bool,
 ) -> Result<()> {
@@ -338,8 +340,10 @@ fn apply_batch_ack(
             } else {
                 match required(item, "/remote") {
                     Ok(remote) => {
-                        if !s.ack_with_folder(account, &gid, &k, &remote, item["folder"].as_str())? {
-                            failed.insert(gid);
+                        let folder = item["folder"].as_str();
+                        if !s.ack_with_folder(account, &gid, &k, &remote, folder)? {
+                            deferred_ids.insert(gid.clone());
+                            deferred_acks.push((gid, k, remote, folder.map(str::to_owned)));
                         }
                     }
                     Err(e) => {
@@ -394,9 +398,35 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
     }
     let is_outlook = config["provider"] == "outlook";
     let mut classify_throttled = false;
-    // A message located in one pass replays its waiting changes in the next.
+    type DeferredAck = (String, Vec<u8>, String, Option<String>);
+    let mut deferred_acks: Vec<DeferredAck> = vec![];
+    let mut deferred_ids: HashSet<String> = HashSet::new();
+    let retry_deferred = |deferred_acks: &mut Vec<DeferredAck>,
+                          deferred_ids: &mut HashSet<String>|
+     -> Result<bool> {
+        let mut any_resolved = false;
+        loop {
+            let mut resolved_round = false;
+            let mut remaining = Vec::with_capacity(deferred_acks.len());
+            for (did, dk, dremote, dfolder) in std::mem::take(deferred_acks) {
+                if s.ack_with_folder(account, &did, &dk, &dremote, dfolder.as_deref())? {
+                    deferred_ids.remove(&did);
+                    resolved_round = true;
+                    any_resolved = true;
+                } else {
+                    remaining.push((did, dk, dremote, dfolder));
+                }
+            }
+            *deferred_acks = remaining;
+            if !resolved_round || deferred_acks.is_empty() {
+                break;
+            }
+        }
+        Ok(any_resolved)
+    };
+    // A message located or unblocked in one pass replays its waiting changes in the next.
     let mut stop_queue = false;
-    for _ in 0..3 {
+    for _ in 0..4 {
         // Messages whose place on the server isn't known: their changes are
         // not sent anywhere until it is.
         let mut unplaced: HashSet<String> = s.rechecks(account)?.into_iter().collect();
@@ -412,7 +442,11 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 let id = required(job, "/message")?;
                 after = Some(key.clone());
                 // Taken out of the queue by an earlier answer in this round.
-                if failed.contains(&id) || unplaced.contains(&id) || !s.is_queued(key)? {
+                if failed.contains(&id)
+                    || unplaced.contains(&id)
+                    || deferred_ids.contains(&id)
+                    || !s.is_queued(key)?
+                {
                     i += 1;
                     continue;
                 }
@@ -428,7 +462,8 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                         .map(|m| val(&m, "/remote"))
                         .unwrap_or_default();
                     if !s.ack_with_folder(account, &id, key, &remote, None)? {
-                        failed.insert(id);
+                        deferred_ids.insert(id.clone());
+                        deferred_acks.push((id, key.clone(), remote, None));
                     }
                     i += 1;
                     continue;
@@ -452,7 +487,11 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                     while j < batch.len() && group.len() < crate::provider::graph::BATCH_LIMIT {
                         let (ref gk, ref gjob) = batch[j];
                         let gid = required(gjob, "/message")?;
-                        if failed.contains(&gid) || unplaced.contains(&gid) || !s.is_queued(gk)? {
+                        if failed.contains(&gid)
+                            || unplaced.contains(&gid)
+                            || deferred_ids.contains(&gid)
+                            || !s.is_queued(gk)?
+                        {
                             after = Some(gk.clone());
                             j += 1;
                             continue;
@@ -522,8 +561,11 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                                 first_error.get_or_insert_with(|| raw.to_owned());
                             }
                         } else {
-                            if !s.ack_with_folder(account, &gid, &k, &required(&ack, "/remote")?, ack["folder"].as_str())? {
-                                failed.insert(gid);
+                            let remote = required(&ack, "/remote")?;
+                            let folder = ack["folder"].as_str();
+                            if !s.ack_with_folder(account, &gid, &k, &remote, folder)? {
+                                deferred_ids.insert(gid.clone());
+                                deferred_acks.push((gid, k, remote, folder.map(str::to_owned)));
                             }
                         }
                     } else {
@@ -540,6 +582,8 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                             &ack,
                             &mut failed,
                             &mut unplaced,
+                            &mut deferred_acks,
+                            &mut deferred_ids,
                             &mut first_error,
                             &mut classify_throttled,
                         )?;
@@ -604,11 +648,10 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                     action["messageId"] = m["internetMessageId"].clone();
                     action["identity"] = reconcile_identity(&m);
                     if is_move {
-                        let Some(was_attempted) = s.mark_move_attempted(account, &id, &key)? else {
-                            continue;
-                        };
-                        if was_attempted {
+                        if job["attempted"] == true {
                             action["attempted"] = json!(true);
+                        } else {
+                            action["checkpoint"] = json!(true);
                         }
                     }
                 }
@@ -616,9 +659,35 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 // Send only the remote ID and action — never the full Mail record.
                 t.write(&json!({"remote":m["remote"],"action":action}))?;
                 let mut ack = t.read()?;
-                while let Some(folder) = ack["cursor"].as_str() {
-                    s.set_cursor(account, folder, &ack["value"])?;
-                    ack = t.read()?;
+                let mut aborted_missing = false;
+                loop {
+                    if let Some(folder) = ack["cursor"].as_str() {
+                        s.set_cursor(account, folder, &ack["value"])?;
+                        ack = t.read()?;
+                    } else if ack["prepared"] == true {
+                        let proceed = if timed && is_move {
+                            match s.mark_move_attempted(account, &id, &key) {
+                                Ok(Some(_)) => true,
+                                Ok(None) => {
+                                    aborted_missing = true;
+                                    false
+                                }
+                                Err(e) => {
+                                    let _ = t.write(&json!({"continue": false}));
+                                    return Err(e);
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        t.write(&json!({"continue": proceed}))?;
+                        ack = t.read()?;
+                    } else {
+                        break;
+                    }
+                }
+                if aborted_missing {
+                    continue;
                 }
                 if timed && ack["gone"] == true && ack.get("error").is_none() {
                     if s.source_gone(account, &id, &key, &ack)? {
@@ -629,8 +698,11 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                     continue;
                 }
                 let Some(raw) = ack["error"].as_str() else {
-                    if !s.ack_with_folder(account, &id, &key, &required(&ack, "/remote")?, ack["folder"].as_str())? {
-                        failed.insert(id);
+                    let remote = required(&ack, "/remote")?;
+                    let folder = ack["folder"].as_str();
+                    if !s.ack_with_folder(account, &id, &key, &remote, folder)? {
+                        deferred_ids.insert(id.clone());
+                        deferred_acks.push((id, key, remote, folder.map(str::to_owned)));
                     }
                     continue;
                 };
@@ -642,15 +714,6 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                     }
                     stop_queue = true;
                     break;
-                }
-                if is_outlook
-                    && matches!(action_type.as_str(), "categorize" | "uncategorize")
-                    && matches!(ack["status"].as_u64(), Some(403 | 404))
-                {
-                    if !s.ack_with_folder(account, &id, &key, &val(&m, "/remote"), None)? {
-                        failed.insert(id);
-                    }
-                    continue;
                 }
                 if timed {
                     failed.insert(id);
@@ -692,13 +755,14 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 break;
             }
         }
+        let mut resolved_deferred = retry_deferred(&mut deferred_acks, &mut deferred_ids)?;
         if stop_queue {
             break;
         }
         // File marked messages where the server has them.
         let mut located = false;
         for id in s.rechecks(account)? {
-            if failed.contains(&id) || looked.contains(&id) {
+            if failed.contains(&id) || looked.contains(&id) || deferred_ids.contains(&id) {
                 continue;
             }
             // Not yet due for another look: its changes keep waiting.
@@ -822,9 +886,17 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 lines.push(format!("{refused} It's in {folder}."));
             }
         }
-        if stop_queue || !located {
+        if retry_deferred(&mut deferred_acks, &mut deferred_ids)? {
+            resolved_deferred = true;
+        }
+        if stop_queue || (!located && !resolved_deferred) {
             break;
         }
+    }
+    if !deferred_acks.is_empty() {
+        first_error.get_or_insert_with(|| {
+            "A message change is waiting for another copy to finish syncing.".into()
+        });
     }
     // Refused moves whose message wasn't located.
     lines.extend(notes.into_iter().map(|n| n.2).filter(|l| !l.is_empty()));
@@ -2827,11 +2899,25 @@ mod notify_tests {
         let ids: Vec<String> = group.iter().map(|(_, gid, _, _)| gid.clone()).collect();
         let mut failed = std::collections::HashSet::new();
         let mut unplaced = std::collections::HashSet::new();
+        let mut deferred_acks = vec![];
+        let mut deferred_ids = std::collections::HashSet::new();
         let mut first_error = None;
         let mut throttled = false;
         // Short results array: only 1 of 3 items returned (item 0 succeeds, items 1 & 2 missing).
         let ack = json!({"results": [{"remote": "rem-0"}]});
-        super::apply_batch_ack(&s, &acct, group, &ack, &mut failed, &mut unplaced, &mut first_error, &mut throttled).unwrap();
+        super::apply_batch_ack(
+            &s,
+            &acct,
+            group,
+            &ack,
+            &mut failed,
+            &mut unplaced,
+            &mut deferred_acks,
+            &mut deferred_ids,
+            &mut first_error,
+            &mut throttled,
+        )
+        .unwrap();
         assert!(!failed.contains(&ids[0]), "item 0 succeeded and was acked");
         assert!(failed.contains(&ids[1]), "missing item 1 must be marked failed");
         assert!(failed.contains(&ids[2]), "missing item 2 must be marked failed");

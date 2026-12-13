@@ -3407,6 +3407,9 @@ pub(crate) fn more_actions(in_junk: bool, virtual_folder: bool, unplaced: bool) 
         "Move",
         if in_junk { "Not junk" } else { "Junk" },
     ];
+    if in_junk {
+        actions.insert(2, "Categorize");
+    }
     if !virtual_folder {
         actions.push("Block sender");
     }
@@ -4640,6 +4643,8 @@ mod account_settings_tests {
         assert!(more_actions(false, false, false).contains(&"Block sender"));
         assert!(!more_actions(false, true, false).contains(&"Block sender"));
         assert!(more_actions(false, true, false).contains(&"Never block sender"));
+        assert!(more_actions(true, false, false).contains(&"Categorize"));
+        assert!(!more_actions(false, false, false).contains(&"Categorize"));
     }
 
     #[test]

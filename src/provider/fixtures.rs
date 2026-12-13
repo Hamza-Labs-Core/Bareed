@@ -171,6 +171,8 @@ pub struct ImapState {
     pub headerless: bool,
     /// FETCH of headers answers without INTERNALDATE for these UIDs.
     pub undated: Vec<u32>,
+    /// UID FETCH containing this UID drops the connection immediately (before end-of-folder).
+    pub disconnect_on_fetch_uid: Option<u32>,
     /// The tagged answer to opening a folder of `refuse_open`, instead of
     /// `NO [SERVERBUG] ...`.
     pub refuse_open_reply: Option<String>,
@@ -392,6 +394,10 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         continue;
                     }
                     let set: Vec<u32> = rest.split(' ').nth(1).unwrap_or("").split(',').filter_map(|u| u.parse().ok()).collect();
+                    if s.disconnect_on_fetch_uid.is_some_and(|u| set.contains(&u)) {
+                        c.drop_connection();
+                        return;
+                    }
                     let upper = rest.to_uppercase();
                     if s.unsolicited {
                         c.say("* 9 FETCH (UID 99 FLAGS ())");
