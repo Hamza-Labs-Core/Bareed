@@ -1940,7 +1940,14 @@ impl Store {
                 continue;
             };
             let v = self.unpack(&bytes)?;
-            if !self.matches(account, filter, &v, from, until)? {
+            // Older summaries are completed from the whole message, read
+            // through the same snapshot as the index: a message deleted
+            // meanwhile is still found as the snapshot has it, and one the
+            // snapshot lacks is skipped, never failing the search.
+            let whole = |id: &str| -> Result<Option<Value>> {
+                snapshot.get(Self::record_key(account, "Mail", id))?.map(|b| self.unpack(&b)).transpose()
+            };
+            if !self.matches(filter, &v, from, until, &whole)? {
                 continue;
             }
             if skip > 0 {
@@ -1959,7 +1966,10 @@ impl Store {
                         let parts = split_key(&k);
                         let folder = parts.get(2).map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default();
                         if folder == "@star" {
-                            val(&self.record(account, "Mail", &entry.id)?, "/folder")
+                            match whole(&entry.id)? {
+                                Some(m) => val(&m, "/folder"),
+                                None => continue,
+                            }
                         } else {
                             folder
                         }
@@ -1976,7 +1986,16 @@ impl Store {
     /// Whether the message summarized by `v` passes every part of `f`.
     /// Summaries stored before search kept recipients and attachments are
     /// checked against the whole message.
-    fn matches(&self, account: &str, f: &crate::search::Filter, v: &Value, from: Option<i64>, until: Option<i64>) -> Result<bool> {
+    /// `whole` reads a message by ID (None when it is gone): such a summary
+    /// does not match.
+    fn matches(
+        &self,
+        f: &crate::search::Filter,
+        v: &Value,
+        from: Option<i64>,
+        until: Option<i64>,
+        whole: &dyn Fn(&str) -> Result<Option<Value>>,
+    ) -> Result<bool> {
         let lower = |p: &str| val(v, p).to_lowercase();
         let (title, sender, address) = (lower("/title"), lower("/sender"), lower("/address"));
         let stamp = DateTime::parse_from_rfc3339(&val(v, "/date")).map_or(0, |d| d.timestamp_micros()).max(0);
@@ -1991,7 +2010,14 @@ impl Store {
             return Ok(ok);
         }
         let stored_before = v.get("to").is_none() || v.get("attach").is_none();
-        let whole = if stored_before { Some(self.record(account, "Mail", &val(v, "/id"))?) } else { None };
+        let whole = if stored_before {
+            match whole(&val(v, "/id"))? {
+                Some(m) => Some(m),
+                None => return Ok(false),
+            }
+        } else {
+            None
+        };
         let to = whole.as_ref().map_or_else(|| lower("/to"), |m| recipients(m).to_lowercase());
         let attach = whole.as_ref().map_or(v["attach"] == true, |m| m["hasAttachments"] == true);
         Ok((!f.attachment || attach) && f.to.iter().all(|w| to.contains(w)))
@@ -2972,5 +2998,58 @@ mod search_summary_tests {
         assert!(found("to:cy", &inbox).is_empty());
         // The folder then comes from the index key.
         assert_eq!(found("plans", &Scope::All)[0].folder, "Inbox");
+    }
+
+    /// An older summary, as in the test above, of a flagged message.
+    fn legacy(store: &Store, id: &str, subject: &str) {
+        let msg = json!({"folder":"Inbox","subject":subject,"isRead":true,"hasAttachments":true,"categories":[],"flagged":true,
+            "from":{"emailAddress":{"name":"Ann","address":"ann@x.test"}},
+            "toRecipients":[{"emailAddress":{"name":"Bo Li","address":"bo@x.test"}}],
+            "body":{"content":"Hi"},"receivedDateTime":"2026-12-10T09:00:00Z"});
+        store.ingest("acct", id, msg, &[]).unwrap();
+        let k = key(&["brief", "acct", id]);
+        let mut brief = store.unpack(&store.db.get(&k).unwrap().unwrap()).unwrap();
+        for field in ["to", "attach", "folder"] {
+            brief.as_object_mut().unwrap().remove(field);
+        }
+        store.db.put(&k, store.pack(&brief)).unwrap();
+    }
+
+    #[test]
+    fn a_message_deleted_during_a_search_of_older_summaries_never_fails_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        legacy(&store, "1", "Plans");
+        let search = |q: &str, scope: &Scope, cancelled: &dyn Fn() -> bool| {
+            store.search_mail("acct", scope, &crate::search::parse(q).unwrap(), 0, cancelled)
+        };
+        let inbox = Scope::Folder("Inbox".into());
+        for (q, scope) in [("to:\"bo li\"", &inbox), ("has:attachment", &Scope::All), ("is:flagged", &Scope::All)] {
+            // How many cancellation checks the search makes; the last two
+            // are the merge loop's (one row, then the end), after the
+            // snapshot is taken.
+            let checks = std::cell::Cell::new(0);
+            assert_eq!(search(q, scope, &|| { checks.set(checks.get() + 1); false }).unwrap().len(), 1, "{q}");
+            let in_loop = checks.get() - 1;
+            // The message is deleted once the search has its snapshot, while
+            // it reads rows: the search finds it as the snapshot has it.
+            let calls = std::cell::Cell::new(0);
+            let deleting = || {
+                calls.set(calls.get() + 1);
+                if calls.get() == in_loop {
+                    store.remove("acct", "Mail", "1").unwrap();
+                }
+                false
+            };
+            let found = search(q, scope, &deleting).unwrap_or_else(|e| panic!("{q}: {e}"));
+            assert_eq!(found.len(), 1, "{q}: found through the snapshot");
+            if q == "is:flagged" {
+                assert_eq!(found[0].folder, "Inbox", "the folder read through the snapshot too");
+            }
+            assert!(store.record("acct", "Mail", "1").is_err(), "{q}: deleted meanwhile");
+            // Gone before the search starts, its index left behind: skipped.
+            assert!(search(q, scope, &|| false).unwrap().is_empty(), "{q}");
+            legacy(&store, "1", "Plans");
+        }
     }
 }

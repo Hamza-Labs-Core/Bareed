@@ -90,25 +90,41 @@ impl Generations {
         now.load(Ordering::Acquire) == generation
     }
 }
+/// A lane's newest request, shared with the lane's thread. Only the
+/// `Reader` holds the sender that wakes the thread: dropping the `Reader`
+/// disconnects the channel, so the thread ends (after any read it is
+/// running) and lets go of the store.
+type Latest = Arc<Mutex<Option<(u64, Query)>>>;
 struct Slot {
-    latest: Mutex<Option<(u64, Query)>>,
+    latest: Latest,
     wake: SyncSender<()>,
 }
 pub struct Reader {
     generations: Arc<Generations>,
-    list: Arc<Slot>,
-    detail: Arc<Slot>,
+    list: Slot,
+    detail: Slot,
+    /// The lanes' threads, joined only by tests: the UI thread never waits
+    /// for a read.
+    #[cfg_attr(not(test), allow(dead_code))]
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+impl Drop for Reader {
+    /// Cancels the reads running, so the threads end soon after.
+    fn drop(&mut self) {
+        self.generations.next(Lane::List);
+    }
 }
 impl Reader {
     pub fn new(store: Arc<Store>, ui: slint::Weak<Desktop>) -> Self {
         let generations = Arc::new(Generations::default());
-        let lane = |lane: Lane| {
+        let mut threads = vec![];
+        let mut lane = |lane: Lane| {
             let (wake, rx) = mpsc::sync_channel(1);
-            let slot = Arc::new(Slot { latest: Mutex::new(None), wake });
-            let (requests, current, store, ui) = (slot.clone(), generations.clone(), store.clone(), ui.clone());
-            std::thread::spawn(move || {
+            let latest: Latest = Default::default();
+            let (requests, current, store, ui) = (latest.clone(), generations.clone(), store.clone(), ui.clone());
+            threads.push(std::thread::spawn(move || {
                 while rx.recv().is_ok() {
-                    let job = requests.latest.lock().unwrap().take();
+                    let job = requests.lock().unwrap().take();
                     let Some((generation, request)) = job else { continue };
                     let result = read(&store, request, || !current.current(lane, generation)).map_err(|e| e.to_string());
                     if !current.current(lane, generation) {
@@ -116,43 +132,16 @@ impl Reader {
                     }
                     let current = current.clone();
                     let _ = ui.upgrade_in_event_loop(move |ui| {
-                        // A dialog keeps the view as it is; the workspace asks
-                        // again for a read it still waits on (see `Loading`).
-                        if !current.current(lane, generation) {
-                            return;
+                        if current.current(lane, generation) {
+                            crate::with_state(|w| answer(w, &ui, lane, generation, result));
                         }
-                        if !ui.get_form().is_empty() {
-                            crate::with_state(|w| w.read_dropped(lane, generation));
-                            return;
-                        }
-                        crate::with_state(|w| {
-                            let shown = match (lane, result) {
-                                (_, Ok(Data::List(entries, accounts))) => w.present_list(generation, entries, accounts, &ui),
-                                (_, Ok(Data::Month(account, month, accounts))) => {
-                                    w.present_month(&account, month, accounts, &ui).map(|()| w.list_arrived(generation, &ui))
-                                }
-                                (_, Ok(Data::Detail(i, value))) => w.detail_arrived(generation, i, value, &ui),
-                                (Lane::List, Err(error)) => {
-                                    w.list_failed(generation, error, &ui);
-                                    Ok(())
-                                }
-                                (Lane::Detail, Err(error)) => {
-                                    w.detail_failed(generation, &ui);
-                                    ui.set_status(error.into());
-                                    Ok(())
-                                }
-                            };
-                            if let Err(e) = shown {
-                                ui.set_status(e.to_string().into());
-                            }
-                        });
                     });
                 }
-            });
-            slot
+            }));
+            Slot { latest, wake }
         };
         let (list, detail) = (lane(Lane::List), lane(Lane::Detail));
-        Self { generations, list, detail }
+        Self { generations, list, detail, threads }
     }
     /// Asks for a read; returns its generation, which the answer carries
     /// back to the workspace.
@@ -164,8 +153,53 @@ impl Reader {
         let _ = slot.wake.try_send(());
         token
     }
+    /// A reader without threads: tests take its requests (`take`) and
+    /// answer them as the threads would (`read`, then `answer`).
+    #[cfg(test)]
+    pub fn manual() -> Self {
+        let slot = || Slot { latest: Default::default(), wake: mpsc::sync_channel(1).0 };
+        Self { generations: Default::default(), list: slot(), detail: slot(), threads: vec![] }
+    }
+    /// The newest request of `lane` not yet taken, while it is current.
+    #[cfg(test)]
+    pub fn take(&self, lane: Lane) -> Option<(u64, Query)> {
+        let slot = if lane == Lane::List { &self.list } else { &self.detail };
+        slot.latest.lock().unwrap().take().filter(|(generation, _)| self.generations.current(lane, *generation))
+    }
+    #[cfg(test)]
+    pub fn take_threads(&mut self) -> Vec<std::thread::JoinHandle<()>> {
+        std::mem::take(&mut self.threads)
+    }
 }
-fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
+/// Shows a read's answer, on the UI thread. A dialog keeps the view as it
+/// is; the workspace asks again for a read it still waits on (see
+/// `Loading`).
+pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: Lane, generation: u64, result: std::result::Result<Data, String>) {
+    if !ui.get_form().is_empty() {
+        w.read_dropped(lane, generation);
+        return;
+    }
+    let shown = match (lane, result) {
+        (_, Ok(Data::List(entries, accounts))) => w.present_list(generation, entries, accounts, ui),
+        (_, Ok(Data::Month(account, month, accounts))) => {
+            w.present_month(&account, month, accounts, ui).map(|()| w.list_arrived(generation, ui))
+        }
+        (_, Ok(Data::Detail(i, value))) => w.detail_arrived(generation, i, value, ui),
+        (Lane::List, Err(error)) => {
+            w.list_failed(generation, error, ui);
+            Ok(())
+        }
+        (Lane::Detail, Err(error)) => {
+            w.detail_failed(generation, ui);
+            ui.set_status(error.into());
+            Ok(())
+        }
+    };
+    if let Err(e) = shown {
+        ui.set_status(e.to_string().into());
+    }
+}
+pub(crate) fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
     match q {
         Query::Month {
             account,
@@ -316,5 +350,29 @@ mod tests {
         assert!(!g.current(Lane::Detail, second));
         let detail = g.next(Lane::Detail);
         assert!(g.current(Lane::Detail, detail) && g.current(Lane::List, refreshed));
+    }
+
+    #[test]
+    fn dropping_the_reader_ends_both_threads_and_lets_go_of_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let mut reader = Reader::new(store.clone(), slint::Weak::default());
+        // Both lanes have run a read (answered to no window).
+        reader.request(Query::Detail { account: "a".into(), kind: "Mail".into(), id: "x".into(), index: 0, part: 0, thread: String::new() });
+        reader.request(Query::Month { account: "a".into(), anchor: chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), query: String::new() });
+        let threads = reader.take_threads();
+        assert_eq!(threads.len(), 2);
+        drop(reader);
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            for t in threads {
+                t.join().unwrap();
+            }
+            let _ = done.send(());
+        });
+        ended
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("both reader threads end once the reader is dropped");
+        assert_eq!(Arc::strong_count(&store), 1, "no thread keeps the store open");
     }
 }

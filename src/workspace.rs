@@ -176,6 +176,9 @@ pub struct Workspace {
     /// Where each page of the list starts (by page number): after the last
     /// row of the page before, so new mail never repeats or skips a row.
     cursors: Vec<Option<Cursor>>,
+    /// The view (all but its page) the cursors were recorded in: they are
+    /// kept, so moving back and forth finds the same pages, until it changes.
+    cursor_view: String,
     /// The item the open "Delete selected item?" dialog deletes, fixed
     /// when it opened: its kind and id.
     delete_target: Option<(String, String)>,
@@ -231,6 +234,7 @@ impl Workspace {
             auto_reply_due: Default::default(),
             loading: Loading::default(),
             cursors: vec![],
+            cursor_view: String::new(),
             delete_target: None,
         };
         s.folder = s.role("inbox").unwrap_or_default();
@@ -276,8 +280,7 @@ impl Workspace {
         self.page = 0;
         self.cursors.clear();
         // A detail asked for in the view left behind never arrives.
-        self.loading.detail = None;
-        self.loading.detail_dropped = false;
+        self.loading.detail_settled();
         self.entries.clear();
         self.selected = Value::Null;
         self.selected_id.clear();
@@ -415,18 +418,27 @@ impl Workspace {
         let disconnected = self.needs_mailbox() && !self.connected();
         let all_folders = mail && ui.get_search_scope() == "All folders";
         // What the rows list: actions on rows wait while a list of anything
-        // else is on its way (a new query, scope, folder or page).
-        let view = format!(
-            "{}\u{1}{}\u{1}{}\u{1}{query}\u{1}{all_folders}\u{1}{}\u{1}{}\u{1}{disconnected}",
-            self.section, acc.id, self.folder, self.page, self.conversations
+        // else is on its way (a new query, scope, folder, page or expanded
+        // conversation).
+        let base = format!(
+            "{}\u{1}{}\u{1}{}\u{1}{query}\u{1}{all_folders}\u{1}{}\u{1}{disconnected}",
+            self.section, acc.id, self.folder, self.conversations
         );
+        let view = format!("{base}\u{1}{}\u{1}{}", self.page, self.expanded);
+        let account = acc.id.clone();
+        let label = folder.is_some_and(|f| f.2 == "label");
+        if base != self.cursor_view {
+            // Pages of another view start elsewhere.
+            self.cursors.clear();
+            self.cursor_view = base;
+        }
         let job = crate::reader::Query::List {
-            account: acc.id.clone(),
+            account,
             kind: if disconnected { "none".into() } else { self.kind().to_owned() },
             folder: self.folder.clone(),
             query: query.to_string(),
             page: self.page,
-            label: folder.is_some_and(|f| f.2 == "label"),
+            label,
             conversations: self.conversations && mail,
             expanded: self.expanded.clone(),
             all_folders,
@@ -635,11 +647,15 @@ impl Workspace {
         ui.set_has_next(end < entries.len());
         ui.set_has_prev(self.page > 0);
         if end < entries.len() && end > 0 {
-            // The next page starts after this page's last row.
+            // The next page starts after this page's last row, as first
+            // shown: coming back to a page, or reading it again, keeps where
+            // the pages after it start.
             if self.cursors.len() < self.page + 2 {
                 self.cursors.resize(self.page + 2, None);
             }
-            self.cursors[self.page + 1] = entries[end - 1].cursor.clone();
+            if self.cursors[self.page + 1].is_none() {
+                self.cursors[self.page + 1] = entries[end - 1].cursor.clone();
+            }
         }
         entries.truncate(end);
         if !entries.iter().any(|e| !e.child && e.conversation == self.expanded) {
@@ -689,7 +705,17 @@ impl Workspace {
             } else {
                 self.expanded = row.conversation.clone();
             }
-            // The list reads again with the messages under the row, then opens it.
+            // The list reads again with the messages under the row, then
+            // opens it. Until then nothing acts on the message shown before:
+            // replies and forwards wait for this row's detail.
+            if again {
+                self.selected = Value::Null;
+                self.selected_id.clear();
+                ui.set_tools(strings(&[]));
+            } else {
+                self.clear_detail(ui);
+            }
+            self.loading.detail_after_list();
             ui.set_picked(i as i32);
             return self.refresh(ui);
         }
@@ -731,8 +757,7 @@ impl Workspace {
             }
         }
         // Shown at once: nothing to wait for.
-        self.loading.detail = None;
-        self.loading.detail_dropped = false;
+        self.loading.detail_settled();
         self.show_detail(i, Value::Null, ui)
     }
     /// A list read answered: shows it if it is the one the view waits on.
@@ -745,7 +770,7 @@ impl Workspace {
     pub fn list_arrived(&mut self, token: u64, ui: &Desktop) {
         if self.loading.list_done(token) {
             // The calendar shows its items without detail reads.
-            self.loading.detail = None;
+            self.loading.detail_settled();
             ui.set_search_error("".into());
         }
     }
@@ -762,8 +787,7 @@ impl Workspace {
         ui.set_has_prev(self.page > 0);
         ui.set_search_error(error.into());
         self.clear_thread(ui);
-        self.loading.detail = None;
-        self.loading.detail_dropped = false;
+        self.loading.detail_settled();
         let _ = self.show_detail(0, Value::Null, ui);
     }
     /// A detail read answered.
@@ -771,13 +795,44 @@ impl Workspace {
         self.loading.detail_done(token);
         self.show_detail(i, v, ui)
     }
-    /// A detail read failed: no actions act on the item shown before it.
+    /// A detail read failed: nothing of the item shown before it stays,
+    /// to read or act on.
     pub fn detail_failed(&mut self, token: u64, ui: &Desktop) {
         if self.loading.detail_done(token) {
-            self.selected = Value::Null;
-            self.selected_id.clear();
-            ui.set_tools(strings(&[]));
+            self.clear_detail(ui);
         }
+    }
+    /// Empties the reading pane: no item, text, conversation, files or
+    /// actions on them.
+    fn clear_detail(&mut self, ui: &Desktop) {
+        self.selected = Value::Null;
+        self.selected_id.clear();
+        self.clear_thread(ui);
+        ui.set_subject("".into());
+        ui.set_sender("".into());
+        ui.set_info("".into());
+        ui.set_body("".into());
+        ui.set_rich(false);
+        ui.set_text_previous(false);
+        ui.set_text_next(false);
+        ui.set_attachments(model(vec![]));
+        ui.set_attachment_note("".into());
+        ui.set_attachment_download(false);
+        ui.set_tools(strings(&[]));
+    }
+    /// The search box was edited: the rows shown are the old query's until
+    /// the new search runs (after a pause in typing), so nothing acts on
+    /// them meanwhile.
+    pub fn search_edited(&mut self) {
+        self.loading.edited = true;
+    }
+    /// The pause after typing in the search box ended: searches, unless a
+    /// dialog is open, in which case the search runs when it closes.
+    pub fn search_due(&mut self, ui: &Desktop) -> Result<()> {
+        if !ui.get_form().is_empty() || !self.loading.edited {
+            return Ok(());
+        }
+        self.search(ui)
     }
     /// A read the view waits on was dropped while a dialog was open.
     pub fn read_dropped(&mut self, lane: crate::reader::Lane, token: u64) {
@@ -785,7 +840,9 @@ impl Workspace {
     }
     /// Asks again for reads dropped while a dialog was open.
     fn ask_again(&mut self, ui: &Desktop) -> Result<()> {
-        if self.loading.list_dropped {
+        if self.loading.edited {
+            self.search(ui)?;
+        } else if self.loading.list_dropped {
             self.loading.list_dropped = false;
             self.refresh(ui)?;
         } else if self.loading.detail_dropped {
@@ -1071,7 +1128,9 @@ impl Workspace {
             }
             "Edit" | "Delete" | "Complete" | "Toggle" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
             | "More" | "Download attachments" | "Accept" | "Tentative" | "Decline"
-                if id.is_empty() =>
+                // Actions on the list row need only the row picked, not its
+                // detail, which may still be on its way.
+                if id.is_empty() && !(ROW_ACTIONS.contains(&action) && self.picked_row().is_some()) =>
             {
                 return Err("Select an item first.".into());
             }
@@ -1136,6 +1195,9 @@ impl Workspace {
                 }
             }
             "Next page" | "Previous page" => {
+                // The buttons come back with the page (see `Loading::wait`).
+                ui.set_has_next(false);
+                ui.set_has_prev(false);
                 self.page = if action == "Next page" {
                     self.page + 1
                 } else {
@@ -2558,6 +2620,11 @@ struct Loading {
     shown: String,
     /// The detail read asked for and not yet shown.
     detail: Option<u64>,
+    /// The detail to show comes with the list read on its way (a
+    /// conversation's row was picked, whose messages it lists).
+    detail_awaits_list: bool,
+    /// The search box was edited and the new search not asked for yet.
+    edited: bool,
     /// A read was answered while a dialog was open, and not shown.
     list_dropped: bool,
     detail_dropped: bool,
@@ -2565,6 +2632,8 @@ struct Loading {
 impl Loading {
     fn list_asked(&mut self, token: u64, view: String) {
         self.list = Some((token, view));
+        // The query the read asks for is the one in the search box.
+        self.edited = false;
     }
     /// The list read `token` arrived; true when the view waited on it (an
     /// older one is superseded by a newer read).
@@ -2580,8 +2649,22 @@ impl Loading {
             }
         }
     }
+    /// No detail is on its way: what the pane shows is all there is.
+    fn detail_settled(&mut self) {
+        self.detail = None;
+        self.detail_awaits_list = false;
+        self.detail_dropped = false;
+    }
+    /// The item shown is no longer the one picked; its detail is asked for
+    /// once the list on its way arrives.
+    fn detail_after_list(&mut self) {
+        self.detail = None;
+        self.detail_awaits_list = true;
+        self.detail_dropped = false;
+    }
     fn detail_asked(&mut self, token: u64) {
         self.detail = Some(token);
+        self.detail_awaits_list = false;
         self.detail_dropped = false;
     }
     fn detail_done(&mut self, token: u64) -> bool {
@@ -2602,15 +2685,18 @@ impl Loading {
     /// The rows shown are another view's than the one asked for (a new
     /// search, scope, folder or page is on its way).
     fn rows_stale(&self) -> bool {
-        self.list.as_ref().is_some_and(|(_, view)| *view != self.shown)
+        self.edited || self.list.as_ref().is_some_and(|(_, view)| *view != self.shown)
     }
     /// Why `action` has to wait, if it does.
     fn wait(&self, action: &str) -> Option<&'static str> {
         let row = ROW_ACTIONS.contains(&action);
         let detail = DETAIL_ACTIONS.contains(&action);
-        if (row || detail) && self.rows_stale() {
+        // A page starts after the last row of the one before: paging waits
+        // for that row, so two quick clicks never pass a page unread.
+        let page = matches!(action, "Next page" | "Previous page");
+        if (row || detail) && self.rows_stale() || page && (self.edited || self.list.is_some()) {
             Some("Wait for the list to finish loading.")
-        } else if detail && self.detail.is_some() {
+        } else if detail && (self.detail.is_some() || self.detail_awaits_list) {
             Some("Wait for the item to finish loading.")
         } else {
             None
@@ -3059,5 +3145,222 @@ mod account_settings_tests {
         assert_eq!(shown["a"], 2);
         assert!(newest_auto_replies(&mut shown, "a", &answer(2, false)), "a later read at the same version");
         assert!(newest_auto_replies(&mut shown, "b", &answer(0, false)), "accounts are separate");
+    }
+}
+/// The workspace driven as the app drives it, through a real window
+/// (headless) and a real store: reads are taken from the reader and
+/// answered as its threads answer them, in the order a test picks.
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+    use crate::reader::{Lane, Reader};
+    use crate::store::Store;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::Model;
+
+    struct Headless;
+    impl slint::platform::Platform for Headless {
+        fn create_window_adapter(&self) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer))
+        }
+    }
+
+    struct View {
+        _tmp: tempfile::TempDir,
+        store: Store,
+        ui: Desktop,
+        w: Workspace,
+    }
+    impl View {
+        fn new(conversations: bool, mail: &[(&str, Value)]) -> Self {
+            // Each test thread has its own platform.
+            let _ = slint::platform::set_platform(Box::new(Headless));
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Store::open(tmp.path()).unwrap();
+            for (id, m) in mail {
+                store.ingest("a", id, m.clone(), &[]).unwrap();
+            }
+            let folders: Vec<Value> =
+                ["inbox", "trash", "archive"].iter().map(|r| json!({"id":title(r),"name":title(r),"role":r})).collect();
+            store.save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","folders":folders})).unwrap();
+            let account = store.accounts().unwrap().remove(0);
+            let ui = Desktop::new().unwrap();
+            let mut w = Workspace::new(Reader::manual(), vec![account]).unwrap();
+            w.conversations = conversations;
+            w.refresh(&ui).unwrap();
+            let mut v = Self { _tmp: tmp, store, ui, w };
+            v.run(Lane::List);
+            v.run(Lane::Detail);
+            v
+        }
+        /// Answers the newest read of `lane`; false when none waits.
+        fn run(&mut self, lane: Lane) -> bool {
+            let Some((generation, q)) = self.w.reader.take(lane) else { return false };
+            let result = crate::reader::read(&self.store, q, || false).map_err(|e| e.to_string());
+            crate::reader::answer(&mut self.w, &self.ui, lane, generation, result);
+            true
+        }
+        fn command(&mut self, action: &str) -> std::result::Result<Option<Value>, String> {
+            self.w.command(action, &self.ui).map_err(|e| e.to_string())
+        }
+        fn rows(&self) -> Vec<String> {
+            self.w.entries.iter().map(|e| e.id.clone()).collect()
+        }
+        fn tools(&self) -> Vec<String> {
+            self.ui.get_tools().iter().map(|t| t.to_string()).collect()
+        }
+    }
+    fn title(role: &str) -> String {
+        let mut c = role.chars();
+        c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+    }
+    fn message(subject: &str, from: &str, at: &str, own: &str, in_reply_to: &str) -> Value {
+        json!({"folder":"Inbox","subject":subject,"isRead":false,"categories":[],
+            "from":{"emailAddress":{"name":from,"address":format!("{}@x.test", from.to_lowercase())}},
+            "body":{"content":format!("{subject} from {from}")},"receivedDateTime":at,
+            "internetMessageId":own,"inReplyTo":in_reply_to,"references":in_reply_to})
+    }
+    const LIST_WAIT: &str = "Wait for the list to finish loading.";
+    const ITEM_WAIT: &str = "Wait for the item to finish loading.";
+
+    #[test]
+    fn replying_after_picking_another_collapsed_conversation_waits_for_its_message() {
+        let mut v = View::new(true, &[
+            ("a1", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a1@x>", "")),
+            ("a2", message("Re: Trip", "Ann", "2026-12-10T09:00:00Z", "<a2@x>", "<a1@x>")),
+            ("b1", message("Budget", "Bo", "2026-12-07T09:00:00Z", "<b1@x>", "")),
+            ("b2", message("Re: Budget", "Bo", "2026-12-08T09:00:00Z", "<b2@x>", "<b1@x>")),
+        ]);
+        assert_eq!(v.w.entries.len(), 2, "two collapsed conversations: {:?}", v.rows());
+        assert_eq!(v.ui.get_sender(), "Ann", "Trip's newest message is shown");
+        // Picking Budget's collapsed row lists its messages under it first.
+        v.w.pick(1, &v.ui).unwrap();
+        // The rows change with the expanded conversation: nothing acts on
+        // the rows or the message shown before.
+        assert_eq!(v.command("Reply"), Err(LIST_WAIT.into()), "never Trip's message");
+        assert_eq!(v.command("Forward"), Err(LIST_WAIT.into()));
+        assert_eq!(v.command("Trash"), Err(LIST_WAIT.into()));
+        assert!(v.tools().is_empty(), "no actions on the message shown before");
+        assert_eq!(v.ui.get_sender(), "", "Trip's message is no longer shown");
+        assert!(!v.run(Lane::Detail), "nothing asked for Trip again");
+        // The list arrives and asks for Budget's message: replies still wait.
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows(), ["a2", "b2", "b2", "b1"]);
+        assert_eq!(v.command("Reply"), Err(ITEM_WAIT.into()));
+        assert_eq!(v.command("Forward"), Err(ITEM_WAIT.into()));
+        assert_eq!(v.command("Trash"), Ok(Some(json!({"op":"conversation","body":{"folder":"Inbox","conversation":v.w.entries[1].conversation,"messages":["b2","b1"],"action":{"type":"move","value":"Trash"}}}))));
+        assert!(v.run(Lane::Detail));
+        v.command("Reply").unwrap();
+        assert_eq!(v.ui.get_form(), "New message");
+        assert_eq!((v.w.form_value(0), v.w.form_value(3)), ("bo@x.test".into(), "Re: Re: Budget".into()));
+        assert_eq!(v.w.draft_base["replySource"], "b2");
+    }
+
+    #[test]
+    fn edited_searches_keep_old_rows_inert_until_their_results_even_across_a_dialog() {
+        let mut v = View::new(false, &[
+            ("q", message("Quarterly report", "Ann", "2026-12-09T09:00:00Z", "<q@x>", "")),
+            ("l", message("Lunch", "Lee", "2026-12-10T09:00:00Z", "<l@x>", "")),
+        ]);
+        assert_eq!(v.rows(), ["l", "q"]);
+        // Typed; the search waits for a pause in typing. The rows shown are
+        // not its results.
+        v.ui.set_search("quarterly".into());
+        v.w.search_edited();
+        for action in ["Trash", "Archive", "Mark read", "Delete", "Reply", "Forward", "Next page"] {
+            assert_eq!(v.command(action), Err(LIST_WAIT.into()), "{action}");
+        }
+        // A wait asks for the search at once.
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows(), ["q"]);
+        // A dialog opens before the pause ends: the search is not lost but
+        // runs when the dialog closes.
+        v.ui.set_search("lunch".into());
+        v.w.search_edited();
+        v.command("New folder").unwrap();
+        assert_eq!(v.ui.get_form(), "New folder");
+        v.w.search_due(&v.ui).unwrap();
+        assert!(!v.run(Lane::List), "no search while the dialog is open");
+        v.w.close_form(&v.ui);
+        assert!(v.run(Lane::List), "asked when the dialog closed");
+        assert_eq!(v.rows(), ["l"]);
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.command("Trash"), Ok(Some(json!({"op":"mail","id":"l","body":{"type":"move","value":"Trash"}}))));
+        // A filter that does not parse: the old rows wait, then are cleared.
+        v.ui.set_search("before:2026-13-45".into());
+        v.w.search_edited();
+        assert_eq!(v.command("Trash"), Err(LIST_WAIT.into()));
+        v.w.search_due(&v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert!(v.rows().is_empty());
+        assert!(!v.ui.get_search_error().is_empty());
+        assert_eq!(v.command("Trash"), Err("Select an item first.".into()));
+    }
+
+    #[test]
+    fn paging_waits_for_each_page_and_back_and_forth_keeps_its_boundaries() {
+        let total = crate::store::PAGE * 2 + 5;
+        let start = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z").unwrap();
+        let mail: Vec<(String, Value)> = (0..total)
+            .map(|i| {
+                let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+                (format!("m{i:03}"), message(&format!("Note {i}"), "Ann", &at, &format!("<{i}@x>"), ""))
+            })
+            .collect();
+        let refs: Vec<(&str, Value)> = mail.iter().map(|(id, m)| (id.as_str(), m.clone())).collect();
+        let mut v = View::new(false, &refs);
+        let first = v.rows();
+        assert_eq!(first.len(), crate::store::PAGE);
+        assert!(v.ui.get_has_next());
+        // Two quick clicks: the second waits for the page the first asked for.
+        v.command("Next page").unwrap();
+        assert!(!v.ui.get_has_next() && !v.ui.get_has_prev(), "the buttons wait for the page");
+        assert_eq!(v.command("Next page"), Err(LIST_WAIT.into()));
+        assert_eq!(v.command("Previous page"), Err(LIST_WAIT.into()));
+        assert_eq!(v.w.page, 1);
+        assert!(v.run(Lane::List));
+        let second = v.rows();
+        assert_eq!(second[0], format!("m{:03}", total - 1 - crate::store::PAGE), "page 2 starts after page 1's last row");
+        // New mail arrives; back on page 1 it shows, and its last row moves.
+        v.store.ingest("a", "new", message("New", "Bo", "2026-12-11T00:00:00Z", "<new@x>", ""), &[]).unwrap();
+        v.command("Previous page").unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows()[0], "new");
+        // Forward again: page 2 is the page it was, neither repeating
+        // page 1's last row nor skipping one.
+        v.command("Next page").unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows(), second);
+        // Another view (a search) starts its pages afresh.
+        v.ui.set_search("note".into());
+        v.w.search(&v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.w.page, 0);
+        assert_eq!(v.rows()[0], first[0]);
+    }
+
+    #[test]
+    fn a_detail_that_fails_leaves_nothing_of_the_item_before_it() {
+        let mut v = View::new(true, &[
+            ("a1", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a1@x>", "")),
+            ("a2", message("Re: Trip", "Ann", "2026-12-10T09:00:00Z", "<a2@x>", "<a1@x>")),
+            ("b", message("Budget", "Bo", "2026-12-08T09:00:00Z", "<b@x>", "")),
+        ]);
+        // Trip's conversation is shown, its messages as cards.
+        assert_eq!(v.ui.get_sender(), "Ann");
+        assert!(!v.ui.get_body().is_empty());
+        assert!(v.ui.get_thread_before().row_count() + v.ui.get_thread_after().row_count() > 0);
+        assert!(!v.tools().is_empty());
+        // Budget is deleted before its detail is read.
+        v.w.pick(1, &v.ui).unwrap();
+        v.store.remove("a", "Mail", "b").unwrap();
+        assert!(v.run(Lane::Detail));
+        assert!(!v.ui.get_status().is_empty(), "the error is shown");
+        assert_eq!((v.ui.get_subject(), v.ui.get_sender(), v.ui.get_info(), v.ui.get_body()), Default::default());
+        assert_eq!(v.ui.get_thread_before().row_count() + v.ui.get_thread_after().row_count(), 0);
+        assert_eq!(v.ui.get_attachments().row_count(), 0);
+        assert!(v.tools().is_empty());
+        assert_eq!(v.command("Reply"), Err("Select an item first.".into()));
+        assert!(v.w.attachment_job(0, None).is_none());
     }
 }

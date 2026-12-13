@@ -921,19 +921,21 @@ fn start() -> Result<()> {
     ui.on_search_now({
         let weak = ui.as_weak();
         move |_| {
+            // The rows shown stop being actionable at once; the search
+            // itself waits for a pause in typing, and for a dialog open
+            // then to close (see `Workspace::search_due`).
+            with_state(|w| w.search_edited());
             let weak = weak.clone();
             search_timer.start(
                 TimerMode::SingleShot,
                 Duration::from_millis(160),
                 move || {
                     if let Some(ui) = weak.upgrade() {
-                        if ui.get_form().is_empty() {
-                            with_state(|w| {
-                                if let Err(e) = w.search(&ui) {
-                                    ui.set_status(e.to_string().into());
-                                }
-                            })
-                        }
+                        with_state(|w| {
+                            if let Err(e) = w.search_due(&ui) {
+                                ui.set_status(e.to_string().into());
+                            }
+                        })
                     }
                 },
             );
