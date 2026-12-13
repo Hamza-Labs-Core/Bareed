@@ -609,6 +609,11 @@ impl Workspace {
     }
     /// A click on an event bar: open the day under the pointer with that event picked.
     pub fn pick_bar(&mut self, id: &str, i: usize, ui: &Desktop) -> Result<()> {
+        // A bar from a month that is no longer shown (a stale click after a
+        // failed read) picks nothing.
+        if !self.month.as_ref().is_some_and(|m| m.days.iter().any(|d| d.events.iter().any(|e| e.id == id))) {
+            return Ok(());
+        }
         self.selected_id = id.to_string();
         self.pick_day(i, ui)
     }
@@ -3505,6 +3510,7 @@ mod view_tests {
         assert_eq!(v.tools(), ["New event"]);
         // A click on where the old event was finds nothing to act on.
         v.w.pick_bar(&bar, 0, &v.ui).unwrap();
+        assert_eq!(v.w.selected_id, "", "a stale bar click picks nothing on its own");
         v.w.pick_event(0, &v.ui).unwrap();
         assert_eq!(v.tools(), ["New event"]);
         assert_eq!(v.command("Edit"), Err("Select an item first.".into()));

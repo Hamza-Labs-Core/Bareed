@@ -194,7 +194,7 @@ pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
         "From" | "To" | "Subject" => {
             let key = choice.to_lowercase();
             ts.retain(|t| !(t.key == key && t.value.is_empty()));
-            let mut text = ts.iter().map(|t| t.raw.as_str()).collect::<Vec<_>>().join(" ");
+            let mut text = joined(&ts);
             if !text.is_empty() {
                 text.push(' ');
             }
@@ -208,7 +208,16 @@ pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
         }
         _ => {}
     }
-    ts.iter().map(|t| t.raw.as_str()).collect::<Vec<_>>().join(" ")
+    joined(&ts)
+}
+
+/// The terms as query text, with a quote left open while typing closed, so a
+/// term the filter row adds after it stays a term of its own.
+fn joined(ts: &[Term]) -> String {
+    ts.iter()
+        .map(|t| if t.raw.matches('"').count() % 2 == 1 { format!("{}\"", t.raw) } else { t.raw.clone() })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -289,6 +298,14 @@ mod tests {
         assert_eq!(shown(q, today).date, "Last 7 days");
         assert_eq!(shown("after:2026-12-06 after:2026-05-01", today).date, "Custom dates");
         assert!(shown("is:unread is:", today).unread, "a key with nothing after it yet is skipped");
+        // A quote still open while typing is closed, so the added term stays
+        // its own term instead of becoming part of the quoted text.
+        let q = apply(r#"subject:"half typed"#, "Unread", today);
+        assert_eq!(q, r#"subject:"half typed" is:unread"#);
+        assert!(shown(&q, today).unread);
+        assert_eq!(parse(&q).unwrap().read, Some(false));
+        assert_eq!(apply(r#"from:"ann"#, "To", today), r#"from:"ann" to:"#);
+        assert_eq!(apply("café MÜLLER", "Flagged", today), "café MÜLLER is:flagged", "other text is kept as typed");
         // Every query the row builds parses.
         for c in ["Unread", "Flagged", "Attachments", "Today", "Last 30 days", "This year"] {
             assert!(parse(&apply("hello", c, today)).is_ok(), "{c}");
