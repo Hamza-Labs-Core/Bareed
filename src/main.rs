@@ -799,7 +799,8 @@ fn new_mail_text(fresh: &[Value], mailbox: &str) -> (String, String) {
 /// canonical path, returning both so callers (such as `update::bind`) receive
 /// the resolved path without touching the filesystem before the window appears.
 fn open_profile(raw_root: &std::path::Path) -> Result<(PathBuf, Arc<store::Store>)> {
-    let resolved = security::checked(raw_root)?;
+    // Reject links before canonicalization expands Windows short names.
+    let resolved = attachments::canonical_path(&security::checked(raw_root)?)?;
     let store = Arc::new(store::Store::open(&resolved)?);
     Ok((resolved, store))
 }
