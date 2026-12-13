@@ -9,6 +9,41 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
 };
 
+#[derive(Debug)]
+struct Refused {
+    bad: bool,
+    response_code: Option<String>,
+    detail: String,
+}
+
+impl Refused {
+    fn new(status: &str, detail: &str) -> Self {
+        let detail = detail.trim();
+        let response_code = detail.starts_with('[').then(|| code(detail, "")).flatten()
+            .and_then(|v| v.split_whitespace().next().map(str::to_ascii_uppercase));
+        Self { bad: status.eq_ignore_ascii_case("BAD"), response_code, detail: detail.to_owned() }
+    }
+
+    fn permission_denied(&self) -> bool {
+        matches!(self.response_code.as_deref(), Some("NOPERM" | "READ-ONLY"))
+    }
+
+    fn vanished(&self) -> bool {
+        matches!(self.response_code.as_deref(), Some("EXPUNGEISSUED" | "NONEXISTENT"))
+    }
+
+    fn keyword_denied(&self) -> bool {
+        self.bad || self.permission_denied()
+            || matches!(self.response_code.as_deref(), Some("CANNOT" | "LIMIT" | "CLIENTBUG"))
+    }
+}
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+impl std::error::Error for Refused {}
+
 /// Largest single server response Bareed accepts (a whole message included).
 const MAX_RESPONSE: usize = 256 * 1024 * 1024;
 
@@ -255,6 +290,7 @@ pub struct Fetched {
     pub internal_date: Option<String>,
 }
 pub struct Mailbox {
+    pub readonly: bool,
     pub validity: u64,
     pub permanent_flags: Vec<String>,
 }
@@ -429,7 +465,7 @@ impl Imap {
                     });
                 }
                 if status.eq_ignore_ascii_case("NO") || status.eq_ignore_ascii_case("BAD") {
-                    return Err(Box::new(Refused(detail.trim().to_owned())));
+                    return Err(Box::new(Refused::new(status, detail)));
                 }
                 return Err(detail.trim().to_owned().into());
             }
@@ -473,9 +509,16 @@ impl Imap {
             }
         }
         Ok(Mailbox {
+            readonly: readonly || r.text.split_whitespace().next().is_some_and(|v| v.eq_ignore_ascii_case("[READ-ONLY]")),
             validity: validity.ok_or("The mail server did not report UIDVALIDITY.")?,
             permanent_flags: permanent,
         })
+    }
+    fn select_for_keywords(&mut self, name: &str) -> Result<Mailbox> {
+        match self.select(name, false) {
+            Err(e) if e.downcast_ref::<Refused>().is_some_and(Refused::permission_denied) => self.select(name, true),
+            result => result,
+        }
     }
     pub fn search_all(&mut self) -> Result<Vec<u32>> {
         self.search(&[Arg::Raw("UID SEARCH ALL")])
@@ -583,11 +626,6 @@ impl Imap {
         }
         Ok(None)
     }
-    pub fn copy(&mut self, uid: u32, target: &str) -> Result<()> {
-        let encoded = utf7_encode(target);
-        self.command(&[Arg::Raw(&format!("UID COPY {uid}")), Arg::Str(encoded.as_bytes())])?;
-        Ok(())
-    }
     pub fn create(&mut self, name: &str) -> Result<()> {
         let encoded = utf7_encode(name);
         self.command(&[Arg::Raw("CREATE"), Arg::Str(encoded.as_bytes())])?;
@@ -693,6 +731,20 @@ fn received(f: &Fetched) -> DateTime<chrono::FixedOffset> {
         .and_then(|d| DateTime::parse_from_str(d.trim(), "%d-%b-%Y %H:%M:%S %z").ok())
         .unwrap_or_else(|| chrono::Utc::now().fixed_offset())
 }
+fn keyword_cursor(folder: &str, meta: &Mailbox, refused: bool) -> Value {
+    let allowed = !refused && !meta.readonly && allows_arbitrary_keywords(&meta.permanent_flags);
+    json!({"cursor":folder,"value":{"validity":meta.validity,"keywords":allowed,"storeRefused":refused,
+        "checkedAt":chrono::Utc::now().timestamp()}})
+}
+
+/// True only when the mailbox explicitly advertises `PERMANENTFLAGS (\*)`,
+/// meaning arbitrary custom keywords can be persisted. Empty/omitted
+/// `PERMANENTFLAGS` or servers listing only specific keywords stay local-only
+/// so sync never overwrites local categories.
+fn allows_arbitrary_keywords(permanent_flags: &[String]) -> bool {
+    permanent_flags.iter().any(|f| f == "\\*")
+}
+
 /// Streams every folder to the desktop process, asking which bodies it lacks.
 pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursors: &Value) -> Result<()> {
     let proton = config["provider"] == "proton";
@@ -742,7 +794,28 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
     });
     for folder in mail_folders {
         let fid = val(folder, "/id");
-        let validity = c.select(&fid, true)?.validity;
+        // EXAMINE preserves Recent but cannot establish write access.
+        // ACLs and PERMANENTFLAGS can change without a new UIDVALIDITY.
+        let mut meta = c.select(&fid, true)?;
+        let previous = &cursors[&fid];
+        let now = chrono::Utc::now().timestamp();
+        let cached = previous["keywords"].as_bool()
+            .filter(|_| previous["validity"].as_u64() == Some(meta.validity))
+            .filter(|_| previous["checkedAt"].as_i64().is_some_and(|at| (0..86400).contains(&now.saturating_sub(at))));
+        let keywords = if proton {
+            false
+        } else if let Some(known) = cached {
+            known
+        } else {
+            meta = c.select_for_keywords(&fid)?;
+            // A refreshed ACL cannot disprove a failed STORE for this mailbox.
+            let refused = previous["validity"] == meta.validity && previous["storeRefused"] == true;
+            let cursor = keyword_cursor(&fid, &meta, refused);
+            io.emit(&cursor)?;
+            cursor["value"]["keywords"] == true
+        };
+        let validity = meta.validity;
+        let no_keywords = !keywords;
         let ids = c.search_all()?;
         io.emit(&json!({"begin":fid}))?;
         for chunk in ids.chunks(64) {
@@ -755,6 +828,8 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                     head["folder"] = json!(fid);
                     if proton {
                         head.as_object_mut().unwrap().remove("categories");
+                    } else if no_keywords {
+                        head["localCategories"] = json!(true);
                     }
                     head
                 })
@@ -773,8 +848,14 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                 let Some(raw) = &row.body else { continue };
                 let mut msg = mime::read(raw, received(&row));
                 let state = mime::flags(row.flags.as_deref().unwrap_or_default());
-                for k in ["isRead", "flagged", "categories"] {
+                for k in ["isRead", "flagged"] {
                     msg[k] = state[k].clone();
+                }
+                if !proton {
+                    if no_keywords {
+                        msg["localCategories"] = json!(true);
+                    }
+                    msg["categories"] = state["categories"].clone();
                 }
                 msg["folder"] = json!(fid);
                 msg["remote"] = json!(remote_key(&fid, validity, uid as u64));
@@ -790,15 +871,6 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
     }
     Ok(())
 }
-#[derive(Debug)]
-struct Refused(String);
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for Refused {}
-
 /// A moved message has a new folder and UID. Look for its Message-ID
 /// without issuing any STORE or MOVE against the new copy.
 fn locate(config: &Value, c: &mut Imap, action: &Value) -> Result<Value> {
@@ -824,7 +896,9 @@ fn locate(config: &Value, c: &mut Imap, action: &Value) -> Result<Value> {
     }
     Ok(json!({"gone":true}))
 }
-pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Result<Value> {
+/// Replays one queued local change on the server; returns the message's
+/// remote key afterwards (a move gives it a new one).
+pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emit: impl FnMut(&Value) -> Result<()>) -> Result<Value> {
     let r: Value = serde_json::from_str(remote).map_err(|_| "Invalid remote message key.")?;
     let (folder, validity, uid) = (
         r[0].as_str().ok_or("Invalid remote message key.")?.to_owned(),
@@ -836,36 +910,47 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
     if kind == "classify" {
         return Ok(json!({"remote":remote}));
     }
-    let label = kind == "categorize" && config["provider"] == "proton";
-    // Look the label up first: the UID check below must be the last thing
-    // before the change, with no other SELECT in between.
-    if label && !folders(config, c)?.iter().any(|f| f["role"] == "label" && f["id"] == json!(value)) {
-        return Err("Choose a label exposed by Proton Mail Bridge.".into());
+    // Proton Mail Bridge has no arbitrary IMAP keyword support and cannot
+    // remove labels over IMAP: keep colour categories local-only and ack locally.
+    if config["provider"] == "proton" && matches!(kind.as_str(), "categorize" | "uncategorize") {
+        return Ok(json!({"remote":remote}));
     }
     let timed = action["source"].is_string();
     if timed && action["source"] != folder {
         return locate(config, c, action);
     }
-    let meta = match c.select(&folder, false) {
-        Err(e) if timed && e.is::<Refused>() => {
-            if c.list()?.iter().any(|(_, _, name)| name == &folder) {
-                return Err(e);
+    let meta = if matches!(kind.as_str(), "categorize" | "uncategorize") {
+        c.select_for_keywords(&folder)?
+    } else {
+        match c.select(&folder, false) {
+            Err(e) if timed && e.is::<Refused>() => {
+                if c.list()?.iter().any(|(_, _, name)| name == &folder) {
+                    return Err(e);
+                }
+                return locate(config, c, action);
             }
-            return locate(config, c, action);
+            other => other?,
         }
-        other => other?,
     };
-    if meta.validity != validity || !c.fetch(&[uid], "(UID)")?.contains_key(&uid) {
+    if config["provider"] == "imap" && (meta.readonly || !allows_arbitrary_keywords(&meta.permanent_flags)) {
+        // A SELECT alone can downgrade access, never prove that STORE works.
+        emit(&keyword_cursor(&folder, &meta, false))?;
+    }
+    let fetched = if meta.validity != validity {
+        BTreeMap::new()
+    } else {
+        c.fetch(&[uid], "(UID FLAGS)")?
+    };
+    let Some(current) = fetched.get(&uid) else {
         if timed {
             return locate(config, c, action);
         }
+        if matches!(kind.as_str(), "categorize" | "uncategorize") {
+            return Ok(json!({"remote":remote}));
+        }
         return Err("The source UID changed or disappeared. Check the server copy.".into());
-    }
-    if label {
-        // Copy into the virtual label mailbox while keeping the physical source.
-        c.copy(uid, &value)?;
-        return Ok(json!({"remote":remote}));
-    }
+    };
+    let existing_flags = current.flags.clone().unwrap_or_default();
     if kind == "move" {
         if !c.has("MOVE") || !c.has("UIDPLUS") {
             return Err("This server lacks MOVE or UIDPLUS. Move the message in webmail.".into());
@@ -875,21 +960,67 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
         };
         return Ok(json!({"remote":remote_key(&value, v, new)}));
     }
-    let mark = match kind.as_str() {
-        "categorize" => {
-            let mark = mime::category_flag(&value);
-            let allowed: HashSet<String> = meta.permanent_flags.iter().map(|f| f.to_lowercase()).collect();
-            if !allowed.contains("\\*") && !allowed.contains(&mark.to_lowercase()) {
-                return Err("This server does not accept custom IMAP flags.".into());
-            }
-            mark
+    if matches!(kind.as_str(), "categorize" | "uncategorize") {
+        if meta.readonly || !allows_arbitrary_keywords(&meta.permanent_flags) {
+            // Server does not advertise PERMANENTFLAGS \*: keep category locally only.
+            return Ok(json!({"remote":remote}));
         }
-        "mark read" | "mark unread" => "\\Seen".into(),
-        "flag" | "unflag" => "\\Flagged".into(),
+        let mut store_keyword = |add: bool, flag: &str| -> Result<bool> {
+            // A vanished UID says nothing about the folder. Missing FLAGS on
+            // a returned UID is inconclusive and must stay queued for retry.
+            let result = c.store(uid, add, flag).and_then(|marks| match marks {
+                Some(flags) => Ok(Some(flags)),
+                None => match c.fetch(&[uid], "(FLAGS)")?.remove(&uid) {
+                    None => Ok(None),
+                    Some(f) => f.flags.map(Some).ok_or_else(|| "The server did not confirm FLAGS.".into()),
+                },
+            });
+            let retained = match result {
+                Ok(Some(flags)) => flags.iter().any(|f| f.eq_ignore_ascii_case(flag)) == add,
+                Ok(None) => return Ok(false),
+                Err(e) if e.downcast_ref::<Refused>().is_some_and(Refused::vanished) => return Ok(false),
+                Err(e) if e.downcast_ref::<Refused>().is_some_and(Refused::keyword_denied) => false,
+                Err(e) => return Err(e),
+            };
+            emit(&keyword_cursor(&folder, &meta, !retained))?;
+            Ok(retained)
+        };
+        if kind == "uncategorize" {
+            let expected = mime::category_flag_checked(&value);
+            // Remove every matching stored keyword using the exact spelling the server holds.
+            let stored_matches: Vec<String> = existing_flags
+                .iter()
+                .filter(|f| {
+                    mime::decode_category_flag(f)
+                        .is_some_and(|decoded| crate::categories::same_name(&decoded, &value))
+                        || expected.as_deref().is_some_and(|m| f.eq_ignore_ascii_case(m))
+                })
+                .cloned()
+                .collect();
+            for exact in stored_matches {
+                if !store_keyword(false, &exact)? {
+                    break;
+                }
+            }
+            return Ok(json!({"remote":remote}));
+        }
+        let Some(mark) = mime::category_flag_checked(&value) else {
+            // Encoded keyword exceeds server-safe length limit: keep locally only.
+            return Ok(json!({"remote":remote}));
+        };
+        if existing_flags.iter().any(|f| f.eq_ignore_ascii_case(&mark)) {
+            return Ok(json!({"remote":remote}));
+        }
+        store_keyword(true, &mark)?;
+        return Ok(json!({"remote":remote}));
+    }
+    let mark = match kind.as_str() {
+        "mark read" | "mark unread" => "\\Seen",
+        "flag" | "unflag" => "\\Flagged",
         _ => return Err("Unknown change.".into()),
     };
     let add = !matches!(kind.as_str(), "mark unread" | "unflag");
-    let marks = match c.store(uid, add, &mark)? {
+    let marks = match c.store(uid, add, mark)? {
         Some(m) => Some(m),
         None => c.fetch(&[uid], "(FLAGS)")?.remove(&uid).and_then(|f| f.flags),
     };
@@ -897,7 +1028,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
     let Some(marks) = marks else {
         return Err("The server did not confirm the change. Check the server copy.".into());
     };
-    let has = marks.iter().any(|f| f.eq_ignore_ascii_case(&mark));
+    let has = marks.iter().any(|f| f.eq_ignore_ascii_case(mark));
     if has != add {
         return Err("The server did not retain the requested flag.".into());
     }

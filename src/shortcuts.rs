@@ -183,7 +183,7 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         (if mac { k("Ctrl+K") } else { "F5 or F9".into() }, "Sync now"),
         (if mac { "?".into() } else { "F1 or ?".into() }, "This list"),
     ];
-    rows.push(("Search terms".into(), "from: to: subject: has:attachment is:unread is:read is:flagged before:YYYY-MM-DD after:YYYY-MM-DD \"exact words\""));
+    rows.push(("Search terms".into(), "from: to: subject: category: has:attachment is:unread is:read is:flagged before:YYYY-MM-DD after:YYYY-MM-DD \"exact words\""));
     rows
 }
 

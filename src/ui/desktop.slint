@@ -1,6 +1,9 @@
 import { LineEdit, TextEdit, ScrollView, ComboBox, Palette } from "std-widgets.slint";
 
-export struct Row { title: string, subtitle: string, meta: string, unread: bool, preview:string, count: int, child: bool, expanded: bool }
+export struct CategoryChip { name: string, swatch: color, has-color: bool }
+export struct CategoryOption { id: string, name: string, color-code: string, swatch: color, has-color: bool, checked: bool }
+export struct ColorPreset { code: string, label: string, swatch: color }
+export struct Row { title: string, subtitle: string, meta: string, unread: bool, preview:string, count: int, child: bool, expanded: bool, chips: [CategoryChip] }
 // One message of the conversation in the reading pane, other than the one shown in full.
 export struct ThreadItem { sender: string, info: string, preview: string, text: string, open: bool, unread: bool }
 export struct Nav { name: string, icon-index: int }
@@ -158,6 +161,32 @@ export component Desktop inherits Window {
     in property <string> auto-reply-note;
     // "Signature" or "Automatic replies" for the account at an index (Settings page).
     callback account-setting(string, int);
+    // Outlook-style colour categories: chips, quick-assign popover and manage dialog.
+    in property <[CategoryChip]> reading-chips;
+    in property <[CategoryChip]> cal-chips;
+    in property <[ColorPreset]> color-presets;
+    in-out property <bool> cat-menu-open;
+    in property <[CategoryOption]> cat-options;
+    in-out property <bool> cat-manage-open;
+    in property <string> cat-manage-account;
+    in property <[CategoryOption]> cat-manage-list;
+    in-out property <string> cat-edit-id;
+    in-out property <string> cat-edit-name;
+    in-out property <string> cat-edit-color: "preset0";
+    in property <string> cat-edit-color-label: "Red";
+    in-out property <string> cat-delete-id;
+    in-out property <string> cat-delete-name;
+    in property <string> cat-delete-note;
+    callback toggle-category(string, bool);
+    callback open-category-dialog(bool);
+    callback close-category-dialog();
+    callback pick-category-color(string);
+    callback start-edit-category(string);
+    callback cancel-edit-category();
+    callback save-category();
+    callback start-delete-category(string);
+    callback cancel-delete-category();
+    callback delete-category(string);
     // Keyboard shortcuts like Outlook's: every key press the window does not
     // use asks Rust which command it runs (shortcuts.rs), with whether the
     // search box is being typed in. "" means none; the rest are done.
@@ -178,6 +207,9 @@ export component Desktop inherits Window {
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
+    changed cat-manage-open => { if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
+    changed cat-menu-open => { if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
+    changed help-open => { if (root.help-open) { root.cat-menu-open = false; } }
     changed form => { if (root.form == "") { shortcuts.focus(); } }
     property <[string]> pages: ["Mail","Calendar","People","Tasks","Rules","Accounts"];
     property <[image]> folder-icons: [@image-url("icons/inbox.svg"), @image-url("icons/starred.svg"), @image-url("icons/sent.svg"), @image-url("icons/drafts.svg"), @image-url("icons/archive.svg"), @image-url("icons/trash.svg")];
@@ -185,6 +217,11 @@ export component Desktop inherits Window {
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
     shortcuts := FocusScope { key-pressed(e) => {
+        if (e.text == Key.Escape && root.cat-menu-open) { root.cat-menu-open = false; return accept; }
+        if (root.cat-manage-open) {
+            if (e.text == Key.Escape) { root.close-category-dialog(); }
+            return accept;
+        }
         root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, search-input.has-focus);
         if (root.key-result == "") { return reject; }
         if (root.key-result == "Search") { search-input.focus(); search-input.select-all(); }
@@ -200,7 +237,7 @@ export component Desktop inherits Window {
                 Label { text: root.sync-state; color: Colors.muted; width: 95px; font-size: 11px; }
                 if root.available!="": Action { text:"Update"; primary:true; trigger=>{ root.cmd("Settings"); } }
                 Rectangle { }
-                search-input := LineEdit { preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
+                search-input := LineEdit { enabled: root.form == "" && !root.cat-manage-open; preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
                     placeholder-text: "Search " + root.heading.to-lowercase(); accessible-label: "Search current view";
                     edited(s) => { root.search-now(s); } }
                 Rectangle { }
@@ -346,9 +383,9 @@ export component Desktop inherits Window {
                             }
                         }
                         VerticalLayout { alignment:start;
-                            for r[i] in root.rows: Rectangle { height:root.mode=="Mail" ? (r.child ? 58px : 76px) : 60px;background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
+                            for r[i] in root.rows: Rectangle { height:root.mode=="Mail" ? ((r.child ? 58px : 76px) + (r.chips.length > 0 ? 22px : 0px)) : 60px;background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
                                 if i==root.picked: Rectangle {width:3px;x:0;background:Colors.accent;}
-                                VerticalLayout {padding-left:r.child ? 32px : 13px;padding-right:10px;padding-top:9px;padding-bottom:9px;
+                                VerticalLayout {padding-left:r.child ? 32px : 13px;padding-right:10px;padding-top:9px;padding-bottom:9px;spacing:2px;
                                     HorizontalLayout {spacing:5px;
                                         if r.count > 1: Text {text:r.expanded ? "▾" : "▸";color:Colors.muted;font-size:11px;vertical-alignment:center;}
                                         if r.unread: Rectangle {width:6px;height:6px;border-radius:3px;background:Colors.accent;}
@@ -360,6 +397,19 @@ export component Desktop inherits Window {
                                     }
                                     if !r.child: Label{text:r.title;color:Colors.body;font-size:12px;}
                                     if root.mode=="Mail": Label{text:r.preview;color:Colors.muted;font-size:11px;}
+                                    if root.mode=="Mail" && r.chips.length > 0: HorizontalLayout { spacing:4px; alignment:start; height:18px;
+                                        for c in r.chips: Rectangle {
+                                            height:18px; border-radius:9px;
+                                            background: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.72 : 0.84) : Colors.chip;
+                                            border-width:1px;
+                                            border-color: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.45 : 0.55) : transparent;
+                                            width: min(96px, row-chip-t.preferred-width + 18px);
+                                            HorizontalLayout { padding-left:5px; padding-right:6px; spacing:4px; alignment:start;
+                                                Rectangle { width:6px; height:6px; y:5px; border-radius:3px; background: c.has-color ? c.swatch : Colors.chip-ink; }
+                                                row-chip-t := Text { text:c.name; color: c.has-color ? Colors.ink : Colors.chip-ink; font-size:10px; font-weight:500; vertical-alignment:center; overflow:elide; }
+                                            }
+                                        }
+                                    }
                                 }
                                 Rectangle{height:1px;y:parent.height - 1px;background:Colors.edge;}
                                 accessible-role:button;accessible-label:r.count > 1 ? r.subtitle + " " + r.title + ", " + r.count + " messages" : r.subtitle + " " + r.title;accessible-action-default=>{root.select-row(i);}
@@ -465,10 +515,25 @@ export component Desktop inherits Window {
                                     accessible-action-default => { root.pick-event(i); }
                                     eh := TouchArea { mouse-cursor:pointer; clicked => { root.pick-event(i); } double-clicked => { root.pick-event(i); root.cmd("Edit"); } }
                                 }
-                                // The picked event: organizer, responses, reminder, and RSVP for invitations.
-                                if root.cal-detail != "": Rectangle { border-radius:6px; background:Colors.paper; border-width:1px; border-color:Colors.edge;
+                                // The picked event: organizer, responses, reminder, categories, and RSVP for invitations.
+                                if root.cal-detail != "" || root.cal-chips.length > 0 || root.agenda-picked >= 0: Rectangle { border-radius:6px; background:Colors.paper; border-width:1px; border-color:Colors.edge;
                                     VerticalLayout { padding:10px; spacing:8px;
-                                        Text { text:root.cal-detail; color:Colors.body; font-size:12px; wrap:word-wrap; }
+                                        if root.cal-chips.length > 0: HorizontalLayout { spacing:5px; alignment:start; height:22px;
+                                            for c in root.cal-chips: Rectangle {
+                                                height:22px; border-radius:11px;
+                                                background: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.72 : 0.84) : Colors.chip;
+                                                border-width:1px;
+                                                border-color: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.45 : 0.55) : transparent;
+                                                HorizontalLayout { padding-left:7px; padding-right:7px; spacing:4px; alignment:start;
+                                                    Rectangle { width:7px; height:7px; y:6.5px; border-radius:3.5px; background: c.has-color ? c.swatch : Colors.chip-ink; }
+                                                    Text { text:c.name; color: c.has-color ? Colors.ink : Colors.chip-ink; font-size:11px; font-weight:500; vertical-alignment:center; }
+                                                }
+                                            }
+                                        }
+                                        if root.cal-detail != "": Text { text:root.cal-detail; color:Colors.body; font-size:12px; wrap:word-wrap; }
+                                        if root.agenda-picked >= 0: HorizontalLayout { alignment:start; spacing:6px;
+                                            Action { text:"Categorize"; hint:"Categorize event"; trigger=>{root.cmd("Categorize");} }
+                                        }
                                         if root.cal-invite: HorizontalLayout { alignment:start; spacing:6px;
                                             Action { text:"Accept"; primary:true; trigger=>{root.cmd("Accept");} }
                                             Action { text:"Tentative"; trigger=>{root.cmd("Tentative");} }
@@ -517,6 +582,25 @@ export component Desktop inherits Window {
                                 }
                             }
                             if root.thread-focus < 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;}
+                            if root.reading-chips.length > 0: HorizontalLayout { spacing:6px; alignment:start; height:24px;
+                                for c in root.reading-chips: Rectangle {
+                                    height:24px; border-radius:12px;
+                                    background: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.72 : 0.84) : Colors.chip;
+                                    border-width:1px;
+                                    border-color: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.45 : 0.55) : transparent;
+                                    HorizontalLayout { padding-left:8px; padding-right:5px; spacing:5px; alignment:start;
+                                        Rectangle { width:8px; height:8px; y:7px; border-radius:4px; background: c.has-color ? c.swatch : Colors.chip-ink; }
+                                        Text { text:c.name; color: c.has-color ? Colors.ink : Colors.chip-ink; font-size:11.5px; font-weight:500; vertical-alignment:center; }
+                                        Rectangle { width:16px; height:16px; y:3px; border-radius:8px;
+                                            background: rmx.has-hover ? Colors.hover : transparent;
+                                            Text { text:"×"; color:Colors.muted; font-size:11px; horizontal-alignment:center; vertical-alignment:center; }
+                                            accessible-role:button; accessible-label:"Remove category " + c.name;
+                                            accessible-action-default => { root.toggle-category(c.name, false); }
+                                            rmx := TouchArea { mouse-cursor:pointer; clicked => { root.toggle-category(c.name, false); } }
+                                        }
+                                    }
+                                }
+                            }
                             if root.focus-open && (root.attachments.length > 0 || root.attachment-download || root.attachment-note != ""): VerticalLayout {spacing:6px;
                                 for a[i] in root.attachments: Rectangle {height:44px;border-radius:6px;border-width:1px;border-color:Colors.edge;background:Colors.list;
                                     HorizontalLayout {padding-left:10px;padding-right:6px;spacing:8px;
@@ -609,8 +693,128 @@ export component Desktop inherits Window {
                 }
             }
         }
-        if root.status!="" && root.form=="": Rectangle {height:30px;background:Colors.toolbar;Label{x:16px;width:parent.width - 32px;text:root.status;color:Colors.body;} }
+        if root.status!="" && root.form=="" && !root.cat-manage-open: Rectangle {height:30px;background:Colors.toolbar;Label{x:16px;width:parent.width - 32px;text:root.status;color:Colors.body;} }
     } }
+    if root.cat-menu-open && root.form=="" && !root.cat-manage-open: FocusScope {
+        y:38px; width:parent.width; height:parent.height - 38px;
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.cat-menu-open = false; return accept; }
+            return reject;
+        }
+        TouchArea { clicked => { root.cat-menu-open = false; } }
+        Rectangle {
+            x: min(parent.width - 280px, root.mode == "Calendar" ? parent.width - 280px : 612px);
+            y: 44px;
+            width: 264px;
+            height: min(410px, max(160px, 118px + root.cat-options.length * 32px));
+            background: Colors.paper; border-radius: 8px; border-width: 1px; border-color: Colors.edge;
+            drop-shadow-blur: 14px; drop-shadow-color: #0003;
+            TouchArea {}
+            VerticalLayout { padding: 8px; spacing: 4px;
+                HorizontalLayout { height: 26px; padding-left: 4px; padding-right: 2px;
+                    Label { text: "Categorize"; font-weight: 600; horizontal-stretch: 1; }
+                    Action { text: "×"; hint: "Close categorize menu"; height: 24px; trigger => { root.cat-menu-open = false; } }
+                }
+                ScrollView { vertical-stretch: 1; content-width: self.width;
+                    VerticalLayout { alignment: start; spacing: 2px;
+                        if root.cat-options.length == 0: Text { text: "No categories yet."; color: Colors.muted; font-size: 12px; }
+                        for opt in root.cat-options: Rectangle { height: 30px; border-radius: 6px;
+                            background: ch.has-hover ? Colors.hover : transparent;
+                            HorizontalLayout { padding-left: 6px; padding-right: 6px; spacing: 8px; alignment: start;
+                                Rectangle { y: 8px; width: 14px; height: 14px; border-radius: 3px; border-width: 1.5px;
+                                    border-color: opt.checked ? (opt.has-color ? opt.swatch : Colors.accent) : Colors.muted;
+                                    background: opt.checked ? (opt.has-color ? opt.swatch : Colors.accent) : transparent;
+                                    if opt.checked: Text { text: "✓"; color: white; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                }
+                                Rectangle { y: 10px; width: 10px; height: 10px; border-radius: 5px;
+                                    background: opt.has-color ? opt.swatch : Colors.chip-ink; }
+                                Label { text: opt.name; horizontal-stretch: 1; }
+                            }
+                            accessible-role: checkbox; accessible-checkable: true; accessible-checked: opt.checked; accessible-label: opt.name;
+                            accessible-action-default => { root.toggle-category(opt.name, !opt.checked); }
+                            ch := TouchArea { mouse-cursor: pointer; clicked => { root.toggle-category(opt.name, !opt.checked); } }
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: Colors.edge; }
+                Action { text: "New category…"; height: 30px; trigger => { root.open-category-dialog(true); } }
+                Action { text: "Manage categories…"; height: 30px; trigger => { root.open-category-dialog(false); } }
+            }
+        }
+    }
+    if root.cat-manage-open: FocusScope { y:38px; width:parent.width; height:parent.height - 38px;
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.close-category-dialog(); return accept; }
+            return reject;
+        }
+        Rectangle { background:#0006; TouchArea {} }
+        Rectangle { width:min(540px, parent.width - 60px); height:min(580px, parent.height - 50px);
+            background:Colors.paper; border-radius:8px; border-color:Colors.edge; border-width:1px;
+            VerticalLayout { padding:20px; spacing:10px;
+                VerticalLayout { spacing:2px;
+                    Label { text:"Manage categories"; font-size:20px; font-weight:600; height:30px; }
+                    if root.cat-manage-account != "": Label { text:root.cat-manage-account; font-size:12px; color:Colors.muted; height:18px; }
+                }
+                ScrollView { vertical-stretch:1; content-width:self.width;
+                    VerticalLayout { alignment:start; spacing:4px;
+                        if root.cat-manage-list.length == 0: Text { text:"No categories yet. Create one below."; color:Colors.muted; font-size:12px; }
+                        for c in root.cat-manage-list: Rectangle { height:34px; border-radius:6px;
+                            background: root.cat-edit-id == c.id ? Colors.hover : Colors.list;
+                            border-width:1px; border-color: root.cat-edit-id == c.id ? Colors.accent : Colors.edge;
+                            HorizontalLayout { padding-left:10px; padding-right:6px; spacing:8px;
+                                Rectangle { y:11px; width:12px; height:12px; border-radius:6px; background: c.has-color ? c.swatch : Colors.chip-ink; }
+                                Label { text:c.name; horizontal-stretch:1; font-weight:500; }
+                                Action { text:"Edit"; hint:"Edit " + c.name; height:26px; trigger => { if (!root.busy) { root.start-edit-category(c.id); } } }
+                                Action { text:"Delete"; hint:"Delete " + c.name; height:26px; trigger => { if (!root.busy) { root.start-delete-category(c.id); } } }
+                            }
+                        }
+                    }
+                }
+                if root.cat-delete-id != "": Rectangle { background:Colors.list; border-radius:6px; border-width:1px; border-color:Colors.accent;
+                    VerticalLayout { padding:10px; spacing:6px;
+                        Label { text:"Delete \"" + root.cat-delete-name + "\"?"; font-weight:600; font-size:13px; height:20px; }
+                        Label { text:root.cat-delete-note; color:Colors.body; font-size:12px; wrap:word-wrap; }
+                        HorizontalLayout { alignment:end; spacing:8px;
+                            Action { text:"Cancel"; height:28px; trigger => { if (!root.busy) { root.cancel-delete-category(); } } }
+                            Action { text:"Delete category"; primary:true; height:28px; trigger => { if (!root.busy) { root.delete-category(root.cat-delete-id); } } }
+                        }
+                    }
+                }
+                Rectangle { height:1px; background:Colors.edge; }
+                VerticalLayout { spacing:6px;
+                    Label { text: root.cat-edit-id == "" ? "New category" : "Edit category"; font-weight:600; font-size:14px; height:22px; }
+                    LineEdit { text <=> root.cat-edit-name; placeholder-text:"Category name"; accessible-label:"Category name"; }
+                    Label { text:"Colour: " + root.cat-edit-color-label; font-size:12px; color:Colors.body; height:18px; }
+                    VerticalLayout { spacing:5px;
+                        for r-idx in [0, 1, 2, 3, 4]: HorizontalLayout { spacing:6px; alignment:start;
+                            for c-idx in [0, 1, 2, 3, 4]: sw := Rectangle {
+                                property <int> pidx: r-idx * 5 + c-idx;
+                                property <ColorPreset> p: root.color-presets[self.pidx];
+                                width:26px; height:26px; border-radius:13px;
+                                background: self.p.swatch;
+                                border-width: root.cat-edit-color == self.p.code ? 2.5px : 1px;
+                                border-color: root.cat-edit-color == self.p.code ? Colors.ink : Colors.edge;
+                                if root.cat-edit-color == self.p.code: Text { text:"✓"; color:white; font-size:12px; font-weight:700; horizontal-alignment:center; vertical-alignment:center; }
+                                accessible-role:button; accessible-label:self.p.label;
+                                accessible-action-default => { root.pick-category-color(sw.p.code); }
+                                TouchArea { mouse-cursor:pointer; clicked => { root.pick-category-color(sw.p.code); } }
+                            }
+                        }
+                    }
+                    HorizontalLayout { alignment:start; spacing:8px;
+                        if root.cat-edit-id != "": Action { text:"Cancel edit"; trigger => { if (!root.busy) { root.cancel-edit-category(); } } }
+                        Action { text: root.cat-edit-id == "" ? "Create" : "Save"; primary:true; trigger => { if (!root.busy) { root.save-category(); } } }
+                    }
+                }
+                if root.status != "": Label { text:root.status; color:Colors.muted; wrap:word-wrap; }
+                HorizontalLayout { alignment:end; spacing:8px;
+                    Action { text:"Close"; trigger => { root.close-category-dialog(); } }
+                }
+            }
+        }
+    }
     // A dialog: Escape closes it, Ctrl+Enter sends a new message. Ctrl+Enter
     // is taken before the message body sees it; Escape is left to a field
     // that uses it first.

@@ -369,6 +369,10 @@ pub fn bridge_key(raw: &[u8]) -> String {
     format!("{:x}", digest.finalize())
 }
 
+/// Maximum length (in bytes) of an IMAP keyword Bareed sends to a server.
+/// Match the default Dovecot limit. Longer encoded names stay local-only.
+pub const MAX_IMAP_KEYWORD_LEN: usize = 50;
+
 /// Bareed stores categories on IMAP servers as keywords: "Bareed-" + base32.
 pub fn category_flag(name: &str) -> String {
     format!(
@@ -376,22 +380,36 @@ pub fn category_flag(name: &str) -> String {
         data_encoding::BASE32_NOPAD.encode(name.as_bytes())
     )
 }
+
+/// Encodes a category name as an IMAP keyword, returning `None` if the encoded
+/// keyword exceeds `MAX_IMAP_KEYWORD_LEN` bytes.
+pub fn category_flag_checked(name: &str) -> Option<String> {
+    let flag = category_flag(name);
+    (flag.len() <= MAX_IMAP_KEYWORD_LEN).then_some(flag)
+}
+
+/// Decodes one Bareed IMAP category keyword (`Bareed-<base32>`, case-insensitive)
+/// back into its category name.
+pub fn decode_category_flag(flag: &str) -> Option<String> {
+    let prefix = flag.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("bareed-") {
+        return None;
+    }
+    let upper = flag[7..].to_ascii_uppercase();
+    let bytes = data_encoding::BASE32_NOPAD.decode(upper.as_bytes()).ok()?;
+    let name = String::from_utf8(bytes).ok()?;
+    let trimmed = name.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// Read, flagged and category state from an IMAP flag list.
 pub fn flags(marks: &[String]) -> Value {
     let lower: Vec<String> = marks.iter().map(|m| m.to_lowercase()).collect();
     let mut sorted = lower.clone();
     sorted.sort();
-    let categories: Vec<String> = sorted
-        .iter()
-        .filter_map(|m| m.strip_prefix("bareed-"))
-        .filter_map(|enc| {
-            let upper = enc.to_uppercase();
-            data_encoding::BASE32_NOPAD
-                .decode(upper.as_bytes())
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-        })
-        .collect();
+    let categories: Vec<String> = crate::categories::dedupe_names(
+        sorted.iter().filter_map(|m| decode_category_flag(m)),
+    );
     json!({"isRead":lower.iter().any(|m| m == "\\seen"),"flagged":lower.iter().any(|m| m == "\\flagged"),
            "categories":categories})
 }

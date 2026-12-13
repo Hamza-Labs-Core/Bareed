@@ -26,7 +26,7 @@ const CALENDAR_FIELDS: &str = "id,name,color,hexColor,isDefaultCalendar,canEdit"
 pub const NO_DEFAULT_CALENDAR: &str =
     "Microsoft didn't say which calendar is your default, so the event wasn't created. Try again in a moment.";
 const EVENT_FIELDS: &str = "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees,\
-responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn";
+responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn,categories";
 /// Maximum sub-requests in one Microsoft Graph JSON `$batch` call.
 pub const BATCH_LIMIT: usize = 20;
 /// Maximum retries on HTTP 429 / 503 throttling responses.
@@ -434,13 +434,22 @@ impl Graph {
             }
             "categorize" => {
                 let current = self.req("GET", &path, &[("$select", "categories")], None)?;
-                let mut cats: Vec<Value> = current["categories"]
-                    .as_array()
-                    .cloned()
-                    .ok_or("Microsoft didn't return the message's categories. Try again.")?;
-                if !cats.contains(&json!(value)) {
-                    cats.push(json!(value));
+                if !current["categories"].is_array() {
+                    return Err("Microsoft didn't return the message's categories. Try again.".into());
                 }
+                let mut cats = crate::categories::names_of(&current);
+                if !cats.iter().any(|s| crate::categories::same_name(s, &value)) {
+                    cats.push(value);
+                }
+                json!({"categories":cats})
+            }
+            "uncategorize" => {
+                let current = self.req("GET", &path, &[("$select", "categories")], None)?;
+                if !current["categories"].is_array() {
+                    return Err("Microsoft didn't return the message's categories. Try again.".into());
+                }
+                let mut cats = crate::categories::names_of(&current);
+                cats.retain(|s| !crate::categories::same_name(s, &value));
                 json!({"categories":cats})
             }
             "flag" => json!({"flag":{"flagStatus":"flagged"}}),
@@ -1250,6 +1259,57 @@ impl Graph {
         match crate::autoreply::from_graph(&answer) {
             Ok(setting) => Ok(setting),
             Err(_) => self.auto_replies(),
+        }
+    }
+    /// Lists the mailbox's Outlook master categories: GET /me/outlook/masterCategories.
+    pub fn master_categories(&self) -> Result<Vec<Value>> {
+        let mut out = vec![];
+        self.pages("/me/outlook/masterCategories", &[], |c| {
+            out.push(c);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+    // Only failures that could hide a committed mutation are uncertain.
+    fn category_write(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        let response = match self.call(method, path, &[], body)? {
+            Ok(r) => r,
+            Err(e) if net::never_sent(&e) => return Err(e.into()),
+            Err(e) => return Err(Box::new(Uncertain(e.to_string()))),
+        };
+        let status = response.status().as_u16();
+        if (400..500).contains(&status) && !matches!(status, 408 | 429) {
+            return Err(Box::new(Status(status, String::new())));
+        }
+        Self::read(response).map_err(|e| Box::new(Uncertain(e.to_string())) as _)
+    }
+
+    /// Creates one category in the Outlook master list: POST /me/outlook/masterCategories.
+    pub fn create_category(&self, name: &str, color: &str) -> Result<Value> {
+        let name = crate::categories::clean_name(name)?;
+        let color = crate::categories::normalize_color(color)?;
+        self.category_write(
+            "POST",
+            "/me/outlook/masterCategories",
+            Some(&json!({"displayName":name,"color":color})),
+        )
+    }
+    /// Recolours an Outlook master category: PATCH /me/outlook/masterCategories/{id}.
+    pub fn recolor_category(&self, id: &str, color: &str) -> Result<Value> {
+        let color = crate::categories::normalize_color(color)?;
+        self.req(
+            "PATCH",
+            &format!("/me/outlook/masterCategories/{}", quote(id)),
+            &[],
+            Some(&json!({"color":color})),
+        )
+    }
+    /// Deletes an Outlook master category: DELETE /me/outlook/masterCategories/{id}.
+    pub fn delete_category(&self, id: &str) -> Result<()> {
+        match self.category_write("DELETE", &format!("/me/outlook/masterCategories/{}", quote(id)), None) {
+            Ok(_) => Ok(()),
+            Err(e) if status_of(e.as_ref()) == Some(404) => Ok(()),
+            Err(e) => Err(e),
         }
     }
 }

@@ -1,13 +1,93 @@
 use crate::{
     calendar::{self, Month},
+    categories::{self, Category},
     store::{val, Account, Cursor, Entry, PAGE},
-    Agenda, Attachment, CalBar, CalDay, CalSource, Desktop, Field, Nav, Result, Row, ThreadItem,
+    Agenda, Attachment, CalBar, CalDay, CalSource, CategoryChip, CategoryOption, ColorPreset,
+    Desktop, Field, Nav, Result, Row, ThreadItem,
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use serde_json::{json, Value};
 use slint::{ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 
+pub fn color_presets() -> ModelRc<ColorPreset> {
+    model(
+        categories::PRESETS
+            .iter()
+            .map(|p| ColorPreset {
+                code: p.code.into(),
+                label: p.label.into(),
+                swatch: slint::Color::from_rgb_u8(p.rgb.0, p.rgb.1, p.rgb.2),
+            })
+            .collect(),
+    )
+}
+fn swatch_color(code: &str) -> (slint::Color, bool) {
+    match categories::rgb(code) {
+        Some((r, g, b)) => (slint::Color::from_rgb_u8(r, g, b), true),
+        None => (slint::Color::default(), false),
+    }
+}
+fn chip_for(name: &str, master: &[Category]) -> CategoryChip {
+    let (swatch, has_color) = categories::find_by_name(master, name)
+        .map(|c| swatch_color(&c.color))
+        .unwrap_or_default();
+    CategoryChip {
+        name: name.into(),
+        swatch,
+        has_color,
+    }
+}
+fn row_chips(names: &[String], master: &[Category]) -> ModelRc<CategoryChip> {
+    const MAX_ROW_CHIPS: usize = 3;
+    let mut chips: Vec<CategoryChip> = names
+        .iter()
+        .take(MAX_ROW_CHIPS)
+        .map(|n| chip_for(n, master))
+        .collect();
+    if names.len() > MAX_ROW_CHIPS {
+        chips.push(CategoryChip {
+            name: format!("+{}", names.len() - MAX_ROW_CHIPS).into(),
+            swatch: slint::Color::default(),
+            has_color: false,
+        });
+    }
+    model(chips)
+}
+fn detail_chips(names: &[String], master: &[Category]) -> ModelRc<CategoryChip> {
+    model(names.iter().map(|n| chip_for(n, master)).collect())
+}
+fn category_options(assigned: &[String], master: &[Category]) -> Vec<CategoryOption> {
+    let mut out: Vec<CategoryOption> = master
+        .iter()
+        .map(|c| {
+            let (swatch, has_color) = swatch_color(&c.color);
+            CategoryOption {
+                id: c.id.clone().into(),
+                name: c.name.clone().into(),
+                color_code: c.color.clone().into(),
+                swatch,
+                has_color,
+                checked: assigned.iter().any(|a| categories::same_name(a, &c.name)),
+            }
+        })
+        .collect();
+    // Show categories assigned to the item even if they aren't in the master list,
+    // so the user can still uncheck them.
+    for a in assigned {
+        if !master.iter().any(|c| categories::same_name(&c.name, a)) {
+            out.push(CategoryOption {
+                id: String::new().into(),
+                name: a.clone().into(),
+                color_code: "none".into(),
+                swatch: slint::Color::default(),
+                has_color: false,
+                checked: true,
+            });
+        }
+    }
+    out
+}
 pub fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     Rc::new(VecModel::from(items)).into()
 }
@@ -137,6 +217,99 @@ fn choose(label: &str, options: &[&str]) -> Field {
         ..field(label, options[0].into())
     }
 }
+/// Captures an optimistic category toggle so the UI can revert it if the
+/// background worker queue rejects the job or the provider call fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CategoryToggle {
+    pub item_id: String,
+    pub previous: Vec<String>,
+    pub name: String,
+    pub added: bool,
+}
+
+/// Applies one category toggle (`add` or remove) to a category list.
+pub(crate) fn apply_category_toggle(current: &[String], name: &str, add: bool) -> Vec<String> {
+    let mut assigned = categories::dedupe_names(current.iter().cloned());
+    if add {
+        if !assigned.iter().any(|c| categories::same_name(c, name)) {
+            assigned.push(name.to_owned());
+        }
+    } else {
+        assigned.retain(|c| !categories::same_name(c, name));
+    }
+    assigned
+}
+
+#[derive(Default)]
+struct PendingCategories {
+    clicks: Vec<(String, bool, CategoryToggle)>,
+    confirmed: std::collections::HashMap<(String, bool, String), Vec<String>>,
+}
+
+impl PendingCategories {
+    fn track(&mut self, account: String, calendar: bool, toggle: CategoryToggle) {
+        self.confirmed.entry((account.clone(), calendar, toggle.item_id.clone()))
+            .or_insert_with(|| toggle.previous.clone());
+        self.clicks.push((account, calendar, toggle));
+    }
+
+    fn finish(&mut self, account: &str, calendar: bool, toggle: &CategoryToggle, result: Option<&Value>) -> Option<Vec<String>> {
+        let index = self.clicks.iter().position(|(a, cal, t)| a == account && *cal == calendar && t == toggle)?;
+        self.clicks.remove(index);
+        let key = (account.to_owned(), calendar, toggle.item_id.clone());
+        let mut base = self.confirmed.remove(&key)?;
+        if let Some(v) = result {
+            base = if v["categories"].is_array() {
+                categories::names_of(v)
+            } else {
+                apply_category_toggle(&base, &toggle.name, toggle.added)
+            };
+        }
+        if self.clicks.iter().any(|(a, cal, t)| a == account && *cal == calendar && t.item_id == toggle.item_id) {
+            self.confirmed.insert(key, base.clone());
+        }
+        Some(overlay_toggles(base, &self.clicks, account, calendar, &toggle.item_id))
+    }
+}
+
+fn overlay_toggles(mut cats: Vec<String>, pending: &[(String, bool, CategoryToggle)], account: &str, calendar: bool, item: &str) -> Vec<String> {
+    for (a, cal, t) in pending {
+        if a == account && *cal == calendar && t.item_id == item {
+            cats = apply_category_toggle(&cats, &t.name, t.added);
+        }
+    }
+    cats
+}
+
+/// Computes the reverted category list when an optimistic toggle fails.
+/// On immediate queue rejection (`exact_previous == true`), restores the exact
+/// snapshot from before the click. On asynchronous provider failure, undoes
+/// only this failed toggle so any earlier succeeded toggle stays intact.
+pub(crate) fn revert_category_toggle_list(
+    current: &[String],
+    toggle: &CategoryToggle,
+    exact_previous: bool,
+) -> Vec<String> {
+    if exact_previous {
+        return toggle.previous.clone();
+    }
+    if toggle.added {
+        apply_category_toggle(current, &toggle.name, false)
+    } else {
+        let original = toggle
+            .previous
+            .iter()
+            .find(|c| categories::same_name(c, &toggle.name))
+            .map(String::as_str)
+            .unwrap_or(&toggle.name);
+        apply_category_toggle(current, original, true)
+    }
+}
+
+fn missing_category(master: &[Category], id: &str) -> bool {
+    !id.is_empty() && !master.iter().any(|c| c.id == id)
+}
+
 pub struct Workspace {
     pub reader: crate::reader::Reader,
     pub view_version: u64,
@@ -175,6 +348,7 @@ pub struct Workspace {
     /// Message saves and sends dispatched and not yet finished, including
     /// ones whose form was cancelled.
     pub writes_pending: usize,
+    pub category_ops: Vec<String>,
     /// Drafts written by a save or send, with the revision stored. A copy of
     /// one shown from before that write is stale: Edit waits for a fresh one.
     written_drafts: std::collections::HashMap<String, u64>,
@@ -209,6 +383,9 @@ pub struct Workspace {
     auto_reply_versions: std::collections::HashMap<String, u64>,
     /// When the banner next changes on its own (a schedule starting or ending).
     auto_reply_due: std::cell::Cell<Option<chrono::DateTime<chrono::Utc>>>,
+    /// Optimistic category toggle awaiting dispatch, for rollback on rejection/failure.
+    last_category_toggle: Option<CategoryToggle>,
+    pending_toggles: PendingCategories,
     /// The list and detail reads the view waits on: actions on rows or on
     /// the item shown wait for them (see `Loading::wait`).
     loading: Loading,
@@ -283,6 +460,7 @@ impl Workspace {
             compose_bytes: 0,
             attaching: 0,
             writes_pending: 0,
+            category_ops: Vec::new(),
             written_drafts: Default::default(),
             invitation_checks: Default::default(),
             conversations: true,
@@ -299,6 +477,8 @@ impl Workspace {
             settings_account: String::new(),
             auto_reply_versions: Default::default(),
             auto_reply_due: Default::default(),
+            last_category_toggle: None,
+            pending_toggles: PendingCategories::default(),
             loading: Loading::default(),
             cursors: vec![],
             cursor_view: String::new(),
@@ -350,29 +530,12 @@ impl Workspace {
         self.loading.detail_settled();
         self.loading.shown.clear();
         self.entries.clear();
-        self.selected = Value::Null;
-        self.selected_id.clear();
+        self.clear_detail(ui);
         self.expanded.clear();
         self.row_id.clear();
         self.row_child = false;
-        self.clear_thread(ui);
         ui.set_rows(model(vec![]));
         ui.set_picked(-1);
-        ui.set_body("".into());
-        ui.set_rich(false);
-        ui.set_body_blocks(model(vec![]));
-        ui.set_blocked_pictures(false);
-        ui.set_trusted_pictures(false);
-        ui.set_known_sender(false);
-        ui.set_subject("".into());
-        ui.set_sender("".into());
-        ui.set_info("".into());
-        ui.set_attachments(model(vec![]));
-        ui.set_attachment_note("".into());
-        ui.set_attachment_download(false);
-        ui.set_text_previous(false);
-        ui.set_text_next(false);
-        ui.set_tools(strings(&[]));
     }
     /// View: Focused Inbox on or off.
     pub fn toggle_focused(&mut self, on: bool, ui: &Desktop) -> Result<()> {
@@ -411,6 +574,8 @@ impl Workspace {
         self.clear_list_view(ui);
         ui.set_search("".into());
         ui.set_status("".into());
+        ui.set_cat_menu_open(false);
+        ui.set_reading_chips(model(vec![]));
         self.clear_calendar(ui);
         self.refresh(ui)
     }
@@ -423,6 +588,7 @@ impl Workspace {
         ui.set_agenda(model(vec![]));
         ui.set_agenda_picked(-1);
         ui.set_cal_detail("".into());
+        ui.set_cal_chips(model(vec![]));
         ui.set_cal_invite(false);
     }
     fn sidebar(&self) -> Vec<(String, String, String)> {
@@ -586,12 +752,17 @@ impl Workspace {
     }
     /// Installs a fresh account list. Returns true when the shown mailbox changed,
     /// in which case the caller must discard its result and re-read.
-    fn set_accounts(&mut self, accounts: Vec<Account>, ui: &Desktop) -> bool {
+    fn set_accounts(&mut self, accounts: Vec<Account>, local: Vec<Category>, ui: &Desktop) -> bool {
         let aid = self.current().id.clone();
         let had = self.connected();
+        self.local.categories = local;
         self.accounts = accounts;
         self.account = self.accounts.iter().position(|a| a.id == aid).unwrap_or(0);
+        if self.current().id != aid && ui.get_cat_manage_open() {
+            self.close_category_dialog(ui);
+        }
         self.show_auto_replies(ui);
+        self.sync_category_ui(ui);
         ui.set_account_names(model(
             self.accounts
                 .iter()
@@ -623,9 +794,10 @@ impl Workspace {
         account: &str,
         month: Month,
         accounts: Vec<Account>,
+        local: Vec<Category>,
         ui: &Desktop,
     ) -> Result<()> {
-        if self.set_accounts(accounts, ui) {
+        if self.set_accounts(accounts, local, ui) {
             self.clear_calendar(ui);
             return self.refresh(ui);
         }
@@ -712,6 +884,7 @@ impl Workspace {
                 })
                 .collect(),
         ));
+        let prev_id = self.selected_id.clone();
         let picked = events.iter().position(|e| e.id == self.selected_id);
         match picked {
             Some(i) => self.selected = events[i].raw.clone(),
@@ -722,8 +895,18 @@ impl Workspace {
         }
         ui.set_agenda_picked(picked.map_or(-1, |i| i as i32));
         ui.set_cal_detail(picked.map(|_| calendar::details(&self.selected)).unwrap_or_default().into());
+        let cal_cats = self.overlay_pending(picked.map(|i| events[i].categories.clone()).unwrap_or_default());
+        if picked.is_some() {
+            self.selected["categories"] = json!(cal_cats);
+        }
+        ui.set_cal_chips(detail_chips(&cal_cats, &self.current().categories));
         ui.set_cal_invite(picked.is_some() && self.current().provider == "outlook" && calendar::is_invite(&self.selected));
         ui.set_cal_picked(self.selected_id.clone().into());
+        if self.selected_id != prev_id || self.selected_id.is_empty() {
+            ui.set_cat_menu_open(false);
+        } else if ui.get_cat_menu_open() {
+            ui.set_cat_options(model(category_options(&cal_cats, &self.current().categories)));
+        }
         ui.set_tools(strings(if picked.is_some() {
             &["New event", "Edit", "Delete"]
         } else {
@@ -776,10 +959,11 @@ impl Workspace {
         &mut self,
         mut entries: Vec<Entry>,
         accounts: Vec<Account>,
+        local: Vec<Category>,
         unread_counts: (u64, u64),
         ui: &Desktop,
     ) -> Result<()> {
-        if self.set_accounts(accounts, ui) {
+        if self.set_accounts(accounts, local, ui) {
             return self.navigate(&self.section.clone(), ui);
         }
         ui.set_focused_unread(unread_counts.0.min(i32::MAX as u64) as i32);
@@ -813,6 +997,7 @@ impl Workspace {
         if !entries.iter().any(|e| !e.child && e.conversation == self.expanded) {
             self.expanded.clear();
         }
+        let master = self.current().categories.clone();
         ui.set_rows(model(
             entries
                 .iter()
@@ -825,6 +1010,7 @@ impl Workspace {
                     count: e.count.min(i32::MAX as usize) as i32,
                     child: e.child,
                     expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
+                    chips: row_chips(&e.categories, &master),
                 })
                 .collect(),
         ));
@@ -914,12 +1100,12 @@ impl Workspace {
         self.show_detail(i, Value::Null, ui)
     }
     /// A list read answered: shows it if it is the one the view waits on.
-    pub fn present_list(&mut self, token: u64, entries: Vec<Entry>, accounts: Vec<Account>, unread: (u64, u64), ui: &Desktop) -> Result<()> {
+    pub fn present_list(&mut self, token: u64, entries: Vec<Entry>, accounts: Vec<Account>, local: Vec<Category>, unread: (u64, u64), ui: &Desktop) -> Result<()> {
         if !self.loading.list_done(token) {
             return Ok(());
         }
         ui.set_search_error("".into());
-        self.present(entries, accounts, unread, ui)
+        self.present(entries, accounts, local, unread, ui)
     }
     /// The calendar's month arrived (`present_month` drew it).
     pub fn list_arrived(&mut self, token: u64, ui: &Desktop) {
@@ -971,6 +1157,8 @@ impl Workspace {
     /// Empties the reading pane: no item, text, conversation, files or
     /// actions on them.
     fn clear_detail(&mut self, ui: &Desktop) {
+        ui.set_reading_chips(model(vec![]));
+        ui.set_cat_menu_open(false);
         self.selected = Value::Null;
         self.selected_id.clear();
         self.clear_thread(ui);
@@ -1024,6 +1212,7 @@ impl Workspace {
         Ok(())
     }
     pub fn show_detail(&mut self, i: usize, v: Value, ui: &Desktop) -> Result<()> {
+        let prev_id = self.selected_id.clone();
         self.selected = Value::Null;
         self.selected_id.clear();
         ui.set_body_blocks(model(vec![]));
@@ -1036,6 +1225,7 @@ impl Workspace {
         ui.set_attachments(model(vec![]));
         ui.set_attachment_note("".into());
         ui.set_attachment_download(false);
+        ui.set_reading_chips(model(vec![]));
         // Mail shows its conversation again below; anything else shows none.
         ui.set_thread_before(model(vec![]));
         ui.set_thread_after(model(vec![]));
@@ -1162,6 +1352,11 @@ impl Workspace {
                 ui.set_text_previous(styled.is_none() && v["textPart"].as_u64().unwrap_or(0) > 0);
                 ui.set_text_next(styled.is_none() && v["moreText"] == true);
                 self.selected = v;
+                if self.section == "Mail" && self.selected.is_object() {
+                    let cats = self.overlay_pending(categories::names_of(&self.selected));
+                    self.selected["categories"] = json!(cats);
+                    ui.set_reading_chips(detail_chips(&cats, &self.current().categories));
+                }
             }
         } else if self.needs_mailbox() && !self.connected() {
             title = "Connect a mailbox".into();
@@ -1181,6 +1376,12 @@ impl Workspace {
         ui.set_sender(sender.into());
         ui.set_info(info.into());
         ui.set_body(body.into());
+        if self.selected_id != prev_id || self.selected_id.is_empty() {
+            ui.set_cat_menu_open(false);
+        } else if ui.get_cat_menu_open() && self.section == "Mail" {
+            let assigned = categories::names_of(&self.selected);
+            ui.set_cat_options(model(category_options(&assigned, &self.current().categories)));
+        }
         // A message whose HTML StyledText cannot hold still reads as plain text.
         match styled {
             Some(text) => {
@@ -1197,8 +1398,8 @@ impl Workspace {
         let invite = self.section == "Mail" && has && self.current().provider == "outlook" && confirmed_invitation(&self.selected);
         ui.set_tools(strings(match (self.section.as_str(), has) {
             // Fewer mail actions for an invitation, so the answers fit the toolbar.
-            ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Trash", "More"],
-            ("Mail", true) => &["Reply", "Reply all", "Forward", "Archive", "Trash", "More"],
+            ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Categorize", "Trash", "More"],
+            ("Mail", true) => &["Reply", "Reply all", "Forward", "Categorize", "Archive", "Trash", "More"],
             ("Mail", false) => &["Compose", "New folder"],
             ("Accounts", true) => &["Add account", "Signature", "Automatic replies", "Remove account"],
             ("Accounts", false) => &["Add account"],
@@ -1224,6 +1425,7 @@ impl Workspace {
         body: Option<String>,
         actions: &[&str],
     ) {
+        ui.set_cat_menu_open(false);
         self.form_version += 1;
         self.fields = fields;
         // Size the dialog to its content: title, actions, fields and an optional body.
@@ -1335,7 +1537,7 @@ impl Workspace {
                 self.refresh(ui)?;
             }
             "Edit" | "Delete" | "Complete" | "Toggle" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
-            | "More" | "Download attachments" | "Accept" | "Tentative" | "Decline" | "Edit time" | "Send now"
+            | "Categorize" | "More" | "Download attachments" | "Accept" | "Tentative" | "Decline" | "Edit time" | "Send now"
             | "Cancel send" | "Cancel & edit"
             | "Move to Focused" | "Move to Other" | "Always move to Focused" | "Always move to Other"
                 // Actions on the list row need only the row picked, not its
@@ -1343,6 +1545,15 @@ impl Workspace {
                 if id.is_empty() && !(ROW_ACTIONS.contains(&action) && self.picked_row().is_some()) =>
             {
                 return Err("Select an item first.".into());
+            }
+            "Categorize" => {
+                if ui.get_cat_menu_open() {
+                    ui.set_cat_menu_open(false);
+                } else {
+                    let assigned = categories::names_of(&self.selected);
+                    ui.set_cat_options(model(category_options(&assigned, &self.current().categories)));
+                    ui.set_cat_menu_open(true);
+                }
             }
             "Print" => {
                 if self.section == "Calendar" {
@@ -2335,9 +2546,27 @@ impl Workspace {
         ui.set_form_title(format!("Automatic replies for {}", acc.email).into());
         ui.set_status("Write the reply people in your organization get in the box below. Times are in the time zone shown, unless a time names its own zone in brackets.".into());
     }
-    /// A signature or automatic replies setting was saved or read: the
-    /// account list (and the banner) use it at once.
+    /// A signature, automatic replies or master categories setting was saved or
+    /// read: the account list (and any open banner/dialog) use it at once.
     pub fn account_setting_saved(&mut self, account: &str, op: &str, v: &Value, ui: &Desktop) {
+        if matches!(
+            op,
+            "categories-create" | "categories-recolor" | "categories-rename" | "categories-delete" | "categories-sync"
+        ) {
+            if let Ok(cats) = serde_json::from_value::<Vec<Category>>(v["categories"].clone()) {
+                if account == calendar::LOCAL {
+                    self.local.categories = cats;
+                } else if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account) {
+                    acc.categories = cats;
+                }
+                if ui.get_cat_manage_open() && self.current().id == account && op != "categories-sync" {
+                    self.cancel_edit_category(ui);
+                    self.cancel_delete_category(ui);
+                }
+                self.sync_category_ui(ui);
+            }
+            return;
+        }
         let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account) else { return };
         match op {
             "signature" => match serde_json::from_value(v["signature"].clone()) {
@@ -2353,6 +2582,190 @@ impl Workspace {
             _ => return,
         }
         self.show_auto_replies(ui);
+    }
+    /// Sets initial categories for the local calendar profile before any account is connected.
+    pub fn set_local_categories(&mut self, cats: Vec<Category>) {
+        self.local.categories = cats;
+    }
+    /// Synchronizes open category menus, dialogs and visible chips with the current account.
+    pub fn sync_category_ui(&self, ui: &Desktop) {
+        let master = &self.current().categories;
+        if ui.get_cat_manage_open() {
+            ui.set_cat_manage_account(self.current().email.clone().into());
+            ui.set_cat_manage_list(model(category_options(&[], master)));
+            if missing_category(master, &ui.get_cat_edit_id()) {
+                self.cancel_edit_category(ui);
+            }
+            if missing_category(master, &ui.get_cat_delete_id()) {
+                self.cancel_delete_category(ui);
+            }
+        }
+        let assigned = categories::names_of(&self.selected);
+        if ui.get_cat_menu_open() {
+            ui.set_cat_options(model(category_options(&assigned, master)));
+        }
+        if self.section == "Mail" && self.selected.is_object() {
+            ui.set_reading_chips(detail_chips(&assigned, master));
+        } else if self.section == "Calendar" && self.selected.is_object() {
+            ui.set_cal_chips(detail_chips(&assigned, master));
+        }
+    }
+    /// Toggles one category on the selected mail message or calendar event.
+    /// Updates visible chips and menu checkboxes optimistically and returns
+    /// the background job (offline mail queue or calendar update).
+    pub fn toggle_category(&mut self, name: &str, add: bool, ui: &Desktop) -> Result<Option<Value>> {
+        if let Some(reason) = self.loading.wait("Categorize") {
+            return Err(reason.into());
+        }
+        let id = self.selected_id.clone();
+        if id.is_empty() {
+            return Err("Select an item first.".into());
+        }
+        let name = categories::clean_name(name)?;
+        let previous = categories::names_of(&self.selected);
+        let assigned = apply_category_toggle(&previous, &name, add);
+        if let Some(obj) = self.selected.as_object_mut() {
+            obj.insert("categories".into(), json!(assigned));
+        }
+        self.last_category_toggle = Some(CategoryToggle {
+            item_id: id.clone(),
+            previous,
+            name: name.clone(),
+            added: add,
+        });
+        let master = self.current().categories.clone();
+        ui.set_cat_options(model(category_options(&assigned, &master)));
+        if self.section == "Calendar" {
+            ui.set_cal_chips(detail_chips(&assigned, &master));
+            return Ok(Some(json!({
+                "op":"event-categories",
+                "body":{"id":id,"type":if add {"categorize"} else {"uncategorize"},"value":name}
+            })));
+        }
+        ui.set_reading_chips(detail_chips(&assigned, &master));
+        Ok(Some(json!({
+            "op":"mail",
+            "id":id,
+            "body":{"type":if add {"categorize"} else {"uncategorize"},"value":name}
+        })))
+    }
+    pub fn take_last_category_toggle(&mut self) -> Option<CategoryToggle> {
+        self.last_category_toggle.take()
+    }
+    /// Reverts an optimistic category toggle on the currently selected item and
+    /// immediately updates visible chips and popover checkboxes.
+    pub fn revert_category_toggle(&mut self, toggle: &CategoryToggle, exact_previous: bool, ui: &Desktop) {
+        if self.selected_id != toggle.item_id || !self.selected.is_object() {
+            return;
+        }
+        let current = categories::names_of(&self.selected);
+        let reverted = revert_category_toggle_list(&current, toggle, exact_previous);
+        if let Some(obj) = self.selected.as_object_mut() {
+            obj.insert("categories".into(), json!(reverted));
+        }
+        self.sync_category_ui(ui);
+    }
+    pub fn track_category_toggle(&mut self, toggle: CategoryToggle) {
+        self.pending_toggles.track(self.current().id.clone(), self.section == "Calendar", toggle);
+    }
+    fn overlay_pending(&self, cats: Vec<String>) -> Vec<String> {
+        overlay_toggles(cats, &self.pending_toggles.clicks, &self.current().id, self.section == "Calendar", &self.selected_id)
+    }
+    // Called before the form/version check. The user can open an unrelated
+    // editor while the worker is still waiting for Graph.
+    pub fn finish_category_toggle(&mut self, account: &str, calendar: bool, toggle: &CategoryToggle, result: Option<&Value>, ui: &Desktop) {
+        let Some(shown) = self.pending_toggles.finish(account, calendar, toggle, result) else { return };
+        if self.current().id != account || self.selected_id != toggle.item_id
+            || calendar != (self.section == "Calendar") || !self.selected.is_object()
+        {
+            return;
+        }
+        self.selected["categories"] = json!(shown);
+        self.sync_category_ui(ui);
+    }
+    /// Opens the Manage / New Category dialog behind the Categorize menu.
+    pub fn open_category_dialog(&mut self, _new_only: bool, ui: &Desktop) {
+        ui.set_cat_menu_open(false);
+        ui.set_cat_manage_account(self.current().email.clone().into());
+        ui.set_cat_manage_list(model(category_options(&[], &self.current().categories)));
+        self.cancel_edit_category(ui);
+        self.cancel_delete_category(ui);
+        ui.set_status("".into());
+        ui.set_busy(self.category_ops.contains(&self.current().id));
+        ui.set_cat_manage_open(true);
+    }
+    pub fn close_category_dialog(&mut self, ui: &Desktop) {
+        self.cancel_delete_category(ui);
+        ui.set_cat_manage_open(false);
+        ui.set_busy(false);
+        ui.set_status("".into());
+    }
+    pub fn pick_category_color(&self, code: &str, ui: &Desktop) {
+        if let Some(p) = categories::preset(code) {
+            ui.set_cat_edit_color(p.code.into());
+            ui.set_cat_edit_color_label(p.label.into());
+        }
+    }
+    pub fn start_edit_category(&self, id: &str, ui: &Desktop) {
+        let Some(cat) = self.current().categories.iter().find(|c| c.id == id) else {
+            return;
+        };
+        self.cancel_delete_category(ui);
+        ui.set_cat_edit_id(cat.id.clone().into());
+        ui.set_cat_edit_name(cat.name.clone().into());
+        let code = categories::preset(&cat.color).map(|p| p.code).unwrap_or("preset0");
+        self.pick_category_color(code, ui);
+        ui.set_status("".into());
+    }
+    pub fn cancel_edit_category(&self, ui: &Desktop) {
+        ui.set_cat_edit_id("".into());
+        ui.set_cat_edit_name("".into());
+        let next = categories::next_unused_color(&self.current().categories);
+        self.pick_category_color(next, ui);
+    }
+    pub fn start_delete_category(&self, id: &str, ui: &Desktop) {
+        let Some(cat) = self.current().categories.iter().find(|c| c.id == id) else {
+            return;
+        };
+        ui.set_cat_delete_id(cat.id.clone().into());
+        ui.set_cat_delete_name(cat.name.clone().into());
+        ui.set_cat_delete_note(categories::DELETE_NOTE.into());
+        ui.set_status("".into());
+    }
+    pub fn cancel_delete_category(&self, ui: &Desktop) {
+        ui.set_cat_delete_id("".into());
+        ui.set_cat_delete_name("".into());
+        ui.set_cat_delete_note("".into());
+    }
+    pub fn save_category(&self, ui: &Desktop) -> Result<Option<Value>> {
+        let name = categories::clean_name(ui.get_cat_edit_name().as_str())?;
+        let color = categories::normalize_color(ui.get_cat_edit_color().as_str())?;
+        let edit_id = ui.get_cat_edit_id().to_string();
+        let account = self.current().id.clone();
+        if edit_id.is_empty() {
+            Ok(Some(json!({
+                "op":"categories-create",
+                "account":account,
+                "body":{"name":name,"color":color}
+            })))
+        } else {
+            Ok(Some(json!({
+                "op":"categories-rename",
+                "account":account,
+                "body":{"id":edit_id,"name":name,"color":color}
+            })))
+        }
+    }
+    pub fn delete_category(&self, id: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if id.is_empty() {
+            return Ok(None);
+        }
+        self.cancel_delete_category(ui);
+        Ok(Some(json!({
+            "op":"categories-delete",
+            "account":self.current().id,
+            "body":{"id":id}
+        })))
     }
     /// The mail view's banner while the shown mailbox's automatic replies are on.
     fn show_auto_replies(&self, ui: &Desktop) {
@@ -2478,10 +2891,12 @@ impl Workspace {
     /// list draws (desktop.slint).
     fn reveal(&self, i: usize, ui: &Desktop) {
         let mail = self.section == "Mail";
-        let height = |e: &Entry| match (mail, e.child) {
-            (true, true) => 58.0,
-            (true, false) => 76.0,
-            _ => 60.0,
+        let height = |e: &Entry| {
+            if !mail {
+                return 60.0;
+            }
+            let base = if e.child { 58.0 } else { 76.0 };
+            base + if e.categories.is_empty() { 0.0 } else { 22.0 }
         };
         let top: f32 = self.entries.iter().take(i).map(height).sum();
         ui.set_reveal_top(top);
@@ -3104,7 +3519,7 @@ const ROW_ACTIONS: &[&str] = &[
 /// message): they need its detail, not the one shown before it.
 const DETAIL_ACTIONS: &[&str] = &[
     "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
-    "Download attachments", "Download pictures", "Always allow pictures", "Block pictures", "Edit time", "Send now",
+    "Download attachments", "Categorize", "Download pictures", "Always allow pictures", "Block pictures", "Edit time", "Send now",
     "Cancel send", "Cancel & edit",
     "Print",
     "Move to Focused", "Move to Other", "Always move to Focused", "Always move to Other",
@@ -3229,7 +3644,7 @@ mod list_target_tests {
         l.detail_asked(2);
         assert_eq!(l.wait("Delete"), None);
         assert_eq!(l.wait("Trash"), None);
-        for action in ["Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept"] {
+        for action in ["Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Categorize"] {
             assert_eq!(l.wait(action), Some("Wait for the item to finish loading."), "{action}");
         }
         assert_eq!(l.wait("Compose"), None, "new items need nothing shown");
@@ -3268,7 +3683,7 @@ mod list_target_tests {
         assert_eq!(l.wait("Trash"), None);
         // A new search is on its way: the old rows are not its results.
         l.list_asked(3, "Mail inbox from:ann".into());
-        for action in ["Trash", "Archive", "Mark read", "Toggle star", "Move", "Delete", "Reply"] {
+        for action in ["Trash", "Archive", "Mark read", "Toggle star", "Move", "Delete", "Reply", "Categorize"] {
             assert_eq!(l.wait(action), Some("Wait for the list to finish loading."), "{action}");
         }
         // A superseded answer does not end the wait; the newest does.
@@ -3501,10 +3916,17 @@ mod list_target_tests {
                 count: 1,
                 child: false,
                 expanded: false,
+                chips: model(vec![]),
             }]));
             ui.set_picked(0);
             ui.set_subject("Focused mail".into());
             ui.set_body("Body".into());
+            ui.set_reading_chips(model(vec![crate::CategoryChip::default()]));
+            ui.set_cat_menu_open(true);
+            ui.set_body_blocks(model(vec![crate::BodyBlock::default()]));
+            ui.set_blocked_pictures(true);
+            ui.set_trusted_pictures(true);
+            ui.set_known_sender(true);
             ui.set_tools(strings(&["Reply", "Archive", "Trash", "More"]));
         };
 
@@ -3518,6 +3940,11 @@ mod list_target_tests {
         assert_eq!(ui.get_tools().row_count(), 0, "tools cleared on tab switch");
         assert!(w.selected_id.is_empty(), "selected_id cleared on tab switch");
         assert!(ui.get_subject().is_empty(), "reading pane subject cleared on tab switch");
+
+        assert_eq!(ui.get_reading_chips().row_count(), 0);
+        assert!(!ui.get_cat_menu_open());
+        assert_eq!(ui.get_body_blocks().row_count(), 0);
+        assert!(!ui.get_blocked_pictures() && !ui.get_trusted_pictures() && !ui.get_known_sender());
 
         // Toggling Focused Inbox off while in Mail must also clear stale rows, entries, picked, and tools.
         seed_stale(&mut w, &ui);
@@ -3863,6 +4290,94 @@ mod account_settings_tests {
         assert_eq!(shown["a"], 2);
         assert!(newest_auto_replies(&mut shown, "a", &answer(2, false)), "a later read at the same version");
         assert!(newest_auto_replies(&mut shown, "b", &answer(0, false)), "accounts are separate");
+    }
+
+    #[test]
+    fn category_chips_and_options_resolve_colours_and_overflow() {
+        use slint::Model;
+        let master = vec![
+            Category { id: "1".into(), name: "Bills".into(), color: "preset0".into() },
+            Category { id: "2".into(), name: "Work".into(), color: "preset7".into() },
+            Category { id: "3".into(), name: "Home".into(), color: "preset4".into() },
+            Category { id: "4".into(), name: "Travel".into(), color: "preset3".into() },
+        ];
+        let assigned = vec!["bills".into(), "Work".into(), "Home".into(), "Travel".into(), "Legacy".into()];
+        let chips = row_chips(&assigned, &master);
+        assert_eq!(chips.row_count(), 4);
+        assert!(chips.row_data(0).unwrap().has_color);
+        assert_eq!(chips.row_data(3).unwrap().name.as_str(), "+2");
+
+        let opts = category_options(&["bills".into(), "Legacy".into()], &master);
+        assert_eq!(opts.len(), 5);
+        assert!(opts[0].checked && opts[0].has_color, "case-insensitive check for Bills");
+        assert!(!opts[1].checked, "Work unchecked");
+        assert!(opts[4].checked && !opts[4].has_color && opts[4].name == "Legacy", "non-master assigned category still uncheckable");
+    }
+
+    #[test]
+    fn failed_double_toggle_returns_to_confirmed_baseline_for_each_kind() {
+        let mut pending = PendingCategories::default();
+        let add = CategoryToggle { item_id: "1".into(), previous: vec![], name: "B".into(), added: true };
+        let remove = CategoryToggle { previous: vec!["B".into()], added: false, ..add.clone() };
+        pending.track("a".into(), false, add.clone());
+        pending.track("a".into(), true, add.clone());
+        pending.track("a".into(), true, remove.clone());
+        assert_eq!(pending.finish("a", true, &add, None), Some(vec![]));
+        assert_eq!(pending.finish("a", true, &remove, None), Some(vec![]));
+        assert_eq!(pending.finish("a", false, &add, Some(&json!({}))), Some(vec!["B".into()]));
+        assert!(pending.confirmed.is_empty());
+    }
+
+    #[test]
+    fn pending_toggles_overlay_only_the_same_account_item_and_kind() {
+        let toggle = CategoryToggle { item_id:"e".into(), previous:vec![], name:"Work".into(), added:true };
+        let pending = vec![("a".into(), true, toggle)];
+        let overlay = |a, cal, id| overlay_toggles(vec!["VIP".into()], &pending, a, cal, id);
+        assert_eq!(overlay("a", true, "e"), ["VIP", "Work"]);
+        assert_eq!(overlay("b", true, "e"), ["VIP"]);
+        assert_eq!(overlay("a", false, "e"), ["VIP"]);
+        assert_eq!(overlay("a", true, "x"), ["VIP"]);
+    }
+
+    #[test]
+    fn optimistic_category_toggle_reverts_on_queue_rejection_and_provider_failure() {
+        let initial = vec!["Bills".to_owned()];
+        let after_add = apply_category_toggle(&initial, "VIP", true);
+        assert_eq!(after_add, vec!["Bills", "VIP"]);
+        let toggle_add = CategoryToggle {
+            item_id: "ev1".into(),
+            previous: initial.clone(),
+            name: "VIP".into(),
+            added: true,
+        };
+        // Queue rejection restores the exact pre-toggle snapshot.
+        assert_eq!(revert_category_toggle_list(&after_add, &toggle_add, true), initial);
+
+        // Async provider failure on a second toggle ("Travel") removes only "Travel"
+        // and preserves the earlier succeeded toggle ("VIP").
+        let after_second = apply_category_toggle(&after_add, "Travel", true);
+        let toggle_second = CategoryToggle {
+            item_id: "ev1".into(),
+            previous: after_add.clone(),
+            name: "Travel".into(),
+            added: true,
+        };
+        assert_eq!(revert_category_toggle_list(&after_second, &toggle_second, false), after_add);
+
+        // Async failure when uncategorizing restores the removed category with its prior spelling.
+        let after_remove = apply_category_toggle(&after_add, "bills", false);
+        assert_eq!(after_remove, vec!["VIP"]);
+        let toggle_remove = CategoryToggle {
+            item_id: "ev1".into(),
+            previous: after_add.clone(),
+            name: "bills".into(),
+            added: false,
+        };
+        assert_eq!(revert_category_toggle_list(&after_remove, &toggle_remove, false), vec!["VIP", "Bills"]);
+
+        // Delete dialog explanation clarifies that existing assignments remain (as in Outlook).
+        assert!(categories::DELETE_NOTE.to_lowercase().contains("existing"));
+        assert!(categories::DELETE_NOTE.to_lowercase().contains("remain"));
     }
 }
 
@@ -4318,6 +4833,35 @@ mod view_tests {
     }
 
     #[test]
+    fn escape_closes_category_management_and_restores_shortcuts() {
+        use slint::{ComponentHandle, platform::{Key, WindowEvent, update_timers_and_animations}};
+        let mut v = View::new(false, &[]);
+        let ui = &v.ui;
+        ui.show().unwrap();
+        let weak = ui.as_weak();
+        ui.on_close_category_dialog(move || weak.unwrap().set_cat_manage_open(false));
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let hits = count.clone();
+        ui.on_shortcut(move |_, _, _, _, _| { hits.set(hits.get() + 1); "Handled".into() });
+        let press = |text: slint::SharedString| {
+            update_timers_and_animations();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        v.w.open_category_dialog(false, ui);
+        press(Key::Escape.into());
+        assert!(!ui.get_cat_manage_open());
+        press("x".into());
+        assert_eq!(count.get(), 1);
+        ui.set_cat_menu_open(true);
+        press(Key::Escape.into());
+        assert!(!ui.get_cat_menu_open());
+        press("x".into());
+        assert_eq!(count.get(), 2);
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn a_detail_that_fails_leaves_nothing_of_the_item_before_it() {
         let mut v = View::new(true, &[
             ("a1", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a1@x>", "")),
@@ -4331,12 +4875,16 @@ mod view_tests {
         assert!(!v.tools().is_empty());
         // Budget is deleted before its detail is read.
         v.w.pick(1, &v.ui).unwrap();
+        v.ui.set_reading_chips(model(vec![CategoryChip::default()]));
+        v.ui.set_cat_menu_open(true);
         v.store.remove("a", "Mail", "b").unwrap();
         assert!(v.run(Lane::Detail));
         assert!(!v.ui.get_status().is_empty(), "the error is shown");
         assert_eq!((v.ui.get_subject(), v.ui.get_sender(), v.ui.get_info(), v.ui.get_body()), Default::default());
         assert_eq!(v.ui.get_thread_before().row_count() + v.ui.get_thread_after().row_count(), 0);
         assert_eq!(v.ui.get_attachments().row_count(), 0);
+        assert_eq!(v.ui.get_reading_chips().row_count(), 0);
+        assert!(!v.ui.get_cat_menu_open());
         assert!(v.tools().is_empty());
         assert_eq!(v.command("Reply"), Err("Select an item first.".into()));
         assert!(v.w.attachment_job(0, None).is_none());
