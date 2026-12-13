@@ -1,11 +1,12 @@
 use crate::{
-    calendar::{self, Month},
+    calendar::{self, CalendarRange, CalendarView, Month},
     categories::{self, Category},
     store::{val, Account, Cursor, Entry, PAGE},
-    Agenda, Attachment, CalBar, CalDay, CalSource, CategoryChip, CategoryOption, ColorPreset,
-    Desktop, Field, Nav, Result, Row, ThreadItem,
+    Agenda, AgendaRow, Attachment, CalAllDay, CalBar, CalBlock, CalCol, CalDay, CalSource,
+    CategoryChip, CategoryOption, ColorPreset, Desktop, Field, MiniDay, Nav, Result, Row,
+    ThreadItem,
 };
-use chrono::{Datelike, Local, NaiveDate, TimeZone};
+use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use serde_json::{json, Value};
 use slint::{ModelRc, SharedString, VecModel};
 use std::rc::Rc;
@@ -205,11 +206,25 @@ fn section_kind(section: &str) -> &'static str {
     }
 }
 /// A calendar's colour for the view, or none to use the accent.
-fn tint(month: &Month, calendar: &str) -> (slint::Color, bool) {
-    match month.calendars.iter().find(|c| c.id == calendar).and_then(|c| c.color) {
+fn source_tint(calendars: &[calendar::Source], calendar: &str) -> (slint::Color, bool) {
+    match calendars.iter().find(|c| c.id == calendar).and_then(|c| c.color) {
         Some((r, g, b)) => (slint::Color::from_rgb_u8(r, g, b), true),
         None => (slint::Color::default(), false),
     }
+}
+/// An event's colour: first assigned category colour if any, else its calendar colour, else accent.
+fn event_tint(
+    calendars: &[calendar::Source],
+    master: &[Category],
+    calendar: &str,
+    event_categories: &[String],
+) -> (slint::Color, bool) {
+    for name in event_categories {
+        if let Some(rgb) = categories::find_by_name(master, name).and_then(|c| categories::rgb(&c.color)) {
+            return (slint::Color::from_rgb_u8(rgb.0, rgb.1, rgb.2), true);
+        }
+    }
+    source_tint(calendars, calendar)
 }
 fn choose(label: &str, options: &[&str]) -> Field {
     Field {
@@ -335,6 +350,14 @@ pub struct Workspace {
     anchor: NaiveDate,
     day: NaiveDate,
     month: Option<Month>,
+    pub cal_view: CalendarView,
+    mini_anchor: NaiveDate,
+    mini_picker_open: bool,
+    mini_picker_year: i32,
+    agenda_days: u32,
+    cal_range: Option<CalendarRange>,
+    cal_scroll_needed: bool,
+    new_event_slot: Option<(NaiveDate, u32)>,
     /// Account the Accounts page has selected, which may differ from `current`.
     pub picked_account: String,
     setup_email: String,
@@ -452,6 +475,14 @@ impl Workspace {
             anchor: Local::now().date_naive(),
             day: Local::now().date_naive(),
             month: None,
+            cal_view: CalendarView::Month,
+            mini_anchor: calendar::first_of_month(Local::now().date_naive()),
+            mini_picker_open: false,
+            mini_picker_year: Local::now().date_naive().year(),
+            agenda_days: calendar::AGENDA_PAGE_DAYS,
+            cal_range: None,
+            cal_scroll_needed: true,
+            new_event_slot: None,
             picked_account: String::new(),
             setup_email: String::new(),
             setup: Value::Null,
@@ -577,13 +608,27 @@ impl Workspace {
         ui.set_cat_menu_open(false);
         ui.set_reading_chips(model(vec![]));
         self.clear_calendar(ui);
+        if section == "Calendar" {
+            self.cal_scroll_needed = true;
+            self.mini_picker_open = false;
+            self.mini_anchor = calendar::first_of_month(self.anchor);
+            self.mini_picker_year = self.mini_anchor.year();
+        }
         self.refresh(ui)
     }
     fn clear_calendar(&mut self, ui: &Desktop) {
         self.month = None;
+        self.cal_range = None;
         ui.set_cal_sources(model(vec![]));
         ui.set_cal_days(model(vec![]));
         ui.set_cal_bars(model(vec![]));
+        ui.set_cal_cols(model(vec![]));
+        ui.set_cal_allday(model(vec![]));
+        ui.set_cal_allday_lanes(0);
+        ui.set_cal_blocks(model(vec![]));
+        ui.set_cal_now_col(-1);
+        ui.set_cal_agenda_rows(model(vec![]));
+        ui.set_mini_days(model(vec![]));
         ui.set_cal_picked("".into());
         ui.set_agenda(model(vec![]));
         ui.set_agenda_picked(-1);
@@ -709,16 +754,32 @@ impl Workspace {
         ui.set_filter_attachment(shown.attachment);
         ui.set_filter_date(shown.date.into());
         if self.section == "Calendar" {
-            ui.set_cal_title(self.anchor.format("%B %Y").to_string().into());
+            ui.set_cal_view(self.cal_view.as_str().into());
+            ui.set_cal_title(self.cal_view.title(self.anchor, self.agenda_days).into());
+            ui.set_cal_agenda_days(self.agenda_days as i32);
             ui.set_cal_account(if self.connected() {
                 format!("{} · {}", acc.email, provider_label(&acc.provider))
             } else {
                 "On this computer".into()
             }.into());
-            let view = format!("Calendar\u{1}{}\u{1}{}\u{1}{query}", acc.id, self.anchor);
-            let token = self.reader.request(crate::reader::Query::Month {
+            self.sync_mini_picker_ui(ui);
+            let (start, end) = self.cal_view.visible_range(self.anchor, self.agenda_days);
+            let view = format!(
+                "Calendar\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{query}",
+                acc.id,
+                self.cal_view.as_str(),
+                self.anchor,
+                start,
+                end,
+                self.mini_anchor
+            );
+            let token = self.reader.request(crate::reader::Query::CalendarRange {
                 account: acc.id.clone(),
+                view: self.cal_view,
                 anchor: self.anchor,
+                start,
+                end,
+                mini_anchor: self.mini_anchor,
                 query: query.to_string(),
             });
             self.loading.list_asked(token, view);
@@ -822,73 +883,317 @@ impl Workspace {
         if self.section != "Calendar" || account != self.current().id || month.anchor != self.anchor {
             return Ok(());
         }
+        let start = month.days.first().map_or(calendar::grid_start(month.anchor), |d| d.date);
+        let end = start + chrono::Duration::days(month.days.len() as i64);
+        let mini_event_days = month.days.iter().filter(|d| !d.events.is_empty()).map(|d| d.date).collect();
+        self.cal_range = Some(CalendarRange {
+            start,
+            end,
+            days: month.days.clone(),
+            calendars: month.calendars.clone(),
+            mini_anchor: self.mini_anchor,
+            mini_event_days,
+        });
         self.month = Some(month);
-        self.draw_month(ui);
+        self.draw_calendar(ui);
         self.show_day(ui);
         Ok(())
     }
-    fn draw_month(&self, ui: &Desktop) {
-        let Some(month) = &self.month else { return };
+    pub fn present_calendar(
+        &mut self,
+        account: &str,
+        view: CalendarView,
+        anchor: NaiveDate,
+        range: CalendarRange,
+        accounts: Vec<Account>,
+        local: Vec<Category>,
+        ui: &Desktop,
+    ) -> Result<()> {
+        if self.set_accounts(accounts, local, ui) {
+            self.clear_calendar(ui);
+            return self.refresh(ui);
+        }
+        let (want_start, want_end) = self.cal_view.visible_range(self.anchor, self.agenda_days);
+        if self.section != "Calendar"
+            || account != self.current().id
+            || view != self.cal_view
+            || anchor != self.anchor
+            || range.start != want_start
+            || range.end != want_end
+            || range.mini_anchor != self.mini_anchor
+        {
+            return Ok(());
+        }
+        self.month = (view == CalendarView::Month).then(|| range.to_month(anchor));
+        self.cal_range = Some(range);
+        self.draw_calendar(ui);
+        self.show_day(ui);
+        Ok(())
+    }
+    fn sync_mini_picker_ui(&self, ui: &Desktop) {
+        ui.set_mini_title(self.mini_anchor.format("%B %Y").to_string().into());
+        ui.set_mini_picker_open(self.mini_picker_open);
+        ui.set_mini_picker_year(self.mini_picker_year.to_string().into());
+        ui.set_mini_active_month(if self.mini_picker_year == self.mini_anchor.year() {
+            self.mini_anchor.month() as i32
+        } else {
+            0
+        });
+    }
+    /// Updates the current-time ("now") indicator line on Day / Work week / Week views.
+    pub fn update_now_line(&self, ui: &Desktop) {
+        if self.section != "Calendar" || !self.cal_view.is_time_grid() {
+            ui.set_cal_now_col(-1);
+            return;
+        }
+        let Some(range) = &self.cal_range else {
+            ui.set_cal_now_col(-1);
+            return;
+        };
+        let now = Local::now();
+        let today = now.date_naive();
+        let col = range.days.iter().position(|d| d.date == today);
+        ui.set_cal_now_col(col.map_or(-1, |i| i as i32));
+        ui.set_cal_now_mins((now.hour() * 60 + now.minute()) as i32);
+    }
+    fn draw_calendar(&mut self, ui: &Desktop) {
+        let Some(range) = &self.cal_range else { return };
         let today = Local::now().date_naive();
-        let (bars, more) = calendar::layout(month);
-        // The same names as the event form's calendar picker: two calendars
-        // called "Calendar" read "Calendar" and "Calendar 2" in both places.
-        let names = calendar::labels(&month.calendars);
+        let master = self.current().categories.clone();
+        ui.set_cal_view(self.cal_view.as_str().into());
+        ui.set_cal_title(self.cal_view.title(self.anchor, self.agenda_days).into());
+        ui.set_cal_agenda_days(self.agenda_days as i32);
+        self.sync_mini_picker_ui(ui);
+
+        // Calendars visibility list in the left sidebar.
+        let names = calendar::labels(&range.calendars);
         ui.set_cal_sources(model(
-            month
+            range
                 .calendars
                 .iter()
                 .zip(names)
                 .map(|(c, name)| {
-                    let (tint, tinted) = tint(month, &c.id);
+                    let (tint, tinted) = source_tint(&range.calendars, &c.id);
                     CalSource { id: c.id.clone().into(), name: name.into(), tint, tinted, shown: c.shown }
                 })
                 .collect(),
         ));
-        ui.set_cal_days(model(
-            month
-                .days
-                .iter()
-                .zip(more)
-                .map(|(d, more)| CalDay {
+
+        // Mini-month calendar grid (42 days) with visible range highlight & event dots.
+        let (hi_start, hi_end) = self.cal_view.highlight_range(self.anchor, self.agenda_days);
+        let mini_cells = calendar::mini_month_days(
+            self.mini_anchor,
+            self.day,
+            today,
+            hi_start,
+            hi_end,
+            &range.mini_event_days,
+        );
+        ui.set_mini_days(model(
+            mini_cells
+                .into_iter()
+                .map(|d| MiniDay {
                     label: d.date.day().to_string().into(),
-                    in_month: d.date.month() == month.anchor.month(),
-                    today: d.date == today,
-                    selected: d.date == self.day,
-                    more: more as i32,
+                    date_label: d.date.format("%-d %B %Y").to_string().into(),
+                    in_month: d.in_month,
+                    today: d.today,
+                    selected: d.selected,
+                    in_range: d.in_range,
+                    has_events: d.has_events,
                 })
                 .collect(),
         ));
-        ui.set_cal_bars(model(
-            bars.into_iter()
-                .map(|b| CalBar {
-                    tint: tint(month, &b.calendar).0,
-                    tinted: tint(month, &b.calendar).1,
-                    id: b.id.into(),
-                    text: b.text.into(),
-                    week: b.week as i32,
-                    col: b.col as i32,
-                    span: b.span as i32,
-                    lane: b.lane as i32,
-                    starts: b.starts,
-                    ends: b.ends,
-                })
-                .collect(),
-        ));
+
+        match self.cal_view {
+            CalendarView::Month => {
+                let month = range.to_month(self.anchor);
+                let (bars, more) = calendar::layout(&month);
+                ui.set_cal_days(model(
+                    month
+                        .days
+                        .iter()
+                        .zip(more)
+                        .map(|(d, more)| CalDay {
+                            label: d.date.day().to_string().into(),
+                            in_month: d.date.month() == month.anchor.month(),
+                            today: d.date == today,
+                            selected: d.date == self.day,
+                            more: more as i32,
+                        })
+                        .collect(),
+                ));
+                ui.set_cal_bars(model(
+                    bars.into_iter()
+                        .map(|b| {
+                            let (tint, tinted) = event_tint(&range.calendars, &master, &b.calendar, &b.categories);
+                            CalBar {
+                                tint,
+                                tinted,
+                                id: b.id.into(),
+                                text: b.text.into(),
+                                week: b.week as i32,
+                                col: b.col as i32,
+                                span: b.span as i32,
+                                lane: b.lane as i32,
+                                starts: b.starts,
+                                ends: b.ends,
+                            }
+                        })
+                        .collect(),
+                ));
+                ui.set_cal_cols(model(vec![]));
+                ui.set_cal_allday(model(vec![]));
+                ui.set_cal_allday_lanes(0);
+                ui.set_cal_blocks(model(vec![]));
+                ui.set_cal_now_col(-1);
+                ui.set_cal_agenda_rows(model(vec![]));
+            }
+            CalendarView::Day | CalendarView::WorkWeek | CalendarView::Week => {
+                ui.set_cal_days(model(vec![]));
+                ui.set_cal_bars(model(vec![]));
+                ui.set_cal_agenda_rows(model(vec![]));
+                ui.set_cal_cols(model(
+                    range
+                        .days
+                        .iter()
+                        .map(|d| CalCol {
+                            label: d.date.format("%a").to_string().into(),
+                            sublabel: d.date.day().to_string().into(),
+                            today: d.date == today,
+                            selected: d.date == self.day,
+                        })
+                        .collect(),
+                ));
+                let layout = calendar::time_grid_layout(&range.days);
+                ui.set_cal_allday_lanes(layout.all_day_lanes as i32);
+                ui.set_cal_allday(model(
+                    layout
+                        .all_day
+                        .into_iter()
+                        .map(|b| {
+                            let (tint, tinted) = event_tint(&range.calendars, &master, &b.calendar, &b.categories);
+                            CalAllDay {
+                                id: b.id.into(),
+                                date: b.date.format("%Y-%m-%d").to_string().into(),
+                                text: b.text.into(),
+                                col: b.col as i32,
+                                span: b.span as i32,
+                                lane: b.lane as i32,
+                                starts: b.starts,
+                                ends: b.ends,
+                                tint,
+                                tinted,
+                            }
+                        })
+                        .collect(),
+                ));
+                ui.set_cal_blocks(model(
+                    layout
+                        .blocks
+                        .into_iter()
+                        .map(|b| {
+                            let (tint, tinted) = event_tint(&range.calendars, &master, &b.calendar, &b.categories);
+                            CalBlock {
+                                id: b.id.into(),
+                                date: b.date.format("%Y-%m-%d").to_string().into(),
+                                title: b.title.into(),
+                                time: b.time.into(),
+                                place: b.location.into(),
+                                day_col: b.day_col as i32,
+                                start_min: b.start_min,
+                                end_min: b.end_min,
+                                col: b.col as i32,
+                                cols: b.cols as i32,
+                                span: b.span as i32,
+                                tint,
+                                tinted,
+                            }
+                        })
+                        .collect(),
+                ));
+                let today_visible = range.days.iter().any(|d| d.date == today);
+                self.update_now_line(ui);
+                if self.cal_scroll_needed {
+                    self.cal_scroll_needed = false;
+                    let now_hour = Local::now().hour();
+                    let target_hour = if today_visible && (8..20).contains(&now_hour) {
+                        now_hour.saturating_sub(1).clamp(7, 18)
+                    } else {
+                        8
+                    };
+                    ui.set_cal_scroll_y((target_hour * 52) as f32);
+                    ui.set_cal_scroll_rev(ui.get_cal_scroll_rev().wrapping_add(1));
+                }
+            }
+            CalendarView::Agenda => {
+                ui.set_cal_days(model(vec![]));
+                ui.set_cal_bars(model(vec![]));
+                ui.set_cal_cols(model(vec![]));
+                ui.set_cal_allday(model(vec![]));
+                ui.set_cal_allday_lanes(0);
+                ui.set_cal_blocks(model(vec![]));
+                ui.set_cal_now_col(-1);
+                let groups = calendar::agenda_groups(range, today);
+                let mut rows = vec![];
+                for g in groups {
+                    let date_iso = g.date.format("%Y-%m-%d").to_string();
+                    rows.push(AgendaRow {
+                        is_header: true,
+                        header: g.header.into(),
+                        is_today: g.is_today,
+                        id: "".into(),
+                        date: date_iso.clone().into(),
+                        time: "".into(),
+                        title: "".into(),
+                        place: "".into(),
+                        tint: slint::Color::default(),
+                        tinted: false,
+                    });
+                    for e in g.events {
+                        let (tint, tinted) = event_tint(&range.calendars, &master, &e.calendar, &e.categories);
+                        rows.push(AgendaRow {
+                            is_header: false,
+                            header: "".into(),
+                            is_today: g.is_today,
+                            id: e.id.clone().into(),
+                            date: date_iso.clone().into(),
+                            time: calendar::time_label(&e, g.date).into(),
+                            title: if e.subject.is_empty() {
+                                "(No title)".into()
+                            } else {
+                                e.subject.clone().into()
+                            },
+                            place: e.location.clone().into(),
+                            tint,
+                            tinted,
+                        });
+                    }
+                }
+                ui.set_cal_agenda_rows(model(rows));
+            }
+        }
     }
     fn show_day(&mut self, ui: &Desktop) {
         let day = self.day;
-        let events = self
-            .month
-            .as_ref()
-            .and_then(|m| m.day(day))
-            .map(|d| d.events.clone())
-            .unwrap_or_default();
-        ui.set_agenda_title(day.format("%A, %B %-d").to_string().into());
-        let tints: Vec<(slint::Color, bool)> = match &self.month {
-            Some(m) => events.iter().map(|e| tint(m, &e.calendar)).collect(),
-            None => vec![Default::default(); events.len()],
+        let master = self.current().categories.clone();
+        let (events, calendars) = match &self.cal_range {
+            Some(r) => (
+                r.day(day).map(|d| d.events.clone()).unwrap_or_default(),
+                r.calendars.clone(),
+            ),
+            None => match &self.month {
+                Some(m) => (
+                    m.day(day).map(|d| d.events.clone()).unwrap_or_default(),
+                    m.calendars.clone(),
+                ),
+                None => (vec![], vec![]),
+            },
         };
+        ui.set_agenda_title(day.format("%A, %B %-d").to_string().into());
+        let tints: Vec<(slint::Color, bool)> = events
+            .iter()
+            .map(|e| event_tint(&calendars, &master, &e.calendar, &e.categories))
+            .collect();
         ui.set_agenda(model(
             events
                 .iter()
@@ -931,43 +1236,196 @@ impl Workspace {
             &["New event"]
         }));
     }
+    /// Switches the active calendar view (Day, Work week, Week, Month, Agenda).
+    pub fn set_calendar_view(&mut self, view: CalendarView, ui: &Desktop) -> Result<()> {
+        let changed = self.cal_view != view;
+        self.cal_view = view;
+        ui.set_cal_view(view.as_str().into());
+        if view.is_time_grid() && changed {
+            self.cal_scroll_needed = true;
+        }
+        if view == CalendarView::Agenda {
+            self.agenda_days = calendar::AGENDA_PAGE_DAYS;
+        }
+        self.anchor = self.day;
+        self.mini_anchor = calendar::first_of_month(self.anchor);
+        self.mini_picker_year = self.mini_anchor.year();
+        if self.section == "Calendar" {
+            self.refresh(ui)?;
+        }
+        Ok(())
+    }
     pub fn pick_day(&mut self, i: usize, ui: &Desktop) -> Result<()> {
-        let Some(date) = self.month.as_ref().and_then(|m| m.days.get(i)).map(|d| d.date) else {
+        let Some(date) = self.cal_range.as_ref().and_then(|r| r.days.get(i)).map(|d| d.date) else {
             return Ok(());
         };
         self.day = date;
-        if date.month() != self.anchor.month() || date.year() != self.anchor.year() {
+        if self.cal_view == CalendarView::Month
+            && (date.month() != self.anchor.month() || date.year() != self.anchor.year())
+        {
             self.anchor = date;
+            self.mini_anchor = calendar::first_of_month(date);
+            self.mini_picker_year = date.year();
             return self.refresh(ui);
         }
-        self.draw_month(ui);
+        self.draw_calendar(ui);
         self.show_day(ui);
         Ok(())
     }
-    /// A click on an event bar: open the day under the pointer with that event picked.
+    /// A click on a day column header in Day / Work week / Week views.
+    pub fn pick_grid_day(&mut self, col: usize, ui: &Desktop) -> Result<()> {
+        let Some(date) = self.cal_range.as_ref().and_then(|r| r.days.get(col)).map(|d| d.date) else {
+            return Ok(());
+        };
+        self.day = date;
+        self.draw_calendar(ui);
+        self.show_day(ui);
+        Ok(())
+    }
+    /// A click on an event bar in Month view: open the day under the pointer with that event picked.
     pub fn pick_bar(&mut self, id: &str, i: usize, ui: &Desktop) -> Result<()> {
-        // A bar from a month that is no longer shown (a stale click after a
-        // failed read) picks nothing.
-        if !self.month.as_ref().is_some_and(|m| m.days.iter().any(|d| d.events.iter().any(|e| e.id == id))) {
+        if !self.cal_range.as_ref().is_some_and(|r| r.days.iter().any(|d| d.events.iter().any(|e| e.id == id))) {
             return Ok(());
         }
         self.selected_id = id.to_string();
         self.pick_day(i, ui)
     }
+    /// A click on an event in Day / Work week / Week / Agenda views: selects it and opens its details.
+    pub fn pick_calendar_event(&mut self, id: &str, date_iso: &str, ui: &Desktop) -> Result<()> {
+        let Some(range) = &self.cal_range else {
+            return Ok(());
+        };
+        let requested = NaiveDate::parse_from_str(date_iso, "%Y-%m-%d").ok();
+        let found_date = requested
+            .filter(|&d| range.day(d).is_some_and(|day| day.events.iter().any(|e| e.id == id)))
+            .or_else(|| range.find_event(id).map(|(d, _)| d));
+        let Some(date) = found_date else {
+            return Ok(());
+        };
+        self.day = date;
+        self.selected_id = id.to_string();
+        self.draw_calendar(ui);
+        self.show_day(ui);
+        Ok(())
+    }
+    /// A click on an empty time slot in Day / Work week / Week views: opens the event form at that date & hour.
+    pub fn create_event_at(&mut self, col: usize, hour: u32, ui: &Desktop) -> Result<()> {
+        let Some(date) = self.cal_range.as_ref().and_then(|r| r.days.get(col)).map(|d| d.date) else {
+            return Ok(());
+        };
+        self.day = date;
+        self.new_event_slot = Some((date, hour.min(23)));
+        self.command("New", ui)?;
+        Ok(())
+    }
+    /// Extends the Agenda view by another 30 days.
+    pub fn load_more_agenda(&mut self, ui: &Desktop) -> Result<()> {
+        self.agenda_days = self.agenda_days.saturating_add(calendar::AGENDA_PAGE_DAYS);
+        if self.section == "Calendar" {
+            self.refresh(ui)?;
+        }
+        Ok(())
+    }
+    /// Steps the mini-month calendar backward or forward by `delta` months without moving the main view.
+    pub fn mini_shift_month(&mut self, delta: i32, ui: &Desktop) -> Result<()> {
+        self.mini_anchor = calendar::shift_month(self.mini_anchor, delta);
+        self.mini_picker_year = self.mini_anchor.year();
+        self.sync_mini_picker_ui(ui);
+        if self.section == "Calendar" {
+            self.refresh(ui)?;
+        }
+        Ok(())
+    }
+    /// Clicking a day in the mini-month moves the main calendar view to that date.
+    pub fn mini_pick_day(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        if i >= 42 {
+            return Ok(());
+        }
+        let date = calendar::grid_start(self.mini_anchor) + chrono::Duration::days(i as i64);
+        self.day = date;
+        self.anchor = date;
+        self.mini_anchor = calendar::first_of_month(date);
+        self.mini_picker_year = date.year();
+        self.agenda_days = calendar::AGENDA_PAGE_DAYS;
+        self.selected_id.clear();
+        self.selected = Value::Null;
+        if self.section == "Calendar" {
+            self.refresh(ui)?;
+        }
+        Ok(())
+    }
+    /// Opens or closes the mini-month year & 12-month picker.
+    pub fn mini_toggle_picker(&mut self, ui: &Desktop) {
+        self.mini_picker_open = !self.mini_picker_open;
+        self.mini_picker_year = self.mini_anchor.year();
+        self.sync_mini_picker_ui(ui);
+    }
+    /// Moves the year picker by `delta` years (`0` jumps to the current year).
+    pub fn mini_shift_year(&mut self, delta: i32, ui: &Desktop) {
+        if delta == 0 {
+            self.mini_picker_year = Local::now().date_naive().year();
+        } else {
+            self.mini_picker_year =
+                (self.mini_picker_year + delta).clamp(calendar::MIN_YEAR, calendar::MAX_YEAR);
+        }
+        self.sync_mini_picker_ui(ui);
+    }
+    /// Jumps the year picker directly to a typed 4-digit year.
+    pub fn mini_jump_year(&mut self, text: &str, ui: &Desktop) -> Result<()> {
+        let year: i32 = text
+            .trim()
+            .parse()
+            .map_err(|_| format!("Enter a year between {} and {}.", calendar::MIN_YEAR, calendar::MAX_YEAR))?;
+        if !(calendar::MIN_YEAR..=calendar::MAX_YEAR).contains(&year) {
+            return Err(format!("Enter a year between {} and {}.", calendar::MIN_YEAR, calendar::MAX_YEAR).into());
+        }
+        self.mini_picker_year = year;
+        ui.set_status("".into());
+        self.sync_mini_picker_ui(ui);
+        Ok(())
+    }
+    /// Picks a month (1..=12) in the year picker, jumping both mini-month and main view there.
+    pub fn mini_pick_month(&mut self, month: u32, ui: &Desktop) -> Result<()> {
+        let target = calendar::date_in_month(self.mini_picker_year, month, self.day.day());
+        self.mini_picker_open = false;
+        self.day = target;
+        self.anchor = target;
+        self.mini_anchor = calendar::first_of_month(target);
+        self.mini_picker_year = target.year();
+        self.agenda_days = calendar::AGENDA_PAGE_DAYS;
+        self.selected_id.clear();
+        self.selected = Value::Null;
+        self.sync_mini_picker_ui(ui);
+        if self.section == "Calendar" {
+            self.refresh(ui)?;
+        }
+        Ok(())
+    }
     /// Switches a calendar on or off: the list updates at once, the grid once
     /// the choice is saved.
     pub fn toggle_calendar(&mut self, id: &str, ui: &Desktop) -> Result<Option<Value>> {
-        let Some(c) = self.month.as_mut().and_then(|m| m.calendars.iter_mut().find(|c| c.id == id)) else {
+        let Some(c) = self.cal_range.as_mut().and_then(|r| r.calendars.iter_mut().find(|c| c.id == id)) else {
             return Ok(None);
         };
         c.shown = !c.shown;
         let shown = c.shown;
-        self.draw_month(ui);
+        if let Some(m) = self.month.as_mut() {
+            if let Some(mc) = m.calendars.iter_mut().find(|c| c.id == id) {
+                mc.shown = shown;
+            }
+        }
+        self.draw_calendar(ui);
         Ok(Some(json!({"op":"calendar-visibility","body":{"id":id,"shown":shown}})))
     }
     pub fn pick_event(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         let day = self.day;
-        if let Some(e) = self.month.as_ref().and_then(|m| m.day(day)).and_then(|d| d.events.get(i)) {
+        let event = self
+            .cal_range
+            .as_ref()
+            .and_then(|r| r.day(day))
+            .and_then(|d| d.events.get(i))
+            .or_else(|| self.month.as_ref().and_then(|m| m.day(day)).and_then(|d| d.events.get(i)));
+        if let Some(e) = event {
             self.selected_id = e.id.clone();
         }
         self.show_day(ui);
@@ -1541,19 +1999,59 @@ impl Workspace {
                     self.open_row(i, ui)?;
                 }
             }
-            "Previous month" | "Next month" | "Today" => {
+            "Previous period" | "Next period" | "Previous month" | "Next month" | "Today" => {
+                let today = Local::now().date_naive();
                 self.anchor = match action {
-                    "Today" => Local::now().date_naive(),
+                    "Today" => today,
+                    "Next period" => self.cal_view.step(self.anchor, 1, self.agenda_days),
+                    "Previous period" => self.cal_view.step(self.anchor, -1, self.agenda_days),
                     "Next month" => calendar::shift_month(self.anchor, 1),
                     _ => calendar::shift_month(self.anchor, -1),
                 };
-                self.day = if action == "Today" { self.anchor } else { calendar::first_of_month(self.anchor) };
+                if action == "Today" {
+                    self.agenda_days = calendar::AGENDA_PAGE_DAYS;
+                    self.cal_scroll_needed = true;
+                }
+                self.day = if action == "Today" || self.cal_view != CalendarView::Month {
+                    self.anchor
+                } else {
+                    calendar::first_of_month(self.anchor)
+                };
+                self.mini_anchor = calendar::first_of_month(self.anchor);
+                self.mini_picker_year = self.mini_anchor.year();
                 self.selected_id.clear();
                 self.selected = Value::Null;
                 self.clear_calendar(ui);
                 ui.set_tools(strings(&["New event"]));
                 self.refresh(ui)?;
             }
+            "Previous day" | "Next day" | "Previous week" | "Next week" => {
+                let delta = match action {
+                    "Previous day" => -1,
+                    "Next day" => 1,
+                    "Previous week" => -7,
+                    _ => 7,
+                };
+                let target = self.day + chrono::Duration::days(delta);
+                self.day = target;
+                let (hi_start, hi_end) = self.cal_view.highlight_range(self.anchor, self.agenda_days);
+                if target >= hi_start && target < hi_end && self.cal_range.is_some() {
+                    self.draw_calendar(ui);
+                    self.show_day(ui);
+                } else {
+                    self.anchor = target;
+                    self.mini_anchor = calendar::first_of_month(target);
+                    self.mini_picker_year = self.mini_anchor.year();
+                    self.selected_id.clear();
+                    self.selected = Value::Null;
+                    self.refresh(ui)?;
+                }
+            }
+            "Calendar day" => self.set_calendar_view(CalendarView::Day, ui)?,
+            "Calendar work week" => self.set_calendar_view(CalendarView::WorkWeek, ui)?,
+            "Calendar week" => self.set_calendar_view(CalendarView::Week, ui)?,
+            "Calendar month" => self.set_calendar_view(CalendarView::Month, ui)?,
+            "Calendar agenda" => self.set_calendar_view(CalendarView::Agenda, ui)?,
             "Edit" | "Delete" | "Complete" | "Toggle" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
             | "Categorize" | "More" | "Download attachments" | "Accept" | "Tentative" | "Decline" | "Edit time" | "Send now"
             | "Cancel send" | "Cancel & edit"
@@ -1948,6 +2446,7 @@ impl Workspace {
                 let existing = if action == "Edit" { calendar::event_in(&Local, v.clone()) } else { None };
                 let all_day = existing.as_ref().is_some_and(|e| calendar::time_label(e, e.start.date()) == "All day");
                 let ymd = |d: NaiveDate| d.format("%Y-%m-%d").to_string();
+                let slot = self.new_event_slot.take();
                 let (date, start, end_date, end) = match &existing {
                     Some(e) => (
                         ymd(e.start.date()),
@@ -1956,7 +2455,21 @@ impl Workspace {
                         ymd(if all_day { e.end.date() - chrono::Duration::days(1) } else { e.end.date() }),
                         e.end.format("%H:%M").to_string(),
                     ),
-                    None => (ymd(self.day), "09:00".into(), ymd(self.day), "10:00".into()),
+                    None => match slot {
+                        Some((d, hour)) if hour < 23 => (
+                            ymd(d),
+                            format!("{hour:02}:00"),
+                            ymd(d),
+                            format!("{:02}:00", hour + 1),
+                        ),
+                        Some((d, _)) => (
+                            ymd(d),
+                            "23:00".into(),
+                            ymd(d + chrono::Duration::days(1)),
+                            "00:00".into(),
+                        ),
+                        None => (ymd(self.day), "09:00".into(), ymd(self.day), "10:00".into()),
+                    },
                 };
                 let (name, mut fields) = match self.kind() {
                     "calendar" => {
@@ -1980,7 +2493,12 @@ impl Workspace {
                         // A new event goes to the calendar picked here; an existing one stays put.
                         // Labels never repeat, so the choice maps back to one
                         // calendar ID, and they are the sidebar's labels.
-                        let writable = self.month.as_ref().map(|m| calendar::writable_labels(&m.calendars)).unwrap_or_default();
+                        let writable = self
+                            .cal_range
+                            .as_ref()
+                            .map(|r| calendar::writable_labels(&r.calendars))
+                            .or_else(|| self.month.as_ref().map(|m| calendar::writable_labels(&m.calendars)))
+                            .unwrap_or_default();
                         if action == "New" && writable.len() > 1 {
                             let names: Vec<&str> = writable.iter().map(|(_, l)| l.as_str()).collect();
                             let default = writable.iter().position(|(c, _)| c.default).unwrap_or(0);
@@ -5025,5 +5543,276 @@ mod view_tests {
         assert_eq!(job["op"], "send");
         assert_eq!(job["body"]["attachmentPlan"], json!([]));
         assert!(!v.w.compose_files.iter().any(|f| f.id == pic_id));
+    }
+
+    #[test]
+    fn calendar_view_preference_persists_across_restarts_and_store_range_respects_hidden() {
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let s = Store::open(tmp.path()).unwrap();
+            assert_eq!(s.calendar_view().unwrap(), CalendarView::Month);
+            for view in [
+                CalendarView::Day,
+                CalendarView::WorkWeek,
+                CalendarView::Week,
+                CalendarView::Agenda,
+                CalendarView::Month,
+            ] {
+                s.set_calendar_view(view).unwrap();
+                assert_eq!(s.calendar_view().unwrap(), view);
+            }
+            s.set_calendar_view(CalendarView::WorkWeek).unwrap();
+            s.set_calendars(
+                "a",
+                &json!([
+                    {"id": "c1", "name": "Work", "color": "lightBlue", "canEdit": true, "isDefaultCalendar": true},
+                    {"id": "c2", "name": "Private", "color": "lightGreen", "canEdit": true, "isDefaultCalendar": false}
+                ]),
+            )
+            .unwrap();
+            s.show_calendar("a", "c2", false).unwrap();
+            s.save_item(
+                "a",
+                "calendar",
+                json!({
+                    "id": "e1",
+                    "calendarId": "c1",
+                    "subject": "Weekly sync",
+                    "start": {"dateTime": "2026-12-28T09:00:00Z"},
+                    "end": {"dateTime": "2026-12-28T10:00:00Z"},
+                    "recurrence": {
+                        "pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["monday"]},
+                        "range": {"type": "noEnd", "startDate": "2026-12-28"}
+                    }
+                }),
+            )
+            .unwrap();
+            s.save_item(
+                "a",
+                "calendar",
+                json!({
+                    "id": "e2",
+                    "calendarId": "c2",
+                    "subject": "Hidden",
+                    "start": {"dateTime": "2027-01-04T11:00:00Z"},
+                    "end": {"dateTime": "2027-01-04T12:00:00Z"}
+                }),
+            )
+            .unwrap();
+        }
+        // Reopen store and verify preference + range query across year boundary
+        let reopened = Store::open(tmp.path()).unwrap();
+        assert_eq!(reopened.calendar_view().unwrap(), CalendarView::WorkWeek);
+        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        let r = reopened
+            .calendar_range("a", d(2026, 12, 28), d(2027, 1, 11), d(2027, 1, 1), "", &|| false)
+            .unwrap();
+        assert!(r.day(d(2026, 12, 28)).unwrap().events.iter().any(|e| e.subject == "Weekly sync"));
+        assert!(r.day(d(2027, 1, 4)).unwrap().events.iter().any(|e| e.subject == "Weekly sync"));
+        assert!(!r.day(d(2027, 1, 4)).unwrap().events.iter().any(|e| e.subject == "Hidden"));
+        assert!(r.mini_event_days.contains(&d(2027, 1, 4)));
+    }
+
+    #[test]
+    fn calendar_view_switching_time_grid_overlap_slot_create_and_agenda_paging() {
+        let mut v = View::new(false, &[]);
+        let today = Local::now().date_naive();
+        let at = |d: NaiveDate, h: u32, m: u32| {
+            d.and_hms_opt(h, m, 0)
+                .unwrap()
+                .and_local_timezone(Local)
+                .earliest()
+                .unwrap()
+                .to_rfc3339()
+        };
+        // Two overlapping timed events today, one all-day event today, and one event 45 days ahead.
+        crate::jobs::execute(
+            &v.store,
+            "a",
+            json!({"op":"item","kind":"calendar","body":{"title":"Standup","start":at(today, 9, 0),"end":at(today, 10, 0),"location":"Room A"}}),
+        )
+        .unwrap();
+        crate::jobs::execute(
+            &v.store,
+            "a",
+            json!({"op":"item","kind":"calendar","body":{"title":"Design review","start":at(today, 9, 30),"end":at(today, 10, 30),"location":"Room B"}}),
+        )
+        .unwrap();
+        crate::jobs::execute(
+            &v.store,
+            "a",
+            json!({"op":"item","kind":"calendar","body":{"title":"Company holiday","start":at(today, 0, 0),"end":at(today + chrono::Duration::days(1), 0, 0),"allDay":true}}),
+        )
+        .unwrap();
+        let later = today + chrono::Duration::days(45);
+        crate::jobs::execute(
+            &v.store,
+            "a",
+            json!({"op":"item","kind":"calendar","body":{"title":"Quarterly offsite","start":at(later, 10, 0),"end":at(later, 12, 0),"location":"HQ"}}),
+        )
+        .unwrap();
+
+        // Start in Month view
+        v.command("Calendar").unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.ui.get_cal_view(), "month");
+        assert_eq!(v.ui.get_cal_days().row_count(), 42);
+        assert!(v.ui.get_cal_bars().row_count() >= 3);
+        assert_eq!(v.ui.get_mini_days().row_count(), 42);
+
+        // Switch to Day view
+        v.w.set_calendar_view(CalendarView::Day, &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.ui.get_cal_view(), "day");
+        assert_eq!(v.ui.get_cal_title(), today.format("%-d %B %Y").to_string());
+        assert_eq!(v.ui.get_cal_cols().row_count(), 1);
+        assert_eq!(v.ui.get_cal_allday().row_count(), 1);
+        assert_eq!(v.ui.get_cal_blocks().row_count(), 2);
+        assert_eq!(v.ui.get_cal_now_col(), 0, "now line sits on today's column");
+        assert!(v.ui.get_cal_scroll_y() >= 364.0, "scrolled near 8:00 or current time");
+        let b0 = v.ui.get_cal_blocks().row_data(0).unwrap();
+        let b1 = v.ui.get_cal_blocks().row_data(1).unwrap();
+        assert_eq!((b0.cols, b1.cols), (2, 2));
+        assert_ne!(b0.col, b1.col, "overlapping blocks placed side by side");
+
+        // Clicking a timed block opens the same event details as Month view
+        v.w.pick_calendar_event(&b0.id, &b0.date, &v.ui).unwrap();
+        assert_eq!(v.ui.get_cal_picked(), b0.id);
+        assert!(v.ui.get_agenda_picked() >= 0);
+        assert!(v.tools().contains(&"Edit".to_string()));
+        assert!(v.tools().contains(&"Delete".to_string()));
+
+        // Clicking an empty slot opens the event form prefilled at that hour
+        v.w.create_event_at(0, 14, &v.ui).unwrap();
+        assert_eq!(v.ui.get_form(), "Event");
+        assert_eq!(v.w.fields[1].value, today.format("%Y-%m-%d").to_string());
+        assert_eq!(v.w.fields[2].value, "14:00");
+        assert_eq!(v.w.fields[4].value, "15:00");
+        v.w.submit("Cancel", &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+
+        // Switch to Work week (5 columns Mon-Fri) and Week (7 columns Mon-Sun)
+        v.w.set_calendar_view(CalendarView::WorkWeek, &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.ui.get_cal_view(), "work-week");
+        assert_eq!(v.ui.get_cal_cols().row_count(), 5);
+
+        v.w.set_calendar_view(CalendarView::Week, &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.ui.get_cal_view(), "week");
+        assert_eq!(v.ui.get_cal_cols().row_count(), 7);
+
+        // Switch to Agenda: initial 30 days shows today's group (1 header + 3 events = 4 rows), omitting empty days
+        v.w.set_calendar_view(CalendarView::Agenda, &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.ui.get_cal_view(), "agenda");
+        assert_eq!(v.ui.get_cal_agenda_days(), 30);
+        assert_eq!(v.ui.get_cal_agenda_rows().row_count(), 4);
+        assert!(v.ui.get_cal_agenda_rows().row_data(0).unwrap().is_header);
+        assert!(v.ui.get_cal_agenda_rows().row_data(0).unwrap().is_today);
+
+        // Load more extends Agenda to 60 days and includes the +45d event
+        v.w.load_more_agenda(&v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.ui.get_cal_agenda_days(), 60);
+        assert_eq!(v.ui.get_cal_agenda_rows().row_count(), 6);
+        let offsite = v.ui.get_cal_agenda_rows().row_data(5).unwrap();
+        assert_eq!(offsite.title, "Quarterly offsite");
+        v.w.pick_calendar_event(&offsite.id, &offsite.date, &v.ui).unwrap();
+        assert_eq!(v.ui.get_cal_picked(), offsite.id);
+
+        // Empty Agenda state when search matches nothing
+        v.ui.set_search("nonexistent-xyz".into());
+        v.w.search(&v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.ui.get_cal_agenda_rows().row_count(), 0);
+    }
+
+    #[test]
+    fn calendar_mini_month_year_picker_and_keyboard_navigation() {
+        let mut v = View::new(false, &[]);
+        // Seed an event in July 2030
+        v.store
+            .save_item(
+                "a",
+                "calendar",
+                json!({
+                    "id": "future-2030",
+                    "subject": "World Cup Watch",
+                    "start": {"dateTime": "2030-07-15T18:00:00Z"},
+                    "end": {"dateTime": "2030-07-15T20:00:00Z"}
+                }),
+            )
+            .unwrap();
+        v.command("Calendar").unwrap();
+        assert!(v.run(Lane::List));
+        let start_anchor = v.w.anchor;
+
+        // Stepping mini-month advances mini_anchor without moving main view anchor
+        v.w.mini_shift_month(1, &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.w.anchor, start_anchor);
+        assert_eq!(v.w.mini_anchor, calendar::shift_month(calendar::first_of_month(start_anchor), 1));
+
+        // Open year picker, reject invalid year, jump to 2030, and pick July
+        v.w.mini_toggle_picker(&v.ui);
+        assert!(v.ui.get_mini_picker_open());
+        assert!(v.w.mini_jump_year("not-a-year", &v.ui).is_err());
+        assert!(v.w.mini_jump_year("1800", &v.ui).is_err());
+        v.w.mini_jump_year("2030", &v.ui).unwrap();
+        assert_eq!(v.ui.get_mini_picker_year(), "2030");
+        v.w.mini_shift_year(1, &v.ui);
+        assert_eq!(v.ui.get_mini_picker_year(), "2031");
+        v.w.mini_shift_year(-1, &v.ui);
+        assert_eq!(v.ui.get_mini_picker_year(), "2030");
+        v.w.mini_pick_month(7, &v.ui).unwrap();
+        assert!(!v.ui.get_mini_picker_open());
+        assert!(v.run(Lane::List));
+        assert_eq!((v.w.anchor.year(), v.w.anchor.month()), (2030, 7));
+        assert_eq!(v.ui.get_cal_title(), "July 2030");
+        // Mini-month marks July 15, 2030 with an event dot
+        let has_dot = (0..42).any(|i| {
+            let d = v.ui.get_mini_days().row_data(i).unwrap();
+            d.label == "15" && d.in_month && d.has_events
+        });
+        assert!(has_dot, "mini-month marks July 15 2030 with an event dot");
+
+        // Clicking a mini-month day moves main view directly to that day
+        let idx_15 = (0..42)
+            .find(|&i| {
+                let d = v.ui.get_mini_days().row_data(i).unwrap();
+                d.label == "15" && d.in_month
+            })
+            .unwrap();
+        v.w.mini_pick_day(idx_15, &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.w.day, NaiveDate::from_ymd_opt(2030, 7, 15).unwrap());
+
+        // Keyboard shortcuts switch views and step dates
+        v.w.shortcut("Calendar day", &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.ui.get_cal_view(), "day");
+        assert_eq!(v.ui.get_cal_title(), "15 July 2030");
+
+        v.w.shortcut("Next period", &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.w.day, NaiveDate::from_ymd_opt(2030, 7, 16).unwrap());
+
+        v.w.shortcut("Previous day", &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.w.day, NaiveDate::from_ymd_opt(2030, 7, 15).unwrap());
+
+        v.w.shortcut("Next week", &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.w.day, NaiveDate::from_ymd_opt(2030, 7, 22).unwrap());
+
+        v.w.shortcut("Calendar week", &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.ui.get_cal_view(), "week");
+        assert_eq!(v.ui.get_cal_title(), "22–28 July 2030");
+
+        v.w.shortcut("Today", &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.w.day, Local::now().date_naive());
     }
 }

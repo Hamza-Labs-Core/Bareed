@@ -3312,6 +3312,31 @@ impl Store {
         month.calendars=self.calendars(account)?.iter().map(|c| crate::calendar::Source::from(c,&hidden)).collect();
         Ok(month)
     }
+    /// Reads all visible calendar events overlapping `[start, end)` plus mini-month
+    /// event dots around `mini_anchor`, expanding recurring events off the UI thread.
+    pub fn calendar_range(
+        &self,
+        account: &str,
+        start: chrono::NaiveDate,
+        end: chrono::NaiveDate,
+        mini_anchor: chrono::NaiveDate,
+        query: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::calendar::CalendarRange> {
+        let hidden = self.hidden_calendars(account)?;
+        let events = self
+            .rows(key(&["record", account, "calendar"]))
+            .take_while(|_| !cancelled())
+            .map(|row| self.unpack(&row?.1))
+            .filter(|v| v.as_ref().map_or(true, |v| !hidden.contains(&val(v, "/calendarId"))));
+        let mut range = crate::calendar::range(start, end, mini_anchor, query, events)?;
+        range.calendars = self
+            .calendars(account)?
+            .iter()
+            .map(|c| crate::calendar::Source::from(c, &hidden))
+            .collect();
+        Ok(range)
+    }
     /// Every stored event of one account (or of the local calendar).
     pub fn events(&self, account: &str) -> Result<Vec<Value>> {
         self.rows(key(&["record", account, "calendar"])).map(|row| self.unpack(&row?.1)).collect()
@@ -3417,6 +3442,17 @@ impl Store {
     }
     pub fn set_focused_inbox(&self, on: bool) -> Result<()> {
         self.db.put(key(&["settings", "focused-inbox"]), if on { b"1" } else { b"0" })?;
+        Ok(())
+    }
+    /// Remembered Calendar view (Day, Work week, Week, Month, Agenda; defaults to Month).
+    pub fn calendar_view(&self) -> Result<crate::calendar::CalendarView> {
+        Ok(match self.db.get(key(&["settings", "calendar-view"]))? {
+            Some(bytes) => crate::calendar::CalendarView::parse(&String::from_utf8_lossy(&bytes)),
+            None => crate::calendar::CalendarView::Month,
+        })
+    }
+    pub fn set_calendar_view(&self, view: crate::calendar::CalendarView) -> Result<()> {
+        self.db.put(key(&["settings", "calendar-view"]), view.as_str().as_bytes())?;
         Ok(())
     }
     /// The provider name of an account ("outlook", "imap", "proton", ...), if stored.

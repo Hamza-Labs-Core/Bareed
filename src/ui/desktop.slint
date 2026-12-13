@@ -10,6 +10,11 @@ export struct Nav { name: string, icon-index: int }
 export struct Field { label: string, value: string, secret: bool, choices:[string] }
 export struct CalDay { label: string, in-month: bool, today: bool, selected: bool, more: int }
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
+export struct CalCol { label: string, sublabel: string, today: bool, selected: bool }
+export struct CalAllDay { id: string, date: string, text: string, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
+export struct CalBlock { id: string, date: string, title: string, time: string, place: string, day-col: int, start-min: int, end-min: int, col: int, cols: int, span: int, tint: color, tinted: bool }
+export struct AgendaRow { is-header: bool, header: string, is-today: bool, id: string, date: string, time: string, title: string, place: string, tint: color, tinted: bool }
+export struct MiniDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, in-range: bool, has-events: bool }
 export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
 export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool }
 export struct BodyBlock { text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
@@ -146,11 +151,33 @@ export component Desktop inherits Window {
     in property <bool> has-account;
     in property <bool> show-folders: true;
     in property <string> cal-title; in property <string> cal-account;
+    in property <string> cal-view: "month";
     in property <[CalDay]> cal-days; in property <[CalBar]> cal-bars; in property <string> cal-picked;
+    in property <[CalCol]> cal-cols;
+    in property <[CalAllDay]> cal-allday; in property <int> cal-allday-lanes: 0;
+    in property <[CalBlock]> cal-blocks;
+    in property <int> cal-now-col: -1; in property <int> cal-now-mins: 0;
+    in property <length> cal-scroll-y: 416px; in property <int> cal-scroll-rev: 0;
+    in property <[AgendaRow]> cal-agenda-rows; in property <int> cal-agenda-days: 30;
+    in property <string> mini-title; in property <[MiniDay]> mini-days;
+    in-out property <bool> mini-picker-open; in-out property <string> mini-picker-year: "2026";
+    in property <int> mini-active-month: 0;
+    property <bool> mini-year-focused;
     in property <string> agenda-title; in property <[Agenda]> agenda;
     in property <int> agenda-picked: -1;
     in property <[CalSource]> cal-sources; in property <string> cal-detail; in property <bool> cal-invite;
     callback toggle-calendar(string);
+    callback set-calendar-view(string);
+    callback pick-calendar-event(string, string);
+    callback create-event-at(int, int);
+    callback pick-grid-day(int);
+    callback load-more-agenda();
+    callback mini-shift-month(int);
+    callback mini-pick-day(int);
+    callback mini-toggle-picker();
+    callback mini-shift-year(int);
+    callback mini-jump-year(string);
+    callback mini-pick-month(int);
     in property <int> sync-minutes: 1;
     callback pick-day(int); callback pick-event(int); callback pick-bar(string, int); callback sync-every(int);
     callback update(bool);
@@ -212,6 +239,7 @@ export component Desktop inherits Window {
     changed cat-menu-open => { if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed help-open => { if (root.help-open) { root.cat-menu-open = false; } }
     changed form => { if (root.form == "") { shortcuts.focus(); } }
+    changed mini-picker-open => { if (!root.mini-picker-open) { root.mini-year-focused = false; } }
     // A confirmation is for the version it named.
     changed available => { root.update-confirm = false; }
     property <[string]> pages: ["Mail","Calendar","People","Tasks","Rules","Accounts"];
@@ -221,11 +249,12 @@ export component Desktop inherits Window {
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
     shortcuts := FocusScope { key-pressed(e) => {
         if (e.text == Key.Escape && root.cat-menu-open) { root.cat-menu-open = false; return accept; }
+        if (e.text == Key.Escape && root.mini-picker-open) { root.mini-toggle-picker(); return accept; }
         if (root.cat-manage-open) {
             if (e.text == Key.Escape) { root.close-category-dialog(); }
             return accept;
         }
-        root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, search-input.has-focus);
+        root.key-result = root.shortcut(e.text, e.modifiers.control, e.modifiers.shift, e.modifiers.alt, search-input.has-focus || root.mini-year-focused);
         if (root.key-result == "") { return reject; }
         if (root.key-result == "Search") { search-input.focus(); search-input.select-all(); }
         if (root.key-result == "Clear search") { self.focus(); }
@@ -428,74 +457,433 @@ export component Desktop inherits Window {
             }
             if root.list-view: Rectangle {width:10px;background:Colors.paper;}
             if root.mode=="Calendar": calendar := HorizontalLayout { horizontal-stretch:1; spacing:10px;
+                // Left pane: mini-month calendar (with year picker) + calendar visibility list.
+                Rectangle { width:224px; background:Colors.sidebar; border-width:1px; border-color:Colors.edge; border-radius:6px; clip:true;
+                    VerticalLayout { padding:10px; spacing:8px;
+                        // Mini-month header: clickable month/year title opens the year picker.
+                        HorizontalLayout { height:28px; spacing:2px;
+                            Rectangle { horizontal-stretch:1; border-radius:6px;
+                                background: mth.has-hover ? Colors.hover : transparent;
+                                accessible-role:button;
+                                accessible-label: root.mini-picker-open ? "Close year picker, " + root.mini-title : "Choose month and year, " + root.mini-title;
+                                accessible-action-default => { root.mini-toggle-picker(); }
+                                mth := TouchArea { mouse-cursor:pointer; clicked => { root.mini-toggle-picker(); } }
+                                HorizontalLayout { padding-left:6px; padding-right:4px; spacing:4px; alignment:start;
+                                    Label { text:root.mini-title; font-size:12.5px; font-weight:700; }
+                                    Text { text: root.mini-picker-open ? "▴" : "▾"; font-size:10px; color:Colors.muted; vertical-alignment:center; }
+                                }
+                            }
+                            if !root.mini-picker-open: Action { text:"‹"; width:26px; height:26px; hint:"Previous mini-calendar month"; trigger=>{root.mini-shift-month(-1);} }
+                            if !root.mini-picker-open: Action { text:"›"; width:26px; height:26px; hint:"Next mini-calendar month"; trigger=>{root.mini-shift-month(1);} }
+                        }
+                        // Mini-month 6x7 day grid
+                        if !root.mini-picker-open: VerticalLayout { spacing:2px;
+                            HorizontalLayout { height:18px;
+                                for wd in ["M","T","W","T","F","S","S"]: Label { text:wd; horizontal-stretch:1; horizontal-alignment:center; font-size:10px; font-weight:600; color:Colors.muted; }
+                            }
+                            mini-grid := Rectangle { height: 6 * 28px;
+                                property <length> cw: self.width / 7;
+                                property <length> ch: 28px;
+                                for md[i] in root.mini-days: Rectangle {
+                                    x: Math.mod(i, 7) * mini-grid.cw; y: floor(i / 7) * mini-grid.ch;
+                                    width: mini-grid.cw; height: mini-grid.ch;
+                                    background: md.in-range ? Colors.chip.transparentize(Colors.dark ? 0.35 : 0.45) : mdh.has-hover ? Colors.hover : transparent;
+                                    border-radius: md.in-range ? 0px : 6px;
+                                    accessible-role: button;
+                                    accessible-label: md.has-events ? md.date-label + ", has events" : md.date-label;
+                                    accessible-action-default => { root.mini-pick-day(i); }
+                                    mdh := TouchArea { mouse-cursor:pointer; clicked => { root.mini-pick-day(i); } }
+                                    Rectangle {
+                                        x: (parent.width - 22px) / 2; y: 1px; width: 22px; height: 22px; border-radius: 11px;
+                                        background: md.today ? Colors.accent : md.selected ? Colors.paper : transparent;
+                                        border-width: md.selected && !md.today ? 1.5px : 0px;
+                                        border-color: Colors.accent;
+                                        Text { text:md.label; font-size:11px; font-weight: md.today || md.selected ? 700 : 400;
+                                            horizontal-alignment:center; vertical-alignment:center;
+                                            color: md.today ? (Colors.dark ? #1d1633 : white) : md.in-month ? Colors.ink : Colors.muted; }
+                                    }
+                                    if md.has-events: Rectangle {
+                                        x: (parent.width - 4px) / 2; y: 23px; width: 4px; height: 4px; border-radius: 2px;
+                                        background: Colors.accent;
+                                    }
+                                }
+                            }
+                        }
+                        // Year & 12-month picker (fast jumps across years)
+                        if root.mini-picker-open: VerticalLayout { spacing:6px;
+                            HorizontalLayout { height:28px; spacing:3px;
+                                Action { text:"‹"; width:26px; height:28px; hint:"Previous year"; trigger=>{root.mini-shift-year(-1);} }
+                                mini-year-input := LineEdit {
+                                    horizontal-stretch:1; height:28px;
+                                    text <=> root.mini-picker-year;
+                                    placeholder-text:"Year";
+                                    accessible-label:"Jump to year";
+                                    accepted(s) => { root.mini-jump-year(s); }
+                                    changed has-focus => { root.mini-year-focused = self.has-focus; }
+                                }
+                                Action { text:"Go"; width:32px; height:28px; hint:"Jump to entered year"; trigger=>{root.mini-jump-year(root.mini-picker-year);} }
+                                Action { text:"›"; width:26px; height:28px; hint:"Next year"; trigger=>{root.mini-shift-year(1);} }
+                            }
+                            HorizontalLayout { height:24px; spacing:3px;
+                                Action { text:"-10y"; height:24px; preferred-width:36px; hint:"Back 10 years"; trigger=>{root.mini-shift-year(-10);} }
+                                Action { text:"-5y"; height:24px; preferred-width:32px; hint:"Back 5 years"; trigger=>{root.mini-shift-year(-5);} }
+                                Action { text:"Now"; height:24px; preferred-width:38px; hint:"Current year"; trigger=>{root.mini-shift-year(0);} }
+                                Action { text:"+5y"; height:24px; preferred-width:32px; hint:"Forward 5 years"; trigger=>{root.mini-shift-year(5);} }
+                                Action { text:"+10y"; height:24px; preferred-width:36px; hint:"Forward 10 years"; trigger=>{root.mini-shift-year(10);} }
+                            }
+                            month-picker-grid := Rectangle { height: 4 * 32px;
+                                property <length> cw: self.width / 3;
+                                property <length> ch: 32px;
+                                for mname[m-idx] in ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]: Rectangle {
+                                    x: Math.mod(m-idx, 3) * month-picker-grid.cw + 2px;
+                                    y: floor(m-idx / 3) * month-picker-grid.ch + 2px;
+                                    width: month-picker-grid.cw - 4px; height: month-picker-grid.ch - 4px;
+                                    border-radius: 6px;
+                                    background: (m-idx + 1) == root.mini-active-month ? Colors.accent : mph.has-hover ? Colors.hover : Colors.paper;
+                                    border-width: 1px;
+                                    border-color: (m-idx + 1) == root.mini-active-month ? Colors.accent : Colors.edge;
+                                    accessible-role: button;
+                                    accessible-label: mname + " " + root.mini-picker-year;
+                                    accessible-action-default => { root.mini-pick-month(m-idx + 1); }
+                                    mph := TouchArea { mouse-cursor:pointer; clicked => { root.mini-pick-month(m-idx + 1); } }
+                                    Text { text:mname; font-size:12px; font-weight: (m-idx + 1) == root.mini-active-month ? 700 : 500;
+                                        horizontal-alignment:center; vertical-alignment:center;
+                                        color: (m-idx + 1) == root.mini-active-month ? (Colors.dark ? #1d1633 : white) : Colors.ink; }
+                                }
+                            }
+                        }
+                        Rectangle { height:1px; background:Colors.edge; }
+                        // Calendar visibility toggles
+                        if root.cal-sources.length > 0: VerticalLayout { vertical-stretch:1; spacing:4px;
+                            Label { text:"Calendars"; font-size:12px; font-weight:600; color:Colors.muted; height:22px; }
+                            ScrollView { vertical-stretch:1; content-width:self.width;
+                                VerticalLayout { alignment:start; spacing:2px;
+                                    for c in root.cal-sources: Rectangle { height:28px; border-radius:6px; background: sh.has-hover ? Colors.hover : transparent;
+                                        HorizontalLayout { padding-left:6px; spacing:8px;
+                                            Rectangle { y:7px; width:14px; height:14px; border-radius:3px; border-width:1.5px;
+                                                border-color: c.tinted ? c.tint : Colors.accent;
+                                                background: c.shown ? (c.tinted ? c.tint : Colors.accent) : transparent; }
+                                            Label { text:c.name; color: c.shown ? Colors.ink : Colors.muted; }
+                                        }
+                                        accessible-role:checkbox; accessible-checkable:true; accessible-checked:c.shown; accessible-label:c.name;
+                                        accessible-action-default => { root.toggle-calendar(c.id); }
+                                        sh := TouchArea { mouse-cursor:pointer; clicked => { root.toggle-calendar(c.id); } }
+                                    }
+                                }
+                            }
+                        }
+                        if root.cal-sources.length == 0: Rectangle { vertical-stretch:1; }
+                    }
+                }
+                // Main calendar workspace (toolbar + view switcher + Month / Day / Work week / Week / Agenda)
                 Rectangle { horizontal-stretch:1; background:Colors.paper; border-width:1px; border-color:Colors.edge; border-radius:6px; clip:true;
                     VerticalLayout {
-                        Rectangle { height:52px; background:Colors.toolbar;
-                            HorizontalLayout { padding-left:14px; padding-right:8px; spacing:6px;
-                                VerticalLayout { alignment:center; spacing:0px;
-                                    Label { text:root.cal-title; font-size:18px; font-weight:700; height:24px; }
-                                    Label { text:root.cal-account; font-size:11px; color:Colors.muted; height:16px; }
+                        // Top toolbar: visible range title, Today, Prev/Next, Print, New event
+                        Rectangle { height:48px; background:Colors.toolbar;
+                            HorizontalLayout { padding-left:14px; padding-right:8px; spacing:5px;
+                                VerticalLayout { alignment:center; spacing:0px; horizontal-stretch:1;
+                                    Label { text:root.cal-title; font-size:17px; font-weight:700; height:22px; }
+                                    Label { text:root.cal-account; font-size:11px; color:Colors.muted; height:15px; }
                                 }
-                                Rectangle { }
-                                Action { text:"Today"; trigger=>{root.cmd("Today");} }
-                                Action { text:"‹"; hint:"Previous month"; trigger=>{root.cmd("Previous month");} }
-                                Action { text:"›"; hint:"Next month"; trigger=>{root.cmd("Next month");} }
+                                Action { text:"Today"; hint:"Go to today (T)"; trigger=>{root.cmd("Today");} }
+                                Action { text:"‹"; width:30px; hint:"Previous " + root.cal-view; trigger=>{root.cmd("Previous period");} }
+                                Action { text:"›"; width:30px; hint:"Next " + root.cal-view; trigger=>{root.cmd("Next period");} }
                                 Action { text:"Print"; hint:"Print calendar (Ctrl+P)"; trigger=>{root.cmd("Print");} }
-                                Action { text:"New event"; primary:true; trigger=>{root.cmd("New event");} }
+                                Action { text:"New event"; primary:true; hint:"New event (Ctrl+N)"; trigger=>{root.cmd("New event");} }
                             }
+                        }
+                        // Second toolbar strip: Outlook-style view switcher
+                        Rectangle { height:36px; background:Colors.toolbar;
+                            HorizontalLayout { padding-left:14px; padding-right:8px; spacing:4px; alignment:start;
+                                for vw in [
+                                    { id: "day", label: "Day", key: "1" },
+                                    { id: "work-week", label: "Work week", key: "2" },
+                                    { id: "week", label: "Week", key: "3" },
+                                    { id: "month", label: "Month", key: "4" },
+                                    { id: "agenda", label: "Agenda", key: "5" },
+                                ]: Action {
+                                    text: vw.label;
+                                    height: 28px;
+                                    y: 3px;
+                                    primary: root.cal-view == vw.id;
+                                    hint: vw.label + " view (" + vw.key + ")";
+                                    trigger => { root.set-calendar-view(vw.id); }
+                                }
+                            }
+                            Rectangle { y:parent.height - 1px; height:1px; background:Colors.edge; }
                         }
                         if root.search-error != "": VerticalLayout { padding-left:14px; padding-right:14px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
                             Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
                         }
-                        HorizontalLayout { height:26px;
-                            for name in ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]: Label { text:name; horizontal-stretch:1; horizontal-alignment:center; font-size:11px; color:Colors.muted; font-weight:600; }
+
+                        // === MONTH VIEW ===
+                        if root.cal-view == "month": VerticalLayout { vertical-stretch:1;
+                            HorizontalLayout { height:26px;
+                                for name in ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]: Label { text:name; horizontal-stretch:1; horizontal-alignment:center; font-size:11px; color:Colors.muted; font-weight:600; }
+                            }
+                            grid := Rectangle { vertical-stretch:1;
+                                property <length> cw: self.width / 7;
+                                property <length> ch: self.height / 6;
+                                for d[i] in root.cal-days: Rectangle {
+                                    x: Math.mod(i, 7) * grid.cw; y: floor(i / 7) * grid.ch; width: grid.cw; height: grid.ch;
+                                    background: d.selected ? Colors.hover : dh.has-hover ? Colors.list : transparent;
+                                    border-width: 0.5px; border-color: Colors.edge; clip: true;
+                                    accessible-role: button; accessible-label: root.cal-title + " " + d.label;
+                                    accessible-action-default => { root.pick-day(i); }
+                                    dh := TouchArea { mouse-cursor: pointer; clicked => { root.pick-day(i); } double-clicked => { root.pick-day(i); root.cmd("New event"); } }
+                                    VerticalLayout { padding:5px; spacing:2px; alignment:start;
+                                        HorizontalLayout { height:22px; alignment:start;
+                                            Rectangle { width:22px; height:22px; border-radius:11px; background: d.today ? Colors.accent : transparent;
+                                                Text { text:d.label; font-size:12px; font-weight: d.today || d.selected ? 700 : 400; horizontal-alignment:center; vertical-alignment:center;
+                                                    color: d.today ? (Colors.dark ? #1d1633 : white) : d.in-month ? Colors.ink : Colors.muted; }
+                                            }
+                                        }
+                                    }
+                                    if d.more > 0: Text { x:8px; y:29px + 3 * 19px; text:"+" + d.more + " more"; font-size:10.5px; color:Colors.muted; }
+                                }
+                                // Events sit above the day cells so a multi-day event is one bar.
+                                for b in root.cal-bars: Rectangle {
+                                    property <bool> is-picked: b.id != "" && b.id == root.cal-picked;
+                                    x: b.col * grid.cw + (b.starts ? 4px : 0px);
+                                    y: b.week * grid.ch + 29px + b.lane * 19px;
+                                    width: b.span * grid.cw - (b.starts ? 4px : 0px) - (b.ends ? 4px : 0px);
+                                    height: 17px; clip: true;
+                                    visible: self.y + self.height <= (b.week + 1) * grid.ch;
+                                    background: self.is-picked
+                                        ? (b.tinted ? b.tint.transparentize(Colors.dark ? 0.45 : 0.65) : Colors.accent.transparentize(Colors.dark ? 0.50 : 0.72))
+                                        : bh.has-hover
+                                            ? (b.tinted ? b.tint.transparentize(Colors.dark ? 0.55 : 0.72) : Colors.hover)
+                                            : (b.tinted ? b.tint.transparentize(Colors.dark ? 0.70 : 0.82) : Colors.chip);
+                                    border-width: self.is-picked ? 1px : 0px;
+                                    border-color: b.tinted ? b.tint : Colors.accent;
+                                    border-top-left-radius: b.starts ? 4px : 0px; border-bottom-left-radius: b.starts ? 4px : 0px;
+                                    border-top-right-radius: b.ends ? 4px : 0px; border-bottom-right-radius: b.ends ? 4px : 0px;
+                                    accessible-role: button; accessible-label: b.text;
+                                    accessible-action-default => { root.pick-bar(b.id, b.week * 7 + b.col); }
+                                    bh := TouchArea { mouse-cursor: pointer;
+                                        clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((self.mouse-x + (b.starts ? 4px : 0px)) / grid.cw)); }
+                                        double-clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((self.mouse-x + (b.starts ? 4px : 0px)) / grid.cw)); root.cmd("Edit"); } }
+                                    if b.starts: Rectangle { x:0px; width:3px; background: b.tinted ? b.tint : Colors.accent; }
+                                    Text { x:6px; width:parent.width - 9px; text:b.text; font-size:10.5px; font-weight:500;
+                                        color: b.tinted ? Colors.ink : Colors.chip-ink; vertical-alignment:center; overflow:elide; }
+                                }
+                            }
                         }
-                        grid := Rectangle { vertical-stretch:1;
-                            property <length> cw: self.width / 7;
-                            property <length> ch: self.height / 6;
-                            for d[i] in root.cal-days: Rectangle {
-                                x: Math.mod(i, 7) * grid.cw; y: floor(i / 7) * grid.ch; width: grid.cw; height: grid.ch;
-                                background: d.selected ? Colors.hover : dh.has-hover ? Colors.list : transparent;
-                                border-width: 0.5px; border-color: Colors.edge; clip: true;
-                                accessible-role: button; accessible-label: root.cal-title + " " + d.label;
-                                accessible-action-default => { root.pick-day(i); }
-                                dh := TouchArea { mouse-cursor: pointer; clicked => { root.pick-day(i); } double-clicked => { root.pick-day(i); root.cmd("New event"); } }
-                                VerticalLayout { padding:5px; spacing:2px; alignment:start;
-                                    HorizontalLayout { height:22px; alignment:start;
-                                        Rectangle { width:22px; height:22px; border-radius:11px; background: d.today ? Colors.accent : transparent;
-                                            Text { text:d.label; font-size:12px; font-weight: d.today || d.selected ? 700 : 400; horizontal-alignment:center; vertical-alignment:center;
-                                                color: d.today ? (Colors.dark ? #1d1633 : white) : d.in-month ? Colors.ink : Colors.muted; }
+
+                        // === DAY / WORK WEEK / WEEK TIME-GRID VIEWS ===
+                        if root.cal-view == "day" || root.cal-view == "work-week" || root.cal-view == "week": VerticalLayout { vertical-stretch:1;
+                            // Day column headers
+                            Rectangle { height:44px; background:Colors.paper;
+                                HorizontalLayout {
+                                    Rectangle { width:54px; }
+                                    for c[ci] in root.cal-cols: Rectangle { horizontal-stretch:1;
+                                        background: c.selected ? Colors.hover : colh.has-hover ? Colors.list : transparent;
+                                        Rectangle { x:0px; y:0px; width:1px; height:parent.height; background:Colors.edge; }
+                                        accessible-role: button; accessible-label: c.label + " " + c.sublabel;
+                                        accessible-action-default => { root.pick-grid-day(ci); }
+                                        colh := TouchArea { mouse-cursor:pointer; clicked => { root.pick-grid-day(ci); } }
+                                        VerticalLayout { alignment:center; spacing:1px;
+                                            Label { text:c.label; font-size:11px; font-weight:600; color: c.today ? Colors.accent : Colors.muted; horizontal-alignment:center; height:15px; }
+                                            HorizontalLayout { alignment:center; height:22px;
+                                                Rectangle { width:24px; height:22px; border-radius:11px;
+                                                    background: c.today ? Colors.accent : transparent;
+                                                    Text { text:c.sublabel; font-size:12px; font-weight: c.today || c.selected ? 700 : 500;
+                                                        horizontal-alignment:center; vertical-alignment:center;
+                                                        color: c.today ? (Colors.dark ? #1d1633 : white) : Colors.ink; }
+                                                }
+                                            }
+                                        }
+                                        if c.selected: Rectangle { y:parent.height - 2px; height:2px; background:Colors.accent; }
+                                    }
+                                }
+                                Rectangle { y:parent.height - 1px; height:1px; background:Colors.edge; }
+                            }
+                            // All-day event strip
+                            if root.cal-allday.length > 0: Rectangle {
+                                height: max(28px, root.cal-allday-lanes * 22px + 6px);
+                                background: Colors.list;
+                                HorizontalLayout {
+                                    Rectangle { width:54px;
+                                        Text { text:"All day"; font-size:10px; color:Colors.muted; horizontal-alignment:center; vertical-alignment:center; }
+                                    }
+                                    ad-area := Rectangle { horizontal-stretch:1; clip:true;
+                                        property <length> cw: self.width / max(1, root.cal-cols.length);
+                                        for c[ci] in root.cal-cols: Rectangle {
+                                            x: ci * ad-area.cw; width: 1px; height: parent.height; background: Colors.edge;
+                                        }
+                                        for ab in root.cal-allday: Rectangle {
+                                            property <bool> is-picked: ab.id != "" && ab.id == root.cal-picked;
+                                            x: ab.col * ad-area.cw + (ab.starts ? 3px : 0px);
+                                            y: 3px + ab.lane * 22px;
+                                            width: ab.span * ad-area.cw - (ab.starts ? 3px : 0px) - (ab.ends ? 3px : 0px);
+                                            height: 19px; clip:true;
+                                            border-top-left-radius: ab.starts ? 4px : 0px; border-bottom-left-radius: ab.starts ? 4px : 0px;
+                                            border-top-right-radius: ab.ends ? 4px : 0px; border-bottom-right-radius: ab.ends ? 4px : 0px;
+                                            background: self.is-picked
+                                                ? (ab.tinted ? ab.tint.transparentize(Colors.dark ? 0.45 : 0.65) : Colors.accent.transparentize(Colors.dark ? 0.50 : 0.72))
+                                                : abh.has-hover
+                                                    ? (ab.tinted ? ab.tint.transparentize(Colors.dark ? 0.55 : 0.72) : Colors.hover)
+                                                    : (ab.tinted ? ab.tint.transparentize(Colors.dark ? 0.70 : 0.82) : Colors.chip);
+                                            border-width: self.is-picked ? 1px : 0px;
+                                            border-color: ab.tinted ? ab.tint : Colors.accent;
+                                            accessible-role: button; accessible-label: "All day: " + ab.text;
+                                            accessible-action-default => { root.pick-calendar-event(ab.id, ab.date); }
+                                            abh := TouchArea { mouse-cursor:pointer;
+                                                clicked => { root.pick-calendar-event(ab.id, ab.date); }
+                                                double-clicked => { root.pick-calendar-event(ab.id, ab.date); root.cmd("Edit"); } }
+                                            if ab.starts: Rectangle { x:0px; width:3px; background: ab.tinted ? ab.tint : Colors.accent; }
+                                            Text { x:6px; width:parent.width - 9px; text:ab.text; font-size:11px; font-weight:600;
+                                                color: ab.tinted ? Colors.ink : Colors.chip-ink; vertical-alignment:center; overflow:elide; }
                                         }
                                     }
                                 }
-                                if d.more > 0: Text { x:8px; y:29px + 3 * 19px; text:"+" + d.more + " more"; font-size:10.5px; color:Colors.muted; }
+                                Rectangle { y:parent.height - 1px; height:1px; background:Colors.edge; }
                             }
-                            // Events sit above the day cells so a multi-day event is one bar.
-                            for b in root.cal-bars: Rectangle {
-                                x: b.col * grid.cw + (b.starts ? 4px : 0px);
-                                y: b.week * grid.ch + 29px + b.lane * 19px;
-                                width: b.span * grid.cw - (b.starts ? 4px : 0px) - (b.ends ? 4px : 0px);
-                                height: 17px; clip: true;
-                                visible: self.y + self.height <= (b.week + 1) * grid.ch;
-                                background: b.id != "" && b.id == root.cal-picked ? Colors.accent.transparentize(0.35) : bh.has-hover ? Colors.accent.transparentize(0.6) : Colors.chip;
-                                border-top-left-radius: b.starts ? 4px : 0px; border-bottom-left-radius: b.starts ? 4px : 0px;
-                                border-top-right-radius: b.ends ? 4px : 0px; border-bottom-right-radius: b.ends ? 4px : 0px;
-                                accessible-role: button; accessible-label: b.text;
-                                accessible-action-default => { root.pick-bar(b.id, b.week * 7 + b.col); }
-                                bh := TouchArea { mouse-cursor: pointer;
-                                    clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((self.mouse-x + (b.starts ? 4px : 0px)) / grid.cw)); }
-                                    double-clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((self.mouse-x + (b.starts ? 4px : 0px)) / grid.cw)); root.cmd("Edit"); } }
-                                if b.tinted && b.starts: Rectangle { x:0px; width:3px; background:b.tint; }
-                                Text { x:5px; width:parent.width - 8px; text:b.text; font-size:10.5px; color:Colors.chip-ink; vertical-alignment:center; overflow:elide; }
+                            // Scrollable 24-hour time grid (52px per hour = 1248px)
+                            time-scroll := ScrollView { vertical-stretch:1; content-width:self.width;
+                                property <int> scroll-token: root.cal-scroll-rev;
+                                changed scroll-token => {
+                                    self.content-y = -min(max(0px, 24 * 52px - self.visible-height), root.cal-scroll-y);
+                                }
+                                init => {
+                                    self.content-y = -root.cal-scroll-y;
+                                }
+                                Rectangle { height: 24 * 52px; width: parent.width; background: Colors.paper;
+                                    // Left hour labels (00:00 .. 23:00)
+                                    for h in [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]: Rectangle {
+                                        x: 0px; y: h * 52px; width: 54px; height: 52px;
+                                        Text { x:4px; y: -6px; width: 44px; text: (h < 10 ? "0" + h : "" + h) + ":00";
+                                            font-size:10.5px; color:Colors.muted; horizontal-alignment:right; visible: h > 0; }
+                                    }
+                                    // Columns, hour lines, empty slot click targets, timed event blocks, and "now" line
+                                    slots := Rectangle { x: 54px; y: 0px; width: parent.width - 54px; height: parent.height;
+                                        property <length> cw: self.width / max(1, root.cal-cols.length);
+                                        // Column backgrounds & empty-slot click areas
+                                        for c[ci] in root.cal-cols: Rectangle {
+                                            x: ci * slots.cw; y: 0px; width: slots.cw; height: parent.height;
+                                            background: c.today ? Colors.chip.transparentize(Colors.dark ? 0.85 : 0.88) : transparent;
+                                            Rectangle { x:0px; y:0px; width:1px; height:parent.height; background:Colors.edge; }
+                                            accessible-role: button;
+                                            accessible-label: c.label + " " + c.sublabel + ", click a time slot to add an event";
+                                            accessible-action-default => { root.create-event-at(ci, 9); }
+                                            TouchArea { mouse-cursor: pointer;
+                                                clicked => { root.create-event-at(ci, max(0, min(23, floor(self.mouse-y / 52px)))); }
+                                            }
+                                        }
+                                        // Horizontal hour lines & subtle half-hour lines
+                                        for h in [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]: Rectangle {
+                                            x: 0px; y: h * 52px; width: parent.width; height: 1px; background: Colors.edge;
+                                        }
+                                        for h in [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]: Rectangle {
+                                            x: 0px; y: h * 52px + 26px; width: parent.width; height: 1px;
+                                            background: Colors.edge.transparentize(0.55);
+                                        }
+                                        // Timed event blocks (overlapping events sit side-by-side)
+                                        for b in root.cal-blocks: Rectangle {
+                                            property <bool> is-picked: b.id != "" && b.id == root.cal-picked;
+                                            x: b.day-col * slots.cw + (b.col * slots.cw / max(1, b.cols)) + 2px;
+                                            y: b.start-min * 52px / 60 + 1px;
+                                            width: max(18px, (b.span * slots.cw / max(1, b.cols)) - 4px);
+                                            height: max(22px, (b.end-min - b.start-min) * 52px / 60 - 2px);
+                                            border-radius: 5px; clip: true;
+                                            background: self.is-picked
+                                                ? (b.tinted ? b.tint.transparentize(Colors.dark ? 0.45 : 0.65) : Colors.accent.transparentize(Colors.dark ? 0.50 : 0.72))
+                                                : tbh.has-hover
+                                                    ? (b.tinted ? b.tint.transparentize(Colors.dark ? 0.56 : 0.72) : Colors.hover)
+                                                    : (b.tinted ? b.tint.transparentize(Colors.dark ? 0.70 : 0.82) : Colors.chip);
+                                            border-width: self.is-picked ? 1.5px : 1px;
+                                            border-color: self.is-picked
+                                                ? (b.tinted ? b.tint : Colors.accent)
+                                                : (b.tinted ? b.tint.transparentize(Colors.dark ? 0.45 : 0.55) : Colors.edge);
+                                            accessible-role: button;
+                                            accessible-label: b.title + ", " + b.time + (b.place != "" ? ", " + b.place : "");
+                                            accessible-action-default => { root.pick-calendar-event(b.id, b.date); }
+                                            tbh := TouchArea { mouse-cursor: pointer;
+                                                clicked => { root.pick-calendar-event(b.id, b.date); }
+                                                double-clicked => { root.pick-calendar-event(b.id, b.date); root.cmd("Edit"); }
+                                            }
+                                            Rectangle { x:0px; y:0px; width:3.5px; height:parent.height; background: b.tinted ? b.tint : Colors.accent; }
+                                            VerticalLayout { padding-left:7px; padding-right:4px; padding-top:3px; padding-bottom:2px; spacing:1px; alignment:start;
+                                                Text { text:b.title; font-size:11.5px; font-weight:600;
+                                                    color: b.tinted ? Colors.ink : Colors.chip-ink; overflow:elide; }
+                                                if parent.height >= 36px: Text { text:b.time; font-size:10px;
+                                                    color: Colors.body; overflow:elide; }
+                                                if parent.height >= 54px && b.place != "": Text { text:b.place; font-size:10px;
+                                                    color: Colors.muted; overflow:elide; }
+                                            }
+                                        }
+                                        // Current-time ("now") indicator on today's column
+                                        if root.cal-now-col >= 0 && root.cal-now-col < root.cal-cols.length: Rectangle {
+                                            x: root.cal-now-col * slots.cw;
+                                            y: root.cal-now-mins * 52px / 60 - 1px;
+                                            width: slots.cw; height: 2px;
+                                            background: Colors.dark ? #ff6b6e : #d13438;
+                                            Rectangle { x: -4px; y: -3px; width: 8px; height: 8px; border-radius: 4px;
+                                                background: Colors.dark ? #ff6b6e : #d13438; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // === AGENDA VIEW ===
+                        if root.cal-view == "agenda": ScrollView { vertical-stretch:1; content-width:self.width;
+                            VerticalLayout { alignment:start; padding:14px; spacing:6px;
+                                if root.cal-agenda-rows.length == 0: VerticalLayout { padding:20px; spacing:10px; alignment:start;
+                                    Label { text:"No events scheduled in the next " + root.cal-agenda-days + " days."; color:Colors.muted; font-size:14px; }
+                                    HorizontalLayout { alignment:start; spacing:8px;
+                                        Action { text:"Add an event"; primary:true; trigger=>{root.cmd("New event");} }
+                                        Action { text:"Load more"; hint:"Load 30 more days"; trigger=>{root.load-more-agenda();} }
+                                    }
+                                }
+                                for row in root.cal-agenda-rows: Rectangle {
+                                    height: row.is-header ? 34px : (row.place != "" ? 60px : 46px);
+                                    property <bool> is-picked: !row.is-header && row.id != "" && row.id == root.cal-picked;
+                                    if row.is-header: VerticalLayout { alignment:end; spacing:4px;
+                                        HorizontalLayout { spacing:8px; alignment:start;
+                                            Label { text:row.header; font-size:13.5px; font-weight:700; color: row.is-today ? Colors.accent : Colors.ink; }
+                                            if row.is-today: Rectangle { height:18px; width:46px; border-radius:9px; background:Colors.chip; y:2px;
+                                                Text { text:"Today"; font-size:10px; font-weight:600; color:Colors.chip-ink; horizontal-alignment:center; vertical-alignment:center; }
+                                            }
+                                        }
+                                        Rectangle { height:1px; background:Colors.edge; }
+                                    }
+                                    if !row.is-header: Rectangle { width:parent.width; height:parent.height;
+                                        border-radius: 6px;
+                                        background: parent.is-picked ? Colors.hover : arh.has-hover ? Colors.list : Colors.paper;
+                                        border-width: 1px;
+                                        border-color: parent.is-picked ? Colors.accent : Colors.edge;
+                                        accessible-role: button;
+                                        accessible-label: row.title + ", " + row.time + (row.place != "" ? ", " + row.place : "");
+                                        accessible-action-default => { root.pick-calendar-event(row.id, row.date); }
+                                        arh := TouchArea { mouse-cursor:pointer;
+                                            clicked => { root.pick-calendar-event(row.id, row.date); }
+                                            double-clicked => { root.pick-calendar-event(row.id, row.date); root.cmd("Edit"); }
+                                        }
+                                        Rectangle { x:8px; y:8px; width:4px; height:parent.height - 16px; border-radius:2px;
+                                            background: row.tinted ? row.tint : Colors.accent; }
+                                        HorizontalLayout { padding-left:20px; padding-right:12px; padding-top:6px; padding-bottom:6px; spacing:12px;
+                                            Label { text:row.time; width:116px; font-size:12px; color:Colors.body; font-weight:500; }
+                                            VerticalLayout { alignment:center; spacing:1px; horizontal-stretch:1;
+                                                Label { text:row.title; font-weight:600; font-size:13px; }
+                                                if row.place != "": Label { text:row.place; font-size:11.5px; color:Colors.muted; }
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.cal-agenda-rows.length > 0: HorizontalLayout { alignment:center; padding-top:8px; padding-bottom:8px;
+                                    Action { text:"Load more"; hint:"Load 30 more days of upcoming events"; trigger=>{root.load-more-agenda();} }
+                                }
                             }
                         }
                     }
                 }
-                Rectangle { width:300px; background:Colors.list; border-width:1px; border-color:Colors.edge; border-radius:6px;
+                // Right pane: selected day summary and event details (shared across all calendar views)
+                Rectangle { width:276px; background:Colors.list; border-width:1px; border-color:Colors.edge; border-radius:6px;
                     VerticalLayout {
-                        Rectangle { height:52px; background:Colors.toolbar;
+                        Rectangle { height:48px; background:Colors.toolbar;
                             HorizontalLayout { padding-left:14px; padding-right:6px; spacing:3px;
-                                Label { text:root.agenda-title; font-size:14px; font-weight:700; horizontal-stretch:1; }
+                                Label { text:root.agenda-title; font-size:13.5px; font-weight:700; horizontal-stretch:1; }
                                 for action in root.tools: Action { text:action; visible: action != "New event"; width: action == "New event" ? 0px : self.preferred-width; trigger=>{root.cmd(action);} }
                             }
                         }
@@ -544,21 +932,6 @@ export component Desktop inherits Window {
                                         }
                                     }
                                 }
-                            }
-                        }
-                        if root.cal-sources.length > 0: VerticalLayout { padding:8px; padding-top:4px; spacing:2px;
-                            Rectangle { height:1px; background:Colors.edge; }
-                            Label { text:"Calendars"; font-size:12px; font-weight:600; color:Colors.muted; height:26px; }
-                            for c in root.cal-sources: Rectangle { height:28px; border-radius:6px; background: sh.has-hover ? Colors.hover : transparent;
-                                HorizontalLayout { padding-left:6px; spacing:8px;
-                                    Rectangle { y:7px; width:14px; height:14px; border-radius:3px; border-width:1.5px;
-                                        border-color: c.tinted ? c.tint : Colors.accent;
-                                        background: c.shown ? (c.tinted ? c.tint : Colors.accent) : transparent; }
-                                    Label { text:c.name; color: c.shown ? Colors.ink : Colors.muted; }
-                                }
-                                accessible-role:checkbox; accessible-checkable:true; accessible-checked:c.shown; accessible-label:c.name;
-                                accessible-action-default => { root.toggle-calendar(c.id); }
-                                sh := TouchArea { mouse-cursor:pointer; clicked => { root.toggle-calendar(c.id); } }
                             }
                         }
                     }
