@@ -116,10 +116,69 @@ impl Drop for EventLockGuard<'_> {
 const RECLASSIFY_BATCH: usize = 64;
 /// Whether a store error is a lock conflict or a busy store, which clears
 /// once the other writer is done.
+const ACCOUNT_FAMILIES: &[&str] = &[
+    "alias",
+    "auto-replies",
+    "backfill",
+    "picture-sync",
+    "brief",
+    "cal-dirty",
+    "cal-pending",
+    "cat-rename",
+    "categories",
+    "calendars",
+    "conv",
+    "convstat",
+    "correspondent",
+    "cursor",
+    "dirty",
+    "folder-layout",
+    "folder-coverage",
+    "folder-job",
+    "folder-target",
+    "focused-reindex",
+    "label",
+    "list",
+    "members",
+    "msgid",
+    "organizer-version",
+    "override",
+    "pending",
+    "pending-message",
+    "record",
+    "refby",
+    "reindex",
+    "reminded",
+    "remote",
+    "search",
+    "sequence",
+    "signature",
+    "pictures",
+    "tablist",
+    "tabstat",
+    "tabthread",
+    "thread",
+    "topic",
+    "woke",
+];
+#[derive(Debug)]
+struct RemoteChanged;
+impl std::fmt::Display for RemoteChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Remote mapping changed")
+    }
+}
+impl std::error::Error for RemoteChanged {}
 fn transient(e: &(dyn std::error::Error + 'static)) -> bool {
-    e.downcast_ref::<rocksdb::Error>().is_some_and(|e| {
-        matches!(e.kind(), rocksdb::ErrorKind::Busy | rocksdb::ErrorKind::TimedOut | rocksdb::ErrorKind::TryAgain)
-    })
+    e.is::<RemoteChanged>()
+        || e.downcast_ref::<rocksdb::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                rocksdb::ErrorKind::Busy
+                    | rocksdb::ErrorKind::TimedOut
+                    | rocksdb::ErrorKind::TryAgain
+            )
+        })
 }
 fn counts(bytes: Option<Vec<u8>>) -> (u64, u64) {
     match bytes {
@@ -429,6 +488,8 @@ pub struct Store {
     category_accounts: Mutex<std::collections::HashMap<String, std::sync::Arc<CategoryAccountState>>>,
     /// Per-(account, event) locks serializing calendar category toggles and edits.
     event_locks: Mutex<std::collections::HashMap<(String, String), std::sync::Arc<EventLockState>>>,
+    folder_dispatch: Mutex<std::collections::HashMap<String, std::sync::Arc<Mutex<()>>>>,
+    folder_events: Mutex<std::collections::BTreeMap<(String, String), Value>>,
     pub(crate) mail_retries: crate::timed::Retries,
     /// Per account, bumped when a user Focused Inbox sender override starts
     /// and when it is stored; prevents a concurrent sync from wiping it with
@@ -554,6 +615,8 @@ impl Store {
             #[cfg(test)]
             deadlocks: AtomicU64::new(0),
             inline_cache: Default::default(),
+            folder_dispatch: Default::default(),
+            folder_events: Default::default(),
             mail_retries: Default::default(),
             auto_reply_versions: Default::default(),
             category_accounts: Default::default(),
@@ -593,6 +656,7 @@ impl Store {
         store.kept_at_startup = crate::print::sweep_root(root, crate::print::PRINT_LIFETIME);
         // Open runs on the storage worker before any provider job can claim a draft.
         for account in store.accounts()? {
+            store.recover_folders(&account.id)?;
             for row in store.rows(key(&["record", &account.id, "drafts"])) {
                 let Ok(d) = store.unpack(&row?.1) else { continue };
                 if d["delivery"] == "sending" {
@@ -1169,12 +1233,7 @@ impl Store {
             let k = key(&["account", account]);
             let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
             tx.delete(&k)?;
-            for family in [
-                "alias", "auto-replies", "backfill", "picture-sync", "brief", "cal-dirty", "cal-pending", "cat-rename", "categories", "calendars", "conv", "convstat", "correspondent", "cursor", "dirty",
-                "focused-reindex", "label", "list",
-                "members", "msgid", "organizer-version", "override", "pending", "record", "refby", "reindex", "reminded", "remote", "search",
-                "sequence", "signature", "pictures", "tablist", "tabstat", "tabthread", "thread", "topic", "woke",
-            ] {
+            for family in ACCOUNT_FAMILIES {
                 for row in self.rows(key(&[family, account])) {
                     tx.delete(row?.0)?;
                 }
@@ -1188,6 +1247,7 @@ impl Store {
             self.commit(tx)?;
             Ok(config)
         })?;
+        self.folder_events.lock().unwrap_or_else(|e| e.into_inner()).retain(|(a,_),_| a != account);
         self.category_accounts.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
         self.auto_reply_versions.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
         self.override_versions.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
@@ -1215,7 +1275,14 @@ impl Store {
             let mut changed = false;
             if let Some(rows) = replace {
                 if config["folders"] != *rows {
+                    let ids: BTreeSet<_> = rows.as_array().into_iter().flatten().filter_map(|r| r["id"].as_str()).collect();
+                    for f in config["folders"].as_array().into_iter().flatten() {
+                        if !f["id"].as_str().is_some_and(|id| ids.contains(id)) {
+                            tx.delete(key(&["folder-coverage", account, &val(f,"/id")]))?;
+                        }
+                    }
                     config["folders"] = rows.clone();
+                    config["foldersDiscovered"] = json!(false);
                     changed = true;
                 }
             }
@@ -1232,6 +1299,12 @@ impl Store {
             }
             if !changed {
                 return Ok(());
+            }
+            let layout_key = key(&["folder-layout", account]);
+            if let Some(raw) = tx.get_for_update(&layout_key, true)? {
+                let mut layout: FolderLayout = self.folder_decode(&raw)?;
+                layout.revision += 1;
+                tx.put(layout_key, self.pack(&json!(layout)))?;
             }
             tx.put(k, self.pack(&config))?;
             self.commit(tx)
@@ -1410,6 +1483,9 @@ impl Store {
         brief["to"] = json!(recipients(msg));
         brief["attach"] = json!(msg["hasAttachments"] == true);
         brief["folder"] = json!(folder);
+        if msg["pendingPurge"].is_string() {
+            brief["preview"] = json!("Waiting to delete");
+        }
         let mut keys = vec![
             key(&["list", account, &folder, &sort, id]),
             self.tab_key(account, id, msg),
@@ -2693,7 +2769,7 @@ impl Store {
             let mut ctx = WriteBatchCtx::default();
             let mut covered = 0;
             for (id, old) in &locked {
-                if old["folder"] != folder || self.group(&tx, account, id, old)? != target {
+                if old["pendingPurge"].is_string() || old["folder"] != folder || self.group(&tx, account, id, old)? != target {
                     continue;
                 }
                 covered += 1;
@@ -2779,6 +2855,10 @@ impl Store {
                     tx.put(
                         key(&["pending", account, &format!("{seq:016x}")]),
                         self.pack(&json!({"message":id,"action":action,"sequence":seq})),
+                    )?;
+                    tx.put(
+                        key(&["pending-message", account, id, &format!("{seq:016x}")]),
+                        key(&["pending", account, &format!("{seq:016x}")]),
                     )?;
                     *dirty_adds.entry(id).or_insert(0) += 1;
                 }
@@ -3681,7 +3761,7 @@ impl Store {
                 let mut ctx = WriteBatchCtx::default();
                 let mut changed = 0;
                 for (id, old) in &locked {
-                    if old["folder"] != folder
+                    if old["folder"] != folder || old["pendingPurge"].is_string()
                         || !val(old, "/from/emailAddress/address").trim().eq_ignore_ascii_case(&addr)
                     {
                         continue;
@@ -4378,6 +4458,7 @@ impl Store {
                 let mut ctx = WriteBatchCtx::default();
                 for (mid, bytes) in records {
                     let old = self.unpack(&bytes)?;
+                    if old["pendingPurge"].is_string() { continue; }
                     let raw_cats: Vec<String> = old["categories"]
                         .as_array()
                         .into_iter()
@@ -4726,6 +4807,9 @@ impl Store {
         action: &Value,
         ctx: &mut WriteBatchCtx,
     ) -> Result<()> {
+        if msg["pendingPurge"].is_string() {
+            return Err("Waiting to delete this message".into());
+        }
         let action_type = val(action, "/type");
         let mut cleaned;
         let action = if matches!(action_type.as_str(), "categorize" | "uncategorize") {
@@ -4812,6 +4896,9 @@ impl Store {
             tx.delete(Self::record_key(account, "wake", id))?;
         }
         if msg[field] != value {
+            if matches!(field, "folder" | "isRead") {
+                msg["localEdit"] = json!(uid());
+            }
             msg[field] = value;
             let should_queue = if account == "sample" {
                 false
@@ -4835,6 +4922,9 @@ impl Store {
             let tx = self.tx();
             let bytes = tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
             if action["type"] == "wake" && action["at"].is_number() {
+                if let Some(row) = &bytes {
+                    if self.unpack(row)?["pendingPurge"].is_string() { return Ok(()); }
+                }
                 let k = Self::record_key(account, "wake", id);
                 if let Some(timer) = tx.get_for_update(&k, true)? {
                     if self.unpack(&timer)?["at"] == action["at"] {
@@ -5176,16 +5266,10 @@ impl Store {
     /// Counts all remaining per-account keys across every family (for account-removal race tests).
     #[cfg(test)]
     pub fn all_keys_for_account(&self, account: &str) -> usize {
-        [
-            "alias", "auto-replies", "backfill", "picture-sync", "brief", "cal-dirty", "cal-pending", "cat-rename", "categories", "calendars", "conv", "convstat",
-            "correspondent", "cursor", "dirty", "focused-reindex", "label", "list",
-            "members", "msgid", "organizer-version", "override", "pending", "record",
-            "refby", "reindex", "reminded", "remote", "search", "sequence", "signature", "pictures",
-            "tablist", "tabstat", "tabthread", "thread", "topic", "woke",
-        ]
-        .into_iter()
-        .map(|fam| self.rows(key(&[fam, account])).count())
-        .sum()
+        ACCOUNT_FAMILIES
+            .iter()
+            .map(|fam| self.rows(key(&[fam, account])).count())
+            .sum()
     }
     pub fn rules(&self, account: &str) -> Result<Vec<Value>> {
         self.rows(key(&["record", account, "Rules"]))
@@ -5215,7 +5299,7 @@ impl Store {
             return Ok(false);
         };
         let old = self.unpack(&data)?;
-        if old["folder"] != folder {
+        if old["folder"] != folder || old["pendingPurge"].is_string() {
             return Ok(false);
         }
         let mut msg = old.clone();
@@ -5336,7 +5420,7 @@ impl Store {
     fn remove_remote_once(&self, account: &str, folder: &str, remote: &str) -> Result<()> {
         let tx = self.tx();
         let rk = key(&["remote", account, remote]);
-        let Some(ptr) = tx.get_for_update(&rk, true)? else {
+        let Some(ptr) = tx.get(&rk)? else {
             return Ok(());
         };
         let id = String::from_utf8(ptr)?;
@@ -5344,6 +5428,9 @@ impl Store {
         let Some(row) = tx.get_for_update(&mk, true)? else {
             return Ok(());
         };
+        if tx.get_for_update(&rk, true)?.as_deref() != Some(id.as_bytes()) {
+            return Err(Box::new(RemoteChanged));
+        }
         let msg = self.unpack(&row)?;
         if msg["folder"] != folder
             || msg["remote"] != remote
@@ -5379,7 +5466,19 @@ impl Store {
                 let Some(bytes) = tx.get(&k)? else { continue };
                 let pending = self.unpack(&bytes)?;
                 if pending["message"] == id {
+                    if pending["action"]["job"].is_string() {
+                        return Err("Folder receipt required".into());
+                    }
                     if !keep || pending["action"]["source"].is_string() {
+                        tx.delete(key(&[
+                            "pending-message",
+                            account,
+                            id,
+                            &format!(
+                                "{:016x}",
+                                pending["sequence"].as_u64().ok_or("Missing sequence")?
+                            ),
+                        ]))?;
                         tx.delete(k)?;
                     } else {
                         remaining += 1;
@@ -5421,13 +5520,13 @@ impl Store {
         self.retrying(|| {
             let tx = self.tx();
             let mk = Self::record_key(account, "Mail", id);
-            let mut msg = self.unpack(
-                &tx.get_for_update(&mk, true)?
-                    .ok_or("Pending message disappeared")?,
-            )?;
-            if tx.get_for_update(k, true)?.is_none() {
-                return Ok(());
+            let row = tx.get_for_update(&mk, true)?;
+            let Some(bytes) = tx.get_for_update(k, true)? else { return Ok(()) };
+            let p = self.unpack(&bytes)?;
+            if p["message"] != id || p["action"]["job"].is_string() {
+                return Err("Incorrect queue receipt".into());
             }
+            let mut msg = self.unpack(&row.ok_or("Pending message disappeared")?)?;
             let old = val(&msg, "/remote");
             if old != remote {
                 tx.delete(key(&["remote", account, &old]))?;
@@ -5445,6 +5544,12 @@ impl Store {
             } else {
                 tx.put(dirty, (count - 1).to_be_bytes())?;
             }
+            tx.delete(key(&[
+                "pending-message",
+                account,
+                id,
+                &format!("{:016x}", p["sequence"].as_u64().ok_or("Missing sequence")?),
+            ]))?;
             tx.delete(k)?;
             self.commit(tx)
         })
@@ -5467,8 +5572,9 @@ impl Store {
         let ready = key(&["settings", "focused-correspondents-done"]);
         let seeded = tx.get_for_update(ready, false)?.is_some();
         let rk = key(&["remote", account, remote]);
-        let id = tx
-            .get_for_update(&rk, true)?
+        let mapping = tx.get(&rk)?;
+        let id = mapping
+            .clone()
             .map(String::from_utf8)
             .transpose()?
             .unwrap_or_else(uid);
@@ -5477,6 +5583,10 @@ impl Store {
             .get_for_update(&mk, true)?
             .map(|b| self.unpack(&b))
             .transpose()?;
+        // Resolve optimistically, then lock Mail before the remote mapping.
+        if tx.get_for_update(&rk, true)? != mapping {
+            return Err(Box::new(RemoteChanged));
+        }
         let dirty = old.is_some() && tx.get(key(&["dirty", account, &id]))?.is_some();
         if let Some(previous) = old.as_ref().filter(|_| dirty) {
             // Its conversation never changes, so it is taken even now.
@@ -5492,7 +5602,7 @@ impl Store {
         let mut msg = old.clone().unwrap_or_else(|| json!({}));
         let patch_obj = patch.as_object().ok_or("Malformed provider message")?;
         for (k, v) in patch_obj {
-            if k != "localCategories" {
+            if !matches!(k.as_str(), "localCategories" | "localEdit" | "pendingPurge") {
                 msg[k] = v.clone();
             }
         }
@@ -6206,5 +6316,1495 @@ mod search_summary_tests {
             assert!(search(q, scope, &|| false).unwrap().is_empty(), "{q}");
             legacy(&store, "1", "Plans");
         }
+    }
+}
+// Folder operations share the ordinary mail queue. A target's sequence is both
+// its receipt and the link back from a provider result to the frozen manifest.
+#[derive(Debug)]
+struct FolderConflict;
+impl std::fmt::Display for FolderConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Folder job changed")
+    }
+}
+impl std::error::Error for FolderConflict {}
+const FOLDER_BYTES: usize = 8 * 1024 * 1024;
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct FolderLayout {
+    version: u8,
+    incarnation: String,
+    revision: u64,
+    favorites: Vec<String>,
+    folder_order: Option<Vec<String>>,
+    favorite_order: Option<Vec<String>>,
+}
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct FolderJob {
+    version: u8,
+    account: String,
+    incarnation: String,
+    folder: String,
+    job: String,
+    revision: u64,
+    mode: String,
+    source: String,
+    destination: String,
+    destination_name: String,
+    role: String,
+    validity: u64,
+    destination_validity: u64,
+    cached: bool,
+    checked_at: i64,
+    phase: String,
+    total: usize,
+    chunks: usize,
+    next: usize,
+    offset: usize,
+    committed: usize,
+    queued: usize,
+    acknowledged: usize,
+    skipped: usize,
+    failed: usize,
+    stopped: bool,
+    paused: bool,
+    #[serde(default)]
+    keep_server: bool,
+    reason: String,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FolderChunk {
+    version: u8,
+    items: Vec<FolderTarget>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FolderTarget {
+    id: String,
+    remote: String,
+    edit: String,
+    sequence: Option<u64>,
+    result: String,
+    attempts: u32,
+    due: i64,
+}
+impl FolderJob {
+    fn key(&self) -> Vec<u8> {
+        key(&["folder-job", &self.account, &self.job])
+    }
+    fn target(&self, n: usize) -> Vec<u8> {
+        key(&["folder-target", &self.account, &self.job, &format!("{n:016x}")])
+    }
+    fn terminal(&self) -> bool {
+        matches!(self.phase.as_str(), "complete" | "stopped" | "cancelled")
+    }
+    fn event(&self) -> Value {
+        let mut v = json!(self);
+        v["done"] = json!(if self.next < self.chunks && !self.stopped {
+            self.committed + self.skipped
+        } else {
+            self.acknowledged + self.skipped + self.failed
+        });
+        v["more"] = json!(self.phase == "applying");
+        if self.phase == "checking" {
+            v["total"] = Value::Null;
+        }
+        v
+    }
+    fn advance(&mut self) {
+        self.revision += 1;
+        self.phase = if self.paused {
+            "paused"
+        } else if !self.stopped && self.next < self.chunks {
+            "applying"
+        } else if self.queued > 0 {
+            "queued"
+        } else if self.failed > 0 {
+            "review"
+        } else if self.stopped {
+            "stopped"
+        } else {
+            "complete"
+        }
+        .into();
+    }
+}
+fn folder_baseline(c: &Value) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut star = false;
+    let mut snoozed = false;
+    for f in c["folders"].as_array().into_iter().flatten() {
+        let id = val(f, "/id");
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        let name = val(f, "/name");
+        let snooze = name.eq_ignore_ascii_case("Snoozed") || name.eq_ignore_ascii_case("Folders/Snoozed");
+        snoozed |= name.eq_ignore_ascii_case("Snoozed") || (c["provider"] == "proton" && snooze);
+        let rank = match val(f, "/role").as_str() {
+            "inbox" => 0,
+            "starred" => {
+                star = true;
+                1
+            }
+            "drafts" => 3,
+            "sent" => 4,
+            "draft" => 5,
+            _ if snooze => 6,
+            "archive" => 7,
+            "junk" | "spam" => 8,
+            "trash" => 9,
+            "label" => 11,
+            _ => 10,
+        };
+        rows.push((rank, format!("provider:{id}")));
+    }
+    if !star {
+        rows.push((1, "local:@star".into()));
+    }
+    rows.push((2, "local:@draft".into()));
+    rows.push((5, "local:@scheduled".into()));
+    if !snoozed {
+        rows.push((6, "local:@snoozed".into()));
+    }
+    rows.sort_by_key(|r| r.0);
+    rows.into_iter().map(|r| r.1).collect()
+}
+fn projected(saved: &[String], base: &[String]) -> Vec<String> {
+    let mut left: BTreeSet<_> = base.iter().collect();
+    saved
+        .iter()
+        .chain(base)
+        .filter(|id| left.remove(*id))
+        .cloned()
+        .collect()
+}
+impl Store {
+    fn folder_decode<T: serde::de::DeserializeOwned>(&self, bytes: &[u8]) -> Result<T> {
+        let v = self.unpack(bytes)?;
+        if v["version"] != 1 {
+            return Err("Unsupported folder data version".into());
+        }
+        Ok(serde_json::from_value(v)?)
+    }
+    fn project_layout(l: &mut FolderLayout, base: &[String]) {
+        let available: BTreeSet<_> = base.iter().collect();
+        let mut seen = BTreeSet::new();
+        l.favorites
+            .retain(|i| available.contains(i) && seen.insert(i.clone()));
+        for (o, ids) in [
+            (&mut l.folder_order, base),
+            (&mut l.favorite_order, l.favorites.as_slice()),
+        ] {
+            if let Some(saved) = o {
+                let order = projected(saved, ids);
+                *o = (order != *ids).then_some(order);
+            }
+        }
+    }
+    fn layout(&self, a: &str, edit: Option<&Value>) -> Result<(FolderLayout, Value)> {
+        if let (None, Some(raw)) = (edit, self.db.get(key(&["folder-layout", a]))?) {
+            let config = self.config(a)?;
+            let mut layout = self.folder_decode(&raw)?;
+            Self::project_layout(&mut layout, &folder_baseline(&config));
+            return Ok((layout, config));
+        }
+        self.retrying(|| {
+            let tx = self.tx();
+            let config = self.unpack(
+                &tx.get_for_update(key(&["account", a]), false)?
+                    .ok_or("Account missing")?,
+            )?;
+            let k = key(&["folder-layout", a]);
+            let original = tx.get_for_update(&k, true)?;
+            let mut l: FolderLayout = match &original {
+                Some(b) => self.folder_decode(b)?,
+                None => FolderLayout {
+                    version: 1,
+                    incarnation: uid(),
+                    revision: 0,
+                    favorites: vec![],
+                    folder_order: None,
+                    favorite_order: None,
+                },
+            };
+            let base = folder_baseline(&config);
+            if let Some(b) = edit {
+                if b["revision"] != l.revision || b["incarnation"] != l.incarnation {
+                    return Err("Folder list changed".into());
+                }
+                let id = val(b, "/folder");
+                if !base.contains(&id) {
+                    return Err("Folder missing".into());
+                }
+                let fav = b["section"] == "favorites";
+                let cmd = val(b, "/action");
+                match cmd.as_str() {
+                    "pin" => {
+                        if !l.favorites.contains(&id) {
+                            l.favorites.push(id.clone());
+                            if let Some(o) = &mut l.favorite_order {
+                                o.push(id)
+                            }
+                        }
+                    }
+                    "unpin" => {
+                        l.favorites.retain(|i| i != &id);
+                        if let Some(o) = &mut l.favorite_order {
+                            o.retain(|i| i != &id)
+                        }
+                    }
+                    "up" | "down" | "reset" => {
+                        let (order, default) = if fav {
+                            (&mut l.favorite_order, &l.favorites)
+                        } else {
+                            (&mut l.folder_order, &base)
+                        };
+                        if cmd == "reset" {
+                            *order = None
+                        } else {
+                            let mut ids = projected(order.as_deref().unwrap_or_default(), default);
+                            let i = ids.iter().position(|s| s == &id).ok_or("Folder missing")?;
+                            let visible = |j: &usize| !fav || base.contains(&ids[*j]);
+                            let j = if cmd == "up" {
+                                (0..i).rev().find(visible)
+                            } else {
+                                (i + 1..ids.len()).find(visible)
+                            }
+                            .ok_or("No adjacent folder")?;
+                            ids.swap(i, j);
+                            *order = (ids != *default).then_some(ids);
+                        }
+                    }
+                    _ => return Err("Unknown layout action".into()),
+                }
+                l.revision += 1;
+            }
+            if edit.is_some() || original.is_none() {
+                tx.put(k, self.pack(&json!(l)))?;
+                tx.commit()?;
+            }
+            Self::project_layout(&mut l, &base);
+            Ok((l, config))
+        })
+    }
+    // Called only after a completed discovery. A sparse, provisional
+    // change_folders update must not discard hidden shortcuts.
+    pub(crate) fn prune_layout(&self, a: &str) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let account = key(&["account", a]);
+            let mut c = self.unpack(
+                &tx.get_for_update(&account, true)?
+                    .ok_or("Missing account")?,
+            )?;
+            if matches!(c["provider"].as_str(), Some("imap" | "proton"))
+                && c["foldersDiscovered"] != true
+            {
+                c["foldersDiscovered"] = json!(true);
+                tx.put(account, self.pack(&c))?;
+            }
+            let k = key(&["folder-layout", a]);
+            let Some(raw) = tx.get_for_update(&k, true)? else {
+                tx.commit()?;
+                return Ok(());
+            };
+            let mut l: FolderLayout = self.folder_decode(&raw)?;
+            let base: BTreeSet<_> = folder_baseline(&c).into_iter().collect();
+            let original = json!(l);
+            for ids in [Some(&mut l.favorites), l.favorite_order.as_mut(), l.folder_order.as_mut()].into_iter().flatten() {
+                let mut seen = BTreeSet::new();
+                ids.retain(|id| (id.starts_with("local:") || base.contains(id)) && seen.insert(id.clone()));
+            }
+            if original != json!(l) {
+                l.revision += 1;
+                tx.put(k, self.pack(&json!(l)))?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+    pub(crate) fn edit_layout(&self, a: &str, b: &Value) -> Result<Value> {
+        self.layout(a, Some(b))?;
+        self.folder_snapshot(a)
+    }
+    pub(crate) fn folder_coverage(&self, a: &str, id: &str, coverage: &Value) -> Result<()> {
+        let k = key(&["folder-coverage", a, id]);
+        if coverage.is_null() {
+            self.db.delete(k)?
+        } else {
+            let mut v = coverage.clone();
+            v["version"] = json!(1);
+            v["checkedAt"] = json!(Utc::now().timestamp());
+            self.db.put(k, self.pack(&v))?
+        }
+        Ok(())
+    }
+    fn coverage(&self, a: &str, c: &Value, f: &Value) -> Result<Value> {
+        if c["provider"] == "sample" {
+            return Ok(json!({"read":true,"move":true,"purge":true,"verified":true,"validity":0}));
+        }
+        let k = key(&["folder-coverage", a, &val(f, "/id")]);
+        match self.db.get(k)? {
+            Some(b) => self.folder_decode(&b),
+            None => Ok(Value::Null),
+        }
+    }
+    fn folder_access(&self, a: &str, c: &Value, id: &str) -> Result<Value> {
+        let rows = c["folders"].as_array().ok_or("Missing folders")?;
+        let f = rows.iter().find(|f| f["id"] == id).ok_or("Folder missing")?;
+        let trash = self.folder_trash(a, c)?;
+        self.folder_capability(a, c, f, &trash)
+    }
+    fn folder_trash(&self, a: &str, c: &Value) -> Result<Option<(Value, Value)>> {
+        let mut trash = c["folders"].as_array().into_iter().flatten().filter(|f| {
+            f["role"] == "trash"
+                && (c["provider"] == "sample" || f["verified"] == true)
+                && f["virtual"] != true
+        });
+        let Some(dest) = trash.next().filter(|_| trash.next().is_none()) else {
+            return Ok(None);
+        };
+        Ok(Some((dest.clone(), self.coverage(a, c, dest)?)))
+    }
+    fn folder_capability(
+        &self,
+        a: &str,
+        c: &Value,
+        f: &Value,
+        trash: &Option<(Value, Value)>,
+    ) -> Result<Value> {
+        let cov = self.coverage(a, c, f)?;
+        let role = val(f, "/role");
+        let physical = !cov.is_null()
+            && f["virtual"] != true
+            && !matches!(role.as_str(), "label" | "all" | "starred" | "search");
+        let purge = (c["provider"] == "sample" || f["verified"] == true)
+            && matches!(role.as_str(), "trash" | "junk" | "spam");
+        let (dest, dc) = trash
+            .as_ref()
+            .filter(|_| !purge)
+            .map(|(d, dc)| (d, dc))
+            .unwrap_or((&Value::Null, &Value::Null));
+        let can_move =
+            dest["id"] != f["id"] && cov["move"] == true && dc["writable"] != false && !dc.is_null();
+        let empty = physical && if purge { cov["purge"] == true } else { can_move };
+        Ok(json!({
+        "covered":!cov.is_null(),"checkedAt":cov["checkedAt"],"read":physical&&cov["read"]==true,
+        "empty":empty,"mode":if purge{"purge"}else{"move"},"role":role,
+        "validity":cov["validity"].as_u64().unwrap_or(0),"destinationValidity":dc["validity"].as_u64().unwrap_or(0),
+        "destination":val(dest,"/id"),"destinationName":val(dest,"/name")
+        }))
+    }
+    pub fn folder_snapshot(&self, a: &str) -> Result<Value> {
+        let (l, c) = self.layout(a, None)?;
+        let trash = self.folder_trash(a, &c)?;
+        let mut caps = json!({});
+        for f in c["folders"].as_array().into_iter().flatten() {
+            let id = val(f, "/id");
+            caps[format!("provider:{id}")] = self.folder_capability(a, &c, f, &trash)?;
+        }
+        let mut activities = vec![];
+        for row in self.rows(key(&["folder-job", a])) {
+            let j: FolderJob = self.folder_decode(&row?.1)?;
+            if !j.terminal() {
+                activities.push(j.event())
+            }
+        }
+        Ok(
+            json!({"account":a,"incarnation":l.incarnation,"revision":l.revision,"layout":l,"coverage":caps,"capabilities":caps,"activities":activities,"nativeFavorites":false,"nativeOrder":false}),
+        )
+    }
+    #[allow(dead_code)] // Consumed by the desktop activity pump in Package A.
+    pub fn take_folder_events(&self) -> Vec<Value> {
+        std::mem::take(&mut *self.folder_events.lock().unwrap_or_else(|e| e.into_inner()))
+            .into_values()
+            .collect()
+    }
+    fn publish_folder(&self, j: &FolderJob) -> Value {
+        let v = j.event();
+        let mut events = self.folder_events.lock().unwrap_or_else(|e| e.into_inner());
+        let e = events.entry((j.account.clone(), j.job.clone())).or_default();
+        if e["revision"].as_u64().unwrap_or(0) <= j.revision {
+            *e = v.clone();
+        }
+        v
+    }
+    fn folder_job(&self, a: &str, id: &str) -> Result<FolderJob> {
+        let j: FolderJob = self.folder_decode(
+            &self
+                .db
+                .get(key(&["folder-job", a, id]))?
+                .ok_or("Folder job missing")?,
+        )?;
+        if j.account != a
+            || j.job != id
+            || j.folder != format!("provider:{}", j.source)
+            || !matches!(j.mode.as_str(), "read" | "move" | "purge")
+            || j.next > j.chunks
+        {
+            return Err("Invalid folder job".into());
+        }
+        Ok(j)
+    }
+    fn save_folder_job(&self, tx: &Tx, j: &FolderJob) -> Result<()> {
+        let old: FolderJob =
+            self.folder_decode(&tx.get_for_update(j.key(), true)?.ok_or("Folder job missing")?)?;
+        if old.revision + 1 != j.revision {
+            return Err(Box::new(FolderConflict));
+        }
+        tx.put(j.key(), self.pack(&json!(j)))?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn forget_pending_index(&self, a: &str) -> Result<()> {
+        for row in self.rows(key(&["pending-message", a])) {
+            self.db.delete(row?.0)?;
+        }
+        Ok(())
+    }
+    fn recover_folders(&self, a: &str) -> Result<()> {
+        // Upgrade pre-index queues before any worker can settle a receipt.
+        if self.rows(key(&["folder-job", a])).next().is_some() {
+            for row in self.rows(key(&["pending", a])) {
+                let (k, raw) = row?;
+                let p = self.unpack(&raw)?;
+                if let Some(seq) = p["sequence"].as_u64() {
+                    let index = key(&[
+                        "pending-message",
+                        a,
+                        &val(&p, "/message"),
+                        &format!("{seq:016x}"),
+                    ]);
+                    if self.db.get(&index)?.is_none() {
+                        self.db.put(index, k)?;
+                    }
+                }
+            }
+        }
+        for row in self.rows(key(&["folder-job", a])) {
+            let Ok(j) = self.folder_decode::<FolderJob>(&row?.1) else {
+                continue;
+            };
+            if j.terminal() || matches!(j.phase.as_str(), "checking" | "confirm") {
+                self.clean_folder(&j)?;
+            } else if j.phase == "sending" {
+                let mut j = j;
+                j.advance();
+                self.db.put(j.key(), self.pack(&json!(j)))?;
+            }
+        }
+        Ok(())
+    }
+    fn clean_folder(&self, j: &FolderJob) -> Result<()> {
+        for row in self.rows(key(&["folder-target", &j.account, &j.job])) {
+            self.db.delete(row?.0)?;
+        }
+        self.db.delete(j.key())?;
+        Ok(())
+    }
+    fn finish_folder(&self, j: &FolderJob) -> Result<Value> {
+        let e = self.publish_folder(j);
+        if j.terminal() {
+            self.clean_folder(j)?
+        }
+        Ok(e)
+    }
+
+    fn validate_folder(&self, j: &FolderJob) -> Result<()> {
+        let (l, c) = self.layout(&j.account, None)?;
+        let cap = self.folder_access(&j.account, &c, &j.source)?;
+        if l.incarnation != j.incarnation
+            || cap["role"] != j.role
+            || cap["validity"] != j.validity
+            || (if j.mode == "read" {
+                cap["read"] != true
+            } else {
+                cap["empty"] != true
+                    || cap["mode"] != j.mode
+                    || cap["destination"] != j.destination
+                    || cap["destinationValidity"] != j.destination_validity
+            })
+        {
+            return Err("Folder access changed. Review again.".into());
+        }
+        Ok(())
+    }
+    pub(crate) fn start_folder(
+        &self,
+        a: &str,
+        b: &Value,
+        read: bool,
+        refresh: impl FnOnce() -> bool,
+    ) -> Result<Value> {
+        let (l, c) = self.layout(a, None)?;
+        if b["incarnation"] != l.incarnation || b["revision"] != l.revision {
+            return Err("Folder list changed".into());
+        }
+        let folder = val(b, "/folder");
+        let source = folder
+            .strip_prefix("provider:")
+            .ok_or("Choose a mail folder")?
+            .to_owned();
+        let offline = b["offline"] == true || c["provider"] == "sample";
+        let cap = self.folder_access(a, &c, &source)?;
+        let id = b["job"].as_str().map(str::to_owned).unwrap_or_else(uid);
+        uuid::Uuid::parse_str(&id)?;
+        let mut j = FolderJob {
+            version: 1,
+            account: a.into(),
+            incarnation: l.incarnation,
+            folder,
+            job: id,
+            revision: 1,
+            mode: if read { "read".into() } else { val(&cap, "/mode") },
+            source,
+            destination: val(&cap, "/destination"),
+            destination_name: val(&cap, "/destinationName"),
+            role: val(&cap, "/role"),
+            validity: cap["validity"].as_u64().unwrap_or(0),
+            destination_validity: cap["destinationValidity"].as_u64().unwrap_or(0),
+            cached: false,
+            checked_at: cap["checkedAt"].as_i64().unwrap_or(0),
+            phase: "checking".into(),
+            total: 0,
+            chunks: 0,
+            next: 0,
+            offset: 0,
+            committed: 0,
+            queued: 0,
+            acknowledged: 0,
+            skipped: 0,
+            failed: 0,
+            paused: false,
+            keep_server: false,
+            stopped: false,
+            reason: String::new(),
+        };
+        if offline {
+            self.validate_folder(&j)?;
+        }
+        self.retrying(|| {
+            let tx = self.tx();
+            tx.get_for_update(key(&["folder-layout", a]), true)?;
+            for row in self.rows(key(&["folder-job", a])) {
+                let other: FolderJob = self.folder_decode(&row?.1)?;
+                if other.job == j.job
+                    || (!other.terminal()
+                        && (other.folder == j.folder
+                            || matches!(other.phase.as_str(), "checking" | "applying")))
+                {
+                    return Err("Folder work is already in progress".into());
+                }
+            }
+            tx.put(j.key(), self.pack(&json!(j)))?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        self.publish_folder(&j);
+        j.cached = refresh();
+        let mut check = || -> Result<()> {
+            self.folder_job(a, &j.job)?;
+            let cap = self.folder_access(a, &self.config(a)?, &j.source)?;
+            // Discovery can supply the first coverage, a new UIDVALIDITY or a
+            // different Trash destination. Freeze these together after sync.
+            if !offline {
+                if !read {
+                    j.mode = val(&cap, "/mode");
+                }
+                j.role = val(&cap, "/role");
+                j.destination = val(&cap, "/destination");
+                j.validity = cap["validity"].as_u64().unwrap_or(0);
+                j.destination_validity = cap["destinationValidity"].as_u64().unwrap_or(0);
+            }
+            self.validate_folder(&j)?;
+            j.checked_at = cap["checkedAt"].as_i64().unwrap_or(0);
+            j.destination_name = val(&cap, "/destinationName");
+            self.capture_folder(&mut j)?;
+            self.validate_folder(&j)
+        };
+        if let Err(e) = check() {
+            self.clean_folder(&j)?;
+            j.phase = "cancelled".into();
+            j.revision += 1;
+            j.reason = e.to_string();
+            self.publish_folder(&j);
+            return Err(e);
+        }
+        j.phase = if j.total == 0 {
+            "complete"
+        } else if read {
+            "applying"
+        } else {
+            "confirm"
+        }
+        .into();
+        j.revision += 1;
+        if let Err(error) = self.retrying(|| {
+            let tx = self.tx();
+            self.save_folder_job(&tx, &j)?;
+            Ok(tx.commit()?)
+        }) {
+            self.clean_folder(&j)?;
+            return Err(error);
+        }
+        self.finish_folder(&j)
+    }
+    fn capture_folder(&self, j: &mut FolderJob) -> Result<()> {
+        let start = std::time::Instant::now();
+        let snapshot = self.db.snapshot();
+        let prefix = key(&["list", &j.account, &j.source]);
+        let mut opts = ReadOptions::default();
+        opts.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        let mut chunk = FolderChunk {
+            version: 1,
+            items: vec![],
+        };
+        let mut bytes = 0;
+        let mut size = 0;
+        let mut seen = BTreeSet::new();
+        let mut flush = |j: &mut FolderJob, chunk: &mut FolderChunk| -> Result<()> {
+            if chunk.items.is_empty() {
+                return Ok(());
+            }
+            let data = self.pack(&json!(chunk));
+            size += data.len();
+            if size > 256 * 1024 * 1024 {
+                return Err("Folder manifest too large".into());
+            }
+            self.retrying(|| {
+                let tx = self.tx();
+                tx.put(j.target(j.chunks), &data)?;
+                let current: FolderJob =
+                    self.folder_decode(&tx.get_for_update(j.key(), false)?.ok_or("Cancelled")?)?;
+                if current.phase != "checking" {
+                    return Err("Cancelled".into());
+                }
+                Ok(tx.commit()?)
+            })?;
+            j.chunks += 1;
+            j.total += chunk.items.len();
+            chunk.items.clear();
+            Ok(())
+        };
+        for row in snapshot.iterator_opt(IteratorMode::From(&prefix, Direction::Forward), opts) {
+            if start.elapsed() > Duration::from_secs(120) || seen.len() >= 1_000_000 {
+                return Err("Folder check exceeded its limit".into());
+            }
+            let (k, _) = row?;
+            let id = std::str::from_utf8(split_key(&k).last().ok_or("Invalid list key")?)?;
+            if !seen.insert(id.to_owned()) {
+                continue;
+            }
+            let raw = snapshot
+                .get(Self::record_key(&j.account, "Mail", id))?
+                .ok_or("Missing listed message")?;
+            if raw.len() > FOLDER_BYTES {
+                return Err("Message exceeds folder operation limit".into());
+            }
+            let msg = self.unpack(&raw)?;
+            if msg["folder"] != j.source || j.mode == "read" && msg["isRead"] == true {
+                continue;
+            }
+            if chunk.items.len() == 64 || bytes + raw.len() > FOLDER_BYTES {
+                flush(j, &mut chunk)?;
+                bytes = 0;
+            }
+            bytes += raw.len();
+            chunk.items.push(FolderTarget {
+                id: id.into(),
+                remote: val(&msg, "/remote"),
+                edit: val(&msg, "/localEdit"),
+                sequence: None,
+                result: String::new(),
+                attempts: 0,
+                due: 0,
+            });
+        }
+        flush(j, &mut chunk)
+    }
+    fn dispatch_lock(&self, a: &str) -> std::sync::Arc<Mutex<()>> {
+        self.folder_dispatch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(a.into())
+            .or_default()
+            .clone()
+    }
+    fn obsolete_imap_source(&self, j: &FolderJob) -> Result<bool> {
+        let c = self.config(&j.account)?;
+        if !matches!(c["provider"].as_str(), Some("imap" | "proton")) || j.validity == 0 {
+            return Ok(false);
+        }
+        let folders = c["folders"].as_array().ok_or("Missing folders")?;
+        let Some(f) = folders.iter().find(|f| f["id"] == j.source) else {
+            return Ok(c["foldersDiscovered"] == true);
+        };
+        let v = self.coverage(&j.account, &c, f)?["validity"]
+            .as_u64()
+            .unwrap_or(0);
+        Ok(v != 0 && v != j.validity)
+    }
+    pub(crate) fn folder_command(&self, a: &str, b: &Value, op: &str) -> Result<Value> {
+        let id = val(b, "/job");
+        let j = self.folder_job(a, &id)?;
+        if b["incarnation"] != j.incarnation || b["folder"] != j.folder {
+            return Err("Folder changed".into());
+        }
+        if op == "folder-step" {
+            if j.phase != "applying" {
+                return Ok(j.event());
+            }
+            self.validate_folder(&j)?;
+            return self.apply_folder(&j);
+        }
+        let lock = self.dispatch_lock(a);
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let action = val(b, "/action");
+        let j = self.retrying(|| {
+            for _ in 0..WRITE_ATTEMPTS {
+                match self.control_once(a, b, op, &action) {
+                    Err(e)
+                        if e.is::<FolderConflict>()
+                            && op != "folder-confirm"
+                            && !matches!(action.as_str(), "keep-server" | "cancel" | "dismiss") =>
+                    {
+                        continue
+                    }
+                    result => return result,
+                }
+            }
+            Err("Folder checkpoint changed repeatedly".into())
+        })?;
+        drop(guard);
+        if j.keep_server || matches!(action.as_str(), "resume" | "retry") {
+            self.mail_retries.reset(a, "");
+        }
+        self.finish_folder(&j)
+    }
+    pub(crate) fn latest_folder(&self, event: &Value) -> Result<Value> {
+        let a = val(event, "/account");
+        let id = val(event, "/job");
+        if let Some(raw) = self.db.get(key(&["folder-job", &a, &id]))? {
+            return Ok(self.folder_decode::<FolderJob>(&raw)?.event());
+        }
+        Ok(self
+            .folder_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(a, id))
+            .filter(|latest| latest["revision"].as_u64() >= event["revision"].as_u64())
+            .cloned()
+            .unwrap_or_else(|| event.clone()))
+    }
+    fn control_once(&self, a: &str, b: &Value, op: &str, action: &str) -> Result<FolderJob> {
+        let mut j = self.folder_job(a, &val(b, "/job"))?;
+        if b["incarnation"] != j.incarnation || b["folder"] != j.folder {
+            return Err("Folder changed".into());
+        }
+        let tx = self.tx();
+
+        match (op, action) {
+            ("folder-confirm", _) if j.phase == "confirm" && b["revision"] == j.revision => {
+                self.validate_folder(&j)?;
+                j.advance()
+            }
+            ("folder-control", "cancel") if matches!(j.phase.as_str(), "checking" | "confirm") => {
+                j.phase = "cancelled".into();
+                j.revision += 1;
+            }
+            ("folder-control", "keep-server" | "cancel" | "dismiss")
+                if j.queued > 0
+                    && j.paused
+                    && b["confirmed"] == true
+                    && b["revision"] == j.revision =>
+            {
+                if action != "keep-server" && !self.obsolete_imap_source(&j)? {
+                    return Err("Confirm Keep server version first".into());
+                }
+                // A confirmed discard is verification-only, including on restart.
+                // Never allow an unconfirmed later Retry to turn it back into a write.
+                j.keep_server = true;
+                j.stopped = true;
+                j.paused = false;
+                j.reason.clear();
+                j.advance();
+            }
+            ("folder-control", "dismiss") if j.phase == "review" && j.queued == 0 => {
+                j.phase = "complete".into();
+                j.revision += 1;
+            }
+            ("folder-control", "stop") if j.phase == "applying" || j.queued > 0 => {
+                j.stopped = true;
+                j.advance()
+            }
+            ("folder-control", "pause") if j.queued > 0 => {
+                j.paused = true;
+                j.advance()
+            }
+            ("folder-control", "resume" | "retry") if j.paused || j.queued > 0 => {
+                if !j.keep_server {
+                    self.validate_folder(&j)?;
+                }
+                if action == "retry" {
+                    for n in 0..j.chunks.min(j.next + 1) {
+                        let k = j.target(n);
+                        let raw = tx.get(&k)?.ok_or("Missing chunk")?;
+                        let mut chunk: FolderChunk = self.folder_decode(&raw)?;
+                        if chunk.items.iter().any(|t| t.due != 0) {
+                            if tx.get_for_update(&k, true)?.as_ref() != Some(&raw) {
+                                return Err(Box::new(FolderConflict));
+                            }
+                            for t in &mut chunk.items {
+                                t.due = 0;
+                            }
+                            tx.put(k, self.pack(&json!(chunk)))?;
+                        }
+                    }
+                }
+                j.paused = false;
+                j.reason.clear();
+                j.advance();
+            }
+            _ => return Err("Folder action is no longer available".into()),
+        }
+        self.save_folder_job(&tx, &j)?;
+        tx.commit()?;
+        Ok(j)
+    }
+    fn erase_mail(
+        &self,
+        tx: &Tx,
+        a: &str,
+        id: &str,
+        msg: &Value,
+        ctx: &mut WriteBatchCtx,
+    ) -> Result<()> {
+        if let Some((folder, tab, unread)) = self.unlist_inner(tx, a, id, msg)? {
+            let d = ctx.tab_deltas.entry((a.into(), folder, tab)).or_default();
+            d.0 -= 1;
+            d.1 -= i64::from(unread);
+        }
+        for k in self.refby_keys(a, id, msg) {
+            tx.delete(k)?
+        }
+        for kind in ["Mail", "wake"] {
+            tx.delete(Self::record_key(a, kind, id))?
+        }
+        tx.delete(key(&["brief", a, id]))?;
+        let remote = val(msg, "/remote");
+        if !remote.is_empty() {
+            tx.delete(key(&["remote", a, &remote]))?
+        }
+        Ok(())
+    }
+    fn apply_folder(&self, initial: &FolderJob) -> Result<Value> {
+        let mut limit = 64;
+        let j = self.retrying(|| {
+            // Delivery may have advanced a counter or a control may have won
+            // the checkpoint while we held mail locks. Re-read before retrying.
+            for _ in 0..WRITE_ATTEMPTS {
+                match self.apply_folder_once(initial, &mut limit) {
+                    Err(e) if e.is::<FolderConflict>() => continue,
+                    other => return other,
+                }
+            }
+            Err("Folder checkpoint changed repeatedly".into())
+        })?;
+        self.finish_folder(&j)
+    }
+    fn apply_folder_once(&self, initial: &FolderJob, limit: &mut usize) -> Result<FolderJob> {
+        let a = &initial.account;
+        let mut j = self.folder_job(a, &initial.job)?;
+        if j.phase != "applying" || j.next != initial.next || j.offset != initial.offset {
+            return Ok(j);
+        }
+        let tk = j.target(j.next);
+        let raw = self.db.get(&tk)?.ok_or("Missing folder targets")?;
+        let mut chunk: FolderChunk = self.folder_decode(&raw)?;
+        if chunk.items.len() > 64 || chunk.items.len() <= j.offset {
+            return Err("Invalid folder targets".into());
+        }
+        if chunk.items.iter().map(|t| &t.id).collect::<BTreeSet<_>>().len() != chunk.items.len() {
+            return Err("Duplicate folder target".into());
+        }
+        let tx = self.tx();
+        let mut ctx = WriteBatchCtx::default();
+        let mut keys = vec![];
+        let mut bytes = 0;
+        for (slot, t) in chunk.items.iter().enumerate().skip(j.offset).take(*limit) {
+            if !t.result.is_empty() || t.id.is_empty() || t.sequence.is_some() {
+                return Err("Invalid folder checkpoint".into());
+            }
+            let k = Self::record_key(a, "Mail", &t.id);
+            let n = tx.get(&k)?.map_or(0, |r| r.len());
+            if bytes + n > FOLDER_BYTES && !keys.is_empty() {
+                break;
+            }
+            bytes += n;
+            keys.push((k, slot));
+        }
+        *limit = (*limit / 2).max(1);
+        keys.sort();
+        let mut locked = vec![];
+        bytes = 0;
+        for (k, slot) in keys {
+            let row = tx.get_for_update(k, true)?;
+            bytes += row.as_ref().map_or(0, Vec::len);
+            if bytes > FOLDER_BYTES {
+                return Err(Box::new(FolderConflict));
+            }
+            locked.push((slot, row));
+        }
+        let mut queued = vec![];
+        for (slot, row) in locked {
+            let t = &mut chunk.items[slot];
+            let id = &t.id;
+            j.offset += 1;
+            let old = row.map(|r| self.unpack(&r)).transpose()?.unwrap_or_default();
+            if old["folder"] != j.source
+                || val(&old, "/remote") != t.remote
+                || val(&old, "/localEdit") != t.edit
+                || old["pendingPurge"].is_string()
+                || j.mode == "read" && old["isRead"] == true
+                || a != "sample" && (t.remote.is_empty() || tx.get(key(&["dirty", a, id]))?.is_some())
+            {
+                j.skipped += 1;
+                t.result = "skipped".into();
+                continue;
+            }
+            let action = json!({
+                "type": match j.mode.as_str() { "read" => "mark read", "move" => "move", _ => "purge" },
+                "source":j.source, "value":j.destination, "job":j.job, "chunk":j.next, "slot":slot,
+                "remote":t.remote, "validity":j.validity, "destinationValidity":j.destination_validity, "role":j.role
+            });
+            let mut msg = old.clone();
+            if j.mode == "purge" {
+                if a == "sample" {
+                    self.erase_mail(&tx, a, id, &old, &mut ctx)?
+                } else {
+                    msg["pendingPurge"] = json!(j.job);
+                    self.write_mail_with(&tx, a, id, Some(&old), &msg, &mut ctx)?;
+                    ctx.queued.push((a.clone(), id.clone(), action));
+                }
+            } else {
+                self.apply_with(&tx, a, id, &mut msg, &action, &mut ctx)?;
+                self.write_mail_with(&tx, a, id, Some(&old), &msg, &mut ctx)?;
+            }
+            j.committed += 1;
+            if a == "sample" {
+                j.acknowledged += 1;
+                t.result = "ok".into()
+            } else {
+                queued.push(slot);
+                t.result = "queued".into();
+                j.queued += 1;
+            }
+        }
+        if ctx.queued.len() != queued.len() {
+            return Err("Missing folder intent".into());
+        }
+        self.flush_batch_ctx(&tx, &mut ctx)?;
+        if !queued.is_empty() {
+            let mut seq = u64::from_be_bytes(
+                tx.get(key(&["sequence", a]))?
+                    .ok_or("Missing queue sequence")?
+                    .try_into()
+                    .map_err(|_| "Invalid sequence")?,
+            );
+            for slot in queued.into_iter().rev() {
+                chunk.items[slot].sequence = Some(seq);
+                seq -= 1;
+            }
+        }
+        if tx.get_for_update(&tk, true)?.as_ref() != Some(&raw) {
+            return Err(Box::new(FolderConflict));
+        }
+        tx.put(tk, self.pack(&json!(chunk)))?;
+        if j.offset == chunk.items.len() {
+            j.next += 1;
+            j.offset = 0;
+        }
+        if j.committed + j.skipped > j.total || (j.next == j.chunks && j.committed + j.skipped != j.total) {
+            return Err("Invalid sealed folder count".into());
+        }
+        j.advance();
+        self.save_folder_job(&tx, &j)?;
+        self.commit(tx)?;
+        Ok(j)
+    }
+}
+impl Store {
+    fn receipt(
+        &self,
+        tx: &Tx,
+        a: &str,
+        p: &Value,
+        lock: bool,
+    ) -> Result<(FolderJob, FolderChunk, Vec<u8>, usize)> {
+        let action = &p["action"];
+        let id = val(action, "/job");
+        let n = action["chunk"].as_u64().ok_or("Missing chunk")? as usize;
+        let slot = action["slot"].as_u64().ok_or("Missing slot")? as usize;
+        let tk = key(&["folder-target", a, &id, &format!("{n:016x}")]);
+        let read = |k: &[u8]| {
+            if lock {
+                tx.get_for_update(k, true)
+            } else {
+                tx.get(k)
+            }
+        };
+        let chunk: FolderChunk = self.folder_decode(&read(&tk)?.ok_or("Missing chunk")?)?;
+        let j: FolderJob =
+            self.folder_decode(&read(&key(&["folder-job", a, &id]))?.ok_or("Missing job")?)?;
+        Self::verify_receipt(a, p, &j, &chunk, slot)?;
+        Ok((j, chunk, tk, slot))
+    }
+    fn verify_receipt(
+        a: &str,
+        p: &Value,
+        j: &FolderJob,
+        chunk: &FolderChunk,
+        slot: usize,
+    ) -> Result<()> {
+        let action = &p["action"];
+        let id = val(action, "/job");
+        let t = chunk.items.get(slot).ok_or("Missing target")?;
+        if t.sequence.is_none()
+            || t.sequence != p["sequence"].as_u64()
+            || p["message"] != t.id
+            || action["remote"] != t.remote
+        {
+            return Err("Invalid folder receipt".into());
+        }
+        if j.job != id
+            || j.account != a
+            || action["role"] != j.role
+            || action["validity"] != j.validity
+            || action["destinationValidity"] != j.destination_validity
+            || action["source"] != j.source
+            || action["value"] != j.destination
+            || action["type"]
+                != match j.mode.as_str() {
+                    "read" => "mark read",
+                    "move" => "move",
+                    "purge" => "purge",
+                    _ => return Err("Unknown folder operation".into()),
+                }
+        {
+            return Err("Invalid folder intent".into());
+        }
+        Ok(())
+    }
+    // Journal before IPC. After a process exit "sending" requires verification,
+    // including when the server committed but the receipt never reached us.
+    #[cfg(test)]
+    pub(crate) fn begin_delivery(&self, a: &str, p: &Value, now: i64) -> Result<Option<Value>> {
+        Ok(self.dispatch_folder(a, &[p], now, |_| Ok(()))?.pop())
+    }
+    pub(crate) fn eligible_folder(
+        &self,
+        a: &str,
+        pending: &[&Value],
+        now: i64,
+    ) -> Result<Vec<Value>> {
+        self.envelope(a, pending, now, false)
+    }
+    fn envelope(&self, a: &str, pending: &[&Value], now: i64, journal: bool) -> Result<Vec<Value>> {
+        let Some(first) = pending.first() else {
+            return Ok(vec![]);
+        };
+        let action = &first["action"];
+        let job = self.folder_job(a, &val(action, "/job"))?;
+        if job.paused {
+            return Ok(vec![]);
+        }
+        let valid = job.keep_server || self.validate_folder(&job).is_ok();
+        for p in pending {
+            if p["action"]["job"] != action["job"] || p["action"]["chunk"] != action["chunk"] {
+                return Err("Mixed folder checkpoint".into());
+            }
+            let id = val(p, "/message");
+            let remote = val(&p["action"], "/remote");
+            if !valid
+                || remote.is_empty()
+                || self.remote_id(a, &remote)?.as_deref() != Some(&id)
+                || self.record(a, "Mail", &id)?["remote"] != remote
+            {
+                self.delay_folder(
+                    a,
+                    p,
+                    now,
+                    &json!({"review":true,"error":"Folder access or message identity changed"}),
+                )?;
+                return Ok(vec![]);
+            }
+        }
+        let local = job.keep_server && self.obsolete_imap_source(&job)?;
+        self.retrying(|| {
+            let tx = self.tx();
+            // One chunk per envelope, locked before the shared job row.
+            let (mut j, mut chunk, tk, _) = self.receipt(&tx, a, first, journal)?;
+            if j.paused || j.keep_server != job.keep_server {
+                return Ok(vec![]);
+            }
+            let mut items = vec![];
+            for p in pending {
+                let slot = p["action"]["slot"].as_u64().ok_or("Missing slot")? as usize;
+                Self::verify_receipt(a, p, &j, &chunk, slot)?;
+                let t = &mut chunk.items[slot];
+                if !matches!(t.result.as_str(), "queued" | "sending" | "uncertain")
+                    || (!j.keep_server && t.due > now)
+                {
+                    continue;
+                }
+                let verify = t.result == "sending" || t.result == "uncertain" || j.keep_server;
+                if journal && !local {
+                    t.result = "sending".into();
+                    t.attempts = t.attempts.saturating_add(1);
+                }
+                items.push(json!({
+                    "sequence": p["sequence"], "remote": t.remote, "action": p["action"],
+                    "verify": verify, "keepServer": j.keep_server, "localDiscard":local
+                }));
+            }
+            if !journal || items.is_empty() || local {
+                return Ok(items);
+            }
+            tx.put(tk, self.pack(&json!(chunk)))?;
+            if j.phase == "queued" {
+                j.phase = "sending".into();
+            }
+            j.revision += 1;
+            tx.put(j.key(), self.pack(&json!(j)))?;
+            tx.commit()?;
+            self.publish_folder(&j);
+            Ok(items)
+        })
+    }
+    // Hold only across the fresh checkpoint and IPC handoff, never connection or reply.
+    pub(crate) fn dispatch_folder(
+        &self,
+        a: &str,
+        pending: &[&Value],
+        now: i64,
+        send: impl FnOnce(&[Value]) -> Result<()>,
+    ) -> Result<Vec<Value>> {
+        let lock = self.dispatch_lock(a);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let items = self.envelope(a, pending, now, true)?;
+        if !items.is_empty() && items[0]["localDiscard"] != true {
+            send(&items)?;
+        }
+        Ok(items)
+    }
+    pub(crate) fn delay_folder(&self, a: &str, p: &Value, now: i64, r: &Value) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let seq = p["sequence"].as_u64().ok_or("Missing sequence")?;
+            let Some(raw) =
+                tx.get_for_update(key(&["pending", a, &format!("{seq:016x}")]), true)?
+            else {
+                return Ok(());
+            };
+            if self.unpack(&raw)? != *p {
+                return Err("Pending action changed".into());
+            }
+            let (mut j, mut chunk, tk, slot) = self.receipt(&tx, a, p, true)?;
+            let t = &mut chunk.items[slot];
+            let status = r["status"].as_u64().unwrap_or(0);
+            let review = r["review"] == true
+                || matches!(status, 400 | 403 | 404 | 409 | 412)
+                || status == 401 && t.attempts > 1;
+            if matches!(t.result.as_str(), "sending" | "uncertain") {
+                t.result = if status == 429 { "queued" } else { "uncertain" }.into();
+            }
+            let wait = (2i64.pow(t.attempts.min(10)) + ((slot as i64 + now) % 5))
+                .max(r["retryAfter"].as_i64().unwrap_or(0));
+            t.due = if review { 0 } else { now.saturating_add(wait) };
+            j.paused |= review;
+            j.reason = r["error"]
+                .as_str()
+                .unwrap_or("Waiting for server verification")
+                .into();
+            j.advance();
+            if review {
+                j.phase = "review".into()
+            }
+            tx.put(tk, self.pack(&json!(chunk)))?;
+            tx.put(j.key(), self.pack(&json!(j)))?;
+            tx.commit()?;
+            self.publish_folder(&j);
+            Ok(())
+        })
+    }
+    pub(crate) fn settle_folder(
+        &self,
+        a: &str,
+        k: &[u8],
+        p: &Value,
+        r: &Value,
+    ) -> Result<Option<Value>> {
+        let id = val(p, "/message");
+        let action = &p["action"];
+        let remote = val(action, "/remote");
+        let result = self.retrying(|| {
+            let tx = self.tx();
+            let mk = Self::record_key(a, "Mail", &id);
+            let row = tx.get_for_update(&mk, true)?;
+            let Some(bytes) = tx.get_for_update(k, true)? else {
+                return Ok(None);
+            };
+            if self.unpack(&bytes)? != *p {
+                return Err("Pending action changed".into());
+            }
+            let old = self.unpack(&row.ok_or("Missing pending message")?)?;
+            if old["remote"] != remote {
+                return Err("Pending identity changed".into());
+            }
+            let mut ctx = WriteBatchCtx::default();
+            let refused = r["refused"] == true && r["discardMissing"] != true;
+            let purge = action["type"] == "purge";
+            if purge && old["pendingPurge"] != action["job"] {
+                return Err("Invalid purge receipt".into());
+            }
+            let discard_missing = r["discardMissing"] == true;
+            let dirty = key(&["dirty", a, &id]);
+            let count = u64::from_be_bytes(
+                tx.get(&dirty)?
+                    .ok_or("Missing dirty count")?
+                    .try_into()
+                    .map_err(|_| "Invalid dirty count")?,
+            );
+            if count == 0 {
+                return Err("Invalid dirty count".into());
+            }
+            let mut later_edits = Vec::new();
+            if count > 1 && (discard_missing || refused) {
+                for index in self.tx_keys(&tx, key(&["pending-message", a, &id]))? {
+                    let pk = tx.get(&index)?.ok_or("Missing pending index")?;
+                    if pk.as_slice() <= k {
+                        continue;
+                    }
+                    let later = self.unpack(&tx.get(&pk)?.ok_or("Missing pending edit")?)?;
+                    if later["message"] != id || later["action"]["job"].is_string() {
+                        return Err("Invalid pending edit".into());
+                    }
+                    if discard_missing {
+                        tx.delete(pk)?;
+                        tx.delete(index)?;
+                    }
+                    later_edits.push(later);
+                }
+                if later_edits.len() as u64 != count - 1 {
+                    return Err("Incomplete pending index".into());
+                }
+            }
+            if discard_missing {
+                self.erase_mail(&tx, a, &id, &old, &mut ctx)?;
+            } else if purge && !refused {
+                if r["gone"] != true {
+                    return Err("Missing deletion evidence".into());
+                }
+                self.erase_mail(&tx, a, &id, &old, &mut ctx)?;
+            } else if refused {
+                let mut msg = old.clone();
+                msg.as_object_mut()
+                    .ok_or("Invalid message")?
+                    .remove("pendingPurge");
+                if r["folder"].is_string() {
+                    msg["folder"] = r["folder"].clone()
+                }
+                if r["isRead"].is_boolean() {
+                    msg["isRead"] = r["isRead"].clone()
+                }
+                // Reapply only the affected fields. Later queue entries already exist.
+                for later in later_edits {
+                    match val(&later, "/action/type").as_str() {
+                        "move" => msg["folder"] = later["action"]["value"].clone(),
+                        "mark read" => msg["isRead"] = json!(true),
+                        "mark unread" => msg["isRead"] = json!(false),
+                        _ => {}
+                    }
+                }
+                self.write_mail_with(&tx, a, &id, Some(&old), &msg, &mut ctx)?;
+            } else {
+                let new = r["remote"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Missing remote evidence")?;
+                if new != remote {
+                    let rk = key(&["remote", a, new]);
+                    if tx
+                        .get_for_update(&rk, true)?
+                        .is_some_and(|ptr| ptr != id.as_bytes())
+                    {
+                        return Err("Ambiguous remote identity".into());
+                    }
+                    tx.delete(key(&["remote", a, &remote]))?;
+                    tx.put(rk, id.as_bytes())?;
+                    let mut msg = old;
+                    msg["remote"] = json!(new);
+                    tx.put(mk, self.pack(&msg))?;
+                }
+            }
+            self.flush_batch_ctx(&tx, &mut ctx)?;
+            if tx.get_for_update(&dirty, true)?.as_deref() != Some(count.to_be_bytes().as_slice()) {
+                return Err("Dirty count changed".into());
+            }
+            tx.delete(key(&[
+                "pending-message",
+                a,
+                &id,
+                &format!("{:016x}", p["sequence"].as_u64().ok_or("Missing sequence")?),
+            ]))?;
+            if count == 1 || discard_missing {
+                tx.delete(dirty)?
+            } else if count > 1 && !purge && !discard_missing {
+                tx.put(dirty, (count - 1).to_be_bytes())?
+            } else {
+                return Err("Invalid dirty count".into());
+            }
+            tx.delete(k)?;
+            let (mut j, mut chunk, tk, slot) = self.receipt(&tx, a, p, true)?;
+            if discard_missing && !j.keep_server {
+                return Err("Missing discard confirmation".into());
+            }
+            let absent = discard_missing || purge && r["evidence"] == "absent";
+            chunk.items[slot].result = if refused { "failed" } else if absent { "absent" } else { "ok" }.into();
+            j.queued = j.queued.checked_sub(1).ok_or("Invalid job count")?;
+            if refused {
+                j.failed += 1;
+                j.reason = val(r, "/error")
+            } else if absent {
+                j.skipped += 1;
+                j.committed -= 1;
+            } else {
+                j.acknowledged += 1;
+            }
+            if j.queued == 0 {
+                j.paused = false;
+                if j.failed == 0 {
+                    j.reason.clear()
+                }
+            }
+            j.advance();
+            tx.put(tk, self.pack(&json!(chunk)))?;
+            tx.put(j.key(), self.pack(&json!(j)))?;
+            self.commit(tx)?;
+            Ok(Some(j))
+        })?;
+        result.map(|j| self.finish_folder(&j)).transpose()
+    }
+}
+#[cfg(test)]
+mod folder_checks {
+    use super::*;
+    #[test]
+    fn folder_order_matches_synthetic_suppression_and_stable_ties() {
+        let c = json!({"provider":"proton","folders":[
+ {"id":"a","role":"label"},{"id":"b","role":"drafts"},{"id":"c","role":"sent"},
+ {"id":"x","role":""},{"id":"y","role":""},{"id":"r","role":"inbox"},
+ {"id":"s","role":"starred"},{"id":"z","name":"Folders/Snoozed"}]});
+        assert_eq!(
+            folder_baseline(&c),
+            [
+                "provider:r",
+                "provider:s",
+                "local:@draft",
+                "provider:b",
+                "provider:c",
+                "local:@scheduled",
+                "provider:z",
+                "provider:x",
+                "provider:y",
+                "provider:a"
+            ]
+        );
+    }
+    #[test]
+    fn folder_capture_failure_and_malformed_checkpoint_are_atomic() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path()).unwrap();
+        s.save_config(
+            "sample",
+            &json!({"id":"sample","provider":"sample","folders":folders()}),
+        )
+        .unwrap();
+        s.ingest("sample", "x", json!({"folder":"Inbox","isRead":false}), &[])
+            .unwrap();
+        let mut b = s.folder_snapshot("sample").unwrap();
+        b["folder"] = json!("provider:Inbox");
+        let original = s.raw_mail_record("sample", "x").unwrap().unwrap();
+        s.corrupt_mail_record("sample", "x").unwrap();
+        assert!(s.start_folder("sample", &b, true, || false).is_err());
+        assert!(!s.has_keys("folder-target", "sample"));
+        assert!(!s.has_keys("folder-job", "sample"));
+        s.restore_raw_mail_record("sample", "x", &original).unwrap();
+        let j = s.start_folder("sample", &b, true, || false).unwrap();
+        let job = s.folder_job("sample", &val(&j, "/job")).unwrap();
+        s.db.put(job.target(0), s.pack(&json!({"version":2,"items":[]})))
+            .unwrap();
+        assert!(s.folder_command("sample", &j, "folder-step").is_err());
+        assert_eq!(s.record("sample", "Mail", "x").unwrap()["isRead"], false);
+        s.remove_account("sample").unwrap();
+        assert_eq!(s.all_keys_for_account("sample"), 0);
+    }
+    #[test]
+    fn folder_step_rechecks_edits_after_record_lock_wait() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path()).unwrap();
+        s.save_config(
+            "sample",
+            &json!({"id":"sample","provider":"sample","folders":folders()}),
+        )
+        .unwrap();
+        s.ingest("sample", "x", json!({"folder":"Inbox","isRead":false}), &[])
+            .unwrap();
+        let mut b = s.folder_snapshot("sample").unwrap();
+        b["folder"] = json!("provider:Inbox");
+        let j = s.start_folder("sample", &b, true, || false).unwrap();
+        let tx = s.tx();
+        let k = Store::record_key("sample", "Mail", "x");
+        let mut m = s.unpack(&tx.get_for_update(&k, true).unwrap().unwrap()).unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| s.folder_command("sample", &j, "folder-step").unwrap());
+            std::thread::sleep(Duration::from_millis(75));
+            m["localEdit"] = json!("newer");
+            tx.put(k, s.pack(&m)).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(worker.join().unwrap()["skipped"], 1);
+        });
+        assert_eq!(s.deadlocks.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn folder_bytes_split_resumes_inside_frozen_chunk() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path()).unwrap();
+        let a = "sample";
+        s.save_config(a, &json!({"id":a,"provider":"sample","folders":folders()}))
+            .unwrap();
+        for id in ["x", "y"] {
+            s.ingest(a, id, json!({"folder":"Inbox","isRead":false}), &[])
+                .unwrap();
+        }
+        let mut b = s.folder_snapshot(a).unwrap();
+        b["folder"] = json!("provider:Inbox");
+        let j = s.start_folder(a, &b, true, || false).unwrap();
+        assert_eq!(j["chunks"], 1);
+        for id in ["x", "y"] {
+            let mut m = s.record(a, "Mail", id).unwrap();
+            m["padding"] = json!("x".repeat(FOLDER_BYTES / 2));
+            s.db.put(Store::record_key(a, "Mail", id), s.pack(&m))
+                .unwrap();
+        }
+        let j = s.folder_command(a, &j, "folder-step").unwrap();
+        assert_eq!(j["offset"], 1);
+        assert_eq!(j["next"], 0);
+        let j = s.folder_command(a, &j, "folder-step").unwrap();
+        assert_eq!(j["acknowledged"], 2);
+        assert_eq!(j["phase"], "complete");
     }
 }
