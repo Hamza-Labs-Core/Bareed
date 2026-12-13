@@ -133,6 +133,8 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "cursor",
     "sync-scan",
     "sync-seen",
+    "bridge-uid",
+    "bridge-member",
     "dirty",
     "folder-layout",
     "folder-coverage",
@@ -1235,7 +1237,7 @@ impl Store {
     /// Callers must hold the account's sync claims so no sync writes behind it.
     pub fn remove_account(&self, account: &str) -> Result<bool> {
         self.mail_retries.forget(account);
-        let config = self.retrying(|| {
+        let _config = self.retrying(|| {
             let tx = self.tx();
             let k = key(&["account", account]);
             let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
@@ -1266,7 +1268,7 @@ impl Store {
         let kept = crate::security::handoff::remove_account(&self.root, account);
         // A mailbox removed before Bareed ever adopted its old sign-in.
         #[cfg(windows)]
-        let _ = self.forget_msal_account(&config);
+        let _ = self.forget_msal_account(&_config);
         Ok(kept)
     }
     pub fn change_folders(
@@ -5482,7 +5484,11 @@ impl Store {
             {
                 continue;
             }
-            cursors[val(&item, "/folder")] = item["value"].clone();
+            // Old Bridge cursors held a digest for every UID. Rebuild once
+            // into the paged index instead of forwarding them over the pipe.
+            if !item["value"]["keys"].is_object() {
+                cursors[val(&item, "/folder")] = item["value"].clone();
+            }
         }
         for row in self.rows(key(&["sync-scan", account])) {
             let item = self.unpack(&row?.1)?;
@@ -5497,7 +5503,7 @@ impl Store {
         if value.is_null() {
             self.db.delete(k)?;
         } else {
-            self.db.put(k, self.pack(&json!({"folder":folder,"value":value}))?)?;
+            self.db.put(k, self.pack(&json!({"folder":folder,"value":value})))?;
         }
         Ok(())
     }
@@ -5785,6 +5791,41 @@ impl Store {
         tx.put(rk, id.as_bytes())?;
         self.commit(tx)
     }
+    pub fn bridge_keys(&self, account: &str, folder: &str, validity: &Value, ids: &[Value]) -> Result<Value> {
+        let mut keys = json!({});
+        for id in ids {
+            let uid = id.to_string();
+            if let Some(raw) = self.db.get(key(&["bridge-uid",account,folder,&uid]))? {
+                let cached = self.unpack(&raw)?;
+                if cached["validity"] == *validity {
+                    keys[uid] = cached["digest"].clone();
+                }
+            }
+        }
+        Ok(keys)
+    }
+    pub fn bridge_page(&self, account: &str, folder: &str, event: &Value) -> Result<()> {
+        let tx = self.tx();
+        for (uid, digest) in event["keys"].as_object().ok_or("Missing Bridge label keys")? {
+            let tag = self.keyed_tag(b"bridge",digest.as_str().ok_or("Missing Bridge digest")?);
+            tx.put(key(&["bridge-uid",account,folder,uid]),
+                self.pack(&json!({"validity":event["validity"],"digest":digest})))?;
+            tx.put(key(&["bridge-member",account,folder,&tag]),b"")?;
+        }
+        tx.commit()?;
+        self.set_cursor(account,folder,&json!({"validity":event["validity"],"labelRemaining":event["remaining"]}))
+    }
+    pub fn bridge_categories(&self, account: &str, folders: &std::collections::HashSet<String>, digest: &str) -> Result<Value> {
+        let mut labels = vec![];
+        let tag = self.keyed_tag(b"bridge",digest);
+        for folder in folders {
+            if self.db.get(key(&["bridge-member",account,folder,&tag]))?.is_some() {
+                labels.push(folder);
+            }
+        }
+        labels.sort();
+        Ok(json!(labels))
+    }
     // Snapshot membership is keyed by the same brief pointer as the list
     // index. A hit avoids decrypting both brief and body during pruning.
     // Flush a bounded batch before advancing any provider continuation.
@@ -5801,8 +5842,14 @@ impl Store {
         Ok(())
     }
     pub fn clear_seen(&self, account: &str, scope: &str) -> Result<()> {
+        self.clear_sync_index("sync-seen", account, scope)
+    }
+    pub fn clear_bridge_members(&self, account: &str, folder: &str) -> Result<()> {
+        self.clear_sync_index("bridge-member", account, folder)
+    }
+    fn clear_sync_index(&self, family: &str, account: &str, scope: &str) -> Result<()> {
         let mut tx = self.tx();
-        for (i, row) in self.rows(key(&["sync-seen", account, scope])).enumerate() {
+        for (i, row) in self.rows(key(&[family, account, scope])).enumerate() {
             tx.delete(row?.0)?;
             if i % 512 == 511 {
                 tx.commit()?;

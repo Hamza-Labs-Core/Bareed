@@ -2693,3 +2693,42 @@ fn large_sync_imap_starts_at_newest_and_resumes_below_checkpoint() {
     assert_eq!(next[0]["remote"],imap::remote_key("INBOX",42,150000-heads.len() as u64));
     assert!(!state.lock().unwrap().commands.iter().any(|cmd|cmd=="UID SEARCH ALL"));
 }
+
+#[test]
+fn large_sync_condstore_skips_only_unchanged_completed_scans() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { modseq: Some(900), ..Default::default() }));
+    let port = imap(cert.server.clone(), state.clone());
+    let mut c = imap::Imap::connect("127.0.0.1",port,"STARTTLS",net::pinned_tls(&cert.pem).unwrap()).unwrap();
+    c.login("user","pw").unwrap();
+    let folders = [json!({"id":"INBOX","role":"inbox"})];
+    let mut cursors = json!({});
+    for (seq, expected) in [(900,true),(900,false),(901,true)] {
+        state.lock().unwrap().modseq = Some(seq);
+        let (mut io, out) = capture(&[json!([])]);
+        imap::sync(&mut io,&json!({"provider":"imap"}),&mut c,&folders,&cursors).unwrap();
+        let rows = events(&out);
+        assert_eq!(rows.iter().any(|v| v["heads"].is_array()),expected);
+        for row in rows {
+            if row["cursor"]=="INBOX" { cursors["INBOX"]=row["value"].clone(); }
+            if row["end"]=="INBOX" { cursors["INBOX"]["scan"]=row["unchanged"].clone(); }
+        }
+    }
+}
+
+#[test]
+fn large_sync_refreshes_graph_token_on_the_interrupted_page() {
+    let (url, log) = http(|r| {
+        if r.headers.contains("Bearer old") { return (401,"{}".into()); }
+        let host = r.headers.lines().find_map(|s|s.to_lowercase().strip_prefix("host: ").map(str::to_owned)).unwrap();
+        (200,json!({"value":[],"@odata.deltaLink":format!("http://{host}/v1.0/done")}).to_string())
+    });
+    let mut g = graph::Graph::new("old",&test_env(&url));
+    let (mut io, _) = capture(&[]);
+    graph::sync_pages(&mut io,&mut g,&[json!({"id":"inbox"})],
+        &json!({"inbox":{"next":format!("{url}/v1.0/page2"),"full":true,"count":50}}),
+        |_| Ok(graph::Graph::new("new",&test_env(&url)))).unwrap();
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.len(),2);
+    assert!(requests.iter().all(|r|r.path=="/v1.0/page2"));
+}

@@ -125,6 +125,7 @@ pub fn serve(tls: Arc<ServerConfig>, implicit: bool, handler: impl Fn(Conn) + Se
 #[derive(Default)]
 pub struct ImapState {
     pub large_inbox: u32,
+    pub modseq: Option<u64>,
     pub xoauth: Vec<String>,
     pub reject_all: bool,
     pub repeat_challenge: bool,
@@ -187,6 +188,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 list.join(" ")
             };
             match (cmd.as_str(), sub.as_str()) {
+                ("CAPABILITY", _) if s.modseq.is_some() => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE CONDSTORE"),
                 ("CAPABILITY", _) if s.no_uidplus => c.say("* CAPABILITY IMAP4rev1 STARTTLS MOVE"),
                 ("CAPABILITY", _) if s.no_move => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS"),
                 ("CAPABILITY", _) => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE"),
@@ -271,7 +273,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             continue;
                         }
                     }
-                    selected = rest.trim_matches('"').to_owned();
+                    if let Some(seq) = s.modseq {
+                        assert!(rest.ends_with(" (CONDSTORE)"));
+                        c.say(&format!("* OK [HIGHESTMODSEQ {seq}] changes"));
+                    }
+                    selected = rest.trim_end_matches(" (CONDSTORE)").trim_matches('"').to_owned();
                     let (n, v) = if selected == "INBOX" { (s.large_inbox.max(1), 42) } else { (0, 99) };
                     c.say(&format!("* {n} EXISTS"));
                     c.say(&format!("* OK [UIDVALIDITY {v}] valid"));

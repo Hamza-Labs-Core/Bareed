@@ -3,7 +3,7 @@
 use super::{mime, net, Io};
 use crate::{store::val, Result};
 use chrono::DateTime;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     io::{BufRead, BufReader, Read, Write},
@@ -292,6 +292,7 @@ pub struct Fetched {
 }
 pub struct Mailbox {
     exists: Option<u32>,
+    modseq: Option<u64>,
     pub readonly: bool,
     pub validity: u64,
     pub permanent_flags: Vec<String>,
@@ -503,10 +504,17 @@ impl Imap {
     }
     pub fn select(&mut self, name: &str, readonly: bool) -> Result<Mailbox> {
         let encoded = utf7_encode(name);
-        let r = self.command(&[
-            Arg::Raw(if readonly { "EXAMINE" } else { "SELECT" }),
-            Arg::Str(encoded.as_bytes()),
-        ])?;
+        let args = [Arg::Raw(if readonly { "EXAMINE" } else { "SELECT" }),
+            Arg::Str(encoded.as_bytes()), Arg::Raw("(CONDSTORE)")];
+        let r = if self.has("CONDSTORE") {
+            match self.command(&args) {
+                Err(e) if e.is::<Refused>() => self.command(&args[..2])?,
+                result => result?,
+            }
+        } else {
+            self.command(&args[..2])?
+        };
+        let mut modseq = None;
         let mut exists = None;
         let mut validity = None;
         let mut permanent = vec![];
@@ -516,6 +524,9 @@ impl Imap {
             let number = words.next();
             if words.next().is_some_and(|w| w.eq_ignore_ascii_case("EXISTS")) {
                 exists = number.and_then(|n| n.parse().ok());
+            }
+            if let Some(v) = code(&text, "HIGHESTMODSEQ") {
+                modseq = v.parse::<u64>().ok().filter(|&n| n != 0);
             }
             if let Some(v) = code(&text, "UIDVALIDITY") {
                 validity = v.parse().ok();
@@ -530,6 +541,7 @@ impl Imap {
         }
         Ok(Mailbox {
             exists,
+            modseq,
             readonly: readonly || r.text.split_whitespace().next().is_some_and(|v| v.eq_ignore_ascii_case("[READ-ONLY]")),
             validity: validity.ok_or("The mail server did not report UIDVALIDITY.")?,
             permanent_flags: permanent,
@@ -541,8 +553,14 @@ impl Imap {
             result => result,
         }
     }
-    pub fn search_all(&mut self) -> Result<Vec<u32>> {
-        self.search(&[Arg::Raw("UID SEARCH ALL")])
+    fn search_window(&mut self, high: &mut u32) -> Result<Vec<u32>> {
+        let low = high.saturating_sub(63).max(1);
+        let ids = self.search(&[Arg::Raw(&format!("UID SEARCH {low}:{high}"))])?;
+        if ids.len() != (*high - low + 1) as usize {
+            return Err("IMAP folder changed during search. Retry sync.".into());
+        }
+        *high = low - 1;
+        Ok(ids)
     }
     fn search(&mut self, args: &[Arg]) -> Result<Vec<u32>> {
         let r = self.command(args)?;
@@ -797,41 +815,34 @@ fn allows_arbitrary_keywords(permanent_flags: &[String]) -> bool {
 /// Streams every folder to the desktop process, asking which bodies it lacks.
 pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursors: &Value) -> Result<()> {
     let proton = config["provider"] == "proton";
-    let mut labels: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Bridge exposes each label as another mailbox. Ask the parent for
+    // cached digests one window at a time, keeping both IPC directions bounded.
     for folder in folders.iter().filter(|f| f["role"] == "label") {
         let id = val(folder, "/id");
-        let validity = c.select(&id, true)?.validity;
-        let ids = c.search_all()?;
-        let previous = &cursors[&id];
-        let cached: Map<String, Value> = if previous["validity"].as_u64() == Some(validity) {
-            previous["keys"].as_object().cloned().unwrap_or_default()
-        } else {
-            Map::new()
-        };
-        let mut keys = Map::new();
-        for uid in &ids {
-            if let Some(k) = cached.get(&uid.to_string()) {
-                keys.insert(uid.to_string(), k.clone());
-            }
+        let meta = c.select(&id, true)?;
+        let validity = meta.validity;
+        let mut high = meta.exists.ok_or("Missing IMAP EXISTS count")?;
+        let saved = &cursors[&id];
+        let resume = saved["validity"] == validity && saved["labelRemaining"].is_number();
+        if resume {
+            high = high.min(saved["labelRemaining"].as_u64().unwrap_or_default() as u32);
         }
-        let missing: Vec<u32> = ids.iter().copied().filter(|u| !keys.contains_key(&u.to_string())).collect();
-        for chunk in missing.chunks(16) {
-            for (uid, row) in c.fetch(chunk, "(BODY.PEEK[])")? {
-                if let Some(body) = &row.body {
-                    keys.insert(uid.to_string(), json!(mime::bridge_key(body)));
+        io.emit(&json!({"labelStart":id,"resume":resume}))?;
+        while high > 0 {
+            let ids = c.search_window(&mut high)?;
+            io.emit(&json!({"labelHeads":id,"validity":validity,"uids":ids}))?;
+            let mut keys = io.receive()?;
+            let missing: Vec<_> = ids.iter().copied().filter(|uid| !keys[uid.to_string()].is_string()).collect();
+            for chunk in missing.chunks(4) {
+                let fetched = c.fetch(chunk, "(BODY.PEEK[])")?;
+                for uid in chunk {
+                    let raw = fetched.get(uid).and_then(|r| r.body.as_deref()).ok_or("Incomplete Bridge label")?;
+                    keys[uid.to_string()] = json!(mime::bridge_key(raw));
                 }
             }
+            io.emit(&json!({"labelKeys":id,"keys":keys,"validity":validity,"remaining":high}))?;
         }
-        for digest in keys.values() {
-            labels.entry(digest.as_str().unwrap_or("").to_owned()).or_default().push(id.clone());
-        }
-        if keys != cached || previous["validity"].as_u64() != Some(validity) {
-            io.emit(&json!({"cursor":id,"value":{"validity":validity,"keys":keys}}))?;
-        }
-    }
-    if proton {
-        // Send only label metadata; already cached messages keep their downloaded body.
-        io.emit(&json!({"labels":labels}))?;
+        io.emit(&json!({"cursor":id,"value":{"validity":validity}}))?;
     }
     // Finish an interrupted folder before repeating completed scans. Seed
     // Focused from small Sent folders first, but never make Inbox wait
@@ -839,7 +850,7 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
     let mut mail_folders = Vec::new();
     for folder in folders.iter().filter(|f| f["role"] != "label") {
         let id = val(folder, "/id");
-        let priority = if cursors[&id]["scan"].is_object() {
+        let priority = if cursors[&id]["scan"]["remaining"].is_number() {
             0
         } else if folder["role"] == "sent" && c.select(&id, true)?.exists.is_some_and(|n| n <= 64) {
             1
@@ -891,6 +902,15 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         let scan = &previous["scan"];
         let resume = scan["validity"] == validity && scan["remaining"].is_u64();
         let mut high = meta.exists.ok_or("Missing IMAP EXISTS count")?;
+        // A completed, uninterrupted pass can be skipped if the server
+        // confirms no flag, append or expunge changes. Bridge labels have
+        // independent state, so they must still be reconciled.
+        let unchanged = if !proton && !resume && meta.modseq.is_some() {
+            json!({"validity":validity,"modseq":meta.modseq,"exists":high,"keywords":keywords})
+        } else { Value::Null };
+        if !unchanged.is_null() && scan == &unchanged && cached.is_some() {
+            continue;
+        }
         let mut before = u64::MAX;
         let mut count = 0;
         if resume {
@@ -900,12 +920,7 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         }
         io.emit(&json!({"begin":fid,"full":true,"resume":resume,"count":count}))?;
         while high > 0 {
-            let low = high.saturating_sub(63).max(1);
-            let mut ids = c.search(&[Arg::Raw(&format!("UID SEARCH {low}:{high}"))])?;
-            if ids.len() != (high - low + 1) as usize {
-                return Err("IMAP folder changed during search. Retry sync.".into());
-            }
-            high = low - 1;
+            let mut ids = c.search_window(&mut high)?;
             ids.retain(|&id| u64::from(id) < before);
             let Some(&first) = ids.first() else { continue };
             before = u64::from(first);
@@ -972,7 +987,6 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                     msg["remote"] = json!(remote_key(&fid, validity, uid as u64));
                     if proton {
                         let key = mime::bridge_key(raw);
-                        msg["categories"] = json!(labels.get(&key).cloned().unwrap_or_default());
                         msg["bridgeKey"] = json!(key);
                     }
                     io.emit(&json!({"message":msg,"incoming":folder["role"] == "inbox"}))?;
@@ -984,7 +998,7 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         let rights = if !proton && cached.is_some() && previous["rights"]["validity"] == validity {
             previous["rights"].clone()
         } else { folder_rights(c,&meta) };
-        io.emit(&json!({"end":fid,"coverage":rights}))?;
+        io.emit(&json!({"end":fid,"coverage":rights,"unchanged":unchanged}))?;
     }
     Ok(())
 }

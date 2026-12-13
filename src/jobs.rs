@@ -1083,7 +1083,7 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
         }
     }
     let mut begun = HashSet::new();
-    let mut labels = Value::Null;
+    let bridge = config["provider"] == "proton";
     let mut proton_folders: HashSet<String> = config["folders"]
         .as_array()
         .into_iter()
@@ -1098,10 +1098,11 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
         json!({"op":"sync","cursors":cursors,"backfill":s.conversation_backfill(account)?}),
     )?;
     loop {
-        let event = checked(t.read()?)?;
+        let mut event = checked(t.read()?)?;
         if event["ok"] == true {
             break;
         }
+        let inbox = event["incoming"] == true;
         if event["folders"].is_array() {
             proton_folders.extend(
                 event["folders"]
@@ -1158,8 +1159,16 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
             }
         } else if let Some(remote) = event["removed"].as_str() {
             s.remove_remote(account, &required(&event, "/folder")?, remote)?;
-        } else if event["labels"].is_object() {
-            labels = event["labels"].clone();
+        } else if let Some(fid) = event["labelStart"].as_str() {
+            snapshot.scope = fid.to_owned();
+            snapshot.progress(0);
+            if event["resume"] != true { s.clear_bridge_members(account, fid)?; }
+        } else if let Some(fid) = event["labelHeads"].as_str() {
+            let ids = event["uids"].as_array().ok_or("Missing Bridge UIDs")?;
+            t.write(&s.bridge_keys(account, fid, &event["validity"], ids)?)?;
+        } else if let Some(fid) = event["labelKeys"].as_str() {
+            s.bridge_page(account, fid, &event)?;
+            snapshot.progress(snapshot.count + event["keys"].as_object().map_or(0, |m| m.len() as u64));
         } else if let Some(fid)=event["begin"].as_str() {
             let restarted = !begun.insert(fid.to_owned());
             snapshot.scope = fid.to_owned();
@@ -1181,19 +1190,19 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
                 let remote = required(h, "/remote")?;
                 if let Some(id) = s.remote_id(account, &remote)? {
                     let mut patch = h.clone();
-                    if labels.is_object() || recover_images {
+                    if bridge || recover_images {
                         let old = s.record(account, "Mail", &id)?;
                         if recover_images && !old["pictureHtml"].is_string() {
                             // Legacy HTML and MIME parts lost both src and Content-ID.
                             need.push(remote);
                             continue;
                         }
-                        if labels.is_object() {
+                        if bridge {
                             let Some(key) = old["bridgeKey"].as_str() else {
                                 need.push(remote);
                                 continue;
                             };
-                            patch["categories"] = labels.get(key).cloned().unwrap_or_else(|| json!([]));
+                            patch["categories"] = s.bridge_categories(account, &bridge_label_folders, key)?;
                         }
                     }
                     s.merge_remote_labels(account, &remote, &patch, &[], &bridge_label_folders)?;
@@ -1203,14 +1212,20 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
                 }
             }
             t.write(&json!(need))?;
-        } else if let Some(msg) = event.get("message") {
+        } else if let Some(msg) = event.get_mut("message") {
+            if bridge {
+                msg["categories"] = s.bridge_categories(account, &bridge_label_folders, &required(msg, "/bridgeKey")?)?;
+            }
             let remote = required(msg, "/remote")?;
-            let incoming = fresh.len() < 100 && event["incoming"] == true && s.remote_id(account, &remote)?.is_none();
+            // Historical Inbox messages cannot trigger a notification.
+            // Avoid rereading and decrypting every body on the first import.
+            let incoming = fresh.len() < 100 && inbox
+                && worth_notifying(msg, msg, Utc::now()) && s.remote_id(account, &remote)?.is_none();
             s.merge_remote_labels(
                 account,
                 &remote,
                 msg,
-                if event["incoming"] == true {
+                if inbox {
                     &rules
                 } else {
                     &[]
@@ -1234,7 +1249,7 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
             snapshot.flush()?;
             s.prune_snapshot(account, fid, fid)?;
             if config["provider"] != "outlook" {
-                s.set_scan(account, fid, &Value::Null)?;
+                s.set_scan(account, fid, &event["unchanged"])?;
                 s.clear_seen(account, fid)?;
             }
             if event["coverage"].is_object() { s.folder_coverage(account,fid,&event["coverage"])?; }

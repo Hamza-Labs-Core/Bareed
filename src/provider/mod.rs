@@ -514,7 +514,10 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                             Err(_) => {}
                         }
                     }
-                    graph::sync(io, &g, &folders, &data["cursors"])?;
+                    graph::sync_pages(io, &mut g, &folders, &data["cursors"], |io| {
+                        io.refresh(&mut config, false, |c| oauth::access(c, env))?;
+                        Ok(graph::Graph::new(&val(&config, "/oauth/accessToken"), env))
+                    })?;
                     if let Ok(overrides) = g.classification_overrides() {
                         io.emit(&json!({"classificationOverrides":overrides}))?;
                     }

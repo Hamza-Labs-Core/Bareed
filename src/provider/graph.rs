@@ -1337,8 +1337,14 @@ pub fn is_meeting_request(m: &Value) -> bool {
 /// Bodies arrive as HTML. Bareed keeps a sanitized copy in `html` for the
 /// reading pane and plain text in `body` for search, previews and replies,
 /// the same shape IMAP mail has.
+#[cfg(test)]
 pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Result<()> {
-    let g = &g.html();
+    sync_pages(io, &mut g.clone(), folders, cursors, |_| Err("Expired test token".into()))
+}
+
+pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value,
+    mut refresh: impl FnMut(&mut Io) -> Result<Graph>) -> Result<()> {
+    let mut mail = g.html();
     let mut ordered: Vec<_> = folders.iter().filter(|f| f["virtual"] != true).collect();
     ordered.sort_by_key(|f| f["role"] != "inbox");
     for folder in ordered {
@@ -1355,7 +1361,15 @@ pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Resul
             let query: &[(&str, &str)] = if path == entry {
                 &[("$select", SYNC_FIELDS), ("$orderby", "receivedDateTime desc")]
             } else { &[] };
-            let page = match g.req("GET", &path, query, None) {
+            // The first pass can outlive several access tokens. Retry only
+            // this GET once, preserving the exact continuation URL.
+            let mut response = mail.req("GET", &path, query, None);
+            if response.as_ref().is_err_and(|e| status_of(e.as_ref()) == Some(401)) {
+                *g = refresh(io)?;
+                mail = g.html();
+                response = mail.req("GET", &path, query, None);
+            }
+            let page = match response {
                 Ok(p) => p,
                 Err(e) if path != entry && !reset && (status_of(e.as_ref()) == Some(410)
                     || e.downcast_ref::<Status>().is_some_and(|s| matches!(s.1.as_str(),
