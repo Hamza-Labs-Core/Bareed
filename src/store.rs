@@ -64,6 +64,9 @@ fn split_key(mut bytes: &[u8]) -> Vec<&[u8]> {
     out
 }
 fn received_micros(msg: &Value) -> i64 {
+    if let Some(woke) = msg["wokeAt"].as_i64() {
+        return woke;
+    }
     DateTime::parse_from_rfc3339(&val(msg, "/receivedDateTime"))
         .map(|d| d.timestamp_micros())
         .unwrap_or(0)
@@ -927,9 +930,7 @@ impl Store {
     fn listing(&self, account: &str, id: &str, msg: &Value, group: &str) -> (Vec<Vec<u8>>, Value) {
         let folder = val(msg, "/folder");
         let date = val(msg, "/receivedDateTime");
-        let stamp = DateTime::parse_from_rfc3339(&date)
-            .map(|d| d.timestamp_micros())
-            .unwrap_or(0);
+        let stamp = received_micros(msg);
         let sort = format!("{:016x}", !(stamp.max(0) as u64));
         let mut sender = val(msg, "/from/emailAddress/name");
         let address = val(msg, "/from/emailAddress/address");
@@ -1829,12 +1830,18 @@ impl Store {
         let mut out = vec![];
         let mut skip = page * PAGE;
         let query = query.to_lowercase();
+        let scheduled = kind == "scheduled";
+        let kind = if scheduled { "drafts" } else { kind };
         for hit in self.rows(key(&["record", account, kind])) {
             if cancelled() {
                 break;
             }
             let v = self.unpack(&hit?.1)?;
+            if kind == "drafts" && v["sendAt"].is_number() != scheduled {
+                continue;
+            }
             let (title, subtitle) = match kind {
+                "drafts" if scheduled => (val(&v, "/subject"), crate::timed::display(&v["sendAt"])),
                 "Rules" => (
                     val(&v, "/name"),
                     format!(
@@ -1993,6 +2000,11 @@ impl Store {
             }
             _ => return Err("Unknown mail action".into()),
         };
+        if field == "folder" && msg[field] != value {
+            msg.as_object_mut().unwrap().remove("wokeAt");
+            msg.as_object_mut().unwrap().remove("wakeAt");
+            tx.delete(Self::record_key(account, "wake", id))?;
+        }
         if msg[field] != value {
             msg[field] = value;
             if account != "sample" {
@@ -2010,7 +2022,45 @@ impl Store {
                 .ok_or("Message not found")?;
             let old = self.unpack(&bytes)?;
             let mut msg = old.clone();
-            self.apply(&tx, account, id, &mut msg, &action)?;
+            match action["type"].as_str() {
+                Some("snooze") => {
+                    if msg["folder"] != action["inbox"] {
+                        return Err("Select a message in Inbox.".into());
+                    }
+                    self.apply(
+                        &tx,
+                        account,
+                        id,
+                        &mut msg,
+                        &json!({"type":"move","value":action["value"]}),
+                    )?;
+                    msg["wakeAt"] = action["at"].clone();
+                    tx.put(
+                        Self::record_key(account, "wake", id),
+                        self.pack(&json!({"id":id,"at":action["at"],"inbox":action["inbox"]})),
+                    )?;
+                }
+                Some("wake") => {
+                    if !msg["wakeAt"].is_number() || msg["wakeAt"] != action["at"] {
+                        return Ok(());
+                    }
+                    self.apply(
+                        &tx,
+                        account,
+                        id,
+                        &mut msg,
+                        &json!({"type":"move","value":action["inbox"]}),
+                    )?;
+                    self.apply(&tx, account, id, &mut msg, &json!({"type":"mark unread"}))?;
+                    msg["wokeAt"] = action["now"].clone();
+                }
+                Some("resolve") => {
+                    if msg["folder"] == "@snoozed" {
+                        msg["folder"] = action["value"].clone();
+                    }
+                }
+                _ => self.apply(&tx, account, id, &mut msg, &action)?,
+            }
             if old != msg {
                 self.write_mail(&tx, account, id, Some(&old), &msg)?;
             }
@@ -2084,6 +2134,9 @@ impl Store {
             item["revision"] = json!(1);
         }
         item["id"] = json!(id);
+        if kind == "drafts" {
+            self.index_send(&tx, account, &id, &item, claim)?;
+        }
         if claim {
             item["delivery"] = json!("sending");
         }
@@ -2099,7 +2152,11 @@ impl Store {
         let bytes = tx
             .get_for_update(&k, true)?
             .ok_or("Item no longer exists")?;
-        if self.unpack(&bytes)?["delivery"] == "sending" {
+        let stored = self.unpack(&bytes)?;
+        if stored["sendAt"].is_number() {
+            return Err("Cancel the scheduled delivery first.".into());
+        }
+        if stored["delivery"] == "sending" {
             return Err("Submission is in progress".into());
         }
         tx.delete(k)?;
@@ -2277,6 +2334,7 @@ impl Store {
             tx.delete(k)?;
         }
         tx.delete(mk)?;
+        tx.delete(Self::record_key(account, "wake", &id))?;
         tx.delete(key(&["brief", account, &id]))?;
         tx.delete(rk)?;
         self.commit(tx)
@@ -2355,6 +2413,11 @@ impl Store {
         }
         msg["id"] = json!(id);
         msg["remote"] = json!(remote);
+        if old.as_ref().is_some_and(|v| v["folder"] != msg["folder"]) {
+            tx.delete(Self::record_key(account, "wake", &id))?;
+            msg.as_object_mut().unwrap().remove("wakeAt");
+            msg.as_object_mut().unwrap().remove("wokeAt");
+        }
         if old.as_ref() == Some(&msg) {
             return Ok(());
         }
@@ -2403,8 +2466,42 @@ impl Store {
             tx.delete(k)?;
         }
         tx.delete(mk)?;
+        tx.delete(Self::record_key(account, "wake", id))?;
         tx.delete(key(&["brief", account, id]))?;
         tx.delete(key(&["remote", account, &remote]))?;
+        self.commit(tx)
+    }
+    fn index_send(&self, tx: &Tx, account: &str, id: &str, draft: &Value, claimed: bool) -> Result<()> {
+        let k = Self::record_key(account, "outbox", id);
+        if !claimed && draft["sendAt"].is_number() {
+            tx.put(
+                k,
+                self.pack(&json!({"id":id,"at":draft["sendAt"],"revision":draft["revision"]})),
+            )?;
+        } else {
+            tx.delete(k)?;
+        }
+        Ok(())
+    }
+    pub fn due(&self, account: &str, kind: &str, now: i64) -> Result<Vec<Value>> {
+        let mut due = vec![];
+        for row in self.rows(key(&["record", account, kind])) {
+            let v = self.unpack(&row?.1)?;
+            if v["at"].as_i64().is_some_and(|t| t <= now) {
+                due.push(v);
+            }
+        }
+        Ok(due)
+    }
+    pub fn expire_schedule(&self, account: &str, id: &str, revision: &Value) -> Result<()> {
+        let tx = self.tx();
+        let k = Self::record_key(account, "drafts", id);
+        let d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(STALE_DRAFT)?)?;
+        if d["revision"] != *revision || !d["serverSchedule"].is_string() {
+            return Err(STALE_DRAFT.into());
+        }
+        tx.delete(k)?;
+        tx.delete(Self::record_key(account, "outbox", id))?;
         self.commit(tx)
     }
     /// Settles a draft once its submission ends. A lock conflict is retried.
@@ -2421,6 +2518,14 @@ impl Store {
         if draft["delivery"] != "sending" {
             return Ok(());
         }
+        if result == "scheduled" {
+            draft.as_object_mut().unwrap().remove("delivery");
+            draft["serverSchedule"] = sent["remote"].clone();
+            self.index_send(&tx, account, id, &draft, false)?;
+            tx.put(k, self.pack(&draft))?;
+            return self.commit(tx);
+        }
+        draft.as_object_mut().unwrap().remove("sendAt");
         match result {
             "ok" => {
                 tx.delete(k)?;

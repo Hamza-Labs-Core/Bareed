@@ -13,6 +13,7 @@ mod signature;
 mod store;
 #[cfg(test)]
 mod tests;
+mod timed;
 #[cfg(windows)]
 mod tray;
 #[cfg(unix)]
@@ -146,7 +147,10 @@ struct WorkQueues {
 impl WorkQueues {
     fn submit(&self, work: Work, network_account: bool) -> bool {
         let network = match work.request["op"].as_str() {
-            Some("account" | "autoconfig" | "sync" | "refresh-organizer" | "check-invitation" | "auto-replies-read" | "auto-replies") => true,
+            Some(
+                "flush-moves" | "due" | "schedule-change" | "account" | "autoconfig" | "sync" | "refresh-organizer"
+                | "check-invitation" | "auto-replies-read" | "auto-replies",
+            ) => true,
             Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => network_account,
             _ => false,
         };
@@ -250,6 +254,20 @@ fn workers(
                             let _ = w.refresh(&ui);
                         }
                     }
+                    if matches!(op.as_str(), "snooze" | "wake") && result.is_ok() {
+                        background(&account, json!({"op":"flush-moves"}));
+                    }
+                    if op == "due" {
+                        match result {
+                            Ok(v) => {
+                                if let Some(line) = v["notice"].as_str() {
+                                    with_banners(&ui, |list| queue_banner(list, line));
+                                }
+                            }
+                            Err(e) => ui.set_status(e.into()),
+                        }
+                        return;
+                    }
                     if op == "sync" {
                         if let Ok(v) = &result {
                             announce(&ui, w, &account, &v["newMail"]);
@@ -307,7 +325,15 @@ fn workers(
                             w.close_form(&ui);
                             let result = w.refresh(&ui);
                             let status = match op.as_str() {
-                                "send" => "Message submitted.".into(),
+                                "send" | "schedule-change" if v["scheduled"] == true => {
+                                    if w.current().provider == "outlook" {
+                                        "Scheduled with Microsoft.".into()
+                                    } else {
+                                        "Scheduled. If Bareed is closed, it will send on next start.".into()
+                                    }
+                                }
+                                "schedule-change" if v["cancelled"] == true => "Returned to Drafts.".into(),
+                                "send" | "schedule-change" => "Message submitted.".into(),
                                 "draft" => "Draft saved.".into(),
                                 "sync" | "refresh-organizer" => "Sync complete.".into(),
                                 "account" => "Account connected.".into(),
@@ -965,6 +991,14 @@ fn start() -> Result<()> {
                         if queue.is_empty() {
                             let accounts: Vec<(String, String)> =
                                 w.accounts.iter().map(|a| (a.id.clone(), a.provider.clone())).collect();
+                            if clock % 5 == 0 {
+                                queue.extend(
+                                    accounts
+                                        .iter()
+                                        .filter(|(id, _)| id != calendar::LOCAL)
+                                        .map(|(id, _)| (id.clone(), json!({"op":"due"}))),
+                                );
+                            }
                             queue.extend(background_work(&accounts, clock, every, &mut last_calendar.borrow_mut()));
                             queue.extend(autoreply::checks(&accounts, clock, &mut last_auto_reply.borrow_mut()));
                         }

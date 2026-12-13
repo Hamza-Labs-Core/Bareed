@@ -207,6 +207,7 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
                     label,
                     &cancelled,
                 )?,
+                "drafts" if folder == "@scheduled" => store.items(&account, "scheduled", &query, page, &cancelled)?,
                 k => store.items(&account, k, &query, page, &cancelled)?,
             };
             Ok(Data::List(rows, accounts))

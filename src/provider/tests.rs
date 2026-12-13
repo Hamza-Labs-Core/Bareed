@@ -786,3 +786,120 @@ fn graph_downloads_trust_no_listed_size() {
         assert!(!requested.iter().any(|p| p.ends_with(never)), "{never} in {requested:?}");
     }
 }
+
+#[test]
+fn graph_defers_delivery_and_never_resubmits_at_the_deadline() {
+    use crate::{jobs, store::Store};
+    let (url, log) = http(|r| match (r.method.as_str(), r.path.split('?').next().unwrap()) {
+        ("POST", "/v1.0/me/messages") => (201, json!({"id":"pending"}).to_string()),
+        ("POST", "/v1.0/me/messages/pending/send") => (202, String::new()),
+        ("GET", "/v1.0/me/messages/pending") => (200, json!({"isDraft":true,"@odata.etag":"version1"}).to_string()),
+        ("DELETE", "/v1.0/me/messages/pending") => (204, String::new()),
+        _ => (404, String::new()),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut config = outlook(&url, &url);
+    config["id"] = json!("ms");
+    s.save_config("ms", &config).unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    let submit = || {
+        jobs::run_at(
+            &s,
+            "ms",
+            json!({"op":"send","body":{"sendAt":1800000100,"to":"a@example.test","subject":"Deferred","body":"text"}}),
+            now,
+        )
+        .unwrap()
+    };
+    let d = submit();
+    assert_eq!(d["scheduled"], true, "{d}");
+    let msg: Value = serde_json::from_str(&log.lock().unwrap()[0].body).unwrap();
+    assert_eq!(
+        msg["singleValueExtendedProperties"],
+        json!([{"id":"SystemTime 0x3FEF","value":"2027-01-15T08:01:40Z"}])
+    );
+    jobs::run_at(
+        &s,
+        "ms",
+        json!({"op":"schedule-change","id":d["id"],"revision":d["revision"],"cancel":true}),
+        now,
+    )
+    .unwrap();
+    assert_eq!(log.lock().unwrap().last().unwrap().method, "DELETE");
+    assert_eq!(submit()["scheduled"], true);
+    let count = log.lock().unwrap().len();
+    crate::reminders::Clock::mail_due(&s, "ms", now + chrono::Duration::seconds(101)).unwrap();
+    assert_eq!(log.lock().unwrap().len(), count);
+    assert!(s.items("ms", "scheduled", "", 0, &|| false).unwrap().is_empty());
+}
+
+#[test]
+fn imap_scheduled_send_uses_smtp_only_when_due_after_restart() {
+    use crate::{jobs, reminders::Clock, store::Store};
+    let cert = cert();
+    let state = Arc::new(Mutex::new(SmtpState::default()));
+    let smtp_port = smtp(cert.server.clone(), state.clone());
+    let imap_port = imap(cert.server.clone(), Default::default());
+    let mut config = proton(&cert, imap_port, smtp_port);
+    config["id"] = json!("local");
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("local", &config).unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    jobs::run_at(
+        &s,
+        "local",
+        json!({"op":"send","body":{"sendAt":1800000100,"to":"a@example.test","subject":"Deferred","body":"text"}}),
+        now,
+    )
+    .unwrap();
+    Clock::mail_due(&s, "local", now).unwrap();
+    assert!(state.lock().unwrap().message.is_empty());
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    let notice = Clock::mail_due(&s, "local", now + chrono::Duration::seconds(150)).unwrap();
+    assert!(
+        String::from_utf8_lossy(&state.lock().unwrap().message).contains("Deferred"),
+        "{notice}"
+    );
+    assert!(s.due("local", "outbox", i64::MAX).unwrap().is_empty());
+}
+
+#[test]
+fn imap_snooze_creates_folder_and_replays_both_moves() {
+    use crate::{jobs, reminders::Clock, store::Store};
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        seen: true,
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), state.clone());
+    let mut config = proton(&cert, port, 1);
+    config["id"] = json!("local");
+    config["folders"] = json!([{"id":"INBOX","name":"INBOX","role":"inbox"}]);
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("local", &config).unwrap();
+    let remote = imap::remote_key("INBOX", 42, 7);
+    s.merge_remote(
+        "local",
+        &remote,
+        &json!({"folder":"INBOX","subject":"Sleep","isRead":true}),
+        &[],
+    )
+    .unwrap();
+    let id = s.remote_id("local", &remote).unwrap().unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    jobs::run_at(&s, "local", json!({"op":"snooze","id":id,"at":1800000100}), now).unwrap();
+    assert_eq!(s.pending("local").unwrap().len(), 1);
+    jobs::flush_moves(&s, "local");
+    assert_eq!(state.lock().unwrap().moved_to.as_deref(), Some("Folders/Snoozed"));
+    assert_eq!(s.record("local", "Mail", &id).unwrap()["folder"], "Folders/Snoozed");
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    Clock::mail_due(&s, "local", now + chrono::Duration::seconds(100)).unwrap();
+    assert_eq!(state.lock().unwrap().moved_to.as_deref(), Some("INBOX"));
+    assert!(!state.lock().unwrap().seen);
+    assert!(s.pending("local").unwrap().is_empty());
+}

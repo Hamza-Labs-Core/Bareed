@@ -2909,3 +2909,86 @@ fn merged_conversations_list_and_act_through_their_aliases() {
     s.remove_account("a").unwrap();
     assert!(s.thread("a", &root.conversation).unwrap().is_empty());
 }
+
+#[test]
+fn snooze_and_schedule_survive_restart_and_dst() {
+    use chrono::{DateTime, Duration, Utc};
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let now = "2027-03-13T13:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    let zone = zones::zone("America/New_York").unwrap();
+    let at = timed::when(timed::PRESETS[0], "", now, &zone).unwrap();
+    assert_eq!(at, (now + Duration::hours(23)).timestamp());
+    assert_eq!(timed::when(timed::PRESETS[1], "", now, &zone).unwrap(), at + 86400);
+    assert_eq!(
+        timed::when("Custom", "2027-03-14 02:30", now, &zone).unwrap(),
+        at - 16200
+    );
+    let mut m = mail("Wake this up");
+    m["isRead"] = json!(true);
+    s.ingest("sample", "sleep", m, &[]).unwrap();
+    jobs::run_at(&s, "sample", json!({"op":"snooze","id":"sleep","at":at}), now).unwrap();
+    assert_eq!(s.record("sample", "Mail", "sleep").unwrap()["folder"], "Snoozed");
+    let scheduled = jobs::run_at(
+        &s,
+        "sample",
+        json!({"op":"send","body":{"sendAt":at,"to":"a@b.test","subject":"Later","body":"Body"}}),
+        now,
+    )
+    .unwrap();
+    assert_eq!(s.items("sample", "scheduled", "Later", 0, &|| false).unwrap().len(), 1);
+    assert!(s.items("sample", "drafts", "Later", 0, &|| false).unwrap().is_empty());
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let tick = |t| reminders::Clock::mail_due(&s, "sample", DateTime::from_timestamp(t, 0).unwrap()).unwrap();
+    tick(at - 1);
+    assert_eq!(s.record("sample", "Mail", "sleep").unwrap()["folder"], "Snoozed");
+    assert!(tick(at + 90)["notice"].as_str().unwrap().contains("overdue"));
+    assert_eq!(s.record("sample", "Mail", "sleep").unwrap()["isRead"], false);
+    assert_eq!(
+        s.mail("sample", "Inbox", "", 0, false, false, &|| false).unwrap()[0].id,
+        "sleep"
+    );
+    assert!(s.record("sample", "drafts", &val(&scheduled, "/id")).is_err());
+    assert!(tick(at + 180)["notice"].is_null());
+    assert_eq!(
+        s.mail("sample", "Sent", "Later", 0, false, false, &|| false)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn schedule_edit_cancel_send_now_and_manual_wake() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    let run = |req| jobs::run_at(&s, "sample", req, now);
+    let schedule = || {
+        run(json!({"op":"send","body":{"sendAt":1800000100,"to":"a@b.test","subject":"Change","body":"text"}})).unwrap()
+    };
+    let d = schedule();
+    let edited = run(json!({"op":"schedule-change","id":d["id"],"revision":d["revision"],"at":1800000300})).unwrap();
+    assert!(s.due("sample", "outbox", 1800000100).unwrap().is_empty());
+    assert!(run(json!({"op":"schedule-change","id":d["id"],"revision":d["revision"],"cancel":true})).is_err());
+    run(json!({"op":"schedule-change","id":d["id"],"revision":edited["revision"],"cancel":true})).unwrap();
+    assert!(s.due("sample", "outbox", 1800000400).unwrap().is_empty());
+    assert_eq!(s.items("sample", "drafts", "Change", 0, &|| false).unwrap().len(), 1);
+    let d = schedule();
+    run(json!({"op":"schedule-change","id":d["id"],"revision":d["revision"]})).unwrap();
+    assert_eq!(
+        s.mail("sample", "Sent", "Change", 0, false, false, &|| false)
+            .unwrap()
+            .len(),
+        1
+    );
+    s.ingest("sample", "manual", mail("Wake"), &[]).unwrap();
+    run(json!({"op":"snooze","id":"manual","at":1800000100})).unwrap();
+    run(json!({"op":"wake","id":"manual","at":1800000100})).unwrap();
+    assert!(s.due("sample", "wake", 1800000400).unwrap().is_empty());
+    assert_eq!(s.record("sample", "Mail", "manual").unwrap()["folder"], "Inbox");
+}

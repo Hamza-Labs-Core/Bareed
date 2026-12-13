@@ -172,7 +172,15 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             };
             match op.as_str() {
                 "send" => {
+                    if data["body"]["sendAt"].is_number() {
+                        let remote = g.schedule(&data["body"])?;
+                        return io.emit(&json!({"ok":true,"remote":remote}));
+                    }
                     g.send(&data["body"])?;
+                    io.emit(&json!({"ok":true}))
+                }
+                "cancel-schedule" => {
+                    g.cancel_schedule(&val(&data, "/remote"))?;
                     io.emit(&json!({"ok":true}))
                 }
                 "attachments" => io.emit(&g.attachments(&val(&data, "/remote"))?),

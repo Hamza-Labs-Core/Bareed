@@ -252,7 +252,23 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
         if batch.is_empty() {
             break;
         }
-        for (key, job) in batch {
+        for (key, mut job) in batch {
+            if job["action"]["type"] == "move" && job["action"]["value"] == "@snoozed" {
+                let target = match crate::timed::folder(&s.config(account)?, "name", "Snoozed") {
+                    Some(id) => id,
+                    None => {
+                        run(s, account, json!({"op":"folder","body":{"name":"Snoozed"}}))?;
+                        crate::timed::folder(&s.config(account)?, "name", "Snoozed")
+                            .ok_or("Cannot find Snoozed folder")?
+                    }
+                };
+                s.mail_action(
+                    account,
+                    &required(&job, "/message")?,
+                    json!({"type":"resolve","value":target}),
+                )?;
+                job["action"]["value"] = json!(target);
+            }
             let id = required(&job, "/message")?;
             after = Some(key.clone());
             if failed.contains(&id) {
@@ -283,6 +299,16 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
         return Err(e.into());
     }
     Ok(())
+}
+pub(crate) fn flush_moves(s: &Store, account: &str) {
+    if let Ok(guard) = AccountSync::claim(s, account) {
+        if let Ok(config) = s.config(account) {
+            if config["provider"] != "sample" {
+                let _ = drain(s, account, &config);
+            }
+        }
+        drop(guard);
+    }
 }
 fn sync(s: &Store, account: &str) -> Result<Value> {
     let _guard = AccountSync::claim(s, account)?;
@@ -605,6 +631,9 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     run(s, account, req)
 }
 fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
+    run_at(s, account, req, Utc::now())
+}
+pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -> Result<Value> {
     let op = val(&req, "/op");
     let b = &req["body"];
     let id = val(&req, "/id");
@@ -674,6 +703,65 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             let (_, bytes) = crate::attachments::decode(file)?;
             crate::attachments::write(&path, &bytes)?;
             return Ok(json!({"message":format!("Saved {}.", path.display())}));
+        }
+        "due" => {
+            let _guard = AccountSync::claim(s, &format!("timed/{account}"))?;
+            return crate::reminders::Clock::mail_due(s, account, now);
+        }
+        "snooze" | "wake" => {
+            let config = s.config(account)?;
+            let inbox = crate::timed::folder(&config, "role", "inbox").ok_or("No Inbox for this account.")?;
+            if op == "snooze" {
+                crate::timed::future(&req["at"], now)?;
+                if config["provider"] == "sample" && crate::timed::folder(&config, "name", "Snoozed").is_none() {
+                    s.change_folders(account, None, Some("Snoozed"))?;
+                }
+                let target =
+                    crate::timed::folder(&s.config(account)?, "name", "Snoozed").unwrap_or_else(|| "@snoozed".into());
+                s.mail_action(
+                    account,
+                    &id,
+                    json!({"type":"snooze","value":target,"at":req["at"],"inbox":inbox}),
+                )?;
+            } else {
+                s.mail_action(
+                    account,
+                    &id,
+                    json!({"type":"wake","at":req["at"],"inbox":inbox,"now":now.timestamp_micros()}),
+                )?;
+            }
+        }
+        "flush-moves" => flush_moves(s, account),
+        "schedule-change" => {
+            let _guard = AccountSync::claim(s, &format!("timed/{account}"))?;
+            let mut draft = s.record(account, "drafts", &id)?;
+            if !draft["sendAt"].is_number() || draft["revision"] != req["revision"] {
+                return Err(crate::store::STALE_DRAFT.into());
+            }
+            if req["at"].is_number() {
+                crate::timed::future(&req["at"], now)?;
+            }
+            if let Some(remote) = draft["serverSchedule"].as_str() {
+                if draft["sendAt"].as_i64().unwrap() <= now.timestamp() {
+                    return Err("Delivery has started. Check Sent.".into());
+                }
+                call(s, &s.config(account)?, json!({"op":"cancel-schedule","remote":remote}))?;
+                draft.as_object_mut().unwrap().remove("serverSchedule");
+            }
+            draft.as_object_mut().unwrap().remove("sendAt");
+            // Once Exchange confirms cancellation, keep a recoverable draft
+            // even if preparation of the replacement submission fails.
+            if req["cancel"] != true && s.config(account)?["provider"] == "outlook" {
+                draft = s.store_item(account, "drafts", draft, false)?;
+            }
+            if req["cancel"] == true {
+                s.store_item(account, "drafts", draft, false)?;
+                return Ok(json!({"cancelled":true}));
+            }
+            if req["at"].is_number() {
+                draft["sendAt"] = req["at"].clone();
+            }
+            return run_at(s, account, json!({"op":"send","body":draft}), now);
         }
         "mail" => s.mail_action(account, &id, b.clone())?,
         // One change to the messages of a conversation the user saw in one folder.
@@ -966,7 +1054,15 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                 draft.as_object_mut().unwrap().remove(field);
             }
             let config = s.config(account)?;
-            draft = s.store_item(account, "drafts", draft, op == "send")?;
+            let scheduled = op == "send" && draft["sendAt"].is_number();
+            if scheduled {
+                crate::timed::future(&draft["sendAt"], now)?;
+            }
+            let local_schedule = scheduled && config["provider"] != "outlook";
+            draft = s.store_item(account, "drafts", draft, op == "send" && !local_schedule)?;
+            if local_schedule {
+                return Ok(json!({"scheduled":true,"id":draft["id"],"revision":draft["revision"]}));
+            }
             let id = required(&draft, "/id")?;
             let revision = draft["revision"].clone();
             if op == "draft" {
@@ -991,6 +1087,10 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                     Err(e) => json!({"error":e.to_string()}),
                 }
             };
+            if scheduled && result["ok"] == true {
+                s.finish_send(account, &id, "scheduled", result)?;
+                return Ok(json!({"scheduled":true,"id":id,"revision":revision}));
+            }
             let status = if result["ok"] == true {
                 "ok"
             } else if result["uncertain"] == true {

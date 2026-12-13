@@ -127,6 +127,7 @@ pub struct ImapState {
     pub seen: bool,
     pub login_tls: Option<bool>,
     pub moved_to: Option<String>,
+    pub snoozed_folder: bool,
     /// The server acknowledges STORE but forgets the flag.
     pub forget_flags: bool,
 }
@@ -150,7 +151,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     continue;
                 }
                 ("LOGIN", _) => s.login_tls = Some(c.is_tls()),
+                ("CREATE", _) if rest.contains("Snoozed") => s.snoozed_folder = true,
                 ("LIST", _) => {
+                    if s.snoozed_folder {
+                        c.say(r#"* LIST (\HasNoChildren) "/" "Folders/Snoozed""#);
+                    }
                     c.say(r#"* LIST (\HasNoChildren) "/" "INBOX""#);
                     c.say(r#"* LIST (\HasNoChildren \Archive) "/" "Archive""#);
                     c.say(r#"* LIST (\Noselect) "/" "Labels""#);
@@ -163,6 +168,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged)] limited");
                 }
                 ("UID", "SEARCH") => c.say(if selected == "INBOX" { "* SEARCH 7" } else { "* SEARCH" }),
+                ("UID", "FETCH") if selected == "Folders/Snoozed" => c.say("* 1 FETCH (UID 12 FLAGS ())"),
                 ("UID", "FETCH") if selected == "INBOX" => {
                     let flags = if s.seen { r"\Seen" } else { "" };
                     if rest.to_uppercase().contains("BODY.PEEK[]") {
@@ -185,7 +191,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 }
                 ("UID", "MOVE") => {
                     s.moved_to = Some(rest.rsplit(' ').next().unwrap_or("").trim_matches('"').to_owned());
-                    c.say("* OK [COPYUID 99 7 12] moved");
+                    c.say(if selected == "Folders/Snoozed" {
+                        "* OK [COPYUID 42 12 7] moved"
+                    } else {
+                        "* OK [COPYUID 99 7 12] moved"
+                    });
                     c.say("* 1 EXPUNGE");
                 }
                 ("LOGOUT", _) => {

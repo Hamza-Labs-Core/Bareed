@@ -28,6 +28,20 @@ fn choose_value(label: &str, options: &[&str], current: String) -> Field {
         ..field(label, current)
     }
 }
+fn time_fields(at: &Value) -> Vec<Field> {
+    let preset = if at.is_number() {
+        "Custom"
+    } else {
+        crate::timed::PRESETS[0]
+    };
+    vec![
+        choose_value("When (local time)", crate::timed::PRESETS, preset.into()),
+        field("Custom date and time (YYYY-MM-DD HH:MM)", crate::timed::display(at)),
+    ]
+}
+fn chosen_time(choice: &str, custom: &str) -> Result<i64> {
+    crate::timed::when(choice, custom, chrono::Utc::now(), &jiff::tz::TimeZone::try_system()?)
+}
 const INVITE: &str = "Invite people (email addresses, separated by commas)";
 const RESPOND: &str = "Respond to invitation";
 /// A message Microsoft confirmed is a meeting request the user can answer.
@@ -309,13 +323,17 @@ impl Workspace {
             2.min(folders.len()),
             ("@draft".into(), "Drafts".into(), "draft".into()),
         );
+        folders.push(("@scheduled".into(),"Scheduled".into(),"draft".into()));
+        if !folders.iter().any(|f|f.1.eq_ignore_ascii_case("Snoozed") || (self.current().provider=="proton" && f.1.eq_ignore_ascii_case("Folders/Snoozed"))){
+            folders.push(("@snoozed".into(),"Snoozed".into(),String::new()));
+        }
         folders
     }
     pub fn pick_folder(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         if let Some(f) = self.sidebar().get(i) {
             self.folder = f.0.clone();
             self.navigate(
-                if self.folder == "@draft" {
+                if matches!(self.folder.as_str(), "@draft" | "@scheduled") {
                     "Drafts"
                 } else {
                     "Mail"
@@ -363,7 +381,7 @@ impl Workspace {
         let mail = self.section == "Mail";
         let folder = folders.iter().find(|f| f.0 == self.folder);
         ui.set_heading(
-            if mail {
+            if mail || self.folder == "@scheduled" && self.section == "Drafts" {
                 folder.map(|f| f.1.as_str()).unwrap_or("Inbox")
             } else {
                 &self.section
@@ -415,6 +433,12 @@ impl Workspace {
                 .map(|a| a.email.clone().into())
                 .collect(),
         ));
+        if self.folder=="@snoozed" && self.current().id==aid {
+            if let Some(f)=self.current().folders.iter().find(|f|f.1.eq_ignore_ascii_case("Snoozed") || (self.current().provider=="proton" && f.1.eq_ignore_ascii_case("Folders/Snoozed"))) {
+                self.folder=f.0.clone();
+                return true;
+            }
+        }
         if had != self.connected() || self.current().id != aid {
             // The shown mailbox was added or removed: redraw chrome for the new one.
             if self.folder.is_empty() || !self.current().folders.iter().any(|f| f.0 == self.folder) {
@@ -774,6 +798,9 @@ impl Workspace {
                             self.written_drafts.remove(&row.id);
                         }
                         info = format!("To {}", val(&v, "/to"));
+                        if v["sendAt"].is_number() {
+                            info.push_str(&format!(" · Scheduled {}", crate::timed::display(&v["sendAt"])));
+                        }
                         body = val(&v, "/body");
                         self.show_attachments(&v, ui);
                         if v["delivery"].is_string() {
@@ -853,6 +880,7 @@ impl Workspace {
             ("Accounts", false) => &["Add account"],
             ("Rules", true) => &["New", "Edit", "Toggle", "Run on folder", "Delete"],
             ("Rules", false) => &["New"],
+            ("Drafts", true) if self.folder == "@scheduled" => &["Edit time", "Send now", "Cancel send"],
             ("Drafts", true) => &["Compose", "Edit", "Delete"],
             ("Drafts", false) => &["Compose"],
             ("Settings", _) => &[],
@@ -1037,6 +1065,13 @@ impl Workspace {
                 };
                 return Ok(Some(target.job(&self.folder, change)));
             }
+            "Edit time" | "Snooze" => self.dialog(ui, action, time_fields(&v["sendAt"]), None, &["Cancel", "Confirm"]),
+            "Send now" | "Cancel send" => {
+                return Ok(Some(
+                    json!({"op":"schedule-change","id":id,"revision":v["revision"],"cancel":action=="Cancel send"}),
+                ))
+            }
+            "Unsnooze" => return Ok(Some(json!({"op":"wake","id":id,"at":v["wakeAt"]}))),
             "More" => self.dialog(
                 ui,
                 "Message actions",
@@ -1045,6 +1080,7 @@ impl Workspace {
                     &[
                         "Toggle read",
                         "Toggle star",
+                        if v["wakeAt"].is_number() { "Unsnooze" } else { "Snooze" },
                         "Move",
                         "New folder",
                         "Run on folder",
@@ -1156,7 +1192,7 @@ impl Workspace {
                         field("Subject", subject),
                     ],
                     Some(body),
-                    &["Cancel", "Save draft", "Send"],
+                    &["Cancel", "Save draft", "Send later", "Send"],
                 );
                 // Forwarded files and a draft's own files start out attached.
                 if matches!(action, "Forward" | "Edit") {
@@ -1370,6 +1406,12 @@ impl Workspace {
         let f = |i| self.form_value(i);
         let id = self.selected_id.clone();
         let mut body = match form.as_str() {
+            "Edit time" | "Snooze" => {
+                let at = chosen_time(&f(0), &f(1))?;
+                return Ok(Some(
+                    json!({"op":if form=="Snooze"{"snooze"}else{"schedule-change"},"id":id,"revision":self.selected["revision"],"at":at}),
+                ));
+            }
             "Message actions" => {
                 let action = f(0);
                 self.close_form(ui);
@@ -1402,7 +1444,29 @@ impl Workspace {
                 if self.attaching > 0 {
                     return Err("Wait for the files to finish attaching.".into());
                 }
+                if action == "Send later" {
+                    self.fields.extend(time_fields(&Value::Null));
+                    ui.set_fields(model(self.fields.clone()));
+                    ui.set_form_title("Schedule send".into());
+                    ui.set_form_actions(strings(&["Cancel", "Save draft", "Back", "Schedule"]));
+                    ui.set_form_height(680.);
+                    if self.current().provider != "outlook" {
+                        ui.set_status("Keep Bareed open to send on time. Otherwise it sends on next start.".into());
+                    }
+                    return Ok(None);
+                }
+                if action == "Back" {
+                    self.fields.truncate(4);
+                    ui.set_fields(model(self.fields.clone()));
+                    ui.set_form_title("New message".into());
+                    ui.set_form_actions(strings(&["Cancel", "Save draft", "Send later", "Send"]));
+                    ui.set_status("".into());
+                    return Ok(None);
+                }
                 let mut d = self.draft_base.clone();
+                if action == "Schedule" {
+                    d["sendAt"] = json!(chosen_time(&f(4), &f(5))?);
+                }
                 // Ids only: picked files' bytes stay off the UI thread, and the
                 // job refuses a plan naming a file that is not there.
                 d["attachmentPlan"] = json!(self
@@ -1425,7 +1489,7 @@ impl Workspace {
                     d["id"] = json!(self.editing);
                 }
                 return Ok(Some(
-                    json!({"op":if action=="Send"{"send"}else{"draft"},"body":d}),
+                    json!({"op":if matches!(action,"Send"|"Schedule"){"send"}else{"draft"},"body":d}),
                 ));
             }
             "Remove account" => {

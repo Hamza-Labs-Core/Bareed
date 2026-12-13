@@ -394,7 +394,7 @@ impl Graph {
     pub fn send(&self, draft: &Value) -> Result<()> {
         let files = draft["attachments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         if Self::inline_size(draft, files)? >= INLINE_LIMIT {
-            return self.send_large(draft, files);
+            return self.send_large(draft, files).map(drop);
         }
         self.send_inline(draft)
     }
@@ -418,7 +418,41 @@ impl Graph {
         for field in ["to", "cc", "bcc"] {
             msg[format!("{field}Recipients")] = mime::graph_recipients(&val(draft, &format!("/{field}")))?;
         }
+        if let Some(at) = draft["sendAt"].as_i64() {
+            let time = chrono::DateTime::from_timestamp(at, 0).ok_or("Invalid scheduled time")?;
+            msg["singleValueExtendedProperties"] =
+                json!([{"id":"SystemTime 0x3FEF","value":time.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)}]);
+        }
         Ok(msg)
+    }
+    pub fn schedule(&self, draft: &Value) -> Result<String> {
+        self.send_large(
+            draft,
+            draft["attachments"].as_array().map(Vec::as_slice).unwrap_or_default(),
+        )
+    }
+    // Immutable IDs survive moves to Sent. Never delete a delivered copy.
+    pub fn cancel_schedule(&self, id: &str) -> Result<()> {
+        let path = format!("/me/messages/{}", quote(id));
+        let msg = self.req("GET", &path, &[("$select", "parentFolderId,isDraft")], None)?;
+        if msg["isDraft"] != true {
+            let outbox = self.req("GET", "/me/mailFolders/outbox", &[("$select", "id")], None)?;
+            if !outbox["id"].is_string() || msg["parentFolderId"] != outbox["id"] {
+                return Err("This message is no longer pending. Check Sent.".into());
+            }
+        }
+        let tag = msg["@odata.etag"]
+            .as_str()
+            .ok_or("Cannot confirm the scheduled message version.")?;
+        let response = self
+            .agent
+            .delete(self.url(&path)?)
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Prefer", r#"IdType="ImmutableId""#)
+            .header("If-Match", tag)
+            .call()?;
+        Self::read(response)?;
+        Ok(())
     }
     fn reply_method(draft: &Value) -> Result<Option<(String, String)>> {
         match draft["replyRemote"].as_str().filter(|r| !r.is_empty()) {
@@ -436,7 +470,7 @@ impl Graph {
     /// Large files: save a draft on the server, upload each file into it,
     /// then send it. Until the final send nothing has been delivered, so
     /// earlier failures are plain errors and the server draft is removed.
-    fn send_large(&self, draft: &Value, files: &[Value]) -> Result<()> {
+    fn send_large(&self, draft: &Value, files: &[Value]) -> Result<String> {
         let msg = Self::message(draft)?;
         let created = match Self::reply_method(draft)? {
             Some((source, method)) => {
@@ -465,13 +499,13 @@ impl Graph {
         // Bareed's own copy is locked until the user checks Sent, so a retry
         // can never send the message twice.
         const KEPT: &str = "If it isn't in Sent, the message is still in Drafts in Outlook on the web.";
-        let discard = |e: Box<dyn std::error::Error>| -> Result<()> {
+        let discard = |e: Box<dyn std::error::Error>| -> Result<String> {
             let _ = self.req("DELETE", &path, &[], None);
             Err(e)
         };
         match self.call("POST", &format!("{path}/send"), &[], None)? {
             Ok(r) => match r.status().as_u16() {
-                202 => Ok(()),
+                202 => Ok(id),
                 s @ 200..=299 => Err(Box::new(Uncertain(format!(
                     "Microsoft returned an unexpected send status ({s}). Check Sent before resending. {KEPT}"
                 )))),
@@ -479,7 +513,7 @@ impl Graph {
                     "Microsoft returned a server error. Check Sent before resending. {KEPT}"
                 )))),
                 _ => match Self::read(r) {
-                    Ok(_) => Ok(()),
+                    Ok(_) => Ok(id),
                     Err(e) => discard(e),
                 },
             },
