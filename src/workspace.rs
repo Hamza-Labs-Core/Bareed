@@ -760,7 +760,7 @@ impl Workspace {
             hi_end,
             dots,
         );
-        self.sync_mini_picker_ui(ui);
+        self.refresh_mini_picker_ui(ui);
         ui.set_mini_days(model(
             mini_cells
                 .into_iter()
@@ -929,7 +929,7 @@ impl Workspace {
             } else {
                 "On this computer".into()
             }.into());
-            self.sync_mini_picker_ui(ui);
+            self.refresh_mini_picker_ui(ui);
             self.update_calendar_banners(ui);
             let (start, end) = self.cal_view.visible_range(self.anchor, self.agenda_days);
             let view = format!(
@@ -1125,10 +1125,19 @@ impl Workspace {
         self.show_day(ui);
         Ok(())
     }
+    /// Redraws the picker after a background refresh, keeping a year the user is still typing.
+    fn refresh_mini_picker_ui(&self, ui: &Desktop) {
+        self.show_mini_picker(ui, self.mini_picker_open && ui.get_mini_picker_open());
+    }
     fn sync_mini_picker_ui(&self, ui: &Desktop) {
+        self.show_mini_picker(ui, false);
+    }
+    fn show_mini_picker(&self, ui: &Desktop, keep_draft: bool) {
         ui.set_mini_title(self.mini_anchor.format("%B %Y").to_string().into());
         ui.set_mini_picker_open(self.mini_picker_open);
-        ui.set_mini_picker_year(self.mini_picker_year.to_string().into());
+        if !keep_draft {
+            ui.set_mini_picker_year(self.mini_picker_year.to_string().into());
+        }
         ui.set_mini_active_month(if self.mini_picker_year == self.mini_anchor.year() {
             self.mini_anchor.month() as i32
         } else {
@@ -6067,9 +6076,12 @@ mod view_tests {
         assert!(!v.ui.get_mini_picker_open());
         assert!(v.run(Lane::List));
         assert_eq!((v.w.anchor.year(), v.w.anchor.month()), (2030, 7));
-        // A year typed but not yet submitted still applies to a month click.
+        // A year typed but not yet submitted still applies to a month click,
+        // even if a background refresh lands while it is being typed.
         v.w.mini_toggle_picker(&v.ui);
         v.ui.set_mini_picker_year("2042".into());
+        v.w.redraw_mini_days(&v.ui);
+        assert_eq!(v.ui.get_mini_picker_year(), "2042");
         v.w.mini_pick_month(3, &v.ui).unwrap();
         assert!(v.run(Lane::List));
         assert_eq!((v.w.anchor.year(), v.w.anchor.month()), (2042, 3));
