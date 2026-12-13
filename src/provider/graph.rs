@@ -1660,6 +1660,7 @@ impl Graph {
                 continue;
             }
             let answer = Self::read(reply)?;
+            listed = None; // Pre-write evidence cannot establish post-write absence.
             for item in pending {
                 let seq = &item["sequence"];
                 let id = seq.to_string();
@@ -1699,6 +1700,7 @@ impl Graph {
                             if let Err(e) = other {
                                 if let Some(code) = status_of(e.as_ref()) {
                                     v["status"] = json!(code);
+                                    v["verify"] = json!(true);
                                 }
                             }
                             v["review"] = json!(v["status"] != 401);

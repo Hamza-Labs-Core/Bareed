@@ -263,8 +263,18 @@ fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env)
                     config["oauth"] = fresh.clone();
                     io.emit(&json!({"credentials":{"oauth":fresh}}))?;
                     *g = graph::Graph::new(&token, env);
-                    let retry: Vec<_> = items.into_iter().filter(|i| results.iter().any(|r|
-                        r["sequence"] == i["sequence"] && r["status"] == 401)).collect();
+                    let retry: Vec<_> = items
+                        .into_iter()
+                        .filter_map(|mut i| {
+                            let r = results
+                                .iter()
+                                .find(|r| r["sequence"] == i["sequence"] && r["status"] == 401)?;
+                            if r["verify"] == true {
+                                i["verify"] = json!(true);
+                            }
+                            Some(i)
+                        })
+                        .collect();
                     results.retain(|r| r["status"] != 401);
                     results.extend(g.folder_batch(&retry).unwrap_or_else(|e| bulk_error(&retry, e.as_ref())));
                 }

@@ -2572,3 +2572,47 @@ fn folder_graph_refreshes_evidence_once_and_discards_deleted_source() {
     );
     assert!(!log.iter().any(|r| r.path.contains("$batch")));
 }
+
+#[test]
+fn folder_graph_refresh_after_scoped_conflict_verifies_before_retry() {
+    let (url, log) = http(|r| {
+        if r.path.ends_with("/token") {
+            return (
+                200,
+                json!({"access_token":"fresh","refresh_token":"r2","expires_in":3600}).to_string(),
+            );
+        }
+        if r.path.contains("$batch") {
+            return (
+                200,
+                json!({"responses":[{"id":"1","status":409}]}).to_string(),
+            );
+        }
+        if r.path.contains("/me/messages/a") {
+            if !r.headers.contains("Bearer fresh") {
+                return (401, "{}".into());
+            }
+            return (
+                200,
+                json!({"id":"a","parentFolderId":"Inbox","isRead":true}).to_string(),
+            );
+        }
+        (404, "{}".into())
+    });
+    let item = json!({"sequence":1,"remote":"a","action":{"source":"Inbox","type":"mark read"}});
+    let (events, result) = run_with(
+        json!({"op":"queue","config":outlook(&url,&url)}),
+        &[json!({"bulk":[item]}), Value::Null],
+    );
+    result.unwrap();
+    let rows = events.iter().find_map(|e| e["results"].as_array()).unwrap();
+    assert_eq!(rows[0]["evidence"], "verified", "{events:?}");
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path.contains("$batch"))
+            .count(),
+        1
+    );
+}

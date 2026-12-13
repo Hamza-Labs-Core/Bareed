@@ -35,10 +35,10 @@ fn lifecycle(account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
 pub fn account_lock(root: &std::path::Path, account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
     lifecycle(&format!("{}\0{account}", root.display()))
 }
-struct AccountSync(String);
+pub(crate) struct AccountSync(String);
 impl AccountSync {
     /// Claims are per profile: two stores in one process never block each other.
-    fn claim(s: &Store, account: &str) -> Result<Self> {
+    pub(crate) fn claim(s: &Store, account: &str) -> Result<Self> {
         let key = format!("{}\0{account}", s.root.display());
         if ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
             Ok(Self(key))
@@ -148,6 +148,9 @@ impl<'a> Transport<'a> {
     }
     #[cfg(test)]
     fn open(store: &'a Store, config: &Value, request: Value) -> Result<Self> {
+        if config["testOffline"] == true {
+            return Err("Offline fixture".into());
+        }
         let (from_parent, to_worker) = std::io::pipe()?;
         let (from_worker, to_parent) = std::io::pipe()?;
         std::thread::spawn(move || {
@@ -306,6 +309,15 @@ pub(crate) fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
     drain_at(s, account, config, Utc::now().timestamp())
 }
 pub(crate) fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
+    drain_tracking(s, account, config, now, &mut Value::Null)
+}
+fn drain_tracking(
+    s: &Store,
+    account: &str,
+    config: &Value,
+    now: i64,
+    event: &mut Value,
+) -> Result<()> {
     let mut budget = 4;
     let mut after: Option<Vec<u8>> = None;
     let mut failed = HashSet::new();
@@ -352,49 +364,51 @@ pub(crate) fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Re
                     candidates.push((k, p, gid));
                 }
                 let pending: Vec<_> = candidates.iter().map(|(_, p, _)| *p).collect();
-                let (revision, items) = s.begin_envelope(account, &pending, now)?;
-                let mut sent = vec![];
-                for (k, p, gid) in candidates {
-                    if items.iter().any(|v| v["sequence"] == p["sequence"]) {
-                        sent.push((k, p, gid));
-                    } else {
-                        failed.insert(gid);
-                    }
-                }
-                if items.is_empty() {
-                    continue;
-                }
-                budget -= 1;
+                let mut items = s.eligible_folder(account, &pending, now)?;
                 let reply = (|| -> Result<Value> {
-                    if transport.is_none() {
-                        let mut t = Transport::open(s, config, json!({"op":"queue"}))?;
-                        checked(t.read()?)?;
-                        transport = Some(t);
-                    }
-                    let t = transport.as_mut().ok_or("Provider unavailable")?;
-                    if !s.dispatch_folder(account, revision, &items, || {
-                        t.write(&json!({"bulk":items}))
-                    })? {
+                    if items.is_empty() {
                         return Ok(Value::Null);
                     }
-                    checked(t.read()?)
+                    if items[0]["localDiscard"] != true {
+                        if transport.is_none() {
+                            let mut t = Transport::open(s, config, json!({"op":"queue"}))?;
+                            checked(t.read()?)?;
+                            transport = Some(t);
+                        }
+                        let t = transport.as_mut().ok_or("Provider unavailable")?;
+                        items = s.dispatch_folder(account, &pending, now, |bulk| {
+                            t.write(&json!({"bulk":bulk}))
+                        })?;
+                        if items.is_empty() {
+                            return Ok(Value::Null);
+                        }
+                        if items[0]["localDiscard"] != true {
+                            budget -= 1;
+                            return checked(t.read()?);
+                        }
+                    }
+                    // Local settlement uses the same receipt checks under the account sync claim.
+                    let results:Vec<_>=items.iter().map(|item|json!({
+                        "sequence":item["sequence"],"discardMissing":true,"gone":true,"ok":true
+                    })).collect();
+                    Ok(json!({"results":results}))
                 })();
                 let reply = match reply {
-                    Ok(Value::Null) => {
-                        for (_, _, gid) in sent {
-                            failed.insert(gid);
-                        }
-                        continue;
-                    }
                     Ok(v) => v,
                     Err(e) => {
-                        for (_, p, _) in &sent {
-                            s.delay_folder(account, p, now, &json!({"error":e.to_string()}))?
+                        for p in pending {
+                            if items.iter().any(|v| v["sequence"] == p["sequence"]) {
+                                s.delay_folder(account, p, now, &json!({"error":e.to_string()}))?;
+                            }
                         }
                         return Err(e);
                     }
                 };
-                for (k, p, gid) in sent {
+                for (k, p, gid) in candidates {
+                    if !items.iter().any(|v| v["sequence"] == p["sequence"]) {
+                        failed.insert(gid);
+                        continue;
+                    }
                     let mut matches = reply["results"]
                         .as_array()
                         .into_iter()
@@ -415,7 +429,11 @@ pub(crate) fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Re
                     if r["discardMissing"] == true && r["gone"] == true && r["ok"] == true
                         || success || r["refused"] == true && r["folder"].is_string() && r["isRead"].is_boolean()
                     {
-                        s.settle_folder(account, k, p, r)?;
+                        if let Some(latest) = s.settle_folder(account, k, p, r)? {
+                            if latest["job"] == event["job"] {
+                                *event = latest;
+                            }
+                        }
                         if r["discardMissing"] == true {
                             failed.insert(gid);
                         }
@@ -839,6 +857,9 @@ pub(crate) fn flush_moves(s: &Store, account: &str) -> Result<()> {
     flush_moves_at(s, account, Utc::now().timestamp())
 }
 pub(crate) fn flush_moves_at(s: &Store, account: &str, now: i64) -> Result<()> {
+    flush_tracking(s, account, now, &mut Value::Null)
+}
+fn flush_tracking(s: &Store, account: &str, now: i64, event: &mut Value) -> Result<()> {
     if !s.has_pending_moves(account)? {
         s.mail_retries.reset(account, "");
         return Ok(());
@@ -849,7 +870,7 @@ pub(crate) fn flush_moves_at(s: &Store, account: &str, now: i64) -> Result<()> {
     s.mail_retries.run(account, "", now, || {
         let config = s.config(account)?;
         if config["provider"] != "sample" {
-            drain_at(s, account, &config, now)?;
+            drain_tracking(s, account, &config, now, event)?;
         }
         Ok(())
     })
@@ -1497,7 +1518,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             });
         }
         "folder-confirm" | "folder-control" | "folder-step" => {
-            let event = s.folder_command(account, b, &op)?;
+            let mut event = s.folder_command(account, b, &op)?;
             if op != "folder-step"
                 && (event["phase"] == "queued"
                     || matches!(
@@ -1505,7 +1526,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         "retry" | "resume" | "keep-server"
                     ))
             {
-                let _ = flush_moves_at(s, account, now.timestamp());
+                let _ = flush_tracking(s, account, now.timestamp(), &mut event);
             }
             return s.latest_folder(&event);
         }
