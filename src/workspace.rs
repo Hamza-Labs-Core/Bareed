@@ -302,6 +302,7 @@ impl Workspace {
     }
     fn clear_calendar(&mut self, ui: &Desktop) {
         self.month = None;
+        ui.set_cal_sources(model(vec![]));
         ui.set_cal_days(model(vec![]));
         ui.set_cal_bars(model(vec![]));
         ui.set_cal_picked("".into());
@@ -424,14 +425,19 @@ impl Workspace {
             "{}\u{1}{}\u{1}{}\u{1}{query}\u{1}{all_folders}\u{1}{}\u{1}{disconnected}",
             self.section, acc.id, self.folder, self.conversations
         );
-        let view = format!("{base}\u{1}{}\u{1}{}", self.page, self.expanded);
         let account = acc.id.clone();
         let label = folder.is_some_and(|f| f.2 == "label");
         if base != self.cursor_view {
-            // Pages of another view start elsewhere.
+            // Another view (a new query, scope, filter, folder or account)
+            // starts on its first page: its pages start elsewhere, and a
+            // page number of the view before could pass all its results.
+            // This holds however the read is asked for, such as a refresh
+            // that takes up a search edit before its pause in typing ends.
+            self.page = 0;
             self.cursors.clear();
-            self.cursor_view = base;
+            self.cursor_view = base.clone();
         }
+        let view = format!("{base}\u{1}{}\u{1}{}", self.page, self.expanded);
         let job = crate::reader::Query::List {
             account,
             kind: if disconnected { "none".into() } else { self.kind().to_owned() },
@@ -646,15 +652,17 @@ impl Workspace {
             .unwrap_or(entries.len());
         ui.set_has_next(end < entries.len());
         ui.set_has_prev(self.page > 0);
-        if end < entries.len() && end > 0 {
-            // The next page starts after this page's last row, as first
-            // shown: coming back to a page, or reading it again, keeps where
-            // the pages after it start.
-            if self.cursors.len() < self.page + 2 {
-                self.cursors.resize(self.page + 2, None);
-            }
-            if self.cursors[self.page + 1].is_none() {
-                self.cursors[self.page + 1] = entries[end - 1].cursor.clone();
+        // The next page starts right after this page's last row as shown
+        // now, like Outlook's: mail arriving or leaving above it moves the
+        // boundary with what is shown, so the pages read on neither skip
+        // nor repeat a row. A moved boundary moves every page after it, so
+        // their starts are found again as they are read.
+        let next = (end < entries.len() && end > 0).then(|| entries[end - 1].cursor.clone()).flatten();
+        if self.cursors.get(self.page + 1).cloned().flatten() != next {
+            self.cursors.truncate(self.page + 1);
+            if next.is_some() {
+                self.cursors.resize(self.page + 1, None);
+                self.cursors.push(next);
             }
         }
         entries.truncate(end);
@@ -779,6 +787,17 @@ impl Workspace {
     /// the list until a read works.
     pub fn list_failed(&mut self, token: u64, error: String, ui: &Desktop) {
         if !self.loading.list_done(token) {
+            return;
+        }
+        if self.section == "Calendar" {
+            // Nothing of the month read before stays to pick or act on:
+            // no bars, agenda or event, and the error shows in the view.
+            self.clear_calendar(ui);
+            self.selected = Value::Null;
+            self.selected_id.clear();
+            self.loading.detail_settled();
+            ui.set_search_error(error.into());
+            self.show_day(ui);
             return;
         }
         self.entries.clear();
@@ -3321,22 +3340,180 @@ mod view_tests {
         assert!(v.run(Lane::List));
         let second = v.rows();
         assert_eq!(second[0], format!("m{:03}", total - 1 - crate::store::PAGE), "page 2 starts after page 1's last row");
-        // New mail arrives; back on page 1 it shows, and its last row moves.
+        // Back and forth with nothing changed: page 2 is the page it was.
+        v.command("Previous page").unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows(), first);
+        v.command("Next page").unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows(), second);
+        // New mail arrives; back on page 1 it shows, its last row moves, and
+        // page 2 goes on right after what page 1 shows (see the tests below).
         v.store.ingest("a", "new", message("New", "Bo", "2026-12-11T00:00:00Z", "<new@x>", ""), &[]).unwrap();
         v.command("Previous page").unwrap();
         assert!(v.run(Lane::List));
         assert_eq!(v.rows()[0], "new");
-        // Forward again: page 2 is the page it was, neither repeating
-        // page 1's last row nor skipping one.
         v.command("Next page").unwrap();
         assert!(v.run(Lane::List));
-        assert_eq!(v.rows(), second);
+        assert_eq!(v.rows()[0], first[crate::store::PAGE - 1]);
         // Another view (a search) starts its pages afresh.
         v.ui.set_search("note".into());
         v.w.search(&v.ui).unwrap();
         assert!(v.run(Lane::List));
         assert_eq!(v.w.page, 0);
         assert_eq!(v.rows()[0], first[0]);
+    }
+
+    /// `count` notes, one a minute; newest first, as the list shows them.
+    fn notes(count: usize) -> (Vec<(String, Value)>, Vec<String>) {
+        let start = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z").unwrap();
+        let mail: Vec<(String, Value)> = (0..count)
+            .map(|i| {
+                let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+                (format!("m{i:03}"), message(&format!("Note {i}"), "Ann", &at, &format!("<{i}@x>"), ""))
+            })
+            .collect();
+        let order = mail.iter().rev().map(|(id, _)| id.clone()).collect();
+        (mail, order)
+    }
+    fn view_of(mail: &[(String, Value)]) -> View {
+        let refs: Vec<(&str, Value)> = mail.iter().map(|(id, m)| (id.as_str(), m.clone())).collect();
+        View::new(false, &refs)
+    }
+    /// Reads page 1 again, then page 2: together they are `order`'s first
+    /// rows, with no row skipped or repeated.
+    fn assert_pages_continue(v: &mut View, order: &[String]) {
+        assert_eq!(v.w.page, 1);
+        v.command("Previous page").unwrap();
+        assert!(v.run(Lane::List));
+        let one = v.rows();
+        assert_eq!(one.len(), crate::store::PAGE);
+        v.command("Next page").unwrap();
+        assert!(v.run(Lane::List));
+        let both: Vec<String> = one.into_iter().chain(v.rows()).collect();
+        assert_eq!(both, order[..both.len()], "pages 1 and 2 continue each other");
+        assert_eq!(both.len(), crate::store::PAGE * 2, "page 2 is full");
+    }
+
+    #[test]
+    fn pages_after_new_mail_continue_right_after_what_page_1_shows() {
+        let (mail, mut order) = notes(crate::store::PAGE * 2 + 5);
+        let mut v = view_of(&mail);
+        v.command("Next page").unwrap();
+        assert!(v.run(Lane::List));
+        // Two messages arrive while page 2 is shown: page 1 now ends two
+        // rows earlier, and page 2 starts with the rows pushed off it.
+        for (id, at) in [("new1", "2026-12-11T00:00:00Z"), ("new2", "2026-12-11T00:01:00Z")] {
+            v.store.ingest("a", id, message("New", "Bo", at, &format!("<{id}@x>"), ""), &[]).unwrap();
+            order.insert(0, id.into());
+        }
+        assert_pages_continue(&mut v, &order);
+        // A refresh of page 1 (not paging back) moves the boundary too.
+        v.command("Previous page").unwrap();
+        assert!(v.run(Lane::List));
+        v.store.ingest("a", "new3", message("New", "Bo", "2026-12-11T00:02:00Z", "<new3@x>", ""), &[]).unwrap();
+        order.insert(0, "new3".into());
+        v.command("Refresh").unwrap();
+        assert!(v.run(Lane::List));
+        v.command("Next page").unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows()[0], order[crate::store::PAGE]);
+        assert_pages_continue(&mut v, &order);
+    }
+
+    #[test]
+    fn pages_after_deleted_mail_continue_right_after_what_page_1_shows() {
+        let (mail, mut order) = notes(crate::store::PAGE * 2 + 5);
+        let mut v = view_of(&mail);
+        v.command("Next page").unwrap();
+        assert!(v.run(Lane::List));
+        // Moves a message out of the inbox, as Trash does.
+        fn trash(v: &View, id: &str) {
+            crate::jobs::execute(&v.store, "a", json!({"op":"mail","id":id,"body":{"type":"move","value":"Trash"}})).unwrap();
+        }
+        // Two of page 1's rows are deleted elsewhere: page 1 now ends two
+        // rows later, and page 2 does not repeat them.
+        for id in [order[0].clone(), order[10].clone()] {
+            trash(&v, &id);
+            order.retain(|o| *o != id);
+        }
+        assert_pages_continue(&mut v, &order);
+        // Page 1's last row is deleted: page 2 still starts right after
+        // what page 1 now shows.
+        let last = order[crate::store::PAGE - 1].clone();
+        trash(&v, &last);
+        order.retain(|o| *o != last);
+        assert_pages_continue(&mut v, &order);
+    }
+
+    #[test]
+    fn a_refresh_that_takes_up_a_search_edit_starts_its_results_on_page_1() {
+        let (mut mail, _) = notes(crate::store::PAGE * 2 + 5);
+        mail.push(("odd".into(), message("Quarterly report", "Lee", "2026-11-01T00:00:00Z", "<odd@x>", "")));
+        let mut v = view_of(&mail);
+        v.command("Next page").unwrap();
+        assert!(v.run(Lane::List));
+        v.command("Next page").unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.w.page, 2);
+        // Typed a query with one match; a refresh (a background sync or the
+        // Refresh button) comes before the pause in typing ends.
+        v.ui.set_search("quarterly".into());
+        v.w.search_edited();
+        v.command("Refresh").unwrap();
+        assert_eq!(v.w.page, 0, "the new query starts on its first page");
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows(), ["odd"]);
+        assert!(!v.ui.get_has_prev() && !v.ui.get_has_next());
+        // The pause ends: the search was already asked for.
+        v.w.search_due(&v.ui).unwrap();
+        assert!(!v.run(Lane::List));
+        assert_eq!(v.rows(), ["odd"]);
+        // A refresh with nothing edited keeps the page.
+        v.ui.set_search("".into());
+        v.w.search(&v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        v.command("Next page").unwrap();
+        assert!(v.run(Lane::List));
+        v.command("Refresh").unwrap();
+        assert_eq!(v.w.page, 1);
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows().len(), crate::store::PAGE);
+    }
+
+    #[test]
+    fn a_calendar_read_that_fails_leaves_nothing_of_the_month_before_it() {
+        let mut v = View::new(false, &[]);
+        let today = Local::now().date_naive();
+        let at = |h: u32| today.and_hms_opt(h, 0, 0).unwrap().and_local_timezone(Local).unwrap().to_rfc3339();
+        crate::jobs::execute(&v.store, "a", json!({"op":"item","kind":"calendar","body":{"title":"Dentist","start":at(9),"end":at(10)}})).unwrap();
+        v.command("Calendar").unwrap();
+        assert!(v.run(Lane::List));
+        assert!(v.ui.get_cal_bars().row_count() > 0);
+        v.w.pick_event(0, &v.ui).unwrap();
+        assert!(v.tools().contains(&"Edit".to_string()));
+        let bar = v.ui.get_cal_bars().row_data(0).unwrap().id.to_string();
+        // The next read of the month fails.
+        v.command("Refresh").unwrap();
+        let (generation, _) = v.w.reader.take(Lane::List).unwrap();
+        crate::reader::answer(&mut v.w, &v.ui, Lane::List, generation, Err("The calendar could not be read.".into()));
+        assert_eq!(v.ui.get_search_error(), "The calendar could not be read.", "the error shows in the Calendar view");
+        assert_eq!(v.ui.get_cal_bars().row_count(), 0);
+        assert_eq!(v.ui.get_cal_days().row_count(), 0);
+        assert_eq!(v.ui.get_agenda().row_count(), 0);
+        assert_eq!(v.ui.get_cal_detail(), "");
+        assert_eq!(v.tools(), ["New event"]);
+        // A click on where the old event was finds nothing to act on.
+        v.w.pick_bar(&bar, 0, &v.ui).unwrap();
+        v.w.pick_event(0, &v.ui).unwrap();
+        assert_eq!(v.tools(), ["New event"]);
+        assert_eq!(v.command("Edit"), Err("Select an item first.".into()));
+        assert_eq!(v.command("Delete"), Err("Select an item first.".into()));
+        // The next read that works shows the month and clears the error.
+        v.command("Refresh").unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.ui.get_search_error(), "");
+        assert!(v.ui.get_cal_bars().row_count() > 0);
     }
 
     #[test]

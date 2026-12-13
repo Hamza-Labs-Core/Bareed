@@ -331,6 +331,9 @@ export component Desktop inherits Window {
                                 Action { text:"New event"; primary:true; trigger=>{root.cmd("New event");} }
                             }
                         }
+                        if root.search-error != "": VerticalLayout { padding-left:14px; padding-right:14px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
+                            Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
+                        }
                         HorizontalLayout { height:26px;
                             for name in ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]: Label { text:name; horizontal-stretch:1; horizontal-alignment:center; font-size:11px; color:Colors.muted; font-weight:600; }
                         }
