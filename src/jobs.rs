@@ -35,7 +35,7 @@ impl AccountSync {
     /// Claims are per profile: two stores in one process never block each other.
     fn claim(s: &Store, account: &str) -> Result<Self> {
         let key = format!("{}\0{account}", s.root.display());
-        if ACTIVE.lock().unwrap().insert(key.clone()) {
+        if ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
             Ok(Self(key))
         } else {
             Err("This mailbox already has a sync in progress.".into())
@@ -44,7 +44,7 @@ impl AccountSync {
 }
 impl Drop for AccountSync {
     fn drop(&mut self) {
-        ACTIVE.lock().unwrap().remove(&self.0);
+        ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
     }
 }
 /// A running provider job: `bareed-desktop --provider` speaking
@@ -676,9 +676,17 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     }
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     if op == "remove-account" {
-        let _only = lock
-            .try_write()
-            .map_err(|_| "Wait for this mailbox to finish its current work, then try again.")?;
+        // The lock guards no data, so a panic that poisoned it leaves nothing to repair.
+        let _only = match lock.try_write() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                lock.clear_poison();
+                e.into_inner()
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err("Wait for this mailbox to finish its current work, then try again.".into());
+            }
+        };
         return run(s, account, req);
     }
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());

@@ -2282,12 +2282,12 @@ impl Store {
     /// The automatic replies version of `account` now: a read started at
     /// this version may store what it read only while it is still current.
     pub fn auto_reply_version(&self, account: &str) -> u64 {
-        self.auto_reply_versions.lock().unwrap().get(account).copied().unwrap_or(0)
+        self.auto_reply_versions.lock().unwrap_or_else(|e| e.into_inner()).get(account).copied().unwrap_or(0)
     }
     /// A change to `account`'s automatic replies is about to be sent: reads
     /// already under way can no longer be trusted.
     pub fn begin_auto_reply_change(&self, account: &str) -> u64 {
-        let mut versions = self.auto_reply_versions.lock().unwrap();
+        let mut versions = self.auto_reply_versions.lock().unwrap_or_else(|e| e.into_inner());
         let v = versions.entry(account.to_owned()).or_insert(0);
         *v += 1;
         *v
@@ -2297,7 +2297,7 @@ impl Store {
     /// makes a new version). Returns whether it was stored and the version
     /// it stands at; a read overtaken by a change is not stored.
     pub fn store_auto_replies(&self, account: &str, setting: &Value, read_at: Option<u64>) -> Result<(bool, u64)> {
-        let mut versions = self.auto_reply_versions.lock().unwrap();
+        let mut versions = self.auto_reply_versions.lock().unwrap_or_else(|e| e.into_inner());
         let v = versions.entry(account.to_owned()).or_insert(0);
         if read_at.is_some_and(|seen| seen != *v) {
             return Ok((false, *v));

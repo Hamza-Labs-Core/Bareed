@@ -98,7 +98,7 @@ impl Retries {
         work: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         let key = (account.to_owned(), task.to_owned());
-        if self.0.lock().unwrap().get(&key).is_some_and(|f| now < f.next) {
+        if self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|f| now < f.next) {
             return Ok(T::default());
         }
         let started = std::time::Instant::now();
@@ -106,7 +106,7 @@ impl Retries {
         // Count the delay from when the attempt ended: a slow timeout must
         // not leave the next try already due.
         let ended = now.saturating_add(started.elapsed().as_secs() as i64);
-        let mut retries = self.0.lock().unwrap();
+        let mut retries = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let previous = retries.remove(&key);
         if let Err(e) = &result {
             let message = e.to_string();
@@ -128,12 +128,12 @@ impl Retries {
     }
 
     pub(crate) fn reset(&self, account: &str, task: &str) {
-        self.0.lock().unwrap().remove(&(account.to_owned(), task.to_owned()));
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&(account.to_owned(), task.to_owned()));
     }
 
     /// Forget every retry of a removed account.
     pub(crate) fn forget(&self, account: &str) {
-        self.0.lock().unwrap().retain(|(a, _), _| a != account);
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|(a, _), _| a != account);
     }
 }
 
@@ -173,11 +173,11 @@ impl Clock {
         let mut notices = vec![];
         let mut woke = false;
         for item in s.due(account, "wake", now.timestamp())? {
-            woke = true;
             let id = val(&item, "/id");
             let action = json!({"type":"wake","at":item["at"],"inbox":item["inbox"],"now":now.timestamp_micros()});
-            if let Err(e) = s.mail_action(account, &id, action) {
-                notices.push(format!("Could not wake message. {e}"));
+            match s.mail_action(account, &id, action) {
+                Ok(_) => woke = true,
+                Err(e) => notices.push(format!("Could not wake message. {e}")),
             }
         }
         for item in s.due(account, "outbox", now.timestamp())? {
