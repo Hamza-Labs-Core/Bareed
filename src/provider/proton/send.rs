@@ -12,10 +12,10 @@ use rand::rngs::OsRng;
 use std::{collections::BTreeMap, io::Write};
 
 const AES: SymmetricKeyAlgorithm = SymmetricKeyAlgorithm::AES256;
-fn encrypt_key(key: &SignedPublicKey) -> Result<&pgp::packet::PublicSubkey> {
+pub(super) fn encrypt_key(key: &SignedPublicKey) -> Result<&pgp::packet::PublicSubkey> {
     let now = chrono::Utc::now().timestamp();
-    if !key.details.revocation_signatures.is_empty() {
-        return Err("Recipient key has been revoked.".into());
+    if !keys::primary(key, now as u32, false) {
+        return Err("Recipient key is not valid.".into());
     }
     Ok(&key
         .public_subkeys
@@ -37,7 +37,11 @@ fn encrypt_key(key: &SignedPublicKey) -> Result<&pgp::packet::PublicSubkey> {
                         .created()
                         .is_none_or(|t| i64::from(t.as_secs()) + i64::from(ttl) <= now)
                 });
-            s.key.algorithm().can_encrypt()
+            i64::from(s.key.created_at().as_secs()) <= now
+                && binding
+                    .created()
+                    .is_some_and(|t| i64::from(t.as_secs()) <= now)
+                && s.key.algorithm().can_encrypt()
                 && (flags.encrypt_comms() || flags.encrypt_storage())
                 && !expired
                 && !stale
@@ -155,13 +159,17 @@ impl Client {
         let sender = &keys.addresses[0];
         let public = sender.to_public_key();
         let mut recipients = BTreeMap::new();
-        let mut message =
-            json!({"Subject":d["subject"],"Sender":{"Address":keys.email,"Name":""},"Unread":0});
+        let mut seen = std::collections::HashSet::new();
+        let mut message = json!({"AddressID":keys.address_id,"Subject":val(d,"/subject"),"Sender":{"Address":keys.email,"Name":keys.display_name},"Unread":0});
         for (key, field) in [("to", "ToList"), ("cc", "CCList"), ("bcc", "BCCList")] {
             let mut addresses = vec![];
             for (name, email) in mime::recipients(&val(d, &format!("/{key}")))? {
+                let email = email.to_lowercase();
+                if !seen.insert(email.clone()) {
+                    continue;
+                }
                 if send {
-                    recipients.insert(email.clone(), self.lookup(&email)?);
+                    recipients.insert(email.clone(), self.lookup(&email, true)?);
                 }
                 addresses.push(json!({"Address":email,"Name":name}));
             }
@@ -171,17 +179,18 @@ impl Client {
             return Err("No recipients.".into());
         }
         let html = val(d, "/html");
-        let (content, ty) = if html.is_empty()
-            || recipients
-                .values()
-                .any(|(kind, k)| *kind == 2 && !k.is_empty())
-        {
+        let (content, ty) = if html.is_empty() {
             (val(d, "/body"), "text/plain")
         } else {
             (mime::outgoing(&html), "text/html")
         };
         let mut draft =
             MessageBuilder::from_bytes("", content.as_bytes().to_vec()).seipd_v1(OsRng, AES);
+        draft.sign(
+            &sender.primary_key,
+            Password::empty(),
+            HashAlgorithm::Sha256,
+        );
         draft.encrypt_to_key(OsRng, encrypt_key(&public)?)?;
         message["Body"] = json!(draft.to_armored_string(OsRng, Default::default())?);
         message["MIMEType"] = json!(ty);
@@ -191,14 +200,21 @@ impl Client {
         } else {
             ("PUT", format!("/mail/v4/messages/{}", quote(&old)))
         };
-        let res = self.request(
-            method,
-            &path,
-            json!({"Message":message,"AttachmentKeyPackets":[]}),
-        )?;
+        let mut payload = json!({"Message":message,"AttachmentKeyPackets":{}});
+        if old.is_empty() && d["protonParent"].is_string() {
+            payload["ParentID"] = d["protonParent"].clone();
+            payload["Action"] = d["protonAction"].clone();
+        }
+        let res = self.request(method, &path, payload)?;
         let id = required(&res, "/Message/ID")?;
         if !old.is_empty() && id != old {
             return Err("Proton returned a different draft. Refresh before sending.".into());
+        }
+        if send
+            && self.channel.is_some()
+            && self.exchange(json!({"prepared":id}))?["continue"] != true
+        {
+            return Err("Draft checkpoint failed.".into());
         }
         // The local draft contains the complete attachment set. The API
         // retains earlier uploads on PUT, including files removed in Bareed.
@@ -230,9 +246,8 @@ impl Client {
         if !send {
             return Ok(json!({"protonDraft":id}));
         }
-        let body = split(content.as_bytes(), sender, true)?;
-        let mut pkg = json!({"Addresses":{},"Body":B64.encode(body.data),"MIMEType":ty});
-        let mut mask = 0;
+        let mut packages = BTreeMap::new();
+        let plain = val(d, "/body");
         for (email, (kind, keys)) in recipients {
             let scheme = match (kind, keys.first()) {
                 (1, Some(_)) => 1,
@@ -240,7 +255,18 @@ impl Client {
                 (2, Some(_)) => 8,
                 _ => return Err("Unknown Proton recipient type.".into()),
             };
-            mask |= scheme;
+            let (pkg, body) = match packages.entry(scheme) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let (text, mime) = if scheme == 8 {
+                        (plain.as_str(), "text/plain")
+                    } else {
+                        (content.as_str(), ty)
+                    };
+                    let body = split(text.as_bytes(), sender, scheme != 4)?;
+                    e.insert((json!({"Type":scheme,"Addresses":{},"Body":B64.encode(&body.data),"MIMEType":mime}),body))
+                }
+            };
             let mut recipient = json!({"Type":scheme,"Signature":if scheme==4{0}else{1}});
             if let Some(key) = keys.first() {
                 recipient["BodyKeyPacket"] = json!(wrap(key, &body.key)?);
@@ -255,15 +281,25 @@ impl Client {
             }
             pkg["Addresses"][email] = recipient;
         }
-        pkg["Type"] = json!(mask);
-        // A lost response, including invalid JSON, can mean successful delivery.
-        let result = self.request(
+        let packages = packages.into_values().map(|(p, _)| p).collect::<Vec<_>>();
+        let data = serde_json::to_vec(&json!({"Packages":packages}))?;
+        let response = self.raw(
             "POST",
             &format!("/mail/v4/messages/{}", quote(&id)),
-            json!({"Packages":[pkg]}),
+            "application/json",
+            &data,
         );
-        match result {
-            Ok(v) if v["Sent"]["ID"].is_string() => Ok(json!({"ok":true})),
+        match response {
+            Err(e) if e.is::<super::super::smtp::Permanent>() => Err(e),
+            Ok((status, bytes)) if (400..500).contains(&status) => self.parse(status, &bytes),
+            Ok((status, bytes))
+                if status < 500
+                    && self
+                        .parse(status, &bytes)
+                        .is_ok_and(|v| !val(&v, "/Sent/ID").is_empty()) =>
+            {
+                Ok(json!({"ok":true}))
+            }
             _ => Err(Uncertain(
                 "Proton did not confirm delivery. Check Sent before sending again.".into(),
             )

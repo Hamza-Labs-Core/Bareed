@@ -16,7 +16,7 @@ pub struct Reply {
     pub text: String,
 }
 #[derive(Debug)]
-pub struct Permanent(String);
+pub struct Permanent(pub(super) String);
 impl std::fmt::Display for Permanent {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(&self.0)

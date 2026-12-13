@@ -25,27 +25,165 @@ fn list<'a>(v: &'a Value, k: &str) -> Result<&'a [Value]> {
 fn yes(v: &Value) -> bool {
     v == true || v == 1
 }
+#[cfg(test)]
+type PromptFn = fn(&str, &str) -> Result<Zeroizing<String>>;
 struct Client {
     agent: ureq::Agent,
     base: String,
-    auth: Value,
-    browser: fn(&str) -> Result<()>,
-    hv: String,
+    auth: std::cell::RefCell<Value>,
+    channel: Option<Io>,
+    legacy_pass: Option<Zeroizing<String>>,
+    #[cfg(test)]
+    prompt: Option<PromptFn>,
+}
+pub(super) fn wipe(value: &mut Value) {
+    use zeroize::Zeroize;
+    match value {
+        Value::String(s) => s.zeroize(),
+        Value::Object(o) => o.values_mut().for_each(wipe),
+        Value::Array(a) => a.iter_mut().for_each(wipe),
+        _ => {}
+    }
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        wipe(self.auth.get_mut());
+    }
 }
 impl Client {
+    fn exchange(&self, event: Value) -> Result<Value> {
+        let mut io = self
+            .channel
+            .clone()
+            .ok_or("Missing Proton interaction channel.")?;
+        io.emit(&event)?;
+        io.receive()
+    }
+
     fn new(c: &Value, env: &Env) -> Self {
         let base = "https://mail.proton.me/api".to_owned();
         #[cfg(test)]
         let base = c["testEnv"]["proton"].as_str().unwrap_or(&base).to_owned();
         Self {
-            agent: net::http(60, env.https_only),
+            agent: net::http(180, env.https_only),
             base,
-            auth: c["oauth"].clone(),
-            browser: env.browser,
-            hv: val(c, "/verification"),
+            auth: c["oauth"].clone().into(),
+            channel: None,
+            legacy_pass: None,
+            #[cfg(test)]
+            prompt: None,
         }
     }
     fn raw(&self, method: &str, path: &str, content: &str, bytes: &[u8]) -> Result<(u16, Vec<u8>)> {
+        let mut verified = None;
+        let mut rotated = false;
+        loop {
+            let result = self.once(method, path, content, bytes, verified.as_ref())?;
+            if result.0 != 200 || content == "application/json" {
+                if let Ok(v) = serde_json::from_slice::<Value>(&result.1) {
+                    if v["Code"] == 9001 {
+                        if verified.is_some() {
+                            return Err(super::smtp::Permanent(
+                                "Proton rejected human verification.".into(),
+                            )
+                            .into());
+                        }
+                        verified = Some(
+                            self.verify_human(&v["Details"])
+                                .map_err(|e| super::smtp::Permanent(e.to_string()))?,
+                        );
+                        continue;
+                    }
+                }
+            }
+            if result.0 != 401
+                || rotated
+                || path == "/auth/v4/refresh"
+                || !self.auth.borrow()["refreshToken"].is_string()
+            {
+                return Ok(result);
+            }
+            rotated = true;
+            if self.channel.is_some() {
+                let next = self.exchange(json!({"refreshProton":true}))?;
+                if next["error"].is_string() {
+                    return Err(super::smtp::Permanent(
+                        "Proton sign-in expired. Reconnect the mailbox.".into(),
+                    )
+                    .into());
+                }
+                wipe(&mut self.auth.replace(next));
+            } else {
+                self.refresh()?;
+            }
+        }
+    }
+    fn prompt(&self, kind: &str, url: &str) -> Result<Zeroizing<String>> {
+        #[cfg(test)]
+        if let Some(prompt) = self.prompt {
+            return prompt(kind, url);
+        }
+        crate::proton_prompt::ask(kind, url)
+    }
+    fn verify_human(&self, d: &Value) -> Result<(String, Zeroizing<String>)> {
+        let _challenge = required(d, "/HumanVerificationToken")?;
+        let url = val(d, "/WebUrl");
+        if !url.is_empty() && !crate::proton_prompt::allowed(&url) {
+            return Err("Unexpected Proton verification page.".into());
+        }
+        let methods = list(d, "HumanVerificationMethods")?;
+        for method in methods.iter().filter_map(Value::as_str) {
+            match method {
+                "captcha" if !url.is_empty() => {
+                    return Ok((method.into(), self.prompt(method, &url)?))
+                }
+                "email" | "sms" => {
+                    let destination = self.prompt(
+                        if method == "email" {
+                            "address"
+                        } else {
+                            "phone"
+                        },
+                        "",
+                    )?;
+                    let destination = destination.split_whitespace().collect::<String>();
+                    if destination.contains(':') || destination.is_empty() {
+                        return Err("Invalid verification destination.".into());
+                    }
+                    let target = if method == "email" {
+                        json!({"Address":destination})
+                    } else {
+                        json!({"Phone":destination})
+                    };
+                    let data = serde_json::to_vec(&json!({"Type":method,"Destination":target}))?;
+                    let (status, body) = self.once(
+                        "POST",
+                        "/core/v4/users/code",
+                        "application/json",
+                        &data,
+                        None,
+                    )?;
+                    self.parse(status, &body)?;
+                    let code = self.prompt(method, "")?;
+                    return Ok((
+                        method.into(),
+                        Zeroizing::new(format!("{destination}:{}", code.trim())),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Err("Proton offered no supported verification method.".into())
+    }
+    fn once(
+        &self,
+        method: &str,
+        path: &str,
+        content: &str,
+        bytes: &[u8],
+        verification: Option<&(String, Zeroizing<String>)>,
+    ) -> Result<(u16, Vec<u8>)> {
+        let auth = self.auth.borrow();
         let mut req = ureq::http::Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.base))
@@ -63,18 +201,19 @@ impl Client {
             )
             .header("accept", "application/vnd.protonmail.v1+json")
             .header("content-type", content);
-        if self.auth["uid"].is_string() && path != "/auth/v4/refresh" {
-            req = req
-                .header("x-pm-uid", required(&self.auth, "/uid")?)
-                .header(
+        if auth["uid"].is_string() {
+            req = req.header("x-pm-uid", required(&auth, "/uid")?);
+            if path != "/auth/v4/refresh" {
+                req = req.header(
                     "authorization",
-                    format!("Bearer {}", required(&self.auth, "/accessToken")?),
+                    format!("Bearer {}", required(&auth, "/accessToken")?),
                 );
+            }
         }
-        if !self.hv.is_empty() && path == "/auth/v4" {
+        if let Some((kind, token)) = verification {
             req = req
-                .header("x-pm-human-verification-token", &self.hv)
-                .header("x-pm-human-verification-token-type", "captcha");
+                .header("x-pm-human-verification-token", token.as_str())
+                .header("x-pm-human-verification-token-type", kind);
         }
         if path == "/mail/v4/messages" && method == "LIST" {
             req = req.method("POST").header("x-http-method-override", "GET");
@@ -93,23 +232,12 @@ impl Client {
         match v["Code"].as_u64() {
             Some(1000 | 1001) if (200..300).contains(&status) => Ok(v),
             Some(5001..=5003) => Err(REFUSED.into()),
-            Some(9001) => {
-                let token = required(&v, "/Details/HumanVerificationToken")?;
-                let fallback = format!(
-                    "https://verify.proton.me/?methods=captcha&token={}",
-                    quote(&token)
-                );
-                let url = url::Url::parse(v["Details"]["WebUrl"].as_str().unwrap_or(&fallback))?;
-                if url.scheme() != "https"
-                    || url.host_str() != Some("verify.proton.me")
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.port().is_some()
-                {
-                    return Err("Unexpected Proton verification page.".into());
-                }
-                (self.browser)(url.as_str())?;
-                Err("Complete Proton verification in your browser, paste the verification token, and sign in again.".into())
+            _ if matches!(status, 400 | 403 | 404 | 409 | 422) => {
+                Err(super::smtp::Permanent(format!(
+                    "Proton rejected the request (HTTP {status}, code {}).",
+                    v["Code"]
+                ))
+                .into())
             }
             _ if status == 401 => {
                 Err("Proton sign-in expired or credentials were rejected.".into())
@@ -117,34 +245,39 @@ impl Client {
             _ => Err(format!("Proton request failed (HTTP {status}, code {}).", v["Code"]).into()),
         }
     }
-    fn request(&self, method: &str, path: &str, body: Value) -> Result<Value> {
+    fn request(&self, method: &str, path: &str, mut body: Value) -> Result<Value> {
         let bytes = if body.is_null() {
             vec![]
         } else {
             serde_json::to_vec(&body)?
         };
+        let bytes = Zeroizing::new(bytes);
+        wipe(&mut body);
         let (status, data) = self.raw(method, path, "application/json", &bytes)?;
         self.parse(status, &data)
     }
     fn get(&self, path: &str) -> Result<Value> {
         self.request("GET", path, Value::Null)
     }
-    fn tokens(&mut self, v: &Value) -> Result<()> {
-        self.auth["uid"] = json!(required(v, "/UID")?);
-        self.auth["accessToken"] = json!(required(v, "/AccessToken")?);
-        self.auth["refreshToken"] = json!(required(v, "/RefreshToken")?);
+    fn tokens(&self, v: &Value) -> Result<()> {
+        let mut auth = self.auth.borrow_mut();
+        auth["uid"] = json!(required(v, "/UID")?);
+        auth["accessToken"] = json!(required(v, "/AccessToken")?);
+        auth["refreshToken"] = json!(required(v, "/RefreshToken")?);
         Ok(())
     }
-    fn refresh(&mut self) -> Result<()> {
+    fn refresh(&self) -> Result<()> {
+        let auth = self.auth.borrow();
         let reply = self.request(
             "POST",
             "/auth/v4/refresh",
             json!({
-                "UID":self.auth["uid"], "RefreshToken":self.auth["refreshToken"],
+                "UID":auth["uid"], "RefreshToken":auth["refreshToken"],
                 "GrantType":"refresh_token", "ResponseType":"token",
                 "RedirectURI":"https://protonmail.ch", "State":uuid::Uuid::new_v4().to_string()
             }),
         )?;
+        drop(auth);
         self.tokens(&reply)
     }
     fn login(&mut self, c: &Value) -> Result<Value> {
@@ -176,17 +309,22 @@ impl Client {
             return Err("Proton server proof failed.".into());
         }
         self.tokens(&auth)?;
-        if auth["2FA"]["Enabled"].as_u64().unwrap_or(0) != 0 {
-            if val(c, "/totp").is_empty() {
-                return Err("Enter your Proton authenticator code.".into());
-            }
-            self.request("POST", "/auth/v4/2fa", json!({"TwoFactorCode":c["totp"]}))?;
+        let factors = auth["2FA"]["Enabled"].as_u64().unwrap_or_default();
+        if factors & 1 != 0 {
+            let code = self.prompt("totp", "")?;
+            self.request(
+                "POST",
+                "/auth/v4/2fa",
+                json!({"TwoFactorCode":code.as_str()}),
+            )?;
+        } else if factors != 0 {
+            return Err(
+                "FIDO2-only Proton accounts are not supported. Enable authenticator codes first."
+                    .into(),
+            );
         }
         let mailbox = if auth["PasswordMode"] == 2 {
-            Zeroizing::new(
-                required(c, "/mailboxPassword")
-                    .map_err(|_| "Enter your separate Proton mailbox password.")?,
-            )
+            self.prompt("mailbox", "")?
         } else {
             password
         };
@@ -196,16 +334,26 @@ impl Client {
             .find(|k| yes(&k["Primary"]))
             .ok_or("No primary Proton key.")?;
         let salts = self.get("/core/v4/keys/salts")?;
-        let salt = list(&salts, "KeySalts")?
-            .iter()
-            .find(|k| k["ID"] == primary["ID"])
-            .ok_or("Missing Proton key salt.")?;
-        let hash = srp::hash(&mailbox, &B64.decode(required(salt, "/KeySalt")?)?)?;
-        self.auth["keyPass"] = json!(&hash[29..]);
+        for salt in list(&salts, "KeySalts")? {
+            let id = required(salt, "/ID")?;
+            if salt.get("KeySalt").is_some_and(Value::is_null) {
+                // Legacy keys use the actual password. Keep it in this process only.
+                if salt["ID"] == primary["ID"] {
+                    self.legacy_pass = Some(mailbox.clone());
+                    self.auth.borrow_mut()["legacyKey"] = json!(true);
+                }
+                continue;
+            }
+            let hash = srp::hash(&mailbox, &B64.decode(required(salt, "/KeySalt")?)?)?;
+            self.auth.borrow_mut()["keyPasses"][&id] = json!(&hash[29..]);
+            if salt["ID"] == primary["ID"] {
+                self.auth.borrow_mut()["keyPass"] = json!(&hash[29..]);
+            }
+        }
         let keys = self.unlock(&users)?;
         let (folders, _) = self.labels()?;
         Ok(
-            json!({"provider":"proton-native","homeId":required(&users,"/User/ID")?,"email":keys.email,"oauth":self.auth,"folders":folders}),
+            json!({"provider":"proton-native","homeId":required(&users,"/User/ID")?,"email":keys.email,"oauth":*self.auth.borrow(),"folders":folders}),
         )
     }
 }
@@ -216,7 +364,7 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
     match op.as_str() {
         "connect" => {
             let result = api.login(c);
-            if result.is_err() && api.auth["uid"].is_string() {
+            if result.is_err() && api.auth.borrow()["uid"].is_string() {
                 let _ = api.request("DELETE", "/auth/v4", Value::Null);
             }
             return io.emit(&json!({"account":result?}));
@@ -224,29 +372,17 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
         "revoke" => {
             // The desktop holds the exclusive removal lock and has already
             // deleted the local record. Never write credentials back here.
-            let (status, body) = api.raw("DELETE", "/auth/v4", "application/json", &[])?;
-            if status == 401 {
-                api.refresh()?;
-                api.request("DELETE", "/auth/v4", Value::Null)?;
-            } else {
-                api.parse(status, &body)?;
-            }
+            api.request("DELETE", "/auth/v4", Value::Null)?;
             return io.emit(&json!({"ok":true}));
         }
         "refresh" => {
             api.refresh()?;
-            return io.emit(&json!({"credentials":{"oauth":api.auth},"ok":true}));
+            return io.emit(&json!({"credentials":{"oauth":*api.auth.borrow()},"ok":true}));
         }
         _ => {}
     }
-    let (status, body) = api.raw("GET", "/core/v4/users", "application/json", &[])?;
-    let users = if status == 401 {
-        io.emit(&json!({"refreshProton":true}))?;
-        api.auth = io.receive()?;
-        api.get("/core/v4/users")?
-    } else {
-        api.parse(status, &body)?
-    };
+    api.channel = Some(io.clone());
+    let users = api.get("/core/v4/users")?;
     match op.as_str() {
         "sync" => api.sync(io, &data["cursors"]),
         "purge" => {
@@ -259,6 +395,15 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
         }
         "send" | "draft" => io.emit(&api.submit(&users, &data["body"], op == "send")?),
         "folder" => {
+            if data["ensure"] == true {
+                let (folders, _) = api.labels()?;
+                if folders
+                    .iter()
+                    .any(|f| val(f, "/name").eq_ignore_ascii_case(&val(data, "/name")))
+                {
+                    return io.emit(&json!({"folders":folders}));
+                }
+            }
             api.request(
                 "POST",
                 "/core/v4/labels",

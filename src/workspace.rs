@@ -792,7 +792,8 @@ impl Workspace {
         );
         let account = acc.id.clone();
         let label = folder.is_some_and(|f| f.2 == "label");
-        let proton_view = acc.provider == "proton-native" && matches!(self.folder.as_str(), "5" | "10");
+        let proton_view = acc.provider == "proton-native"
+            && matches!(self.folder.as_str(), "5" | "10" | "7" | "8");
         if base != self.cursor_view {
             // Another view (a new query, scope, filter, folder or account)
             // starts on its first page: its pages start elsewhere, and a
@@ -1843,7 +1844,7 @@ impl Workspace {
                     .folders
                     .iter()
                     .filter(|f| f.2 != "label")
-                    .filter(|f| self.current().provider != "proton-native" || !matches!(f.2.as_str(), "all" | "starred"))
+                    .filter(|f| self.current().provider != "proton-native" || !matches!(f.2.as_str(), "all" | "starred" | "sent" | "drafts"))
                     .map(|f| f.1.as_str())
                     .collect();
                 if fs.is_empty() {
@@ -2338,8 +2339,7 @@ impl Workspace {
                 }
                 return Ok(Some(
                     json!({"op":"account","body":{"provider":"proton-native","email":f(0),
-                    "password":self.fields[1].value.as_str(),"totp":f(2),
-                    "mailboxPassword":self.fields[3].value.as_str(),"verification":f(4)}}),
+                    "password":self.fields[1].value.as_str()}}),
                 ));
             }
             "IMAP / SMTP" | "Proton Mail Bridge" => {
@@ -2923,7 +2923,14 @@ impl Workspace {
                 .flatten()
                 .map(|a| Attachment {
                     name: val(a, "/name").into(),
-                    size: crate::attachments::size_label(a["size"].as_u64().unwrap_or(0)).into(),
+                    size: {
+                        let mut label =
+                            crate::attachments::size_label(a["size"].as_u64().unwrap_or(0));
+                        if let Some(status) = a["protonSignature"].as_str() {
+                            label.push_str(&format!(" - {status}"));
+                        }
+                        label.into()
+                    },
                     risky: a["risky"] == true,
                 })
                 .collect(),
@@ -3112,9 +3119,6 @@ impl Workspace {
             vec![
                 field("Email or username", self.setup_email.clone()),
                 secret("Password"),
-                secret("Authenticator code (if enabled)"),
-                secret("Mailbox password (two-password mode only)"),
-                secret("Verification token (if requested)"),
             ],
             None,
             &["Cancel", "Sign in"],

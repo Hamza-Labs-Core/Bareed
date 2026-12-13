@@ -29,27 +29,37 @@ impl std::fmt::Display for Uncertain {
 }
 impl std::error::Error for Uncertain {}
 
+use std::sync::{Arc, Mutex};
+
 /// Newline-delimited JSON to and from the desktop process.
+#[derive(Clone)]
 pub struct Io {
-    input: Box<dyn BufRead + Send>,
-    output: Box<dyn Write + Send>,
+    input: Arc<Mutex<Box<dyn BufRead + Send>>>,
+    output: Arc<Mutex<Box<dyn Write + Send>>>,
 }
 impl Io {
     pub fn new(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static) -> Self {
         Self {
-            input: Box::new(input),
-            output: Box::new(output),
+            input: Arc::new(Mutex::new(Box::new(input))),
+            output: Arc::new(Mutex::new(Box::new(output))),
         }
     }
     pub fn emit(&mut self, v: &Value) -> Result<()> {
-        serde_json::to_writer(&mut self.output, v)?;
-        self.output.write_all(b"\n")?;
-        self.output.flush()?;
+        let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::to_writer(&mut *output, v)?;
+        output.write_all(b"\n")?;
+        output.flush()?;
         Ok(())
     }
     pub fn receive(&mut self) -> Result<Value> {
-        let mut line = String::new();
-        if self.input.read_line(&mut line)? == 0 {
+        let mut line = zeroize::Zeroizing::new(String::new());
+        if self
+            .input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_line(&mut line)?
+            == 0
+        {
             return Err("Bareed closed the provider connection.".into());
         }
         Ok(serde_json::from_str(&line)?)
@@ -225,14 +235,18 @@ fn queue_graph(io: &mut Io, g: &graph::Graph) -> Result<()> {
     io.emit(&json!({"ok":true}))
 }
 
-pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
+pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
     let op = val(&data, "/op");
     if op == "autoconfig" {
         return io.emit(&autoconfig::lookup(&val(&data, "/email"))?);
     }
+    if data["config"]["provider"] == "proton-native" {
+        let result = proton::run(io, &data, env);
+        proton::wipe(&mut data["config"]);
+        return result;
+    }
     let mut config = data["config"].clone();
     match val(&config, "/provider").as_str() {
-        "proton-native" => proton::run(io, &data, env),
         "outlook" => {
             if op == "connect" {
                 config = oauth::sign_in(&config, env)?;

@@ -18,7 +18,7 @@ fn srp_vector() {
     invalid["Modulus"] = json!(include_str!("test-modulus.asc").replace("W2z5", "W2z6"));
     assert!(srp::proof(&invalid, "abc123", &[42; 256]).is_err());
 }
-fn test_key(pass: &str) -> pgp::composed::SignedSecretKey {
+pub(super) fn test_key(pass: &str) -> pgp::composed::SignedSecretKey {
     let sub = SubkeyParamsBuilder::default()
         .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
         .can_encrypt(EncryptionCaps::All)
@@ -69,7 +69,7 @@ fn refused_and_verification() {
         assert!(if code == 5003 {
             err == REFUSED
         } else {
-            err.contains("verification token")
+            err.contains("Incomplete Proton")
         });
         let log = log.lock().unwrap();
         let headers = log[0].headers.to_lowercase();
@@ -91,6 +91,10 @@ fn rotate_once_and_revoke() {
             }
             "/core/v4/users" => json!({"Code":1000}),
             "/auth/v4/refresh" => {
+                assert!(
+                    r.headers.to_lowercase().contains("x-pm-uid: uid")
+                        && !r.headers.to_lowercase().contains("authorization:")
+                );
                 json!({"Code":1000,"UID":"uid","AccessToken":"new","RefreshToken":"second"})
             }
             "/auth/v4" => json!({"Code":1000}),
@@ -145,7 +149,7 @@ fn folders_and_incremental_events() {
             "/core/v4/labels?Type=1" => json!({"Labels":[{"ID":"tag","Name":"Blue"}]}),
             "/core/v4/events/latest" => json!({"EventID":"one"}),
             "/mail/v4/messages"
-                if r.body.contains("\"LabelID\":\"work\"") && r.body.contains("\"Page\":0") =>
+                if r.body.contains("\"LabelID\":\"5\"") && !r.body.contains("EndID") =>
             {
                 let messages = (0..100)
                     .map(
@@ -154,7 +158,7 @@ fn folders_and_incremental_events() {
                     .collect::<Vec<_>>();
                 json!({"Messages":messages})
             }
-            "/mail/v4/messages" if r.body.contains("\"LabelID\":\"work\"") => {
+            "/mail/v4/messages" if r.body.contains("\"LabelID\":\"5\"") => {
                 json!({"Messages":[{"ID":"msg","Subject":"secret","Time":1700000000,"LabelIDs":["work","tag","5","10"]}]})
             }
             "/mail/v4/messages" => json!({"Messages":[]}),
@@ -216,6 +220,7 @@ fn actions_and_empty_respect_folder_membership() {
         ("flag", "", "label", "10"),
         ("unflag", "", "unlabel", "10"),
         ("move", "3", "label", "3"),
+        ("delete", "", "label", "3"),
         ("categorize", "Blue", "label", "tag"),
         ("uncategorize", "Blue", "unlabel", "tag"),
     ] {
@@ -239,6 +244,10 @@ fn actions_and_empty_respect_folder_membership() {
         .collect::<Vec<_>>();
     assert_eq!(deletes.len(), 1);
     assert_eq!(
+        serde_json::from_str::<Value>(&deletes[0].body).unwrap()["CurrentLabelID"],
+        "3"
+    );
+    assert_eq!(
         serde_json::from_str::<Value>(&deletes[0].body).unwrap()["IDs"],
         json!(["trash"])
     );
@@ -254,7 +263,7 @@ fn login_unlock_sign_and_send() {
         .to_public_key()
         .to_armored_string(Default::default())
         .unwrap();
-    let key = json!({"ID":"key","Primary":1,"PrivateKey":armored});
+    let key = json!({"ID":"key","Primary":1,"Active":1,"PrivateKey":armored});
     let user = json!({"User":{"ID":"user","Keys":[key]}});
     let mut plain = secret;
     plain
@@ -292,6 +301,12 @@ fn login_unlock_sign_and_send() {
     encrypted
         .encrypt_to_key(rand::rngs::OsRng, &pk.public_subkeys[0].key)
         .unwrap();
+    encrypted.compression(pgp::types::CompressionAlgorithm::ZIP);
+    encrypted.sign(
+        &plain.primary_key,
+        pgp::types::Password::empty(),
+        pgp::crypto::hash::HashAlgorithm::Sha256,
+    );
     encrypted.sign(
         &plain.primary_key,
         pgp::types::Password::empty(),
@@ -307,7 +322,7 @@ fn login_unlock_sign_and_send() {
             "/auth/v4" => {
                 let data: Value = serde_json::from_str(&r.body).unwrap();
                 assert_eq!(data["ClientProof"], CLIENT);
-                assert!(r.headers.contains("solved"));
+
                 json!({"UID":"uid","ServerProof":SERVER,"AccessToken":"access","RefreshToken":"refresh","PasswordMode":2,"2FA":{"Enabled":1}})
             }
             "/auth/v4/2fa" => {
@@ -319,13 +334,18 @@ fn login_unlock_sign_and_send() {
                 json!({"KeySalts":[{"ID":"key","KeySalt":B64.encode([0;16])}]})
             }
             "/core/v4/addresses" => {
-                json!({"Addresses":[{"Email":"test@example.test","Keys":[address_key]}]})
+                json!({"Addresses":[{"ID":"address","Send":1,"Status":1,"Email":"test@example.test","Keys":[address_key]}]})
             }
             "/core/v4/labels?Type=1" | "/core/v4/labels?Type=3" => json!({"Labels":[]}),
             "/mail/v4/messages/m" => {
-                json!({"Message":{"Sender":{"Address":"test@example.test"},"Body":body}})
+                json!({"Message":{"Sender":{"Address":"rotated@example.test"},"Body":body}})
             }
-            "/mail/v4/messages" => json!({"Message":{"ID":"draft"}}),
+            "/mail/v4/messages" => {
+                let draft: Value = serde_json::from_str(&r.body).unwrap();
+                assert_eq!(draft["Message"]["AddressID"], "address");
+                assert!(draft["AttachmentKeyPackets"].is_object());
+                json!({"Message":{"ID":"draft"}})
+            }
             "/mail/v4/attachments" => {
                 assert!(
                     r.body.contains("KeyPackets")
@@ -342,7 +362,36 @@ fn login_unlock_sign_and_send() {
             "/mail/v4/messages/draft" if r.body.contains("lost@example.test") => {
                 return (0, String::new())
             }
-            "/mail/v4/messages/draft" => json!({"Sent":{"ID":"sent"}}),
+            "/mail/v4/messages/draft" if r.body.contains("reject@example.test") => {
+                return (422, json!({"Code":2001}).to_string())
+            }
+            "/mail/v4/messages/draft" => {
+                let request: Value = serde_json::from_str(&r.body).unwrap();
+                for p in request["Packages"].as_array().unwrap() {
+                    if p["Type"] == 4 {
+                        let data = B64.decode(val(p, "/Body")).unwrap();
+                        let key = B64.decode(val(p, "/BodyKey/Key")).unwrap();
+                        let clear = pgp::composed::Message::from_bytes(&data[..])
+                            .unwrap()
+                            .decrypt_with_session_key(pgp::composed::PlainSessionKey::V3_4 {
+                                sym_alg: pgp::crypto::sym::SymmetricKeyAlgorithm::AES256,
+                                key: key.into(),
+                            })
+                            .unwrap();
+                        assert!(!clear.is_signed());
+                    }
+                }
+                json!({"Sent":{"ID":"sent"}})
+            }
+            p if p.starts_with("/core/v4/keys?Email=keyless") => {
+                json!({"RecipientType":1,"Keys":[]})
+            }
+            p if p.starts_with("/core/v4/keys?Email=inline") => {
+                json!({"RecipientType":2,"Keys":[{"Flags":3,"PublicKey":public}]})
+            }
+            p if p.starts_with("/core/v4/keys?Email=rotated") => {
+                json!({"RecipientType":1,"Keys":[{"Flags":1,"PublicKey":public}]})
+            }
             p if p.starts_with("/core/v4/keys?Email=outside") => {
                 json!({"RecipientType":2,"Keys":[]})
             }
@@ -354,13 +403,24 @@ fn login_unlock_sign_and_send() {
         result["Code"] = json!(1000);
         (200, result.to_string())
     });
-    let c = json!({"testEnv":{"proton":base},"email":"test","password":"abc123","mailboxPassword":"mailbox","totp":"654321","verification":"solved"});
+    let c = json!({"testEnv":{"proton":base},"email":"test","password":"abc123"});
     let mut api = api(&c);
+    api.prompt = Some(|kind, _| {
+        Ok(Zeroizing::new(
+            match kind {
+                "totp" => "654321",
+                "mailbox" => "mailbox",
+                _ => panic!(),
+            }
+            .into(),
+        ))
+    });
     let saved = api.login(&c).unwrap();
     assert!(!saved.to_string().contains("mailbox") && !saved.to_string().contains("abc123"));
     let m = api.fetch(&users, "m", false).unwrap();
     assert_eq!(m["protonSignature"], "Signature verified");
     assert_eq!(m["body"]["content"], "verified text");
+    assert!(api.lookup("rotated@example.test", true).is_err());
     let draft = json!({"to":"test@example.test","subject":"Subject","body":"private message","protonDraft":"draft"});
     assert_eq!(
         api.submit(&users, &draft, false).unwrap()["protonDraft"],
@@ -384,6 +444,21 @@ fn login_unlock_sign_and_send() {
         )
         .unwrap_err();
     assert!(err.is::<Uncertain>());
+    let rejected = api
+        .submit(&users, &json!({"to":"reject@example.test"}), true)
+        .unwrap_err();
+    assert!(rejected.is::<crate::provider::smtp::Permanent>());
+    assert!(api
+        .submit(&users, &json!({"to":"keyless@example.test"}), true)
+        .is_err());
+    api.submit(&users,&json!({"to":"outside@example.test, inline@example.test, TEST@example.test","cc":"test@example.test","body":"text","html":"<b>text</b>"}),true).unwrap();
+    let last: Value = serde_json::from_str(&log.lock().unwrap().last().unwrap().body).unwrap();
+    let mixed = last["Packages"].as_array().unwrap();
+    assert_eq!(mixed.len(), 3);
+    assert_eq!(mixed[2]["MIMEType"], "text/plain");
+    assert_eq!(mixed[0]["Addresses"].as_object().unwrap().len(), 1);
+    assert_ne!(mixed[0]["Body"], mixed[1]["Body"]);
+    let requests = log.clone();
     let log = log.lock().unwrap();
     assert_eq!(
         log.iter()
@@ -397,6 +472,8 @@ fn login_unlock_sign_and_send() {
             r.path.ends_with("/draft")
                 && r.method == "POST"
                 && !r.body.contains("lost@example.test")
+                && !r.body.contains("reject@example.test")
+                && !r.body.contains("inline@example.test")
         })
         .map(|r| serde_json::from_str::<Value>(&r.body).unwrap()["Packages"][0].clone())
         .collect();
@@ -422,4 +499,221 @@ fn login_unlock_sign_and_send() {
     std::io::Read::read_to_string(&mut clear, &mut text).unwrap();
     assert_eq!(text, "private message");
     clear.verify(&pk.primary_key).unwrap();
+    drop(log);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let mut account = config(&base);
+    account["oauth"] = saved["oauth"].clone();
+    store.save_config("a", &account).unwrap();
+    let before = requests.lock().unwrap().len();
+    let result = jobs::execute(
+        &store,
+        "a",
+        json!({"op":"send","body":{"to":"reject@example.test","body":"attempt","subject":"first"}}),
+    )
+    .unwrap();
+    assert_ne!(result["uncertain"], true);
+    let id = required(&result, "/draftId").unwrap();
+    let mut saved = store.record("a", "drafts", &id).unwrap();
+    assert_eq!(saved["protonDraft"], "draft");
+    saved["to"] = json!("outside@example.test");
+    let result = jobs::execute(&store, "a", json!({"op":"send","body":saved})).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(
+        requests.lock().unwrap()[before..]
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == "/mail/v4/messages")
+            .count(),
+        1
+    );
+}
+
+// ProtonMail/go-srp srp_test.go TestSRPauth, math/rand seed 42.
+#[test]
+fn official_go_srp_vector() {
+    let mut info = challenge();
+    info["ServerEphemeral"]=json!("l13IQSVFBEV0ZZREuRQ4ZgP6OpGiIfIjbSDYQG3Yp39FkT2B/k3n1ZhwqrAdy+qvPPFq/le0b7UDtayoX4aOTJihoRvifas8Hr3icd9nAHqd0TUBbkZkT6Iy6UpzmirCXQtEhvGQIdOLuwvy+vZWh24G2ahBM75dAqwkP961EJMh67/I5PA5hJdQZjdPT5luCyVa7BS1d9ZdmuR0/VCjUOdJbYjgtIH7BQoZs+KacjhUN8gybu+fsycvTK3eC+9mCN2Y6GdsuCMuR3pFB0RF9eKae7cA6RbJfF1bjm0nNfWLXzgKguKBOeF3GEAsnCgK68q82/pq9etiUDizUlUBcA==");
+    let a=B64.decode("sZJW0Jr9ysC6dIn/J+1va1fjqD8CFsHUDkFE8/1HiUlhEI5lFzhuBSuOgiYjyQU/J15wKeGydFtawi3copbncXAcHKEA2ge2LGlfiC3N2gDhhygQDL79/hJXW0ngw3uu88TG4wztipcWBmJ4WkZDqjyQPO1CihBRp4IbiK6vCxuOx6LPeVV8h6IuzgSsGt0TrI9tVOrrHP5PjD7W6D6EutxM42+9S57ngY50TuWCb57aj+EpGfn0HbQCvHXTYT8IWAebcODLGoQ1hYhMFNbADFulOw2fnwx6YZtCdk2b199Snd0JupI+NNnJCVLyhBRbn+hytEufu5cbv2Sxln+MUw==").unwrap().try_into().unwrap();
+    let (_, client, server) = srp::proof(&info, "abc123", &a).unwrap();
+    assert_eq!(client,"Qb+1+jEqHRqpJ3nEJX2FEj0kXgCIWHngO0eT4R2Idkwke/ceCIUmQa0RfTYU53ybO1AVergtb7N0W/3bathdHT9FAHhy0vDGQDg/yPnuUneqV76NuU+pQHnO83gcjmZjDq/zvRRSD7dtIORRK97xhdR9W9bG5XRGr2c9Zev40YVcXgUiNUG/0zHSKQfEhUpMKxdauKtGC+dZnZzU6xaU0qvulYEsraawurRf0b1VXwohM6KE52Fj5xlS2FWZ3Mg0WIOC5KW5ziI6QirEUDK2pH/Rxvu4HcW9aMuppUmHk9Bm6kdg99o3vl0G7OgmEI7y6iyEYmXqH44XGORJ2sDMxQ==");
+    assert_eq!(server,"SLCSIClioSAtozauZZzcJuVPyY+MjnxfJSgEe9y6RafgjlPqnhQTZclRKPGsEhxVyWan7PIzhL+frPyZNaE1QaV5zbqz1yf9RXpGyTjZwU3FuVCJpkhp6iiCK3Wd2SemxawFXC06dgAdJ7I3HKvfkXeMANOUUh5ofjnJtXg42OGp4x1lKoFcH+IbB/CvRNQCmRTyhOiBJmZyUFwxHXLT/h+PlD0XSehcyybIIBIsscQ7ZPVPxQw4BqlqoYzTjjXPJxLxeQUQm2g9bPzT+izuR0VOPDtjt+dXrWny90k2nzS0Bs2YvNIqbJn1aQwFZr42p/O1I9n5S3mYtMgGk/7b1g==");
+}
+
+#[test]
+fn verification_replays_only_challenged_request() {
+    for (path, method) in [
+        ("/auth/v4/info", "captcha"),
+        ("/mail/v4/messages/draft", "email"),
+    ] {
+        let (base, requests) = fixtures::http(move |r| {
+            if r.path == "/core/v4/users/code" {
+                assert!(r.body.contains("dest@example.test"));
+                return (200, json!({"Code":1000}).to_string());
+            }
+            assert_eq!(r.path, path);
+            let headers = r.headers.to_lowercase();
+            if !headers.contains("x-pm-human-verification-token:") {
+                return (422,json!({"Code":9001,"Details":{"HumanVerificationMethods":[method],"HumanVerificationToken":"challenge","WebUrl":"https://verify.proton.me/challenge"}}).to_string());
+            }
+            assert!(headers.contains(&format!("x-pm-human-verification-token-type: {method}")));
+            assert!(headers.contains(if method == "captcha" {
+                "token: solved"
+            } else {
+                "token: dest@example.test:123456"
+            }));
+            (200, json!({"Code":1000}).to_string())
+        });
+        let mut client = api(&config(&base));
+        client.prompt = Some(|kind, _| {
+            Ok(Zeroizing::new(
+                match kind {
+                    "captcha" => "solved",
+                    "address" => "dest@example.test",
+                    "email" => "123456",
+                    _ => panic!(),
+                }
+                .into(),
+            ))
+        });
+        client.request("POST", path, json!({"test":1})).unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests.first().unwrap().body,
+            requests.last().unwrap().body
+        );
+    }
+    for bad in [
+        "http://verify.proton.me",
+        "https://verify.proton.me.attacker.test",
+        "https://verify.proton.me@attacker.test",
+        "https://verify.proton.me:9443/",
+    ] {
+        assert!(!crate::proton_prompt::allowed(bad))
+    }
+}
+
+#[test]
+fn forged_server_proof_is_rejected_before_credentials() {
+    let (base, log) = fixtures::http(|r| {
+        (
+            200,
+            if r.path.ends_with("info") {
+                challenge()
+            } else {
+                json!({"Code":1000,"ServerProof":"forged"})
+            }
+            .to_string(),
+        )
+    });
+    let mut c = config(&base);
+    c["password"] = json!("abc123");
+    assert!(api(&c)
+        .login(&c)
+        .unwrap_err()
+        .to_string()
+        .contains("server proof"));
+    assert_eq!(log.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn expired_revoke_and_mid_operation_refresh() {
+    for op in ["revoke", "folder"] {
+        let (base, log) = fixtures::http(|r| {
+            if r.path == "/auth/v4/refresh" {
+                assert!(r.headers.to_lowercase().contains("x-pm-uid: uid"));
+                return (
+                    200,
+                    json!({"Code":1000,"UID":"uid","AccessToken":"new","RefreshToken":"second"})
+                        .to_string(),
+                );
+            }
+            if r.path != "/core/v4/users" && r.headers.contains("Bearer old") {
+                return (401, "{}".into());
+            }
+            (200, json!({"Code":1000,"Labels":[]}).to_string())
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        store.save_config("a", &config(&base)).unwrap();
+        let req = if op == "revoke" {
+            json!({"op":"remove-account"})
+        } else {
+            json!({"op":"folder","body":{"name":"work"}})
+        };
+        let answer = jobs::execute(&store, "a", req).unwrap();
+        assert!(answer["notice"].is_null());
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.iter().filter(|r| r.path.ends_with("refresh")).count(),
+            1
+        );
+        assert!(log.last().unwrap().headers.contains("Bearer new"));
+    }
+}
+#[test]
+fn local_draft_survives_offline_and_removal_warns() {
+    let (base, _) = fixtures::http(|_| (503, "{}".into()));
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+    let saved =
+        jobs::execute(&store, "a", json!({"op":"draft","body":{"body":"offline"}})).unwrap();
+    assert!(
+        saved["draftId"].is_string() && saved["revision"].is_number(),
+        "{saved}"
+    );
+    let again=jobs::execute(&store,"a",json!({"op":"draft","body":{"id":saved["draftId"],"revision":saved["revision"],"body":"edited"}})).unwrap();
+    assert_eq!(again["draftId"], saved["draftId"]);
+    assert!(
+        jobs::execute(&store, "a", json!({"op":"remove-account"})).unwrap()["notice"].is_string()
+    );
+}
+
+#[test]
+fn partial_events_reload_metadata_and_remove_missing_messages() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let changed = AtomicBool::new(false);
+    let (base, _) = fixtures::http(move |r| {
+        let mut payload = match r.path.as_str() {
+            "/core/v4/users" => json!({}),
+            "/core/v4/labels?Type=3" if changed.load(Ordering::Relaxed) => {
+                json!({"Labels":[{"ID":"new","Name":"Work"}]})
+            }
+            "/core/v4/labels?Type=1" | "/core/v4/labels?Type=3" => json!({"Labels":[]}),
+            "/core/v4/events/start" => {
+                changed.store(true, Ordering::Relaxed);
+                json!({"EventID":"end","Labels":[{"ID":"new"}],"Messages":[{"ID":"one","Action":2,"Message":{"Time":1,"LabelIDs":["0"]}},{"ID":"two","Action":3,"Message":{"LabelIDsAdded":["new"]}},{"ID":"gone","Action":3}]})
+            }
+            "/mail/v4/messages/gone" => return (422, json!({"Code":2501}).to_string()),
+            "/mail/v4/messages/one" | "/mail/v4/messages/two" => {
+                json!({"Message":{"ID":r.path.rsplit('/').next(),"Time":1700000000,"Subject":"kept","Sender":{"Address":"sender@test.example"},"ConversationID":"conversation","LabelIDs":["new","7","0"],"NumAttachments":2}})
+            }
+            _ => return (404, "{}".into()),
+        };
+        payload["Code"] = json!(1000);
+        (200, payload.to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+    store.set_cursor("a", "proton", &json!("start")).unwrap();
+    store
+        .merge_remote(
+            "a",
+            "gone",
+            &json!({"folder":"0","remote":"gone","subject":"old","protonBody":true}),
+            &[],
+        )
+        .unwrap();
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    for remote in ["one", "two"] {
+        let id = store.remote_id("a", remote).unwrap().unwrap();
+        let m = store.record("a", "Mail", &id).unwrap();
+        assert_eq!(m["folder"], "new");
+        assert_eq!(m["subject"], "kept");
+        assert_eq!(m["conversationId"], "conversation");
+        assert_eq!(m["hasAttachments"], true);
+        assert_eq!(m["protonSent"], true);
+    }
+    assert!(store.remote_id("a", "gone").unwrap().is_none());
 }

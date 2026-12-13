@@ -37,7 +37,7 @@ Each network job runs in a short-lived `Bareed --provider` process, so a stalled
 | Account | Desktop setup |
 | --- | --- |
 | Outlook.com or Microsoft 365 Family | Enter the address and sign in with Microsoft. Bareed ships its own public client registration (override with `BAREED_MS_CLIENT_ID` for testing). Each family member can connect separately. Work or school tenants may need an administrator to approve Bareed until its publisher is verified. |
-| Proton Mail (experimental) | Enter your Proton password, authenticator code if enabled, and mailbox password if you use two-password mode. For a custom domain, choose **Advanced setup → Proton Mail**. Bareed identifies itself to Proton and sign-in depends on Proton accepting this client. If verification opens in your browser, paste the returned token into the form. Some challenges may not provide a copyable token. |
+| Proton Mail (experimental) | Enter your Proton password, authenticator code if enabled, and mailbox password if you use two-password mode. For a custom domain, choose **Advanced setup → Proton Mail**. Bareed identifies itself to Proton and sign-in depends on Proton accepting this client. Bareed prompts for extra credentials only when Proton requests them. CAPTCHA requires the system webview (WebView2 on Windows, WKWebView on macOS, WebKitGTK 4.1 on Linux). FIDO2-only sign-in is unsupported. |
 | Proton Mail Bridge | Choose **Advanced setup → Proton Mail Bridge**. Run Bridge on the same computer and use its username, password, ports, TLS settings and exported public TLS certificate. Existing Bridge accounts keep using Bridge. |
 | IMAP and SMTP | Enter the provider's server names, TLS settings, ports and credentials. Use an app password when the provider requires one. |
 

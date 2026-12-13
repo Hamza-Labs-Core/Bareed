@@ -1,11 +1,15 @@
 use super::*;
 use pgp::{
+    composed::VerificationResult,
     composed::{Deserializable, DetachedSignature, Message, SignedPublicKey, SignedSecretKey},
-    types::Password,
+    packet::{Signature, SignatureType},
+    types::{KeyDetails, Password, SecretParams},
 };
 use std::io::Read;
 
 pub(super) struct Keys {
+    pub address_id: String,
+    pub display_name: String,
     pub email: String,
     pub addresses: Vec<SignedSecretKey>,
 }
@@ -13,6 +17,16 @@ pub(super) struct Keys {
 // Keep the unlocked packets local to a single provider operation.
 fn unlock_one(k: &Value, pass: &[u8]) -> Result<SignedSecretKey> {
     let mut secret = SignedSecretKey::from_string(&required(k, "/PrivateKey")?)?.0;
+    if !matches!(
+        secret.primary_key.secret_params(),
+        SecretParams::Encrypted(_)
+    ) || secret
+        .secret_subkeys
+        .iter()
+        .any(|s| !matches!(s.key.secret_params(), SecretParams::Encrypted(_)))
+    {
+        return Err("Refusing unprotected Proton key material.".into());
+    }
     secret.verify_bindings()?;
     let pw = Password::from(pass);
     secret.primary_key.remove_password(&pw)?;
@@ -23,10 +37,92 @@ fn unlock_one(k: &Value, pass: &[u8]) -> Result<SignedSecretKey> {
 }
 fn decrypt<'a>(msg: Message<'a>, keys: &[SignedSecretKey]) -> Result<Message<'a>> {
     let mut msg = msg.decrypt_with_keys(vec![&Password::empty()], keys.iter().collect())?;
-    if msg.is_compressed() {
+    for _ in 0..8 {
+        if msg.literal_data_header()?.is_some() {
+            return Ok(msg);
+        }
         msg = msg.decompress()?;
     }
+    if msg.literal_data_header()?.is_none() {
+        return Err("Too many compression layers.".into());
+    }
     Ok(msg)
+}
+fn live(sig: &Signature, created: u32, at: u32) -> bool {
+    let Some(start) = sig.created().map(|t| t.as_secs()) else {
+        return false;
+    };
+    created <= at
+        && start <= at
+        && sig
+            .key_expiration_time()
+            .and_then(|t| t.as_secs())
+            .is_none_or(|ttl| at - created < ttl)
+        && sig
+            .signature_expiration_time()
+            .and_then(|t| t.as_secs())
+            .is_none_or(|ttl| at - start < ttl)
+}
+pub(super) fn primary(key: &SignedPublicKey, at: u32, sign: bool) -> bool {
+    key.details.revocation_signatures.is_empty()
+        && key
+            .details
+            .direct_signatures
+            .iter()
+            .chain(key.details.users.iter().flat_map(|u| &u.signatures))
+            .filter(|s| s.created().is_some_and(|t| t.as_secs() <= at))
+            .max_by_key(|s| s.created())
+            .is_some_and(|sig| {
+                live(sig, key.primary_key.created_at().as_secs(), at)
+                    && (!sign || sig.key_flags().sign())
+            })
+}
+fn valid_signer(key: &SignedPublicKey, index: Option<usize>, sig: &Signature) -> bool {
+    let Some(at) = sig.created().map(|t| t.as_secs()) else {
+        return false;
+    };
+    let now = chrono::Utc::now().timestamp() as u32;
+    if at > now
+        || !primary(key, at, index.is_none())
+        || sig
+            .signature_expiration_time()
+            .and_then(|t| t.as_secs())
+            .is_some_and(|ttl| now - at >= ttl)
+    {
+        return false;
+    }
+    let Some(i) = index else { return true };
+    let sub = &key.public_subkeys[i];
+    sub.signatures
+        .iter()
+        .all(|s| s.typ() == Some(SignatureType::SubkeyBinding))
+        && sub
+            .signatures
+            .iter()
+            .filter(|s| s.created().is_some_and(|t| t.as_secs() <= at))
+            .max_by_key(|s| s.created())
+            .is_some_and(|s| s.key_flags().sign() && live(s, sub.key.created_at().as_secs(), at))
+}
+fn verify(
+    keys: &[SignedPublicKey],
+    mut check: impl FnMut(&dyn pgp::types::VerifyingKey) -> Option<Signature>,
+) -> bool {
+    keys.iter().any(|key| {
+        check(&key.primary_key).is_some_and(|sig| valid_signer(key, None, &sig))
+            || key
+                .public_subkeys
+                .iter()
+                .enumerate()
+                .any(|(i, sub)| check(&sub.key).is_some_and(|sig| valid_signer(key, Some(i), &sig)))
+    })
+}
+fn detached(keys: &[SignedPublicKey], sig: &DetachedSignature, bytes: &[u8]) -> bool {
+    keys.iter().any(|key| {
+        (valid_signer(key, None, &sig.signature) && sig.verify(&key.primary_key, bytes).is_ok())
+            || key.public_subkeys.iter().enumerate().any(|(i, sub)| {
+                valid_signer(key, Some(i), &sig.signature) && sig.verify(&sub.key, bytes).is_ok()
+            })
+    })
 }
 fn read(msg: &mut Message<'_>) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(vec![]);
@@ -38,10 +134,19 @@ fn read(msg: &mut Message<'_>) -> Result<Zeroizing<Vec<u8>>> {
 }
 impl Client {
     pub(super) fn unlock(&self, users: &Value) -> Result<Keys> {
-        let pass = Zeroizing::new(required(&self.auth, "/keyPass")?);
+        let pass = if self.auth.borrow()["legacyKey"] == true {
+            match &self.legacy_pass {
+                Some(pass) => pass.clone(),
+                None => self.prompt("legacy", "")?,
+            }
+        } else {
+            Zeroizing::new(required(&self.auth.borrow(), "/keyPass")?)
+        };
         let mut user_keys = vec![];
         for key in list(&users["User"], "Keys")? {
-            match unlock_one(key, pass.as_bytes()) {
+            let auth = self.auth.borrow();
+            let password = auth["keyPasses"][val(key, "/ID")].as_str().unwrap_or(&pass);
+            match unlock_one(key, password.as_bytes()) {
                 Ok(key) => user_keys.push(key),
                 Err(_) if yes(&key["Primary"]) => {
                     return Err("Cannot unlock Proton keys. Check your mailbox password.".into())
@@ -55,9 +160,13 @@ impl Client {
         let all = self.get("/core/v4/addresses")?;
         let mut keys = Keys {
             email: String::new(),
+            address_id: String::new(),
+            display_name: String::new(),
             addresses: vec![],
         };
-        for address in list(&all, "Addresses")? {
+        let mut addresses = list(&all, "Addresses")?.iter().collect::<Vec<_>>();
+        addresses.sort_by_key(|a| a["Order"].as_u64().unwrap_or(u64::MAX));
+        for address in addresses {
             for k in list(address, "Keys")? {
                 let result = (|| -> Result<SignedSecretKey> {
                     if val(k, "/Token").is_empty() {
@@ -69,14 +178,26 @@ impl Client {
                     let sig = DetachedSignature::from_string(&required(k, "/Signature")?)?.0;
                     if !user_keys
                         .iter()
-                        .any(|key| sig.verify(&key.to_public_key().primary_key, &bytes).is_ok())
+                        .any(|key| detached(&[key.to_public_key()], &sig, &bytes))
                     {
                         return Err("Invalid Proton address key signature.".into());
                     }
                     unlock_one(k, &bytes)
                 })();
                 if let Ok(secret) = result {
-                    if keys.email.is_empty() && yes(&k["Primary"]) && address["Status"] != 0 {
+                    if keys.email.is_empty()
+                        && yes(&k["Primary"])
+                        && yes(&k["Active"])
+                        && address["Status"] == 1
+                        && yes(&address["Send"])
+                        && primary(
+                            &secret.to_public_key(),
+                            chrono::Utc::now().timestamp() as u32,
+                            true,
+                        )
+                    {
+                        keys.address_id = required(address, "/ID")?;
+                        keys.display_name = val(address, "/DisplayName");
                         keys.email = required(address, "/Email")?;
                         keys.addresses.insert(0, secret);
                     } else {
@@ -90,22 +211,28 @@ impl Client {
         }
         Ok(keys)
     }
-    pub(super) fn lookup(&self, email: &str) -> Result<(u64, Vec<SignedPublicKey>)> {
+    pub(super) fn lookup(&self, email: &str, encrypt: bool) -> Result<(u64, Vec<SignedPublicKey>)> {
         let result = self.get(&format!("/core/v4/keys?Email={}", quote(email)))?;
         let kind = result["RecipientType"]
             .as_u64()
             .ok_or("Missing Proton recipient type.")?;
         let mut keys = vec![];
         for k in list(&result, "Keys")? {
-            if k["Flags"].as_u64().unwrap_or(0) & 3 != 3 {
+            let mask = if encrypt { 3 } else { 1 };
+            if k["Flags"].as_u64().unwrap_or(0) & mask != mask {
                 continue;
             }
             let key = SignedPublicKey::from_string(&required(k, "/PublicKey")?)?.0;
             key.verify_bindings()?;
-            keys.push(key);
+            if !encrypt || send::encrypt_key(&key).is_ok() {
+                keys.push(key);
+            }
         }
-        if keys.is_empty() && (kind != 2 || !list(&result, "Keys")?.is_empty()) {
-            return Err("No trusted active recipient key. Sending stopped.".into());
+        if encrypt && keys.is_empty() && (kind != 2 || !list(&result, "Keys")?.is_empty()) {
+            return Err(super::super::smtp::Permanent(
+                "No trusted active recipient key. Sending stopped.".into(),
+            )
+            .into());
         }
         Ok((kind, keys))
     }
@@ -132,39 +259,35 @@ impl Client {
                 if total > 64 * 1024 * 1024 {
                     return Err("Attachments too large.".into());
                 }
-                if let Some(sig) = file["Signature"].as_str().filter(|s| !s.is_empty()) {
+                let mut status = "Unsigned";
+                if ["EncSignature", "Signature"]
+                    .iter()
+                    .any(|field| !val(file, &format!("/{field}")).is_empty())
+                {
                     let public = sender_keys.get_or_insert_with(|| {
-                        self.lookup(&val(m, "/Sender/Address"))
+                        self.lookup(&val(m, "/Sender/Address"), false)
                             .map(|(_, keys)| keys)
                             .unwrap_or_default()
                     });
-                    let signature = if sig.starts_with("-----BEGIN") {
-                        DetachedSignature::from_string(sig).ok().map(|s| s.0)
+                    let signature = attachment_signature(file, &keys.addresses);
+                    status = if public.is_empty() {
+                        "Signature could not be verified"
+                    } else if signature.is_ok_and(|s| detached(public, &s, &bytes)) {
+                        "Signature verified"
                     } else {
-                        B64.decode(sig)
-                            .ok()
-                            .and_then(|bytes| DetachedSignature::from_bytes(&bytes[..]).ok())
-                    };
-                    let verified = signature.is_some_and(|s| {
-                        public.iter().any(|key| {
-                            s.verify(&key.primary_key, &bytes).is_ok()
-                                || key
-                                    .public_subkeys
-                                    .iter()
-                                    .any(|sub| s.verify(&sub.key, &bytes).is_ok())
-                        })
-                    });
-                    let status = if verified {
-                        "signature verified"
-                    } else {
-                        "signature could not be verified"
+                        "Invalid signature"
                     };
                     verification.push(format!(
                         "{} — {status}.",
                         crate::attachments::safe_name(&val(file, "/Name"))
                     ));
                 }
-                out.push(json!({"name":file["Name"],"contentType":file["MIMEType"],"contentBytes":B64.encode(&*bytes),"size":bytes.len(),"isInline":file["Disposition"]=="inline","contentId":file["Headers"]["content-id"]}));
+                let cid = file["Headers"].as_object().and_then(|h| {
+                    h.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-id"))
+                        .map(|(_, v)| v)
+                });
+                out.push(json!({"protonSignature":status,"name":file["Name"],"contentType":file["MIMEType"],"contentBytes":B64.encode(&*bytes),"size":bytes.len(),"isInline":file["Disposition"]=="inline","contentId":cid}));
             }
             return Ok(json!({"attachments":out,"verification":verification}));
         }
@@ -172,14 +295,13 @@ impl Client {
         let mut msg = decrypt(Message::from_string(&armored)?.0, &keys.addresses)?;
         let bytes = read(&mut msg)?;
         let status = if msg.is_signed() {
-            match self.lookup(&required(m, "/Sender/Address")?) {
+            match self.lookup(&required(m, "/Sender/Address")?, false) {
                 Ok((_, keys)) if !keys.is_empty() => {
-                    if keys.iter().any(|key| {
-                        msg.verify(&key.primary_key).is_ok()
-                            || key
-                                .public_subkeys
-                                .iter()
-                                .any(|s| msg.verify(&s.key).is_ok())
+                    if verify(&keys, |key| {
+                        match msg.verify_nested(&[key]).ok()?.pop()? {
+                            VerificationResult::Valid(sig) => Some(sig),
+                            _ => None,
+                        }
                     }) {
                         "Signature verified"
                     } else {
@@ -191,6 +313,10 @@ impl Client {
         } else {
             "Unsigned"
         };
+        let kind = val(m, "/MIMEType").to_ascii_lowercase();
+        if kind.starts_with("multipart/") || kind == "message/rfc822" {
+            return self.mime_body(m, &bytes, status);
+        }
         let body = String::from_utf8_lossy(&bytes);
         let mut patch =
             json!({"protonSignature":status,"body":{"contentType":"text","content":body}});
@@ -200,5 +326,143 @@ impl Client {
             patch["body"]["content"] = json!(crate::rich::plain(&val(&patch, "/html")));
         }
         Ok(patch)
+    }
+
+    fn mime_body(&self, m: &Value, raw: &[u8], outer: &str) -> Result<Value> {
+        use mail_parser::{MessageParser, MimeHeaders, PartType};
+        let parsed = MessageParser::default()
+            .parse(raw)
+            .ok_or("Malformed Proton MIME body.")?;
+        let mut status = outer;
+        let root = parsed.root_part();
+        if root.is_content_type("multipart", "signed") {
+            status = "Signature could not be verified";
+            if let PartType::Multipart(parts) = &root.body {
+                if let [first, last] = parts.as_slice() {
+                    let part = &parsed.parts[*first as usize];
+                    let signed = raw
+                        .get(part.offset_header as usize..part.offset_end as usize)
+                        .ok_or("Invalid signed MIME part.")?;
+                    let signature = &parsed.parts[*last as usize];
+                    if signature.is_content_type("application", "pgp-signature") {
+                        if let Ok((_, keys)) = self.lookup(&required(m, "/Sender/Address")?, false)
+                        {
+                            if !keys.is_empty() {
+                                let bytes = signature.contents();
+                                let sig = if bytes.starts_with(b"-----BEGIN") {
+                                    DetachedSignature::from_string(&String::from_utf8_lossy(bytes))
+                                        .map(|(s, _)| s)
+                                } else {
+                                    DetachedSignature::from_bytes(bytes)
+                                };
+                                status = if sig.is_ok_and(|sig| detached(&keys, &sig, signed)) {
+                                    "Signature verified"
+                                } else {
+                                    "Invalid signature"
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut patch = mime::read(raw, chrono::Utc::now().fixed_offset());
+        patch["protonSignature"] = json!(status);
+        if let Some(files) = patch["attachments"].as_array_mut() {
+            files.retain(|f| f["contentType"] != "application/pgp-signature");
+            for file in files.iter_mut() {
+                file["protonSignature"] = json!(status)
+            }
+            crate::attachments::ensure_ids(files);
+            patch["hasAttachments"] = json!(!files.is_empty());
+        }
+        Ok(patch)
+    }
+}
+
+fn attachment_signature(file: &Value, addresses: &[SignedSecretKey]) -> Result<DetachedSignature> {
+    let encrypted = val(file, "/EncSignature");
+    if !encrypted.is_empty() {
+        let mut signed = if encrypted.starts_with("-----BEGIN") {
+            decrypt(Message::from_string(&encrypted)?.0, addresses)?
+        } else {
+            decrypt(
+                Message::from_bytes(std::io::Cursor::new(B64.decode(encrypted)?))?,
+                addresses,
+            )?
+        };
+        let clear = read(&mut signed)?;
+        return if clear.starts_with(b"-----BEGIN") {
+            Ok(DetachedSignature::from_string(std::str::from_utf8(&clear)?)?.0)
+        } else {
+            Ok(DetachedSignature::from_bytes(&clear[..])?)
+        };
+    }
+    let sig = required(file, "/Signature")?;
+    if sig.starts_with("-----BEGIN") {
+        Ok(DetachedSignature::from_string(&sig)?.0)
+    } else {
+        Ok(DetachedSignature::from_bytes(&B64.decode(sig)?[..])?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgp::{
+        composed::MessageBuilder,
+        crypto::{hash::HashAlgorithm, sym::SymmetricKeyAlgorithm},
+        ser::Serialize,
+    };
+    use rand::rngs::OsRng;
+    #[test]
+    fn refuse_plain_packets_and_verify_encrypted_file_signature() {
+        let secret = super::super::tests::test_key("test");
+        let pw = Password::from("test");
+        let mut plain = secret.clone();
+        plain.primary_key.remove_password(&pw).unwrap();
+        let unlock = |s: &SignedSecretKey| {
+            unlock_one(
+                &json!({"PrivateKey":s.to_armored_string(Default::default()).unwrap()}),
+                b"test",
+            )
+        };
+        assert!(unlock(&plain).is_err());
+        let mut mixed = secret.clone();
+        mixed.secret_subkeys[0].key.remove_password(&pw).unwrap();
+        assert!(unlock(&mixed).is_err());
+        let key = unlock(&secret).unwrap();
+        let public = key.to_public_key();
+        let sig = DetachedSignature::sign_binary_data(
+            OsRng,
+            &key.primary_key,
+            &Password::empty(),
+            HashAlgorithm::Sha256,
+            &b"attachment"[..],
+        )
+        .unwrap();
+        let mut msg = MessageBuilder::from_bytes("", sig.to_bytes().unwrap())
+            .seipd_v1(OsRng, SymmetricKeyAlgorithm::AES256);
+        msg.encrypt_to_key(OsRng, &public.public_subkeys[0].key)
+            .unwrap();
+        let file = json!({"EncSignature":msg.to_armored_string(OsRng,Default::default()).unwrap()});
+        let parsed = attachment_signature(&file, &[key]).unwrap();
+        assert!(detached(
+            std::slice::from_ref(&public),
+            &parsed,
+            b"attachment"
+        ));
+        assert!(!detached(
+            std::slice::from_ref(&public),
+            &parsed,
+            b"tampered"
+        ));
+        assert!(!valid_signer(&public, Some(0), &sig.signature));
+        let mut revoked = public;
+        revoked
+            .details
+            .revocation_signatures
+            .push(sig.signature.clone());
+        assert!(!detached(&[revoked], &parsed, b"attachment"));
     }
 }

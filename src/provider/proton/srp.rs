@@ -37,7 +37,7 @@ pub(super) fn proof(
     let signed = CleartextSignedMessage::from_string(&val(info, "/Modulus"))?.0;
     let key = SignedPublicKey::from_string(include_str!("modulus.asc"))?.0;
     signed.verify(&key.primary_key)?;
-    let modulus = B64.decode(signed.text().trim())?;
+    let modulus = B64.decode(signed.signed_text().trim())?;
     let server = B64.decode(val(info, "/ServerEphemeral"))?;
     if modulus.len() != 256 || modulus[255] < 128 || modulus[0] & 7 != 3 || server.len() != 256 {
         return Err("Invalid Proton SRP parameters.".into());
@@ -50,6 +50,12 @@ pub(super) fn proof(
     let params = MontyParams::new(Odd::new(n).unwrap());
     let mont = |v: &U2048| MontyForm::new(v, params);
     let g = U2048::from(2u8);
+    let upper = n.wrapping_sub(&U2048::ONE);
+    let half = n.shr_vartime(1);
+    // Lucas test for a safe-prime group with generator 2 (go-srp).
+    if mont(&g).pow(&half).retrieve() != upper {
+        return Err("Invalid Proton group.".into());
+    }
     let mut salt = B64.decode(val(info, "/Salt"))?;
     salt.extend_from_slice(b"proton");
     let hashed = hash(password, &salt)?;
@@ -57,9 +63,26 @@ pub(super) fn proof(
         hashed.as_bytes(),
         &modulus,
     ])));
-    let a = Zeroizing::new(U2048::from_le_slice(random));
-    let public = mont(&g).pow(&a).retrieve().to_le_bytes();
-    let k = U2048::from_le_slice(&expand(&[&g.to_le_bytes(), &modulus]));
+    let mut a = Zeroizing::new(U2048::from_le_slice(random));
+    let public = loop {
+        if *a > U2048::from(4096u32) && *a < upper {
+            let candidate = mont(&g).pow(&a).retrieve();
+            if candidate > U2048::ONE && candidate < upper {
+                break candidate.to_le_bytes();
+            }
+        }
+        let mut next = Zeroizing::new([0u8; 256]);
+        getrandom::fill(&mut *next).map_err(|_| "Secure randomness unavailable.")?;
+        *a = U2048::from_le_slice(&*next);
+    };
+    let k = mont(&U2048::from_le_slice(&expand(&[
+        &g.to_le_bytes(),
+        &modulus,
+    ])))
+    .retrieve();
+    if k <= U2048::ONE || k >= upper {
+        return Err("Invalid Proton multiplier.".into());
+    }
     let u = U2048::from_le_slice(&expand(&[&public, &server]));
     let base = mont(&b) - mont(&k) * mont(&g).pow(&x);
     if base.retrieve() == U2048::ZERO || u == U2048::ZERO {

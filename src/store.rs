@@ -1406,12 +1406,18 @@ impl Store {
         if msg["flagged"] == true {
             keys.push(key(&["list", account, "@star", &sort, id]));
         }
+        let mut secondary = Vec::new();
         if msg["protonBody"] == true {
-            if !matches!(folder.as_str(), "3" | "4" | "5") {
-                keys.push(key(&["list", account, "5", &sort, id]));
-            }
-            if msg["flagged"] == true {
-                keys.push(key(&["list", account, "10", &sort, id]));
+            for (view, member) in [
+                ("5", !matches!(folder.as_str(), "3" | "4")),
+                ("10", msg["flagged"] == true),
+                ("7", msg["protonSent"] == true),
+                ("8", msg["protonDraftFolder"] == true),
+            ] {
+                if member && view != folder {
+                    secondary.push(view);
+                    keys.push(key(&["list", account, view, &sort, id]));
+                }
             }
         }
         for cat in msg["categories"]
@@ -1424,6 +1430,9 @@ impl Store {
         }
         for t in self.tokens(&format!("{title} {sender} {address}")) {
             keys.push(key(&["search", account, &folder, &t, &sort, id]));
+            for view in &secondary {
+                keys.push(key(&["search", account, view, &t, &sort, id]));
+            }
         }
         keys.extend(self.thread_keys(account, id, msg, group));
         (keys, brief)
@@ -2152,7 +2161,7 @@ impl Store {
         for row in self.rows(key(&["account"])) {
             let config = self.unpack(&row?.1)?;
             let provider = val(&config, "/provider");
-            if !matches!(provider.as_str(), "imap" | "proton") {
+            if !matches!(provider.as_str(), "imap" | "proton" | "proton-native") {
                 continue;
             }
             let account = val(&config, "/id");
@@ -2324,7 +2333,10 @@ impl Store {
             let (is_imap_like, is_sent) = {
                 let meta = self.account_meta(&mut ctx, account);
                 (
-                    matches!(meta.provider.as_deref(), Some("imap" | "proton")),
+                    matches!(
+                        meta.provider.as_deref(),
+                        Some("imap" | "proton" | "proton-native")
+                    ),
                     meta.is_sent(&folder),
                 )
             };
@@ -4866,7 +4878,14 @@ impl Store {
                 return Err("Proton message changed. Refresh and try again.".into());
             }
             let mut msg = old.clone();
-            for field in ["body", "html", "pictureHtml", "protonSignature"] {
+            for field in [
+                "body",
+                "html",
+                "pictureHtml",
+                "protonSignature",
+                "attachments",
+                "hasAttachments",
+            ] {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
                 }
@@ -5537,7 +5556,10 @@ impl Store {
         let mut ctx = WriteBatchCtx::default();
         if old.is_none() {
             if msg["inferenceClassification"].is_null()
-                && matches!(self.account_meta(&mut ctx, account).provider.as_deref(), Some("imap" | "proton"))
+                && matches!(
+                    self.account_meta(&mut ctx, account).provider.as_deref(),
+                    Some("imap" | "proton" | "proton-native")
+                )
             {
                 if seeded {
                     let sender = crate::focused::sender_address(&msg);
@@ -5603,16 +5625,25 @@ impl Store {
         self.commit(tx)
     }
     pub fn checkpoint_send(&self, account: &str, id: &str, remote: &str) -> Result<()> {
-        self.retrying(|| self.checkpoint_send_once(account, id, remote))
+        self.retrying(|| self.checkpoint_send_once(account, id, remote, "serverSchedule"))
     }
-    fn checkpoint_send_once(&self, account: &str, id: &str, remote: &str) -> Result<()> {
+    pub fn checkpoint_proton(&self, account: &str, id: &str, remote: &str) -> Result<()> {
+        self.retrying(|| self.checkpoint_send_once(account, id, remote, "protonDraft"))
+    }
+    fn checkpoint_send_once(
+        &self,
+        account: &str,
+        id: &str,
+        remote: &str,
+        field: &str,
+    ) -> Result<()> {
         let tx = self.tx();
         let k = Self::record_key(account, "drafts", id);
         let mut d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(STALE_DRAFT)?)?;
         if d["delivery"] != "sending" || remote.is_empty() {
             return Err(STALE_DRAFT.into());
         }
-        d["serverSchedule"] = json!(remote);
+        d[field] = json!(remote);
         tx.put(k, self.pack(&d))?;
         self.commit(tx)
     }
