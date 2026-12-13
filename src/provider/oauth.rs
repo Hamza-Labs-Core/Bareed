@@ -59,14 +59,77 @@ fn query(q: &str) -> Vec<(String, String)> {
         })
         .collect()
 }
-fn page(stream: &mut TcpStream, status: &str, message: &str) {
-    let body = format!(
-        "<!doctype html><meta charset=utf-8><title>Bareed</title>\
-<body style=\"font-family:system-ui;margin:3em\"><h2>{message}</h2></body>"
-    );
+/// What the browser tab shows when Microsoft sends it back to Bareed.
+#[derive(Clone, Copy)]
+enum Outcome {
+    SignedIn,
+    Stopped,
+    Unknown,
+}
+/// A small self-contained page: no scripts, no outside requests, light and
+/// dark, in Bareed's colours.
+fn sign_in_page(outcome: Outcome, reason: &str) -> String {
+    let escape = |t: &str| {
+        t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    };
+    let (mark, title, text) = match outcome {
+        Outcome::SignedIn => (
+            "<path d='M7 12.5l3.2 3.2L17 9' fill='none' stroke='currentColor' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/>",
+            "You're signed in",
+            "Bareed is finishing setting up your mailbox. You can close this tab and go back to Bareed.".to_owned(),
+        ),
+        Outcome::Stopped => (
+            "<path d='M8.5 8.5l7 7M15.5 8.5l-7 7' fill='none' stroke='currentColor' stroke-width='2.4' stroke-linecap='round'/>",
+            "Sign-in didn't finish",
+            if reason.is_empty() {
+                "Nothing was changed. Close this tab, go back to Bareed and try again.".to_owned()
+            } else {
+                format!(
+                    "Microsoft said: <q>{}</q><br>Nothing was changed. Close this tab, go back to Bareed and try again.",
+                    escape(reason)
+                )
+            },
+        ),
+        Outcome::Unknown => (
+            "<path d='M12 7.5v5.5M12 16.5v.1' fill='none' stroke='currentColor' stroke-width='2.4' stroke-linecap='round'/>",
+            "This page isn't part of the current sign-in",
+            "It may come from an older sign-in. Close this tab and use the one Bareed opened most recently.".to_owned(),
+        ),
+    };
+    let tone = match outcome {
+        Outcome::SignedIn => "ok",
+        Outcome::Stopped => "bad",
+        Outcome::Unknown => "info",
+    };
+    let logo = include_str!("../../website/logo-small.svg");
+    format!(
+        "<!doctype html><html lang=en><meta charset=utf-8>\
+<meta name=viewport content='width=device-width,initial-scale=1'><title>{title} - Bareed</title>\
+<style>\
+:root{{color-scheme:light dark;--paper:#fff;--page:#eeecf2;--ink:#0a090d;--body:#2c2a31;--edge:#bcb6c8;--ok:#0d7a3e;--bad:#b3261e;--info:#2a00e0}}\
+@media (prefers-color-scheme:dark){{:root{{--paper:#211f28;--page:#17161c;--ink:#f8f6fc;--body:#e0dce8;--edge:#55505f;--ok:#5fd58e;--bad:#ff8a80;--info:#b3a2ff}}}}\
+*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--page);color:var(--ink);\
+font:16px/1.55 'Segoe UI',system-ui,-apple-system,sans-serif;padding:24px}}\
+main{{width:min(460px,100%);background:var(--paper);border:1px solid var(--edge);border-radius:14px;padding:32px 32px 28px;text-align:center;\
+box-shadow:0 12px 40px rgba(20,10,60,.12)}}\
+.brand{{display:flex;align-items:center;justify-content:center;gap:10px;font-weight:700;font-size:18px;margin-bottom:26px}}\
+.brand svg{{width:30px;height:30px}}\
+.mark{{width:64px;height:64px;margin:0 auto 18px;border-radius:50%;display:grid;place-items:center;color:var(--{tone});\
+background:color-mix(in srgb,var(--{tone}) 14%,transparent);border:2px solid var(--{tone})}}\
+.mark svg{{width:36px;height:36px}}h1{{font-size:22px;margin:0 0 10px}}p{{margin:0;color:var(--body)}}\
+q{{font-style:italic}}small{{display:block;margin-top:22px;color:var(--body);font-size:13px}}\
+</style><main role=main><div class=brand aria-hidden=true>{logo}<span>Bareed</span></div>\
+<div class=mark aria-hidden=true><svg viewBox='0 0 24 24'>{mark}</svg></div>\
+<h1>{title}</h1><p>{text}</p><small>Bareed never sees your Microsoft password.</small></main></html>"
+    )
+}
+fn page(stream: &mut TcpStream, status: &str, outcome: Outcome, reason: &str) {
+    let body = sign_in_page(outcome, reason);
     let _ = write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:\r\n\
+Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
 }
@@ -108,18 +171,21 @@ fn wait_for_code(listeners: &[TcpListener], state: &str, deadline: Instant) -> R
         let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         if get("state").as_deref() != Some(state) {
             // Not our redirect (a favicon request, a stale tab): keep waiting.
-            page(&mut stream, "404 Not Found", "This page is not part of the current sign-in.");
+            page(&mut stream, "404 Not Found", Outcome::Unknown, "");
             continue;
         }
         if let Some(code) = get("code") {
-            page(&mut stream, "200 OK", "Bareed is signed in. You can close this tab.");
+            page(&mut stream, "200 OK", Outcome::SignedIn, "");
             return Ok(code);
         }
         let reason = get("error_description")
-            .or(get("error"))
-            .unwrap_or_else(|| "Sign-in was cancelled.".into());
-        page(&mut stream, "200 OK", "Sign-in did not finish. You can close this tab.");
-        return Err(format!("Microsoft sign-in did not complete: {}", reason.lines().next().unwrap_or("")).into());
+            .filter(|r| !r.trim().is_empty())
+            .or(get("error").filter(|r| !r.trim().is_empty()))
+            .unwrap_or_default();
+        let reason = reason.lines().next().unwrap_or("");
+        page(&mut stream, "200 OK", Outcome::Stopped, reason);
+        let reason = if reason.is_empty() { "Sign-in was cancelled." } else { reason };
+        return Err(format!("Microsoft sign-in did not complete: {reason}").into());
     }
 }
 fn token_request(env: &Env, form: &[(&str, &str)]) -> Result<Value> {
@@ -313,5 +379,23 @@ pub mod tests {
             query("code=a%2Bb&state=x+y&error"),
             [("code".into(), "a+b".into()), ("state".into(), "x y".into()), ("error".into(), "".into())]
         );
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn sign_in_pages_say_what_happened_and_escape_microsofts_reason() {
+        let ok = sign_in_page(Outcome::SignedIn, "");
+        assert!(ok.contains("You're signed in") && ok.contains("go back to Bareed"));
+        assert!(!ok.contains("<script"), "no scripts on the page");
+        let bad = sign_in_page(Outcome::Stopped, "AADSTS65004: User declined <consent> & \"left\"");
+        assert!(bad.contains("Sign-in didn't finish"));
+        assert!(bad.contains("&lt;consent&gt; &amp; &quot;left&quot;"));
+        assert!(!bad.contains("<consent>"));
+        assert!(sign_in_page(Outcome::Stopped, "").contains("Nothing was changed"));
+        assert!(sign_in_page(Outcome::Unknown, "").contains("isn't part of the current sign-in"));
     }
 }
