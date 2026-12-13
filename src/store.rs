@@ -395,6 +395,9 @@ pub struct Store {
     /// Index entries conversation merges have moved, for tests that bound it.
     #[cfg(test)]
     pub moved: AtomicU64,
+    /// Whether `Store::open` ran physical compaction for the junk-filtered migration.
+    #[cfg(test)]
+    pub junk_compacted: bool,
     /// Runs inside `unqueue` once it has counted a message's queue, for
     /// tests that race another writer against it.
     #[cfg(test)]
@@ -502,6 +505,8 @@ impl Store {
             #[cfg(test)]
             moved: AtomicU64::new(0),
             #[cfg(test)]
+            junk_compacted: false,
+            #[cfg(test)]
             unqueue_hook: Mutex::new(None),
             mail_retries: Default::default(),
             auto_reply_versions: Default::default(),
@@ -533,6 +538,8 @@ impl Store {
                 #[cfg(test)]
                 moved,
                 #[cfg(test)]
+                junk_compacted: _,
+                #[cfg(test)]
                 unqueue_hook,
                 mail_retries,
                 auto_reply_versions,
@@ -555,6 +562,8 @@ impl Store {
                 search_key,
                 #[cfg(test)]
                 moved,
+                #[cfg(test)]
+                junk_compacted: true,
                 #[cfg(test)]
                 unqueue_hook,
                 mail_retries,
@@ -587,23 +596,41 @@ impl Store {
     /// digests in RocksDB keys. Wrap every legacy key with `search_key`
     /// (`v0:<HMAC>`) in bounded batches and delete the unkeyed keys once so no
     /// unkeyed hashes remain on disk while preserving every 90-day anti-loop mark.
-    /// Uses a two-phase marker: writes `"compact"` once key rewrites finish so
-    /// an interruption before compaction completes resumes compaction on the next
-    /// open; `Store::open` writes `"1"` only after `compact_range` completes.
+    /// Uses a crash-safe multi-phase marker: every rewrite transaction writes
+    /// `"migrating"` atomically with the wrapped keys and deletions, so a crash
+    /// between batches or after the last batch commit before `"compact"` still
+    /// resumes unfinished batches and requires compaction on reopen; `"compact"`
+    /// is written once all batches finish, and `Store::open` writes `"1"` only
+    /// after `compact_range` completes.
     /// Returns whether `Store::open` must run compaction.
     fn migrate_junk_filtered(&self) -> Result<bool> {
-        const MIGRATE_BATCH: usize = 1000;
         let done = key(&["settings", "junk-filtered-hmac"]);
-        match self.db.get(&done)?.as_deref() {
+        let existing = self.db.get(&done)?;
+        match existing.as_deref() {
             Some(b"1") => return Ok(false),
             Some(b"compact") => return Ok(true),
             _ => {}
         }
+        let migrated = self.migrate_junk_filtered_rewrites(existing.as_deref() == Some(b"migrating"), None)?;
+        if migrated {
+            self.db.put(done, b"compact")?;
+        } else {
+            self.db.put(done, b"1")?;
+        }
+        Ok(migrated)
+    }
+    fn migrate_junk_filtered_rewrites(&self, started_migrating: bool, max_batches: Option<usize>) -> Result<bool> {
+        const MIGRATE_BATCH: usize = 1000;
+        let done = key(&["settings", "junk-filtered-hmac"]);
         let prefix = key(&["junk-filtered"]);
         let upper_bound = prefix_upper(&prefix);
         let mut after: Option<Vec<u8>> = None;
-        let mut migrated = false;
+        let mut migrated = started_migrating;
+        let mut batches_done = 0usize;
         loop {
+            if max_batches.is_some_and(|limit| batches_done >= limit) {
+                break;
+            }
             let mut opts = ReadOptions::default();
             opts.set_iterate_lower_bound(prefix.clone());
             if let Some(u) = &upper_bound {
@@ -650,17 +677,23 @@ impl Store {
                 dirty = true;
             }
             if dirty {
+                tx.put(&done, b"migrating")?;
                 tx.commit()?;
                 migrated = true;
+                batches_done += 1;
             }
             after = last_key;
         }
-        if migrated {
-            self.db.put(done, b"compact")?;
-        } else {
-            self.db.put(done, b"1")?;
-        }
         Ok(migrated)
+    }
+    /// Runs only the rewrite batches of `migrate_junk_filtered` (stopping before
+    /// writing `"compact"` or running compaction) to simulate a crash mid-migration
+    /// or right after the final rewrite commit.
+    #[cfg(test)]
+    pub fn migrate_junk_filtered_rewrites_only(&self, max_batches: Option<usize>) -> Result<bool> {
+        let done = key(&["settings", "junk-filtered-hmac"]);
+        let started = self.db.get(&done)?.as_deref() == Some(b"migrating");
+        self.migrate_junk_filtered_rewrites(started, max_batches)
     }
     /// Keyed `junk-filtered` RocksDB key (`v1:<HMAC(search_key, basis)>`).
     fn junk_filtered_key(&self, account: &str, msg: &Value) -> Vec<u8> {
@@ -3428,36 +3461,54 @@ impl Store {
     }
     /// Resolve a conditional move and its dependent flag change together.
     /// If IMAP already synced the new UID, keep that copy and retire this one.
-    pub fn source_gone(&self, account: &str, id: &str, job: &[u8], ack: &Value) -> Result<()> {
+    /// When later plain user changes are still queued for the message, never
+    /// delete the local record or those changes silently: drop only conditional
+    /// timed actions, keep the record and plain changes, and mark `recheck`
+    /// when no usable server remote was returned so the queue settles or
+    /// reports them. Returns `true` when `recheck` was marked.
+    pub fn source_gone(&self, account: &str, id: &str, job: &[u8], ack: &Value) -> Result<bool> {
         self.retrying(|| {
             let tx = self.tx();
             let mk = Self::record_key(account, "Mail", id);
             let old = self.unpack(&tx.get_for_update(&mk, true)?.ok_or("Message disappeared")?)?;
             if tx.get_for_update(job, true)?.is_none() {
-                return Ok(());
+                return Ok(false);
             }
+            let queued = self.queued_for(&tx, account, id)?;
+            let is_timed = |a: &Value| a["source"].is_string() || a["value"] == "@snoozed";
+            let plain: Vec<&Value> = queued
+                .iter()
+                .filter(|(_, pending)| !is_timed(&pending["action"]))
+                .map(|(_, pending)| &pending["action"])
+                .collect();
+            let has_plain = !plain.is_empty();
             let remote = val(ack, "/remote");
             let rk = key(&["remote", account, &remote]);
-            let keep = !remote.is_empty() && tx.get_for_update(&rk, true)?.is_none_or(|ptr| ptr == id.as_bytes());
-            let mut remaining = 0_usize;
-            for (k, pending) in self.queued_for(&tx, account, id)? {
-                if !keep || pending["action"]["source"].is_string() {
-                    self.drop_queued(&tx, account, id, &k)?;
-                } else {
-                    remaining += 1;
+            let keep_here = !remote.is_empty() && tx.get_for_update(&rk, true)?.is_none_or(|ptr| ptr == id.as_bytes());
+            if keep_here {
+                let mut remaining = 0_usize;
+                for (k, pending) in &queued {
+                    if is_timed(&pending["action"]) {
+                        self.drop_queued(&tx, account, id, k)?;
+                    } else {
+                        remaining += 1;
+                    }
                 }
-            }
-            if keep {
                 self.set_dirty(&tx, account, id, remaining)?;
                 tx.delete(Self::record_key(account, "wake", id))?;
                 let old_rk = key(&["remote", account, &val(&old, "/remote")]);
                 if tx.get_for_update(&old_rk, true)?.as_deref() == Some(id.as_bytes()) {
                     tx.delete(old_rk)?;
                 }
+                let has_queued = |kinds: &[&str]| {
+                    plain.iter().any(|a| kinds.contains(&val(a, "/type").as_str()))
+                };
                 let mut msg = old.clone();
                 msg["remote"] = json!(remote);
-                msg["folder"] = ack["folder"].clone();
-                if ack["isRead"].is_boolean() {
+                if !has_queued(&["move"]) && !val(ack, "/folder").is_empty() {
+                    msg["folder"] = ack["folder"].clone();
+                }
+                if ack["isRead"].is_boolean() && !has_queued(&["mark read", "mark unread"]) {
                     msg["isRead"] = ack["isRead"].clone();
                 }
                 for field in ["wakeAt", "wokeAt"] {
@@ -3465,10 +3516,46 @@ impl Store {
                 }
                 tx.put(rk, id.as_bytes())?;
                 self.write_mail(&tx, account, id, Some(&old), &msg)?;
-            } else {
-                self.forget(&tx, account, id, &old)?;
+                self.commit(tx)?;
+                return Ok(false);
             }
-            self.commit(tx)
+            if has_plain {
+                // Keep the local record and every later plain user change: drop
+                // only the conditional timed actions and mark `recheck` so
+                // reconciliation locates it (or surfaces it / reports deletion).
+                let mut remaining = 0_usize;
+                for (k, pending) in &queued {
+                    if is_timed(&pending["action"]) {
+                        self.drop_queued(&tx, account, id, k)?;
+                    } else {
+                        remaining += 1;
+                    }
+                }
+                self.set_dirty(&tx, account, id, remaining)?;
+                tx.delete(Self::record_key(account, "wake", id))?;
+                let mut msg = old.clone();
+                for field in ["wakeAt", "wokeAt"] {
+                    msg.as_object_mut().ok_or("Malformed message")?.remove(field);
+                }
+                if msg != old {
+                    self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                }
+                let marker = key(&["recheck", account, id]);
+                let note = tx
+                    .get_for_update(&marker, true)?
+                    .map(|b| self.unpack(&b))
+                    .transpose()?
+                    .unwrap_or_else(|| json!({}));
+                tx.put(marker, self.pack(&note))?;
+                self.commit(tx)?;
+                return Ok(true);
+            }
+            for (k, _) in &queued {
+                self.drop_queued(&tx, account, id, k)?;
+            }
+            self.forget(&tx, account, id, &old)?;
+            self.commit(tx)?;
+            Ok(false)
         })
     }
     #[cfg(test)]
@@ -3532,15 +3619,27 @@ impl Store {
             }
             let queued = self.queued_for(&tx, account, id)?;
             let report = job["action"]["report"].as_str().filter(|r| !r.is_empty());
-            let has_later_move = queued.iter().any(|(qk, qjob)| {
-                qk.as_ref() > k
-                    && qjob["action"]["type"] == "move"
-                    && !is_timed(&qjob["action"])
+            let mut has_later_move = false;
+            for (qk, qjob) in &queued {
+                if qk.as_ref() <= k {
+                    continue;
+                }
+                // Any conditional/timed action (snooze/wake move or conditional
+                // mark unread) depends on the folder established by earlier
+                // moves, so it acts as a coalescing barrier.
+                if is_timed(&qjob["action"]) {
+                    break;
+                }
+                if qjob["action"]["type"] == "move"
                     && match report {
                         None => true,
                         Some(r) => qjob["action"]["report"].as_str() == Some(r),
                     }
-            });
+                {
+                    has_later_move = true;
+                    break;
+                }
+            }
             if !has_later_move {
                 return Ok(false);
             }
@@ -3766,10 +3865,13 @@ impl Store {
             Ok(Some(note))
         })
     }
-    /// Records backoff on a discarded message's targeted server lookup when
-    /// the server returned a non-transient `unsure` answer (e.g. 400/403),
-    /// keeping `discarded: true` so it does not resurface as user-unplaced.
-    pub fn backoff_discarded(&self, account: &str, id: &str, why: &str, now: i64) -> Result<Option<Value>> {
+    /// Records backoff on a discarded message's targeted server lookup.
+    /// Uses `placement_delay(attempts + 1)` so even the first failed lookup
+    /// waits before retrying (preventing repeated 5xx errors on every sync).
+    /// When `resurface` is true (a non-transient `unsure` answer persisted
+    /// past the backoff), clears `discarded` on the second attempt so the
+    /// message surfaces again as unplaced with Retry and Discard actions.
+    pub fn backoff_discarded(&self, account: &str, id: &str, why: &str, now: i64, resurface: bool) -> Result<Option<Value>> {
         self.retrying(|| {
             let tx = self.tx();
             tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
@@ -3784,9 +3886,14 @@ impl Store {
             let attempts = note["attempts"].as_u64().unwrap_or(0) + 1;
             note["attempts"] = json!(attempts);
             note["why"] = json!(why);
-            note["next"] = json!(now.saturating_add(placement_delay(attempts)));
+            note["next"] = json!(now.saturating_add(placement_delay(attempts + 1)));
             if !note["since"].is_i64() {
                 note["since"] = json!(now);
+            }
+            if resurface && attempts >= 2 {
+                if let Some(fields) = note.as_object_mut() {
+                    fields.remove("discarded");
+                }
             }
             tx.put(marker, self.pack(&note))?;
             self.commit(tx)?;
@@ -3991,6 +4098,22 @@ impl Store {
         }
         self.retrying(|| {
             let tx = self.tx();
+            // Lock account (shared) before Mail record, matching discard_unplaced
+            // and remove_account lock order.
+            let config = tx
+                .get_for_update(key(&["account", account]), false)?
+                .map(|b| self.unpack(&b))
+                .transpose()?
+                .unwrap_or_default();
+            if !gone && val(&config, "/provider") == "outlook" {
+                let complete = !folder.is_empty()
+                    && place["isRead"].is_boolean()
+                    && place["flagged"].is_boolean()
+                    && place["categories"].is_array();
+                if !complete {
+                    return Err("The server's answer was incomplete.".into());
+                }
+            }
             let marker = key(&["recheck", account, id]);
             let mk = Self::record_key(account, "Mail", id);
             let Some(bytes) = tx.get_for_update(&mk, true)? else {

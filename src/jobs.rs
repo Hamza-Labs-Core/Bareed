@@ -389,8 +389,11 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 t.write(&json!({"remote":m["remote"],"action":action}))?;
                 let ack = t.read()?;
                 if timed && ack["gone"] == true && ack.get("error").is_none() {
-                    s.source_gone(account, &id, &key, &ack)?;
-                    failed.insert(id);
+                    if s.source_gone(account, &id, &key, &ack)? {
+                        unplaced.insert(id.clone());
+                    } else {
+                        failed.insert(id);
+                    }
                     continue;
                 }
                 let Some(raw) = ack["error"].as_str() else {
@@ -508,12 +511,10 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 }
                 if discarded {
                     // For a discarded Outlook message waiting on a targeted
-                    // authoritative GET: transient errors keep `recheck` without
-                    // backoff so the next sync retries immediately; permanent
-                    // `unsure` backs off quietly without resurfacing as unplaced.
-                    if place["unsure"].is_string() {
-                        s.backoff_discarded(account, &id, why, now)?;
-                    }
+                    // authoritative GET: back off on both transient errors and
+                    // `unsure`, and resurface as unplaced if `unsure` persists
+                    // past the backoff so the user sees Retry and Discard.
+                    s.backoff_discarded(account, &id, why, now, place["unsure"].is_string())?;
                 } else {
                     s.unplaced(account, &id, why, now)?;
                     if let Some((_, _, line)) = note.filter(|n| !n.2.is_empty()) {
@@ -635,13 +636,13 @@ pub(crate) fn reconcile_schedule(s: &Store, account: &str, mut d: Value) -> Resu
     s.store_item(account, "drafts", d, false)?;
     Ok(note)
 }
-fn sync(s: &Store, account: &str) -> Result<Value> {
+fn sync(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
     let _guard = AccountSync::claim(s, account)?;
     let config = s.config(account)?;
     if config["provider"] == "sample" {
         return Ok(json!({}));
     }
-    let queue_result = drain(s, account, &config);
+    let queue_result = drain_at(s, account, &config, now.timestamp());
     if queue_result.is_ok() {
         s.mail_retries.reset(account, "");
     }
@@ -1099,7 +1100,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             );
         }
         "refresh-organizer" => refresh_organizer(s, account, &kind)?,
-        "sync" => return sync(s, account),
+        "sync" => return sync(s, account, now),
         "download-attachments" => return download_attachments(s, account, &id),
         "open-attachment" | "save-attachment" => {
             if !matches!(kind.as_str(), "Mail" | "drafts") {

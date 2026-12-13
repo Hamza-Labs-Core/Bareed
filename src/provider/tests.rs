@@ -1597,11 +1597,15 @@ fn graph_resolve_folder_404_410_is_refused_and_locate_validates_flag_status() {
         let (method, path, _, _) = parts(r);
         match (method.as_str(), path.as_str()) {
             ("GET", "/v1.0/me/mailFolders/junkemail") => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
-            ("GET", "/v1.0/me/messages/m-null-flag") => (200, json!({"id":"m-null-flag","parentFolderId":"inbox-id","flag":null}).to_string()),
-            ("GET", "/v1.0/me/messages/m-flagged") => (200, json!({"id":"m-flagged","parentFolderId":"inbox-id","flag":{"flagStatus":"flagged"}}).to_string()),
-            ("GET", "/v1.0/me/messages/m-unflagged") => (200, json!({"id":"m-unflagged","parentFolderId":"inbox-id","flag":{"flagStatus":"notFlagged"}}).to_string()),
-            ("GET", "/v1.0/me/messages/m-empty-flag") => (200, json!({"id":"m-empty-flag","parentFolderId":"inbox-id","flag":{}}).to_string()),
-            ("GET", "/v1.0/me/messages/m-bad-flag") => (200, json!({"id":"m-bad-flag","parentFolderId":"inbox-id","flag":{"flagStatus":42}}).to_string()),
+            ("GET", "/v1.0/me/messages/m-null-flag") => (200, json!({"id":"m-null-flag","parentFolderId":"inbox-id","isRead":false,"flag":null,"categories":[]}).to_string()),
+            ("GET", "/v1.0/me/messages/m-flagged") => (200, json!({"id":"m-flagged","parentFolderId":"inbox-id","isRead":true,"flag":{"flagStatus":"flagged"},"categories":["Blue"]}).to_string()),
+            ("GET", "/v1.0/me/messages/m-unflagged") => (200, json!({"id":"m-unflagged","parentFolderId":"inbox-id","isRead":false,"flag":{"flagStatus":"notFlagged"},"categories":[]}).to_string()),
+            ("GET", "/v1.0/me/messages/m-empty-flag") => (200, json!({"id":"m-empty-flag","parentFolderId":"inbox-id","isRead":false,"flag":{},"categories":[]}).to_string()),
+            ("GET", "/v1.0/me/messages/m-bad-flag") => (200, json!({"id":"m-bad-flag","parentFolderId":"inbox-id","isRead":false,"flag":{"flagStatus":42},"categories":[]}).to_string()),
+            ("GET", "/v1.0/me/messages/m-no-cats") => (200, json!({"id":"m-no-cats","parentFolderId":"inbox-id","isRead":false,"flag":{"flagStatus":"notFlagged"}}).to_string()),
+            ("GET", "/v1.0/me/messages/m-no-read") => (200, json!({"id":"m-no-read","parentFolderId":"inbox-id","flag":{"flagStatus":"notFlagged"},"categories":[]}).to_string()),
+            ("GET", "/v1.0/me/messages/m-no-flag") => (200, json!({"id":"m-no-flag","parentFolderId":"inbox-id","isRead":false,"categories":[]}).to_string()),
+            ("GET", "/v1.0/me/messages/m-no-folder") => (200, json!({"id":"m-no-folder","isRead":false,"flag":null,"categories":[]}).to_string()),
             _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
         }
     });
@@ -1616,12 +1620,16 @@ fn graph_resolve_folder_404_410_is_refused_and_locate_validates_flag_status() {
     let err410 = g410.apply("m1", &crate::junk::move_to("junkemail", None)).unwrap_err();
     assert_eq!(outcome(err410.as_ref()), Outcome::Refused, "{err410}");
 
-    // Graph::locate only emits `flagged` when `flag` is null or `flag.flagStatus` is a string.
+    // Graph::locate requires complete server state (folder, isRead, valid flag,
+    // categories array); incomplete 200 responses return `unsure`, never partial state.
     assert_eq!(g.locate("m-null-flag").unwrap()["flagged"], json!(false));
     assert_eq!(g.locate("m-flagged").unwrap()["flagged"], json!(true));
     assert_eq!(g.locate("m-unflagged").unwrap()["flagged"], json!(false));
-    assert_eq!(g.locate("m-empty-flag").unwrap().get("flagged"), None);
-    assert_eq!(g.locate("m-bad-flag").unwrap().get("flagged"), None);
+    for incomplete in ["m-empty-flag", "m-bad-flag", "m-no-cats", "m-no-read", "m-no-flag", "m-no-folder"] {
+        let ans = g.locate(incomplete).unwrap();
+        assert!(ans["unsure"].is_string(), "{incomplete} must be unsure: {ans}");
+        assert!(ans.get("folder").is_none(), "{incomplete} must not settle: {ans}");
+    }
 }
 
 #[test]
@@ -1973,7 +1981,7 @@ fn graph_wake_respects_external_moves_and_deletions_on_either_side_of_sync() {
         for synced in [false, true] {
             let (url, log) = http(move |_| {
                 if gone {
-                    (404, String::new())
+                    (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string())
                 } else {
                     (200, json!({"isRead":true,"parentFolderId":"archive"}).to_string())
                 }
@@ -2362,4 +2370,52 @@ fn imap_send_now_appends_and_uncertain_normal_send_requires_edit() {
     assert!(outgoing.lock().unwrap().message.is_empty());
     saved["body"] = json!("Reviewed");
     assert_eq!(run(json!({"op":"send","body":saved,"edited":true})).unwrap()["ok"], true);
+}
+
+#[test]
+fn graph_timed_move_only_treats_item_not_found_404_as_gone() {
+    let (url, _) = http(|r| {
+        let (method, path, _, _) = parts(r);
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/v1.0/me/messages/m-gone") => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+            ("GET", "/v1.0/me/messages/m-folder-404") => (404, json!({"error":{"code":"ErrorFolderNotFound"}}).to_string()),
+            ("GET", "/v1.0/me/messages/m-generic-404") => (404, json!({"error":{"code":""}}).to_string()),
+            _ => (500, json!({}).to_string()),
+        }
+    });
+    let g = graph::Graph::new("live", &test_env(&url));
+    let action = json!({"type":"move","source":"inbox-id","value":"snoozed-id"});
+    assert_eq!(g.apply("m-gone", &action).unwrap(), json!({"gone":true}));
+    assert!(
+        g.apply("m-folder-404", &action).is_err(),
+        "404 ErrorFolderNotFound must not be treated as gone"
+    );
+    assert!(
+        g.apply("m-generic-404", &action).is_err(),
+        "generic 404 without ErrorItemNotFound must not be treated as gone"
+    );
+}
+
+#[test]
+fn imap_locate_timed_treats_unchecked_no_folders_as_uncertain_not_gone() {
+    for failure in ["examine", "search"] {
+        let cert = cert();
+        let state = Arc::new(Mutex::new(ImapState {
+            scan_failure: failure,
+            snoozed_folder: true,
+            deleted: true,
+            ..Default::default()
+        }));
+        let port = imap(cert.server.clone(), state);
+        let config = proton(&cert, port, 1);
+        let mut c = imap::open(&config).unwrap();
+        let action = json!({"type":"move","source":"Vanished","value":"Archive","messageId":"<missing@example.test>"});
+        let err = imap::apply(&config, &mut c, &imap::remote_key("Vanished", 42, 7), &action)
+            .expect_err("unchecked NO folder during locate_timed must retry, never answer gone");
+        assert_eq!(
+            super::outcome(err.as_ref()),
+            super::Outcome::Retry,
+            "{failure}: {err}"
+        );
+    }
 }

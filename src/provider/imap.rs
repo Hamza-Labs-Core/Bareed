@@ -1293,27 +1293,48 @@ fn locate_checked(config: &Value, c: &mut Imap, remote: &str, message: &Value) -
     }
 }
 /// A moved snoozed message has a new folder and UID. Look for its Message-ID
-/// without issuing any STORE or MOVE against the new copy.
+/// without issuing any STORE or MOVE against the new copy. If any folder could
+/// not be selected or searched (`NO` or odd SEARCH reply), treat the answer as
+/// uncertain (retry) rather than gone.
 fn locate_timed(config: &Value, c: &mut Imap, action: &Value) -> Result<Value> {
     let mid = val(action, "/messageId");
+    let mut unchecked: Option<String> = None;
     if !mid.is_empty() {
         for f in folders(config, c)?.iter().filter(|f| f["role"] != "label" && f["synthetic"] != true) {
             let name = val(f, "/id");
             let meta = match c.select(&name, true) {
-                Err(e) if no_of(e.as_ref()).is_some() => continue,
+                Err(e) if no_of(e.as_ref()).is_some() => {
+                    unchecked.get_or_insert_with(|| format!("The server wouldn't open {name}."));
+                    continue;
+                }
                 result => result?,
             };
             let matches = match c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(mid.as_bytes())]) {
-                Err(e) if no_of(e.as_ref()).is_some() => continue,
+                Err(e) if no_of(e.as_ref()).is_some() || e.downcast_ref::<SearchOdd>().is_some() => {
+                    unchecked.get_or_insert_with(|| format!("The server wouldn't search {name}."));
+                    continue;
+                }
                 result => result?,
             };
             for uid in matches {
-                if let Some(flags) = c.fetch(&[uid], "(FLAGS)")?.remove(&uid).and_then(|r| r.flags) {
-                    return Ok(json!({"gone":true,"folder":name,"isRead":mime::flags(&flags)["isRead"],
-                        "remote":remote_key(&name, meta.validity, uid.into())}));
+                match c.fetch(&[uid], "(FLAGS)") {
+                    Ok(mut rows) => {
+                        if let Some(flags) = rows.remove(&uid).and_then(|r| r.flags) {
+                            return Ok(json!({"gone":true,"folder":name,"isRead":mime::flags(&flags)["isRead"],
+                                "remote":remote_key(&name, meta.validity, uid.into())}));
+                        }
+                        unchecked.get_or_insert_with(|| format!("The server didn't send flags for a message in {name}."));
+                    }
+                    Err(e) if no_of(e.as_ref()).is_some() => {
+                        unchecked.get_or_insert_with(|| format!("The server wouldn't read messages in {name}."));
+                    }
+                    Err(e) => return Err(e),
                 }
             }
         }
+    }
+    if let Some(why) = unchecked {
+        return Err(why.into());
     }
     Ok(json!({"gone":true}))
 }

@@ -306,7 +306,7 @@ impl Graph {
                         Ok(json!({"gone":true,"remote":remote,"folder":m["parentFolderId"],"isRead":m["isRead"]}))
                     }
                     Ok(_) => Err("Microsoft did not return the current folder.".into()),
-                    Err(e) if status_of(e.as_ref()) == Some(404) => Ok(json!({"gone":true})),
+                    Err(e) if super::outcome(e.as_ref()) == super::Outcome::Gone => Ok(json!({"gone":true})),
                     Err(e) => Err(e),
                 }
             };
@@ -389,30 +389,32 @@ impl Graph {
         Ok((remote.to_owned(), None))
     }
     /// Where Microsoft has a message now, for the change queue: its ID, folder
-    /// and current server flags (`remote`, `folder`, and when returned `isRead`,
-    /// `flagged`, `categories`), or `gone` only when Microsoft confirms the item
-    /// itself no longer exists (`ErrorItemNotFound` / 410). A missing folder
-    /// (`ErrorFolderNotFound`) or other unexpected 404 is `unsure`, never `gone`.
+    /// and complete server state (`remote`, `folder`, `isRead`, `flagged`,
+    /// `categories`), or `gone` only when Microsoft confirms the item itself
+    /// no longer exists (`ErrorItemNotFound` / 410). A 200 response lacking
+    /// folder, `isRead`, a valid `flag` (via `parse_flag`) or `categories`
+    /// array is `unsure`, never settled, so refused local changes cannot stay
+    /// stuck. A missing folder (`ErrorFolderNotFound`) or other unexpected 404
+    /// is `unsure`, never `gone`.
     pub fn locate(&self, remote: &str) -> Result<Value> {
         let path = format!("/me/messages/{}", quote(remote));
         match self.req("GET", &path, &[("$select", "id,parentFolderId,isRead,flag,categories")], None) {
             Ok(m) => {
                 let folder = val(&m, "/parentFolderId");
-                if folder.is_empty() {
-                    return Err("Microsoft didn't say which folder the message is in. Try again.".into());
+                let is_read = m["isRead"].as_bool();
+                let flagged = m.get("flag").and_then(parse_flag);
+                let categories = m["categories"].as_array();
+                if folder.is_empty() || is_read.is_none() || flagged.is_none() || categories.is_none() {
+                    return Ok(json!({"unsure":"Microsoft returned an incomplete message state."}));
                 }
                 let id = Some(val(&m, "/id")).filter(|i| !i.is_empty()).unwrap_or_else(|| remote.to_owned());
-                let mut out = json!({"remote":id,"folder":folder});
-                if m["isRead"].is_boolean() {
-                    out["isRead"] = m["isRead"].clone();
-                }
-                if let Some(flagged) = m.get("flag").and_then(parse_flag) {
-                    out["flagged"] = json!(flagged);
-                }
-                if m["categories"].is_array() {
-                    out["categories"] = m["categories"].clone();
-                }
-                Ok(out)
+                Ok(json!({
+                    "remote": id,
+                    "folder": folder,
+                    "isRead": is_read.unwrap(),
+                    "flagged": flagged.unwrap(),
+                    "categories": categories.unwrap(),
+                }))
             }
             Err(e) => match e.downcast_ref::<Status>() {
                 Some(s) if s.0 == 404 && s.1.eq_ignore_ascii_case("ErrorItemNotFound") => Ok(json!({"gone":true})),
