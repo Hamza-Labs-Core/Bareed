@@ -506,6 +506,15 @@ pub struct Request {
 pub fn http(
     handler: impl Fn(&Request) -> (u16, String) + Send + Sync + 'static,
 ) -> (String, Arc<Mutex<Vec<Request>>>) {
+    http_with_headers(move |req| {
+        let (status, body) = handler(req);
+        (status, vec![], body)
+    })
+}
+/// A plain HTTP server whose handler may also return custom response headers (e.g. `Retry-After`).
+pub fn http_with_headers(
+    handler: impl Fn(&Request) -> (u16, Vec<(String, String)>, String) + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<Request>>>) {
     let log = Arc::new(Mutex::new(vec![]));
     let seen = log.clone();
     let tls = cert().server;
@@ -531,14 +540,18 @@ pub fn http(
             body,
         };
         seen.lock().unwrap().push(req.clone());
-        let (status, body) = handler(&req);
+        let (status, extra_headers, body) = handler(&req);
         if status == 0 {
             c.drop_connection();
             return;
         }
+        let mut extra = String::new();
+        for (k, v) in extra_headers {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
         c.send(
             format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
             .as_bytes(),
