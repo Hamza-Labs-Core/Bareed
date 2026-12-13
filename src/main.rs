@@ -1393,21 +1393,37 @@ fn watch_for_setup(ui: &Desktop, closing: Arc<std::sync::atomic::AtomicBool>) {
     };
     let weak = ui.as_weak();
     std::thread::spawn(move || {
+        let mut told = false;
         while !closing.load(std::sync::atomic::Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(500));
-            if !request.exists() {
+            if !setup_waiting(&request) {
+                told = false;
                 continue;
             }
-            let _ = weak.upgrade_in_event_loop(|ui| {
-                if ui.get_form().is_empty() || ui.get_busy() {
+            let tell = !told;
+            told = true;
+            let request = request.clone();
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                // Wait for saves and sends already started to finish.
+                let idle = ui.get_form().is_empty()
+                    && !ui.get_busy()
+                    && STATE.with(|c| c.borrow().as_ref().is_none_or(|w| w.writes_pending == 0));
+                if idle && setup_waiting(&request) {
                     let _ = slint::quit_event_loop();
-                } else {
+                } else if !idle && tell {
                     ui.set_status("Bareed Setup is waiting to update. Save or cancel the open editor.".into());
                 }
             });
-            std::thread::sleep(Duration::from_millis(1500));
         }
     });
+}
+/// A waiting setup holds a shared lock on the request file. The file itself
+/// may be left over; only a live lock means a setup is waiting now.
+fn setup_waiting(request: &std::path::Path) -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .open(request)
+        .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
 /// Queues background work for a mailbox: it reports only failures, and
 /// only while that mailbox is shown. False when the queue is full or Bareed

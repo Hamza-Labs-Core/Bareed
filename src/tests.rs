@@ -5568,3 +5568,23 @@ fn scheduled_inline_picture_lands_in_sent() {
     assert_eq!(m["html"], m["pictureHtml"]);
     assert_eq!(m["body"]["content"], "Hi[Picture]");
 }
+
+#[test]
+fn only_a_setup_still_holding_its_request_closes_bareed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let request = tmp.path().join(".bareed-quit");
+    assert!(!crate::setup_waiting(&request), "no request yet");
+    let open = || std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&request).unwrap();
+    let first = open();
+    first.lock_shared().unwrap();
+    assert!(crate::setup_waiting(&request));
+    // A second setup waiting too, then the first one cancelled: still asked.
+    let second = open();
+    second.lock_shared().unwrap();
+    drop(first);
+    assert!(crate::setup_waiting(&request));
+    // Every setup gone (cancelled, killed or done): the leftover file is ignored.
+    drop(second);
+    assert!(request.exists());
+    assert!(!crate::setup_waiting(&request));
+}

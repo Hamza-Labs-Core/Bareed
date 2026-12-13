@@ -175,6 +175,7 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf) {
         if ui.get_update_busy() || !ui.get_form().is_empty() {
             return;
         }
+        ui.set_update_confirm(false);
         let expected = ui.get_available().to_string();
         let weak = weak.clone();
         let cache = cache.clone();

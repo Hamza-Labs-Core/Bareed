@@ -65,7 +65,7 @@ fn switch(current: &Path, next: &Path, register: impl FnOnce() -> Result<()>) ->
         }
         settle(current, || fs::rename(current, &previous))?;
     }
-    if let Err(e) = settle(next, || fs::rename(next, current)) {
+    if let Err(e) = settle(current, || fs::rename(next, current)) {
         if upgrade {
             settle(&previous, || fs::rename(&previous, current))?
         }
@@ -90,29 +90,34 @@ pub fn run(
     let base = dir.parent().unwrap();
     fs::create_dir_all(base)?;
     let lock = lock(dir)?;
-    let request = quit_request(dir);
-    let mut asked = false;
+    // While waiting, hold a shared lock on the request file: Bareed closes
+    // only while some setup holds it, and the system drops it when setup
+    // exits in any way, so a crashed or cancelled setup leaves no request.
+    let mut asking = None;
     while let Err(e) = lock.try_lock() {
         if let fs::TryLockError::Error(err) = e {
-            let _ = fs::remove_file(&request);
             return Err(err.into());
         }
         if !wait {
             return Err("Close Bareed before installing.".into());
         }
-        if !asked {
-            // Ask the running app to close itself; it keeps an open editor.
-            fs::write(&request, b"")?;
-            asked = true;
+        if asking.is_none() {
+            let request = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(quit_request(dir))?;
+            request.lock_shared()?;
+            asking = Some(request);
         }
         notify("Closing Bareed. If an editor is open in Bareed, save or cancel it.", true);
         if cancel.load(Ordering::Acquire) {
-            let _ = fs::remove_file(&request);
             return Err("Installation cancelled".into());
         }
         thread::sleep(Duration::from_millis(350));
     }
-    let _ = fs::remove_file(&request);
+    drop(asking);
     notify("Preparing application files...", true);
     let stage = tempfile::Builder::new()
         .prefix(".bareed-stage-")
@@ -158,7 +163,9 @@ mod shortcut {
     type Query = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
     type Save = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HRESULT;
     fn wide(p: &Path) -> Vec<u16> {
-        p.as_os_str().encode_wide().chain([0]).collect()
+        // Windows paths for the shell: no forward slashes from joined parts.
+        let slash = u16::from(b'/');
+        p.as_os_str().encode_wide().map(|c| if c == slash { u16::from(b'\\') } else { c }).chain([0]).collect()
     }
     /// The method at `index` in a COM object's vtable.
     unsafe fn method<T: Copy>(object: *mut c_void, index: usize) -> T {

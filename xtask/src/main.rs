@@ -314,6 +314,8 @@ fn test_setup(target: &str) -> Result {
 /// must close the app itself and replace its folder while files were in use.
 fn close_running_for_update(setup: &Path, h: &Path, app: &Path) -> Result {
     let profile = tempfile::tempdir()?;
+    // A request file left by a setup that was killed must not close Bareed.
+    fs::write(h.join("Local/Programs/Bareed/.bareed-quit"), b"")?;
     let mut running = Command::new(app)
         .arg("--data-dir")
         .arg(profile.path())
@@ -328,15 +330,32 @@ fn close_running_for_update(setup: &Path, h: &Path, app: &Path) -> Result {
         }
         if start.elapsed() > Duration::from_secs(60) {
             let _ = running.kill();
+            let _ = running.wait();
             return Err("Installed Bareed did not open within 60 seconds".into());
         }
         thread::sleep(Duration::from_millis(200));
+    }
+    thread::sleep(Duration::from_secs(3));
+    if let Some(s) = running.try_wait()? {
+        return Err(format!("A leftover setup request closed Bareed ({s})").into());
     }
     let mut c = Command::new(setup);
     c.args(["--quiet", "--close"])
         .env("LOCALAPPDATA", h.join("Local"))
         .env("APPDATA", h.join("Roaming"));
-    let updated = status(c);
+    let mut update = c.spawn()?;
+    let start = Instant::now();
+    let updated: Result = loop {
+        if let Some(s) = update.try_wait()? {
+            break if s.success() { Ok(()) } else { Err(format!("setup --quiet --close failed with {s}").into()) };
+        }
+        if start.elapsed() > Duration::from_secs(180) {
+            let _ = update.kill();
+            let _ = update.wait();
+            break Err("setup --quiet --close did not finish within 3 minutes".into());
+        }
+        thread::sleep(Duration::from_millis(200));
+    };
     let start = Instant::now();
     let exited = loop {
         if running.try_wait()?.is_some() {
@@ -344,6 +363,7 @@ fn close_running_for_update(setup: &Path, h: &Path, app: &Path) -> Result {
         }
         if start.elapsed() > Duration::from_secs(30) {
             let _ = running.kill();
+            let _ = running.wait();
             break false;
         }
         thread::sleep(Duration::from_millis(200));

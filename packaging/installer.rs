@@ -25,7 +25,11 @@ fn start() -> Result<()> {
     if mode == "--quiet" {
         // `--quiet --close` closes a running Bareed instead of refusing.
         let close = env::args_os().nth(2).is_some_and(|a| a == "--close");
-        return install::run(&dir, PAYLOAD, &cancel, close, |_, _| {}).map(|_| ());
+        let notice = install::run(&dir, PAYLOAD, &cancel, close, |_, _| {})?;
+        if let Some(notice) = notice {
+            eprintln!("Bareed installed. {notice}");
+        }
+        return Ok(());
     }
     slint::BackendSelector::new()
         .backend_name("winit".into())
@@ -104,6 +108,7 @@ fn start() -> Result<()> {
         }
         ui.set_busy(true);
         ui.set_failed(false);
+        ui.set_noted(false);
         let dir=dir.clone();
         let weak=weak.clone();
         let cancel=cancel.clone();
@@ -123,6 +128,8 @@ fn start() -> Result<()> {
                 match result{
                     Ok(notice)=>{
                         ui.set_finished(true);
+                        ui.set_confirm(false);
+                        ui.set_noted(notice.is_some());
                         let mut text="Installed for this user. Your existing mail and settings were left untouched.".to_string();
                         if let Some(notice)=notice{
                             text=format!("{text} {notice} Open Bareed from its folder: {}",paths::executable(&dir).display());
@@ -149,9 +156,9 @@ fn start() -> Result<()> {
 }
 /// Plain next steps for the errors a user can fix themselves.
 fn advice(error: &str) -> &'static str {
-    if error.contains("os error 5") {
+    if error.contains("(os error 5)") {
         " Windows refused access to that folder. It may belong to another account, if setup was once run as administrator, or Controlled Folder Access may be blocking setup. Allow BareedSetup in Windows Security, or give the folder back to your account, then try again."
-    } else if error.contains("os error 32") || error.contains("os error 33") {
+    } else if error.contains("(os error 32)") || error.contains("(os error 33)") {
         " A file in that folder is still in use. Close Bareed, wait a moment and try again."
     } else {
         ""

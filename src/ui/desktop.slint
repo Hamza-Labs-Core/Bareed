@@ -180,6 +180,8 @@ export component Desktop inherits Window {
     callback search-filter(string);
     forward-focus: shortcuts;
     changed form => { if (root.form == "") { shortcuts.focus(); } }
+    // A confirmation is for the version it named.
+    changed available => { root.update-confirm = false; }
     property <[string]> pages: ["Mail","Calendar","People","Tasks","Rules","Accounts"];
     property <[image]> folder-icons: [@image-url("icons/inbox.svg"), @image-url("icons/starred.svg"), @image-url("icons/sent.svg"), @image-url("icons/drafts.svg"), @image-url("icons/archive.svg"), @image-url("icons/trash.svg")];
     property <[image]> icons: [@image-url("icons/mail.svg"),@image-url("icons/calendar.svg"),@image-url("icons/people.svg"),@image-url("icons/tasks.svg"),@image-url("icons/rules.svg"),@image-url("icons/accounts.svg")];
