@@ -32,18 +32,50 @@ fn encode(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     )?;
     Ok(out.0)
 }
-pub(super) fn png() -> Result<Vec<u8>> {
-    let (data, format) = read()?;
-    #[cfg(windows)]
-    if format == ImageFormat::Bmp {
-        return dib(&data);
-    }
-    let img = read_image(&data, format)?.into_rgba8();
+fn normalize(data: &[u8]) -> Result<Vec<u8>> {
+    let img = read_image(data, ImageFormat::Png)?.into_rgba8();
     encode(img.width(), img.height(), img.as_raw())
 }
 
+#[cfg(not(windows))]
+pub(super) fn png() -> Result<Vec<u8>> {
+    normalize(&read()?)
+}
+
+#[cfg(any(windows, test))]
+const DIB_CAP: usize = super::PIXELS as usize * 4 + 124 + 4096;
+
+fn valid_size(len: usize, cap: usize) -> bool {
+    (1..=cap).contains(&len)
+}
+
+#[cfg(any(windows, test))]
+fn first_supported(
+    png: u32,
+    mut read: impl FnMut(u32, usize) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    for id in [png, 17, 8] {
+        // registered PNG, CF_DIBV5, CF_DIB
+        if id == 0 {
+            continue;
+        }
+        let Some(bytes) = read(id, if id == png { BYTES } else { DIB_CAP }) else {
+            continue;
+        };
+        let result = if id == png {
+            normalize(&bytes)
+        } else {
+            dib(&bytes)
+        };
+        if result.is_ok() {
+            return result;
+        }
+    }
+    Err("Copy a PNG or bitmap within the picture limits first.".into())
+}
+
 #[cfg(windows)]
-fn read() -> Result<(Vec<u8>, ImageFormat)> {
+pub(super) fn png() -> Result<Vec<u8>> {
     use windows_sys::Win32::System::{DataExchange::*, Memory::*};
     struct Open;
     impl Drop for Open {
@@ -54,47 +86,31 @@ fn read() -> Result<(Vec<u8>, ImageFormat)> {
         }
     }
     // Clipboard handles remain owned by Windows. Copy only while locked and open.
-    unsafe {
+    let png = unsafe { RegisterClipboardFormatA(c"PNG".as_ptr().cast()) };
+    first_supported(png, |id, cap| unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Err(io::Error::last_os_error().into());
+            return None;
         }
         let _open = Open;
-        let png = RegisterClipboardFormatA(c"PNG".as_ptr().cast());
-        for id in [png, 17, 8] {
-            // CF_DIBV5, CF_DIB
-            if id == 0 || IsClipboardFormatAvailable(id) == 0 {
-                continue;
-            }
-            let handle = GetClipboardData(id);
-            if handle.is_null() {
-                continue;
-            }
-            let len = GlobalSize(handle);
-            let cap = if id == png {
-                BYTES
-            } else {
-                super::PIXELS as usize * 4 + 124
-            };
-            if len == 0 || len > cap {
-                continue;
-            }
-            let ptr = GlobalLock(handle);
-            if ptr.is_null() {
-                continue;
-            }
-            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec();
-            GlobalUnlock(handle);
-            return Ok((
-                bytes,
-                if id == png {
-                    ImageFormat::Png
-                } else {
-                    ImageFormat::Bmp
-                },
-            ));
+        if IsClipboardFormatAvailable(id) == 0 {
+            return None;
         }
-    }
-    Err("Copy a PNG or bitmap within the picture limits first.".into())
+        let handle = GetClipboardData(id);
+        if handle.is_null() {
+            return None;
+        }
+        let len = GlobalSize(handle);
+        if !valid_size(len, cap) {
+            return None;
+        }
+        let ptr = GlobalLock(handle);
+        if ptr.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec();
+        GlobalUnlock(handle);
+        Some(bytes)
+    })
 }
 
 // Accept standard uncompressed BGR/BGRA DIBs only. Validate the stride and
@@ -141,51 +157,68 @@ fn dib(data: &[u8]) -> Result<Vec<u8>> {
     encode(w, h, &rgba)
 }
 
+#[cfg(any(unix, test))]
+fn receive(rx: std::sync::mpsc::Receiver<Option<Vec<u8>>>) -> Result<Vec<u8>> {
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .map_err(|_| "Could not read the clipboard. Try copying the picture again.")?
+        .ok_or_else(|| "Copy a PNG up to 8 MB first.".into())
+}
+
 #[cfg(target_os = "macos")]
-fn read() -> Result<(Vec<u8>, ImageFormat)> {
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeTIFF};
+fn read() -> Result<Vec<u8>> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
+    use objc2_foundation::NSArray;
     let (tx, rx) = std::sync::mpsc::channel();
     slint::invoke_from_event_loop(move || {
         let board = NSPasteboard::generalPasteboard();
-        let types = unsafe {
-            [
-                (NSPasteboardTypePNG, ImageFormat::Png),
-                (NSPasteboardTypeTIFF, ImageFormat::Tiff),
-            ]
-        };
-        let bytes = types.into_iter().find_map(|(ty, format)| {
-            let data = board.dataForType(ty)?;
-            (data.length() <= BYTES).then(|| (data.to_vec(), format))
+        let types = NSArray::from_slice(&[unsafe { NSPasteboardTypePNG }]);
+        let bytes = board.availableTypeFromArray(&types).and_then(|ty| {
+            let data = board.dataForType(&ty)?;
+            valid_size(data.length(), BYTES).then(|| data.to_vec())
         });
         let _ = tx.send(bytes);
     })?;
-    rx.recv_timeout(std::time::Duration::from_secs(5))?
-        .ok_or_else(|| "Copy a PNG or TIFF up to 8 MB first.".into())
+    receive(rx)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn require_loop(available: bool) -> Result<()> {
+    if !available {
+        return Err("Clipboard unavailable. Insert a picture from a file instead.".into());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn read() -> Result<(Vec<u8>, ImageFormat)> {
+fn read() -> Result<Vec<u8>> {
+    require_loop(crate::unix::GTK_RUNNING.load(std::sync::atomic::Ordering::Acquire))?;
     let (tx, rx) = std::sync::mpsc::channel();
     gtk::glib::idle_add_once(move || {
+        if !gtk::is_initialized() {
+            return;
+        }
         let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
         clipboard.request_contents(&gtk::gdk::Atom::intern("image/png"), move |_, data| {
-            let _ = tx.send(
-                (1..=BYTES as i32)
-                    .contains(&data.length())
-                    .then(|| data.data()),
-            );
+            let _ = tx.send(valid_size(data.length() as usize, BYTES).then(|| data.data()));
         });
     });
-    Ok((
-        rx.recv_timeout(std::time::Duration::from_secs(5))?
-            .ok_or("Copy a PNG up to 8 MB first.")?,
-        ImageFormat::Png,
-    ))
+    receive(rx)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipboard_availability_and_png_bounds() {
+        assert!(require_loop(false).is_err());
+        assert!(require_loop(true).is_ok());
+        assert!(!valid_size(0, BYTES));
+        assert!(valid_size(BYTES, BYTES));
+        assert!(!valid_size(BYTES + 1, BYTES));
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        assert!(receive(rx).unwrap_err().to_string().contains("clipboard"));
+    }
     #[test]
     fn clipboard_limits_before_conversion_and_during_encoding() {
         let mut raw = [0u8; 44];
@@ -202,6 +235,20 @@ mod tests {
                 .as_raw(),
             &[3, 2, 1, 255]
         );
+        let mut tried = vec![];
+        let fallback = first_supported(100, |id, cap| {
+            tried.push(id);
+            match id {
+                17 => {
+                    assert_eq!(cap, 48_000_000 + 124 + 4096);
+                    Some(vec![0; 124])
+                }
+                8 => Some(raw.to_vec()),
+                _ => None,
+            }
+        });
+        assert_eq!(tried, [100, 17, 8]);
+        assert_eq!(fallback.unwrap(), dib(&raw).unwrap());
         raw[4..8].copy_from_slice(&8193u32.to_le_bytes());
         assert!(dib(&raw).is_err());
         assert!(encode(4000, 3001, &[]).is_err());

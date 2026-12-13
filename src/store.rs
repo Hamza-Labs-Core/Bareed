@@ -1892,29 +1892,32 @@ impl Store {
         if sender.is_empty() || sender.len() > 320 || sender.chars().any(char::is_control) {
             return Ok(false);
         }
-        let tx = self.db.transaction();
-        if tx
-            .get_for_update(key(&["account", account]), true)?
-            .is_none()
-        {
-            return Ok(false);
-        }
         let k = key(&["pictures", account]);
-        let mut list: std::collections::BTreeSet<String> = match tx.get_for_update(&k, true)? {
-            Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
-            None => Default::default(),
+        let unpack = |raw: Option<Vec<u8>>| -> Result<std::collections::BTreeSet<String>> {
+            match raw {
+                Some(raw) => Ok(serde_json::from_value(self.unpack(&raw)?)?),
+                None => Ok(Default::default()),
+            }
         };
-        if let Some(allow) = change {
+        let Some(allow) = change else {
+            return Ok(unpack(self.db.get(&k)?)?.contains(&sender));
+        };
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Err("This mailbox is no longer available.".into());
+            }
+            let mut list = unpack(tx.get_for_update(&k, true)?)?;
             if allow {
                 if list.len() >= 1024 { return Ok(list.contains(&sender)); }
                 list.insert(sender.clone());
             } else {
                 list.remove(&sender);
             }
-            tx.put(k, self.pack(&json!(list)))?;
+            tx.put(&k, self.pack(&json!(list)))?;
             self.commit(tx)?;
-        }
-        Ok(list.contains(&sender))
+            Ok(allow)
+        })
     }
     /// An account's signature, kept encrypted like its other settings.
     pub fn signature(&self, account: &str) -> Result<crate::signature::Signature> {
@@ -2500,7 +2503,12 @@ mod outlook_html_tests {
         let list:Vec<_>=(0..1024).map(|i|format!("{i}@test")).collect();
         s.db.put(key(&["pictures","a"]),s.pack(&json!(list))).unwrap();
         assert!(!s.pictures_allowed("a","new@test",true).unwrap());
+        let held = s.db.transaction();
+        held.get_for_update(key(&["account","a"]), true).unwrap();
+        held.get_for_update(key(&["pictures","a"]), true).unwrap();
         assert!(s.pictures_allowed("a"," 1@TEST ",false).unwrap());
+        drop(held);
+        assert!(s.picture_permission("missing","1@test",Some(true)).is_err());
         assert!(!s.picture_permission("a"," 1@TEST ",Some(false)).unwrap());
         assert!(s.pictures_allowed("a","new@test",true).unwrap());
     }

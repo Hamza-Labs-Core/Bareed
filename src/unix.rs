@@ -86,6 +86,9 @@ fn build_tray(weak: slint::Weak<Desktop>) -> Result<TrayIcon> {
         .build()?)
 }
 
+#[cfg(target_os = "linux")]
+pub static GTK_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn install(ui: &Desktop) -> Timer {
     let weak = ui.as_weak();
     #[cfg(target_os = "linux")]
@@ -93,9 +96,10 @@ pub fn install(ui: &Desktop) -> Timer {
         let handle = weak.clone();
         std::thread::spawn(move || {
             if gtk::init().is_ok() {
-                if let Ok(_tray) = build_tray(handle) {
-                    gtk::main();
-                }
+                let _tray = build_tray(handle).ok();
+                GTK_RUNNING.store(true, std::sync::atomic::Ordering::Release);
+                gtk::main();
+                GTK_RUNNING.store(false, std::sync::atomic::Ordering::Release);
             }
         });
     }

@@ -28,7 +28,7 @@ pub enum Query {
         id: String,
         index: usize,
         part: usize,
-        consent: Option<(String, String, crate::pictures::Consent)>,
+        consent: Option<(String, String)>,
         /// The conversation to list with the message; empty for none.
         thread: String,
     },
@@ -47,6 +47,7 @@ pub struct Reader {
     epoch: Arc<AtomicU64>,
     latest: Arc<Mutex<Option<(u64, Query)>>>,
     wake: SyncSender<()>,
+    pictures: crate::pictures::Worker,
 }
 impl Reader {
     pub fn new(store: Arc<Store>, ui: slint::Weak<Desktop>) -> Self {
@@ -58,6 +59,7 @@ impl Reader {
         let current = epoch.clone();
         let requests = latest.clone();
         let pictures = crate::pictures::Worker::new(store.clone(), ui.clone(), epoch.clone());
+        let dispatcher = pictures.clone();
         std::thread::spawn(move || {
             while rx.recv().is_ok() {
                 let job = requests.lock().unwrap().take();
@@ -95,15 +97,20 @@ impl Reader {
                             Err(error) => ui.set_status(error.into()),
                         });
                     });
-                    if let Some(job) = job { pictures.request(job); }
+                    if let Some(job) = job { dispatcher.request(job); }
                 }
             }
         });
         Self {
             epoch,
             latest,
+            pictures,
             wake,
         }
+    }
+    pub fn picture_permission(&self, account: String, sender: String, allow: bool) -> Result<()> {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.pictures.permission(account, sender, allow)
     }
     pub fn request(&self, q: Query) {
         let token = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
@@ -161,10 +168,10 @@ fn read(store: &Store, q: Query, generation: u64, job: &mut Option<crate::pictur
                             if html.contains("<img ") {
                                 let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
                                     .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
-                                let permission = consent.filter(|(message, from, _)| message == &id && from == &sender);
+                                let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
                                 *job = Some(crate::pictures::Request {
                                     account, id, sender, html, generation, files: files.unwrap_or_default(),
-                                    consent: permission.map(|p|p.2),
+                                    once: permission,
                                 });
                             }
                         }

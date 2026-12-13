@@ -70,6 +70,16 @@ impl Editor {
                 }
             }
         }
+        // Deleting a duplicate '[' can likewise consume the marker's first byte.
+        if text.len() < old.len() {
+            if let Some(pic) = self.spans.iter().find(|s| s.style == "Picture" && s.start <= left && left < s.end) {
+                if let Some(shifted) = pic.start.checked_sub(old.len() - text.len()) {
+                    if text.get(shifted..) == Some(&old[pic.start..]) {
+                        left = shifted;
+                    }
+                }
+            }
+        }
         let mut tail = old[left..]
             .bytes()
             .rev()
@@ -528,6 +538,9 @@ mod tests {
             assert!(e.format("Link", 0, 2, bad).is_err());
         }
         e.picture(4, "pic");
+        e.edited("abcd[[Picture]");
+        e.edited("abcd[Picture]");
+        assert!(e.html().unwrap().contains("cid:pic@bareed"));
         e.edited("abcd[[Picture]");
         assert!(e.html().unwrap().contains("cid:pic@bareed"));
         let mut d = json!({"attachments":[{"fileId":"pic"}],"quoted":false,"quoteHtml":"gone"});

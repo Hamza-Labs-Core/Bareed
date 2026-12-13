@@ -867,10 +867,10 @@ fn start() -> Result<()> {
                 w.attaching += 1;
                 let weak = ui.as_weak();
                 std::thread::spawn(move || {
-                    let result = match dialog {
+                    let result = pictures::guard_insert(|| match dialog {
                         None => pictures::insert(None).map(Some),
                         Some(dialog) => attachments::block_on(dialog).map(|file| pictures::insert(Some(file.path().to_owned()))).transpose(),
-                    }.map_err(|e| e.to_string());
+                    });
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         let mut inserted = false;
                         with_state(|w| {

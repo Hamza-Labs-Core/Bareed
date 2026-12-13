@@ -118,7 +118,7 @@ pub struct Workspace {
     pub selected: Value,
     selected_id: String,
     text_part: usize,
-    consent: Option<(String, String, crate::pictures::Consent)>,
+    consent: Option<(String, String)>,
     pub fields: Vec<Field>,
     editing: String,
     draft_base: Value,
@@ -903,6 +903,7 @@ impl Workspace {
         ui.set_form_files(model(vec![]));
     }
     pub fn close_form(&mut self, ui: &Desktop) {
+        self.editor = Default::default();
         self.form_version += 1;
         ui.set_preview_blocks(model(vec![]));
         ui.set_has_quote(false);
@@ -947,12 +948,11 @@ impl Workspace {
             "Download pictures" | "Always allow pictures" | "Block pictures" if self.section == "Mail" => {
                 if let Some(i) = self.picked_row() {
                     let sender = val(&v, "/from/emailAddress/address").trim().to_lowercase();
-                    use crate::pictures::Consent;
-                    self.consent = Some((id, sender, match action {
-                        "Always allow pictures"=>Consent::Always,
-                        "Block pictures"=>Consent::Revoke,
-                        _=>Consent::Once,
-                    }));
+                    if action == "Download pictures" {
+                        self.consent = Some((id, sender));
+                    } else {
+                        self.reader.picture_permission(self.current().id.clone(), sender, action == "Always allow pictures")?;
+                    }
                     self.open_row(i, ui)?;
                     self.consent = None;
                 }

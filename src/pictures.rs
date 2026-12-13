@@ -63,11 +63,7 @@ fn simple_webp(bytes: &[u8]) -> Result<()> {
                 u16::from_le_bytes(frame[8..10].try_into()?) as u32 & 0x3fff,
             )
         }
-        b"VP8L" if frame.len() >= 5 && frame[0] == 47 => {
-            let bits = u32::from_le_bytes(frame[1..5].try_into()?);
-            dimensions((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
-        }
-        _ => Err("Use a simple, non-extended WebP or PNG picture.".into()),
+        _ => Err("Use a simple lossy WebP or PNG picture.".into()),
     }
 }
 
@@ -117,6 +113,12 @@ fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
         Pixels::clone_from_slice(img.as_raw(), img.width(), img.height()),
         format,
     ))
+}
+
+pub fn guard_insert<T>(work: impl FnOnce() -> Result<T>) -> std::result::Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .map_err(|_| "Could not insert picture.".to_owned())?
+        .map_err(|e| e.to_string())
 }
 
 pub fn insert(path: Option<std::path::PathBuf>) -> Result<Arc<crate::attachments::Picked>> {
@@ -172,6 +174,26 @@ impl Resolver for PublicOnly {
         Ok(addresses)
     }
 }
+pub fn https(src: &str) -> bool {
+    src.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+pub fn data_image(src: &str) -> Option<(ImageFormat, &str)> {
+    let (header, data) = src.split_once(',')?;
+    if header.len() > 24 || data.is_empty() || data.len() > BYTES.div_ceil(3) * 4 {
+        return None;
+    }
+    let format = match header.to_ascii_lowercase().as_str() {
+        "data:image/png;base64" => ImageFormat::Png,
+        "data:image/jpeg;base64" => ImageFormat::Jpeg,
+        "data:image/gif;base64" => ImageFormat::Gif,
+        "data:image/webp;base64" => ImageFormat::WebP,
+        _ => return None,
+    };
+    Some((format, data))
+}
+
 fn remote(src: &str) -> Option<Vec<u8>> {
     let url = url::Url::parse(src).ok()?;
     if url.scheme() != "https"
@@ -236,15 +258,17 @@ impl Cache {
     ) -> Option<Pixels> {
         use sha2::{Digest, Sha256};
         let embedded = src.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cid:"));
-        let (key, data) = if embedded {
+        let (key, data, expected) = if embedded {
             let data = cid(files, src)?;
-            (format!("{:x}", Sha256::digest(data)), Some(data))
-        } else if allowed
-            && src
-                .get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-        {
-            (format!("{scope}:{src}"), None)
+            (format!("{:x}", Sha256::digest(data)), Some(data), None)
+        } else if let Some((format, data)) = data_image(src) {
+            (
+                format!("data:{format:?}:{:x}", Sha256::digest(data)),
+                Some(data),
+                Some(format),
+            )
+        } else if allowed && https(src) {
+            (format!("{scope}:{src}"), None, None)
         } else {
             return None;
         };
@@ -257,6 +281,11 @@ impl Cache {
                 .ok()?,
             None => download()?,
         };
+        if let Some(format) = expected {
+            if image::guess_format(&bytes).ok()? != format {
+                return None;
+            }
+        }
         let (pixels, _) = decode(&bytes).ok()?;
         if self.0.len() >= COUNT {
             self.0.pop_front();
@@ -276,6 +305,13 @@ pub struct Block {
     label: String,
 }
 impl Block {
+    fn resolve(&mut self, load: impl FnOnce(&str) -> Option<Pixels>) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&self.src))) {
+            Ok(pixels) => self.pixels = pixels,
+            Err(_) => self.failed = true,
+        }
+    }
+
     pub fn display(self) -> crate::BodyBlock {
         let text = self
             .is_markdown
@@ -481,6 +517,9 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
 
 /// Compose previews share the bounded decoder, but can never access the network.
 pub fn preview(html: &str, files: &Value) -> Vec<Block> {
+    if html.trim().is_empty() {
+        return vec![];
+    }
     let mut blocks = split_blocks(html, true)
         .or_else(|| layout(html))
         .unwrap_or_else(|| {
@@ -503,17 +542,11 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
     blocks
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Consent {
-    Once,
-    Always,
-    Revoke,
-}
 pub struct Request {
     pub account: String,
     pub id: String,
     pub sender: String,
-    pub consent: Option<Consent>,
+    pub once: bool,
     pub html: String,
     pub files: Value,
     pub generation: u64,
@@ -557,7 +590,9 @@ fn network<T: Send + 'static>(
     }
     None
 }
+#[derive(Clone)]
 pub struct Worker {
+    changes: mpsc::Sender<(String, String, bool)>,
     pending: Arc<Mutex<Option<Request>>>,
     wake: mpsc::SyncSender<()>,
 }
@@ -574,123 +609,160 @@ impl Worker {
     ) -> Self {
         let pending = Arc::new(Mutex::new(None::<Request>));
         let next = pending.clone();
+        let (changes, permissions) = mpsc::channel::<(String, String, bool)>();
         let (wake, rx) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut cache = Cache::default();
             // Remember a message grant for this session only. Bind it to the
             // sender and mailbox as well as the local message identifier.
             let mut grants = VecDeque::new();
+            // A failed revoke must not reload the old grant from disk for this session.
+            let mut denied = std::collections::HashSet::new();
             while rx.recv().is_ok() {
                 let job = next.lock().unwrap().take();
-                let Some(mut job) = job else { continue };
-                let generation = job.generation;
-                let stale = || epoch.load(Ordering::Acquire) != generation;
-                if stale() {
-                    continue;
-                }
-                let Some(mut blocks) = layout(&job.html) else {
-                    continue;
-                };
-                let scope = (job.account.clone(), job.id.clone(), job.sender.clone());
-                if job.consent == Some(Consent::Revoke) {
-                    grants.retain(|(a, _, s)| a != &job.account || s != &job.sender);
-                }
-                if job.consent == Some(Consent::Once) && !grants.contains(&scope) {
-                    if grants.len() >= 128 {
-                        grants.pop_front();
+                // Take the replaceable job first. All changes queued before it
+                // must be committed even if navigation has already cancelled it.
+                for (account, sender, allow) in permissions.try_iter() {
+                    if !allow {
+                        grants.retain(|(a, _, s)| a != &account || s != &sender);
                     }
-                    grants.push_back(scope.clone());
-                }
-                let trusted = match job.consent {
-                    Some(Consent::Revoke) => {
-                        store.picture_permission(&job.account, &job.sender, Some(false))
-                    }
-                    other => store.pictures_allowed(
-                        &job.account,
-                        &job.sender,
-                        other == Some(Consent::Always),
-                    ),
-                }
-                .unwrap_or(false);
-                let allowed = trusted || grants.contains(&scope);
-                let blocked = !allowed
-                    && blocks
-                        .iter()
-                        .any(|b| b.src.to_ascii_lowercase().starts_with("http"));
-                // Old Outlook attachment caches may predate Content-ID.
-                if blocks.iter().any(|b| {
-                    b.src
-                        .get(..4)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("cid:"))
-                        && cid(&job.files, &b.src).is_none()
-                }) && !stale()
-                {
-                    let (store, account, id) = (store.clone(), job.account.clone(), job.id.clone());
-                    let selection = epoch.clone();
-                    if let Some(Value::Array(mut files)) = network(stale, move || {
-                        crate::jobs::inline_pictures(
-                            &store,
-                            &account,
-                            &id,
-                            (&selection, generation),
-                        )
-                        .ok()
-                    }) {
-                        if let Some(existing) = job.files.as_array_mut() {
-                            existing.append(&mut files);
-                        } else {
-                            job.files = Value::Array(files);
+                    let result = store.picture_permission(&account, &sender, Some(allow));
+                    let key = (account, sender);
+                    let error = match result {
+                        Ok(saved) if saved == allow => {
+                            denied.remove(&key);
+                            continue;
                         }
+                        Ok(_) => "Check the sender address or the 1024-sender limit.".to_owned(),
+                        Err(e) => e.to_string(),
+                    };
+                    if !allow {
+                        denied.insert(key);
                     }
+                    let _ = ui.upgrade_in_event_loop(move |ui| {
+                        ui.set_status(format!("Could not save picture permission. {error}").into());
+                    });
                 }
-                let start = std::time::Instant::now();
-                for block in &mut blocks {
-                    if stale() || start.elapsed() > Duration::from_secs(15) {
-                        break;
-                    }
-                    if !block.src.is_empty() {
-                        block.pixels =
-                            cache.load_with(&job.files, &block.src, allowed, &job.account, || {
-                                let src = block.src.clone();
-                                network(stale, move || download(&src))
-                            });
-                    }
-                }
-                if stale() {
-                    continue;
-                }
-                for b in &mut blocks {
-                    b.failed = allowed
-                        && b.pixels.is_none()
-                        && b.src.to_ascii_lowercase().starts_with("http");
-                }
-                completed(blocked, blocks.iter().any(|b| b.failed));
-                let current = epoch.clone();
-                let _ = ui.upgrade_in_event_loop(move |ui| {
-                    if current.load(Ordering::Acquire) != generation {
+                let Some(mut job) = job else { continue };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let generation = job.generation;
+                    let stale = || epoch.load(Ordering::Acquire) != generation;
+                    if stale() {
                         return;
                     }
-                    crate::with_state(|w| {
-                        if w.current().id != job.account
-                            || w.selected_id() != job.id
-                            || w.section != "Mail"
-                        {
+                    let Some(mut blocks) = layout(&job.html) else {
+                        return;
+                    };
+                    let scope = (job.account.clone(), job.id.clone(), job.sender.clone());
+                    if job.once && !grants.contains(&scope) {
+                        if grants.len() >= 128 {
+                            grants.pop_front();
+                        }
+                        grants.push_back(scope.clone());
+                    }
+                    let trusted = !denied.contains(&(job.account.clone(), job.sender.clone()))
+                        && store
+                            .pictures_allowed(&job.account, &job.sender, false)
+                            .unwrap_or_else(|e| {
+                                let error = format!("Could not read picture permission. {e}");
+                                let _ =
+                                    ui.upgrade_in_event_loop(move |ui| ui.set_status(error.into()));
+                                false
+                            });
+                    let allowed = trusted || grants.contains(&scope);
+                    let blocked = !allowed && blocks.iter().any(|b| https(&b.src));
+                    // Old Outlook attachment caches may predate Content-ID.
+                    if blocks.iter().any(|b| {
+                        b.src
+                            .get(..4)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("cid:"))
+                            && cid(&job.files, &b.src).is_none()
+                    }) && !stale()
+                    {
+                        let (store, account, id) =
+                            (store.clone(), job.account.clone(), job.id.clone());
+                        let selection = epoch.clone();
+                        if let Some(Value::Array(mut files)) = network(stale, move || {
+                            crate::jobs::inline_pictures(
+                                &store,
+                                &account,
+                                &id,
+                                (&selection, generation),
+                            )
+                            .ok()
+                        }) {
+                            if let Some(existing) = job.files.as_array_mut() {
+                                existing.append(&mut files);
+                            } else {
+                                job.files = Value::Array(files);
+                            }
+                        }
+                    }
+                    let start = std::time::Instant::now();
+                    for block in &mut blocks {
+                        if stale() || start.elapsed() > Duration::from_secs(15) {
+                            break;
+                        }
+                        if !block.src.is_empty() {
+                            block.resolve(|src| {
+                                cache.load_with(&job.files, src, allowed, &job.account, || {
+                                    let src = src.to_owned();
+                                    network(stale, move || download(&src))
+                                })
+                            });
+                        }
+                    }
+                    if stale() {
+                        return;
+                    }
+                    for b in &mut blocks {
+                        b.failed |= allowed && b.pixels.is_none() && https(&b.src);
+                    }
+                    completed(blocked, blocks.iter().any(|b| b.failed));
+                    let current = epoch.clone();
+                    let _ = ui.upgrade_in_event_loop(move |ui| {
+                        if current.load(Ordering::Acquire) != generation {
                             return;
                         }
-                        ui.set_blocked_pictures(blocked);
-                        ui.set_trusted_pictures(trusted);
-                        ui.set_known_sender(!job.sender.is_empty());
-                        if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
-                            ui.set_body_blocks(crate::workspace::model(
-                                blocks.into_iter().map(Block::display).collect(),
-                            ));
-                            ui.set_text_next(false);
-                        }
+                        crate::with_state(|w| {
+                            if w.current().id != job.account
+                                || w.selected_id() != job.id
+                                || w.section != "Mail"
+                            {
+                                return;
+                            }
+                            ui.set_blocked_pictures(blocked);
+                            ui.set_trusted_pictures(trusted);
+                            ui.set_known_sender(!job.sender.is_empty());
+                            if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
+                                ui.set_body_blocks(crate::workspace::model(
+                                    blocks.into_iter().map(Block::display).collect(),
+                                ));
+                                ui.set_text_next(false);
+                            }
+                        });
                     });
-                });
+                }));
+                if outcome.is_err() {
+                    completed(false, true);
+                    let _ = ui.upgrade_in_event_loop(|ui| {
+                        ui.set_status("Could not display picture.".into())
+                    });
+                }
             }
         });
-        Self { pending, wake }
+        Self {
+            pending,
+            wake,
+            changes,
+        }
+    }
+    pub fn permission(&self, account: String, sender: String, allow: bool) -> Result<()> {
+        self.changes
+            .send((account, sender, allow))
+            .map_err(|_| "Picture worker unavailable.")?;
+        let _ = self.wake.try_send(());
+        Ok(())
     }
     pub fn request(&self, job: Request) {
         *self.pending.lock().unwrap() = Some(job);
@@ -798,6 +870,67 @@ mod tests {
         tx.send(()).unwrap();
     }
     #[test]
+    fn codec_panic_only_fails_one_picture() {
+        let mut blocks = layout(r#"<img src="cid:a"><img src="cid:b">"#).unwrap();
+        blocks[0].resolve(|_| panic!("codec"));
+        blocks[1].resolve(|_| Some(decode(&png()).unwrap().0));
+        assert!(blocks[0].failed && !blocks[0].has_picture());
+        assert!(!blocks[1].failed && blocks[1].has_picture());
+    }
+
+    #[test]
+    fn permission_fifo_survives_replacement_and_worker_panics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let account = store
+            .connect_account(json!({"provider":"outlook","homeId":"test","email":"a@test"}))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let worker = Worker::start(
+            store.clone(),
+            Default::default(),
+            Arc::new(AtomicU64::new(1)),
+            |_| None,
+            move |blocked, failed| {
+                if first.swap(false, Ordering::Relaxed) {
+                    panic!("job panic");
+                }
+                tx.send((blocked, failed)).unwrap();
+            },
+        );
+        let request = |generation| Request {
+            account: account.clone(),
+            id: "m".into(),
+            sender: "a@test".into(),
+            once: false,
+            html: r#"<img src="HTTPS://example.test/test">"#.into(),
+            files: Value::Null,
+            generation,
+        };
+        worker
+            .permission(account.clone(), "a@test".into(), true)
+            .unwrap();
+        worker.request(request(0));
+        worker.request(request(1));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (false, true)
+        );
+        assert!(store.pictures_allowed(&account, "a@test", false).unwrap());
+        worker
+            .permission(account.clone(), "a@test".into(), false)
+            .unwrap();
+        worker.request(request(0));
+        worker.request(request(1));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (true, false)
+        );
+        assert!(!store.pictures_allowed(&account, "a@test", false).unwrap());
+    }
+
+    #[test]
     fn worker_requires_consent_before_http() {
         static CALLS: AtomicU64 = AtomicU64::new(0);
         let tmp = tempfile::tempdir().unwrap();
@@ -813,27 +946,24 @@ mod tests {
             },
             move |blocked, failed| tx.send((blocked, failed)).unwrap(),
         );
-        for (consent, calls) in [
-            (None, 0),
-            (Some(Consent::Once), 1),
-            (Some(Consent::Once), 2),
-            (Some(Consent::Revoke), 2),
-        ] {
+        for (once, calls) in [(false, 0), (true, 1), (true, 2), (false, 2)] {
+            if !once && calls == 2 {
+                worker
+                    .permission("a".into(), "a@test".into(), false)
+                    .unwrap();
+            }
             worker.request(Request {
                 account: "a".into(),
                 id: "m".into(),
                 sender: "a@test".into(),
-                consent,
+                once,
                 html: "<img src=\"https://example.test/beacon\">".into(),
                 files: Value::Null,
                 generation: 0,
             });
             assert_eq!(
                 rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                (
-                    consent != Some(Consent::Once),
-                    consent == Some(Consent::Once)
-                )
+                (!once, once)
             );
             assert_eq!(CALLS.load(Ordering::Relaxed), calls);
         }
@@ -891,6 +1021,79 @@ mod tests {
         assert!(plain[0].text.starts_with("[click]"));
     }
     #[test]
+    fn lossless_webp_rejected_before_decoder() {
+        // 1x1 VP8L, no transforms, color cache enabled with 11 bits.
+        let bytes = b"RIFF\x12\0\0\0WEBPVP8L\x06\0\0\0\x2f\0\0\0\0\x2e";
+        assert!(simple_webp(bytes).is_err());
+        assert!(read_image(bytes, ImageFormat::WebP)
+            .unwrap_err()
+            .to_string()
+            .contains("lossy"));
+    }
+
+    #[test]
+    fn empty_preview_and_https_only() {
+        for html in ["", "  \n\t"] {
+            assert!(preview(html, &Value::Null).is_empty());
+        }
+        assert!(https("HTTPS://example.test"));
+        for src in ["http://example.test", "httpx", "https:", "cid:x"] {
+            assert!(!https(src));
+        }
+    }
+
+    #[test]
+    fn reader_data_images_are_local_bounded_and_type_checked() {
+        use base64::engine::general_purpose::STANDARD;
+        let mut cache = Cache::default();
+        let mut bytes = png();
+        bytes.resize(5000, 0);
+        let encoded = STANDARD.encode(bytes);
+        let src = format!("data:image/png;base64,{encoded}");
+        let html = format!(r#"<img src="{src}">"#);
+        let clean = crate::provider::mime::picture_html(&html);
+        assert_eq!(layout(&clean).unwrap()[0].src, src);
+        assert!(!crate::provider::mime::outgoing(&html).contains("data:"));
+        assert!(!crate::provider::mime::safe_html(&html).contains("data:"));
+        let mut local =
+            |src: &str| cache.load_with(&Value::Null, src, false, "", || panic!("network"));
+        assert!(local(&src).is_some());
+        assert!(local("data:image/webp;base64,UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoBAAEAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA=").is_some());
+        let mut jpeg = Cursor::new(vec![]);
+        image::write_buffer_with_format(
+            &mut jpeg,
+            &[1, 2, 3],
+            1,
+            1,
+            image::ExtendedColorType::Rgb8,
+            ImageFormat::Jpeg,
+        )
+        .unwrap();
+        assert!(local(&format!(
+            "DATA:IMAGE/JPEG;BASE64,{}",
+            STANDARD.encode(jpeg.into_inner())
+        ))
+        .is_some());
+        for mime in ["svg+xml", "bmp", "jpeg", "gif", "webp"] {
+            assert!(local(&format!("data:image/{mime};base64,{encoded}")).is_none());
+        }
+        assert!(local("data:image/png;base64,%%%").is_none());
+        assert!(
+            local("data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+                .is_some()
+        );
+        assert!(local(&format!(
+            "data:image/png;base64,{}",
+            "A".repeat(BYTES.div_ceil(3) * 4 + 1)
+        ))
+        .is_none());
+        assert!(local(&format!(
+            "data:image/gif;base64,{}",
+            STANDARD.encode(b"GIF89a\xff\xff\xff\xff")
+        ))
+        .is_none());
+    }
+    #[test]
     fn tiny_canvas_cannot_hide_a_large_webp_frame() {
         let bytes = b"RIFF\x28\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0VP8 \x0a\0\0\0\x10\0\0\x9d\x01\x2a\xff\x3f\xff\x3f";
         assert_eq!(bytes.len(), 48);
@@ -911,7 +1114,12 @@ mod tests {
             )
             .unwrap();
             let mut bytes = out.into_inner();
-            assert!(decode(&bytes).is_ok());
+            if format == ImageFormat::WebP {
+                assert_eq!(&bytes[12..16], b"VP8L");
+                assert!(simple_webp(&bytes).is_err());
+            } else {
+                assert!(decode(&bytes).is_ok());
+            }
             match format {
                 ImageFormat::Png => {
                     bytes[16..24].copy_from_slice(&[0, 0, 32, 0, 0, 0, 32, 0]);

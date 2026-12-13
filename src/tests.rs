@@ -3004,7 +3004,16 @@ fn toolbar_callbacks_format_saved_selection_and_navigation_resets_pictures() {
     assert!(w.editor.format("Bold", 0, 0, "").is_err());
     ui.set_preview_blocks(workspace::model(vec![BodyBlock::default()]));
     ui.set_has_quote(true);
+    w.attaching = 1;
+    let result = pictures::guard_insert(|| panic!("codec"));
+    assert_eq!(result.as_ref().err().unwrap(), "Could not insert picture.");
+    w.add_picture(w.form_version, 0, result, &ui);
+    assert_eq!(w.attaching, 0);
     w.close_form(&ui);
+    let mut closed = json!({});
+    w.editor.save(&mut closed);
+    assert_eq!(closed["editorText"], "");
+    assert_eq!(closed["formats"], json!([]));
     assert!(!ui.get_has_quote());
     assert_eq!(ui.get_preview_blocks().row_count(),0);
     ui.set_body_blocks(workspace::model(vec![BodyBlock::default()]));
@@ -3037,6 +3046,11 @@ fn graph_inline_only_forward_preview_cache_remove_quote_and_retry() {
     m["remote"] = json!("msg");
     m["hasAttachments"] = json!(false);
     m["pictureHtml"] = json!("<b>Look</b><img src=\"cid:hero\">");
+    let mut legacy = m.clone();
+    legacy["attachments"] = json!([
+        {"fileId":"doc","name":"doc.txt","contentType":"text/plain","contentBytes":"YQ=="},
+        {"fileId":"legacy","name":"pic.gif","contentType":"image/gif","contentBytes":"R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="}
+    ]);
     s.ingest(&a, "orig", m, &[]).unwrap();
     let mut d = json!({"editorText":"Here","quoted":true,"quoteSource":"orig","forwardSource":"orig","attachmentPlan":[]});
     let blocks = compose::preview(&s, &a, d.clone(), vec![]).unwrap();
@@ -3045,6 +3059,16 @@ fn graph_inline_only_forward_preview_cache_remove_quote_and_retry() {
     let mut stored = s.record(&a, "drafts", &val(&saved, "/id")).unwrap();
     assert_eq!(stored["attachments"][0]["contentId"], "hero");
     assert_eq!(log.lock().unwrap().len(), 2);
+    s.ingest(&a, "legacy", legacy, &[]).unwrap();
+    let forward = json!({"editorText":"Hi","quoted":true,"forwardSource":"legacy",
+        "attachmentPlan":[{"keep":"doc"},{"keep":"legacy"}]});
+    let saved_legacy = jobs::execute(&s, &a, json!({"op":"draft","body":forward})).unwrap();
+    let recovered = s.record(&a,"drafts",&val(&saved_legacy,"/id")).unwrap();
+    let files = recovered["attachments"].as_array().unwrap();
+    assert_eq!(files.len(),2);
+    assert_eq!(files[0]["fileId"],"doc");
+    assert_eq!(files[1]["fileId"],"legacy");
+    assert_eq!(pictures::inline_id(&files[1]),Some("hero"));
     d["quoted"] = json!(false);
     let clean = jobs::execute(&s, &a, json!({"op":"draft","body":d})).unwrap();
     assert_eq!(

@@ -683,19 +683,43 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
             {
                 return Err(NOT_DOWNLOADED.into());
             }
-            if forward
-                && quoted
-                && !original["attachments"].is_array()
-                && !crate::pictures::references(original["pictureHtml"].as_str().unwrap_or(""))
-                    .is_empty()
-            {
-                original["attachments"] = inline_locked(s, account, source, None)?;
-                if let Some(files) = original["attachments"].as_array_mut() {
-                    crate::attachments::ensure_ids(files);
-                    for f in files.iter_mut() {
-                        f["fetchedInline"] = json!(true);
+            if forward && quoted {
+                let mut missing = crate::pictures::references(original["pictureHtml"].as_str().unwrap_or(""));
+                if let Some(files) = original["attachments"].as_array() {
+                    for cid in files.iter().filter_map(crate::pictures::inline_id) {
+                        missing.remove(&cid.to_ascii_lowercase());
                     }
-                    fetched.extend(files.iter().map(|f| json!({"keep":f["fileId"]})));
+                }
+                if !missing.is_empty() {
+                    if let Value::Array(recovered) = inline_locked(s, account, source, None)? {
+                        let mut files = match original["attachments"].take() {
+                            Value::Array(files) => files,
+                            _ => vec![],
+                        };
+                        crate::attachments::ensure_ids(&mut files);
+                        for mut image in recovered {
+                            let Some(cid) = crate::pictures::inline_id(&image) else { continue };
+                            if !missing.remove(&cid.to_ascii_lowercase()) { continue; }
+                            // Legacy Graph records have no remote attachment ID. Match
+                            // the payload as well as the name to preserve the form's ID.
+                            let file = if let Some(old) = files.iter_mut().find(|f| {
+                                crate::pictures::inline_id(f).is_none()
+                                    && f["name"] == image["name"]
+                                    && f["contentBytes"] == image["contentBytes"]
+                            }) {
+                                old["contentId"] = image["contentId"].take();
+                                old["isInline"] = json!(true);
+                                old
+                            } else {
+                                image["fileId"] = json!(crate::attachments::file_id(&image, files.len()));
+                                files.push(image);
+                                files.last_mut().unwrap()
+                            };
+                            file["fetchedInline"] = json!(true);
+                            fetched.push(json!({"keep":file["fileId"]}));
+                        }
+                        original["attachments"] = Value::Array(files);
+                    }
                 }
             }
             if quoted {
@@ -710,7 +734,11 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
                     ));
                 }
                 if let Some(plan) = draft.get_mut("attachmentPlan").and_then(Value::as_array_mut) {
-                    plan.extend(fetched);
+                    for entry in fetched {
+                        if !plan.iter().any(|item| item["keep"] == entry["keep"]) {
+                            plan.push(entry);
+                        }
+                    }
                 }
                 if let Value::Array(files) = original["attachments"].take() {
                     return Ok(files);

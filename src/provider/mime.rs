@@ -51,9 +51,10 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
     ammonia::Builder::new()
         .attribute_filter(move |tag, attr, value| {
             if tag == "img" && attr == "src" {
-                let lower = value.to_ascii_lowercase();
-                if !(lower.starts_with("cid:") || remote && lower.starts_with("https://")) ||
-                    value.len() > 4096 || value.contains(['<', '>']) || value.chars().any(char::is_control) {
+                let ordinary = value.len() <= 4096 && (value.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cid:"))
+                    || remote && crate::pictures::https(value));
+                if !(ordinary || remote && crate::pictures::data_image(value).is_some())
+                    || value.contains(['<', '>']) || value.chars().any(char::is_control) {
                     return None;
                 }
             }
@@ -69,7 +70,7 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
         .tag_attributes(attrs)
         .generic_attributes(HashSet::new())
         .set_tag_attribute_value("a", "target", "_blank")
-        .url_schemes(["http", "https", "mailto", "cid"].into())
+        .url_schemes(if remote { ["http", "https", "mailto", "cid", "data"].into() } else { ["http", "https", "mailto", "cid"].into() })
         .url_relative(ammonia::UrlRelative::Deny)
         .clean(html)
         .to_string()
