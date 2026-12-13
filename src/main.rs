@@ -422,8 +422,10 @@ fn workers(
                 }
                 with_state(|w| {
                     if op == "sync" {
+                        let busy = result.as_ref().is_err_and(|e| e.to_string().contains("already has a sync in progress"))
+                            || result.as_ref().is_ok_and(|v| v["error"].as_str().is_some_and(|e| e.contains("already has a sync in progress")));
                         let ok = result.as_ref().is_ok_and(|v| !v["error"].is_string());
-                        w.sync_finished(&account, ok, &ui);
+                        w.sync_finished(&account, (!busy).then_some(ok), &ui);
                     }
                     if op == "check-invitation" {
                         // Quiet either way; a failed check is tried again next time
@@ -1637,6 +1639,11 @@ fn start() -> Result<()> {
                         }
                         while let Some((account, request)) = queue.front() {
                             let syncs = request["op"] == "sync";
+                            if syncs && w.is_syncing(account) {
+                                // The last sync of this mailbox is still running.
+                                queue.pop_front();
+                                continue;
+                            }
                             if !send.submit(
                                 Work {
                                     account: account.clone(),
