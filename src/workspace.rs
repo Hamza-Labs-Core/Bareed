@@ -501,10 +501,16 @@ impl Workspace {
         self.show_sync_state(ui);
     }
     /// A mail sync for `account` ended, well or not.
-    pub fn sync_finished(&mut self, account: &str, ok: bool, ui: &Desktop) {
+    /// `None` means the sync never ran because another one held the
+    /// mailbox; that one's own result decides the note.
+    pub fn sync_finished(&mut self, account: &str, ok: Option<bool>, ui: &Desktop) {
         if let Some(n) = self.syncing.get_mut(account) {
             *n = n.saturating_sub(1);
         }
+        let Some(ok) = ok else {
+            self.show_sync_state(ui);
+            return;
+        };
         let note = if ok {
             format!("Synced {}", Local::now().format("%H:%M"))
         } else {
@@ -529,6 +535,10 @@ impl Workspace {
         } else {
             self.sync_note.get(id).cloned().unwrap_or_default().into()
         });
+    }
+    /// Whether a mail sync for `account` is already in the background.
+    pub fn is_syncing(&self, account: &str) -> bool {
+        self.syncing.get(account).copied().unwrap_or(0) > 0
     }
     fn connected(&self) -> bool {
         self.account < self.accounts.len()
@@ -663,7 +673,9 @@ impl Workspace {
             "drafts" => 3,
             "sent" => 4,
             "draft" => 5,
-            _ if f.0 == "@snoozed" || f.1.eq_ignore_ascii_case("Snoozed") || f.1.eq_ignore_ascii_case("Folders/Snoozed") => 6,
+            _ if f.0 == "@snoozed"
+                || f.1.eq_ignore_ascii_case("Snoozed")
+                || (self.current().provider == "proton" && f.1.eq_ignore_ascii_case("Folders/Snoozed")) => 6,
             "archive" => 7,
             "junk" | "spam" => 8,
             "trash" => 9,

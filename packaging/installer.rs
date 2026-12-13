@@ -190,7 +190,7 @@ fn center(ui: &Setup) {
             dpi = 96;
         }
         let scale = dpi as f32 / 96.0;
-        let (width, height) = ((SIZE.0 * scale) as i32, (SIZE.1 * scale) as i32);
+        let (width, height) = ((SIZE.0 * scale).round() as i32, (SIZE.1 * scale).round() as i32);
         let work = info.rcWork;
         let x = work.left + (work.right - work.left - width).max(0) / 2;
         let y = work.top + (work.bottom - work.top - height).max(0) / 2;
