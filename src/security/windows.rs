@@ -1,4 +1,3 @@
-
 use crate::Result;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
@@ -8,11 +7,12 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Security::{
     AclSizeInformation, AddAccessAllowedAceEx, CopySid, EqualSid, GetAce, GetAclInformation,
     GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl,
-    InitializeSecurityDescriptor, IsValidSid, SetSecurityDescriptorControl,
-    SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TokenUser, ACCESS_ALLOWED_ACE,
-    ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE,
-    DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+    InitializeSecurityDescriptor, IsValidSid, SetKernelObjectSecurity,
+    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+    TokenOwner, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -29,7 +29,7 @@ impl Drop for HandleGuard {
     }
 }
 
-fn token_sid() -> Result<Vec<u8>> {
+fn token_sid(class: TOKEN_INFORMATION_CLASS) -> Result<Vec<u8>> {
     let mut raw_token: HANDLE = ptr::null_mut();
     let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
     if ok == 0 {
@@ -38,25 +38,25 @@ fn token_sid() -> Result<Vec<u8>> {
     let token = HandleGuard(raw_token);
     let mut needed = 0u32;
     unsafe {
-        GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed);
+        GetTokenInformation(token.0, class, ptr::null_mut(), 0, &mut needed);
     }
     if needed == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
     let ok = unsafe {
-        GetTokenInformation(
-            token.0,
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        )
+        GetTokenInformation(token.0, class, buf.as_mut_ptr().cast(), needed, &mut needed)
     };
     if ok == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let sid: PSID = unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+    let sid: PSID = unsafe {
+        if class == TokenUser {
+            (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid
+        } else {
+            (*buf.as_ptr().cast::<TOKEN_OWNER>()).Owner
+        }
+    };
     if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
         return Err("Invalid Windows user SID.".into());
     }
@@ -79,7 +79,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::LocalFree,
     Security::{
-        Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT},
+        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
         PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
     },
     Storage::FileSystem::*,
@@ -94,13 +94,16 @@ impl Drop for Descriptor {
     }
 }
 
-fn open(path: &Path, directory: bool) -> Result<File> {
-    // MAXIMUM_ALLOWED prevents SetSecurityInfo propagating to arbitrary descendants.
+fn open(path: &Path, directory: bool, extra: u32) -> Result<File> {
     let file = OpenOptions::new()
-        .access_mode(0x02000000)
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | extra)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .open(path)?;
+    validate(&file, directory)?;
+    Ok(file)
+}
+fn validate(file: &File, directory: bool) -> Result<()> {
     let meta = file.metadata()?;
     if meta.is_dir() != directory || super::is_reparse_point(&meta) {
         return Err("Unsafe storage path".into());
@@ -113,10 +116,22 @@ fn open(path: &Path, directory: bool) -> Result<File> {
             return Err("Unverifiable storage file".into());
         }
     }
-    Ok(file)
+    Ok(())
 }
 
-fn check(file: &File, directory: bool) -> Result<bool> {
+fn default_owner(owner: PSID, user: &[u8], default: &[u8]) -> Result<bool> {
+    if !owner.is_null() {
+        if unsafe { EqualSid(owner, user.as_ptr() as PSID) } != 0 {
+            return Ok(false);
+        }
+        if unsafe { EqualSid(owner, default.as_ptr() as PSID) } != 0 {
+            return Ok(true);
+        }
+    }
+    Err("Foreign storage owner".into())
+}
+
+fn check(file: &File, directory: bool, normalize: &mut bool) -> Result<bool> {
     let mut sd = Descriptor(ptr::null_mut());
     let mut owner = ptr::null_mut();
     let mut dacl = ptr::null_mut();
@@ -135,10 +150,8 @@ fn check(file: &File, directory: bool) -> Result<bool> {
     if status != 0 {
         return Err(std::io::Error::from_raw_os_error(status as i32).into());
     }
-    let user_sid = token_sid()?;
-    if owner.is_null() || unsafe { EqualSid(owner, user_sid.as_ptr() as PSID) } == 0 {
-        return Err("Foreign storage owner".into());
-    }
+    let user_sid = token_sid(TokenUser)?;
+    *normalize = default_owner(owner, &user_sid, &token_sid(TokenOwner)?)?;
     let mut control = 0;
     let mut revision = 0;
     if unsafe { GetSecurityDescriptorControl(sd.0, &mut control, &mut revision) } == 0 {
@@ -187,7 +200,7 @@ fn check(file: &File, directory: bool) -> Result<bool> {
 }
 
 fn with_acl<T>(directory: bool, apply: impl FnOnce(*mut ACL, PSID) -> Result<T>) -> Result<T> {
-    let user_sid = token_sid()?;
+    let user_sid = token_sid(TokenUser)?;
     let ace_size = size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + user_sid.len();
     let acl_bytes = ((size_of::<ACL>() + ace_size + 3) & !3) as u32;
     let mut acl_buf = vec![0u32; (acl_bytes as usize).div_ceil(4)];
@@ -249,48 +262,123 @@ pub(super) fn create(path: &Path) -> Result<()> {
 }
 
 pub(super) fn secure(path: &Path, directory: bool) -> Result<()> {
-    let file = open(path, directory)?;
-    if !check(&file, directory)? {
-        with_acl(directory, |acl, _| {
-            let status = unsafe {
-                SetSecurityInfo(
-                    file.as_raw_handle(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    acl,
-                    ptr::null(),
-                )
-            };
-            if status != 0 {
-                return Err(std::io::Error::from_raw_os_error(status as i32).into());
+    use std::os::windows::fs::MetadataExt;
+    let mut file = open(path, directory, 0)?;
+    let mut normalize = false;
+    if !check(&file, directory, &mut normalize)? || normalize {
+        let rights = WRITE_DAC | if normalize { WRITE_OWNER } else { 0 };
+        file = open(path, directory, rights)?;
+        check(&file, directory, &mut normalize)?;
+        // Set only this handle's descriptor. Each descendant is checked separately.
+        with_acl(directory, |acl, sid| {
+            let mut descriptor = SECURITY_DESCRIPTOR::default();
+            let sd = (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast();
+            let mut info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+            if normalize {
+                info |= OWNER_SECURITY_INFORMATION;
+            }
+            unsafe {
+                if InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION) == 0
+                    || SetSecurityDescriptorDacl(sd, 1, acl, 0) == 0
+                    || SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED) == 0
+                    || (normalize && SetSecurityDescriptorOwner(sd, sid, 0) == 0)
+                    || SetKernelObjectSecurity(file.as_raw_handle(), info, sd) == 0
+                {
+                    return Err("Private permissions unavailable".into());
+                }
             }
             Ok(())
         })?;
-        if !check(&file, directory)? {
+        if !check(&file, directory, &mut normalize)? || normalize {
             return Err("Cannot verify private permissions".into());
         }
     }
-    if directory {
-        use std::os::windows::fs::MetadataExt;
-        let flags = file.metadata()?.file_attributes();
-        if flags & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED == 0
-            && unsafe {
-                SetFileAttributesW(
-                    wide_path(path).as_ptr(),
-                    flags | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
-                )
-            } == 0
-        {
-            return Err(std::io::Error::last_os_error().into());
+    // Indexing is advisory. Redirected filesystems may not implement FileBasicInfo.
+    if file
+        .metadata()
+        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED == 0)
+    {
+        if let Ok(handle) = open(path, directory, FILE_WRITE_ATTRIBUTES) {
+            if matches!(check(&handle, directory, &mut false), Ok(true)) {
+                let _ = attributes(&handle, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, 0);
+            }
         }
     }
     Ok(())
 }
 
+pub(super) fn attributes(file: &File, set: u32, clear: u32) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let mask = FILE_ATTRIBUTE_ARCHIVE
+        | FILE_ATTRIBUTE_HIDDEN
+        | FILE_ATTRIBUTE_SYSTEM
+        | FILE_ATTRIBUTE_READONLY
+        | FILE_ATTRIBUTE_TEMPORARY
+        | FILE_ATTRIBUTE_OFFLINE
+        | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+    let flags = (file.metadata()?.file_attributes() & mask & !clear) | set;
+    let basic = FILE_BASIC_INFO {
+        FileAttributes: if flags == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            flags
+        },
+        ..Default::default()
+    };
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw const basic).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+pub(super) fn verify_handle(file: &File) -> Result<()> {
+    validate(file, false)?;
+    if !check(file, false, &mut false)? {
+        return Err("Private permissions unavailable".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn private(path: &Path, directory: bool) -> Result<bool> {
-    check(&open(path, directory)?, directory)
+    check(&open(path, directory, 0)?, directory, &mut false)
+}
+
+#[test]
+fn accepts_administrator_token_owner_but_rejects_foreign_sid() {
+    // S-1-5-32-544 and S-1-5-18
+    let mut admins = [0x201u32, 0x05000000, 32, 544];
+    let mut system = [0x101u32, 0x05000000, 18];
+    let user = token_sid(TokenUser).unwrap();
+    let default = unsafe { std::slice::from_raw_parts(admins.as_ptr().cast::<u8>(), 16) }.to_vec();
+    assert!(default_owner(admins.as_mut_ptr().cast(), &user, &default).unwrap());
+    assert!(default_owner(system.as_mut_ptr().cast(), &user, &default).is_err());
+}
+
+#[test]
+fn readonly_shared_files_are_private() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profile");
+    super::directory(&dir).unwrap();
+    let path = dir.join("mail");
+    let file = File::create(&path).unwrap();
+    attributes(&file, FILE_ATTRIBUTE_READONLY, 0).unwrap();
+    drop(file);
+    let _viewer = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)
+        .unwrap();
+    assert!(private(&path, false).unwrap());
+    secure(&path, false).unwrap();
+    assert!(path.metadata().unwrap().permissions().readonly());
 }
 
 #[test]

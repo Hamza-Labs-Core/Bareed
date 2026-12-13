@@ -798,10 +798,11 @@ fn new_mail_text(fresh: &[Value], mailbox: &str) -> (String, String) {
 /// Resolves the profile directory off the UI thread and opens the store at the
 /// canonical path, returning both so callers (such as `update::bind`) receive
 /// the resolved path without touching the filesystem before the window appears.
-fn open_profile(raw_root: &std::path::Path) -> Result<(PathBuf, Arc<store::Store>)> {
-    // Reject links before canonicalization expands Windows short names.
+fn open_profile(raw_root: &std::path::Path, custom:bool) -> Result<(PathBuf, Arc<store::Store>)> {
+    // The default profile has two managed components below the OS base.
+    if !custom {security::checked(raw_root.parent().ok_or("Missing profile directory")?)?;}
     let resolved = attachments::canonical_path(&security::checked(raw_root)?)?;
-    let store = Arc::new(store::Store::open(&resolved)?);
+    let store = Arc::new(store::Store::open_profile(&resolved,custom)?);
     Ok((resolved, store))
 }
 
@@ -877,8 +878,10 @@ fn start() -> Result<()> {
     let mut root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing Windows profile")?)
         .join("Bareed")
         .join("Desktop");
+    let mut custom=false;
     while let Some(arg) = args.next() {
         if arg == "--data-dir" {
+            custom=true;
             root = PathBuf::from(args.next().ok_or("Missing profile directory")?);
         } else {
             return Err("Usage: bareed-desktop [--data-dir DIRECTORY]".into());
@@ -887,10 +890,10 @@ fn start() -> Result<()> {
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
-        .select()?;
+        .select().map_err(|_|"Cannot initialize display")?;
     let guard = install_paths::installed_lock()?;
     let installed = guard.is_some() && env::args_os().len() == 1;
-    let ui = Desktop::new()?;
+    let ui = Desktop::new().map_err(|_|"Cannot initialize display")?;
     ui.set_color_presets(workspace::color_presets());
     ui.set_reminders(slint::ModelRc::new(slint::VecModel::<slint::SharedString>::default()));
     ui.on_dismiss_reminder({
@@ -926,7 +929,7 @@ fn start() -> Result<()> {
     // the profile path and unlocks storage.
     std::thread::spawn(move || {
         let open = (|| -> Result<_> {
-            let (resolved_root, store) = open_profile(&root)?;
+            let (resolved_root, store) = open_profile(&root,custom)?;
             let accounts = store.accounts()?;
             let local_categories = store.categories(calendar::LOCAL)?;
             let theme = store.theme()?;
@@ -939,7 +942,7 @@ fn start() -> Result<()> {
             let dark = false;
             Ok((resolved_root, store, accounts, local_categories, theme, dark, (sync, conversations, focused)))
         })()
-        .map_err(|e| e.to_string());
+        .map_err(|e| startup_message(e.as_ref()));
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => ui.set_status(e.into()),
             Ok((resolved_root, store, accounts, local_categories, theme, system_dark, (sync, conversations, focused))) => {
@@ -1038,6 +1041,8 @@ fn start() -> Result<()> {
                                 if last_print_sweep.elapsed() >= print_sweep_interval {
                                     last_print_sweep = std::time::Instant::now();
                                     print::sweep_root(&settings_store.root, print::PRINT_LIFETIME);
+                                    let note=security::handoff::notice();
+                                    if !note.is_empty(){let _=settings_ui.upgrade_in_event_loop(move |ui|ui.set_status(note.into()));}
                                 }
                                 #[cfg(windows)]
                                 let dark = windows_dark();
@@ -1094,7 +1099,7 @@ fn start() -> Result<()> {
                         w.conversations = conversations;
                         w.focused_enabled = focused;
                         apply_theme(&ui, &theme);
-                        ui.set_status("".into());
+                        ui.set_status(security::handoff::notice().into());
                         let _ = w.refresh(&ui);
                         STATE.with(|s| *s.borrow_mut() = Some(w));
                         DB.with(|s| *s.borrow_mut() = Some(store));
@@ -1788,8 +1793,43 @@ fn install_diagnostics() {
     }));
 }
 
-fn fatal(_error: &dyn std::error::Error) {
-    eprintln!("Bareed E_START: Unable to start the application.");
+fn startup_message(error:&(dyn std::error::Error+'static))->&'static str{
+    match error.to_string().as_str(){
+        "Usage: bareed-desktop [--data-dir DIRECTORY]" => "Bareed E_USAGE: Usage: bareed-desktop [--data-dir DIRECTORY]",
+        "Missing profile directory"|"Missing Windows profile"|"Missing home directory"|"Missing HOME directory"|"Missing LOCALAPPDATA directory" => "Bareed E_PROFILE: Missing profile directory.",
+        "Bareed Setup is updating the app. Try again when it finishes."=>"Bareed E_UPDATE: Bareed Setup is updating the app. Try again when it finishes.",
+        "Missing mailbox encryption key"=>"Bareed E_KEY: Missing mailbox encryption key.",
+        "Foreign storage owner"|"Unverified storage owner or file"=>"Bareed E_OWNER: Foreign storage owner.",
+        "Private permissions unavailable"|"Cannot verify private permissions"|"Unverified private object"|"Cannot clear storage ACL"=>"Bareed E_PRIVATE: Private permissions unavailable. Check storage permissions and ACLs.",
+        "Choose a dedicated empty profile directory"=>"Bareed E_DIRECTORY: Choose a dedicated empty profile directory.",
+        "Cannot initialize display"=>"Bareed E_DISPLAY: Cannot initialize display.",
+        "Unsafe storage object"|"Unsafe storage path"|"Unverifiable storage file"|"Invalid storage root"|"Invalid storage path"=>"Bareed E_PATH: Unsafe storage path.",
+        _ if error.is::<rocksdb::Error>()=>"Bareed E_DATABASE: Cannot open the mailbox database.",
+        _ if error.is::<std::io::Error>()=>"Bareed E_IO: Cannot access local storage.",
+        _=>"Bareed E_START: Unable to start the application.",
+    }
+}
+fn fatal(error:&(dyn std::error::Error+'static)){
+    eprintln!("{}",startup_message(error));
+}
+
+#[test]
+fn startup_classes_are_specific_and_path_free(){
+    for (input,code) in [
+        ("Usage: bareed-desktop [--data-dir DIRECTORY]","E_USAGE"),
+        ("Missing profile directory","E_PROFILE"),
+        ("Bareed Setup is updating the app. Try again when it finishes.","E_UPDATE"),
+        ("Missing mailbox encryption key","E_KEY"),("Foreign storage owner","E_OWNER"),
+        ("Private permissions unavailable","E_PRIVATE"),("Choose a dedicated empty profile directory","E_DIRECTORY"),
+        ("Cannot initialize display","E_DISPLAY"),("secret/path","E_START")
+    ]{
+        let e:Box<dyn std::error::Error>=input.into();
+        let msg=startup_message(e.as_ref());
+        assert!(msg.contains(code) && !msg.contains("secret"));
+    }
+    let tmp=tempfile::tempdir().unwrap();
+    let error=rocksdb::DB::open_for_read_only(&rocksdb::Options::default(),tmp.path().join("secret"),false).err().unwrap();
+    assert_eq!(startup_message(&error),"Bareed E_DATABASE: Cannot open the mailbox database.");
 }
 
 #[test]
@@ -1815,7 +1855,7 @@ fn diagnostics_omit_sensitive_payloads() {
     assert_eq!(
         stderr.lines().collect::<Vec<_>>(),
         [
-            "Bareed E_START: Unable to start the application.",
+            "Bareed E_IO: Cannot access local storage.",
             "Bareed E_PANIC: Unexpected application failure."
         ]
     );
@@ -1838,7 +1878,7 @@ fn main() {
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),
-                wide("Unable to start Bareed (E_START).").as_ptr(),
+                wide(startup_message(error.as_ref())).as_ptr(),
                 wide("Bareed").as_ptr(),
                 MB_ICONERROR | MB_OK,
             );

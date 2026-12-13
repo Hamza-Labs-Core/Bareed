@@ -29,6 +29,98 @@ pub fn plain(path: &Path, directory: bool) -> Result<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn no_acl(file: &fs::File, repair: bool) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = file.as_raw_fd();
+    for name in [c"system.posix_acl_access", c"system.posix_acl_default"] {
+        let absent = || {
+            (unsafe { libc::fgetxattr(fd, name.as_ptr(), std::ptr::null_mut(), 0) }) < 0
+                && matches!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ENODATA | libc::ENOTSUP)
+                )
+        };
+        if !absent()
+            && (!repair || unsafe { libc::fremovexattr(fd, name.as_ptr()) } != 0 || !absent())
+        {
+            return Err("Cannot clear storage ACL".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn no_acl(file: &fs::File, repair: bool) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    type Acl = *mut libc::c_void;
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: i32, kind: i32) -> Acl;
+        fn acl_get_entry(acl: Acl, index: i32, entry: *mut Acl) -> i32;
+        fn acl_free(acl: Acl) -> i32;
+        fn acl_init(count: i32) -> Acl;
+        fn acl_set_fd_np(fd: i32, acl: Acl, kind: i32) -> i32;
+    }
+    const EXTENDED: i32 = 0x100;
+    let fd = file.as_raw_fd();
+    let empty = || unsafe {
+        let acl = acl_get_fd_np(fd, EXTENDED);
+        if acl.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+        }
+        let mut entry = std::ptr::null_mut();
+        let none = acl_get_entry(acl, 0, &mut entry) == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL);
+        acl_free(acl);
+        none
+    };
+    if empty() {
+        return Ok(());
+    }
+    if repair {
+        unsafe {
+            let acl = acl_init(0);
+            if !acl.is_null() {
+                let ok = acl_set_fd_np(fd, acl, EXTENDED) == 0;
+                acl_free(acl);
+                if ok && empty() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err("Cannot clear storage ACL".into())
+}
+
+pub(crate) fn nofollow(options: &mut fs::OpenOptions) {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+}
+
+pub(crate) fn private_file(file: &fs::File) -> Result<()> {
+    #[cfg(windows)]
+    windows::verify_handle(file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        if !m.is_file()
+            || m.uid() != unsafe { libc::geteuid() }
+            || m.nlink() != 1
+            || m.mode() & 0o077 != 0
+        {
+            return Err("Unverified private object".into());
+        }
+        no_acl(file, false)?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn secure(path: &Path, directory: bool) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -43,6 +135,7 @@ fn secure(path: &Path, directory: bool) -> Result<()> {
     if m.uid() != unsafe { libc::geteuid() } || (!directory && (!m.is_file() || m.nlink() != 1)) {
         return Err("Unverified storage owner or file".into());
     }
+    no_acl(&file, true)?;
     if m.mode() & 0o7777 != mode {
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         if file.metadata()?.mode() & 0o7777 != mode {
@@ -77,38 +170,29 @@ fn create(path: &Path) -> Result<()> {
     secure(path, true)
 }
 
-// Check each existing component before normalization can hide a link.
+// OS-managed ancestors may be mounts, redirected folders or aliases.
+// Resolve only the parent, so the selected root itself cannot be a link.
 pub fn checked(path: &Path) -> Result<PathBuf> {
-    use std::path::Component;
     if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
         return Err("Invalid storage path".into());
     }
-    let absolute = std::env::current_dir()?.join(path);
-    let mut out = PathBuf::new();
-    for c in absolute.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(name) => {
-                // Darwin's system temp paths use these fixed aliases.
-                #[cfg(target_os = "macos")]
-                if out == Path::new("/") && (name == "var" || name == "tmp") {
-                    out.push("private");
-                }
-                out.push(name);
-                plain(&out, true)?;
-            }
-            _ => out.push(c),
-        }
-    }
-    if out.file_name().is_none() || !out.is_absolute() {
-        return Err("Invalid storage root".into());
-    }
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let name = absolute.file_name().ok_or("Invalid storage root")?;
+    let out = crate::attachments::canonical_path(absolute.parent().ok_or("Invalid storage root")?)?
+        .join(name);
+    plain(&out, true)?;
     Ok(out)
 }
 
 pub fn directory(path: &Path) -> Result<()> {
+    // Internal callers pass resolved roots. Check the managed parent again.
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        plain(parent, true)?;
+    }
     let path = checked(path)?;
     let mut missing = Vec::new();
     for component in path.ancestors() {
@@ -123,7 +207,7 @@ pub fn directory(path: &Path) -> Result<()> {
     secure(&path, true)
 }
 
-pub fn profile(root: &Path) -> Result<()> {
+pub fn profile(root: &Path, custom: bool) -> Result<()> {
     let path = checked(root)?;
     // Avoid applying profile permissions to an unrelated --data-dir.
     if plain(&path, true)?
@@ -131,7 +215,20 @@ pub fn profile(root: &Path) -> Result<()> {
         && !plain(&path.join("mail.rocks"), true)?
     {
         for entry in fs::read_dir(&path)? {
-            if entry?.file_name() != "vault.lock" {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name != "vault.lock"
+                && !crate::vault::temporary(&name)
+                && (custom
+                    || (name != ".DS_Store"
+                        && name != "updates"
+                        && !name.as_encoded_bytes().starts_with(b".tmp")))
+            {
+                // Another process may have published the vault during enumeration.
+                if plain(&path.join("vault"), false)? {
+                    break;
+                }
+
                 return Err("Choose a dedicated empty profile directory".into());
             }
         }
@@ -157,9 +254,15 @@ fn verify_private(path: &Path, directory: bool) -> Result<()> {
     let valid = windows::private(path, directory)?;
     #[cfg(unix)]
     let valid = {
-        use std::os::unix::fs::MetadataExt;
-        let m = fs::symlink_metadata(path)?;
-        m.uid() == unsafe { libc::geteuid() }
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let m = file.metadata()?;
+        no_acl(&file, false)?;
+        (if directory { m.is_dir() } else { m.is_file() })
+            && m.uid() == unsafe { libc::geteuid() }
             && (directory || m.nlink() == 1)
             && m.mode() & 0o077 == 0
     };
@@ -176,10 +279,51 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("unrelated");
         fs::write(&file, b"keep").unwrap();
-        assert!(profile(&file).is_err());
-        assert!(profile(temp.path()).is_err());
+        assert!(profile(&file, true).is_err());
+        assert!(profile(temp.path(), true).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"keep");
     }
+    #[test]
+    fn rejects_hardlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        fs::write(&a, b"mail").unwrap();
+        fs::hard_link(&a, dir.path().join("b")).unwrap();
+        assert!(existing_file(&a).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detects_and_removes_default_acl() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let file = fs::File::open(dir.path()).unwrap();
+        let acl = [
+            2u32,
+            0x70001,
+            u32::MAX,
+            0x50004,
+            u32::MAX,
+            0x50020,
+            u32::MAX,
+        ];
+        assert_eq!(
+            unsafe {
+                libc::fsetxattr(
+                    file.as_raw_fd(),
+                    c"system.posix_acl_default".as_ptr(),
+                    acl.as_ptr().cast(),
+                    size_of_val(&acl),
+                    0,
+                )
+            },
+            0
+        );
+        assert!(no_acl(&file, false).is_err());
+        directory(dir.path()).unwrap();
+        no_acl(&file, false).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn repairs_modes_and_rejects_links() {
@@ -188,7 +332,7 @@ mod tests {
         let root = temp.path().join("profile");
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-        profile(&root).unwrap();
+        profile(&root, true).unwrap();
         assert_eq!(root.metadata().unwrap().permissions().mode() & 0o777, 0o700);
         let vault = root.join("vault");
         fs::write(&vault, b"x").unwrap();
@@ -201,6 +345,12 @@ mod tests {
         let link = temp.path().join("link");
         symlink(&root, &link).unwrap();
         assert!(directory(&link.join("sub")).is_err());
+        assert_eq!(
+            checked(&link.join("profile")).unwrap(),
+            root.canonicalize().unwrap().join("profile")
+        );
+        symlink(temp.path(), root.join("mail.rocks")).unwrap();
+        assert!(database(&root.join("mail.rocks")).is_err());
         assert!(!root.join("sub").exists());
     }
 }

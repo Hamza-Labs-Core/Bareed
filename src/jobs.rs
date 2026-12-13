@@ -1431,7 +1431,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 "This attachment isn't on this computer. Download the attachments first."
             })?;
             if op == "open-attachment" {
-                let path = crate::attachments::open(file, &s.root)?;
+                let path = crate::attachments::open(file, &s.root, account)?;
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 return Ok(json!({"message":format!("Opened {name}.")}));
             }
@@ -1597,7 +1597,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
             let record = s.record(account, &kind, &id)?;
             let html = crate::print::render_message(&record, kind == "drafts");
-            let path = crate::print::write_document(&s.root, &html)?;
+            let path = crate::print::write_document(&s.root, account, &html)?;
             let note = crate::print::launch(&path)?;
             return Ok(json!({"message":note,"path":path.to_string_lossy()}));
         }
@@ -1622,7 +1622,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 members.into_iter().map(|mid| s.record(account, "Mail", mid)),
                 crate::print::MAX_CONVERSATION_BYTES,
             )?;
-            let path = crate::print::write_document(&s.root, &html)?;
+            let path = crate::print::write_document(&s.root, account, &html)?;
             let note = crate::print::launch(&path)?;
             return Ok(json!({"message":note,"path":path.to_string_lossy(),"count":count}));
         }
@@ -1644,7 +1644,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     .unwrap_or_default()
             };
             let html = crate::print::render_calendar(day, week, &label, &events);
-            let path = crate::print::write_document(&s.root, &html)?;
+            let path = crate::print::write_document(&s.root, account, &html)?;
             let note = crate::print::launch(&path)?;
             return Ok(json!({"ok":true,"status":note,"path":path.to_string_lossy()}));
         }

@@ -356,7 +356,7 @@ pub fn mark_downloaded(path: &Path) -> Result<()> {
                 value.as_ptr().cast(),
                 value.len(),
                 0,
-                0,
+                libc::XATTR_NOFOLLOW,
             )
         };
         if result != 0 {
@@ -430,7 +430,7 @@ fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
 }
 
 /// Writes a marked, randomly named copy outside the profile for the default viewer.
-pub fn open(file: &Value, root: &Path) -> Result<PathBuf> {
+pub fn open(file: &Value, root: &Path, account:&str) -> Result<PathBuf> {
     let name = safe_name(&val(file, "/name"));
     if risky(&name) {
         return Err(format!(
@@ -445,7 +445,7 @@ pub fn open(file: &Value, root: &Path) -> Result<PathBuf> {
         .into());
     }
     let (_, bytes) = decode(file)?;
-    let path = crate::security::handoff::write(root, &extension(&name), &bytes)?;
+    let path = crate::security::handoff::write(root,account, &extension(&name), &bytes)?;
     launch(&path)?;
     Ok(path)
 }
@@ -845,11 +845,11 @@ mod tests {
     #[test]
     fn opening_a_program_or_unknown_type_is_refused_before_anything_is_written() {
         let root = tempfile::tempdir().unwrap();
-        let err = open(&json!({"name":"invoice.pdf.exe","contentBytes":"TVo="}), root.path()).unwrap_err();
+        let err = open(&json!({"name":"invoice.pdf.exe","contentBytes":"TVo="}), root.path(),"test").unwrap_err();
         assert!(err.to_string().contains("won't open"), "{err}");
-        let err = open(&json!({"name":"bundle.zip","contentBytes":"UEs="}), root.path()).unwrap_err();
+        let err = open(&json!({"name":"bundle.zip","contentBytes":"UEs="}), root.path(),"test").unwrap_err();
         assert!(err.to_string().contains("Use Save"), "{err}");
-        assert!(open(&json!({"name":"x.txt","contentBytes":"%%"}), root.path()).unwrap_err().to_string().contains("damaged"));
+        assert!(open(&json!({"name":"x.txt","contentBytes":"%%"}), root.path(),"test").unwrap_err().to_string().contains("damaged"));
         assert!(!root.path().join("Opened attachments").exists(), "nothing written");
     }
 

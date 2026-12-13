@@ -504,7 +504,10 @@ impl Store {
         });
     }
     pub fn open(root: &Path) -> Result<Self> {
-        crate::security::profile(root)?;
+        Self::open_profile(root,true)
+    }
+    pub fn open_profile(root:&Path,custom:bool)->Result<Self>{
+        crate::security::profile(root,custom)?;
         let cipher = vault::open(root)?;
         crate::security::database(&root.join("mail.rocks"))?;
         let mut opts = Options::default();
@@ -521,6 +524,7 @@ impl Store {
         let mut txn = TransactionDBOptions::default();
         txn.set_default_lock_timeout(2000);
         let db = TransactionDB::open(&opts, &txn, root.join("mail.rocks"))?;
+        crate::security::database(&root.join("mail.rocks"))?;
         let tag_key = key(&["settings", "search-key"]);
         let bytes = match db.get(&tag_key)? {
             Some(e) => cipher
@@ -1180,8 +1184,7 @@ impl Store {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(acc, _), _| acc != account);
         self.calendar.bump();
-        // Purge generated print files when a mailbox is removed so deleted mail never lingers on disk.
-        crate::print::sweep_root(&self.root, Duration::ZERO);
+        crate::security::handoff::remove_account(&self.root, account);
         // A mailbox removed before Bareed ever adopted its old sign-in.
         #[cfg(windows)]
         let _ = self.forget_msal_account(&config);

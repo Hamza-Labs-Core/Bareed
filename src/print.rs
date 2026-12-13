@@ -579,8 +579,8 @@ pub fn sweep_root(root: &Path, age: std::time::Duration) {
     sweep(&base, age);
 }
 
-pub fn write_document(root: &Path, html: &str) -> Result<PathBuf> {
-    handoff::write(root, "html", html.as_bytes())
+pub fn write_document(root: &Path, account:&str, html: &str) -> Result<PathBuf> {
+    handoff::write(root,account, "html", html.as_bytes())
 }
 
 /// Hands a generated print file to the default browser using "open" only
@@ -764,7 +764,7 @@ mod tests {
     #[test]
     fn write_and_sweep_clean_up_old_print_files_only() {
         let dir = tempfile::tempdir().unwrap();
-        let first = write_document(dir.path(), "<html>1</html>").unwrap();
+        let first = write_document(dir.path(),"test", "<html>1</html>").unwrap();
         assert!(first.is_file());
         let base = first.parent().unwrap().to_owned();
         // Unrelated file in Print folder must never be deleted by sweep.
@@ -775,7 +775,7 @@ mod tests {
         assert!(!first.exists(), "old print file should be removed");
         assert!(bystander.exists(), "unrelated file must not be touched");
         // Fresh print file survives a sweep with normal lifetime.
-        let fresh = write_document(dir.path(), "<html>2</html>").unwrap();
+        let fresh = write_document(dir.path(),"test", "<html>2</html>").unwrap();
         sweep(&base, PRINT_LIFETIME);
         assert!(fresh.exists());
     }
@@ -787,8 +787,8 @@ mod tests {
         assert!(!empty.path().join("Print").exists(), "sweep_root must not create Print/");
 
         let dir = tempfile::tempdir().unwrap();
-        let old = write_document(dir.path(), "<html>old</html>").unwrap();
-        let fresh = write_document(dir.path(), "<html>fresh</html>").unwrap();
+        let old = write_document(dir.path(),"test", "<html>old</html>").unwrap();
+        let fresh = write_document(dir.path(),"test", "<html>fresh</html>").unwrap();
         let bystander = old.parent().unwrap().join("keep.txt");
         std::fs::write(&bystander, b"keep").unwrap();
 
@@ -810,13 +810,13 @@ mod tests {
     #[test]
     fn windows_print_folder_sets_owner_only_acl_and_rejects_junctions() {
         let dir = tempfile::tempdir().unwrap();
-        let base = write_document(dir.path(), "test").unwrap().parent().unwrap().to_owned();
+        let base = write_document(dir.path(),"test", "test").unwrap().parent().unwrap().to_owned();
         assert!(
             crate::security::windows::private(&base, true).unwrap(),
             "Print directory must have a protected owner-only DACL"
         );
         // Written print file inherits the owner-only DACL.
-        let file = write_document(dir.path(), "<html>private</html>").unwrap();
+        let file = write_document(dir.path(),"test", "<html>private</html>").unwrap();
         assert!(
             crate::security::windows::private(&file, false).unwrap(),
             "Generated print file must inherit owner-only DACL"
@@ -892,7 +892,7 @@ mod tests {
                     let barrier = &barrier;
                     scope.spawn(move || {
                         barrier.wait();
-                        write_document(root, &format!("<html>doc {i}</html>")).unwrap()
+                        write_document(root,"test", &format!("<html>doc {i}</html>")).unwrap()
                     })
                 })
                 .collect();

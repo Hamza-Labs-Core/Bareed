@@ -5692,8 +5692,8 @@ fn print_files_are_swept_at_startup_without_later_print_and_purged_on_account_re
     })).unwrap();
 
     // Generate two print files and backdate one past PRINT_LIFETIME.
-    let expired = crate::print::write_document(tmp.path(), "<html>expired</html>").unwrap();
-    let fresh = crate::print::write_document(tmp.path(), "<html>fresh</html>").unwrap();
+    let expired = crate::print::write_document(tmp.path(),&acct, "<html>expired</html>").unwrap();
+    let fresh = crate::print::write_document(tmp.path(),&acct, "<html>fresh</html>").unwrap();
     let bystander = fresh.parent().unwrap().join("notes.txt");
     std::fs::write(&bystander, b"keep").unwrap();
     let past = std::time::SystemTime::now() - crate::print::PRINT_LIFETIME - std::time::Duration::from_secs(120);
@@ -6802,7 +6802,7 @@ fn open_profile_resolves_non_canonical_path_on_worker_and_passes_resolved_root()
     let raw = tmp.path().join(".").join("nonexistent-dir").join("..").join("profile");
     let expected = crate::attachments::canonical_path(&tmp.path().join("profile")).unwrap();
     let (resolved, store) = std::thread::spawn(move || {
-        crate::open_profile(&raw).unwrap()
+        crate::open_profile(&raw,true).unwrap()
     })
     .join()
     .unwrap();

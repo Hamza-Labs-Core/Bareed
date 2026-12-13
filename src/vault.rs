@@ -76,6 +76,12 @@ pub fn protect(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     dpapi(bytes, true, false)
 }
 
+const TEMP_PREFIX: &str = ".bareed-vault-tmp-";
+pub(crate) fn temporary(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|s| s.strip_prefix(TEMP_PREFIX))
+        .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
 fn lock(root: &Path) -> Result<fs::File> {
     let path = root.join("vault.lock");
     crate::security::existing_file(&path)?;
@@ -83,15 +89,24 @@ fn lock(root: &Path) -> Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options.mode(0o600);
     }
+    crate::security::nofollow(&mut options);
     let lock = options
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path)?;
+        .open(&path)?;
+    crate::security::existing_file(&path)?;
+    crate::security::private_file(&lock)?;
     lock.lock()?;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if temporary(&entry.file_name()) && crate::security::existing_file(&entry.path())? {
+            fs::remove_file(entry.path())?;
+        }
+    }
     Ok(lock)
 }
 
@@ -106,7 +121,10 @@ fn fresh(root: &Path) -> Result<bool> {
 #[cfg(windows)]
 fn publish(root: &Path, key: &[u8], replace: bool) -> Result<()> {
     use std::io::Write;
-    let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .tempfile_in(root)?;
+    crate::security::existing_file(tmp.path())?;
     tmp.write_all(&dpapi(key, true, true)?)?;
     tmp.as_file().sync_all()?;
     if dpapi(&fs::read(tmp.path())?, false, true)?.as_slice() != key {
@@ -161,7 +179,10 @@ pub fn open(root: &Path) -> Result<Fernet> {
     let entry = keyring::Entry::new("dev.hamzalabs.bareed", &identifier.to_string())?;
     if fresh {
         let secret = Zeroizing::new(Fernet::generate_key());
-        let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(TEMP_PREFIX)
+            .tempfile_in(root)?;
+        crate::security::existing_file(tmp.path())?;
         write!(tmp, "{identifier}")?;
         tmp.as_file().sync_all()?;
         entry.set_password(&secret)?;
@@ -208,4 +229,33 @@ fn legacy_vault_is_rewrapped_once_without_changing_the_key() {
     fs::write(&path, b"bad key").unwrap();
     assert!(open(dir.path()).is_err());
     assert_eq!(fs::read(&path).unwrap(), b"bad key");
+}
+
+#[test]
+#[cfg_attr(unix, ignore = "requires system keyring")]
+fn interrupted_creation_and_concurrent_open_share_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let orphan = dir.path().join(".bareed-vault-tmp-Abcd12");
+    fs::write(&orphan, b"partial").unwrap();
+    crate::security::profile(dir.path(), true).unwrap();
+    let barrier = std::sync::Barrier::new(4);
+    let messages = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    open(dir.path()).unwrap().encrypt(b"same key")
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(!orphan.exists());
+    let key = open(dir.path()).unwrap();
+    for message in messages {
+        assert_eq!(key.decrypt(&message).unwrap(), b"same key");
+    }
 }
