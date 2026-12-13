@@ -41,7 +41,7 @@ pub fn pkce() -> Result<(String, String)> {
     Ok((verifier, challenge))
 }
 /// Decodes the claims of a JWT or the client_info blob without verifying a
-/// signature: the token came straight from Microsoft's token endpoint over TLS.
+/// signature: the token came straight from the provider's token endpoint over TLS.
 pub fn claims(part: &str) -> Value {
     let part = part.trim_end_matches('=');
     URL64
@@ -198,7 +198,7 @@ pub(super) fn exchange(env: &Env, endpoint: &str, provider: &str, expired: &str,
         &response.body_mut().with_config().limit(1 << 20).read_to_vec()?,
     )
     .unwrap_or(Value::Null);
-    if status != 200 || !body["access_token"].is_string() {
+    if status != 200 || body["access_token"].as_str().is_none_or(str::is_empty) {
         if body["error"] == "invalid_grant" || body["error"] == "interaction_required" {
             return Err(expired.into());
         }
@@ -209,12 +209,14 @@ pub(super) fn exchange(env: &Env, endpoint: &str, provider: &str, expired: &str,
     Ok(body)
 }
 pub(super) fn credentials(token: &Value, previous_refresh: Option<&str>) -> Result<Value> {
+    let access = token["access_token"].as_str().filter(|t| !t.is_empty()).ok_or("The provider returned no access token.")?;
     let refresh = token["refresh_token"]
         .as_str()
-        .or(previous_refresh)
+        .filter(|t| !t.is_empty())
+        .or(previous_refresh.filter(|t| !t.is_empty()))
         .ok_or("The provider did not allow Bareed to stay signed in.")?;
     let expires = token["expires_in"].as_i64().unwrap_or(3600);
-    Ok(json!({"refreshToken":refresh,"accessToken":token["access_token"],
+    Ok(json!({"refreshToken":refresh,"accessToken":access,
               "expiresAt":chrono::Utc::now().timestamp() + expires}))
 }
 fn client_id(config: &Value) -> Result<String> {
@@ -301,16 +303,13 @@ pub fn sign_in(config: &Value, env: &Env) -> Result<Value> {
     o.insert("oauth".into(), credentials(&token, None)?);
     Ok(out)
 }
-/// A usable access token, refreshing it when it expires within two minutes.
-/// Returns the new credentials to store when they changed.
-pub fn access(config: &Value, env: &Env) -> Result<(String, Option<Value>)> {
+pub(super) fn usable(oauth: &Value) -> bool {
+    oauth["accessToken"].as_str().is_some_and(|t| !t.is_empty())
+        && oauth["expiresAt"].as_i64().unwrap_or(0) > chrono::Utc::now().timestamp() + 120
+}
+
+pub fn access(config: &Value, env: &Env) -> Result<Value> {
     let oauth = &config["oauth"];
-    let now = chrono::Utc::now().timestamp();
-    if let (Some(token), Some(expires)) = (oauth["accessToken"].as_str(), oauth["expiresAt"].as_i64()) {
-        if expires > now + 120 {
-            return Ok((token.to_owned(), None));
-        }
-    }
     let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
     let client = client_id(config)?;
     let token = token_request(
@@ -322,8 +321,7 @@ pub fn access(config: &Value, env: &Env) -> Result<(String, Option<Value>)> {
             ("scope", SCOPES),
         ],
     )?;
-    let fresh = credentials(&token, Some(refresh))?;
-    Ok((val(&fresh, "/accessToken"), Some(fresh)))
+    credentials(&token, Some(refresh))
 }
 
 /// A fresh access token that may also manage mailbox settings (automatic
@@ -331,7 +329,7 @@ pub fn access(config: &Value, env: &Env) -> Result<(String, Option<Value>)> {
 /// refreshed: a cached token may predate the permission. A mailbox signed in
 /// before Bareed asked for that permission is told to reconnect with
 /// `needs_consent`; its other work is unaffected.
-pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result<(String, Value)> {
+pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result<Value> {
     let refresh = config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
     let client = client_id(config)?;
     let token = token_request(
@@ -344,8 +342,7 @@ pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result
         ],
     )
     .map_err(|e| if e.to_string() == EXPIRED { needs_consent.into() } else { e })?;
-    let fresh = credentials(&token, Some(refresh))?;
-    Ok((val(&fresh, "/accessToken"), fresh))
+    credentials(&token, Some(refresh))
 }
 
 #[cfg(test)]
@@ -373,6 +370,13 @@ pub mod tests {
         let (a, b) = pkce().unwrap();
         assert_eq!(a.len(), 43);
         assert_ne!(a, b);
+    }
+    #[test]
+    fn empty_tokens_are_absent() {
+        assert!(credentials(&json!({"access_token":"","refresh_token":"r"}), None).is_err());
+        let reply = json!({"access_token":"a","refresh_token":""});
+        assert!(credentials(&reply, None).is_err());
+        assert_eq!(credentials(&reply, Some("previous")).unwrap()["refreshToken"], "previous");
     }
     #[test]
     fn reads_claims_and_queries() {

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 #[test]
 fn browser_exchange_ignores_wrong_state_and_binds_pkce() {
     static EXPECTED: Mutex<Option<(String, String)>> = Mutex::new(None);
+    static CALLBACK: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
     fn browser(url: &str) -> Result<()> {
         let (endpoint, query) = url.split_once('?').unwrap();
         assert_eq!(endpoint, "https://accounts.google.com/o/oauth2/v2/auth");
@@ -31,19 +32,28 @@ fn browser_exchange_ignores_wrong_state_and_binds_pkce() {
                 > 0
         );
         *EXPECTED.lock().unwrap() = Some((redirect.clone(), p["code_challenge"].clone()));
-        std::thread::spawn(move || {
+        *CALLBACK.lock().unwrap() = Some(std::thread::spawn(move || {
             let agent = net::http(5, false);
             let url = &p["redirect_uri"];
-            let _ = agent.get(&format!("{url}/?state=wrong&code=stale")).call();
-            let _ = agent
+            let wrong = agent
+                .get(&format!("{url}/?state=wrong&code=stale"))
+                .call()
+                .unwrap();
+            assert_eq!(wrong.status(), 404);
+            let mut response = agent
                 .get(&format!("{url}/?state={}&code=valid", p["state"]))
-                .call();
-        });
+                .call()
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert!(response.headers().contains_key("content-security-policy"));
+            let body = response.body_mut().read_to_string().unwrap();
+            assert!(body.contains("Google password") && !body.contains("Microsoft"));
+        }));
         Ok(())
     }
     let (url, log) = http(|_| {
         (200, json!({"access_token":"access","refresh_token":"refresh",
-        "id_token":jwt(json!({"aud":"fixture-id","email":"user@example.test","email_verified":true}))}).to_string())
+        "id_token":jwt(json!({"iss":"accounts.google.com","aud":"fixture-id","email":"user@example.test","email_verified":true}))}).to_string())
     });
     let env = Env {
         browser,
@@ -51,6 +61,7 @@ fn browser_exchange_ignores_wrong_state_and_binds_pkce() {
     };
     let c =
         crate::provider::google::sign_in(&json!({"loginHint":"hint@example.test"}), &env).unwrap();
+    CALLBACK.lock().unwrap().take().unwrap().join().unwrap();
     assert_eq!(c["username"], "user@example.test");
     assert_eq!(c["oauth"]["refreshToken"], "refresh");
     assert_eq!(c["imapHost"], "imap.gmail.com");
@@ -149,16 +160,191 @@ fn invalid_grant_requires_sign_in() {
 
 #[test]
 fn removal_clears_the_account_even_when_revocation_fails() {
-    let (url, log) = http(|_| (503, "{}".into()));
+    let (sent, received) = std::sync::mpsc::channel();
+    let (url, log) = http(move |_| {
+        sent.send(()).unwrap();
+        (503, "{}".into())
+    });
     let tmp = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(tmp.path()).unwrap();
     let id = store.connect_account(account(&cert(), 993, &url)).unwrap();
-    assert_eq!(store.config(&id).unwrap()["oauth"]["refreshToken"], "refresh");
+    assert_eq!(
+        store.config(&id).unwrap()["oauth"]["refreshToken"],
+        "refresh"
+    );
     crate::jobs::execute(&store, &id, json!({"op":"remove-account"})).unwrap();
     assert!(store.config(&id).is_err());
     assert_eq!(store.all_keys_for_account(&id), 0);
+    received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
     let log = log.lock().unwrap();
     assert_eq!(log.len(), 1);
     assert_eq!(log[0].path, "/revoke");
     assert_eq!(log[0].body, "token=refresh");
+}
+
+#[test]
+fn rejects_untrusted_google_identity_and_missing_mail_consent() {
+    let valid = json!({"iss":"https://accounts.google.com","aud":"fixture-id","email":"a@b.test","email_verified":true});
+    let mut replies = vec![
+        json!({}),
+        json!({"id_token":"bogus"}),
+        json!({"id_token":"a.!!.b"}),
+        json!({"id_token":jwt(valid.clone()), "scope":"openid https://mail.google.com/extra"}),
+    ];
+    for (key, value) in [
+        ("aud", json!("other")),
+        ("iss", json!("evil.test")),
+        ("email_verified", json!(false)),
+        ("email", json!("broken")),
+        ("email", json!("@b")),
+        ("email", json!("a@b@c")),
+        ("email", json!("x y@b")),
+        ("email", json!("x\u{1}@b")),
+    ] {
+        let mut claims = valid.clone();
+        claims[key] = value;
+        replies.push(json!({"id_token":jwt(claims)}));
+    }
+    for mut reply in replies {
+        reply["access_token"] = json!("a");
+        reply["refresh_token"] = json!("r");
+        let scope = reply.get("scope").is_some();
+        let (url, _) = http(move |_| (200, reply.to_string()));
+        let env = Env {
+            browser: oauth::tests::follow_redirect,
+            ..test_env(&url)
+        };
+        let error = crate::provider::google::sign_in(&json!({}), &env)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(if scope {
+                "allow mail access"
+            } else {
+                "verified email"
+            }),
+            "{error}"
+        );
+    }
+}
+
+fn send() -> Value {
+    json!({"op":"send","body":{"to":"friend@example.test","subject":"Test","body":"fixture"}})
+}
+
+#[test]
+fn smtp_challenge_then_retry_and_permanent_refusals_are_bounded() {
+    let cert = cert();
+    for (reject_auth, expired) in [(1, false), (usize::MAX, false), (usize::MAX, true)] {
+        let (url, log) = http(|_| (200, r#"{"access_token":"fresh","refresh_token":""}"#.into()));
+        let state = Arc::new(Mutex::new(SmtpState {
+            reject_auth,
+            ..Default::default()
+        }));
+        let port = smtp(cert.server.clone(), state.clone());
+        let mut req = send();
+        req["config"] = account(&cert, port, &url);
+        if expired {
+            req["config"]["oauth"]["expiresAt"] = json!(0);
+        }
+        let (events, result) = run_with(req, &[]);
+        let s = state.lock().unwrap();
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(events[0]["credentials"]["oauth"]["refreshToken"], "refresh");
+        assert_eq!(s.attempts.len(), if expired { 1 } else { 2 });
+        assert_eq!(s.auth, format!("AUTH {}", encoded("fresh")));
+        if reject_auth == 1 {
+            result.unwrap();
+            assert!(!s.message.is_empty());
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Google sign-in expired. Sign in again."
+            );
+            assert!(s.message.is_empty());
+        }
+    }
+}
+
+#[test]
+fn imap_stops_after_one_refresh_or_an_extra_challenge() {
+    let cert = cert();
+    for (expired, repeat_challenge) in [(false, false), (true, false), (false, true)] {
+        let (url, log) = http(|_| (200, r#"{"access_token":"fresh"}"#.into()));
+        let state = Arc::new(Mutex::new(ImapState {
+            reject_all: true,
+            repeat_challenge,
+            ..Default::default()
+        }));
+        let port = imap(cert.server.clone(), state.clone());
+        let mut config = account(&cert, port, &url);
+        if expired {
+            config["oauth"]["expiresAt"] = json!(0);
+        }
+        let (_, result) = run_with(json!({"op":"queue","config":config}), &[]);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            if repeat_challenge {
+                "Unexpected second IMAP authentication challenge."
+            } else {
+                "Google sign-in expired. Sign in again."
+            }
+        );
+        assert_eq!(log.lock().unwrap().len(), usize::from(!repeat_challenge));
+        assert_eq!(
+            state.lock().unwrap().xoauth.len(),
+            if expired || repeat_challenge { 1 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn concurrent_sends_share_one_refresh_and_persist_rotation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let redeemed = AtomicBool::new(false);
+    let (url, log) = http(move |_| {
+        if redeemed.swap(true, Ordering::SeqCst) {
+            return (400, r#"{"error":"invalid_grant"}"#.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        (
+            200,
+            r#"{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}"#.into(),
+        )
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    let cert = cert();
+    let state = Arc::new(Mutex::new(SmtpState::default()));
+    let port = smtp(cert.server.clone(), state.clone());
+    let mut config = account(&cert, port, &url);
+    config["oauth"]["expiresAt"] = json!(0);
+    let id = store.connect_account(config).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                barrier.wait();
+                crate::jobs::execute(&store, &id, send()).unwrap();
+            });
+        }
+    });
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert!(requests[0].body.contains("refresh_token=refresh"));
+    assert_eq!(
+        state.lock().unwrap().attempts,
+        vec![format!("AUTH {}", encoded("fresh")); 2]
+    );
+    let saved = store.config(&id).unwrap()["oauth"].clone();
+    assert_eq!(saved["refreshToken"], "rotated");
+    assert_eq!(saved["accessToken"], "fresh");
+    let stale = json!({"oauth":{"refreshToken":"rotated","accessToken":"stale","expiresAt":1}});
+    assert!(!store
+        .merge_credentials(&id, &stale, Some("rotated"))
+        .unwrap());
+    assert_eq!(store.config(&id).unwrap()["oauth"], saved);
 }

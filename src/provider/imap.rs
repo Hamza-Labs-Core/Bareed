@@ -449,6 +449,7 @@ impl Imap {
         self.conn.get_mut().write_all(&out)?;
         self.conn.get_mut().flush()?;
         let mut untagged = vec![];
+        let mut answered = false;
         loop {
             let line = self.read_line()?;
             if let Some(rest) = line.strip_prefix(b"* ") {
@@ -456,6 +457,12 @@ impl Imap {
             } else if line.starts_with(b"+") {
                 // Gmail sends a SASL error challenge before the tagged NO.
                 if matches!(args.first(), Some(Arg::Raw("AUTHENTICATE"))) {
+                    if answered {
+                        self.conn.get_mut().write_all(b"*\r\n")?;
+                        self.conn.get_mut().flush()?;
+                        return Err("Unexpected second IMAP authentication challenge.".into());
+                    }
+                    answered = true;
                     self.conn.get_mut().write_all(b"\r\n")?;
                     self.conn.get_mut().flush()?;
                 }

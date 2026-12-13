@@ -125,6 +125,8 @@ pub fn serve(tls: Arc<ServerConfig>, implicit: bool, handler: impl Fn(Conn) + Se
 #[derive(Default)]
 pub struct ImapState {
     pub xoauth: Vec<String>,
+    pub reject_all: bool,
+    pub repeat_challenge: bool,
     pub seen: bool,
     pub login_tls: Option<bool>,
     pub moved_to: Option<String>,
@@ -185,9 +187,14 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 ("AUTHENTICATE", "XOAUTH2") => {
                     assert!(c.is_tls());
                     s.xoauth.push(rest.to_owned());
-                    if s.xoauth.len() == 1 {
+                    if s.reject_all || s.xoauth.len() == 1 {
                         c.say("+ eyJzdGF0dXMiOiI0MDEifQ==");
                         assert_eq!(c.line().as_deref(), Some("\r\n"));
+                        if s.repeat_challenge {
+                            c.say("+ again");
+                            assert_eq!(c.line().as_deref(), Some("*\r\n"));
+                            return;
+                        }
                         c.say(&format!("{tag} NO [AUTHENTICATIONFAILED] expired"));
                         continue;
                     }
@@ -349,6 +356,8 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
 #[derive(Default)]
 pub struct SmtpState {
     pub auth: String,
+    pub attempts: Vec<String>,
+    pub reject_auth: usize,
     pub login_tls: Option<bool>,
     pub envelope: Vec<String>,
     pub message: Vec<u8>,
@@ -375,8 +384,16 @@ pub fn smtp(tls: Arc<ServerConfig>, state: Arc<Mutex<SmtpState>>) -> u16 {
                     c.secure();
                 }
                 "AUTH" => {
-                    state.lock().unwrap().auth = data.trim().to_owned();
-                    state.lock().unwrap().login_tls = Some(c.is_tls());
+                    let mut s = state.lock().unwrap();
+                    s.auth = data.trim().to_owned();
+                    s.attempts.push(data.trim().to_owned());
+                    s.login_tls = Some(c.is_tls());
+                    if s.attempts.len() <= s.reject_auth {
+                        c.say("334 eyJzdGF0dXMiOiI0MDEifQ==");
+                        assert_eq!(c.line().as_deref(), Some("\r\n"));
+                        c.say("535 authentication failed");
+                        continue;
+                    }
                     c.say("235 authenticated");
                 }
                 "MAIL" => {

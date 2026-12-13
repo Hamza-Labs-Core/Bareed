@@ -49,7 +49,20 @@ fn token(env: &Env, params: &[(&str, &str)]) -> Result<Value> {
     } else {
         API
     };
-    oauth::exchange(env, &format!("{base}/token"), "Google", EXPIRED, &form)
+    let reply = oauth::exchange(env, &format!("{base}/token"), "Google", EXPIRED, &form)?;
+    if let Some(scope) = reply.get("scope") {
+        if !scope
+            .as_str()
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .any(|s| s == "https://mail.google.com/")
+        {
+            return Err(
+                "Google did not grant Gmail access. Sign in again and allow mail access.".into(),
+            );
+        }
+    }
+    Ok(reply)
 }
 
 pub fn sign_in(config: &Value, env: &Env) -> Result<Value> {
@@ -72,12 +85,7 @@ pub fn sign_in(config: &Value, env: &Env) -> Result<Value> {
             ("code_verifier", &verifier),
         ],
     )?;
-    // Only decode the ID token returned directly by Google's TLS token endpoint.
-    let claims = oauth::claims(val(&reply, "/id_token").split('.').nth(1).unwrap_or(""));
-    let email = val(&claims, "/email");
-    if claims["aud"] != id || claims["email_verified"] != true || !email.contains('@') {
-        return Err("Google did not share a verified email address.".into());
-    }
+    let email = verified_email(&reply, &id)?;
     Ok(
         json!({"provider":"imap","google":true,"email":email,"username":email,
         "imapHost":"imap.gmail.com","imapPort":993,"imapTls":"TLS",
@@ -86,10 +94,43 @@ pub fn sign_in(config: &Value, env: &Env) -> Result<Value> {
     )
 }
 
+// Only decode the ID token returned directly by Google's TLS token endpoint.
+fn verified_email(reply: &Value, id: &str) -> Result<String> {
+    const INVALID: &str = "Google did not share a verified email address.";
+    let mut parts = reply["id_token"].as_str().ok_or(INVALID)?.split('.');
+    let header = parts.next().unwrap_or_default();
+    let claims = oauth::claims(parts.next().ok_or(INVALID)?);
+    let signature = parts.next().ok_or(INVALID)?;
+    let email = val(&claims, "/email");
+    if !oauth::claims(header).is_object()
+        || base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(signature)
+            .is_err()
+        || signature.is_empty()
+        || parts.next().is_some()
+        || !matches!(
+            claims["iss"].as_str(),
+            Some("accounts.google.com" | "https://accounts.google.com")
+        )
+        || claims["aud"] != id
+        || claims["email_verified"] != true
+        || !email.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+        })
+        || email.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(INVALID.into());
+    }
+    Ok(email)
+}
+
 pub fn revoke(config: &Value) {
     if let Some(refresh) = config["oauth"]["refreshToken"].as_str() {
         #[cfg(test)]
-        let Some(base) = config["testEnv"]["authority"].as_str().filter(|s| s.starts_with("http://127.0.0.1:")) else {
+        let Some(base) = config["testEnv"]["authority"]
+            .as_str()
+            .filter(|s| s.starts_with("http://127.0.0.1:"))
+        else {
             return;
         };
         #[cfg(not(test))]
@@ -116,14 +157,13 @@ impl std::fmt::Display for Rejected {
 }
 impl std::error::Error for Rejected {}
 
-fn refresh(io: &mut Io, config: &mut Value, env: &Env) -> Result<()> {
+fn refresh(config: &Value, env: &Env) -> Result<Value> {
     let previous = config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
     let reply = token(
         env,
         &[("grant_type", "refresh_token"), ("refresh_token", previous)],
     )?;
-    config["oauth"] = oauth::credentials(&reply, Some(previous))?;
-    io.emit(&json!({"credentials":{"oauth":config["oauth"]}}))
+    oauth::credentials(&reply, Some(previous))
 }
 
 /// Only a rejection during AUTH can trigger a retry. Never replay SMTP DATA.
@@ -136,24 +176,27 @@ pub fn with_auth<T>(
     if config["google"] != true {
         return run(config);
     }
-    if !config["oauth"]["accessToken"].is_string()
-        || config["oauth"]["expiresAt"].as_i64().unwrap_or(0)
-            <= chrono::Utc::now().timestamp() + 120
-    {
-        refresh(io, config, env)?;
-    }
-    match run(config) {
-        Err(e) if e.is::<Rejected>() => {
-            refresh(io, config, env)?;
-            run(config)
+    if oauth::usable(&config["oauth"]) {
+        match run(config) {
+            Err(e) if e.is::<Rejected>() => {}
+            result => return result,
         }
-        result => result,
     }
+    io.refresh(config, false, |c| refresh(c, env))?;
+    run(config)
 }
 
 #[cfg(test)]
 #[test]
 fn disabled_build_offers_app_password() {
+    if std::env::var_os("BAREED_GOOGLE_CLIENT_ID").is_none()
+        && option_env!("BAREED_GOOGLE_CLIENT_ID").is_none()
+    {
+        assert_eq!(
+            client(&Env::default()).unwrap_err().to_string(),
+            UNAVAILABLE
+        );
+    }
     for (id, secret) in [("", ""), ("", "secret"), ("id", "")] {
         assert_eq!(
             registration(id, secret).unwrap_err().to_string(),
