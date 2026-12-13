@@ -44,7 +44,7 @@ pub fn ask(kind: &str, url: &str) -> Result<Zeroizing<String>> {
         let out = child.wait_with_output()?;
         if let Some(dir) = profile {
             // WebView2 helper processes may outlive their controller briefly.
-            for _ in 0..20 {
+            for _ in 0..60 {
                 if std::fs::remove_dir_all(dir.path()).is_ok() {
                     break;
                 }
@@ -129,8 +129,15 @@ pub fn run() -> Result<()> {
         prompt.set_sms(methods.split(',').any(|s| s == "sms"));
     }
     prompt.set_secret(!matches!(input["kind"].as_str(), Some("address" | "phone")));
-    prompt.on_submit(|value| {
-        let _ = std::io::stdout().lock().write_all(value.as_bytes());
+    // Two clicks or Enters can queue before the loop quits; only the first answer counts.
+    let done = std::cell::RefCell::new(Once::default());
+    prompt.on_submit(move |value| {
+        if !done.borrow_mut().take() {
+            return;
+        }
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(value.as_bytes());
+        let _ = out.flush();
         let _ = slint::quit_event_loop();
     });
     prompt.run()?;
