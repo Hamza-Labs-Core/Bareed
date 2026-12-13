@@ -51,6 +51,8 @@ pub struct CategoryRenameMigration {
     pub messages_done: bool,
     pub events_done: bool,
     pub affected_messages: usize,
+    #[serde(default)]
+    pub cursor: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -87,14 +89,22 @@ struct EventLockState {
 }
 
 /// Exclusive per-event guard serializing concurrent calendar edits/toggles on one event.
-pub struct EventLockGuard {
+pub struct EventLockGuard<'a> {
+    store: &'a Store,
+    key: (String, String),
     state: std::sync::Arc<EventLockState>,
 }
-impl Drop for EventLockGuard {
+impl Drop for EventLockGuard<'_> {
     fn drop(&mut self) {
         let mut busy = self.state.busy.lock().unwrap_or_else(|e| e.into_inner());
         *busy = false;
         self.state.cv.notify_one();
+        let mut locks = self.store.event_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if std::sync::Arc::strong_count(&self.state) == 2
+            && locks.get(&self.key).is_some_and(|v| std::sync::Arc::ptr_eq(v, &self.state))
+        {
+            locks.remove(&self.key);
+        }
     }
 }
 /// Whether a store error is a lock conflict or a busy store, which clears
@@ -786,7 +796,7 @@ impl Store {
             return Ok(false);
         }
         for (name, value) in patch.as_object().ok_or("Invalid credentials")? {
-            if !matches!(name.as_str(), "oauth") {
+            if name != "oauth" && !(name == "categoryConsentMissing" && value.is_boolean()) {
                 return Err("Unexpected credential field".into());
             }
             config[name] = value.clone();
@@ -822,6 +832,7 @@ impl Store {
             .transpose()?
             .unwrap_or_else(uid);
         config["id"] = json!(id);
+        config.as_object_mut().unwrap().remove("categoryConsentMissing");
         tx.put(lookup, id.as_bytes())?;
         tx.put(key(&["account", &id]), self.pack(&config))?;
         self.commit(tx)?;
@@ -908,35 +919,37 @@ impl Store {
         id: &str,
         item: Option<&Value>,
     ) -> Result<()> {
-        let tx = self.tx();
-        let actual = tx
-            .get_for_update(key(&["organizer-version", account, kind]), true)?
-            .unwrap_or_default();
-        if actual != version {
-            return Ok(());
-        }
-        let k = Self::record_key(account, kind, id);
-        if let Some(item) = item {
-            let mut item = item.clone();
-            if item["categories"].is_array() {
-                item["categories"] = json!(crate::categories::names_of(&item));
+        self.retrying(|| {
+            let tx = self.tx();
+            let actual = tx
+                .get_for_update(key(&["organizer-version", account, kind]), true)?
+                .unwrap_or_default();
+            if actual != version {
+                return Ok(());
             }
-            if let Some(old) = tx.get_for_update(&k, true)? {
-                let old_val = self.unpack(&old)?;
-                if kind == "calendar" && tx.get(key(&["cal-dirty", account, id]))?.is_some() {
-                    item["categories"] = json!(crate::categories::names_of(&old_val));
+            let k = Self::record_key(account, kind, id);
+            if let Some(item) = item {
+                let mut item = item.clone();
+                if item["categories"].is_array() {
+                    item["categories"] = json!(crate::categories::names_of(&item));
                 }
-                if old_val == item {
-                    return Ok(());
+                if let Some(old) = tx.get_for_update(&k, true)? {
+                    let old_val = self.unpack(&old)?;
+                    if kind == "calendar" && tx.get(key(&["cal-dirty", account, id]))?.is_some() {
+                        item["categories"] = json!(crate::categories::names_of(&old_val));
+                    }
+                    if old_val == item {
+                        return Ok(());
+                    }
                 }
+                tx.put(k, self.pack(&item))?;
+            } else {
+                tx.delete(k)?;
             }
-            tx.put(k, self.pack(&item))?;
-        } else {
-            tx.delete(k)?;
-        }
-        self.commit(tx)?;
-        self.changed(kind);
-        Ok(())
+            self.commit(tx)?;
+            self.changed(kind);
+            Ok(())
+        })
     }
     fn changed(&self, kind: &str) {
         if kind == "calendar" {
@@ -2068,12 +2081,13 @@ impl Store {
             .contains_key(account)
     }
     /// Acquires the exclusive per-event lock serializing calendar edits and category toggles.
-    pub fn lock_event(&self, account: &str, event_id: &str) -> EventLockGuard {
+    pub fn lock_event(&self, account: &str, event_id: &str) -> EventLockGuard<'_> {
+        let key = (account.to_owned(), event_id.to_owned());
         let state = self
             .event_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry((account.to_owned(), event_id.to_owned()))
+            .entry(key.clone())
             .or_default()
             .clone();
         let mut busy = state.busy.lock().unwrap_or_else(|e| e.into_inner());
@@ -2082,7 +2096,7 @@ impl Store {
         }
         *busy = true;
         drop(busy);
-        EventLockGuard { state }
+        EventLockGuard { state, store: self, key }
     }
     /// Updates only the `categories` field of a calendar event from its latest
     /// stored record, advancing `organizer-version` so no stale refresh clobbers it.
@@ -2090,12 +2104,12 @@ impl Store {
         let deduped = crate::categories::dedupe_names(cats.iter().cloned());
         self.retrying(|| {
             let tx = self.tx();
+            Self::mark_organizer_edit(&tx, account, "calendar")?;
             let k = Self::record_key(account, "calendar", event_id);
             let bytes = tx
                 .get_for_update(&k, true)?
                 .ok_or("This item is no longer available.")?;
             let mut ev = self.unpack(&bytes)?;
-            Self::mark_organizer_edit(&tx, account, "calendar")?;
             ev["categories"] = json!(deduped);
             tx.put(k, self.pack(&ev))?;
             self.commit(tx)
@@ -2393,8 +2407,19 @@ impl Store {
         while !migration.messages_done && batches_run < max_batches {
             let mut msg_ids = vec![];
             let mut seen = std::collections::HashSet::new();
-            for row in self.rows(key(&["label", account])) {
+            let mut next = migration.clone();
+            let mut scanned = 0;
+            let prefix = key(&["label", account]);
+            let mut opts = ReadOptions::default();
+            opts.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+            let after = migration.cursor.as_deref();
+            for row in self.db.iterator_opt(IteratorMode::From(after.unwrap_or(&prefix), Direction::Forward), opts)
+                .filter(|r| r.as_ref().map_or(true, |(k, _)| Some(k.as_ref()) != after))
+                .take(batch_size)
+            {
                 let (rk, _) = row?;
+                scanned += 1;
+                next.cursor = Some(rk.to_vec());
                 let parts = split_key(&rk);
                 if parts.len() == 5 {
                     let cat = String::from_utf8_lossy(parts[2]);
@@ -2402,17 +2427,13 @@ impl Store {
                         let mid = String::from_utf8_lossy(parts[4]).into_owned();
                         if seen.insert(mid.clone()) {
                             msg_ids.push(mid);
-                            if msg_ids.len() >= batch_size {
-                                break;
-                            }
                         }
                     }
                 }
             }
-            if msg_ids.is_empty() {
-                migration.messages_done = true;
-                self.save_category_rename_migration(account, migration)?;
-                break;
+            if scanned < batch_size {
+                next.messages_done = true;
+                next.cursor = None;
             }
             msg_ids.sort();
             let batch_affected = self.retrying(|| {
@@ -2474,21 +2495,33 @@ impl Store {
                         affected += 1;
                     }
                 }
-                let mut next = migration.clone();
+                let mut next = next.clone();
                 next.affected_messages += affected;
                 tx.put(key(&["cat-rename", account]), self.pack(&serde_json::to_value(&next)?))?;
                 self.commit(tx)?;
                 Ok(affected)
             })?;
-            migration.affected_messages += batch_affected;
+            next.affected_messages += batch_affected;
+            *migration = next;
             batches_run += 1;
         }
 
         // Phase 2: bounded calendar event batches (with organizer-version bump and Graph queue).
         while migration.messages_done && !migration.events_done && batches_run < max_batches {
             let mut ev_ids = vec![];
-            for row in self.rows(key(&["record", account, "calendar"])) {
-                let (_, bytes) = row?;
+            let mut next = migration.clone();
+            let mut scanned = 0;
+            let prefix = key(&["record", account, "calendar"]);
+            let mut opts = ReadOptions::default();
+            opts.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+            let after = migration.cursor.as_deref();
+            for row in self.db.iterator_opt(IteratorMode::From(after.unwrap_or(&prefix), Direction::Forward), opts)
+                .filter(|r| r.as_ref().map_or(true, |(k, _)| Some(k.as_ref()) != after))
+                .take(batch_size)
+            {
+                let (rk, bytes) = row?;
+                scanned += 1;
+                next.cursor = Some(rk.to_vec());
                 let ev = self.unpack(&bytes)?;
                 if crate::categories::names_of(&ev)
                     .iter()
@@ -2497,25 +2530,25 @@ impl Store {
                     let eid = val(&ev, "/id");
                     if !eid.is_empty() {
                         ev_ids.push(eid);
-                        if ev_ids.len() >= batch_size {
-                            break;
-                        }
                     }
                 }
             }
-            if ev_ids.is_empty() {
-                migration.events_done = true;
-                self.save_category_rename_migration(account, migration)?;
-                break;
+            if scanned < batch_size {
+                next.events_done = true;
+                next.cursor = None;
             }
             ev_ids.sort();
             ev_ids.dedup();
+            let _guards: Vec<_> = ev_ids.iter().map(|id| self.lock_event(account, id)).collect();
             let cal_changed = self.retrying(|| {
                 let tx = self.tx();
                 if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
                     return Err("Account not found".into());
                 }
                 let provider = self.provider_of_tx(&tx, account)?;
+                if !ev_ids.is_empty() {
+                    Self::mark_organizer_edit(&tx, account, "calendar")?;
+                }
                 let mut changed_any = false;
                 for eid in &ev_ids {
                     let ek = Self::record_key(account, "calendar", eid);
@@ -2541,7 +2574,6 @@ impl Store {
                     if changed {
                         ev["categories"] = json!(next_cats);
                         tx.put(ek, self.pack(&ev))?;
-                        Self::mark_organizer_edit(&tx, account, "calendar")?;
                         if provider == "outlook" {
                             let cal_id = val(&ev, "/calendarId");
                             self.queue_calendar(
@@ -2555,9 +2587,11 @@ impl Store {
                         changed_any = true;
                     }
                 }
+                tx.put(key(&["cat-rename", account]), self.pack(&serde_json::to_value(&next)?))?;
                 self.commit(tx)?;
                 Ok(changed_any)
             })?;
+            *migration = next;
             if cal_changed {
                 self.calendar_changed();
             }
@@ -2603,6 +2637,7 @@ impl Store {
             messages_done: false,
             events_done: false,
             affected_messages: 0,
+            cursor: None,
         };
         let updated = self.apply_rename_master_step(account, &mut migration)?;
         self.apply_rename_batches(account, &mut migration, CATEGORY_RENAME_BATCH, usize::MAX)?;
@@ -2709,9 +2744,13 @@ impl Store {
             })
             .collect()
     }
+    pub fn calendar_pending(&self, k: &[u8]) -> Result<bool> {
+        Ok(self.db.get(k)?.is_some())
+    }
     pub fn ack_calendar(&self, account: &str, event_id: &str, k: &[u8]) -> Result<()> {
         self.retrying(|| {
             let tx = self.tx();
+            Self::mark_organizer_edit(&tx, account, "calendar")?;
             if tx.get_for_update(k, true)?.is_none() {
                 return Ok(());
             }
@@ -2761,6 +2800,14 @@ impl Store {
         action: &Value,
     ) -> Result<()> {
         let action_type = val(action, "/type");
+        let mut cleaned;
+        let action = if matches!(action_type.as_str(), "categorize" | "uncategorize") {
+            cleaned = action.clone();
+            cleaned["value"] = json!(crate::categories::clean_name(&val(action, "/value"))?);
+            &cleaned
+        } else {
+            action
+        };
         let (field, value) = match action_type.as_str() {
             "mark read" => ("isRead", json!(true)),
             "mark unread" => ("isRead", json!(false)),
@@ -2768,7 +2815,7 @@ impl Store {
             "unflag" => ("flagged", json!(false)),
             "move" => ("folder", action["value"].clone()),
             "categorize" => {
-                let name = crate::categories::clean_name(&val(action, "/value"))?;
+                let name = val(action, "/value");
                 let mut cats = crate::categories::names_of(msg);
                 if !cats.iter().any(|s| crate::categories::same_name(s, &name)) {
                     cats.push(name);
@@ -2855,6 +2902,9 @@ impl Store {
         Self::mark_organizer_edit(&tx, account, kind)?;
         if let Some(data) = tx.get_for_update(&k, true)? {
             let old = self.unpack(&data)?;
+            if kind == "calendar" && tx.get(key(&["cal-dirty", account, &id]))?.is_some() {
+                item["categories"] = json!(crate::categories::names_of(&old));
+            }
             if old["delivery"].is_string() {
                 return Err("Check this draft's delivery status before editing.".into());
             }
@@ -3111,10 +3161,15 @@ impl Store {
     }
     /// Stores a message as the provider has it, unless it has local changes
     /// still waiting for the server. A lock conflict is retried.
+    #[cfg(test)]
     pub fn merge_remote(&self, account: &str, remote: &str, patch: &Value, rules: &[Value]) -> Result<()> {
-        self.retrying(|| self.merge_remote_once(account, remote, patch, rules))
+        self.merge_remote_labels(account, remote, patch, rules, &Default::default())
     }
-    fn merge_remote_once(&self, account: &str, remote: &str, patch: &Value, rules: &[Value]) -> Result<()> {
+    pub fn merge_remote_labels(&self, account: &str, remote: &str, patch: &Value, rules: &[Value],
+        bridge_label_folders: &std::collections::HashSet<String>) -> Result<()> {
+        self.retrying(|| self.merge_remote_once(account, remote, patch, rules, bridge_label_folders))
+    }
+    fn merge_remote_once(&self, account: &str, remote: &str, patch: &Value, rules: &[Value], bridge_label_folders: &std::collections::HashSet<String>) -> Result<()> {
         let tx = self.tx();
         let rk = key(&["remote", account, remote]);
         let id = tx
@@ -3142,20 +3197,23 @@ impl Store {
         let mut msg = old.clone().unwrap_or_else(|| json!({}));
         let patch_obj = patch.as_object().ok_or("Malformed provider message")?;
         for (k, v) in patch_obj {
-            msg[k] = v.clone();
+            if k != "localCategories" {
+                msg[k] = v.clone();
+            }
         }
         if patch_obj.contains_key("categories") && msg["categories"].is_array() {
             let mut merged = crate::categories::names_of(&msg);
-            // On IMAP, categories whose Base32 keyword exceeds the server-safe
-            // length cap live locally only; never let a server sync wipe them.
             if let Some(previous) = &old {
-                if self.provider_of_tx(&tx, account)? == "imap" {
-                    for local_cat in crate::categories::names_of(previous) {
-                        if crate::provider::mime::category_flag_checked(&local_cat).is_none()
-                            && !merged.iter().any(|c| crate::categories::same_name(c, &local_cat))
-                        {
-                            merged.push(local_cat);
-                        }
+                let provider = self.provider_of_tx(&tx, account)?;
+                for local in crate::categories::names_of(previous) {
+                    let preserve = match provider.as_str() {
+                        "proton" => !bridge_label_folders.iter().any(|id| crate::categories::same_name(id, &local)),
+                        "imap" => patch["localCategories"] == true
+                            || crate::provider::mime::category_flag_checked(&local).is_none(),
+                        _ => false,
+                    };
+                    if preserve && !merged.iter().any(|c| crate::categories::same_name(c, &local)) {
+                        merged.push(local);
                     }
                 }
             }
@@ -3449,5 +3507,54 @@ mod conversation_write_tests {
             tx.put(&k, self.pack(&msg)).unwrap();
             tx.commit().unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod category_concurrency_tests {
+    use super::*;
+
+    #[test]
+    fn event_guards_prune_and_refresh_races_follow_version_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for id in 0..256 {
+            let _guard = store.lock_event("a", &id.to_string());
+        }
+        assert!(store.event_locks.lock().unwrap().is_empty());
+        store.save_item("a", "calendar", json!({"id":"e"})).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    for _ in 0..40 {
+                        let v = store.organizer_version("a", "calendar").unwrap();
+                        store.cache_organizer("a", "calendar", &v, "e", Some(&json!({"id":"e","subject":"sync"}))).unwrap();
+                    }
+                });
+            }
+            for _ in 0..40 {
+                store.update_event_categories("a", "e", &["Work".into()]).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn orphaned_labels_advance_persisted_cursor_and_background_jobs_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save_config("a", &json!({"provider":"proton","id":"a"})).unwrap();
+        store.create_category("a", "Old", "preset0", Some("c")).unwrap();
+        for i in 0..600 {
+            store.db.put(key(&["label","a","Old","sort",&format!("{i:04}")]), []).unwrap();
+        }
+        let result = crate::jobs::execute(&store, "a", json!({"op":"categories-rename","body":{"id":"c","name":"New"}})).unwrap();
+        assert_eq!(result["continuing"], true);
+        let checkpoint = || store.category_rename_migration("a").unwrap().unwrap().cursor.unwrap();
+        let first = checkpoint();
+        let step = || crate::jobs::execute(&store, "a", json!({"op":"continue-rename"})).unwrap();
+        assert_eq!(step()["done"], false);
+        assert!(checkpoint() > first);
+        assert_eq!(step()["done"], true);
+        assert!(store.category_rename_migration("a").unwrap().is_none());
     }
 }

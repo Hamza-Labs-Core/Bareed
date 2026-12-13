@@ -181,6 +181,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     c.say(&format!("* {n} EXISTS"));
                     c.say(&format!("* OK [UIDVALIDITY {v}] valid"));
                     match &s.permanent_flags_override {
+                        _ if cmd == "EXAMINE" => c.say("* OK [PERMANENTFLAGS ()] read only"),
                         Some(None) => {}
                         Some(Some(flags)) => c.say(&format!("* OK [PERMANENTFLAGS ({flags})] custom")),
                         None if s.allow_keywords => {

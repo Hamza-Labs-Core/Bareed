@@ -208,6 +208,15 @@ pub(crate) fn apply_category_toggle(current: &[String], name: &str, add: bool) -
     assigned
 }
 
+fn overlay_toggles(mut cats: Vec<String>, pending: &[(String, bool, CategoryToggle)], account: &str, calendar: bool, item: &str) -> Vec<String> {
+    for (a, cal, t) in pending {
+        if a == account && *cal == calendar && t.item_id == item {
+            cats = apply_category_toggle(&cats, &t.name, t.added);
+        }
+    }
+    cats
+}
+
 /// Computes the reverted category list when an optimistic toggle fails.
 /// On immediate queue rejection (`exact_previous == true`), restores the exact
 /// snapshot from before the click. On asynchronous provider failure, undoes
@@ -300,6 +309,7 @@ pub struct Workspace {
     auto_reply_due: std::cell::Cell<Option<chrono::DateTime<chrono::Utc>>>,
     /// Optimistic category toggle awaiting dispatch, for rollback on rejection/failure.
     last_category_toggle: Option<CategoryToggle>,
+    pending_toggles: Vec<(String, bool, CategoryToggle)>,
 }
 impl Workspace {
     pub fn new(reader: crate::reader::Reader, accounts: Vec<Account>) -> Result<Self> {
@@ -351,6 +361,7 @@ impl Workspace {
             auto_reply_versions: Default::default(),
             auto_reply_due: Default::default(),
             last_category_toggle: None,
+            pending_toggles: vec![],
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
@@ -669,7 +680,10 @@ impl Workspace {
         }
         ui.set_agenda_picked(picked.map_or(-1, |i| i as i32));
         ui.set_cal_detail(picked.map(|_| calendar::details(&self.selected)).unwrap_or_default().into());
-        let cal_cats = picked.map(|i| events[i].categories.clone()).unwrap_or_default();
+        let cal_cats = self.overlay_pending(picked.map(|i| events[i].categories.clone()).unwrap_or_default());
+        if picked.is_some() {
+            self.selected["categories"] = json!(cal_cats);
+        }
         ui.set_cal_chips(detail_chips(&cal_cats, &self.current().categories));
         ui.set_cal_invite(picked.is_some() && self.current().provider == "outlook" && calendar::is_invite(&self.selected));
         ui.set_cal_picked(self.selected_id.clone().into());
@@ -910,7 +924,6 @@ impl Workspace {
                             }
                         }
                         body = val(&v, "/body/content");
-                        ui.set_reading_chips(detail_chips(&categories::names_of(&v), &self.current().categories));
                         self.show_attachments(&v, ui);
                         let formatted = val(&v, "/richBody");
                         if !formatted.is_empty() {
@@ -959,6 +972,11 @@ impl Workspace {
                 ui.set_text_previous(styled.is_none() && v["textPart"].as_u64().unwrap_or(0) > 0);
                 ui.set_text_next(styled.is_none() && v["moreText"] == true);
                 self.selected = v;
+                if self.section == "Mail" && self.selected.is_object() {
+                    let cats = self.overlay_pending(categories::names_of(&self.selected));
+                    self.selected["categories"] = json!(cats);
+                    ui.set_reading_chips(detail_chips(&cats, &self.current().categories));
+                }
             }
         } else if self.needs_mailbox() && !self.connected() {
             title = "Connect a mailbox".into();
@@ -2068,16 +2086,29 @@ impl Workspace {
         }
         self.sync_category_ui(ui);
     }
-    /// Reconciles the currently selected item's visible categories with what
-    /// the provider confirmed.
-    pub fn reconcile_selected_categories(&mut self, item_id: &str, cats: &Value, ui: &Desktop) {
-        if self.selected_id != item_id || !self.selected.is_object() || !cats.is_array() {
+    pub fn track_category_toggle(&mut self, toggle: CategoryToggle) {
+        self.pending_toggles.push((self.current().id.clone(), self.section == "Calendar", toggle));
+    }
+    fn overlay_pending(&self, cats: Vec<String>) -> Vec<String> {
+        overlay_toggles(cats, &self.pending_toggles, &self.current().id, self.section == "Calendar", &self.selected_id)
+    }
+    // Called before the form/version check. The user can open an unrelated
+    // editor while the worker is still waiting for Graph.
+    pub fn finish_category_toggle(&mut self, account: &str, toggle: &CategoryToggle, result: Option<&Value>, ui: &Desktop) {
+        let Some(index) = self.pending_toggles.iter().position(|(a, _, t)| a == account && t == toggle) else { return };
+        let (_, calendar, _) = self.pending_toggles.remove(index);
+        if self.current().id != account || self.selected_id != toggle.item_id
+            || calendar != (self.section == "Calendar") || !self.selected.is_object()
+        {
             return;
         }
-        let normalized = categories::names_of(&json!({"categories": cats}));
-        if let Some(obj) = self.selected.as_object_mut() {
-            obj.insert("categories".into(), json!(normalized));
-        }
+        let current = categories::names_of(&self.selected);
+        let confirmed = match result {
+            None => revert_category_toggle_list(&current, toggle, false),
+            Some(v) if v["categories"].is_array() => categories::names_of(v),
+            Some(_) => apply_category_toggle(&current, &toggle.name, toggle.added),
+        };
+        self.selected["categories"] = json!(self.overlay_pending(confirmed));
         self.sync_category_ui(ui);
     }
     /// Opens the Manage / New Category dialog behind the Categorize menu.
@@ -3118,6 +3149,17 @@ mod account_settings_tests {
         assert!(opts[0].checked && opts[0].has_color, "case-insensitive check for Bills");
         assert!(!opts[1].checked, "Work unchecked");
         assert!(opts[4].checked && !opts[4].has_color && opts[4].name == "Legacy", "non-master assigned category still uncheckable");
+    }
+
+    #[test]
+    fn pending_toggles_overlay_only_the_same_account_item_and_kind() {
+        let toggle = CategoryToggle { item_id:"e".into(), previous:vec![], name:"Work".into(), added:true };
+        let pending = vec![("a".into(), true, toggle)];
+        let overlay = |a, cal, id| overlay_toggles(vec!["VIP".into()], &pending, a, cal, id);
+        assert_eq!(overlay("a", true, "e"), ["VIP", "Work"]);
+        assert_eq!(overlay("b", true, "e"), ["VIP"]);
+        assert_eq!(overlay("a", false, "e"), ["VIP"]);
+        assert_eq!(overlay("a", true, "x"), ["VIP"]);
     }
 
     #[test]

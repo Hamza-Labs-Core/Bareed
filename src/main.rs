@@ -145,9 +145,14 @@ struct Work {
 struct WorkQueues {
     local: mpsc::SyncSender<Work>,
     provider: mpsc::SyncSender<Work>,
+    toggles: mpsc::SyncSender<Work>,
 }
 impl WorkQueues {
     fn submit(&self, work: Work, network_account: bool, outlook: bool) -> bool {
+        // Preserve click order even when provider workers finish out of order.
+        if work.category_toggle.is_some() {
+            return self.toggles.try_send(work).is_ok();
+        }
         let network = match work.request["op"].as_str() {
             Some("account" | "autoconfig" | "sync" | "refresh-organizer" | "check-invitation" | "auto-replies-read" | "auto-replies") => true,
             Some("categories-create" | "categories-recolor" | "categories-rename" | "categories-delete" | "categories-sync" | "event-categories") => outlook,
@@ -183,6 +188,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 }
                 ui.set_status("Background workers are busy. Try again shortly.".into());
             } else {
+                if let Some(toggle) = category_toggle {
+                    w.track_category_toggle(toggle);
+                }
                 if writes {
                     w.writes_pending += 1;
                 }
@@ -201,7 +209,52 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
         _ => {}
     }
 }
+// One bounded job per account per turn. A restart picks up committed master
+// edits even for local calendars and accounts without automatic sync.
+fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::Sender<String> {
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut pending = std::collections::VecDeque::new();
+        loop {
+            if pending.is_empty() {
+                let Ok(account) = rx.recv() else { break };
+                pending.push_back(account);
+            }
+            for account in rx.try_iter() {
+                if !pending.contains(&account) {
+                    pending.push_back(account);
+                }
+            }
+            let account = pending.pop_front().unwrap();
+            let result = jobs::execute(&store, &account, json!({"op":"continue-rename"}));
+            let (status, done) = match result {
+                Ok(v) if v.is_null() => continue,
+                Ok(v) => {
+                    let count = v["affected"].as_u64().unwrap_or(0);
+                    if v["done"] == true {
+                        (format!("Category renamed. Updated {count} messages."), true)
+                    } else {
+                        pending.push_back(account.clone());
+                        (format!("Renaming category... Updated {count} messages."), false)
+                    }
+                }
+                Err(e) => (format!("Category rename paused. {e}"), true),
+            };
+            let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
+                if w.current().id == account && ui.get_form().is_empty() {
+                    if done {
+                        let _ = w.refresh(&ui);
+                    }
+                    ui.set_status(status.into());
+                }
+            }));
+        }
+    });
+    tx
+}
+
 fn workers(
+    renames: mpsc::Sender<String>,
     store: Arc<store::Store>,
     rx: mpsc::Receiver<Work>,
     weak: slint::Weak<Desktop>,
@@ -209,6 +262,7 @@ fn workers(
 ) {
     let rx = Arc::new(Mutex::new(rx));
     for _ in 0..count {
+        let renames = renames.clone();
         let rx = rx.clone();
         let store = store.clone();
         let weak = weak.clone();
@@ -219,6 +273,9 @@ fn workers(
             let checked_message = store::val(&work.request, "/body/message");
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
             let result = jobs::execute(&store, &work.account, work.request);
+            let resume = (op == "sync" || op.starts_with("categories-"))
+                && store.category_rename_migration(&work.account).ok().flatten().is_some_and(|m| m.master_updated);
+            let resume_account = work.account.clone();
             // The job is done with the picked files.
             drop(work._files);
             // Which calendars failed a calendar refresh (none when it worked).
@@ -281,6 +338,10 @@ fn workers(
                         }
                         return;
                     }
+                    if let Some(toggle) = &category_toggle {
+                        let confirmed = result.as_ref().ok().filter(|v| !v["error"].is_string());
+                        w.finish_category_toggle(&account, toggle, confirmed, &ui);
+                    }
                     // Removing a mailbox other than the one shown is still this view's action.
                     let other_account = matches!(op.as_str(), "remove-account" | "signature" | "auto-replies" | "auto-replies-read");
                     if (w.current().id != account && !other_account)
@@ -304,17 +365,9 @@ fn workers(
                     }
                     match result {
                         Err(e) => {
-                            if let Some(toggle) = &category_toggle {
-                                w.revert_category_toggle(toggle, false, &ui);
-                                let _ = w.refresh(&ui);
-                            }
                             ui.set_status(e.into());
                         }
                         Ok(v) if v["error"].is_string() => {
-                            if let Some(toggle) = &category_toggle {
-                                w.revert_category_toggle(toggle, false, &ui);
-                                let _ = w.refresh(&ui);
-                            }
                             if let Some(id) = v["draftId"].as_str() {
                                 w.failed_draft(id, v["revision"].as_u64());
                             }
@@ -328,10 +381,8 @@ fn workers(
                             }
                         }
                         Ok(v) => {
-                            if op == "event-categories" && v["categories"].is_array() {
-                                if let Some(toggle) = &category_toggle {
-                                    w.reconcile_selected_categories(&toggle.item_id, &v["categories"], &ui);
-                                }
+                            if v["continuing"] == true {
+                                w.close_category_dialog(&ui);
                             }
                             let is_cat_op = matches!(
                                 op.as_str(),
@@ -355,6 +406,7 @@ fn workers(
                                     "conversation" | "event-categories" => String::new(),
                                     "categories-create" => "Category created.".into(),
                                     "categories-recolor" => "Category updated.".into(),
+                                    "categories-rename" if v["continuing"] == true => "Renaming category...".into(),
                                     "categories-rename" => match v["affected"].as_u64().unwrap_or(0) {
                                         0 => "Category saved.".into(),
                                         1 => "Category renamed and updated 1 message.".into(),
@@ -383,6 +435,9 @@ fn workers(
                     }
                 })
             });
+            if resume {
+                let _ = renames.send(resume_account);
+            }
         });
     }
 }
@@ -597,7 +652,8 @@ fn start() -> Result<()> {
     );
     let (local, rx) = mpsc::sync_channel::<Work>(16);
     let (provider, provider_rx) = mpsc::sync_channel::<Work>(16);
-    let send = WorkQueues { local, provider };
+    let (toggles, toggle_rx) = mpsc::sync_channel::<Work>(16);
+    let send = WorkQueues { local, provider, toggles };
     QUEUES.with(|q| *q.borrow_mut() = Some(send.clone()));
     let (theme_tx, theme_rx) = mpsc::channel::<String>();
     ui.set_status("Opening mailbox...".into());
@@ -712,8 +768,14 @@ fn start() -> Result<()> {
                     courier.notify(title, text, reminders::SYSTEM_NOTIFY_WAIT)
                 });
                 CLOCK.with(|c| *c.borrow_mut() = Some(clock));
-                workers(store.clone(), provider_rx, ui.as_weak(), 2);
-                workers(store.clone(), rx, ui.as_weak(), 2);
+                let renames = rename_worker(store.clone(), ui.as_weak());
+                for a in &accounts {
+                    let _ = renames.send(a.id.clone());
+                }
+                let _ = renames.send(calendar::LOCAL.to_owned());
+                workers(renames.clone(), store.clone(), provider_rx, ui.as_weak(), 2);
+                workers(renames.clone(), store.clone(), toggle_rx, ui.as_weak(), 1);
+                workers(renames, store.clone(), rx, ui.as_weak(), 2);
                 let reader = reader::Reader::new(store.clone(), ui.as_weak());
                 match Workspace::new(reader, accounts) {
                     Ok(mut w) => {

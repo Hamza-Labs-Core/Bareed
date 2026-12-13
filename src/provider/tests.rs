@@ -866,11 +866,12 @@ fn graph_master_categories_crud_and_message_uncategorize() {
     result.unwrap();
     assert_eq!(events[0]["category"]["color"], "preset4");
     let (events, result) = run_with(
-        json!({"op":"category-rename","id":"cat-1","name":"Invoices","color":"preset9","config":outlook(&url, &url)}),
+        json!({"op":"category-create","name":"Invoices","color":"preset9","config":outlook(&url, &url)}),
         &[],
     );
     result.unwrap();
     assert_eq!(events[0]["category"], json!({"id":"id-Invoices","displayName":"Invoices","color":"preset9"}));
+    run_with(json!({"op":"category-delete","id":"cat-1","config":outlook(&url, &url)}), &[]).1.unwrap();
     run_with(json!({"op":"category-delete","id":"gone","config":outlook(&url, &url)}), &[]).1.unwrap();
 
     let calls: Vec<(String, String, Value)> = log
@@ -977,10 +978,11 @@ fn imap_keywords_round_trip_with_permanentflags_and_stay_local_without() {
     assert!(err.to_string().contains("did not retain"), "{err}");
     state.lock().unwrap().forget_flags = false;
 
-    // Without PERMANENTFLAGS \*: categorize/uncategorize succeed locally (no STORE sent) and sync omits categories.
+    // Without PERMANENTFLAGS \*: categorize/uncategorize succeed locally (no STORE sent) and sync retains local categories.
     {
         let mut s = state.lock().unwrap();
         s.allow_keywords = false;
+        s.keywords.insert(flag.clone());
         s.stored.clear();
     }
     assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Local Only"})).unwrap(), key);
@@ -992,7 +994,8 @@ fn imap_keywords_round_trip_with_permanentflags_and_stay_local_without() {
         .iter()
         .find_map(|e| e["heads"].as_array().and_then(|h| h.first()).cloned())
         .unwrap();
-    assert!(head.get("categories").is_none(), "sync without PERMANENTFLAGS \\* must not wipe local categories");
+    assert_eq!(head["localCategories"], true);
+    assert_eq!(head["categories"], json!(["Bills & Tax"]));
     c.logout();
 }
 
@@ -1035,12 +1038,17 @@ fn graph_rename_auth_retry_on_delete_never_repeats_post_and_consent_error_names_
 
     // POST succeeds on initial token; DELETE gets 403 -> retries ONLY DELETE after token upgrade.
     let (events, result) = run_with(
-        json!({"op":"category-rename","id":"g-old","name":"Finance","color":"preset4","config":outlook(&url, &url)}),
+        json!({"op":"category-create","name":"Finance","color":"preset4","config":outlook(&url, &url)}),
+        &[],
+    );
+    result.unwrap();
+    assert_eq!(events[0]["category"]["id"], "g-new");
+    let (events, result) = run_with(
+        json!({"op":"category-delete","id":"g-old","config":outlook(&url, &url)}),
         &[],
     );
     result.unwrap();
     assert_eq!(events[0]["credentials"]["oauth"]["refreshToken"], "r-upgraded");
-    assert_eq!(events[1]["category"]["id"], "g-new");
     let posts = log
         .lock()
         .unwrap()
@@ -1085,7 +1093,7 @@ fn imap_empty_omitted_specific_permanentflags_oversized_unicode_and_stored_spell
     let key = imap::remote_key("INBOX", 42, 7);
 
     // 1. Omitted PERMANENTFLAGS, empty PERMANENTFLAGS (), and specific-only PERMANENTFLAGS (no \*):
-    //    apply keeps local-only (no STORE) and sync omits categories so local categories survive.
+    //    apply keeps local-only (no STORE) and sync retains local categories so local categories survive.
     let specific = format!(r"\Seen \Flagged {}", mime::category_flag("Bills"));
     for ov in [None, Some(String::new()), Some(specific)] {
         {
@@ -1100,9 +1108,9 @@ fn imap_empty_omitted_specific_permanentflags_oversized_unicode_and_stored_spell
         imap::sync(&mut io, &config, &mut c, &folders, &json!({})).unwrap();
         let evs = events(&out);
         let head = evs.iter().find_map(|e| e["heads"].as_array().and_then(|h| h.first()).cloned()).unwrap();
-        assert!(head.get("categories").is_none(), "head must omit categories for {ov:?}");
+        assert_eq!(head["localCategories"], true);
         let msg = evs.iter().find_map(|e| e.get("message").cloned()).unwrap();
-        assert!(msg.get("categories").is_none(), "message must omit categories for {ov:?}");
+        assert_eq!(msg["localCategories"], true);
     }
 
     // 2. Oversized Unicode category name exceeds MAX_IMAP_KEYWORD_LEN -> kept local-only, no STORE.

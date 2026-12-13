@@ -731,7 +731,7 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
     }
     for folder in folders.iter().filter(|f| f["role"] != "label") {
         let fid = val(folder, "/id");
-        let meta = c.select(&fid, true)?;
+        let meta = c.select(&fid, proton)?;
         let validity = meta.validity;
         let no_keywords = !allows_arbitrary_keywords(&meta.permanent_flags);
         let ids = c.search_all()?;
@@ -744,8 +744,10 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                     let mut head = mime::flags(row.flags.as_deref().unwrap_or_default());
                     head["remote"] = json!(remote_key(&fid, validity, uid as u64));
                     head["folder"] = json!(fid);
-                    if proton || no_keywords {
+                    if proton {
                         head.as_object_mut().unwrap().remove("categories");
+                    } else if no_keywords {
+                        head["localCategories"] = json!(true);
                     }
                     head
                 })
@@ -767,7 +769,10 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                 for k in ["isRead", "flagged"] {
                     msg[k] = state[k].clone();
                 }
-                if !proton && !no_keywords {
+                if !proton {
+                    if no_keywords {
+                        msg["localCategories"] = json!(true);
+                    }
                     msg["categories"] = state["categories"].clone();
                 }
                 msg["folder"] = json!(fid);

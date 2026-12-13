@@ -106,6 +106,14 @@ fn watch_parent() {
     });
 }
 
+pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
+    json!({
+        "error":e.to_string().chars().take(300).collect::<String>(),
+        "uncertain":e.downcast_ref::<Uncertain>().is_some(),
+        "status":graph::status_of(e)
+    })
+}
+
 /// Entry point for `--provider`. Never returns.
 pub fn main() -> ! {
     #[cfg(unix)]
@@ -113,8 +121,7 @@ pub fn main() -> ! {
     let mut io = Io::new(std::io::BufReader::new(std::io::stdin()), std::io::stdout());
     let outcome = io.receive().and_then(|req| run(&mut io, req, &Env::default()));
     if let Err(e) = outcome {
-        let message: String = e.to_string().chars().take(300).collect();
-        let _ = io.emit(&json!({"error":message,"uncertain":e.downcast_ref::<Uncertain>().is_some()}));
+        let _ = io.emit(&provider_error(e.as_ref()));
     }
     std::process::exit(0)
 }
@@ -154,7 +161,13 @@ fn with_settings<T>(
             config["oauth"] = fresh.clone();
             io.emit(&json!({"credentials":{"oauth":fresh}}))?;
             *g = graph::Graph::new(&token, env);
-            f(g)
+            f(g).map_err(|err| {
+                if graph::status_of(err.as_ref()) == Some(403) {
+                    needs_consent.to_owned().into()
+                } else {
+                    err
+                }
+            })
         }
         Err(e) => Err(e),
     }
@@ -229,22 +242,6 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     })?;
                     io.emit(&json!({"category":updated}))
                 }
-                "category-rename" => {
-                    // Each remote step retries its own 401/403 independently so
-                    // an auth retry on DELETE never repeats POST.
-                    let old_id = val(&data, "/id");
-                    let name = val(&data, "/name");
-                    let color = val(&data, "/color");
-                    let created = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
-                        g.create_category(&name, &color)
-                    })?;
-                    if !old_id.is_empty() {
-                        with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
-                            g.delete_category(&old_id)
-                        })?;
-                    }
-                    io.emit(&json!({"category":created}))
-                }
                 "category-delete" => {
                     let id = val(&data, "/id");
                     with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
@@ -263,10 +260,16 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 "sync" => {
                     let folders = g.folders()?;
                     io.emit(&json!({"folders":folders}))?;
-                    if let Ok(list) = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
-                        Ok(json!(g.master_categories()?))
-                    }) {
-                        io.emit(&json!({"masterCategories":list}))?;
+                    if config["categoryConsentMissing"] != true {
+                        match with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
+                            Ok(json!(g.master_categories()?))
+                        }) {
+                            Ok(list) => io.emit(&json!({"masterCategories":list}))?,
+                            Err(e) if e.to_string() == crate::categories::NEEDS_CONSENT => {
+                                io.emit(&json!({"credentials":{"categoryConsentMissing":true}}))?;
+                            }
+                            Err(_) => {}
+                        }
                     }
                     graph::sync(io, &g, &folders, &data["cursors"])?;
                     if let Some(done) = data["backfill"].as_array() {
