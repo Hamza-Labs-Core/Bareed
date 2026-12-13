@@ -7684,7 +7684,10 @@ impl Store {
                 j.acknowledged += 1;
             }
             if j.queued == 0 {
-                j.paused = false;
+                // A pause taken while the first chunks were in flight still holds the unapplied rest.
+                if j.stopped || j.next >= j.chunks {
+                    j.paused = false;
+                }
                 if j.failed == 0 {
                     j.reason.clear()
                 }

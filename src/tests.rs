@@ -7485,6 +7485,35 @@ fn folder_hundred_thousand_stop_after_two_chunks() {
     assert_eq!(s.deadlocks.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 #[test]
+fn folder_pause_while_first_chunk_is_in_flight_holds_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = "imap";
+    folder_fixture(&s, a);
+    folder_rights_fixture(&s, a);
+    for n in 1..=70 {
+        let remote = crate::provider::imap::remote_key("Inbox", 42, n);
+        s.merge_remote(a, &remote, &mail(&format!("Topic {n}")), &[]).unwrap();
+    }
+    let mut j = folder_op(&s, a, "folder-mark-read", &folder_body(&s, a, "Inbox"));
+    assert_eq!(j["total"], 70);
+    j = folder_op(&s, a, "folder-step", &j);
+    assert_eq!(j["committed"], 64);
+    let pending = s.pending(a).unwrap();
+    assert!(!pending.is_empty());
+    for (_, p) in &pending {
+        assert!(s.begin_delivery(a, p, 100).unwrap().is_some());
+    }
+    j["action"] = json!("pause");
+    assert_eq!(folder_op(&s, a, "folder-control", &j)["phase"], "paused");
+    for (k, p) in &pending {
+        s.settle_folder(a, k, p, &json!({"remote":p["action"]["remote"]})).unwrap();
+    }
+    let job = &s.folder_snapshot(a).unwrap()["activities"][0];
+    assert_eq!(job["phase"], "paused", "the unapplied chunk stays paused");
+    assert_eq!(job["committed"], 64);
+}
+#[test]
 fn folder_queue_partial_retry_does_not_replay_successes() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(dir.path()).unwrap();

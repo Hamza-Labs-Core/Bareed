@@ -284,11 +284,10 @@ fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env)
             let mut results = g.folder_batch(&items).unwrap_or_else(|e| bulk_error(&items, e.as_ref()));
             if !refreshed && results.iter().any(|r| r["status"] == 401) {
                 refreshed = true;
-                config["oauth"]["expiresAt"] = json!(0);
-                if let Ok((token, Some(fresh))) = oauth::access(config, env) {
-                    config["oauth"] = fresh.clone();
-                    io.emit(&json!({"credentials":{"oauth":fresh}}))?;
-                    *g = graph::Graph::new(&token, env);
+                // Refresh through the shared per-account handshake so another
+                // worker's newer sign-in is reused rather than rotated again.
+                if io.refresh(config, false, |c| oauth::access(c, env)).is_ok() {
+                    *g = graph::Graph::new(&val(config, "/oauth/accessToken"), env);
                     let retry: Vec<_> = items
                         .into_iter()
                         .filter_map(|mut i| {
