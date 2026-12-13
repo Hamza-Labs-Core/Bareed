@@ -316,7 +316,12 @@ pub(crate) fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Res
                     // Name each result's folder in a search of all of them.
                     let names = accounts.iter().find(|a| a.id == account).map(|a| a.folders.clone()).unwrap_or_default();
                     for row in rows.iter_mut().filter(|r| !r.folder.is_empty()) {
-                        let name = names.iter().find(|f| f.0 == row.folder).map_or(row.folder.as_str(), |f| f.1.as_str());
+                        let name = match names.iter().find(|f| f.0 == row.folder) {
+                            Some(f) => f.1.as_str(),
+                            // Waiting for the server's Snoozed folder.
+                            None if row.folder == "@snoozed" => "Snoozed",
+                            None => row.folder.as_str(),
+                        };
                         row.preview = format!("In {name} · {}", row.preview);
                     }
                     rows
@@ -331,6 +336,7 @@ pub(crate) fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Res
                     tab.as_deref(),
                     &cancelled,
                 )?,
+                "drafts" if folder == "@scheduled" => store.items(&account, "scheduled", &query, page, &cancelled)?,
                 k => store.items(&account, k, &query, page, &cancelled)?,
             };
             let unread = match inbox_folder.as_deref() {

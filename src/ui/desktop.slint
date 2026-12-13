@@ -608,7 +608,14 @@ export component Desktop inherits Window {
                         for field[i] in root.fields: VerticalLayout{spacing:3px;
                             Label{text:field.label;color:Colors.body;height:20px;}
                             if field.choices.length==0: LineEdit{text:field.value;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
-                            if field.choices.length>0: ComboBox{model:field.choices;current-value:field.value;accessible-label:field.label;selected(s)=>{root.change-field(i,s);}}
+                            if field.choices.length>0: ComboBox {
+                                model: field.choices;
+                                accessible-label: field.label;
+                                property <string> shown-value: field.value;
+                                current-value: self.shown-value;
+                                changed shown-value => { self.current-value = self.shown-value; }
+                                selected(s) => { root.change-field(i,s); }
+                            }
                         }
                         if root.has-body: TextEdit{preferred-height:170px;text<=>root.editor-body;wrap:word-wrap;accessible-label:"Message body";}
                         if root.form-attach: VerticalLayout{spacing:4px;

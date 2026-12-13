@@ -114,7 +114,7 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
         ("r", true) => only_mail("Reply all"),
         ("f", false) => only_mail("Forward"),
         ("e", false) => Some("Search"),
-        ("p", false) if matches!(c.mode, "Mail" | "Drafts" | "Calendar") => Some("Print"),
+        ("p", _) if matches!(c.mode, "Mail" | "Drafts" | "Calendar") => Some("Print"),
         ("q", false) => only_mail("Mark read"),
         ("u", false) => only_mail("Mark unread"),
         ("v", true) => only_mail("Move"),
@@ -211,6 +211,7 @@ mod tests {
             ("F", true, false, Some("Forward")), // caps lock
             ("e", true, false, Some("Search")),
             ("p", true, false, Some("Print")),
+            ("P", true, true, Some("Print")),
             ("q", true, false, Some("Mark read")),
             ("u", true, false, Some("Mark unread")),
             ("V", true, true, Some("Move")),

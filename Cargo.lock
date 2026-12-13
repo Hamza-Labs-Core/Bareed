@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "bareed-desktop"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "ammonia",
  "base64 0.22.1",
@@ -3011,6 +3011,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link 0.2.1",
 ]
 
 [[package]]

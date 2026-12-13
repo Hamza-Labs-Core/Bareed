@@ -65,6 +65,13 @@ fn split_key(mut bytes: &[u8]) -> Vec<&[u8]> {
     }
     out
 }
+fn mail_preview(v: &Value) -> String {
+    if v["wakeAt"].is_number() {
+        format!("Wakes {} - {}", crate::timed::display(&v["wakeAt"]), val(v, "/preview"))
+    } else {
+        val(v, "/preview")
+    }
+}
 /// The first key after every key that starts with `prefix`; None when
 /// there is none (a prefix of 0xff bytes only).
 fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
@@ -97,6 +104,12 @@ fn recipients(msg: &Value) -> String {
 /// newest first, so a time range is one contiguous run of keys.
 fn sort_key(micros: i64) -> String {
     format!("{:016x}", !(micros.max(0) as u64))
+}
+/// When a message sorts in its folder's list: when it woke from a snooze,
+/// never before it arrived, or else when it arrived.
+fn list_stamp(msg: &Value) -> i64 {
+    let received = received_micros(msg);
+    msg["wokeAt"].as_i64().map_or(received, |t| t.max(received))
 }
 /// Where a mail search looks.
 #[derive(Clone, Debug, PartialEq)]
@@ -326,6 +339,7 @@ pub struct Store {
     /// Per account, bumped when a change to automatic replies starts and
     /// when it is stored; see `store_auto_replies`.
     auto_reply_versions: Mutex<std::collections::HashMap<String, u64>>,
+    pub(crate) mail_retries: crate::timed::Retries,
     /// Per account, bumped when a user Focused Inbox sender override starts
     /// and when it is stored; prevents a concurrent sync from wiping it with
     /// a stale list from Microsoft Graph.
@@ -440,6 +454,7 @@ impl Store {
             moved: AtomicU64::new(0),
             #[cfg(test)]
             deadlocks: AtomicU64::new(0),
+            mail_retries: Default::default(),
             auto_reply_versions: Default::default(),
             override_versions: Default::default(),
         };
@@ -470,6 +485,21 @@ impl Store {
         }
         // Clean up expired print files from earlier runs at startup (Store::open runs off the UI thread).
         crate::print::sweep_root(root, crate::print::PRINT_LIFETIME);
+        // Open runs on the storage worker before any provider job can claim a draft.
+        for account in store.accounts()? {
+            for row in store.rows(key(&["record", &account.id, "drafts"])) {
+                let Ok(d) = store.unpack(&row?.1) else { continue };
+                if d["delivery"] == "sending" {
+                    let id = val(&d, "/id");
+                    let result = if d["serverSchedule"].is_string() {
+                        "recover"
+                    } else {
+                        "uncertain"
+                    };
+                    store.finish_send(&account.id, &id, result, Value::Null)?;
+                }
+            }
+        }
         Ok(store)
     }
     /// Bareed 0.6.1 and earlier did not keep Outlook's conversation IDs.
@@ -943,12 +973,10 @@ impl Store {
         Ok(out)
     }
     pub fn config(&self, account: &str) -> Result<Value> {
-        self.unpack(
-            &self
-                .db
-                .get(key(&["account", account]))?
-                .ok_or("Account not found")?,
-        )
+        self.try_config(account)?.ok_or_else(|| "Account not found".into())
+    }
+    pub(crate) fn try_config(&self, account: &str) -> Result<Option<Value>> {
+        self.db.get(key(&["account", account]))?.map(|bytes| self.unpack(&bytes)).transpose()
     }
     #[cfg(test)]
     pub fn save_config(&self, id: &str, config: &Value) -> Result<()> {
@@ -1015,6 +1043,7 @@ impl Store {
     /// Deletes a mailbox and everything cached for it in one transaction.
     /// Callers must hold the account's sync claims so no sync writes behind it.
     pub fn remove_account(&self, account: &str) -> Result<()> {
+        self.mail_retries.forget(account);
         let config = self.retrying(|| {
             let tx = self.tx();
             let k = key(&["account", account]);
@@ -1024,7 +1053,7 @@ impl Store {
                 "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "correspondent", "cursor", "dirty",
                 "focused-reindex", "label", "list",
                 "members", "msgid", "organizer-version", "override", "pending", "record", "refby", "reindex", "reminded", "remote", "search",
-                "sequence", "signature", "tablist", "tabstat", "tabthread", "thread", "topic",
+                "sequence", "signature", "tablist", "tabstat", "tabthread", "thread", "topic", "woke",
             ] {
                 for row in self.rows(key(&[family, account])) {
                     tx.delete(row?.0)?;
@@ -1204,10 +1233,7 @@ impl Store {
     fn listing(&self, account: &str, id: &str, msg: &Value, group: &str) -> (Vec<Vec<u8>>, Value) {
         let folder = val(msg, "/folder");
         let date = val(msg, "/receivedDateTime");
-        let stamp = DateTime::parse_from_rfc3339(&date)
-            .map(|d| d.timestamp_micros())
-            .unwrap_or(0);
-        let sort = format!("{:016x}", !(stamp.max(0) as u64));
+        let sort = sort_key(list_stamp(msg));
         let mut sender = val(msg, "/from/emailAddress/name");
         let address = val(msg, "/from/emailAddress/address");
         if sender.is_empty() {
@@ -1223,7 +1249,7 @@ impl Store {
             .map(|c| if c.is_whitespace() { ' ' } else { c })
             .collect();
         let tab = crate::focused::classification_of(msg);
-        let mut brief = json!({"id":id,"title":title,"sender":sender,"address":address,"date":date,"read":msg["isRead"],"flagged":msg["flagged"] == true,"preview":preview,"tab":tab});
+        let mut brief = json!({"id":id,"title":title,"wakeAt":msg["wakeAt"],"sender":sender,"address":address,"date":date,"read":msg["isRead"],"flagged":msg["flagged"] == true,"preview":preview,"tab":tab});
         // For search's to: and has:attachment without reading the whole message.
         brief["to"] = json!(recipients(msg));
         brief["attach"] = json!(msg["hasAttachments"] == true);
@@ -1233,6 +1259,11 @@ impl Store {
             self.tab_key(account, id, msg),
             key(&["tabthread", account, &folder, tab, &sort, group, id]),
         ];
+        // A woken message sorts by its wake, newer than its date: `search_mail`
+        // finds it here when a `before:` bound would skip its keys.
+        if msg["wokeAt"].is_i64() {
+            keys.push(key(&["woke", account, &sort, id]));
+        }
         if msg["flagged"] == true {
             keys.push(key(&["list", account, "@star", &sort, id]));
         }
@@ -1260,8 +1291,16 @@ impl Store {
     fn thread_keys(&self, account: &str, id: &str, msg: &Value, group: &str) -> Vec<Vec<u8>> {
         let folder = val(msg, "/folder");
         let sort = format!("{:016x}", !(received_micros(msg).max(0) as u64));
+        let list_sort = msg["wokeAt"].is_i64().then(|| sort_key(list_stamp(msg)));
         vec![
-            key(&["thread", account, &folder, &sort, group, id]),
+            key(&[
+                "thread",
+                account,
+                &folder,
+                list_sort.as_ref().unwrap_or(&sort),
+                group,
+                id,
+            ]),
             self.member_key(account, id, msg, group),
             key(&["members", account, group, &sort, id, &folder]),
         ]
@@ -1269,7 +1308,7 @@ impl Store {
     /// A message's entry under its folder and Focused/Other tab. While it is
     /// there, the message is counted in that tab's counters.
     fn tab_key(&self, account: &str, id: &str, msg: &Value) -> Vec<u8> {
-        let sort = format!("{:016x}", !(received_micros(msg).max(0) as u64));
+        let sort = sort_key(list_stamp(msg));
         let tab = crate::focused::classification_of(msg);
         key(&["tablist", account, &val(msg, "/folder"), tab, &sort, id])
     }
@@ -1327,12 +1366,25 @@ impl Store {
         }
         Ok(())
     }
+    /// Whether any key of `family` remains for `account`.
+    #[cfg(test)]
+    pub fn has_keys(&self, family: &str, account: &str) -> bool {
+        self.rows(key(&[family, account])).next().is_some()
+    }
     /// The conversation a stored message groups under, aliases followed.
     #[cfg(test)]
     pub fn grouped_as(&self, account: &str, id: &str) -> Result<String> {
         let tx = self.tx();
         let msg = self.unpack(&tx.get(Self::record_key(account, "Mail", id))?.ok_or("No such message")?)?;
         self.root(&tx, account, &conversation_of(&msg, id))
+    }
+    #[cfg(test)]
+    pub fn thread_tags(&self, account: &str, folder: &str, id: &str) -> Vec<String> {
+        self.rows(key(&["thread", account, folder])).filter_map(|row| {
+            let (k, _) = row.unwrap();
+            let parts = split_key(&k);
+            (parts[5] == id.as_bytes()).then(|| String::from_utf8_lossy(parts[4]).into_owned())
+        }).collect()
     }
     /// A conversation's messages and unread messages in one folder.
     #[cfg(test)]
@@ -1566,10 +1618,27 @@ impl Store {
                 continue;
             };
             let summary = key(&["brief", account, id]);
+            // Members are chronological, but a wake promotes the thread.
+            // Only read the full record when the ordinary thread key is absent.
+            let ordinary = key(&["thread", account, folder, sort, &child, id]);
+            let (old_thread, new_thread, list_sort) = if tx.get_for_update(&ordinary, true)?.is_some() {
+                (ordinary, key(&["thread", account, folder, sort, &to, id]), sort.clone())
+            } else {
+                let bytes = tx.get_for_update(Self::record_key(account, "Mail", id), true)?
+                    .ok_or("Missing conversation member")?;
+                let msg = self.unpack(&bytes)?;
+                let promoted = sort_key(list_stamp(&msg));
+                (
+                    key(&["thread", account, folder, &promoted, &child, id]),
+                    key(&["thread", account, folder, &promoted, &to, id]),
+                    promoted,
+                )
+            };
+            tx.delete(old_thread)?;
+            tx.put(new_thread, &summary)?;
             for (old, new) in [
                 (key(&["members", account, &child, sort, id, folder]), key(&["members", account, &to, sort, id, folder])),
                 (key(&["conv", account, folder, &child, sort, id]), key(&["conv", account, folder, &to, sort, id])),
-                (key(&["thread", account, folder, sort, &child, id]), key(&["thread", account, folder, sort, &to, id])),
             ] {
                 if tx.get_for_update(&old, true)?.is_some() {
                     tx.delete(old)?;
@@ -1577,8 +1646,8 @@ impl Store {
                 }
             }
             for tab in [crate::focused::FOCUSED, crate::focused::OTHER] {
-                let old = key(&["tabthread", account, folder, tab, sort, &child, id]);
-                let new = key(&["tabthread", account, folder, tab, sort, &to, id]);
+                let old = key(&["tabthread", account, folder, tab, &list_sort, &child, id]);
+                let new = key(&["tabthread", account, folder, tab, &list_sort, &to, id]);
                 if tx.get_for_update(&old, true)?.is_some() {
                     tx.delete(old)?;
                     tx.put(new, &summary)?;
@@ -1803,6 +1872,7 @@ impl Store {
         Ok(())
     }
     /// Whether every stored message is in the Focused/Other tab index.
+    #[cfg(test)]
     pub fn focused_index_ready(&self) -> Result<bool> {
         Ok(self.db.get(key(&["settings", "focused-index"]))?.is_some())
     }
@@ -2119,7 +2189,7 @@ impl Store {
             if had_tab && tab == old_tab {
                 continue;
             }
-            let sort = format!("{:016x}", !(received_micros(&msg).max(0) as u64));
+            let sort = sort_key(list_stamp(&msg));
             let group = self.group(&tx, account, id, &msg)?;
             let summary_key = key(&["brief", account, id]);
             let unread = if msg["isRead"] == true { 0 } else { 1 };
@@ -2189,8 +2259,8 @@ impl Store {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<Entry>> {
         let tab = tab.and_then(crate::focused::normalize);
-        let use_tab_index = tab.is_some() && self.focused_index_ready()?;
         let snapshot = self.db.snapshot();
+        let use_tab_index = tab.is_some() && snapshot.get(key(&["settings", "focused-index"]))?.is_some();
         let prefix = match (tab, use_tab_index) {
             (Some(t), true) => key(&["tabthread", account, folder, t]),
             _ => key(&["thread", account, folder]),
@@ -2247,8 +2317,13 @@ impl Store {
                                     tab_unread |= v["read"] != true;
                                 }
                             }
+                            continue;
                         }
-                        continue;
+                        // A wake promotes both list keys but leaves member order
+                        // chronological. Read the brief only for promoted members.
+                        if snapshot.get(key(&["list", account, folder, &sort, &id_str]))?.is_some() {
+                            continue;
+                        }
                     }
                     let Some(bytes) = snapshot.get(summary)? else {
                         continue;
@@ -2274,7 +2349,7 @@ impl Store {
                         meta: val(&v, "/date").chars().take(10).collect(),
                         unread: v["read"] != true,
                         flagged: v["flagged"] == true,
-                        preview: val(&v, "/preview"),
+                        preview: mail_preview(&v),
                         conversation: tag.clone(),
                         count: 1,
                         child: true,
@@ -2313,7 +2388,7 @@ impl Store {
                         meta: val(&v, "/date").chars().take(10).collect(),
                         unread: v["read"] != true,
                         flagged: v["flagged"] == true,
-                        preview: val(&v, "/preview"),
+                        preview: mail_preview(&v),
                         conversation: tag.clone(),
                         count: 1,
                         child: true,
@@ -2399,8 +2474,18 @@ impl Store {
     /// arrived or moved since is left alone. Records are locked in key
     /// order, and a lock conflict is retried. Returns how many messages it
     /// covered.
-    pub fn conversation_action(&self, account: &str, folder: &str, tag: &str, ids: &[String], action: &Value) -> Result<usize> {
-        if !matches!(val(action, "/type").as_str(), "mark read" | "mark unread" | "flag" | "unflag" | "move" | "classify") {
+    pub fn conversation_action(
+        &self,
+        account: &str,
+        folder: &str,
+        tag: &str,
+        ids: &[String],
+        action: &Value,
+    ) -> Result<usize> {
+        if !matches!(
+            val(action, "/type").as_str(),
+            "mark read" | "mark unread" | "flag" | "unflag" | "move" | "classify" | "snooze" | "wake"
+        ) {
             return Err("Unknown conversation action".into());
         }
         let mut ids = ids.to_vec();
@@ -2428,7 +2513,7 @@ impl Store {
                 }
                 covered += 1;
                 let mut msg = old.clone();
-                self.apply_with(account, id, &mut msg, action, &mut ctx)?;
+                self.apply_with(&tx, account, id, &mut msg, action, &mut ctx)?;
                 if *old != msg {
                     self.write_mail_with(&tx, account, id, Some(old), &msg, &mut ctx)?;
                 }
@@ -2718,7 +2803,7 @@ impl Store {
             meta: val(v, "/date").chars().take(10).collect(),
             unread: v["read"] != true,
             flagged: v["flagged"] == true,
-            preview: val(v, "/preview"),
+            preview: mail_preview(v),
             address: val(v, "/address"),
             sender_name: val(v, "/sender"),
             tab: crate::focused::normalize(&val(v, "/tab")).unwrap_or(crate::focused::FOCUSED).to_owned(),
@@ -2823,7 +2908,32 @@ impl Store {
             Start::After(cursor) => (0, Some(cursor.0.as_slice())),
         };
         let snapshot = self.db.snapshot();
-        let mut runs = vec![];
+        type Row = std::result::Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>;
+        let mut runs: Vec<(Box<dyn Iterator<Item = Row> + '_>, Option<(Box<[u8]>, Box<[u8]>)>)> = vec![];
+        // Woken messages sort by their wake, newer than their date, so a
+        // `before:` bound starts past them: they are read from the few
+        // `woke` keys instead, and `matches` judges them by their date.
+        let mut woken: Vec<(Vec<u8>, Vec<u8>)> = vec![];
+        if let Some(b) = until.filter(|b| *b > 0) {
+            let bound = sort_key(b - 1);
+            let prefix = key(&["woke", account]);
+            let mut opts = ReadOptions::default();
+            if let Some(end) = prefix_end(&prefix) {
+                opts.set_iterate_upper_bound(end);
+            }
+            for row in snapshot.iterator_opt(IteratorMode::From(&prefix, Direction::Forward), opts) {
+                if cancelled() {
+                    return Ok(vec![]);
+                }
+                let (k, _) = row?;
+                if let [_, _, sort, id] = split_key(&k).as_slice() {
+                    if *sort >= bound.as_bytes() {
+                        break;
+                    }
+                    woken.push((sort.to_vec(), id.to_vec()));
+                }
+            }
+        }
         // Each run's next entry, ordered by its (date, id) key tail as the
         // index orders it: the newest first across every run.
         let mut heads: BinaryHeap<Reverse<(Vec<u8>, usize)>> = BinaryHeap::new();
@@ -2850,7 +2960,25 @@ impl Store {
             if let Some(end) = end {
                 opts.set_iterate_upper_bound(end);
             }
-            let mut rows = snapshot.iterator_opt(IteratorMode::From(&begin, Direction::Forward), opts);
+            let mut rows: Box<dyn Iterator<Item = Row>> =
+                Box::new(snapshot.iterator_opt(IteratorMode::From(&begin, Direction::Forward), opts));
+            if let Some((k, ptr)) = rows.next().transpose()? {
+                heads.push(Reverse((tail(&k), runs.len())));
+                runs.push((rows, Some((k, ptr))));
+            }
+            let mut early: Vec<Row> = vec![];
+            for (sort, id) in &woken {
+                let parts = [sort.as_slice(), id.as_slice()];
+                let mut k = prefix.clone();
+                for p in parts {
+                    k.extend_from_slice(&(p.len() as u32).to_be_bytes());
+                    k.extend_from_slice(p);
+                }
+                if let Some(ptr) = snapshot.get(&k)? {
+                    early.push(Ok((k.into_boxed_slice(), ptr.into_boxed_slice())));
+                }
+            }
+            let mut rows: Box<dyn Iterator<Item = Row>> = Box::new(early.into_iter());
             if let Some((k, ptr)) = rows.next().transpose()? {
                 heads.push(Reverse((tail(&k), runs.len())));
                 runs.push((rows, Some((k, ptr))));
@@ -3450,12 +3578,18 @@ impl Store {
         let mut out = vec![];
         let mut skip = page * PAGE;
         let query = query.to_lowercase();
+        let scheduled = kind == "scheduled";
+        let kind = if scheduled { "drafts" } else { kind };
         for hit in self.rows(key(&["record", account, kind])) {
             if cancelled() {
                 break;
             }
             let v = self.unpack(&hit?.1)?;
+            if kind == "drafts" && (v["sendAt"].is_number() || crate::timed::checking(&v)) != scheduled {
+                continue;
+            }
             let (title, subtitle) = match kind {
+                "drafts" if scheduled => (val(&v, "/subject"), crate::timed::schedule_label(&v)),
                 "Rules" => (
                     val(&v, "/name"),
                     format!(
@@ -3521,12 +3655,12 @@ impl Store {
     /// The automatic replies version of `account` now: a read started at
     /// this version may store what it read only while it is still current.
     pub fn auto_reply_version(&self, account: &str) -> u64 {
-        self.auto_reply_versions.lock().unwrap().get(account).copied().unwrap_or(0)
+        self.auto_reply_versions.lock().unwrap_or_else(|e| e.into_inner()).get(account).copied().unwrap_or(0)
     }
     /// A change to `account`'s automatic replies is about to be sent: reads
     /// already under way can no longer be trusted.
     pub fn begin_auto_reply_change(&self, account: &str) -> u64 {
-        let mut versions = self.auto_reply_versions.lock().unwrap();
+        let mut versions = self.auto_reply_versions.lock().unwrap_or_else(|e| e.into_inner());
         let v = versions.entry(account.to_owned()).or_insert(0);
         *v += 1;
         *v
@@ -3536,7 +3670,7 @@ impl Store {
     /// makes a new version). Returns whether it was stored and the version
     /// it stands at; a read overtaken by a change is not stored.
     pub fn store_auto_replies(&self, account: &str, setting: &Value, read_at: Option<u64>) -> Result<(bool, u64)> {
-        let mut versions = self.auto_reply_versions.lock().unwrap();
+        let mut versions = self.auto_reply_versions.lock().unwrap_or_else(|e| e.into_inner());
         let v = versions.entry(account.to_owned()).or_insert(0);
         if read_at.is_some_and(|seen| seen != *v) {
             return Ok((false, *v));
@@ -3569,6 +3703,7 @@ impl Store {
     }
     fn apply_with(
         &self,
+        tx: &Tx,
         account: &str,
         id: &str,
         msg: &mut Value,
@@ -3576,6 +3711,49 @@ impl Store {
         ctx: &mut WriteBatchCtx,
     ) -> Result<()> {
         let (field, value) = match val(action, "/type").as_str() {
+            "snooze" => {
+                if msg["folder"] != action["inbox"] {
+                    return Err("Select a message in Inbox.".into());
+                }
+                self.apply_with(
+                    tx,
+                    account,
+                    id,
+                    msg,
+                    &json!({"type":"move","value":action["value"],"source":action["inbox"]}),
+                    ctx,
+                )?;
+                msg["wakeAt"] = action["at"].clone();
+                tx.put(
+                    Self::record_key(account, "wake", id),
+                    self.pack(&json!({"id":id,"at":action["at"],"inbox":action["inbox"]})),
+                )?;
+                return Ok(());
+            }
+            "wake" => {
+                if !msg["wakeAt"].is_number() || (action["at"].is_number() && msg["wakeAt"] != action["at"]) {
+                    return Ok(());
+                }
+                let source = msg["folder"].clone();
+                self.apply_with(
+                    tx,
+                    account,
+                    id,
+                    msg,
+                    &json!({"type":"move","value":action["inbox"],"source":source}),
+                    ctx,
+                )?;
+                self.apply_with(
+                    tx,
+                    account,
+                    id,
+                    msg,
+                    &json!({"type":"mark unread","source":action["inbox"]}),
+                    ctx,
+                )?;
+                msg["wokeAt"] = action["now"].clone();
+                return Ok(());
+            }
             "mark read" => ("isRead", json!(true)),
             "mark unread" => ("isRead", json!(false)),
             "flag" => ("flagged", json!(true)),
@@ -3596,6 +3774,11 @@ impl Store {
             }
             _ => return Err("Unknown mail action".into()),
         };
+        if field == "folder" && msg[field] != value {
+            msg.as_object_mut().unwrap().remove("wokeAt");
+            msg.as_object_mut().unwrap().remove("wakeAt");
+            tx.delete(Self::record_key(account, "wake", id))?;
+        }
         if msg[field] != value {
             msg[field] = value;
             let should_queue = if account == "sample" {
@@ -3615,13 +3798,29 @@ impl Store {
     pub fn mail_action(&self, account: &str, id: &str, action: Value) -> Result<()> {
         self.retrying(|| {
             let tx = self.tx();
-            let bytes = tx
-                .get_for_update(Self::record_key(account, "Mail", id), true)?
-                .ok_or("Message not found")?;
-            let old = self.unpack(&bytes)?;
+            let bytes = tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
+            if action["type"] == "wake" && action["at"].is_number() {
+                let k = Self::record_key(account, "wake", id);
+                if let Some(timer) = tx.get_for_update(&k, true)? {
+                    if self.unpack(&timer)?["at"] == action["at"] {
+                        tx.delete(k)?;
+                    }
+                }
+                if bytes.is_none() {
+                    return self.commit(tx);
+                }
+            }
+            let old = self.unpack(&bytes.ok_or("Message not found")?)?;
             let mut msg = old.clone();
             let mut ctx = WriteBatchCtx::default();
-            self.apply_with(account, id, &mut msg, &action, &mut ctx)?;
+            match action["type"].as_str() {
+                Some("resolve") => {
+                    if msg["folder"] == "@snoozed" {
+                        msg["folder"] = action["value"].clone();
+                    }
+                }
+                _ => self.apply_with(&tx, account, id, &mut msg, &action, &mut ctx)?,
+            }
             if old != msg {
                 self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
                 self.flush_batch_ctx(&tx, &mut ctx)?;
@@ -3696,6 +3895,9 @@ impl Store {
             item["revision"] = json!(1);
         }
         item["id"] = json!(id);
+        if kind == "drafts" {
+            self.index_send(&tx, account, &id, &item, claim)?;
+        }
         if claim {
             item["delivery"] = json!("sending");
         }
@@ -3711,7 +3913,14 @@ impl Store {
         let bytes = tx
             .get_for_update(&k, true)?
             .ok_or("Item no longer exists")?;
-        if self.unpack(&bytes)?["delivery"] == "sending" {
+        let stored = self.unpack(&bytes)?;
+        if stored["sendAt"].is_number() {
+            return Err("Cancel the scheduled delivery first.".into());
+        }
+        if crate::timed::checking(&stored) {
+            return Err("Checking delivery with Microsoft. Try again shortly.".into());
+        }
+        if stored["delivery"] == "sending" {
             return Err("Submission is in progress".into());
         }
         tx.delete(k)?;
@@ -3730,7 +3939,7 @@ impl Store {
         msg["id"] = json!(id);
         let mut ctx = WriteBatchCtx::default();
         for action in crate::rules::actions(rules, &msg) {
-            self.apply_with(account, id, &mut msg, &action, &mut ctx)?;
+            self.apply_with(&tx, account, id, &mut msg, &action, &mut ctx)?;
         }
         self.write_mail_with(&tx, account, id, None, &msg, &mut ctx)?;
         self.flush_batch_ctx(&tx, &mut ctx)?;
@@ -3921,7 +4130,7 @@ impl Store {
             "correspondent", "cursor", "dirty", "focused-reindex", "label", "list",
             "members", "msgid", "organizer-version", "override", "pending", "record",
             "refby", "reindex", "reminded", "remote", "search", "sequence", "signature",
-            "tablist", "tabstat", "tabthread", "thread", "topic",
+            "tablist", "tabstat", "tabthread", "thread", "topic", "woke",
         ]
         .into_iter()
         .map(|fam| self.rows(key(&[fam, account])).count())
@@ -3965,7 +4174,7 @@ impl Store {
         }
         let mut ctx = WriteBatchCtx::default();
         for a in actions {
-            self.apply_with(account, id, &mut msg, &a, &mut ctx)?;
+            self.apply_with(&tx, account, id, &mut msg, &a, &mut ctx)?;
         }
         if old != msg {
             self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
@@ -3977,6 +4186,17 @@ impl Store {
     #[cfg(test)]
     pub fn pending(&self, account: &str) -> Result<Vec<(Vec<u8>, Value)>> {
         self.pending_after(account, None)
+    }
+    // A due tick retries timed moves without enabling periodic sync for
+    // unrelated edits in mailboxes set to manual refresh.
+    pub fn has_pending_moves(&self, account: &str) -> Result<bool> {
+        for row in self.rows(key(&["pending", account])) {
+            let job = self.unpack(&row?.1)?;
+            if job["action"]["source"].is_string() || job["action"]["value"] == "@snoozed" {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub fn pending_after(
         &self,
@@ -4059,9 +4279,66 @@ impl Store {
             tx.delete(k)?;
         }
         tx.delete(mk)?;
+        tx.delete(Self::record_key(account, "wake", &id))?;
         tx.delete(key(&["brief", account, &id]))?;
         tx.delete(rk)?;
         self.commit(tx)
+    }
+    /// Resolve a conditional move and its dependent flag change together.
+    /// If IMAP already synced the new UID, keep that copy and retire this one.
+    pub fn source_gone(&self, account: &str, id: &str, job: &[u8], ack: &Value) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let mk = Self::record_key(account, "Mail", id);
+            let old = self.unpack(&tx.get_for_update(&mk, true)?.ok_or("Message disappeared")?)?;
+            if tx.get_for_update(job, true)?.is_none() {
+                return Ok(());
+            }
+            let remote = val(ack, "/remote");
+            let rk = key(&["remote", account, &remote]);
+            let keep = !remote.is_empty() && tx.get_for_update(&rk, true)?.is_none_or(|ptr| ptr == id.as_bytes());
+            let mut remaining = 0_u64;
+            for k in self.tx_keys(&tx, key(&["pending", account]))? {
+                let Some(bytes) = tx.get(&k)? else { continue };
+                let pending = self.unpack(&bytes)?;
+                if pending["message"] == id {
+                    if !keep || pending["action"]["source"].is_string() {
+                        tx.delete(k)?;
+                    } else {
+                        remaining += 1;
+                    }
+                }
+            }
+            let dirty = key(&["dirty", account, id]);
+            if remaining == 0 {
+                tx.delete(dirty)?;
+            } else {
+                tx.put(dirty, remaining.to_be_bytes())?;
+            }
+            tx.delete(Self::record_key(account, "wake", id))?;
+            tx.delete(key(&["remote", account, &val(&old, "/remote")]))?;
+            if keep {
+                let mut msg = old.clone();
+                msg["remote"] = json!(remote);
+                msg["folder"] = ack["folder"].clone();
+                if ack["isRead"].is_boolean() {
+                    msg["isRead"] = ack["isRead"].clone();
+                }
+                for field in ["wakeAt", "wokeAt"] {
+                    msg.as_object_mut().ok_or("Malformed message")?.remove(field);
+                }
+                tx.put(rk, id.as_bytes())?;
+                self.write_mail(&tx, account, id, Some(&old), &msg)?;
+            } else {
+                self.unlist(&tx, account, id, &old)?;
+                for k in self.refby_keys(account, id, &old) {
+                    tx.delete(k)?;
+                }
+                tx.delete(mk)?;
+                tx.delete(key(&["brief", account, id]))?;
+            }
+            self.commit(tx)
+        })
     }
     pub fn ack(&self, account: &str, id: &str, k: &[u8], remote: &str) -> Result<()> {
         let tx = self.tx();
@@ -4141,6 +4418,11 @@ impl Store {
         }
         msg["id"] = json!(id);
         msg["remote"] = json!(remote);
+        if old.as_ref().is_some_and(|v| v["folder"] != msg["folder"]) {
+            tx.delete(Self::record_key(account, "wake", &id))?;
+            msg.as_object_mut().unwrap().remove("wakeAt");
+            msg.as_object_mut().unwrap().remove("wokeAt");
+        }
         if old.as_ref() == Some(&msg) {
             return Ok(());
         }
@@ -4159,7 +4441,7 @@ impl Store {
                 }
             }
             for action in crate::rules::actions(rules, &msg) {
-                self.apply_with(account, &id, &mut msg, &action, &mut ctx)?;
+                self.apply_with(&tx, account, &id, &mut msg, &action, &mut ctx)?;
             }
         }
         self.write_mail_with(&tx, account, &id, old.as_ref(), &msg, &mut ctx)?;
@@ -4203,8 +4485,93 @@ impl Store {
             tx.delete(k)?;
         }
         tx.delete(mk)?;
+        tx.delete(Self::record_key(account, "wake", id))?;
         tx.delete(key(&["brief", account, id]))?;
         tx.delete(key(&["remote", account, &remote]))?;
+        self.commit(tx)
+    }
+    pub fn checkpoint_send(&self, account: &str, id: &str, remote: &str) -> Result<()> {
+        self.retrying(|| self.checkpoint_send_once(account, id, remote))
+    }
+    fn checkpoint_send_once(&self, account: &str, id: &str, remote: &str) -> Result<()> {
+        let tx = self.tx();
+        let k = Self::record_key(account, "drafts", id);
+        let mut d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(STALE_DRAFT)?)?;
+        if d["delivery"] != "sending" || remote.is_empty() {
+            return Err(STALE_DRAFT.into());
+        }
+        d["serverSchedule"] = json!(remote);
+        tx.put(k, self.pack(&d))?;
+        self.commit(tx)
+    }
+    pub fn timer_draft(&self, account: &str, id: &str, item: &Value) -> Result<Option<Value>> {
+        if let Some(bytes) = self.db.get(Self::record_key(account, "drafts", id))? {
+            let d = self.unpack(&bytes)?;
+            if d["revision"] == item["revision"]
+                && d["delivery"].is_null()
+                && (crate::timed::checking(&d)
+                    || (d["sendAt"].is_i64() && d.get("retryAt").unwrap_or(&d["sendAt"]) == &item["at"]))
+            {
+                return Ok(Some(d));
+            }
+        }
+        self.discard_timer(account, "outbox", item)?;
+        Ok(None)
+    }
+    /// Discard only the exact timer we observed, preserving concurrent edits.
+    pub fn discard_timer(&self, account: &str, kind: &str, item: &Value) -> Result<()> {
+        self.retrying(|| self.discard_timer_once(account, kind, item))
+    }
+    fn discard_timer_once(&self, account: &str, kind: &str, item: &Value) -> Result<()> {
+        let tx = self.tx();
+        let k = Self::record_key(account, kind, &val(item, "/id"));
+        if let Some(bytes) = tx.get_for_update(&k, true)? {
+            if self.unpack(&bytes)? == *item {
+                tx.delete(k)?;
+            }
+        }
+        self.commit(tx)
+    }
+    fn index_send(&self, tx: &Tx, account: &str, id: &str, draft: &Value, claimed: bool) -> Result<()> {
+        let k = Self::record_key(account, "outbox", id);
+        let checking = crate::timed::checking(draft);
+        if !claimed && (draft["sendAt"].is_number() || checking) {
+            let at = if checking {
+                json!(0)
+            } else {
+                draft.get("retryAt").unwrap_or(&draft["sendAt"]).clone()
+            };
+            tx.put(
+                k,
+                self.pack(&json!({"id":id,"at":at,"revision":draft["revision"]})),
+            )?;
+        } else {
+            tx.delete(k)?;
+        }
+        Ok(())
+    }
+    pub fn due(&self, account: &str, kind: &str, now: i64) -> Result<Vec<Value>> {
+        let mut due = vec![];
+        for row in self.rows(key(&["record", account, kind])) {
+            let v = self.unpack(&row?.1)?;
+            if v["at"].as_i64().is_some_and(|t| t <= now) {
+                due.push(v);
+            }
+        }
+        Ok(due)
+    }
+    pub fn expire_schedule(&self, account: &str, id: &str, revision: &Value) -> Result<()> {
+        self.retrying(|| self.expire_schedule_once(account, id, revision))
+    }
+    fn expire_schedule_once(&self, account: &str, id: &str, revision: &Value) -> Result<()> {
+        let tx = self.tx();
+        let k = Self::record_key(account, "drafts", id);
+        let d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(STALE_DRAFT)?)?;
+        if d["revision"] != *revision || !d["serverSchedule"].is_string() {
+            return Err(STALE_DRAFT.into());
+        }
+        tx.delete(k)?;
+        tx.delete(Self::record_key(account, "outbox", id))?;
         self.commit(tx)
     }
     /// Settles a draft once its submission ends. A lock conflict is retried.
@@ -4221,6 +4588,31 @@ impl Store {
         if draft["delivery"] != "sending" {
             return Ok(());
         }
+        let recover = result == "recover" || (result == "uncertain" && draft["serverSchedule"].is_string());
+        if result == "retry" || recover {
+            draft.as_object_mut().unwrap().remove("delivery");
+            if recover {
+                draft["recovering"] = json!(true);
+            } else {
+                let attempt = draft["attempt"].as_u64().unwrap_or(0).min(6);
+                draft["attempt"] = json!(attempt + 1);
+                draft["retryAt"] = json!(sent["now"].as_i64().ok_or("Missing retry time")? + (60_i64 << attempt));
+            }
+            self.index_send(&tx, account, id, &draft, false)?;
+            tx.put(k, self.pack(&draft))?;
+            return self.commit(tx);
+        }
+        if result == "scheduled" {
+            draft.as_object_mut().unwrap().remove("delivery");
+            draft["serverSchedule"] = sent["remote"].clone();
+            self.index_send(&tx, account, id, &draft, false)?;
+            tx.put(k, self.pack(&draft))?;
+            return self.commit(tx);
+        }
+        for field in ["sendAt", "serverSchedule", "retryAt", "attempt", "delivery"] {
+            draft.as_object_mut().unwrap().remove(field);
+        }
+        tx.delete(Self::record_key(account, "outbox", id))?;
         match result {
             "ok" => {
                 tx.delete(k)?;
@@ -4229,14 +4621,15 @@ impl Store {
                     self.write_mail(&tx, account, id, None, &sent)?;
                 }
             }
+            "permanent" => {
+                draft["deliveryNote"] = sent["error"].clone();
+                tx.put(k, self.pack(&draft))?;
+            }
             "uncertain" => {
-                draft["delivery"] = json!("Check Sent before resending");
+                draft["deliveryNote"] = json!("May have been sent. Check Sent before resending.");
                 tx.put(k, self.pack(&draft))?;
             }
-            _ => {
-                draft.as_object_mut().unwrap().remove("delivery");
-                tx.put(k, self.pack(&draft))?;
-            }
+            _ => tx.put(k, self.pack(&draft))?,
         }
         self.commit(tx)
     }
@@ -4283,6 +4676,30 @@ mod conversation_write_tests {
         json!({"folder":"Inbox","subject":"Trip","isRead":false,"categories":[],"from":{"emailAddress":{"address":"a@x.test"}},
             "body":{"content":"Hi"},"receivedDateTime":format!("2026-12-10T{hour:02}:00:00Z"),
             "internetMessageId":own,"inReplyTo":parent,"references":parent})
+    }
+
+    #[test]
+    fn timer_writes_retry_when_their_records_are_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let claimed = store.store_item("acct", "drafts", json!({}), true).unwrap();
+        let pending = store.store_item("acct", "drafts", json!({"serverSchedule":"old","sendAt":100}), false).unwrap();
+        let item = store.due("acct", "outbox", 100).unwrap().pop().unwrap();
+        let to_expire = store.store_item("acct", "drafts", json!({"serverSchedule":"sent","sendAt":200}), false).unwrap();
+        let tx = store.tx();
+        for (kind, d) in [("drafts", &claimed), ("outbox", &pending), ("drafts", &to_expire)] {
+            tx.get_for_update(Store::record_key("acct", kind, &val(d, "/id")), true).unwrap();
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| store.checkpoint_send("acct", &val(&claimed, "/id"), "new").unwrap());
+            scope.spawn(|| store.discard_timer("acct", "outbox", &item).unwrap());
+            scope.spawn(|| store.expire_schedule("acct", &val(&to_expire, "/id"), &to_expire["revision"]).unwrap());
+            std::thread::sleep(Duration::from_millis(2600));
+            drop(tx);
+        });
+        assert!(store.due("acct", "outbox", i64::MAX).unwrap().is_empty());
+        assert_eq!(store.record("acct", "drafts", &val(&claimed, "/id")).unwrap()["serverSchedule"], "new");
+        assert!(store.record("acct", "drafts", &val(&to_expire, "/id")).is_err());
     }
 
     #[test]
