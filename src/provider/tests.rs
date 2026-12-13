@@ -1114,7 +1114,8 @@ fn imap_locate_says_gone_only_after_a_credible_complete_folder_list() {
         assert!(unsure(&answers), "{why}: {answers:?}");
     }
     // The folder Bareed last saw it in isn't listed (renamed, say): its
-    // messages weren't searched, unless a \All folder holds them all.
+    // messages weren't searched, and a \All folder (which excludes Spam/Trash
+    // on Gmail/Proton) must NOT waive that check.
     let in_old = json!({"reconcile":true,"remote":imap::remote_key("Old", 5, 3),"message":invoice_record()});
     let (answers, _) = imap_queue(ImapState { deleted: true, ..Default::default() }, &[in_old.clone()]);
     assert!(unsure(&answers), "{answers:?}");
@@ -1122,7 +1123,7 @@ fn imap_locate_says_gone_only_after_a_credible_complete_folder_list() {
         ImapState { deleted: true, listed: vec![r#"(\HasNoChildren \All) "/" "All Mail""#.into()], ..Default::default() },
         &[in_old],
     );
-    assert_eq!(answers, [json!({"gone":true})]);
+    assert!(unsure(&answers), "\\All must not waive last folder check: {answers:?}");
     // A complete list: gone.
     let (answers, _) = imap_queue(ImapState { deleted: true, list_only: Some(vec![inbox, archive]), ..Default::default() }, &[locate]);
     assert_eq!(answers, [json!({"gone":true})]);
@@ -1485,4 +1486,140 @@ fn imap_apply_checks_source_before_creating_synthetic_junk_folder() {
     let (answers, state) = imap_queue(ImapState { deleted: true, ..Default::default() }, &[junk]);
     assert_eq!(answers[0]["gone"], true, "{}", answers[0]);
     assert!(state.lock().unwrap().created.is_empty(), "CREATE must not run when the source message is gone");
+}
+
+#[test]
+fn imap_locate_all_mail_does_not_waive_known_or_junk_trash_folders() {
+    let key = imap::remote_key("INBOX", 42, 7);
+    let locate = json!({"reconcile":true,"remote":key,"message":invoice_record()});
+    let unsure = |answers: &[Value]| answers.len() == 1 && answers[0]["unsure"].is_string() && answers[0].get("gone").is_none();
+    let inbox = r#"(\HasNoChildren) "/" "INBOX""#.to_owned();
+    let all_mail = r#"(\HasNoChildren \All) "/" "All Mail""#.to_owned();
+    let spam = r#"(\HasNoChildren \Junk) "/" "Spam""#.to_owned();
+    let trash = r#"(\HasNoChildren \Trash) "/" "Trash""#.to_owned();
+
+    // Even with \All listed, omitting a known folder or Junk/Trash folder must be unsure.
+    let known = json!({"knownFolders":{"INBOX":{},"Spam":{},"Trash":{}}});
+    let (answers, _) = imap_queue_with(
+        ImapState { deleted: true, list_only: Some(vec![inbox.clone(), all_mail.clone()]), ..Default::default() },
+        known.clone(),
+        &[locate.clone()],
+    );
+    assert!(unsure(&answers), "\\All must not waive knownFolders: {answers:?}");
+
+    // Even if knownFolders didn't track Spam/Trash yet, non-synthetic Junk/Trash
+    // in config["folders"] must still be present before declaring gone.
+    let with_roles = json!({
+        "knownFolders":{"INBOX":{},"All Mail":{}},
+        "folders":[
+            {"id":"INBOX","role":"inbox"},
+            {"id":"All Mail","role":""},
+            {"id":"Spam","role":"junk"},
+            {"id":"Trash","role":"trash"}
+        ]
+    });
+    let (answers, _) = imap_queue_with(
+        ImapState { deleted: true, list_only: Some(vec![inbox.clone(), all_mail.clone(), spam.clone()]), ..Default::default() },
+        with_roles.clone(),
+        &[locate.clone()],
+    );
+    assert!(unsure(&answers), "missing Trash must be unsure even with \\All: {answers:?}");
+
+    // Once all known and Junk/Trash folders are present, gone is confirmed.
+    let (answers, _) = imap_queue_with(
+        ImapState { deleted: true, list_only: Some(vec![inbox, all_mail, spam, trash]), ..Default::default() },
+        with_roles,
+        &[locate],
+    );
+    assert_eq!(answers, [json!({"gone":true})]);
+}
+
+#[test]
+fn imap_folders_filters_nonexistent_and_locate_unwedges_deleted_last_folder() {
+    // Part A: imap::folders() filters \NonExistent like \Noselect.
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        listed: vec![
+            r#"(\HasNoChildren \NonExistent) "/" "Ghost""#.into(),
+            r#"(\HasNoChildren \Noselect) "/" "Container""#.into(),
+            r#"(\HasNoChildren) "/" "Real""#.into(),
+        ],
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), state);
+    let (events, result) = run_with(json!({"op":"connect","config":proton(&cert, port, 1)}), &[]);
+    result.unwrap();
+    let ids: Vec<String> = events[0]["account"]["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| val(f, "/id"))
+        .collect();
+    assert!(!ids.contains(&"Ghost".to_owned()), "\\NonExistent must be filtered: {ids:?}");
+    assert!(!ids.contains(&"Container".to_owned()), "\\Noselect must be filtered: {ids:?}");
+    assert!(ids.contains(&"Real".to_owned()), "{ids:?}");
+
+    // Part B: deleted `last` folder (SELECT returns NO [NONEXISTENT]) does not
+    // wedge forever once aged out of knownFolders; while still in knownFolders,
+    // it stays unsure.
+    let in_old = json!({"reconcile":true,"remote":imap::remote_key("Old", 5, 3),"message":invoice_record()});
+    let still_known = json!({"knownFolders":{"INBOX":{},"Archive":{},"Old":{"missing":1,"since":10}}});
+    let (answers, _) = imap_queue_with(
+        ImapState {
+            deleted: true,
+            refuse_open: vec!["Old".into()],
+            refuse_open_reply: Some("NO [NONEXISTENT] No such mailbox".into()),
+            ..Default::default()
+        },
+        still_known,
+        &[in_old.clone()],
+    );
+    assert!(answers[0]["unsure"].is_string(), "still in knownFolders -> unsure: {answers:?}");
+
+    let aged_out = json!({"knownFolders":{"INBOX":{},"Archive":{}}});
+    let (answers, _) = imap_queue_with(
+        ImapState {
+            deleted: true,
+            refuse_open: vec!["Old".into()],
+            refuse_open_reply: Some("NO [NONEXISTENT] No such mailbox".into()),
+            ..Default::default()
+        },
+        aged_out,
+        &[in_old],
+    );
+    assert_eq!(answers, [json!({"gone":true})], "aged out NONEXISTENT last folder settles as gone");
+}
+
+#[test]
+fn graph_resolve_folder_404_410_is_refused_and_locate_validates_flag_status() {
+    use super::{outcome, Outcome};
+    let (url, _) = http(|r| {
+        let (method, path, _, _) = parts(r);
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/v1.0/me/mailFolders/junkemail") => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+            ("GET", "/v1.0/me/messages/m-null-flag") => (200, json!({"id":"m-null-flag","parentFolderId":"inbox-id","flag":null}).to_string()),
+            ("GET", "/v1.0/me/messages/m-flagged") => (200, json!({"id":"m-flagged","parentFolderId":"inbox-id","flag":{"flagStatus":"flagged"}}).to_string()),
+            ("GET", "/v1.0/me/messages/m-unflagged") => (200, json!({"id":"m-unflagged","parentFolderId":"inbox-id","flag":{"flagStatus":"notFlagged"}}).to_string()),
+            ("GET", "/v1.0/me/messages/m-empty-flag") => (200, json!({"id":"m-empty-flag","parentFolderId":"inbox-id","flag":{}}).to_string()),
+            ("GET", "/v1.0/me/messages/m-bad-flag") => (200, json!({"id":"m-bad-flag","parentFolderId":"inbox-id","flag":{"flagStatus":42}}).to_string()),
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+    let g = graph::Graph::new("live", &test_env(&url));
+    // resolve_folder 404 (even with ErrorItemNotFound) must be Refused, never Gone.
+    let err = g.apply("m1", &crate::junk::move_to("junkemail", None)).unwrap_err();
+    assert_eq!(outcome(err.as_ref()), Outcome::Refused, "{err}");
+
+    // Also verify HTTP 410 on resolve_folder is Refused, never Gone.
+    let (url410, _) = http(|_| (410, json!({}).to_string()));
+    let g410 = graph::Graph::new("live", &test_env(&url410));
+    let err410 = g410.apply("m1", &crate::junk::move_to("junkemail", None)).unwrap_err();
+    assert_eq!(outcome(err410.as_ref()), Outcome::Refused, "{err410}");
+
+    // Graph::locate only emits `flagged` when `flag` is null or `flag.flagStatus` is a string.
+    assert_eq!(g.locate("m-null-flag").unwrap()["flagged"], json!(false));
+    assert_eq!(g.locate("m-flagged").unwrap()["flagged"], json!(true));
+    assert_eq!(g.locate("m-unflagged").unwrap()["flagged"], json!(false));
+    assert_eq!(g.locate("m-empty-flag").unwrap().get("flagged"), None);
+    assert_eq!(g.locate("m-bad-flag").unwrap().get("flagged"), None);
 }

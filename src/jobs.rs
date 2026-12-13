@@ -35,7 +35,7 @@ impl AccountSync {
     /// Claims are per profile: two stores in one process never block each other.
     fn claim(s: &Store, account: &str) -> Result<Self> {
         let key = format!("{}\0{account}", s.root.display());
-        if ACTIVE.lock().unwrap().insert(key.clone()) {
+        if ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
             Ok(Self(key))
         } else {
             Err("This mailbox already has a sync in progress.".into())
@@ -44,7 +44,7 @@ impl AccountSync {
 }
 impl Drop for AccountSync {
     fn drop(&mut self) {
-        ACTIVE.lock().unwrap().remove(&self.0);
+        ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
     }
 }
 /// A running provider job: `bareed-desktop --provider` speaking
@@ -316,7 +316,7 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
         Ok(())
     }
     // A message located in one pass replays its waiting changes in the next.
-    let mut throttled_out = false;
+    let mut stop_queue = false;
     for _ in 0..3 {
         // Messages whose place on the server isn't known: their changes are
         // not sent anywhere until it is.
@@ -368,6 +368,8 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 let target_id = val(&job, "/action/value");
                 let target = folder_name(config, &target_id);
                 if ack["gone"] == true && is_move {
+                    // Keep any move queued concurrently while this request was
+                    // in flight, and mark recheck atomically in one transaction.
                     s.unqueue(account, &id, &key, true)?;
                     unplaced.insert(id.clone());
                     notes.push((id, target, String::new()));
@@ -376,35 +378,36 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                     s.recheck(account, &id)?;
                     unplaced.insert(id.clone());
                 } else if ack["refused"] == true && is_move {
-                    // Keep any move queued concurrently after this in-flight move;
-                    // offline chains were already coalesced above.
-                    s.unqueue(account, &id, &key, false)?;
-                    s.recheck_with_moved(account, &id, Some(&target_id))?;
+                    // Keep any move queued concurrently after this in-flight move,
+                    // and mark recheck (with destination) atomically.
+                    s.unqueue(account, &id, &key, true)?;
                     unplaced.insert(id.clone());
                     let line = format!("The server refused to move a message to {target}: {error}.");
                     notes.push((id, target, line));
                 } else if ack["refused"] == true {
                     // Reconcile refused non-move ops on both Graph and IMAP so
                     // Graph's delta sync doesn't leave local flags stuck stale.
-                    s.unqueue(account, &id, &key, false)?;
-                    s.recheck(account, &id)?;
+                    s.unqueue(account, &id, &key, true)?;
                     unplaced.insert(id.clone());
                     first_error.get_or_insert_with(|| format!("The server refused a change: {error}."));
-                } else if ack["throttled"] == true {
+                } else if ack["throttled"] == true || ack["disconnected"] == true {
                     failed.insert(id);
                     first_error.get_or_insert_with(|| raw.to_owned());
-                    throttled_out = true;
+                    if ack["disconnected"] == true {
+                        transport = None;
+                    }
+                    stop_queue = true;
                     break;
                 } else {
                     failed.insert(id);
                     first_error.get_or_insert_with(|| raw.to_owned());
                 }
             }
-            if throttled_out {
+            if stop_queue {
                 break;
             }
         }
-        if throttled_out {
+        if stop_queue {
             break;
         }
         // File marked messages where the server has them.
@@ -442,6 +445,13 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
             let t = transport.as_mut().unwrap();
             t.write(&json!({"reconcile":true,"remote":m["remote"],"message":reconcile_identity(&m)}))?;
             let place = t.read()?;
+            if place["throttled"] == true {
+                if let Some(raw) = place["error"].as_str() {
+                    first_error.get_or_insert_with(|| raw.to_owned());
+                }
+                stop_queue = true;
+                break;
+            }
             let note = notes.iter().position(|n| n.0 == id).map(|i| notes.remove(i));
             let unsure = place["unsure"].as_str().or(place["error"].as_str());
             if let Some(why) = unsure {
@@ -458,6 +468,11 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 s.unplaced(account, &id, why, now)?;
                 if let Some((_, _, line)) = note.filter(|n| !n.2.is_empty()) {
                     lines.push(format!("{line} Bareed couldn't tell where it is on the server yet and will look again."));
+                }
+                if place["disconnected"] == true {
+                    transport = None;
+                    stop_queue = true;
+                    break;
                 }
                 continue;
             }
@@ -487,21 +502,24 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 }
                 continue;
             };
+            let has_later_move = !gone && s.queued_actions(account, &id)?.iter().any(|a| a["type"] == "move");
             let folder = folder_name(config, &val(&place, "/folder"));
             if refused.is_empty() {
                 // The message moved or vanished on the server first.
                 if gone {
                     lines.push(format!("A message you moved to {target} was deleted on the server first."));
-                } else if folder != target {
+                } else if folder != target && !has_later_move {
                     lines.push(format!("A message you moved to {target} was moved on the server first. It's in {folder}."));
                 }
             } else if gone {
                 lines.push(format!("{refused} It's no longer on the server."));
+            } else if has_later_move {
+                lines.push(refused);
             } else {
                 lines.push(format!("{refused} It's in {folder}."));
             }
         }
-        if !located {
+        if stop_queue || !located {
             break;
         }
     }

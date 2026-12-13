@@ -191,6 +191,7 @@ pub struct Workspace {
 }
 impl Workspace {
     pub fn new(reader: crate::reader::Reader, accounts: Vec<Account>) -> Result<Self> {
+        let junk_versions = accounts.iter().map(|a| (a.id.clone(), a.junk_version)).collect();
         let mut s = Self {
             reader,
             view_version: 0,
@@ -239,7 +240,7 @@ impl Workspace {
             settings_account: String::new(),
             junk_edit: None,
             junk_saving: Default::default(),
-            junk_versions: Default::default(),
+            junk_versions,
             auto_reply_versions: Default::default(),
             auto_reply_due: Default::default(),
         };
@@ -466,9 +467,10 @@ impl Workspace {
     }
     /// Installs a fresh account list. Returns true when the shown mailbox changed,
     /// in which case the caller must discard its result and re-read.
-    fn set_accounts(&mut self, accounts: Vec<Account>, ui: &Desktop) -> bool {
+    fn set_accounts(&mut self, mut accounts: Vec<Account>, ui: &Desktop) -> bool {
         let aid = self.current().id.clone();
         let had = self.connected();
+        preserve_newer_junk(&mut accounts, &self.accounts, &mut self.junk_versions);
         self.accounts = accounts;
         self.account = self.accounts.iter().position(|a| a.id == aid).unwrap_or(0);
         self.show_auto_replies(ui);
@@ -1517,26 +1519,24 @@ impl Workspace {
                 }
                 let blocked_text = f(0);
                 let safe_text = f(1);
-                let Some(edit) = self.junk_edit.as_mut() else {
+                let Some(edit) = self.junk_edit.as_ref() else {
                     return Ok(Some(json!({"op":"junk-senders","account":self.settings_account,"body":{"blocked":blocked_text,"safe":safe_text}})));
                 };
-                edit.apply_page(&blocked_text, &safe_text);
-                if matches!(action, "Previous" | "Next") {
-                    let pages = edit.page_count();
-                    edit.page = if action == "Previous" {
-                        edit.page.saturating_sub(1)
-                    } else {
-                        (edit.page + 1).min(pages - 1)
-                    };
-                    if let Some(acc) = self.accounts.iter().find(|a| a.id == self.settings_account).cloned() {
-                        self.show_junk_page(&acc.email, &acc.provider, ui);
+                match apply_junk_form_action(edit, action, &blocked_text, &safe_text)? {
+                    JunkFormOutcome::Page(next) => {
+                        self.junk_edit = Some(next);
+                        if let Some(acc) = self.accounts.iter().find(|a| a.id == self.settings_account).cloned() {
+                            self.show_junk_page(&acc.email, &acc.provider, ui);
+                        }
+                        return Ok(None);
                     }
-                    return Ok(None);
+                    JunkFormOutcome::Save(senders, version) => {
+                        // Do not mutate self.junk_edit before the save succeeds;
+                        // a failed/busy Save retry keeps the original page slice.
+                        return Ok(Some(json!({"op":"junk-senders","account":self.settings_account,
+                            "body":{"blocked":senders.blocked,"safe":senders.safe,"version":version}})));
+                    }
                 }
-                let version = edit.version;
-                let senders = edit.clone().into_senders();
-                return Ok(Some(json!({"op":"junk-senders","account":self.settings_account,
-                    "body":{"blocked":senders.blocked,"safe":senders.safe,"version":version}})));
             }
             "Automatic replies" => {
                 let change = auto_reply_change(&self.fields, ui.get_editor_body().as_str(), &self.draft_base)?;
@@ -1545,7 +1545,7 @@ impl Workspace {
             "Add account" => {
                 let email = f(0);
                 if action == "Advanced setup" {
-                    self.setup_email = email;
+                    self.setup_email = crate::junk::normalize_address(&email).unwrap_or_else(|| email.trim().to_owned());
                     self.dialog(
                         ui,
                         "Advanced setup",
@@ -1555,14 +1555,11 @@ impl Workspace {
                     );
                     return Ok(None);
                 }
-                let Some(normalized) = crate::junk::normalize_address(&email) else {
-                    return Err("Enter your full email address, like name@example.com.".into());
-                };
-                let (_, domain) = normalized.rsplit_once('@').unwrap();
-                self.setup_email = email.clone();
-                return match preset(domain) {
+                let (normalized, kind) = add_account_plan(&email)?;
+                self.setup_email = normalized.clone();
+                return match kind {
                     Preset::Microsoft => Ok(Some(
-                        json!({"op":"account","body":{"provider":"outlook","loginHint":email}}),
+                        json!({"op":"account","body":{"provider":"outlook","loginHint":normalized}}),
                     )),
                     Preset::Proton => {
                         self.setup_form("Proton Mail Bridge", &json!({}), false, ui);
@@ -1574,7 +1571,7 @@ impl Workspace {
                     }
                     Preset::Unknown => {
                         ui.set_status("Looking up settings for this address...".into());
-                        Ok(Some(json!({"op":"autoconfig","body":{"email":email}})))
+                        Ok(Some(json!({"op":"autoconfig","body":{"email":normalized}})))
                     }
                 };
             }
@@ -2343,6 +2340,68 @@ pub(crate) fn newest_junk_senders(shown: &mut std::collections::HashMap<String, 
     *seen = version;
     true
 }
+/// Prevents a stale `Store::accounts()` snapshot from rolling back any
+/// account's `junk` / `junk_version` behind what the UI already applied.
+pub(crate) fn preserve_newer_junk(
+    incoming: &mut [Account],
+    existing: &[Account],
+    versions: &mut std::collections::HashMap<String, u64>,
+) {
+    for acc in incoming {
+        let seen = versions.get(&acc.id).copied().unwrap_or(0);
+        if acc.junk_version < seen {
+            if let Some(prev) = existing.iter().find(|e| e.id == acc.id && e.junk_version >= acc.junk_version) {
+                acc.junk = prev.junk.clone();
+                acc.junk_version = prev.junk_version;
+            }
+        } else if let Some(prev) = existing.iter().find(|e| e.id == acc.id && e.junk_version > acc.junk_version) {
+            acc.junk = prev.junk.clone();
+            acc.junk_version = prev.junk_version;
+            versions.insert(acc.id.clone(), prev.junk_version);
+        } else {
+            versions.insert(acc.id.clone(), acc.junk_version);
+        }
+    }
+}
+/// Result of applying a Junk email dialog action against a clone of `PagedSenders`.
+#[derive(Debug)]
+pub(crate) enum JunkFormOutcome {
+    Page(crate::junk::PagedSenders),
+    Save(crate::junk::Senders, u64),
+}
+/// Applies a Junk email dialog action (`"Previous"`, `"Next"`, or `"Save"`)
+/// against a clone of `edit` without mutating `edit` itself. Computes the target
+/// page relative to `edit.page` before any shrink-clamp so clicking Previous
+/// after emptying the last page never double-decrements.
+pub(crate) fn apply_junk_form_action(
+    edit: &crate::junk::PagedSenders,
+    action: &str,
+    blocked_text: &str,
+    safe_text: &str,
+) -> Result<JunkFormOutcome> {
+    let prev_page = edit.page;
+    let mut draft = edit.clone();
+    draft.apply_page(blocked_text, safe_text)?;
+    if matches!(action, "Previous" | "Next") {
+        let pages = draft.page_count();
+        draft.page = if action == "Previous" {
+            prev_page.saturating_sub(1).min(pages - 1)
+        } else {
+            (prev_page + 1).min(pages - 1)
+        };
+        return Ok(JunkFormOutcome::Page(draft));
+    }
+    let version = draft.version;
+    Ok(JunkFormOutcome::Save(draft.into_senders(), version))
+}
+/// Normalizes an address entered in Add account and picks its setup preset.
+fn add_account_plan(raw_email: &str) -> Result<(String, Preset)> {
+    let Some(normalized) = crate::junk::normalize_address(raw_email) else {
+        return Err("Enter your full email address, like name@example.com.".into());
+    };
+    let (_, domain) = normalized.rsplit_once('@').unwrap();
+    Ok((normalized.clone(), preset(domain)))
+}
 /// Whether an automatic replies answer (a read or a save, see `jobs`) is
 /// the newest for `account`: a read a change overtook ("stale") never is,
 /// nor is one older than what is shown. Records the version it brings.
@@ -2997,5 +3056,78 @@ mod account_settings_tests {
         assert!(newest_junk_senders(&mut shown, "a", &json!({"version":2})));
         assert!(newest_junk_senders(&mut shown, "a", &json!({"version":3})));
         assert!(newest_junk_senders(&mut shown, "b", &json!({"version":1})));
+    }
+
+    #[test]
+    fn set_accounts_preserves_newer_junk_version() {
+        let make = |blocked: &[&str], v: u64| Account {
+            id: "a".into(),
+            email: "a@x.test".into(),
+            provider: "imap".into(),
+            junk: crate::junk::Senders {
+                blocked: blocked.iter().map(|s| (*s).to_owned()).collect(),
+                safe: vec![],
+            },
+            junk_version: v,
+            ..Default::default()
+        };
+        let existing = vec![make(&["new@x.test"], 3)];
+        let mut versions = std::collections::HashMap::from([("a".to_owned(), 3u64)]);
+        // Stale snapshot (version 1) must not roll back version 3.
+        let mut stale = vec![make(&["old@x.test"], 1)];
+        preserve_newer_junk(&mut stale, &existing, &mut versions);
+        assert_eq!(stale[0].junk.blocked, ["new@x.test"]);
+        assert_eq!(stale[0].junk_version, 3);
+        assert_eq!(versions["a"], 3);
+        // Fresh snapshot (version 4) is accepted and advances versions.
+        let mut fresh = vec![make(&["newest@x.test"], 4)];
+        preserve_newer_junk(&mut fresh, &existing, &mut versions);
+        assert_eq!(fresh[0].junk.blocked, ["newest@x.test"]);
+        assert_eq!(fresh[0].junk_version, 4);
+        assert_eq!(versions["a"], 4);
+    }
+
+    #[test]
+    fn junk_form_action_clones_on_save_and_avoids_previous_double_decrement() {
+        let blocked: Vec<String> = (0..250).map(|i| format!("b{i}@spam.test")).collect();
+        let edit = crate::junk::PagedSenders::new(&crate::junk::Senders { blocked, safe: vec![] }, 7);
+        // Save applies to a clone without mutating `edit`: retrying Save after a
+        // busy/failed attempt must never wipe page 1.
+        let first = match apply_junk_form_action(&edit, "Save", "", "").unwrap() {
+            JunkFormOutcome::Save(s, v) => (s, v),
+            other => panic!("expected Save, got {other:?}"),
+        };
+        let retry = match apply_junk_form_action(&edit, "Save", "", "").unwrap() {
+            JunkFormOutcome::Save(s, v) => (s, v),
+            other => panic!("expected Save, got {other:?}"),
+        };
+        assert_eq!(first, retry);
+        assert_eq!(first.0.blocked.len(), 150);
+        assert_eq!(first.0.blocked[0], "b100@spam.test");
+        assert_eq!(first.1, 7);
+
+        // On page 2 (entries 200..250), emptying page 2 shrinks page_count from 3
+        // to 2. Clicking Previous must land on page 1, NOT page 0.
+        let mut on_last = edit.clone();
+        on_last.page = 2;
+        let prev = match apply_junk_form_action(&on_last, "Previous", "", "").unwrap() {
+            JunkFormOutcome::Page(p) => p,
+            other => panic!("expected Page, got {other:?}"),
+        };
+        assert_eq!(prev.page, 1, "Previous after shrinking last page must land on page 1, not 0");
+        assert_eq!(prev.blocked.len(), 200);
+    }
+
+    #[test]
+    fn add_account_plan_uses_normalized_address() {
+        let (addr, kind) = add_account_plan("  <Alice@Outlook.COM> ").unwrap();
+        assert_eq!(addr, "alice@outlook.com");
+        assert!(matches!(kind, Preset::Microsoft));
+        let (addr, kind) = add_account_plan("mailto:<Bob@Custom.Test>").unwrap();
+        assert_eq!(addr, "bob@custom.test");
+        assert!(matches!(kind, Preset::Unknown));
+        let (addr, kind) = add_account_plan("  \"Carol@Proton.ME\" ").unwrap();
+        assert_eq!(addr, "carol@proton.me");
+        assert!(matches!(kind, Preset::Proton));
     }
 }

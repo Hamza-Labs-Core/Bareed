@@ -4357,3 +4357,388 @@ fn queue_ipc_payloads_omit_bodies_and_attachments() {
     assert_eq!(slim["receivedDateTime"], "2026-12-10T08:00:00+00:00");
     assert_eq!(slim["from"]["emailAddress"]["address"], "alice@x.test");
 }
+
+#[test]
+fn discard_unplaced_resets_graph_cursors_and_preserves_imap_missing_folder() {
+    // Part A (Graph): discard resets delta cursors so the next sync refetches
+    // authoritative folder/flags instead of stranding or permanently losing mail.
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = s
+        .connect_account(json!({
+            "provider":"outlook","email":"me@outlook.com","homeId":"u.t",
+            "folders":[
+                {"id":"inbox-id","name":"Inbox","role":"inbox"},
+                {"id":"archive-id","name":"Archive","role":"archive"},
+                {"id":"real-junk-id","name":"Junk Email","role":"junk"}
+            ]
+        }))
+        .unwrap();
+    s.set_cursor(&id, "inbox-id", &json!("https://graph.test/delta-inbox")).unwrap();
+    s.set_cursor(&id, "archive-id", &json!("https://graph.test/delta-archive")).unwrap();
+    let mut m1 = mail("In archive locally");
+    m1["folder"] = json!("archive-id");
+    s.merge_remote(&id, "opaque-graph-id-1", &m1, &[]).unwrap();
+    let mid1 = s.remote_id(&id, "opaque-graph-id-1").unwrap().unwrap();
+    s.mail_action(&id, &mid1, json!({"type":"mark read"})).unwrap();
+    s.recheck(&id, &mid1).unwrap();
+    s.unplaced(&id, &mid1, "Unsure", 1_000).unwrap();
+    assert_eq!(s.discard_unplaced(&id, &mid1).unwrap(), Some(1));
+    assert_eq!(s.cursors(&id).unwrap(), json!({}), "Graph delta cursors reset on discard");
+    assert!(s.mail_record(&id, &mid1).unwrap().is_some(), "synced folder copy kept until next full sync");
+
+    // Graph message stranded in unsynced folder (e.g. "junkemail") is forgotten
+    // atomically alongside resetting cursors so next full sync refetches it.
+    s.set_cursor(&id, "inbox-id", &json!("https://graph.test/delta-inbox-2")).unwrap();
+    let mut m2 = mail("In junkemail alias");
+    m2["folder"] = json!("junkemail");
+    s.merge_remote(&id, "opaque-graph-id-2", &m2, &[]).unwrap();
+    let mid2 = s.remote_id(&id, "opaque-graph-id-2").unwrap().unwrap();
+    s.recheck(&id, &mid2).unwrap();
+    assert_eq!(s.discard_unplaced(&id, &mid2).unwrap(), Some(0));
+    assert_eq!(s.cursors(&id).unwrap(), json!({}), "Graph delta cursors reset on discard");
+    assert_eq!(s.mail_record(&id, &mid2).unwrap(), None);
+
+    // Part B (IMAP): never forget a message whose folder is merely missing from
+    // config["folders"] (e.g. after a transient short LIST), and move synthetic
+    // folder copies back to a confirmed folder still in knownFolders.
+    let imap_id = "imap-acct";
+    s.save_config(
+        imap_id,
+        &json!({
+            "provider":"imap",
+            "folders":[
+                {"id":"INBOX","name":"INBOX","role":"inbox"},
+                {"id":"Junk","name":"Junk","role":"junk","synthetic":true}
+            ],
+            "knownFolders":{"INBOX":{},"Work":{"missing":1,"since":10}}
+        }),
+    )
+    .unwrap();
+    let r_work = crate::provider::imap::remote_key("Work", 7, 1);
+    let mut m_work = mail("In Work");
+    m_work["folder"] = json!("Work");
+    s.merge_remote(imap_id, &r_work, &m_work, &[]).unwrap();
+    let wid = s.remote_id(imap_id, &r_work).unwrap().unwrap();
+    s.recheck(imap_id, &wid).unwrap();
+    assert_eq!(s.discard_unplaced(imap_id, &wid).unwrap(), Some(0));
+    assert_eq!(val(&s.mail_record(imap_id, &wid).unwrap().unwrap(), "/folder"), "Work", "never forgotten when folder is merely missing from config");
+
+    let r_known = crate::provider::imap::remote_key("Work", 7, 2);
+    let mut m_known = mail("Moved to synthetic Junk");
+    m_known["folder"] = json!("Junk");
+    s.merge_remote(imap_id, &r_known, &m_known, &[]).unwrap();
+    let kid = s.remote_id(imap_id, &r_known).unwrap().unwrap();
+    s.recheck(imap_id, &kid).unwrap();
+    assert_eq!(s.discard_unplaced(imap_id, &kid).unwrap(), Some(0));
+    assert_eq!(val(&s.mail_record(imap_id, &kid).unwrap().unwrap(), "/folder"), "Work", "moved back to knownFolder instead of forgotten");
+}
+
+#[test]
+fn unqueue_atomically_writes_recheck_marker_and_keeps_concurrent_moves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut m = mail("Atomic unqueue");
+    m["folder"] = json!("INBOX");
+    s.merge_remote("acct", "r1", &m, &[]).unwrap();
+    let id = s.remote_id("acct", "r1").unwrap().unwrap();
+    s.mail_action("acct", &id, json!({"type":"move","value":"Archive"})).unwrap();
+    let first_key = s.pending("acct").unwrap()[0].0.clone();
+    // Simulate a second move queued concurrently while the first was in flight.
+    s.mail_action("acct", &id, json!({"type":"move","value":"Trash"})).unwrap();
+    assert!(s.unqueue("acct", &id, &first_key, true).unwrap());
+    // Recheck marker (with moved destination) was written in the same transaction,
+    // AND the later concurrent move survived!
+    assert_eq!(val(&s.recheck_note("acct", &id).unwrap(), "/moved"), "Archive");
+    assert_eq!(s.queued_actions("acct", &id).unwrap(), [json!({"type":"move","value":"Trash"})]);
+    assert_eq!(s.queue_count("acct", &id).unwrap(), 1);
+    // Even if there were no later changes (dirty == 0), a concurrent remove_remote
+    // sees the recheck marker immediately and holds the message instead of deleting it.
+    let mut m2 = mail("Single refused op");
+    m2["folder"] = json!("INBOX");
+    s.merge_remote("acct", "r2", &m2, &[]).unwrap();
+    let id2 = s.remote_id("acct", "r2").unwrap().unwrap();
+    s.mail_action("acct", &id2, json!({"type":"flag"})).unwrap();
+    let k2 = s.pending("acct").unwrap().into_iter().find(|(_, j)| j["message"] == id2).unwrap().0;
+    assert!(s.unqueue("acct", &id2, &k2, true).unwrap());
+    assert_eq!(s.queue_count("acct", &id2).unwrap(), 0);
+    assert_eq!(s.rechecks("acct").unwrap().iter().filter(|x| *x == &id2).count(), 1);
+    s.remove_remote("acct", "INBOX", "r2").unwrap();
+    assert!(s.mail_record("acct", &id2).unwrap().is_some(), "recheck written atomically prevented deletion");
+}
+
+#[test]
+fn concurrent_move_queued_during_in_flight_gone_move_replays_after_locate() {
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState {
+        relocate: true,
+        listed: vec![r#"(\HasNoChildren \Trash) "/" "Trash""#.into()],
+        ..Default::default()
+    }));
+    let (_tmp, store, id, invoice) = fixture_account(&server);
+    // Another client moved the message to Archive first, so Move 1 returns `gone`.
+    // Move 1 carries report:"junk" (so coalesce_move keeps it) and Move 2 targets
+    // Trash (modeling a move still queued behind an in-flight move that returns `gone`).
+    // Move 2 MUST survive the `gone` result and replay from Archive -> Trash.
+    server.lock().unwrap().elsewhere = Some("Archive".into());
+    store.mail_action(&id, &invoice, crate::junk::move_to("Junk", Some("junk"))).unwrap();
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"Trash"})).unwrap();
+    let res = jobs::execute(&store, &id, json!({"op":"sync"}));
+    assert!(res.is_ok(), "superseded gone move with later queued move succeeds: {res:?}");
+    assert_eq!(invoice_state(&store, &id, &invoice).0, "Trash");
+    assert_eq!(server.lock().unwrap().moves, ["Trash"], "later move replayed after locate");
+    assert!(store.pending(&id).unwrap().is_empty());
+    assert!(store.rechecks(&id).unwrap().is_empty());
+}
+
+#[test]
+fn accounts_reads_junk_and_version_atomically_from_single_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = junk_account(&s);
+    std::thread::scope(|scope| {
+        let s_ref = &s;
+        let id_ref = &id;
+        let writer = scope.spawn(move || {
+            for i in 0..40 {
+                let addr = format!("s{i}@example.test");
+                s_ref.change_junk_senders(id_ref, |list| list.block(&addr)).unwrap();
+            }
+        });
+        for _ in 0..40 {
+            let accs = s_ref.accounts().unwrap();
+            let acc = accs.iter().find(|a| a.id == id).unwrap();
+            // Every change_junk_senders adds exactly 1 unique blocked sender and
+            // bumps junk_version by 1; a single snapshot guarantees equality.
+            assert_eq!(
+                acc.junk.blocked.len() as u64,
+                acc.junk_version,
+                "torn read: {} blocked vs version {}",
+                acc.junk.blocked.len(),
+                acc.junk_version
+            );
+        }
+        writer.join().unwrap();
+    });
+}
+
+#[test]
+fn poisoned_imap_stops_queue_without_burning_attempts_on_remaining_rechecks() {
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState::default()));
+    let (_tmp, store, id, inv1) = fixture_account(&server);
+    // Add a second message and mark both for recheck; give m2 a pre-existing attempt/why.
+    let mut m2 = store.record(&id, "Mail", &inv1).unwrap();
+    m2["subject"] = json!("Second");
+    m2["internetMessageId"] = json!("<second@example.test>");
+    let r2 = crate::provider::imap::remote_key("INBOX", 42, 8);
+    store.merge_remote(&id, &r2, &m2, &[]).unwrap();
+    let inv2 = store.remote_id(&id, &r2).unwrap().unwrap();
+    store.recheck(&id, &inv1).unwrap();
+    store.recheck(&id, &inv2).unwrap();
+    store.unplaced(&id, &inv2, "Original reason", 0).unwrap();
+    // Hang up on lookup so the first recheck poisons the IMAP connection.
+    {
+        let mut s = server.lock().unwrap();
+        s.elsewhere = Some("Archive".into());
+        s.hang_up_on_lookup = true;
+    }
+    let _ = jobs::execute(&store, &id, json!({"op":"sync"}));
+    let n1 = store.recheck_note(&id, &inv1).unwrap();
+    let n2 = store.recheck_note(&id, &inv2).unwrap();
+    // Whichever of inv1/inv2 was attempted first got 1 attempt added; the other
+    // must NOT have burned an attempt or had its `why` overwritten!
+    let (a1, a2) = (n1["attempts"].as_u64().unwrap_or(0), n2["attempts"].as_u64().unwrap_or(0));
+    assert_eq!(a1 + a2, 2, "only one lookup attempt should occur before stopping on poison: n1={n1}, n2={n2}");
+    if a1 == 1 {
+        assert_eq!(a2, 1, "m2 did not burn an attempt");
+        assert_eq!(val(&n2, "/why"), "Original reason", "m2's why was preserved");
+    }
+}
+
+#[test]
+fn change_folders_seeds_known_folders_and_skips_partial_imap_list_without_inbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    // Legacy account without knownFolders, with INBOX + Archive in folders.
+    s.save_config(
+        "acct",
+        &json!({
+            "provider":"imap",
+            "folders":[
+                {"id":"INBOX","name":"INBOX","role":"inbox"},
+                {"id":"Archive","name":"Archive","role":"archive"}
+            ]
+        }),
+    )
+    .unwrap();
+    // A partial IMAP LIST lacking selectable INBOX must seed knownFolders from
+    // prior folders and NOT age out Archive or INBOX.
+    s.change_folders("acct", Some(&json!([{"id":"Archive","name":"Archive","role":"archive"}])), None)
+        .unwrap();
+    let cfg = s.config("acct").unwrap();
+    assert_eq!(cfg["knownFolders"], json!({"INBOX":{},"Archive":{}}), "seeded from prior folders without incrementing missing");
+
+    // Now a valid IMAP LIST with INBOX but missing Archive records Archive missing=1.
+    s.change_folders("acct", Some(&json!([{"id":"INBOX","name":"INBOX","role":"inbox"}])), None)
+        .unwrap();
+    let cfg = s.config("acct").unwrap();
+    assert_eq!(cfg["knownFolders"]["Archive"]["missing"], 1);
+    assert!(cfg["knownFolders"]["INBOX"].is_object());
+}
+
+#[test]
+fn merge_remote_clears_recheck_when_clean_and_exact_remote_confirmed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut m = mail("Exact confirm");
+    m["folder"] = json!("INBOX");
+    m["isRead"] = json!(false);
+    s.merge_remote("acct", "r1", &m, &[]).unwrap();
+    let id = s.remote_id("acct", "r1").unwrap().unwrap();
+    // Clean (dirty == 0) + recheck set: confirming exact remote with identical fields clears recheck.
+    s.recheck("acct", &id).unwrap();
+    assert_eq!(s.rechecks("acct").unwrap(), [id.clone()]);
+    s.merge_remote("acct", "r1", &json!({"folder":"INBOX","isRead":false}), &[]).unwrap();
+    assert!(s.rechecks("acct").unwrap().is_empty(), "recheck cleared even when patch matched");
+
+    // Clean + recheck set + changed server flag: updates flag AND clears recheck.
+    s.recheck("acct", &id).unwrap();
+    s.merge_remote("acct", "r1", &json!({"folder":"INBOX","isRead":true}), &[]).unwrap();
+    assert!(s.rechecks("acct").unwrap().is_empty());
+    assert_eq!(s.record("acct", "Mail", &id).unwrap()["isRead"], true);
+
+    // Dirty (queued change) + recheck set: merge_remote must NOT clear recheck.
+    s.mail_action("acct", &id, json!({"type":"flag"})).unwrap();
+    s.recheck("acct", &id).unwrap();
+    s.merge_remote("acct", "r1", &json!({"folder":"INBOX","isRead":false}), &[]).unwrap();
+    assert_eq!(s.rechecks("acct").unwrap(), [id]);
+}
+
+#[test]
+fn coalesce_move_preserves_graph_report_and_drain_omits_its_in_folder_when_later_move_queued() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut m1 = mail("Report keep");
+    m1["folder"] = json!("Junk");
+    s.ingest("acct", "m1", m1, &[]).unwrap();
+    // Not-junk (with report) followed by plain move to Archive: must NOT drop report move.
+    s.mail_action("acct", "m1", json!({"type":"move","value":"Inbox","report":"notJunk"})).unwrap();
+    s.mail_action("acct", "m1", json!({"type":"move","value":"Archive"})).unwrap();
+    let k1 = s.pending("acct").unwrap()[0].0.clone();
+    assert!(!s.coalesce_move("acct", "m1", &k1).unwrap(), "must preserve report move");
+    assert_eq!(s.queue_count("acct", "m1").unwrap(), 2);
+
+    // Incompatible reports (junk then notJunk): must NOT drop earlier report move.
+    s.ingest("acct", "m2", mail("Report flip"), &[]).unwrap();
+    s.mail_action("acct", "m2", crate::junk::move_to("Junk", Some("junk"))).unwrap();
+    s.mail_action("acct", "m2", json!({"type":"move","value":"Inbox","report":"notJunk"})).unwrap();
+    let k2 = s.pending("acct").unwrap().into_iter().find(|(_, j)| j["message"] == "m2").unwrap().0;
+    assert!(!s.coalesce_move("acct", "m2", &k2).unwrap());
+
+    // Compatible reports (junk then junk): coalescing drops earlier move and recomputes dirty.
+    s.ingest("acct", "m3", mail("Report same"), &[]).unwrap();
+    s.mail_action("acct", "m3", crate::junk::move_to("JunkA", Some("junk"))).unwrap();
+    s.mail_action("acct", "m3", crate::junk::move_to("JunkB", Some("junk"))).unwrap();
+    let k3 = s.pending("acct").unwrap().into_iter().find(|(_, j)| j["message"] == "m3").unwrap().0;
+    assert!(s.coalesce_move("acct", "m3", &k3).unwrap());
+    assert_eq!(s.queue_count("acct", "m3").unwrap(), 1);
+
+    // In drain_at, a refused move followed by another queued move must not claim
+    // "It's in {folder}" while the later move is still queued.
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState {
+        move_replies: ["NO [NOPERM] Junk blocked".to_owned()].into(),
+        relocate: true,
+        ..Default::default()
+    }));
+    let (_tmp2, store, id, invoice) = fixture_account(&server);
+    store.mail_action(&id, &invoice, crate::junk::move_to("Junk", Some("junk"))).unwrap();
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"Archive"})).unwrap();
+    let err = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap_err().to_string();
+    assert!(err.contains("The server refused to move a message to Junk"), "{err}");
+    assert!(!err.contains("It's in INBOX"), "must not say It's in INBOX while Archive move is queued: {err}");
+    assert_eq!(invoice_state(&store, &id, &invoice).0, "Archive", "later move replayed to Archive");
+}
+
+#[test]
+fn migrate_junk_filtered_handles_batches_and_non_utf8_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = junk_account(&s);
+    let now = chrono::Utc::now().timestamp();
+    // Write >1050 legacy keys to span multiple 1000-entry migration batches.
+    for i in 0..1050 {
+        let mut msg = from("bad@x.test", &format!("Legacy {i}"));
+        msg["internetMessageId"] = json!(format!("<legacy-{i}@x.test>"));
+        s.write_legacy_junk_filtered(&id, &msg, now).unwrap();
+    }
+    // Also inject a malformed non-UTF8 key under junk-filtered.
+    s.write_raw_junk_filtered(b"acct", &[0xff, 0xfe, 0x00, 0x80], now).unwrap();
+    drop(s);
+
+    // Store::open must succeed, migrate all 1050 valid keys across batches, and
+    // delete the non-UTF8 key instead of failing.
+    let s = Store::open(tmp.path()).unwrap();
+    let keys = s.junk_filtered_keys(&id).unwrap();
+    assert_eq!(keys.len(), 1050);
+    assert!(keys.iter().all(|k| k.starts_with("v0:")));
+    assert!(s.junk_filtered_keys("acct").unwrap().is_empty(), "non-UTF8 key deleted");
+}
+
+#[test]
+fn reconcile_throttle_breaks_without_calling_unplaced() {
+    use crate::provider::fixtures::http;
+    let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let base_for_http = base.clone();
+    let (url, log) = http(move |r| {
+        let path_only = r.path.split('?').next().unwrap_or(&r.path);
+        match (r.method.as_str(), path_only) {
+            ("GET", "/v1.0/me/messages/m1") | ("GET", "/v1.0/me/messages/m2") => {
+                (429, json!({"error":{"code":"TooManyRequests"}}).to_string())
+            }
+            ("GET", p) if p.ends_with("/messages/delta") || p == "/v1.0/delta-start" => {
+                let u = base_for_http.get().unwrap();
+                (200, json!({"value":[],"@odata.deltaLink":format!("{u}/v1.0/delta")}).to_string())
+            }
+            ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id","displayName":"Inbox"}).to_string()),
+            ("GET", "/v1.0/me/mailFolders/junkemail") => (200, json!({"id":"junk-id","displayName":"Junk Email"}).to_string()),
+            ("GET", "/v1.0/me/mailFolders") => (200, json!({"value":[{"id":"inbox-id","displayName":"Inbox","childFolderCount":0}]}).to_string()),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") => (404, json!({"error":{"code":"ErrorFolderNotFound"}}).to_string()),
+            _ => (200, json!({}).to_string()),
+        }
+    });
+    base.set(url.clone()).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = s
+        .connect_account(json!({
+            "provider":"outlook","email":"me@outlook.com","homeId":"u.t",
+            "oauth":{"accessToken":"live","expiresAt":chrono::Utc::now().timestamp() + 3600,"refreshToken":"r"},
+            "folders":[{"id":"inbox-id","name":"Inbox","role":"inbox"}],
+            "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}
+        }))
+        .unwrap();
+    s.set_cursor(&id, "inbox-id", &json!(format!("{url}/v1.0/delta-start"))).unwrap();
+    let mut ids = vec![];
+    for (r, subj) in [("m1", "First"), ("m2", "Second")] {
+        let mut m = mail(subj);
+        m["folder"] = json!("inbox-id");
+        s.merge_remote(&id, r, &m, &[]).unwrap();
+        let mid = s.remote_id(&id, r).unwrap().unwrap();
+        s.recheck(&id, &mid).unwrap();
+        ids.push(mid);
+    }
+    let err = jobs::execute(&s, &id, json!({"op":"sync"})).unwrap_err().to_string();
+    assert!(err.contains("429") || err.contains("TooManyRequests"), "{err}");
+    let locates: Vec<_> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "GET" && r.path.starts_with("/v1.0/me/messages/m"))
+        .cloned()
+        .collect();
+    assert_eq!(locates.len(), 1, "stopped after first throttled locate: {locates:?}");
+    for mid in &ids {
+        let note = s.recheck_note(&id, mid).unwrap();
+        assert_eq!(note.get("attempts"), None, "throttled reconcile must not call unplaced: {note}");
+    }
+    assert_eq!(s.unplaced_count(&id).unwrap(), 0);
+}

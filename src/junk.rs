@@ -50,8 +50,8 @@ pub struct Senders {
 /// prefix.
 fn clean_raw(raw: &str) -> &str {
     let mut e = raw.trim().trim_matches(['<', '>', '"', '\'']).trim();
-    if e.len() >= 7 && e[..7].eq_ignore_ascii_case("mailto:") {
-        e = e[7..].trim();
+    if e.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:")) {
+        e = e[7..].trim().trim_matches(['<', '>', '"', '\'']).trim();
     }
     e
 }
@@ -250,37 +250,45 @@ impl PagedSenders {
             format!("{base} ({}–{} of {total}, page {} of {pages})", start + 1, end, page + 1)
         }
     }
-    /// Splices edits made to the current page back into both lists in O(N),
-    /// deduplicating and respecting `MAX_ENTRIES` and safe-over-blocked precedence.
-    pub fn apply_page(&mut self, blocked_text: &str, safe_text: &str) {
-        let splice = |list: &mut Vec<String>, page: usize, text: &str| {
-            let (start, end) = Self::slice(list, page);
-            let edited = Senders::parse(text);
-            let mut merged = Vec::with_capacity(list.len().saturating_sub(end - start) + edited.len());
-            let mut seen = HashSet::new();
-            for item in list[..start]
-                .iter()
-                .cloned()
-                .chain(edited)
-                .chain(list[end..].iter().cloned())
-            {
+    fn splice_list(
+        list: &[String],
+        page: usize,
+        text: &str,
+        full_err: &'static str,
+    ) -> std::result::Result<Vec<String>, &'static str> {
+        let (start, end) = Self::slice(list, page);
+        let edited = text.split([',', ';', '\n', '\r', ' ', '\t']).filter_map(entry);
+        let mut merged = Vec::with_capacity(list.len().saturating_sub(end - start));
+        let mut seen = HashSet::new();
+        for item in list[..start]
+            .iter()
+            .cloned()
+            .chain(edited)
+            .chain(list[end..].iter().cloned())
+        {
+            if seen.insert(item.clone()) {
                 if merged.len() >= MAX_ENTRIES {
-                    break;
+                    return Err(full_err);
                 }
-                if seen.insert(item.clone()) {
-                    merged.push(item);
-                }
+                merged.push(item);
             }
-            *list = merged;
-        };
-        splice(&mut self.safe, self.page, safe_text);
-        splice(&mut self.blocked, self.page, blocked_text);
-        let safe_set: HashSet<&str> = self.safe.iter().map(String::as_str).collect();
-        self.blocked.retain(|e| !safe_set.contains(e.as_str()));
+        }
+        Ok(merged)
+    }
+    /// Splices edits made to the current page back into both lists in O(N),
+    /// deduplicating and rejecting edits that would exceed `MAX_ENTRIES`
+    /// instead of silently truncating tail pages. Cross-list safe-over-blocked
+    /// precedence is deferred to [`Self::into_senders`].
+    pub fn apply_page(&mut self, blocked_text: &str, safe_text: &str) -> std::result::Result<(), &'static str> {
+        let new_safe = Self::splice_list(&self.safe, self.page, safe_text, SAFE_FULL)?;
+        let new_blocked = Self::splice_list(&self.blocked, self.page, blocked_text, BLOCKED_FULL)?;
+        self.safe = new_safe;
+        self.blocked = new_blocked;
         let pages = self.page_count();
         if self.page >= pages {
             self.page = pages - 1;
         }
+        Ok(())
     }
     pub fn into_senders(self) -> Senders {
         let safe_set: HashSet<&str> = self.safe.iter().map(String::as_str).collect();
@@ -665,7 +673,7 @@ mod tests {
         assert!(paged.blocked_page().len() < 4096, "page stays small for the UI editor");
         // Edit page 1 (entries 100..200): replace with a single address.
         paged.page = 1;
-        paged.apply_page("edited@page1.test", &paged.safe_page());
+        paged.apply_page("edited@page1.test", &paged.safe_page()).unwrap();
         let final_lists = paged.into_senders();
         assert_eq!(final_lists.blocked.len(), MAX_ENTRIES - PAGE_SIZE + 1);
         assert_eq!(final_lists.blocked[0], "b0@spam.test", "page 0 untouched");
@@ -683,5 +691,59 @@ mod tests {
         ];
         assert!(spare_safe(&mut actions, &from("friend@x.test"), &s, "real-junk-id"));
         assert_eq!(actions, [json!({"type":"flag"})]);
+    }
+
+    #[test]
+    fn clean_raw_handles_multibyte_utf8_and_mailto_brackets() {
+        for (raw, want) in [
+            ("info@münchen.de", "info@münchen.de"),
+            ("иван@example.com", "иван@example.com"),
+            ("ü@example.com", "ü@example.com"),
+            ("😀@example.com", "😀@example.com"),
+            ("mailto:<a@b.c>", "a@b.c"),
+            ("MAILTO:\"<User@Example.COM>\"", "user@example.com"),
+            ("<mailto:User@Example.COM>", "user@example.com"),
+            ("mailto:'info@münchen.de'", "info@münchen.de"),
+        ] {
+            assert_eq!(normalize_address(raw).as_deref(), Some(want), "{raw}");
+            assert_eq!(Senders::parse(raw), [want], "{raw}");
+        }
+    }
+
+    #[test]
+    fn paged_senders_rejects_overflow_and_defers_cross_list_removal() {
+        let blocked: Vec<String> = (0..MAX_ENTRIES).map(|i| format!("b{i}@spam.test")).collect();
+        let safe: Vec<String> = (0..MAX_ENTRIES).map(|i| format!("s{i}@safe.test")).collect();
+        let mut paged = PagedSenders::new(&Senders { blocked, safe }, 5);
+        let original = paged.clone();
+        // Adding one more unique entry to page 0 of a full blocked list fails
+        // with BLOCKED_FULL and leaves PagedSenders untouched (no tail truncation).
+        let extra_blocked = format!("{}\noverflow@spam.test", paged.blocked_page());
+        assert_eq!(paged.apply_page(&extra_blocked, &paged.safe_page()), Err(BLOCKED_FULL));
+        assert_eq!(paged.blocked, original.blocked);
+        assert_eq!(paged.safe, original.safe);
+        // Same for safe list overflow.
+        let extra_safe = format!("{}\noverflow@safe.test", paged.safe_page());
+        assert_eq!(paged.apply_page(&paged.blocked_page(), &extra_safe), Err(SAFE_FULL));
+        assert_eq!(paged.blocked, original.blocked);
+        assert_eq!(paged.safe, original.safe);
+        // A duplicate of an existing entry does not overflow.
+        let dup_blocked = format!("{}\nb0@spam.test", paged.blocked_page());
+        assert_eq!(paged.apply_page(&dup_blocked, &paged.safe_page()), Ok(()));
+        assert_eq!(paged.blocked.len(), MAX_ENTRIES);
+
+        // Cross-list removal is deferred to into_senders(), not done mid-paging.
+        let mut small = PagedSenders::new(
+            &Senders {
+                blocked: vec!["overlap@x.test".into(), "stay@x.test".into()],
+                safe: vec![],
+            },
+            1,
+        );
+        small.apply_page(&small.blocked_page(), "overlap@x.test").unwrap();
+        assert!(small.blocked.contains(&"overlap@x.test".to_owned()), "kept while editing pages");
+        let saved = small.into_senders();
+        assert_eq!(saved.safe, ["overlap@x.test"]);
+        assert_eq!(saved.blocked, ["stay@x.test"]);
     }
 }

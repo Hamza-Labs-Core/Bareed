@@ -387,6 +387,11 @@ impl Imap {
     pub fn has(&self, cap: &str) -> bool {
         self.caps.contains(&cap.to_ascii_uppercase())
     }
+    /// Whether this connection lost protocol synchronization or I/O framing
+    /// and must not be reused for further commands.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
     /// One logical response line, CRLF removed, with literals kept inline.
     fn read_line(&mut self) -> Result<Vec<u8>> {
         let mut line = vec![];
@@ -467,11 +472,13 @@ impl Imap {
                 out.extend_from_slice(s);
                 return Ok(());
             }
-            // Server cleanly rejected the literal with a tagged NO/BAD: no desync.
+            // Only tagged NO/BAD cleanly reject a synchronizing literal without desync.
             if let Some(rest) = reply.strip_prefix(tagged.as_bytes()) {
                 let text = String::from_utf8_lossy(rest).into_owned();
                 let (status, detail) = text.split_once(' ').unwrap_or((&text, ""));
-                return Err(Box::new(No::parse(status, detail)));
+                if status.eq_ignore_ascii_case("NO") || status.eq_ignore_ascii_case("BAD") {
+                    return Err(Box::new(No::parse(status, detail)));
+                }
             }
             self.poisoned = true;
             return Err(format!("The mail server refused: {}", String::from_utf8_lossy(&reply)).into());
@@ -508,8 +515,6 @@ impl Imap {
             };
             if let Some(rest) = line.strip_prefix(b"* ") {
                 untagged.push(rest.to_vec());
-            } else if line.starts_with(b"+") {
-                continue;
             } else if let Some(rest) = line.strip_prefix(tagged.as_bytes()) {
                 let text = String::from_utf8_lossy(rest).into_owned();
                 let (status, detail) = text.split_once(' ').unwrap_or((&text, ""));
@@ -519,7 +524,14 @@ impl Imap {
                         text: detail.to_owned(),
                     });
                 }
-                return Err(Box::new(No::parse(status, detail)));
+                if status.eq_ignore_ascii_case("NO") || status.eq_ignore_ascii_case("BAD") {
+                    return Err(Box::new(No::parse(status, detail)));
+                }
+                self.poisoned = true;
+                return Err(format!("The mail server sent an unexpected response: {}", String::from_utf8_lossy(&line)).into());
+            } else {
+                self.poisoned = true;
+                return Err(format!("The mail server sent an unexpected response: {}", String::from_utf8_lossy(&line)).into());
             }
         }
     }
@@ -820,7 +832,7 @@ pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
             .iter()
             .map(|f| f.trim_start_matches('\\').to_lowercase())
             .collect();
-        if tags.contains("noselect") {
+        if tags.contains("noselect") || tags.contains("nonexistent") {
             continue;
         }
         let mut role = ["trash", "archive", "sent", "drafts", "junk"]
@@ -1051,25 +1063,37 @@ pub fn locate(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Re
 /// The folders an account's syncs listed, which a lookup that says `gone`
 /// must find listed again: `knownFolders` (see `store::remember_folders`),
 /// or, before the account had that, its folders as the last sync listed
-/// them. Junk folders the server doesn't have yet and Bridge's labels
-/// aren't among them.
+/// them, plus any non-synthetic Junk/Trash-roled folder in `folders` (since
+/// `\All` on Gmail/Proton excludes Spam and Trash). Junk folders the server
+/// doesn't have yet and Bridge's labels aren't among them.
 fn known_folders(config: &Value) -> Vec<String> {
-    if let Some(known) = config["knownFolders"].as_object() {
-        return known.keys().cloned().collect();
+    let mut out: Vec<String> = if let Some(known) = config["knownFolders"].as_object() {
+        known.keys().cloned().collect()
+    } else {
+        config["folders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| f["synthetic"] != true && f["role"] != "label")
+            .map(|f| val(f, "/id"))
+            .filter(|id| !id.is_empty())
+            .collect()
+    };
+    for f in config["folders"].as_array().into_iter().flatten() {
+        if f["synthetic"] != true && matches!(val(f, "/role").as_str(), "junk" | "trash") {
+            let id = val(f, "/id");
+            if !id.is_empty() && !out.contains(&id) {
+                out.push(id);
+            }
+        }
     }
-    config["folders"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|f| f["synthetic"] != true && f["role"] != "label")
-        .map(|f| val(f, "/id"))
-        .filter(|id| !id.is_empty())
-        .collect()
+    out
 }
 fn locate_checked(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Result<Value> {
     let unsure = |why: &str| Ok(json!({"unsure":why}));
     let r: Value = serde_json::from_str(remote).map_err(|_| "Invalid remote message key.")?;
     let last = r[0].as_str().map(str::to_owned);
+    let mut last_nonexistent = false;
     if let (Some(folder), Some(validity), Some(uid)) = (r[0].as_str(), r[1].as_u64(), r[2].as_u64().and_then(|n| u32::try_from(n).ok())) {
         match c.select(folder, true) {
             Ok(meta) if meta.validity == validity => {
@@ -1078,7 +1102,9 @@ fn locate_checked(config: &Value, c: &mut Imap, remote: &str, message: &Value) -
                 }
             }
             Ok(_) => {}
-            Err(e) if has_code(e.as_ref(), "NONEXISTENT") => {}
+            Err(e) if has_code(e.as_ref(), "NONEXISTENT") => {
+                last_nonexistent = true;
+            }
             // Refused, even for good ([NOPERM]): that folder may still hold it.
             Err(e) if no_of(e.as_ref()).is_some() => {
                 let why = e.to_string();
@@ -1113,18 +1139,19 @@ fn locate_checked(config: &Value, c: &mut Imap, remote: &str, message: &Value) -
     if !is_listed("INBOX") {
         return unsure("The server's folder list has no INBOX.");
     }
-    let all = listed.iter().any(|(flags, _, _)| flagged(flags, "\\All") && selectable(flags));
-    if !all {
-        if let Some(last) = last.as_deref() {
-            if !is_listed(last) {
-                return unsure("The folder Bareed last saw it in isn't on the server's folder list.");
-            }
+    // `\All` (e.g. Gmail/Proton All Mail) excludes Spam/Trash, so it never
+    // waives checking the last folder or known folders. When SELECT already
+    // confirmed `last` is [NONEXISTENT], treat `last` like any known folder so
+    // it ages out via `knownFolders` instead of wedging forever.
+    if let Some(last) = last.as_deref() {
+        if !is_listed(last) && !last_nonexistent {
+            return unsure("The folder Bareed last saw it in isn't on the server's folder list.");
         }
-        // A list shorter than the ones before may have left out the folder
-        // it's in now.
-        if let Some(missing) = known_folders(config).into_iter().find(|f| !is_listed(f)) {
-            return unsure(&format!("{missing}, listed before, isn't on the server's folder list now."));
-        }
+    }
+    // A list shorter than the ones before may have left out the folder
+    // it's in now (including Junk/Trash-roled folders).
+    if let Some(missing) = known_folders(config).into_iter().find(|f| !is_listed(f)) {
+        return unsure(&format!("{missing}, listed before, isn't on the server's folder list now."));
     }
     let proton = config["provider"] == "proton";
     // (remote, folder) of each match, in folders of their own and in
@@ -1442,8 +1469,54 @@ Sent"#).all().unwrap();
         assert_eq!(no_of(err.as_ref()).map(|n| n.code.as_str()), Some("TOOBIG"));
         assert_eq!(imap.command(&[Arg::Raw("NOOP")]).unwrap().text, "noop");
         // Unexpected non-tagged reply poisons the connection so shifted replies can't be read.
+        assert!(!imap.is_poisoned());
         assert!(imap.command(&[Arg::Raw("GARBAGE"), Arg::Str(non_ascii)]).is_err());
+        assert!(imap.is_poisoned());
         let follow = imap.command(&[Arg::Raw("NOOP")]).err().unwrap();
         assert!(follow.to_string().contains("synchronization"), "{follow}");
+    }
+
+    #[test]
+    fn imap_protocol_desync_in_write_str_and_command_poisons_connection() {
+        let cert = super::super::fixtures::cert();
+        for (case, reply_fn) in [
+            ("write_str tagged OK", "OK_LITERAL"),
+            ("command unexpected plus", "PLUS_CMD"),
+            ("command unexpected garbage", "GARBAGE_CMD"),
+        ] {
+            let mode = reply_fn.to_owned();
+            let port = super::super::fixtures::serve(cert.server.clone(), true, move |mut c| {
+                c.say("* OK desync test IMAP");
+                while let Some(line) = c.line() {
+                    let parts: Vec<&str> = line.trim().splitn(3, ' ').collect();
+                    let (tag, cmd) = (parts[0], parts.get(1).copied().unwrap_or(""));
+                    match cmd {
+                        "CAPABILITY" => {
+                            c.say("* CAPABILITY IMAP4rev1");
+                            c.say(&format!("{tag} OK done"));
+                        }
+                        "TRIGGER" => match mode.as_str() {
+                            // Tagged OK instead of + or NO/BAD when expecting literal continuation.
+                            "OK_LITERAL" => c.say(&format!("{tag} OK unexpected")),
+                            // Unexpected + continuation after a non-literal command.
+                            "PLUS_CMD" => c.say("+ unexpected continuation"),
+                            // Non-* / non-tag garbage line.
+                            "GARBAGE_CMD" => c.say("WRONG_TAG OK shifted"),
+                            _ => {}
+                        },
+                        _ => c.say(&format!("{tag} OK")),
+                    }
+                }
+            });
+            let tls = net::pinned_tls(&cert.pem).unwrap();
+            let mut imap = Imap::connect("127.0.0.1", port, "TLS", tls).unwrap();
+            let res = if reply_fn == "OK_LITERAL" {
+                imap.command(&[Arg::Raw("TRIGGER"), Arg::Str("héllo".as_bytes())])
+            } else {
+                imap.command(&[Arg::Raw("TRIGGER")])
+            };
+            assert!(res.is_err(), "{case}: must fail immediately instead of looping");
+            assert!(imap.is_poisoned(), "{case}: must poison connection");
+        }
     }
 }

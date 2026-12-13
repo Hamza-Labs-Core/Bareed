@@ -330,6 +330,18 @@ fn key(parts: &[&str]) -> Vec<u8> {
     }
     out
 }
+fn prefix_upper(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut upper = prefix.to_vec();
+    while upper.last() == Some(&255) {
+        upper.pop();
+    }
+    if let Some(last) = upper.last_mut() {
+        *last += 1;
+        Some(upper)
+    } else {
+        None
+    }
+}
 #[cfg(test)]
 fn folders() -> Value {
     json!(["Inbox", "Sent", "Archive", "Trash"]
@@ -382,7 +394,8 @@ impl Store {
         opts.set_block_based_table_factory(&table);
         let mut txn = TransactionDBOptions::default();
         txn.set_default_lock_timeout(2000);
-        let db = TransactionDB::open(&opts, &txn, root.join("mail.rocks"))?;
+        let db_path = root.join("mail.rocks");
+        let db = TransactionDB::open(&opts, &txn, &db_path)?;
         let tag_key = key(&["settings", "search-key"]);
         let bytes = match db.get(&tag_key)? {
             Some(e) => cipher
@@ -395,7 +408,7 @@ impl Store {
             }
         };
         let search_key = Sha256::digest(Zeroizing::new(bytes).as_slice()).into();
-        let store = Self {
+        let mut store = Self {
             db,
             cipher,
             root: root.to_owned(),
@@ -422,7 +435,44 @@ impl Store {
         store.resync_outlook_for_html()?;
         store.index_queue()?;
         store.plan_outlook_conversations()?;
-        store.migrate_junk_filtered()?;
+        if store.migrate_junk_filtered()? {
+            // Physically compact tombstones of unkeyed legacy hashes out of SSTs
+            // (TransactionDB doesn't expose compact_range directly in rocksdb 0.24).
+            let Self {
+                db,
+                cipher,
+                root,
+                revision,
+                calendar,
+                search_key,
+                #[cfg(test)]
+                moved,
+                #[cfg(test)]
+                unqueue_hook,
+                auto_reply_versions,
+            } = store;
+            drop(db);
+            let prefix = key(&["junk-filtered"]);
+            let upper_bound = prefix_upper(&prefix);
+            {
+                let compact = rocksdb::DB::open(&opts, &db_path)?;
+                compact.compact_range(Some(prefix.as_slice()), upper_bound.as_deref());
+            }
+            let db = TransactionDB::open(&opts, &txn, &db_path)?;
+            store = Self {
+                db,
+                cipher,
+                root,
+                revision,
+                calendar,
+                search_key,
+                #[cfg(test)]
+                moved,
+                #[cfg(test)]
+                unqueue_hook,
+                auto_reply_versions,
+            };
+        }
         // A profile without mail has nothing to index.
         let indexed = key(&["settings", "conversation-index"]);
         if store.db.get(&indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
@@ -432,32 +482,73 @@ impl Store {
     }
     /// Profiles before HMAC-keyed `junk-filtered` keys stored unkeyed SHA-256
     /// digests in RocksDB keys. Wrap every legacy key with `search_key`
-    /// (`v0:<HMAC>`) and delete the unkeyed key once so no unkeyed hashes
-    /// remain on disk while preserving every 90-day anti-loop mark.
-    fn migrate_junk_filtered(&self) -> Result<()> {
+    /// (`v0:<HMAC>`) in bounded batches and delete the unkeyed keys once so no
+    /// unkeyed hashes remain on disk while preserving every 90-day anti-loop mark.
+    /// Returns whether any keys were migrated or removed (so `open` compacts).
+    fn migrate_junk_filtered(&self) -> Result<bool> {
+        const MIGRATE_BATCH: usize = 1000;
         let done = key(&["settings", "junk-filtered-hmac"]);
         if self.db.get(&done)?.is_some() {
-            return Ok(());
+            return Ok(false);
         }
-        let rows: Vec<(Box<[u8]>, Box<[u8]>)> = self
-            .rows(key(&["junk-filtered"]))
-            .collect::<std::result::Result<_, _>>()?;
-        let tx = self.tx();
-        for (k, v) in rows {
-            let parts = split_key(&k);
-            let (Some(account), Some(digest)) = (parts.get(1), parts.get(2)) else { continue };
-            let account = std::str::from_utf8(account)?;
-            let digest = std::str::from_utf8(digest)?;
-            if digest.starts_with("v0:") || digest.starts_with("v1:") {
-                continue;
+        let prefix = key(&["junk-filtered"]);
+        let upper_bound = prefix_upper(&prefix);
+        let mut after: Option<Vec<u8>> = None;
+        let mut migrated = false;
+        loop {
+            let mut opts = ReadOptions::default();
+            opts.set_iterate_lower_bound(prefix.clone());
+            if let Some(u) = &upper_bound {
+                opts.set_iterate_upper_bound(u.clone());
             }
-            let wrapped = self.legacy_junk_filtered_key(account, digest);
-            tx.put(wrapped, &v)?;
-            tx.delete(k)?;
+            let from = after.as_deref().unwrap_or(&prefix);
+            let mut batch = Vec::with_capacity(MIGRATE_BATCH);
+            let mut last_key: Option<Vec<u8>> = None;
+            for row in self.db.iterator_opt(IteratorMode::From(from, Direction::Forward), opts) {
+                let (k, v) = row?;
+                if after.as_deref() == Some(k.as_ref()) {
+                    continue;
+                }
+                last_key = Some(k.to_vec());
+                batch.push((k, v));
+                if batch.len() >= MIGRATE_BATCH {
+                    break;
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let tx = self.tx();
+            let mut dirty = false;
+            for (k, v) in batch {
+                let parts = split_key(&k);
+                let (Some(account), Some(digest)) = (parts.get(1), parts.get(2)) else {
+                    tx.delete(&k)?;
+                    dirty = true;
+                    continue;
+                };
+                let (Ok(account), Ok(digest)) = (std::str::from_utf8(account), std::str::from_utf8(digest)) else {
+                    // Delete malformed non-UTF8 keys instead of failing Store::open.
+                    tx.delete(&k)?;
+                    dirty = true;
+                    continue;
+                };
+                if digest.starts_with("v0:") || digest.starts_with("v1:") {
+                    continue;
+                }
+                let wrapped = self.legacy_junk_filtered_key(account, digest);
+                tx.put(wrapped, &v)?;
+                tx.delete(&k)?;
+                dirty = true;
+            }
+            if dirty {
+                tx.commit()?;
+                migrated = true;
+            }
+            after = last_key;
         }
-        tx.put(done, b"1")?;
-        tx.commit()?;
-        Ok(())
+        self.db.put(done, b"1")?;
+        Ok(migrated)
     }
     /// Keyed `junk-filtered` RocksDB key (`v1:<HMAC(search_key, basis)>`).
     fn junk_filtered_key(&self, account: &str, msg: &Value) -> Vec<u8> {
@@ -478,6 +569,19 @@ impl Store {
     pub fn write_legacy_junk_filtered(&self, account: &str, msg: &Value, at: i64) -> Result<()> {
         let legacy = crate::junk::legacy_identity(msg);
         self.db.put(key(&["junk-filtered", account, &legacy]), at.to_be_bytes())?;
+        self.db.delete(key(&["settings", "junk-filtered-hmac"]))?;
+        Ok(())
+    }
+    /// Writes a raw key under the `junk-filtered` prefix (possibly non-UTF8) and
+    /// clears the migration marker, for testing migration resilience.
+    #[cfg(test)]
+    pub fn write_raw_junk_filtered(&self, account: &[u8], digest: &[u8], at: i64) -> Result<()> {
+        let mut raw = key(&["junk-filtered"]);
+        raw.extend_from_slice(&(account.len() as u32).to_be_bytes());
+        raw.extend_from_slice(account);
+        raw.extend_from_slice(&(digest.len() as u32).to_be_bytes());
+        raw.extend_from_slice(digest);
+        self.db.put(raw, at.to_be_bytes())?;
         self.db.delete(key(&["settings", "junk-filtered-hmac"]))?;
         Ok(())
     }
@@ -818,17 +922,38 @@ impl Store {
         self.commit(tx)
     }
     pub fn accounts(&self) -> Result<Vec<Account>> {
+        let snapshot = self.db.snapshot();
+        let prefix = key(&["account"]);
+        let mut opts = ReadOptions::default();
+        opts.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
         let mut out = vec![];
-        for row in self.rows(key(&["account"])) {
+        for row in snapshot.iterator_opt(IteratorMode::Start, opts) {
             let mut v = self.unpack(&row?.1)?;
             let id = val(&v, "/id");
             // Every account shows a Junk folder, even before its next sync.
             crate::junk::ensure_folder(&val(&v, "/provider"), &mut v["folders"]);
+            let signature = match snapshot.get(key(&["signature", &id]))? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                None => Default::default(),
+            };
+            let auto_replies = match snapshot.get(key(&["auto-replies", &id]))? {
+                Some(raw) => self.unpack(&raw)?,
+                None => Value::Null,
+            };
+            let junk = match snapshot.get(key(&["junk-senders", &id]))? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                None => Default::default(),
+            };
+            let junk_version = snapshot
+                .get(key(&["junk-version", &id]))?
+                .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+                .map(u64::from_be_bytes)
+                .unwrap_or(0);
             out.push(Account {
-                signature: self.signature(&id)?,
-                auto_replies: self.auto_replies(&id)?,
-                junk: self.junk_senders(&id)?,
-                junk_version: self.junk_senders_version(&id)?,
+                signature,
+                auto_replies,
+                junk,
+                junk_version,
                 id,
                 email: val(&v, "/email"),
                 provider: val(&v, "/provider"),
@@ -955,9 +1080,22 @@ impl Store {
             let mut resolved_junk: Option<String> = None;
             if let Some(rows) = replace {
                 let provider = val(&config, "/provider");
+                let prior_folders = config["folders"].clone();
+                let now = Utc::now().timestamp();
+                if !config["knownFolders"].is_object() {
+                    config["knownFolders"] = remember_folders(&Value::Null, &prior_folders, now);
+                }
                 config["folders"] = rows.clone();
                 crate::junk::ensure_folder(&provider, &mut config["folders"]);
-                config["knownFolders"] = remember_folders(&config["knownFolders"], &config["folders"], Utc::now().timestamp());
+                let has_inbox = provider == "outlook"
+                    || rows.as_array().into_iter().flatten().any(|f| {
+                        f["synthetic"] != true
+                            && f["role"] != "label"
+                            && (f["role"] == "inbox" || val(f, "/id").eq_ignore_ascii_case("INBOX"))
+                    });
+                if has_inbox {
+                    config["knownFolders"] = remember_folders(&config["knownFolders"], &config["folders"], now);
+                }
                 if provider == "outlook" {
                     resolved_junk = config["folders"]
                         .as_array()
@@ -2144,6 +2282,7 @@ impl Store {
         Ok(out)
     }
     /// An account's signature, kept encrypted like its other settings.
+    #[cfg(test)]
     pub fn signature(&self, account: &str) -> Result<crate::signature::Signature> {
         match self.db.get(key(&["signature", account]))? {
             Some(raw) => Ok(serde_json::from_value(self.unpack(&raw)?)?),
@@ -2154,6 +2293,7 @@ impl Store {
         self.put_account_setting("signature", account, &serde_json::to_value(signature)?)
     }
     /// The automatic replies setting last read from or saved to Microsoft.
+    #[cfg(test)]
     pub fn auto_replies(&self, account: &str) -> Result<Value> {
         match self.db.get(key(&["auto-replies", account]))? {
             Some(raw) => self.unpack(&raw),
@@ -2200,6 +2340,7 @@ impl Store {
         }
     }
     /// Monotonic version of `account`'s blocked/safe sender lists.
+    #[cfg(test)]
     pub fn junk_senders_version(&self, account: &str) -> Result<u64> {
         Ok(self
             .db
@@ -2787,14 +2928,20 @@ impl Store {
                 return Ok(false);
             }
             let queued = self.queued_for(&tx, account, id)?;
-            let has_later_move = queued
-                .iter()
-                .any(|(qk, qjob)| qk.as_ref() > k && qjob["action"]["type"] == "move");
+            let report = job["action"]["report"].as_str().filter(|r| !r.is_empty());
+            let has_later_move = queued.iter().any(|(qk, qjob)| {
+                qk.as_ref() > k
+                    && qjob["action"]["type"] == "move"
+                    && match report {
+                        None => true,
+                        Some(r) => qjob["action"]["report"].as_str() == Some(r),
+                    }
+            });
             if !has_later_move {
                 return Ok(false);
             }
             self.drop_queued(&tx, account, id, k)?;
-            let left = queued.len().saturating_sub(1);
+            let left = self.queued_for(&tx, account, id)?.len();
             self.set_dirty(&tx, account, id, left)?;
             self.commit(tx)?;
             Ok(true)
@@ -2890,13 +3037,13 @@ impl Store {
         Ok(self.db.get(k)?.is_some())
     }
     /// Takes queued change `k` of message `id` out of the queue: the server
-    /// refused it for good, or found the message gone. With `later_moves`,
-    /// every later queued move of the message goes too (each assumed the
-    /// message was where the one before put it), and the message is marked
-    /// to be filed where the server has it ([`Self::settle`]); its other
-    /// changes (read, flag, category) stay queued, and wait for that.
+    /// refused it for good, or found the message gone. Any later changes of
+    /// the message (including moves queued while this request was in flight)
+    /// stay queued and wait for reconciliation. When `mark_recheck` is true,
+    /// writes the `recheck` marker (recording the move's destination when `k`
+    /// was a move) inside the same transaction so no sync can slip in between.
     /// Returns whether `k` was still queued.
-    pub fn unqueue(&self, account: &str, id: &str, k: &[u8], later_moves: bool) -> Result<bool> {
+    pub fn unqueue(&self, account: &str, id: &str, k: &[u8], mark_recheck: bool) -> Result<bool> {
         self.retrying(|| {
             let tx = self.tx();
             // The message first, as mail_action and ack lock it: while this
@@ -2908,26 +3055,26 @@ impl Store {
             };
             let job = self.unpack(&job)?;
             self.drop_queued(&tx, account, id, k)?;
-            let mut left = 0;
-            for (qk, job) in self.queued_for(&tx, account, id)? {
-                if later_moves && *qk > *k && job["action"]["type"] == "move" {
-                    self.drop_queued(&tx, account, id, &qk)?;
-                } else {
-                    left += 1;
-                }
-            }
+            let left = self.queued_for(&tx, account, id)?.len();
             #[cfg(test)]
-            if let Some(hook) = self.unqueue_hook.lock().unwrap().as_ref() {
+            if let Some(hook) = self.unqueue_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 hook();
             }
             self.set_dirty(&tx, account, id, left)?;
-            if later_moves {
+            if mark_recheck {
                 // Where the user last moved it, for the status line when it
                 // turns out deleted, in this round or a later one.
                 let marker = key(&["recheck", account, id]);
-                let mut note = tx.get_for_update(&marker, true)?.map(|b| self.unpack(&b)).transpose()?.unwrap_or_else(|| json!({}));
+                let mut note = tx
+                    .get_for_update(&marker, true)?
+                    .map(|b| self.unpack(&b))
+                    .transpose()?
+                    .unwrap_or_else(|| json!({}));
                 if job["action"]["type"] == "move" {
-                    note["moved"] = job["action"]["value"].clone();
+                    let target = val(&job, "/action/value");
+                    if !target.is_empty() {
+                        note["moved"] = json!(target);
+                    }
                 }
                 tx.put(marker, self.pack(&note))?;
             }
@@ -3040,20 +3187,16 @@ impl Store {
     /// reads, comes back with the next sync. Returns how many changes were
     /// discarded, or None when it is no longer waiting to be placed.
     pub fn discard_unplaced(&self, account: &str, id: &str) -> Result<Option<usize>> {
-        // The folders sync reads; unknown without a folder list, and then
-        // the copy here stays as it is.
-        let config = self.config(account).unwrap_or_default();
-        let synced: Option<std::collections::HashSet<String>> = config["folders"]
-            .as_array()
-            .filter(|list| !list.is_empty())
-            .map(|list| {
-                list.iter()
-                    .filter(|f| f["synthetic"] != true && f["role"] != "label")
-                    .map(|f| val(f, "/id"))
-                    .collect()
-            });
         self.retrying(|| {
             let tx = self.tx();
+            // Read config inside the retrying transaction; lock account (shared)
+            // before Mail record, matching remove_account's lock order.
+            let config = tx
+                .get_for_update(key(&["account", account]), false)?
+                .map(|b| self.unpack(&b))
+                .transpose()?
+                .unwrap_or_default();
+            let provider = val(&config, "/provider");
             let mk = Self::record_key(account, "Mail", id);
             let record = tx.get_for_update(&mk, true)?;
             let marker = key(&["recheck", account, id]);
@@ -3066,19 +3209,58 @@ impl Store {
             }
             self.set_dirty(&tx, account, id, 0)?;
             tx.delete(&marker)?;
-            if let (Some(bytes), Some(synced)) = (record, synced.as_ref()) {
+            if provider == "outlook" {
+                // Graph delta cursors only emit changes since the cursor; reset
+                // them atomically so the next sync fetches every folder in full
+                // and restores authoritative server folder/flags (or refetches
+                // any forgotten copy).
+                for ck in self.tx_keys(&tx, key(&["cursor", account]))? {
+                    tx.delete(ck)?;
+                }
+            }
+            let folders_list = config["folders"].as_array().filter(|list| !list.is_empty());
+            if let (Some(bytes), Some(list)) = (record, folders_list) {
                 let old = self.unpack(&bytes)?;
-                let confirmed = confirmed_folder(&val(&old, "/remote")).filter(|f| synced.contains(f));
-                match confirmed {
-                    Some(folder) => {
-                        if old["folder"] != folder.as_str() {
+                let synced: std::collections::HashSet<String> = list
+                    .iter()
+                    .filter(|f| f["synthetic"] != true && f["role"] != "label")
+                    .map(|f| val(f, "/id"))
+                    .collect();
+                let current_folder = val(&old, "/folder");
+                if provider == "outlook" {
+                    if !synced.contains(&current_folder) {
+                        self.forget(&tx, account, id, &old)?;
+                    }
+                } else {
+                    let known: std::collections::HashSet<String> = config["knownFolders"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    let is_unsynced_local = list.iter().any(|f| {
+                        val(f, "/id") == current_folder && (f["synthetic"] == true || f["role"] == "label")
+                    });
+                    let confirmed = confirmed_folder(&val(&old, "/remote"));
+                    if let Some(folder) = confirmed.as_deref().filter(|f| synced.contains(*f)) {
+                        if current_folder != folder {
                             let mut msg = old.clone();
                             msg["folder"] = json!(folder);
                             self.write_mail(&tx, account, id, Some(&old), &msg)?;
                         }
+                    } else if is_unsynced_local {
+                        if let Some(folder) = confirmed.as_deref().filter(|f| known.contains(*f)) {
+                            if current_folder != folder {
+                                let mut msg = old.clone();
+                                msg["folder"] = json!(folder);
+                                self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                            }
+                        } else {
+                            self.forget(&tx, account, id, &old)?;
+                        }
                     }
-                    None if synced.contains(&val(&old, "/folder")) => {}
-                    None => self.forget(&tx, account, id, &old)?,
+                    // Otherwise current_folder is either synced or merely missing from
+                    // config["folders"] (e.g. a transient short LIST): never forget it.
                 }
             }
             self.commit(tx)?;
@@ -3272,11 +3454,20 @@ impl Store {
             }
             return Ok(());
         }
+        let marker = key(&["recheck", account, &id]);
+        let clear_recheck = old
+            .as_ref()
+            .is_some_and(|p| p["remote"] == remote)
+            && tx.get_for_update(&marker, true)?.is_some();
         if let (Some(previous), Some(changes)) = (&old, patch.as_object()) {
             if changes
                 .iter()
                 .all(|(k, v)| previous.get(k) == Some(v) || (k == "id" && v == remote))
             {
+                if clear_recheck {
+                    tx.delete(&marker)?;
+                    return self.commit(tx);
+                }
                 return Ok(());
             }
         }
@@ -3287,6 +3478,10 @@ impl Store {
         msg["id"] = json!(id);
         msg["remote"] = json!(remote);
         if old.as_ref() == Some(&msg) {
+            if clear_recheck {
+                tx.delete(&marker)?;
+                return self.commit(tx);
+            }
             return Ok(());
         }
         if old.is_none() {
@@ -3311,6 +3506,9 @@ impl Store {
             for action in actions {
                 self.apply(&tx, account, &id, &mut msg, &action)?;
             }
+        }
+        if clear_recheck {
+            tx.delete(&marker)?;
         }
         self.write_mail(&tx, account, &id, old.as_ref(), &msg)?;
         tx.put(rk, id.as_bytes())?;

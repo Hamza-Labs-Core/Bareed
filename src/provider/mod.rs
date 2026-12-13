@@ -235,8 +235,11 @@ pub fn main() -> ! {
 /// Runs the change queue. Each job is a change to replay (`remote`,
 /// `action`), answered with the message's remote key afterwards, or a
 /// request to locate a message (`reconcile`), answered with where the server
-/// has it (`remote`, `folder`) or `gone`.
-fn queue(io: &mut Io, mut each: impl FnMut(&Value) -> Result<Value>) -> Result<()> {
+/// has it (`remote`, `folder`) or `gone`. When the underlying connection is
+/// poisoned (`stop == true`), marks the failure `"disconnected": true` and
+/// ends the queue so the caller stops immediately without burning attempts on
+/// remaining items.
+fn queue(io: &mut Io, mut each: impl FnMut(&Value) -> (Result<Value>, bool)) -> Result<()> {
     io.emit(&json!({"ready":true}))?;
     loop {
         let job = io.receive()?;
@@ -244,10 +247,20 @@ fn queue(io: &mut Io, mut each: impl FnMut(&Value) -> Result<Value>) -> Result<(
             break;
         }
         // Report each failure and keep going, so one bad message cannot
-        // reorder or block later changes.
-        match each(&job) {
+        // reorder or block later changes, unless the connection itself failed.
+        let (result, stop) = each(&job);
+        match result {
             Ok(answer) => io.emit(&answer)?,
-            Err(e) => io.emit(&failure(e.as_ref()))?,
+            Err(e) => {
+                let mut answer = failure(e.as_ref());
+                if stop {
+                    answer["disconnected"] = json!(true);
+                }
+                io.emit(&answer)?;
+            }
+        }
+        if stop {
+            break;
         }
     }
     io.emit(&json!({"ok":true}))
@@ -296,14 +309,16 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 "queue" => queue(io, |job| {
                     let remote = val(job, "/remote");
                     if job["reconcile"] == true {
-                        return g.locate(&remote);
+                        return (g.locate(&remote), false);
                     }
-                    let (id, folder) = g.apply(&remote, &job["action"])?;
-                    let mut out = json!({"remote":id});
-                    if let Some(folder) = folder.filter(|f| *f != val(&job["action"], "/value")) {
-                        out["folder"] = json!(folder);
-                    }
-                    Ok(out)
+                    let res = g.apply(&remote, &job["action"]).map(|(id, folder)| {
+                        let mut out = json!({"remote":id});
+                        if let Some(folder) = folder.filter(|f| *f != val(&job["action"], "/value")) {
+                            out["folder"] = json!(folder);
+                        }
+                        out
+                    });
+                    (res, false)
                 }),
                 "folder" => {
                     g.req("POST", "/me/mailFolders", &[], Some(&json!({"displayName":val(&data, "/name")})))?;
@@ -351,10 +366,13 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             let result = match op.as_str() {
                 "queue" => queue(io, |job| {
                     let remote = val(job, "/remote");
-                    if job["reconcile"] == true {
-                        return imap::locate(&config, &mut c, &remote, &job["message"]);
-                    }
-                    Ok(json!({"remote":imap::apply(&config, &mut c, &remote, &job["action"])?}))
+                    let res = if job["reconcile"] == true {
+                        imap::locate(&config, &mut c, &remote, &job["message"])
+                    } else {
+                        imap::apply(&config, &mut c, &remote, &job["action"])
+                            .map(|r| json!({"remote": r}))
+                    };
+                    (res, c.is_poisoned())
                 }),
                 "folder" => {
                     imap::create_folder(&config, &mut c, &val(&data, "/name"))?;
@@ -373,7 +391,9 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 }
                 _ => Err("Unknown provider operation.".into()),
             };
-            c.logout();
+            if !c.is_poisoned() {
+                c.logout();
+            }
             result
         }
         _ => Err("Unknown mail provider.".into()),

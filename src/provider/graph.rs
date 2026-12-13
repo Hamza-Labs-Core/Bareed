@@ -271,7 +271,13 @@ impl Graph {
     /// Junk Email folder ID so comparisons and stored folders use the real ID.
     fn resolve_folder(&self, id: &str) -> Result<String> {
         if id.eq_ignore_ascii_case("junkemail") {
-            let r = self.req("GET", "/me/mailFolders/junkemail", &[("$select", "id")], None)?;
+            let r = match self.req("GET", "/me/mailFolders/junkemail", &[("$select", "id")], None) {
+                Ok(r) => r,
+                Err(e) if matches!(status_of(e.as_ref()), Some(404 | 410)) => {
+                    return Err(Box::new(super::Refused(e.to_string())));
+                }
+                Err(e) => return Err(e),
+            };
             let resolved = val(&r, "/id");
             if resolved.is_empty() {
                 return Err("Microsoft didn't return the Junk Email folder ID.".into());
@@ -342,8 +348,12 @@ impl Graph {
                 if m["isRead"].is_boolean() {
                     out["isRead"] = m["isRead"].clone();
                 }
-                if m.get("flag").is_some() {
-                    out["flagged"] = json!(m["flag"]["flagStatus"] == "flagged");
+                if let Some(flag) = m.get("flag") {
+                    if flag.is_null() {
+                        out["flagged"] = json!(false);
+                    } else if let Some(status) = flag.get("flagStatus").and_then(Value::as_str) {
+                        out["flagged"] = json!(status == "flagged");
+                    }
                 }
                 if m["categories"].is_array() {
                     out["categories"] = m["categories"].clone();
