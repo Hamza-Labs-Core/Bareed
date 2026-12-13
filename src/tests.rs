@@ -12624,8 +12624,10 @@ fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadl
     let barrier = Arc::new(Barrier::new(4));
     let merges_ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let removes_ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let acks_ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let settles_ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let acks_applied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let acks_skipped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let settles_applied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let settles_skipped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut handles = vec![];
 
     // Thread 1: repeatedly merges updates onto the same remotes.
@@ -12697,7 +12699,8 @@ fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadl
         let acct = acct.clone();
         let barrier = barrier.clone();
         let ids = ids.clone();
-        let acks_ok = acks_ok.clone();
+        let acks_applied = acks_applied.clone();
+        let acks_skipped = acks_skipped.clone();
         handles.push(std::thread::spawn(move || {
             barrier.wait();
             for round in 0..8 {
@@ -12712,8 +12715,11 @@ fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadl
                                     remote.clone()
                                 };
                                 match s.ack_with_folder(&acct, id, &k, &next_remote, None) {
-                                    Ok(_) => {
-                                        acks_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    Ok(true) => {
+                                        acks_applied.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    Ok(false) => {
+                                        acks_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     }
                                     Err(e)
                                         if e.to_string()
@@ -12736,13 +12742,14 @@ fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadl
         let acct = acct.clone();
         let barrier = barrier.clone();
         let ids = ids.clone();
-        let settles_ok = settles_ok.clone();
+        let settles_applied = settles_applied.clone();
+        let settles_skipped = settles_skipped.clone();
         handles.push(std::thread::spawn(move || {
             barrier.wait();
             for round in 0..8 {
                 for (id, remote) in &ids {
                     s.recheck(&acct, id).expect("recheck must succeed");
-                    s.settle(
+                    match s.settle(
                         &acct,
                         id,
                         &json!({
@@ -12752,9 +12759,15 @@ fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadl
                             "flagged": false,
                             "categories": [],
                         }),
-                    )
-                    .expect("settle must succeed");
-                    settles_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    ) {
+                        Ok(true) => {
+                            settles_applied.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Ok(false) => {
+                            settles_skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(e) => panic!("unexpected settle failure: {e}"),
+                    }
                 }
             }
         }));
@@ -12765,8 +12778,12 @@ fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadl
     }
     assert!(merges_ok.load(std::sync::atomic::Ordering::Relaxed) > 0, "merges must make progress");
     assert!(removes_ok.load(std::sync::atomic::Ordering::Relaxed) > 0, "removes must make progress");
-    assert!(acks_ok.load(std::sync::atomic::Ordering::Relaxed) > 0, "acks must make progress");
-    assert!(settles_ok.load(std::sync::atomic::Ordering::Relaxed) > 0, "settles must make progress");
+    let acks_done = acks_applied.load(std::sync::atomic::Ordering::Relaxed);
+    let _acks_noop = acks_skipped.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(acks_done > 0, "acks must actually apply (Ok(true)), not just return Ok(false)");
+    let settles_done = settles_applied.load(std::sync::atomic::Ordering::Relaxed);
+    let _settles_noop = settles_skipped.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(settles_done > 0, "settles must actually apply (Ok(true)), not just return Ok(false)");
     assert_eq!(
         s.deadlocks.load(std::sync::atomic::Ordering::Relaxed),
         0,
@@ -12834,14 +12851,26 @@ fn imap_move_partial_success_and_ambiguous_no_keep_attempted_checkpoint() {
     );
     assert!(store.pending(&acct).unwrap().is_empty());
 
-    // Case B: Plain NO (no response code), NO [SERVERBUG], EXPUNGE+NO[NOPERM],
-    // and VANISHED <uid>+NO[NOPERM] all keep the attempted checkpoint;
-    // VANISHED <other-uid>+NO[NOPERM] has no evidence for our UID and clears it.
+    // Case B: Plain NO, ambiguous/non-refusal codes (SERVERBUG, CLIENTBUG, OVERQUOTA,
+    // READ-ONLY, TOOBIG, UNAVAILABLE, INUSE), EXPUNGE+NO[NOPERM], and
+    // VANISHED <uid>+NO[NOPERM] all keep the attempted checkpoint.
+    // Only BAD and RFC-defined non-execution codes (TRYCREATE, NONEXISTENT, NOPERM,
+    // CANNOT) without execution evidence for our UID clear it.
     let cases: &[(&str, Vec<String>, bool)] = &[
         ("NO Temporary failure", vec![], true),
         ("NO [SERVERBUG] Internal error", vec![], true),
+        ("NO [CLIENTBUG] Client problem", vec![], true),
+        ("NO [OVERQUOTA] Over quota", vec![], true),
+        ("NO [READ-ONLY] Mailbox read-only", vec![], true),
+        ("NO [TOOBIG] Message too big", vec![], true),
+        ("NO [UNAVAILABLE] Try later", vec![], true),
+        ("NO [INUSE] Mailbox in use", vec![], true),
         ("NO [NOPERM] Denied after expunge", vec!["* 1 EXPUNGE".into()], true),
         ("NO [NOPERM] Denied after vanished self", vec!["* VANISHED 10:15".into()], true),
+        ("BAD Invalid arguments", vec![], false),
+        ("NO [TRYCREATE] No such mailbox", vec![], false),
+        ("NO [NONEXISTENT] Mailbox does not exist", vec![], false),
+        ("NO [CANNOT] Move violates server invariant", vec![], false),
         ("NO [NOPERM] Denied with unrelated vanished", vec!["* VANISHED 99".into()], false),
     ];
     for (idx, (reply, untagged, expect_kept)) in cases.iter().enumerate() {
@@ -12969,21 +12998,26 @@ fn graph_move_404_folder_not_found_followed_by_lookup_503_clears_attempted_check
     jobs::flush_moves_at(&s, &ms, now.timestamp()).unwrap();
     assert_eq!(*folder.lock().unwrap(), "snoozed-id");
 
-    // Wake: MOVE returns 404 ErrorFolderNotFound, then follow-up lookup returns 503.
-    // The failing lookup must NOT override the definitive ErrorFolderNotFound refusal.
+    // Wake: MOVE returns 404 ErrorFolderNotFound; a follow-up lookup would return 503.
+    // ErrorFolderNotFound is definitive from the MOVE response itself and must return
+    // MoveNotExecuted immediately without issuing any follow-up lookup.
     mode.store(1, Ordering::SeqCst);
     s.mail_action(&ms, &mid, json!({"type":"wake","inbox":"inbox-id","at":wake_at,"now":wake_at + 1}))
         .unwrap();
     let err = jobs::drain(&s, &ms, &cfg).unwrap_err().to_string();
     assert!(
         err.contains("ErrorFolderNotFound"),
-        "failing follow-up 503 lookup must not override ErrorFolderNotFound, got: {err}"
+        "ErrorFolderNotFound must be returned directly without lookup, got: {err}"
+    );
+    assert!(
+        fail_next_lookup.swap(false, Ordering::SeqCst),
+        "definitive 404 ErrorFolderNotFound must NOT issue a follow-up GET lookup"
     );
     let pending = s.pending(&ms).unwrap();
     assert_eq!(pending.len(), 2);
     assert_ne!(
         pending[0].1["attempted"], true,
-        "404 ErrorFolderNotFound followed by lookup 503 must still clear attempted checkpoint"
+        "404 ErrorFolderNotFound must clear attempted checkpoint immediately"
     );
 
     // User manually returns the read message to Inbox -> next drain must NOT mistake it
@@ -12995,7 +13029,7 @@ fn graph_move_404_folder_not_found_followed_by_lookup_503_clears_attempted_check
     assert_eq!(
         patch_count.load(Ordering::Relaxed),
         0,
-        "must NOT mark unread after MOVE 404 ErrorFolderNotFound + lookup 503 + manual return"
+        "must NOT mark unread after MOVE 404 ErrorFolderNotFound + manual return"
     );
     assert!(*is_read.lock().unwrap());
     assert!(s.pending(&ms).unwrap().is_empty());
@@ -13020,6 +13054,152 @@ fn graph_move_404_folder_not_found_followed_by_lookup_503_clears_attempted_check
         pending2[0].1["attempted"], true,
         "ambiguous 404 ErrorItemNotFound followed by lookup 503 must keep attempted checkpoint"
     );
+}
+
+#[test]
+fn graph_move_404_folder_not_found_skips_follow_up_lookup_when_gets_return_429_retry_after_60() {
+    use crate::provider::fixtures::http_with_headers;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let wake_at = 1_800_000_100_i64;
+
+    let folder = Arc::new(Mutex::new("inbox-id".to_owned()));
+    let folder_http = folder.clone();
+    let is_read = Arc::new(Mutex::new(true));
+    let read_http = is_read.clone();
+    let fail_move_404 = Arc::new(AtomicBool::new(false));
+    let fail_move_http = fail_move_404.clone();
+    let throttle_gets = Arc::new(AtomicBool::new(false));
+    let throttle_gets_http = throttle_gets.clone();
+    let throttled_get_count = Arc::new(AtomicUsize::new(0));
+    let throttled_get_http = throttled_get_count.clone();
+    let patch_count = Arc::new(AtomicUsize::new(0));
+    let patch_http = patch_count.clone();
+
+    let (url, _) = http_with_headers(move |r| {
+        let path_only = r.path.split('?').next().unwrap_or(&r.path);
+        match (r.method.as_str(), path_only) {
+            ("GET", "/v1.0/me/messages/m1") => {
+                if throttle_gets_http.load(Ordering::SeqCst) {
+                    throttled_get_http.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        429,
+                        vec![("Retry-After".into(), "60".into())],
+                        json!({"error":{"code":"TooManyRequests"}}).to_string(),
+                    );
+                }
+                (
+                    200,
+                    vec![],
+                    json!({
+                        "id": "m1",
+                        "parentFolderId": *folder_http.lock().unwrap(),
+                        "isRead": *read_http.lock().unwrap()
+                    })
+                    .to_string(),
+                )
+            }
+            ("POST", "/v1.0/me/mailFolders/inbox-id/messages/m1/move") => {
+                *folder_http.lock().unwrap() = "snoozed-id".into();
+                (200, vec![], json!({"id":"m1","parentFolderId":"snoozed-id"}).to_string())
+            }
+            ("POST", "/v1.0/me/mailFolders/snoozed-id/messages/m1/move") => {
+                if fail_move_http.load(Ordering::SeqCst) {
+                    // Any follow-up GET lookup after MOVE would hit 429 Retry-After: 60
+                    // repeatedly and exceed the 180 s IPC deadline.
+                    throttle_gets_http.store(true, Ordering::SeqCst);
+                    return (
+                        404,
+                        vec![],
+                        json!({"error":{"code":"ErrorFolderNotFound"}}).to_string(),
+                    );
+                }
+                *folder_http.lock().unwrap() = "inbox-id".into();
+                (200, vec![], json!({"id":"m1","parentFolderId":"inbox-id"}).to_string())
+            }
+            ("PATCH", "/v1.0/me/mailFolders/inbox-id/messages/m1") => {
+                patch_http.fetch_add(1, Ordering::Relaxed);
+                *read_http.lock().unwrap() = false;
+                (200, vec![], json!({"id":"m1"}).to_string())
+            }
+            _ => (404, vec![], json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let ms = s
+        .connect_account(json!({
+            "provider":"outlook","email":"folder404-429@outlook.com","homeId":"u.t",
+            "oauth":{"accessToken":"live","expiresAt":chrono::Utc::now().timestamp() + 3600,"refreshToken":"r"},
+            "folders":[
+                {"id":"inbox-id","name":"Inbox","role":"inbox"},
+                {"id":"snoozed-id","name":"Snoozed","role":"custom"}
+            ],
+            "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}
+        }))
+        .unwrap();
+    let cfg = s.config(&ms).unwrap();
+    s.merge_remote(&ms, "m1", &json!({"folder":"inbox-id","subject":"Wake","isRead":true}), &[])
+        .unwrap();
+    let mid = s.remote_id(&ms, "m1").unwrap().unwrap();
+
+    // Snooze cleanly.
+    jobs::run_at(&s, &ms, json!({"op":"snooze","id":mid,"at":wake_at}), now).unwrap();
+    jobs::flush_moves_at(&s, &ms, now.timestamp()).unwrap();
+    assert_eq!(*folder.lock().unwrap(), "snoozed-id");
+
+    // Wake: MOVE returns 404 ErrorFolderNotFound, and any subsequent GET would return
+    // 429 Retry-After: 60 repeatedly. Graph must return MoveNotExecuted immediately
+    // without issuing a follow-up GET, clearing `attempted` before any IPC timeout.
+    fail_move_404.store(true, Ordering::SeqCst);
+    s.mail_action(&ms, &mid, json!({"type":"wake","inbox":"inbox-id","at":wake_at,"now":wake_at + 1}))
+        .unwrap();
+    let started = std::time::Instant::now();
+    let err = jobs::drain(&s, &ms, &cfg).unwrap_err().to_string();
+    let elapsed = started.elapsed();
+    assert!(
+        err.contains("ErrorFolderNotFound"),
+        "expected ErrorFolderNotFound refusal directly, got: {err}"
+    );
+    assert_eq!(
+        throttled_get_count.load(Ordering::SeqCst),
+        0,
+        "definitive 404 ErrorFolderNotFound must not issue any follow-up GET lookup"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "must return immediately instead of sleeping on 429 Retry-After: 60 (took {elapsed:?})"
+    );
+    let pending = s.pending(&ms).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_ne!(
+        pending[0].1["attempted"], true,
+        "404 ErrorFolderNotFound must clear attempted checkpoint immediately"
+    );
+
+    // User manually returns the read message to Inbox -> next drain must NOT mistake it
+    // for a completed wake or mark it unread.
+    throttle_gets.store(false, Ordering::SeqCst);
+    fail_move_404.store(false, Ordering::SeqCst);
+    *folder.lock().unwrap() = "inbox-id".into();
+    *is_read.lock().unwrap() = true;
+    jobs::drain(&s, &ms, &cfg).unwrap();
+    assert_eq!(
+        patch_count.load(Ordering::Relaxed),
+        0,
+        "manual move to Inbox after MOVE 404 ErrorFolderNotFound must NOT mark message unread"
+    );
+    assert!(*is_read.lock().unwrap());
+    assert!(s.pending(&ms).unwrap().is_empty());
+    let rec = s.record(&ms, "Mail", &mid).unwrap();
+    assert_eq!(val(&rec, "/folder"), "inbox-id");
+    assert_eq!(rec["isRead"], true);
+    assert!(rec.get("wokeAt").is_none());
 }
 
 #[test]

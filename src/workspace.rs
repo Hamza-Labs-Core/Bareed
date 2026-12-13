@@ -1542,7 +1542,7 @@ impl Workspace {
             ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Categorize", "Trash", "More"],
             ("Mail", true) if self.in_junk() => &["Reply", "Reply all", "Forward", "Not junk", "Trash", "More"],
             ("Mail", true) => &["Reply", "Reply all", "Forward", "Categorize", "Archive", "Trash", "More"],
-            ("Mail", false) => &["Compose", "New folder"],
+            ("Mail", false) => &["Compose", "New folder", "Junk email options…"],
             ("Accounts", true) => &["Add account", "Signature", "Automatic replies", "Junk email", "Remove account"],
             ("Accounts", false) => &["Add account"],
             ("Rules", true) => &["New", "Edit", "Toggle", "Run on folder", "Delete"],
@@ -1807,10 +1807,11 @@ impl Workspace {
                     ui.set_form_title(format!("Respond to {subject}").into());
                 }
             }
-            "Signature" | "Automatic replies" | "Junk email" => {
+            "Signature" | "Automatic replies" | "Junk email" | "Junk email options…" => {
                 // The Accounts page acts on the account picked there; elsewhere on the one shown.
                 let target = if self.section == "Accounts" { self.picked_account.clone() } else { self.current().id.clone() };
-                return self.open_account_setting(action, &target, ui);
+                let kind = if action == "Junk email options…" { "Junk email" } else { action };
+                return self.open_account_setting(kind, &target, ui);
             }
             "Turn off automatic replies" => {
                 if self.current().provider != "outlook" {
@@ -3506,7 +3507,7 @@ pub(crate) fn more_actions(in_junk: bool, virtual_folder: bool, unplaced: bool) 
     if !virtual_folder {
         actions.push("Block sender");
     }
-    actions.extend(["Never block sender", "New folder", "Run on folder"]);
+    actions.extend(["Never block sender", "Junk email options…", "New folder", "Run on folder"]);
     if unplaced {
         actions.extend(["Retry placing", "Discard waiting changes"]);
     }
@@ -4795,6 +4796,9 @@ mod account_settings_tests {
         assert!(more_actions(false, false, false).contains(&"Block sender"));
         assert!(!more_actions(false, true, false).contains(&"Block sender"));
         assert!(more_actions(false, true, false).contains(&"Never block sender"));
+        assert!(more_actions(false, false, false).contains(&"Junk email options…"));
+        assert!(more_actions(true, false, false).contains(&"Junk email options…"));
+        assert!(more_actions(false, true, false).contains(&"Junk email options…"));
         assert!(more_actions(true, false, false).contains(&"Categorize"));
         assert!(!more_actions(false, false, false).contains(&"Categorize"));
     }
@@ -5562,5 +5566,150 @@ mod view_tests {
         assert_eq!(job["op"], "send");
         assert_eq!(job["body"]["attachmentPlan"], json!([]));
         assert!(!v.w.compose_files.iter().any(|f| f.id == pic_id));
+    }
+
+    #[test]
+    fn junk_email_options_opens_for_current_account_from_mail_view_and_restores_shortcuts() {
+        use slint::{
+            platform::{update_timers_and_animations, Key, WindowEvent},
+            ComponentHandle,
+        };
+        let mut v = View::new(
+            false,
+            &[("m1", message("Promo", "Spam", "2026-12-10T09:00:00Z", "<m1@x>", ""))],
+        );
+        // Add a second account and configure distinct blocked/safe senders on each.
+        let folders: Vec<Value> = ["inbox", "trash", "archive", "junk"]
+            .iter()
+            .map(|r| json!({"id":title(r),"name":title(r),"role":r}))
+            .collect();
+        v.store
+            .save_config(
+                "a",
+                &json!({"id":"a","email":"me@x.test","provider":"imap","folders":folders}),
+            )
+            .unwrap();
+        v.store
+            .set_junk_senders(
+                "a",
+                &crate::junk::Senders {
+                    blocked: vec!["spam-a@x.test".into()],
+                    safe: vec!["safe-a@x.test".into()],
+                },
+            )
+            .unwrap();
+        v.store
+            .save_config(
+                "b",
+                &json!({"id":"b","email":"work@x.test","provider":"imap","folders":folders}),
+            )
+            .unwrap();
+        v.store
+            .set_junk_senders(
+                "b",
+                &crate::junk::Senders {
+                    blocked: vec!["spam-b@x.test".into()],
+                    safe: vec!["safe-b@x.test".into()],
+                },
+            )
+            .unwrap();
+        v.store
+            .ingest("b", "mb1", message("Work", "Boss", "2026-12-10T10:00:00Z", "<mb1@x>", ""), &[])
+            .unwrap();
+        let accounts = v.store.accounts().unwrap();
+        v.w.set_accounts(accounts, vec![], &v.ui);
+        v.w.refresh(&v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert!(v.run(Lane::Detail));
+
+        // Mail view More menu includes "Junk email options…" right alongside Junk actions.
+        v.command("More").unwrap();
+        assert_eq!(v.ui.get_form(), "Message actions");
+        let choices: Vec<String> = v.w.fields[0].choices.iter().map(|s| s.to_string()).collect();
+        assert!(choices.contains(&"Junk".to_string()));
+        assert!(choices.contains(&"Junk email options…".to_string()));
+        v.w.fields[0].value = "Junk email options…".into();
+        assert!(v.w.submit("Continue", &v.ui).unwrap().is_none());
+        assert_eq!(v.ui.get_form(), "Junk email");
+        assert_eq!(v.ui.get_form_title(), "Junk email for me@x.test");
+        assert_eq!(v.w.form_value(0), "spam-a@x.test");
+        assert_eq!(v.w.form_value(1), "safe-a@x.test");
+
+        // Escape closes the Junk email dialog via shortcuts and restores shortcut focus.
+        let ui = &v.ui;
+        ui.show().unwrap();
+        let weak = ui.as_weak();
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let hits = count.clone();
+        ui.on_shortcut(move |text, ctrl, shift, alt, typing| {
+            let ui = weak.unwrap();
+            let mode = ui.get_mode().to_string();
+            let form = ui.get_form().to_string();
+            let ctx = crate::shortcuts::Context {
+                mode: &mode,
+                form: &form,
+                typing,
+                searching: false,
+                help: false,
+                mac: false,
+            };
+            let press = crate::shortcuts::Press { text: &text, ctrl, shift, alt };
+            let cmd = crate::shortcuts::command(press, &ctx).unwrap_or("");
+            if cmd == "Cancel" {
+                ui.set_form("".into());
+            } else {
+                hits.set(hits.get() + 1);
+            }
+            cmd.into()
+        });
+        let press = |text: slint::SharedString| {
+            update_timers_and_animations();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        press(Key::Escape.into());
+        assert_eq!(ui.get_form(), "");
+        press("r".into());
+        assert_eq!(count.get(), 1, "shortcuts focus must be restored after closing Junk email dialog");
+        ui.hide().unwrap();
+
+        // Switching accounts opens Junk email options… for the newly selected account.
+        let b_idx = v.w.accounts.iter().position(|a| a.id == "b").unwrap();
+        v.w.switch_account(b_idx, &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert!(v.run(Lane::Detail));
+        v.command("More").unwrap();
+        v.w.fields[0].value = "Junk email options…".into();
+        v.w.submit("Continue", &v.ui).unwrap();
+        assert_eq!(v.ui.get_form(), "Junk email");
+        assert_eq!(v.ui.get_form_title(), "Junk email for work@x.test");
+        assert_eq!(v.w.form_value(0), "spam-b@x.test");
+        assert_eq!(v.w.form_value(1), "safe-b@x.test");
+        v.w.close_form(&v.ui);
+
+        // Even in an empty folder (no message selected), Mail toolbar offers Junk email options….
+        let archive_idx = v
+            .w
+            .sidebar()
+            .iter()
+            .position(|(id, _, _)| id == "Archive")
+            .unwrap();
+        v.w.pick_folder(archive_idx, &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert!(v.rows().is_empty());
+        assert!(v.tools().contains(&"Junk email options…".to_string()));
+        v.command("Junk email options…").unwrap();
+        assert_eq!(v.ui.get_form(), "Junk email");
+        assert_eq!(v.ui.get_form_title(), "Junk email for work@x.test");
+        v.w.close_form(&v.ui);
+
+        // Settings per-account row must NOT contain a "Junk email" button.
+        let slint = include_str!("ui/desktop.slint");
+        let settings_start = slint.find(r#"if root.mode=="Settings":"#).unwrap();
+        let settings_block = &slint[settings_start..settings_start + 1500];
+        assert!(
+            !settings_block.contains(r#"account-setting("Junk email""#),
+            "Settings per-account row must not include a Junk email button"
+        );
     }
 }

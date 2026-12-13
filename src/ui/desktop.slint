@@ -166,7 +166,7 @@ export component Desktop inherits Window {
     callback action-finished(string,string);
     // Shown across the mail view while the mailbox's automatic replies are on.
     in property <string> auto-reply-note;
-    // "Signature", "Automatic replies" or "Junk email" for the account at an index (Settings page).
+    // "Signature" or "Automatic replies" for the account at an index (Settings page).
     callback account-setting(string, int);
     // Outlook-style colour categories: chips, quick-assign popover and manage dialog.
     in property <[CategoryChip]> reading-chips;
@@ -675,7 +675,6 @@ export component Desktop inherits Window {
                                 Label { text:name; horizontal-stretch:1; }
                                 Action { text:"Signature"; hint:"Signature for " + name; height:30px; trigger=>{root.account-setting("Signature", i);} }
                                 Action { text:"Automatic replies"; hint:"Automatic replies for " + name; height:30px; trigger=>{root.account-setting("Automatic replies", i);} }
-                                Action { text:"Junk email"; hint:"Blocked and safe senders for " + name; height:30px; trigger=>{root.account-setting("Junk email", i);} }
                             }
                             HorizontalLayout { alignment:start; spacing:6px;
                                 Action { text:"Add account"; primary:true; trigger=>{root.cmd("Add account");} }

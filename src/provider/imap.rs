@@ -273,10 +273,30 @@ impl No {
         })
     }
     /// Whether this tagged answer definitively proves `UID MOVE <uid>` did not
-    /// execute: no execution evidence (COPYUID/EXPUNGE/VANISHED) and either a
-    /// BAD rejection or a conservative pre-execution refusal code. Plain NO,
-    /// SERVERBUG, UNAVAILABLE, INUSE, etc. remain ambiguous so the attempted
-    /// checkpoint survives for lost-ack recovery.
+    /// execute: no execution evidence (COPYUID/EXPUNGE/VANISHED) and only a
+    /// status or response code whose RFC definition means the command was not
+    /// carried out:
+    /// - `BAD` (RFC 3501 §7.1.3, RFC 9051 §7.1.3): protocol-level syntax or
+    ///   argument error; the server rejected the command without executing it.
+    /// - `TRYCREATE` (RFC 3501 §7.1, RFC 9051 §7.1, RFC 6851 §3.3): the
+    ///   destination mailbox does not exist, so COPY/MOVE could not execute.
+    /// - `NONEXISTENT` (RFC 5530 §3, RFC 9051 §7.1): the operation failed
+    ///   because a referenced mailbox or object does not exist.
+    /// - `NOPERM` (RFC 5530 §3, RFC 9051 §7.1): access control does not permit
+    ///   this user to carry out the operation.
+    /// - `CANNOT` (RFC 5530 §3, RFC 9051 §7.1): the operation violates a server
+    ///   invariant and can never succeed.
+    ///
+    /// Ambiguous or non-refusal codes are intentionally excluded so the
+    /// `attempted` checkpoint survives for lost-ack recovery:
+    /// - `CLIENTBUG` and `OVERQUOTA` are explicitly allowed with `OK` in
+    ///   RFC 5530 §3, so they do not prove non-execution.
+    /// - `READ-ONLY` (RFC 3501 §7.1, RFC 9051 §7.1) reports that access is or
+    ///   became read-only while selected, which can happen mid-MOVE.
+    /// - `TOOBIG` (RFC 4469 §4.2, RFC 9051 §7.1) is defined for APPEND size
+    ///   limits, not MOVE.
+    /// - Plain `NO`, `SERVERBUG`, `UNAVAILABLE`, `INUSE`, `LIMIT`, etc. remain
+    ///   ambiguous.
     pub fn move_definitely_not_executed(&self, uid: u32) -> bool {
         if self.has_move_evidence(uid) {
             return false;
@@ -284,7 +304,7 @@ impl No {
         self.bad
             || matches!(
                 self.code.as_str(),
-                "NOPERM" | "TRYCREATE" | "NONEXISTENT" | "CANNOT" | "OVERQUOTA" | "READ-ONLY" | "TOOBIG" | "CLIENTBUG"
+                "TRYCREATE" | "NONEXISTENT" | "NOPERM" | "CANNOT"
             )
     }
     fn permission_denied(&self) -> bool {
@@ -953,7 +973,7 @@ pub fn open(config: &Value) -> Result<Imap> {
         }
         let response = super::google::xoauth2(config)?;
         if let Err(e) = c.command(&[Arg::Raw("AUTHENTICATE"), Arg::Raw("XOAUTH2"), Arg::Raw(&response)]) {
-            if e.downcast_ref::<Refused>().is_some_and(|r| r.response_code.as_deref() == Some("AUTHENTICATIONFAILED")) {
+            if has_code(e.as_ref(), "AUTHENTICATIONFAILED") {
                 return Err(Box::new(super::google::Rejected));
             }
             return Err(e);

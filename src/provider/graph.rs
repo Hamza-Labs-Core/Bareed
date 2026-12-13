@@ -469,8 +469,9 @@ impl Graph {
                     .map(|_| json!({"remote":remote}))
             };
             // Destination-not-found on a timed MOVE is a definitive refusal from
-            // the MOVE response itself: a failing follow-up lookup (e.g. 503)
-            // must never override it and leave `attempted` stuck set.
+            // the MOVE response itself: return MoveNotExecuted immediately without
+            // issuing any follow-up lookup (which could block on 429 Retry-After
+            // past the IPC deadline and leave `attempted` stuck set).
             let definitive_move_refusal = |e: &(dyn std::error::Error + 'static)| {
                 is_move
                     && e.downcast_ref::<Status>().is_some_and(|s| {
@@ -478,26 +479,25 @@ impl Graph {
                     })
             };
             return match result {
-                Err(e) if status_of(e.as_ref()) == Some(404) => {
-                    let definitive = definitive_move_refusal(e.as_ref());
-                    match lookup() {
-                        Ok(latest) => {
-                            if latest["folder"] == source {
-                                if is_move {
-                                    Err(Box::new(super::MoveNotExecuted(e)))
-                                } else {
-                                    Err(e)
-                                }
-                            } else if !definitive && already_moved(&latest) {
-                                Ok(json!({"remote": latest["remote"]}))
-                            } else {
-                                Ok(latest)
-                            }
-                        }
-                        Err(_) if definitive => Err(Box::new(super::MoveNotExecuted(e))),
-                        Err(lookup_err) => Err(lookup_err),
-                    }
+                Err(e) if definitive_move_refusal(e.as_ref()) => {
+                    Err(Box::new(super::MoveNotExecuted(e)))
                 }
+                Err(e) if status_of(e.as_ref()) == Some(404) => match lookup() {
+                    Ok(latest) => {
+                        if latest["folder"] == source {
+                            if is_move {
+                                Err(Box::new(super::MoveNotExecuted(e)))
+                            } else {
+                                Err(e)
+                            }
+                        } else if already_moved(&latest) {
+                            Ok(json!({"remote": latest["remote"]}))
+                        } else {
+                            Ok(latest)
+                        }
+                    }
+                    Err(lookup_err) => Err(lookup_err),
+                },
                 Err(e)
                     if is_move
                         && status_of(e.as_ref()).is_some_and(|s| (400..500).contains(&s) && s != 408) =>
