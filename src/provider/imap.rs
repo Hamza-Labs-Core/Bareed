@@ -803,11 +803,15 @@ pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
     }
     Ok(out)
 }
-fn received(f: &Fetched) -> DateTime<chrono::FixedOffset> {
+/// The INTERNALDATE the server sent, when it sent one that parses.
+fn arrival(f: &Fetched) -> Option<DateTime<chrono::FixedOffset>> {
     f.internal_date
         .as_deref()
         .and_then(|d| DateTime::parse_from_str(d.trim(), "%d-%b-%Y %H:%M:%S %z").ok())
-        .unwrap_or_else(|| chrono::Utc::now().fixed_offset())
+}
+/// When a message arrived, for sync: now, when the server didn't say.
+fn received(f: &Fetched) -> DateTime<chrono::FixedOffset> {
+    arrival(f).unwrap_or_else(|| chrono::Utc::now().fixed_offset())
 }
 /// Streams every folder to the desktop process, asking which bodies it lacks.
 pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursors: &Value) -> Result<()> {
@@ -938,19 +942,53 @@ fn same_message(found: &Value, ours: &Value) -> bool {
 ///   all match. A copy in a folder that only mirrors others (`\All`,
 ///   `\Flagged`, `\Important`) counts when no other folder has it.
 /// - `gone`: a credible, complete enumeration found no message with its
-///   Message-ID: LIST answered with every line readable, INBOX and the
-///   folder Bareed last saw it in (or a `\All` folder) among them, and every
-///   folder sync reads was opened, searched and its candidates read.
+///   Message-ID: LIST answered with every line readable, INBOX, the folder
+///   Bareed last saw it in and every folder the account's syncs listed
+///   before (`known_folders`) among them, or a `\All` folder that holds
+///   them all; and every folder sync reads was opened, searched and its
+///   candidates read.
 /// - `unsure` (with why): anything less. No Message-ID to look for, several
 ///   matches, only messages that share the Message-ID but aren't this one,
 ///   or a lookup that couldn't check every candidate (a folder it couldn't
-///   open or search, too many candidates, a candidate whose headers didn't
-///   come back): an unchecked candidate may be another exact copy, so a
-///   single match elsewhere doesn't prove where it is. Nothing is deleted on
-///   that; the queue looks again later.
+///   open or search, too many candidates, a candidate whose headers,
+///   sender or arrival time didn't come back whole): an unchecked candidate
+///   may be another exact copy, so a single match elsewhere doesn't prove
+///   where it is. A server that refuses a step of the lookup (a NO or BAD,
+///   even for good) leaves it unfinished, which is unsure too. Nothing is
+///   deleted on that; the queue looks again later.
 ///
-/// A connection that fails fails the whole lookup, which is unsure too.
+/// A connection that fails fails the whole lookup; the queue counts that
+/// as a lookup that couldn't place it too, and backs off.
 pub fn locate(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Result<Value> {
+    match locate_checked(config, c, remote, message) {
+        Err(e) if no_of(e.as_ref()).is_some() => {
+            let why = e.to_string();
+            let why = why.trim().trim_end_matches('.');
+            Ok(json!({"unsure":format!("The server refused part of the lookup: {why}.")}))
+        }
+        other => other,
+    }
+}
+/// The folders an account's syncs listed, which a lookup that says `gone`
+/// must find listed again: `knownFolders` (see `store::remember_folders`),
+/// or, before the account had that, its folders as the last sync listed
+/// them. Junk folders the server doesn't have yet and Bridge's labels
+/// aren't among them.
+fn known_folders(config: &Value) -> Vec<String> {
+    if let Some(known) = config["knownFolders"].as_object() {
+        return known.keys().cloned().collect();
+    }
+    config["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["synthetic"] != true && f["role"] != "label")
+        .map(|f| val(f, "/id"))
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+fn locate_checked(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Result<Value> {
+    let unsure = |why: &str| Ok(json!({"unsure":why}));
     let r: Value = serde_json::from_str(remote).map_err(|_| "Invalid remote message key.")?;
     let last = r[0].as_str().map(str::to_owned);
     if let (Some(folder), Some(validity), Some(uid)) = (r[0].as_str(), r[1].as_u64(), r[2].as_u64().and_then(|n| u32::try_from(n).ok())) {
@@ -962,15 +1000,24 @@ pub fn locate(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Re
             }
             Ok(_) => {}
             Err(e) if has_code(e.as_ref(), "NONEXISTENT") => {}
+            // Refused, even for good ([NOPERM]): that folder may still hold it.
+            Err(e) if no_of(e.as_ref()).is_some() => {
+                let why = e.to_string();
+                return unsure(&format!("The server wouldn't open {folder}, where Bareed last saw it: {}.", why.trim().trim_end_matches('.')));
+            }
             Err(e) => return Err(e),
         }
     }
     let id = val(message, "/internetMessageId");
     let id = id.trim();
     if id.is_empty() {
-        return Ok(json!({"unsure":"The message has no Message-ID to look for."}));
+        return unsure("The message has no Message-ID to look for.");
     }
-    let unsure = |why: &str| Ok(json!({"unsure":why}));
+    // What a candidate is told apart by: without all of it, no candidate
+    // can be shown to be it, or not.
+    if DateTime::parse_from_rfc3339(&val(message, "/receivedDateTime")).is_err() || val(message, "/from/emailAddress/address").trim().is_empty() {
+        return unsure("Bareed's copy lacks the sender or arrival time to tell it apart by.");
+    }
     let (listed, malformed) = c.list_checked()?;
     if listed.is_empty() {
         return unsure("The server listed no folders to look in.");
@@ -980,13 +1027,25 @@ pub fn locate(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Re
     }
     let flagged = |flags: &[String], flag: &str| flags.iter().any(|f| f.eq_ignore_ascii_case(flag));
     let selectable = |flags: &[String]| !flagged(flags, "\\Noselect") && !flagged(flags, "\\NonExistent");
-    if !listed.iter().any(|(flags, _, name)| name.eq_ignore_ascii_case("INBOX") && selectable(flags)) {
+    let is_listed = |want: &str| {
+        listed.iter().any(|(flags, _, name)| {
+            (name == want || (want.eq_ignore_ascii_case("INBOX") && name.eq_ignore_ascii_case("INBOX"))) && selectable(flags)
+        })
+    };
+    if !is_listed("INBOX") {
         return unsure("The server's folder list has no INBOX.");
     }
     let all = listed.iter().any(|(flags, _, _)| flagged(flags, "\\All") && selectable(flags));
-    if let Some(last) = last.as_deref().filter(|_| !all) {
-        if !listed.iter().any(|(flags, _, name)| name == last && selectable(flags)) {
-            return unsure("The folder Bareed last saw it in isn't on the server's folder list.");
+    if !all {
+        if let Some(last) = last.as_deref() {
+            if !is_listed(last) {
+                return unsure("The folder Bareed last saw it in isn't on the server's folder list.");
+            }
+        }
+        // A list shorter than the ones before may have left out the folder
+        // it's in now.
+        if let Some(missing) = known_folders(config).into_iter().find(|f| !is_listed(f)) {
+            return unsure(&format!("{missing}, listed before, isn't on the server's folder list now."));
         }
     }
     let proton = config["provider"] == "proton";
@@ -1038,10 +1097,21 @@ pub fn locate(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Re
             Err(e) => return Err(e),
         };
         for uid in &uids {
-            let Some(found) = fetched.get(uid).and_then(|row| row.body.as_deref().map(|h| mime::read(h, received(row)))) else {
-                unchecked.get_or_insert_with(|| format!("The server didn't send the headers of a message in {name}."));
+            let Some(row) = fetched.get(uid) else {
+                unchecked.get_or_insert_with(|| format!("The server didn't send a message in {name} it found."));
                 continue;
             };
+            let (Some(head), Some(arrived)) = (row.body.as_deref(), arrival(row)) else {
+                // Without its arrival time, an exact copy would look like
+                // another message, and a copy elsewhere would win.
+                unchecked.get_or_insert_with(|| format!("The server didn't send the headers and arrival time of a message in {name}."));
+                continue;
+            };
+            let found = mime::read(head, arrived);
+            if val(&found, "/from/emailAddress/address").trim().is_empty() {
+                unchecked.get_or_insert_with(|| format!("A message in {name} has no sender to compare."));
+                continue;
+            }
             if !same_message(&found, message) {
                 others += 1;
                 continue;

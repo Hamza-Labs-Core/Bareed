@@ -166,6 +166,55 @@ pub fn placement_delay(attempts: u64) -> i64 {
 pub fn placement_due(note: &Value, now: i64) -> bool {
     note["next"].as_i64().is_none_or(|next| next <= now)
 }
+/// How many listings in a row, and for how long, a folder an account's
+/// syncs listed before must be missing from them before a lookup stops
+/// requiring it (see [`remember_folders`]).
+pub const FOLDER_MISSING_LISTINGS: u64 = 3;
+pub const FOLDER_MISSING_SECONDS: i64 = 7 * 86_400;
+/// The folders an account's syncs listed (`knownFolders`), after a new
+/// listing `folders` at `now` (Unix seconds). The change queue says a
+/// message is gone from the server only when a lookup's folder list has
+/// every one of them (see `imap::locate`): a list that comes back shorter
+/// may have left out the folder it's in. A folder stays known until
+/// missing from [`FOLDER_MISSING_LISTINGS`] listings in a row over
+/// [`FOLDER_MISSING_SECONDS`] or more: removed on the server, by now. Junk
+/// folders the server doesn't have yet and Bridge's labels don't count.
+pub fn remember_folders(known: &Value, folders: &Value, now: i64) -> Value {
+    let listed: std::collections::HashSet<String> = folders
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["synthetic"] != true && f["role"] != "label")
+        .map(|f| val(f, "/id"))
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut out = serde_json::Map::new();
+    for (name, note) in known.as_object().into_iter().flatten() {
+        if listed.contains(name) {
+            continue;
+        }
+        let missing = note["missing"].as_u64().unwrap_or(0).saturating_add(1);
+        let since = note["since"].as_i64().unwrap_or(now);
+        if missing >= FOLDER_MISSING_LISTINGS && now.saturating_sub(since) >= FOLDER_MISSING_SECONDS {
+            continue;
+        }
+        out.insert(name.clone(), json!({"missing":missing,"since":since}));
+    }
+    for name in listed {
+        out.insert(name, json!({}));
+    }
+    Value::Object(out)
+}
+/// The folder of an IMAP remote key (`imap::remote_key`): where the server
+/// last confirmed the message. None for any other provider's key.
+fn confirmed_folder(remote: &str) -> Option<String> {
+    let r: Value = serde_json::from_str(remote).ok()?;
+    let parts = r.as_array()?;
+    if parts.len() != 3 || !parts[1].is_u64() || !parts[2].is_u64() {
+        return None;
+    }
+    parts[0].as_str().filter(|f| !f.is_empty()).map(str::to_owned)
+}
 pub fn val(v: &Value, path: &str) -> String {
     v.pointer(path)
         .and_then(Value::as_str)
@@ -835,6 +884,7 @@ impl Store {
         if let Some(rows) = replace {
             config["folders"] = rows.clone();
             crate::junk::ensure_folder(&val(&config, "/provider"), &mut config["folders"]);
+            config["knownFolders"] = remember_folders(&config["knownFolders"], &config["folders"], Utc::now().timestamp());
         }
         if let Some(name) = new_name {
             let folders = config["folders"].as_array_mut().ok_or("Invalid folders")?;
@@ -2684,14 +2734,33 @@ impl Store {
     }
     /// Discard waiting changes, on a message the queue couldn't place: its
     /// changes leave the queue and its mark goes, so the next sync shows it
-    /// as the server has it (and forgets this copy if the server's is
-    /// elsewhere). Only on the user's word; the message itself stays here
-    /// until then. Returns how many changes were discarded, or None when it
-    /// is no longer waiting to be placed.
+    /// as the server has it. Only on the user's word. The copy here goes
+    /// back to the folder the server last confirmed it in (its remote key's),
+    /// where the next sync finds it, or forgets it and fetches the server's
+    /// copy from wherever that is now. A copy that can't go back there (that
+    /// folder isn't one sync reads), left in a folder sync reads, is settled
+    /// by that folder's sync the same way; one left in a folder sync never
+    /// reads (a Junk folder the server doesn't have yet) is forgotten here,
+    /// since no sync would ever settle it: the server's copy, wherever sync
+    /// reads, comes back with the next sync. Returns how many changes were
+    /// discarded, or None when it is no longer waiting to be placed.
     pub fn discard_unplaced(&self, account: &str, id: &str) -> Result<Option<usize>> {
+        // The folders sync reads; unknown without a folder list, and then
+        // the copy here stays as it is.
+        let config = self.config(account).unwrap_or_default();
+        let synced: Option<std::collections::HashSet<String>> = config["folders"]
+            .as_array()
+            .filter(|list| !list.is_empty())
+            .map(|list| {
+                list.iter()
+                    .filter(|f| f["synthetic"] != true && f["role"] != "label")
+                    .map(|f| val(f, "/id"))
+                    .collect()
+            });
         self.retrying(|| {
             let tx = self.tx();
-            tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
+            let mk = Self::record_key(account, "Mail", id);
+            let record = tx.get_for_update(&mk, true)?;
             let marker = key(&["recheck", account, id]);
             if tx.get_for_update(&marker, true)?.is_none() {
                 return Ok(None);
@@ -2701,7 +2770,22 @@ impl Store {
                 self.drop_queued(&tx, account, id, k)?;
             }
             self.set_dirty(&tx, account, id, 0)?;
-            tx.delete(marker)?;
+            tx.delete(&marker)?;
+            if let (Some(bytes), Some(synced)) = (record, synced.as_ref()) {
+                let old = self.unpack(&bytes)?;
+                let confirmed = confirmed_folder(&val(&old, "/remote")).filter(|f| synced.contains(f));
+                match confirmed {
+                    Some(folder) => {
+                        if old["folder"] != folder.as_str() {
+                            let mut msg = old.clone();
+                            msg["folder"] = json!(folder);
+                            self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                        }
+                    }
+                    None if synced.contains(&val(&old, "/folder")) => {}
+                    None => self.forget(&tx, account, id, &old)?,
+                }
+            }
             self.commit(tx)?;
             Ok(Some(queued.len()))
         })

@@ -390,14 +390,16 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
             let unsure = place["unsure"].as_str().or(place["error"].as_str());
             if let Some(why) = unsure {
                 // Located next time; the mark and the waiting changes stay.
-                // An answer that was no failure (no Message-ID to look for,
-                // several candidates) is reported only with a refusal.
+                // Every lookup that couldn't place it counts, a failed one
+                // (the connection broke) too, so the next one waits longer
+                // and the message offers Retry and Discard. A failure is
+                // reported too; an answer that was none (no Message-ID to
+                // look for, several candidates) only with a refusal.
                 looked.insert(id.clone());
                 if place["error"].is_string() {
                     first_error.get_or_insert_with(|| why.to_owned());
-                } else {
-                    s.unplaced(account, &id, why, now)?;
                 }
+                s.unplaced(account, &id, why, now)?;
                 if let Some((_, _, line)) = note.filter(|n| !n.2.is_empty()) {
                     lines.push(format!("{line} Bareed couldn't tell where it is on the server yet and will look again."));
                 }

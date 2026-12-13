@@ -254,6 +254,16 @@ fn workers(
                     if op == "sync" {
                         if let Ok(v) = &result {
                             announce(&ui, w, &account, &v["newMail"]);
+                            // A background sync tells how many messages wait to
+                            // be placed only when that changes, and only where
+                            // the line is free; it's told again otherwise.
+                            let quiet_view = view == u64::MAX && w.current().id == account && ui.get_form().is_empty();
+                            if view != u64::MAX || quiet_view {
+                                let line = workspace::unplaced_changed(&mut w.unplaced_shown, &account, v);
+                                if let Some(line) = line.filter(|_| quiet_view) {
+                                    ui.set_status(line.into());
+                                }
+                            }
                         }
                     }
                     let fresh_failure = failing.as_ref().is_none_or(|ids| {

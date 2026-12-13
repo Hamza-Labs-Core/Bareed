@@ -149,6 +149,9 @@ pub struct Workspace {
     pub attaching: usize,
     /// Messages already sent to Microsoft to confirm a meeting request.
     pub invitation_checks: std::collections::HashSet<String>,
+    /// How many messages the change queue couldn't place, per account, as
+    /// the status line last told (see [`unplaced_changed`]).
+    pub unplaced_shown: std::collections::HashMap<String, u64>,
     /// Show as conversations: mail folders list one row per conversation.
     pub conversations: bool,
     /// The conversation whose messages the list shows under it.
@@ -210,6 +213,7 @@ impl Workspace {
             writes_pending: 0,
             written_drafts: Default::default(),
             invitation_checks: Default::default(),
+            unplaced_shown: Default::default(),
             conversations: true,
             expanded: String::new(),
             row_id: String::new(),
@@ -2259,6 +2263,24 @@ pub fn sync_status(v: &Value) -> String {
         1 => format!("Sync complete. 1 message {UNPLACED_HINT}"),
         n => format!("Sync complete. {n} messages {UNPLACED_HINT}"),
     }
+}
+/// The status line after a background sync (`v`) of `account`, when the
+/// number of messages the change queue couldn't place differs from what the
+/// status line last told (`shown`, updated); None when it doesn't, so a
+/// sync every few minutes says nothing new. A sync the user started tells
+/// it through [`sync_status`]: it calls this too, so the next background
+/// sync doesn't repeat it.
+pub fn unplaced_changed(shown: &mut std::collections::HashMap<String, u64>, account: &str, v: &Value) -> Option<String> {
+    let n = v["unplaced"].as_u64()?;
+    let before = shown.insert(account.to_owned(), n).unwrap_or(0);
+    if n == before {
+        return None;
+    }
+    Some(match n {
+        0 => "Every message the change queue was looking for on the server is settled.".into(),
+        1 => format!("1 message {UNPLACED_HINT}"),
+        n => format!("{n} messages {UNPLACED_HINT}"),
+    })
 }
 const UNPLACED_HINT: &str = "couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them.";
 /// The note the reading pane shows on a message the change queue couldn't

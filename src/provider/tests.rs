@@ -905,12 +905,21 @@ fn imap_creates_junk_in_the_personal_namespace_and_reports_a_refusal_as_final() 
 /// Replays `jobs` on a fresh IMAP fixture; returns the answers after
 /// "ready" and the fixture's state.
 fn imap_queue(state: ImapState, jobs: &[Value]) -> (Vec<Value>, Arc<Mutex<ImapState>>) {
+    imap_queue_with(state, json!({}), jobs)
+}
+/// [`imap_queue`] for an account whose configuration also has `extra`'s
+/// fields, such as the folders its syncs listed.
+fn imap_queue_with(state: ImapState, extra: Value, jobs: &[Value]) -> (Vec<Value>, Arc<Mutex<ImapState>>) {
     let cert = cert();
     let state = Arc::new(Mutex::new(state));
     let port = imap(cert.server.clone(), state.clone());
     let mut input = jobs.to_vec();
     input.push(Value::Null);
-    let (events, result) = run_with(json!({"op":"queue","config":proton(&cert, port, 1)}), &input);
+    let mut config = proton(&cert, port, 1);
+    for (k, v) in extra.as_object().unwrap() {
+        config[k] = v.clone();
+    }
+    let (events, result) = run_with(json!({"op":"queue","config":config}), &input);
     result.unwrap();
     assert_eq!(events.last(), Some(&json!({"ok":true})));
     (events[1..events.len() - 1].to_vec(), state)
@@ -1117,6 +1126,92 @@ fn imap_locate_says_gone_only_after_a_credible_complete_folder_list() {
     // A complete list: gone.
     let (answers, _) = imap_queue(ImapState { deleted: true, list_only: Some(vec![inbox, archive]), ..Default::default() }, &[locate]);
     assert_eq!(answers, [json!({"gone":true})]);
+}
+
+#[test]
+fn imap_locate_is_unsure_when_a_candidate_has_no_valid_arrival_time() {
+    let key = imap::remote_key("INBOX", 42, 7);
+    let locate = json!({"reconcile":true,"remote":key,"message":invoice_record()});
+    let unsure = |answers: &[Value]| answers.len() == 1 && answers[0]["unsure"].is_string() && answers[0].get("remote").is_none() && answers[0].get("gone").is_none();
+    let copies = vec![r#"(\HasNoChildren) "/" "Copies""#.to_owned()];
+    // Moved to Archive; Copies has an exact copy whose INTERNALDATE is
+    // missing or doesn't parse. Taken for "now", it would look like another
+    // message, and Archive's would win though it may not be Bareed's.
+    for (date, undated) in [(INVOICE_DATE, vec![5]), ("32-Foo-2026 99:00:00 +0000", vec![]), ("", vec![])] {
+        let state = ImapState {
+            elsewhere: Some("Archive".into()),
+            listed: copies.clone(),
+            extra: vec![("Copies".into(), 5, INVOICE.to_vec(), date.to_owned())],
+            undated: undated.clone(),
+            ..Default::default()
+        };
+        let (answers, _) = imap_queue(state, &[locate.clone()]);
+        assert!(unsure(&answers), "{date:?} {undated:?}: {answers:?}");
+        // ...nor is it proof that the message is gone.
+        let state = ImapState { deleted: true, listed: copies.clone(), extra: vec![("Copies".into(), 5, INVOICE.to_vec(), date.to_owned())], undated, ..Default::default() };
+        let (answers, _) = imap_queue(state, &[locate.clone()]);
+        assert!(unsure(&answers), "{date:?}: {answers:?}");
+    }
+    // A candidate without a sender can't be compared either.
+    let anonymous = b"Subject: Invoice-07.pdf\r\nMessage-ID: <invoice-07@example.test>\r\n\r\nAmount due".to_vec();
+    let (answers, _) = imap_queue(
+        ImapState { elsewhere: Some("Archive".into()), listed: copies.clone(), extra: vec![("Copies".into(), 5, anonymous, INVOICE_DATE.into())], ..Default::default() },
+        &[locate.clone()],
+    );
+    assert!(unsure(&answers), "{answers:?}");
+    // Nor can Bareed's own copy without an arrival time.
+    let mut ours = invoice_record();
+    ours["receivedDateTime"] = json!("");
+    let (answers, _) = imap_queue(ImapState { elsewhere: Some("Archive".into()), ..Default::default() }, &[json!({"reconcile":true,"remote":key,"message":ours})]);
+    assert!(unsure(&answers), "{answers:?}");
+    // Every candidate dated: found as before.
+    let (answers, _) = imap_queue(
+        ImapState { elsewhere: Some("Archive".into()), listed: copies, undated: vec![99], ..Default::default() },
+        &[locate],
+    );
+    assert_eq!(answers, [json!({"remote":r#"["Archive",99,12]"#,"folder":"Archive"})]);
+}
+
+#[test]
+fn imap_locate_is_unsure_when_the_folder_list_lacks_a_folder_listed_before() {
+    let key = imap::remote_key("INBOX", 42, 7);
+    let locate = json!({"reconcile":true,"remote":key,"message":invoice_record()});
+    let unsure = |answers: &[Value]| answers.len() == 1 && answers[0]["unsure"].is_string() && answers[0].get("gone").is_none();
+    let inbox = r#"(\HasNoChildren) "/" "INBOX""#.to_owned();
+    let archive = r#"(\HasNoChildren \Archive) "/" "Archive""#.to_owned();
+    let known = json!({"knownFolders":{"INBOX":{},"Archive":{}}});
+    // A valid LIST with only INBOX, the folder Bareed last saw it in: the
+    // Archive the account listed before may hold it. Not gone.
+    let (answers, _) = imap_queue_with(ImapState { deleted: true, list_only: Some(vec![inbox.clone()]), ..Default::default() }, known.clone(), &[locate.clone()]);
+    assert!(unsure(&answers), "{answers:?}");
+    assert!(val(&answers[0], "/unsure").contains("Archive"), "{answers:?}");
+    // An account from before knownFolders: the folders its last sync listed.
+    let folders = json!({"folders":[{"id":"INBOX","role":"inbox"},{"id":"Archive","role":"archive"},{"id":"Junk","role":"junk","synthetic":true}]});
+    let (answers, _) = imap_queue_with(ImapState { deleted: true, list_only: Some(vec![inbox.clone()]), ..Default::default() }, folders.clone(), &[locate.clone()]);
+    assert!(unsure(&answers), "{answers:?}");
+    // Listed again: gone. A Junk folder the server doesn't have yet isn't required.
+    for extra in [known, folders] {
+        let (answers, _) = imap_queue_with(ImapState { deleted: true, list_only: Some(vec![inbox.clone(), archive.clone()]), ..Default::default() }, extra, &[locate.clone()]);
+        assert_eq!(answers, [json!({"gone":true})]);
+    }
+}
+
+#[test]
+fn imap_locate_is_unsure_when_the_server_refuses_to_open_the_folder_it_was_in() {
+    let key = imap::remote_key("INBOX", 42, 7);
+    let locate = json!({"reconcile":true,"remote":key,"message":invoice_record()});
+    for reply in ["NO [NOPERM] Not allowed", "NO [SERVERBUG] Can't open it now", "BAD Nope"] {
+        let (answers, _) = imap_queue(
+            ImapState { elsewhere: Some("Archive".into()), refuse_open: vec!["INBOX".into()], refuse_open_reply: Some(reply.into()), ..Default::default() },
+            &[locate.clone()],
+        );
+        assert_eq!(answers.len(), 1);
+        assert!(answers[0].get("error").is_none() && answers[0].get("gone").is_none() && answers[0].get("remote").is_none(), "{reply}: {answers:?}");
+        assert!(val(&answers[0], "/unsure").contains("INBOX"), "{reply}: {answers:?}");
+    }
+    // A connection that drops still fails the lookup.
+    let (answers, _) = imap_queue(ImapState { elsewhere: Some("Archive".into()), hang_up_on_lookup: true, ..Default::default() }, &[locate]);
+    assert!(answers[0]["error"].is_string() && answers[0].get("unsure").is_none(), "{answers:?}");
 }
 
 #[test]

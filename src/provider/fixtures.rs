@@ -162,6 +162,13 @@ pub struct ImapState {
     pub refuse_open: Vec<String>,
     /// FETCH of headers answers without the headers.
     pub headerless: bool,
+    /// FETCH of headers answers without INTERNALDATE for these UIDs.
+    pub undated: Vec<u32>,
+    /// The tagged answer to opening a folder of `refuse_open`, instead of
+    /// `NO [SERVERBUG] ...`.
+    pub refuse_open_reply: Option<String>,
+    /// The connection drops at a search by Message-ID.
+    pub hang_up_on_lookup: bool,
     /// Runs once, before the server answers the first FETCH of whole
     /// messages: a test acts there while a sync waits for mail.
     pub on_body_fetch: Option<Box<dyn FnOnce() + Send>>,
@@ -237,7 +244,8 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 }
                 ("CREATE", _) => s.created.push(rest.trim().trim_matches('"').to_owned()),
                 ("SELECT" | "EXAMINE", _) if s.refuse_open.iter().any(|f| *f == rest.trim_matches('"')) => {
-                    c.say(&format!("{tag} NO [SERVERBUG] Can't open it now"));
+                    let reply = s.refuse_open_reply.clone().unwrap_or_else(|| "NO [SERVERBUG] Can't open it now".into());
+                    c.say(&format!("{tag} {reply}"));
                     continue;
                 }
                 ("SELECT" | "EXAMINE", _) => {
@@ -248,6 +256,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     c.say(&format!("* OK [UIDVALIDITY {v}] valid"));
                     c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged)] limited");
                 }
+                ("UID", "SEARCH") if s.hang_up_on_lookup && rest.to_uppercase().contains("HEADER MESSAGE-ID") => return,
                 ("UID", "SEARCH") => {
                     let all = rest.to_uppercase().contains("SEARCH ALL");
                     let wanted = rest.split_once('"').and_then(|(_, t)| t.rsplit_once('"')).map(|(id, _)| format!("Message-ID: {id}\r\n"));
@@ -273,7 +282,12 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     for (i, (_, uid, raw, date)) in s.messages().into_iter().filter(|m| m.0 == selected && set.contains(&m.1)).enumerate() {
                         let flags = if s.seen && raw == INVOICE { r"\Seen" } else { "" };
                         let n = i + 1;
-                        if upper.contains("BODY.PEEK[HEADER]") && s.headerless {
+                        if upper.contains("BODY.PEEK[HEADER]") && s.undated.contains(&uid) {
+                            let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
+                            c.say(&format!("* {n} FETCH (UID {uid} BODY[HEADER] {{{end}}}"));
+                            c.send(&raw[..end]);
+                            c.say(")");
+                        } else if upper.contains("BODY.PEEK[HEADER]") && s.headerless {
                             c.say(&format!("* {n} FETCH (UID {uid} INTERNALDATE \"{date}\")"));
                         } else if upper.contains("BODY.PEEK[HEADER]") {
                             let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);

@@ -3801,3 +3801,167 @@ fn a_sender_blocked_or_trusted_while_a_sync_runs_counts_for_the_mail_it_stores_a
         }
     }
 }
+
+#[test]
+fn discarding_the_changes_of_a_message_moved_to_a_junk_folder_the_server_lacks_returns_it_where_the_server_had_it() {
+    let impostor = b"From: Someone <else@example.test>\r\nSubject: Other\r\nMessage-ID: <invoice-07@example.test>\r\n\r\nHi".to_vec();
+    for found_later in [false, true] {
+        let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState { refuse_create: true, ..Default::default() }));
+        let (_tmp, store, id, invoice) = fixture_account(&server);
+        let junk = store.junk_folder(&id).unwrap().unwrap();
+        assert_eq!(crate::junk::synthetic(&store.config(&id).unwrap()).as_deref(), Some(junk.as_str()));
+        // Moved to Junk here; the server won't create Junk, and meanwhile its
+        // UID in INBOX vanished, Archive holding another message with its
+        // Message-ID: it can't be placed.
+        store.mail_action(&id, &invoice, json!({"type":"move","value":junk})).unwrap();
+        {
+            let mut s = server.lock().unwrap();
+            s.deleted = true;
+            s.extra = vec![("Archive".into(), 30, impostor.clone(), crate::provider::fixtures::INVOICE_DATE.into())];
+        }
+        let _ = jobs::execute(&store, &id, json!({"op":"sync"}));
+        assert_eq!(store.unplaced_count(&id).unwrap(), 1);
+        assert_eq!(invoice_state(&store, &id, &invoice).0, junk, "still where the user put it");
+        // Discard: back in INBOX, where the server last confirmed it, not
+        // left in a Junk folder no sync reads.
+        jobs::execute(&store, &id, json!({"op":"placement","body":{"message":invoice,"discard":true}})).unwrap();
+        assert_eq!(invoice_state(&store, &id, &invoice).0, "INBOX");
+        assert!(store.mail(&id, &junk, "", 0, false, false, &|| false).unwrap().is_empty());
+        if found_later {
+            // The server's copy turns up in Archive: shown there, once.
+            let mut s = server.lock().unwrap();
+            s.deleted = false;
+            s.elsewhere = Some("Archive".into());
+            s.extra.clear();
+        }
+        jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+        // The next sync settles it: its INBOX UID is gone, so this copy goes.
+        assert!(store.record(&id, "Mail", &invoice).is_err());
+        assert!(store.mail(&id, "INBOX", "", 0, false, false, &|| false).unwrap().is_empty());
+        assert!(store.mail(&id, &junk, "", 0, false, false, &|| false).unwrap().is_empty());
+        let archive = store.mail(&id, "Archive", "", 0, false, false, &|| false).unwrap();
+        assert_eq!(archive.len(), 1);
+        let shown = if found_later { r#"["Archive",99,12]"# } else { r#"["Archive",99,30]"# };
+        assert!(store.remote_id(&id, shown).unwrap().is_some(), "{found_later}");
+        assert!(store.pending(&id).unwrap().is_empty() && store.rechecks(&id).unwrap().is_empty());
+        assert!(server.lock().unwrap().moves.is_empty());
+    }
+}
+
+#[test]
+fn discarding_leaves_no_copy_in_a_folder_no_sync_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("acct", &json!({"provider":"imap","folders":[{"id":"INBOX","name":"INBOX","role":"inbox"},{"id":"Junk","name":"Junk","role":"junk","synthetic":true}]})).unwrap();
+    let discard = |remote: &str, folder: &str| {
+        let mut m = mail(remote);
+        m["folder"] = json!(folder);
+        s.merge_remote("acct", remote, &m, &[]).unwrap();
+        let id = s.remote_id("acct", remote).unwrap().unwrap();
+        s.mail_action("acct", &id, json!({"type":"mark read"})).unwrap();
+        s.recheck("acct", &id).unwrap();
+        s.unplaced("acct", &id, "Several copies.", 1_000).unwrap();
+        assert_eq!(s.discard_unplaced("acct", &id).unwrap(), Some(1));
+        assert!(s.pending("acct").unwrap().is_empty() && s.rechecks("acct").unwrap().is_empty());
+        s.mail_record("acct", &id).unwrap()
+    };
+    // Last confirmed in a folder sync no longer reads, and in Junk here,
+    // which no sync reads either: forgotten. The server's copy, in a folder
+    // sync reads, comes back with the next sync.
+    assert_eq!(discard(&crate::provider::imap::remote_key("Old", 5, 3), "Junk"), None);
+    // In a folder sync reads: left for its sync to settle.
+    let kept = discard(&crate::provider::imap::remote_key("Old", 5, 4), "INBOX").unwrap();
+    assert_eq!(val(&kept, "/folder"), "INBOX");
+    // Confirmed in INBOX: back there.
+    let back = discard(&crate::provider::imap::remote_key("INBOX", 42, 9), "Junk").unwrap();
+    assert_eq!(val(&back, "/folder"), "INBOX");
+    assert!(s.mail("acct", "Junk", "", 0, false, false, &|| false).unwrap().is_empty());
+}
+
+#[test]
+fn a_lookup_the_server_refuses_or_that_loses_the_connection_counts_and_backs_off() {
+    // INBOX, where Bareed last saw it, refused for good, as the move from
+    // it was: the lookup isn't finished, so the message waits to be placed.
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState::default()));
+    let (_tmp, store, id, invoice) = fixture_account(&server);
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"Archive"})).unwrap();
+    {
+        let mut s = server.lock().unwrap();
+        s.refuse_open = vec!["INBOX".into()];
+        s.refuse_open_reply = Some("NO [NOPERM] Not allowed".into());
+    }
+    let _ = jobs::execute(&store, &id, json!({"op":"sync"}));
+    let note = store.recheck_note(&id, &invoice).unwrap();
+    assert_eq!(note["attempts"], 1, "{note}");
+    assert!(val(&note, "/why").contains("INBOX"), "{note}");
+    assert_eq!(store.unplaced_count(&id).unwrap(), 1);
+    assert!(store.record(&id, "Mail", &invoice).is_ok());
+    let _ = jobs::execute(&store, &id, json!({"op":"sync"}));
+    assert_eq!(store.recheck_note(&id, &invoice).unwrap()["attempts"], 2);
+    let _ = jobs::execute(&store, &id, json!({"op":"sync"}));
+    assert_eq!(store.recheck_note(&id, &invoice).unwrap()["attempts"], 2, "not due: not looked for");
+
+    // A connection that drops during the lookup fails it, and counts too.
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState::default()));
+    let (_tmp, store, id, invoice) = fixture_account(&server);
+    store.mail_action(&id, &invoice, json!({"type":"mark read"})).unwrap();
+    {
+        let mut s = server.lock().unwrap();
+        s.elsewhere = Some("Archive".into());
+        s.hang_up_on_lookup = true;
+    }
+    assert!(jobs::execute(&store, &id, json!({"op":"sync"})).is_err(), "the failure is reported");
+    assert_eq!(store.recheck_note(&id, &invoice).unwrap()["attempts"], 1);
+    assert_eq!(store.queued_actions(&id, &invoice).unwrap(), [json!({"type":"mark read"})]);
+    let _ = jobs::execute(&store, &id, json!({"op":"sync"}));
+    assert_eq!(store.recheck_note(&id, &invoice).unwrap()["attempts"], 2);
+    let _ = jobs::execute(&store, &id, json!({"op":"sync"}));
+    assert_eq!(store.recheck_note(&id, &invoice).unwrap()["attempts"], 2, "not hammered every sync");
+    assert!(store.record(&id, "Mail", &invoice).is_ok());
+}
+
+#[test]
+fn known_folders_stay_required_until_missing_from_several_listings_over_a_week() {
+    use crate::store::remember_folders;
+    let both = json!([{"id":"INBOX","role":"inbox"},{"id":"Archive","role":"archive"},{"id":"Junk","role":"junk","synthetic":true},{"id":"Labels/x","role":"label"}]);
+    let inbox = json!([{"id":"INBOX","role":"inbox"}]);
+    let known = remember_folders(&Value::Null, &both, 0);
+    assert_eq!(known, json!({"INBOX":{},"Archive":{}}), "no Junk the server lacks, no labels");
+    // Missing from one short listing, or several within a week: kept.
+    let mut k = known.clone();
+    for (i, now) in [10, 20, 30, 40].into_iter().enumerate() {
+        k = remember_folders(&k, &inbox, now);
+        assert_eq!(k["Archive"], json!({"missing":i as u64 + 1,"since":10}));
+    }
+    // Listed again: as before.
+    assert_eq!(remember_folders(&k, &both, 50), known);
+    // Missing a week later, but only twice: kept; a third time: forgotten.
+    let k = remember_folders(&known, &inbox, 0);
+    let k = remember_folders(&k, &inbox, 8 * 86_400);
+    assert!(k.get("Archive").is_some());
+    let k = remember_folders(&k, &inbox, 8 * 86_400 + 1);
+    assert_eq!(k, json!({"INBOX":{}}));
+    // Kept with the account by each sync's folder list.
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("acct", &json!({"provider":"imap","folders":[]})).unwrap();
+    s.change_folders("acct", Some(&both), None).unwrap();
+    s.change_folders("acct", Some(&inbox), None).unwrap();
+    let config = s.config("acct").unwrap();
+    assert_eq!(config["knownFolders"]["Archive"]["missing"], 1);
+    assert!(config["knownFolders"]["INBOX"].is_object());
+}
+
+#[test]
+fn a_background_sync_tells_how_many_messages_wait_to_be_placed_only_when_that_changes() {
+    use crate::workspace::unplaced_changed;
+    let mut shown = std::collections::HashMap::new();
+    assert_eq!(unplaced_changed(&mut shown, "a", &json!({"unplaced":0})), None, "nothing to tell");
+    let line = unplaced_changed(&mut shown, "a", &json!({"unplaced":2})).unwrap();
+    assert!(line.starts_with("2 messages couldn't be found on the server for certain"), "{line}");
+    assert_eq!(unplaced_changed(&mut shown, "a", &json!({"unplaced":2})), None, "not every tick");
+    assert!(unplaced_changed(&mut shown, "b", &json!({"unplaced":1})).unwrap().starts_with("1 message "));
+    assert!(unplaced_changed(&mut shown, "a", &json!({"unplaced":1})).is_some());
+    assert!(unplaced_changed(&mut shown, "a", &json!({"unplaced":0})).unwrap().contains("settled"));
+    assert_eq!(unplaced_changed(&mut shown, "a", &json!({})), None, "a sync that didn't say");
+}
