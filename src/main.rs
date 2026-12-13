@@ -164,6 +164,10 @@ impl WorkQueues {
             .is_ok()
     }
 }
+fn workspace_available(ui: &Desktop) -> bool {
+    ui.get_form().is_empty() && !ui.get_cat_manage_open()
+}
+
 fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Option<Value>>) {
     let category_toggle = w.take_last_category_toggle();
     match req {
@@ -182,6 +186,8 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 _files: if writes { w.held_files() } else { vec![] },
                 request,
             };
+            let category_account = work.request["op"].as_str().is_some_and(|op| op.starts_with("categories-"))
+                .then(|| work.account.clone());
             if !sender.submit(work, w.current().provider != "local", w.current().provider == "outlook") {
                 if let Some(toggle) = &category_toggle {
                     w.revert_category_toggle(toggle, true, ui);
@@ -194,7 +200,12 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 if writes {
                     w.writes_pending += 1;
                 }
-                if !ui.get_form().is_empty() || ui.get_cat_manage_open() {
+                if let Some(account) = category_account {
+                    w.category_ops.push(account);
+                }
+                if !ui.get_form().is_empty()
+                    || (ui.get_cat_manage_open() && w.category_ops.contains(&w.current().id))
+                {
                     ui.set_busy(true);
                 }
                 ui.set_status("Working...".into());
@@ -213,6 +224,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
 // edits even for local calendars and accounts without automatic sync.
 fn rename_retry(error: &str, attempts: u32) -> Option<std::time::Duration> {
     match error {
+        categories::NEEDS_CONSENT | provider::oauth::EXPIRED => None,
         "Account not found" | "Category not found." | "Cannot authenticate cached record" => None,
         _ => Some(std::time::Duration::from_millis(250 << attempts.min(7))),
     }
@@ -222,7 +234,9 @@ fn rename_retry(error: &str, attempts: u32) -> Option<std::time::Duration> {
 fn rename_retry_is_bounded_and_stops_for_removed_accounts() {
     assert!(rename_retry("busy", 0) < rename_retry("busy", 1));
     assert_eq!(rename_retry("busy", 7), rename_retry("busy", u32::MAX));
-    assert!(rename_retry("Account not found", 0).is_none());
+    for error in ["Account not found", categories::NEEDS_CONSENT, provider::oauth::EXPIRED] {
+        assert!(rename_retry(error, 0).is_none());
+    }
 }
 
 fn wake_rename(pending: &mut std::collections::VecDeque<(String, std::time::Instant, u32)>, account: String) {
@@ -233,7 +247,10 @@ fn wake_rename(pending: &mut std::collections::VecDeque<(String, std::time::Inst
 #[test]
 fn rename_trigger_wakes_backoff_without_duplicates() {
     let mut pending = std::collections::VecDeque::from([("a".into(), std::time::Instant::now() + std::time::Duration::from_secs(30), 7)]);
-    wake_rename(&mut pending, "a".into());
+    let connected = json!({"account":"a"});
+    assert_eq!(reconnect_target("sync", &connected), None);
+    assert_eq!(reconnect_target("account", &Value::Null), None);
+    wake_rename(&mut pending, reconnect_target("account", &connected).unwrap().into());
     assert_eq!(pending.len(), 1);
     assert!(pending[0].1 <= std::time::Instant::now());
     assert_eq!(pending[0].2, 0);
@@ -300,6 +317,35 @@ fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::
     tx
 }
 
+fn reconnect_target<'a>(op: &str, result: &'a Value) -> Option<&'a str> {
+    if op == "account" { result["account"].as_str() } else { None }
+}
+
+// Account-scoped because removal can switch the visible mailbox mid-request.
+fn finish_category_op(w: &mut Workspace, ui: &Desktop, account: &str, op: &str, failed: bool) -> bool {
+    if !op.starts_with("categories-") {
+        return !ui.get_cat_manage_open();
+    }
+    if let Some(i) = w.category_ops.iter().position(|a| a == account) {
+        w.category_ops.swap_remove(i);
+    }
+    if w.current().id != account {
+        return false;
+    }
+    if ui.get_cat_manage_open() {
+        ui.set_busy(w.category_ops.contains(&w.current().id));
+    }
+    if failed {
+        // Graph may have restored a different ID or removed the master.
+        let _ = w.refresh(ui);
+    }
+    true
+}
+
+fn category_dialog_ready(ui: &Desktop) -> bool {
+    ui.get_cat_manage_open() && !ui.get_busy()
+}
+
 fn workers(
     renames: mpsc::Sender<String>,
     store: Arc<store::Store>,
@@ -314,7 +360,7 @@ fn workers(
         let store = store.clone();
         let weak = weak.clone();
         std::thread::spawn(move || loop {
-            let work = { rx.lock().unwrap().recv() };
+            let work = { rx.lock().unwrap_or_else(|e| e.into_inner()).recv() };
             let Ok(work) = work else { break };
             let op = store::val(&work.request, "/op");
             let checked_message = store::val(&work.request, "/body/message");
@@ -322,7 +368,8 @@ fn workers(
             let result = jobs::execute(&store, &work.account, work.request);
             let resume = (op == "sync" || op.starts_with("categories-"))
                 && store.category_rename_migration(&work.account).ok().flatten().is_some();
-            let resume_account = work.account.clone();
+            let reconnect = result.as_ref().ok().and_then(|v| reconnect_target(&op, v));
+            let resume_account = reconnect.map(str::to_owned).or_else(|| resume.then(|| work.account.clone()));
             // The job is done with the picked files.
             drop(work._files);
             // Which calendars failed a calendar refresh (none when it worked).
@@ -389,6 +436,10 @@ fn workers(
                         let confirmed = result.as_ref().ok().filter(|v| !v["error"].is_string());
                         w.finish_category_toggle(&account, op == "event-categories", toggle, confirmed, &ui);
                     }
+                    // Settle modal ownership before discarding stale view/form results.
+                    if !finish_category_op(w, &ui, &account, &op, result.is_err()) {
+                        return;
+                    }
                     // Removing a mailbox other than the one shown is still this view's action.
                     let other_account = matches!(op.as_str(), "remove-account" | "signature" | "auto-replies" | "auto-replies-read");
                     if (w.current().id != account && !other_account)
@@ -397,7 +448,9 @@ fn workers(
                     {
                         return;
                     }
-                    ui.set_busy(false);
+                    if !ui.get_cat_manage_open() {
+                        ui.set_busy(false);
+                    }
                     if op == "autoconfig" {
                         w.autoconfig_done(result, &ui);
                         return;
@@ -431,11 +484,7 @@ fn workers(
                             if v["continuing"] == true {
                                 w.close_category_dialog(&ui);
                             }
-                            let is_cat_op = matches!(
-                                op.as_str(),
-                                "categories-create" | "categories-recolor" | "categories-rename" | "categories-delete" | "categories-sync"
-                            );
-                            if !is_cat_op {
+                            if !op.starts_with("categories-") {
                                 w.close_form(&ui);
                             }
                             let result = w.refresh(&ui);
@@ -482,7 +531,7 @@ fn workers(
                     }
                 })
             });
-            if resume {
+            if let Some(resume_account) = resume_account {
                 let _ = renames.send(resume_account);
             }
         });
@@ -855,6 +904,7 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move |n| {
             if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
                 ui.set_sync_minutes(n);
                 let _ = theme_tx.send(format!("sync:{n}"));
             }
@@ -865,6 +915,7 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
                 ui.set_conversations(on);
                 with_state(|w| {
                     if let Err(e) = w.show_conversations(on, &ui) {
@@ -879,6 +930,7 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move |s| {
             if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
                 apply_theme(&ui, &s);
                 let _ = theme_tx.send(s.to_string());
             }
@@ -891,7 +943,9 @@ fn start() -> Result<()> {
             }
         })
     });
-    ui.on_open_link(|url| {
+    let link_ui = ui.as_weak();
+    ui.on_open_link(move |url| {
+        if !link_ui.upgrade().is_some_and(|ui| workspace_available(&ui)) { return; }
         let url = url.to_string();
         let lower = url.to_ascii_lowercase();
         if ["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
@@ -906,7 +960,7 @@ fn start() -> Result<()> {
         let send = send.clone();
         move |action, i| {
             let Some(ui) = weak.upgrade() else { return };
-            if !ui.get_form().is_empty() {
+            if !workspace_available(&ui) {
                 return;
             }
             let i = i.max(0) as usize;
@@ -935,6 +989,9 @@ fn start() -> Result<()> {
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         with_state(|w| {
                             // Save the file the dialog was opened for, not whatever is shown now.
+                            if !workspace_available(&ui) {
+                                return;
+                            }
                             if w.view_version != view || w.selected_id() != id {
                                 ui.set_status("The message changed before the file was saved. Try again.".into());
                                 return;
@@ -951,7 +1008,7 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_form().is_empty() {
+            if ui.get_form().is_empty() || ui.get_cat_manage_open() {
                 return;
             }
             with_state(|w| {
@@ -980,7 +1037,7 @@ fn start() -> Result<()> {
         move |action, i| {
             if let Some(ui) = weak.upgrade() {
                 with_state(|w| {
-                    if ui.get_form().is_empty() {
+                    if workspace_available(&ui) {
                         let result = w.account_setting(&action, i.max(0) as usize, &ui);
                         dispatch(&send, w, &ui, result);
                     }
@@ -1002,7 +1059,7 @@ fn start() -> Result<()> {
         move |s| {
             if let Some(ui) = weak.upgrade() {
                 with_state(|w| {
-                    if ui.get_form().is_empty() {
+                    if workspace_available(&ui) {
                         let result = w.command(&s, &ui);
                         dispatch(&send, w, &ui, result);
                     }
@@ -1016,7 +1073,7 @@ fn start() -> Result<()> {
         move |s| {
             if let Some(ui) = weak.upgrade() {
                 with_state(|w| {
-                    if !ui.get_busy() || s == "Cancel" {
+                    if !ui.get_cat_manage_open() && (!ui.get_busy() || s == "Cancel") {
                         let result = w.submit(&s, &ui);
                         dispatch(&send, w, &ui, result);
                     }
@@ -1030,7 +1087,7 @@ fn start() -> Result<()> {
                 let weak = ui.as_weak();
                 move |i| {
                     if let Some(ui) = weak.upgrade() {
-                        if ui.get_form().is_empty() {
+                        if workspace_available(&ui) {
                             with_state(|w| {
                                 if let Err(e) = w.$method(i as usize, &ui) {
                                     ui.set_status(e.to_string().into());
@@ -1052,7 +1109,7 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move |id, i| {
             if let Some(ui) = weak.upgrade() {
-                if ui.get_form().is_empty() {
+                if workspace_available(&ui) {
                     with_state(|w| {
                         if let Err(e) = w.pick_bar(&id, i.max(0) as usize, &ui) {
                             ui.set_status(e.to_string().into());
@@ -1067,7 +1124,7 @@ fn start() -> Result<()> {
         let send = send.clone();
         move |id| {
             if let Some(ui) = weak.upgrade() {
-                if ui.get_form().is_empty() {
+                if workspace_available(&ui) {
                     with_state(|w| {
                         let result = w.toggle_calendar(&id, &ui);
                         dispatch(&send, w, &ui, result);
@@ -1081,7 +1138,7 @@ fn start() -> Result<()> {
         let send = send.clone();
         move |name, add| {
             if let Some(ui) = weak.upgrade() {
-                if ui.get_form().is_empty() && !ui.get_cat_manage_open() {
+                if workspace_available(&ui) {
                     with_state(|w| {
                         let result = w.toggle_category(&name, add, &ui);
                         dispatch(&send, w, &ui, result);
@@ -1094,7 +1151,7 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move |new_only| {
             if let Some(ui) = weak.upgrade() {
-                if ui.get_form().is_empty() {
+                if workspace_available(&ui) {
                     with_state(|w| w.open_category_dialog(new_only, &ui));
                 }
             }
@@ -1103,7 +1160,7 @@ fn start() -> Result<()> {
     ui.on_close_category_dialog({
         let weak = ui.as_weak();
         move || {
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = weak.upgrade().filter(category_dialog_ready) {
                 with_state(|w| w.close_category_dialog(&ui));
             }
         }
@@ -1111,7 +1168,7 @@ fn start() -> Result<()> {
     ui.on_pick_category_color({
         let weak = ui.as_weak();
         move |code| {
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = weak.upgrade().filter(category_dialog_ready) {
                 with_state(|w| w.pick_category_color(&code, &ui));
             }
         }
@@ -1119,7 +1176,7 @@ fn start() -> Result<()> {
     ui.on_start_edit_category({
         let weak = ui.as_weak();
         move |id| {
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = weak.upgrade().filter(category_dialog_ready) {
                 with_state(|w| w.start_edit_category(&id, &ui));
             }
         }
@@ -1127,7 +1184,7 @@ fn start() -> Result<()> {
     ui.on_cancel_edit_category({
         let weak = ui.as_weak();
         move || {
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = weak.upgrade().filter(category_dialog_ready) {
                 with_state(|w| w.cancel_edit_category(&ui));
             }
         }
@@ -1136,7 +1193,7 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         let send = send.clone();
         move || {
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = weak.upgrade().filter(category_dialog_ready) {
                 with_state(|w| {
                     let result = w.save_category(&ui);
                     dispatch(&send, w, &ui, result);
@@ -1147,7 +1204,7 @@ fn start() -> Result<()> {
     ui.on_start_delete_category({
         let weak = ui.as_weak();
         move |id| {
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = weak.upgrade().filter(category_dialog_ready) {
                 with_state(|w| w.start_delete_category(&id, &ui));
             }
         }
@@ -1155,7 +1212,7 @@ fn start() -> Result<()> {
     ui.on_cancel_delete_category({
         let weak = ui.as_weak();
         move || {
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = weak.upgrade().filter(category_dialog_ready) {
                 with_state(|w| w.cancel_delete_category(&ui));
             }
         }
@@ -1164,7 +1221,7 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         let send = send.clone();
         move |id| {
-            if let Some(ui) = weak.upgrade() {
+            if let Some(ui) = weak.upgrade().filter(category_dialog_ready) {
                 with_state(|w| {
                     let result = w.delete_category(&id, &ui);
                     dispatch(&send, w, &ui, result);
@@ -1176,13 +1233,14 @@ fn start() -> Result<()> {
     ui.on_search_now({
         let weak = ui.as_weak();
         move |_| {
+            if !weak.upgrade().is_some_and(|ui| workspace_available(&ui)) { return; }
             let weak = weak.clone();
             search_timer.start(
                 TimerMode::SingleShot,
                 Duration::from_millis(160),
                 move || {
                     if let Some(ui) = weak.upgrade() {
-                        if ui.get_form().is_empty() {
+                        if workspace_available(&ui) {
                             with_state(|w| {
                                 if let Err(e) = w.search(&ui) {
                                     ui.set_status(e.to_string().into());

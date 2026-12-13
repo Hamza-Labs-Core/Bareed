@@ -172,7 +172,7 @@ export component Desktop inherits Window {
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
     shortcuts := FocusScope { key-pressed(e) => {
-        if (e.modifiers.control && (e.text == "f" || e.text == "F")) { search-input.focus(); return accept; }
+        if (e.modifiers.control && (e.text == "f" || e.text == "F") && root.form == "" && !root.cat-manage-open) { search-input.focus(); return accept; }
         if (e.modifiers.control && (e.text == "n" || e.text == "N") && root.form == "" && !root.cat-manage-open) { root.cat-menu-open = false; root.cmd("Compose"); return accept; }
         if (e.text == Key.Escape && root.cat-menu-open) { root.cat-menu-open = false; return accept; }
         if (e.text == Key.Escape && root.cat-manage-open && !root.busy) { root.close-category-dialog(); return accept; }
@@ -188,7 +188,7 @@ export component Desktop inherits Window {
                 Label { text: root.sync-state; color: Colors.muted; width: 95px; font-size: 11px; }
                 if root.available!="": Action { text:"Update"; primary:true; trigger=>{ root.cmd("Settings"); } }
                 Rectangle { }
-                search-input := LineEdit { preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
+                search-input := LineEdit { enabled: root.form == "" && !root.cat-manage-open; preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
                     placeholder-text: "Search " + root.heading.to-lowercase(); accessible-label: "Search current view";
                     edited(s) => { root.search-now(s); } }
                 Rectangle { }

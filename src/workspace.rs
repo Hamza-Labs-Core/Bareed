@@ -274,6 +274,10 @@ pub(crate) fn revert_category_toggle_list(
     }
 }
 
+fn missing_category(master: &[Category], id: &str) -> bool {
+    !id.is_empty() && !master.iter().any(|c| c.id == id)
+}
+
 pub struct Workspace {
     pub reader: crate::reader::Reader,
     pub view_version: u64,
@@ -309,6 +313,7 @@ pub struct Workspace {
     /// Message saves and sends dispatched and not yet finished, including
     /// ones whose form was cancelled.
     pub writes_pending: usize,
+    pub category_ops: Vec<String>,
     /// Drafts written by a save or send, with the revision stored. A copy of
     /// one shown from before that write is stale: Edit waits for a fresh one.
     written_drafts: std::collections::HashMap<String, u64>,
@@ -378,6 +383,7 @@ impl Workspace {
             compose_bytes: 0,
             attaching: 0,
             writes_pending: 0,
+            category_ops: Vec::new(),
             written_drafts: Default::default(),
             invitation_checks: Default::default(),
             conversations: true,
@@ -580,11 +586,15 @@ impl Workspace {
     }
     /// Installs a fresh account list. Returns true when the shown mailbox changed,
     /// in which case the caller must discard its result and re-read.
-    fn set_accounts(&mut self, accounts: Vec<Account>, ui: &Desktop) -> bool {
+    fn set_accounts(&mut self, accounts: Vec<Account>, local: Vec<Category>, ui: &Desktop) -> bool {
         let aid = self.current().id.clone();
         let had = self.connected();
+        self.local.categories = local;
         self.accounts = accounts;
         self.account = self.accounts.iter().position(|a| a.id == aid).unwrap_or(0);
+        if self.current().id != aid && ui.get_cat_manage_open() {
+            self.close_category_dialog(ui);
+        }
         self.show_auto_replies(ui);
         self.sync_category_ui(ui);
         ui.set_account_names(model(
@@ -612,9 +622,10 @@ impl Workspace {
         account: &str,
         month: Month,
         accounts: Vec<Account>,
+        local: Vec<Category>,
         ui: &Desktop,
     ) -> Result<()> {
-        if self.set_accounts(accounts, ui) {
+        if self.set_accounts(accounts, local, ui) {
             self.clear_calendar(ui);
             return self.refresh(ui);
         }
@@ -771,9 +782,10 @@ impl Workspace {
         &mut self,
         mut entries: Vec<Entry>,
         accounts: Vec<Account>,
+        local: Vec<Category>,
         ui: &Desktop,
     ) -> Result<()> {
-        if self.set_accounts(accounts, ui) {
+        if self.set_accounts(accounts, local, ui) {
             return self.navigate(&self.section.clone(), ui);
         }
         // A page holds PAGE rows, not counting messages listed under their
@@ -2055,6 +2067,12 @@ impl Workspace {
         if ui.get_cat_manage_open() {
             ui.set_cat_manage_account(self.current().email.clone().into());
             ui.set_cat_manage_list(model(category_options(&[], master)));
+            if missing_category(master, &ui.get_cat_edit_id()) {
+                self.cancel_edit_category(ui);
+            }
+            if missing_category(master, &ui.get_cat_delete_id()) {
+                self.cancel_delete_category(ui);
+            }
         }
         let assigned = categories::names_of(&self.selected);
         if ui.get_cat_menu_open() {
@@ -2144,6 +2162,7 @@ impl Workspace {
         self.cancel_edit_category(ui);
         self.cancel_delete_category(ui);
         ui.set_status("".into());
+        ui.set_busy(self.category_ops.contains(&self.current().id));
         ui.set_cat_manage_open(true);
     }
     pub fn close_category_dialog(&mut self, ui: &Desktop) {

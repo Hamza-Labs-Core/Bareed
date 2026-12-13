@@ -2556,7 +2556,10 @@ impl Store {
                                 self.queued(&tx, account, mid, &json!({"type":"uncategorize","value":r}))?;
                             }
                         }
-                        if !had_new_exact && Self::should_queue_mail_category(&provider, &new_name) {
+                        // Providers remove all case variants, including an existing exact target.
+                        if (!had_new_exact || crate::categories::same_name(&old_name, &new_name))
+                            && Self::should_queue_mail_category(&provider, &new_name)
+                        {
                             self.queued(&tx, account, mid, &json!({"type":"categorize","value":new_name}))?;
                         }
                         affected += 1;

@@ -38,9 +38,9 @@ pub enum Query {
     },
 }
 pub enum Data {
-    List(Vec<Entry>, Vec<Account>),
+    List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>),
     Detail(usize, Value),
-    Month(String, crate::calendar::Month, Vec<Account>),
+    Month(String, crate::calendar::Month, Vec<Account>, Vec<crate::categories::Category>),
 }
 pub struct Reader {
     epoch: Arc<AtomicU64>,
@@ -58,7 +58,7 @@ impl Reader {
         let requests = latest.clone();
         std::thread::spawn(move || {
             while rx.recv().is_ok() {
-                let job = requests.lock().unwrap().take();
+                let job = requests.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some((generation, request)) = job {
                     let result = read(&store, request, || {
                         current.load(Ordering::Acquire) != generation
@@ -74,13 +74,13 @@ impl Reader {
                             return;
                         }
                         crate::with_state(|w| match result {
-                            Ok(Data::List(entries, accounts)) => {
-                                if let Err(e) = w.present(entries, accounts, &ui) {
+                            Ok(Data::List(entries, accounts, local)) => {
+                                if let Err(e) = w.present(entries, accounts, local, &ui) {
                                     ui.set_status(e.to_string().into());
                                 }
                             }
-                            Ok(Data::Month(account, month, accounts)) => {
-                                if let Err(e) = w.present_month(&account, month, accounts, &ui) {
+                            Ok(Data::Month(account, month, accounts, local)) => {
+                                if let Err(e) = w.present_month(&account, month, accounts, local, &ui) {
                                     ui.set_status(e.to_string().into());
                                 }
                             }
@@ -103,7 +103,7 @@ impl Reader {
     }
     pub fn request(&self, q: Query) {
         let token = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.latest.lock().unwrap() = Some((token, q));
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some((token, q));
         let _ = self.wake.try_send(());
     }
 }
@@ -117,6 +117,7 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
             account.clone(),
             store.month(&account, anchor, &query, &cancelled)?,
             store.accounts()?,
+            store.categories(crate::calendar::LOCAL)?,
         )),
         Query::Detail {
             account,
@@ -209,7 +210,71 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
                 )?,
                 k => store.items(&account, k, &query, page, &cancelled)?,
             };
-            Ok(Data::List(rows, accounts))
+            Ok(Data::List(rows, accounts, store.categories(crate::calendar::LOCAL)?))
         }
     }
+}
+
+#[test]
+fn resumed_local_rename_refreshes_both_readers_and_modal_state() {
+    use crate::{calendar::LOCAL, workspace::Workspace};
+    use slint::platform::{software_renderer::{MinimalSoftwareWindow, RepaintBufferType}, Platform, WindowAdapter};
+    struct Headless;
+    impl Platform for Headless {
+        fn create_window_adapter(&self) -> std::result::Result<std::rc::Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+    slint::platform::set_platform(Box::new(Headless)).unwrap();
+    let ui = Desktop::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let (wake, requests) = mpsc::sync_channel(1);
+    let reader = Reader { epoch: Default::default(), latest: Default::default(), wake };
+    let mut w = Workspace::new(reader, vec![]).unwrap();
+    let old = store.create_category(LOCAL, "work", "preset0", Some("old")).unwrap();
+    w.set_local_categories(vec![old]);
+    w.open_category_dialog(false, &ui);
+    assert!(!crate::workspace_available(&ui));
+    w.start_edit_category("old", &ui);
+    w.start_delete_category("old", &ui);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let queues = crate::WorkQueues { local: tx.clone(), provider: tx.clone(), toggles: tx };
+    let request = w.save_category(&ui);
+    crate::dispatch(&queues, &mut w, &ui, request);
+    let work = rx.try_recv().unwrap();
+    assert_eq!(work.request["op"], "categories-rename");
+    assert!(ui.get_busy());
+    w.view_version += 1;
+    w.form_version += 1;
+    assert!(!crate::finish_category_op(&mut w, &ui, LOCAL, "event-categories", false));
+    assert!(!crate::category_dialog_ready(&ui));
+    assert!(crate::finish_category_op(&mut w, &ui, LOCAL, "categories-rename", true));
+    assert!(crate::category_dialog_ready(&ui));
+    assert!(requests.try_recv().is_ok(), "failed rename must request a refresh");
+
+    store.save_category_rename_migration(LOCAL, &crate::tests::case_checkpoint()).unwrap();
+    crate::jobs::execute(&store, LOCAL, serde_json::json!({"op":"continue-rename"})).unwrap();
+    let month = Query::Month { account: LOCAL.into(), anchor: chrono::Local::now().date_naive(), query: String::new() };
+    let Data::Month(id, month, accounts, local) = read(&store, month, || false).unwrap() else { panic!() };
+    w.present_month(&id, month, accounts, local, &ui).unwrap();
+    assert_eq!(w.current().categories[0].name, "Work");
+    let list = Query::List {
+        account: LOCAL.into(), kind: "none".into(), page: 0, label: false, conversations: false,
+        folder: String::new(), query: String::new(), expanded: String::new(),
+    };
+    let Data::List(_, _, local) = read(&store, list, || false).unwrap() else { panic!() };
+    assert_eq!(local[0].name, "Work");
+    // A refused restore can remove the master while both confirmations are open.
+    w.start_edit_category(&local[0].id, &ui);
+    w.start_delete_category(&local[0].id, &ui);
+    assert!(!ui.get_cat_edit_id().is_empty() && !ui.get_cat_delete_id().is_empty());
+    w.present(vec![], vec![], vec![], &ui).unwrap();
+    assert!(ui.get_cat_edit_id().is_empty() && ui.get_cat_delete_id().is_empty());
+    w.category_ops.push(LOCAL.into());
+    ui.set_busy(true);
+    w.present(vec![], vec![Account { id: "new".into(), ..Default::default() }], vec![], &ui).unwrap();
+    assert!(!ui.get_busy());
+    assert!(!crate::finish_category_op(&mut w, &ui, LOCAL, "categories-delete", false));
+    assert!(!ui.get_cat_manage_open() && crate::workspace_available(&ui));
 }

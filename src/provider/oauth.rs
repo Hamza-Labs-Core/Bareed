@@ -22,7 +22,7 @@ pub const SIGN_IN_SCOPES: &str = "offline_access openid profile User.Read Mail.R
 Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite MailboxSettings.ReadWrite";
 /// How long Bareed waits for the person to finish signing in.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(180);
-const EXPIRED: &str = "Microsoft sign-in expired. Reconnect this account.";
+pub(crate) const EXPIRED: &str = "Microsoft sign-in expired. Reconnect this account.";
 
 const URL64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 

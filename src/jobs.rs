@@ -389,7 +389,7 @@ fn rename_write(s: &Store, account: &str, request: Value) -> Result<Value> {
 }
 
 fn refused(response: &Value) -> bool {
-    response["status"].as_u64().is_some_and(|code| (400..500).contains(&code) && !matches!(code, 408 | 429))
+    response["status"].as_u64().is_some_and(|code| (400..500).contains(&code) && !matches!(code, 401 | 403 | 408 | 429))
         && response["error"] != crate::categories::NEEDS_CONSENT
 }
 
@@ -485,7 +485,7 @@ fn rename_on_graph(s: &Store, account: &str, m: &mut crate::store::CategoryRenam
         m.remote_attempted = true;
         s.save_category_rename_migration(account, m)?;
         let response = rename_write(s, account, json!({"op":"category-create","name":m.new_name,"color":m.color}))?;
-        let restore = refused(&response) || response["error"] == crate::categories::NEEDS_CONSENT;
+        let restore = refused(&response);
         match checked(response) {
             Ok(answer) => {
                 m.new_id = Some(required(&answer, "/category/id")?);
@@ -916,6 +916,9 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             };
             if !migration.master_updated {
                 let config = if account == crate::calendar::LOCAL { None } else { Some(s.config(account)?) };
+                if config.as_ref().is_some_and(|c| c["categoryConsentMissing"] == true) {
+                    return Ok(Value::Null);
+                }
                 let (_, affected) = resume_category_rename(s, account, config.as_ref())?;
                 return Ok(json!({"done":s.category_rename_migration(account)?.is_none(),"affected":affected}));
             }
@@ -1585,4 +1588,13 @@ mod notify_tests {
         assert!(!worth_notifying(&mail("inbox", false, "2026-12-12T09:00:00Z"), &synced, now), "old mail from a first sync");
         assert!(!worth_notifying(&mail("inbox", false, "not a date"), &synced, now));
     }
+}
+
+#[test]
+fn only_definitive_category_refusals_can_abandon_restore() {
+    for status in [401, 403, 408, 429, 500] {
+        assert!(!refused(&json!({"status":status,"error":"try later"})));
+    }
+    assert!(!refused(&json!({"status":400,"error":crate::categories::NEEDS_CONSENT})));
+    assert!(refused(&json!({"status":409,"error":"conflict"})));
 }
