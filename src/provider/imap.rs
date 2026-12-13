@@ -167,6 +167,52 @@ fn code(text: &str, name: &str) -> Option<String> {
     Some(text[start..end].trim().to_owned())
 }
 
+/// A tagged NO or BAD answer.
+#[derive(Debug)]
+pub struct No {
+    /// BAD: the server couldn't take the command at all.
+    pub bad: bool,
+    /// The response code's name, upper case, such as "TRYCREATE"; empty
+    /// without one.
+    pub code: String,
+    pub text: String,
+}
+impl std::fmt::Display for No {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+impl std::error::Error for No {}
+impl No {
+    fn parse(status: &str, detail: &str) -> Self {
+        let text = detail.trim().to_owned();
+        let code = text
+            .strip_prefix('[')
+            .and_then(|t| t.split([']', ' ']).next())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        No { bad: status.eq_ignore_ascii_case("BAD"), code, text }
+    }
+    /// Whether retrying can't help (RFC 5530): BAD, or NO naming a mailbox
+    /// that doesn't exist, missing permission, or an operation the server
+    /// can't do. [INUSE], [LIMIT], [OVERQUOTA], [UNAVAILABLE], [SERVERBUG]
+    /// and a plain NO can pass.
+    pub fn is_final(&self) -> bool {
+        self.bad || matches!(self.code.as_str(), "NONEXISTENT" | "NOPERM" | "CANNOT")
+    }
+    fn is_transient(&self) -> bool {
+        matches!(self.code.as_str(), "INUSE" | "LIMIT" | "OVERQUOTA" | "UNAVAILABLE" | "SERVERBUG" | "EXPUNGEISSUED" | "")
+            && !self.bad
+    }
+}
+/// The tagged NO or BAD behind error `e`, if that's what it is.
+pub fn no_of<'a>(e: &'a (dyn std::error::Error + 'static)) -> Option<&'a No> {
+    e.downcast_ref::<No>()
+}
+fn has_code(e: &(dyn std::error::Error + 'static), code: &str) -> bool {
+    no_of(e).is_some_and(|n| !n.bad && n.code == code)
+}
+
 /// IMAP's modified UTF-7 for mailbox names (RFC 3501 5.1.3).
 pub fn utf7_decode(name: &str) -> String {
     use base64::Engine;
@@ -428,7 +474,7 @@ impl Imap {
                         text: detail.to_owned(),
                     });
                 }
-                return Err(Box::new(super::Rejected(detail.trim().to_owned())));
+                return Err(Box::new(No::parse(status, detail)));
             }
         }
     }
@@ -498,7 +544,11 @@ impl Imap {
         })
     }
     pub fn search_all(&mut self) -> Result<Vec<u32>> {
-        let r = self.command(&[Arg::Raw("UID SEARCH ALL")])?;
+        self.search(&[Arg::Raw("UID SEARCH ALL")])
+    }
+    /// The UIDs a UID SEARCH command finds in the selected mailbox.
+    pub fn search(&mut self, command: &[Arg]) -> Result<Vec<u32>> {
+        let r = self.command(command)?;
         // RFC 3501 sends "* SEARCH" even for an empty mailbox. Without it, or
         // with a UID that doesn't parse, the answer is incomplete, and sync
         // would otherwise take it as "everything was deleted".
@@ -605,10 +655,14 @@ impl Imap {
         self.command(&[Arg::Raw(&format!("UID COPY {uid}")), Arg::Str(encoded.as_bytes())])?;
         Ok(())
     }
+    /// Creates a mailbox; one that exists already (RFC 5530 [ALREADYEXISTS])
+    /// is no failure.
     pub fn create(&mut self, name: &str) -> Result<()> {
         let encoded = utf7_encode(name);
-        self.command(&[Arg::Raw("CREATE"), Arg::Str(encoded.as_bytes())])?;
-        Ok(())
+        match self.command(&[Arg::Raw("CREATE"), Arg::Str(encoded.as_bytes())]) {
+            Err(e) if has_code(e.as_ref(), "ALREADYEXISTS") => Ok(()),
+            other => other.map(drop),
+        }
     }
     pub fn logout(mut self) {
         let _ = self.command(&[Arg::Raw("LOGOUT")]);
@@ -820,6 +874,55 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
     Ok(())
 }
 const NO_MOVE: &str = "This server lacks MOVE or UIDPLUS. Move the message in webmail.";
+const SOURCE_GONE: &str = "The source UID changed or disappeared. Check the server copy.";
+/// Creates the destination of a move. A server that won't create it refuses
+/// the move for good, unless it names a passing reason (busy, over quota).
+fn create_for_move(c: &mut Imap, name: &str) -> Result<()> {
+    c.create(name).map_err(|e| match no_of(e.as_ref()) {
+        Some(n) if !n.is_transient() || n.is_final() => Box::new(super::Refused(n.text.clone())) as Box<dyn std::error::Error>,
+        _ => e,
+    })
+}
+/// Where the server has a message now, for the change queue: by its UID in
+/// the folder Bareed last confirmed (`remote`), else by its Message-ID in
+/// any folder. Answers `remote` and `folder`, or `gone` when neither finds it.
+pub fn locate(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Result<Value> {
+    let r: Value = serde_json::from_str(remote).map_err(|_| "Invalid remote message key.")?;
+    if let (Some(folder), Some(validity), Some(uid)) = (r[0].as_str(), r[1].as_u64(), r[2].as_u64().and_then(|n| u32::try_from(n).ok())) {
+        match c.select(folder, true) {
+            Ok(meta) if meta.validity == validity => {
+                if !c.fetch(&[uid], "(UID)")?.is_empty() {
+                    return Ok(json!({"remote":remote,"folder":folder}));
+                }
+            }
+            Ok(_) => {}
+            Err(e) if has_code(e.as_ref(), "NONEXISTENT") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let id = val(message, "/internetMessageId");
+    if id.trim().is_empty() {
+        return Ok(json!({"gone":true}));
+    }
+    let proton = config["provider"] == "proton";
+    for (flags, delim, name) in c.list()? {
+        let skip = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Noselect") || f.eq_ignore_ascii_case("\\All"))
+            || (proton && !delim.is_empty() && name.to_lowercase().starts_with(&format!("labels{}", delim.to_lowercase())));
+        if skip {
+            continue;
+        }
+        let validity = match c.select(&name, true) {
+            Ok(meta) => meta.validity,
+            Err(e) if has_code(e.as_ref(), "NONEXISTENT") => continue,
+            Err(e) => return Err(e),
+        };
+        let found = c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(id.trim().as_bytes())])?;
+        if let Some(&uid) = found.first() {
+            return Ok(json!({"remote":remote_key(&name, validity, uid as u64),"folder":name}));
+        }
+    }
+    Ok(json!({"gone":true}))
+}
 /// Replays one queued local change on the server; returns the message's
 /// remote key afterwards (a move gives it a new one).
 pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Result<String> {
@@ -849,15 +952,20 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
             }
             if !listed.iter().any(|(_, _, name)| *name == value) {
                 if !c.has("MOVE") || !c.has("UIDPLUS") {
-                    return Err(Box::new(super::Rejected(NO_MOVE.into())));
+                    return Err(Box::new(super::Refused(NO_MOVE.into())));
                 }
-                c.create(&value)?;
+                create_for_move(c, &value)?;
             }
         }
     }
-    let meta = c.select(&folder, false)?;
+    // The message must still be where Bareed last saw it; if it isn't, the
+    // queue finds out where it is now instead.
+    let meta = match c.select(&folder, false) {
+        Err(e) if has_code(e.as_ref(), "NONEXISTENT") => return Err(Box::new(super::Gone(SOURCE_GONE.into()))),
+        other => other?,
+    };
     if meta.validity != validity || c.fetch(&[uid], "(UID)")?.is_empty() {
-        return Err("The source UID changed or disappeared. Check the server copy.".into());
+        return Err(Box::new(super::Gone(SOURCE_GONE.into())));
     }
     if label {
         // Copy into the virtual label mailbox while keeping the physical source.
@@ -866,9 +974,20 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
     }
     if kind == "move" {
         if !c.has("MOVE") || !c.has("UIDPLUS") {
-            return Err(Box::new(super::Rejected(NO_MOVE.into())));
+            return Err(Box::new(super::Refused(NO_MOVE.into())));
         }
-        let Some((v, new)) = c.move_to(uid, &value)? else {
+        let moved = match c.move_to(uid, &value) {
+            // The destination doesn't exist: create it, then try once more.
+            Err(e) if has_code(e.as_ref(), "TRYCREATE") => {
+                create_for_move(c, &value)?;
+                c.move_to(uid, &value).map_err(|e| match no_of(e.as_ref()) {
+                    Some(n) if n.code == "TRYCREATE" => Box::new(super::Refused(n.text.clone())),
+                    _ => e,
+                })?
+            }
+            other => other?,
+        };
+        let Some((v, new)) = moved else {
             return Err("Move was submitted without a destination UID. Check the destination folder.".into());
         };
         return Ok(remote_key(&value, v, new));

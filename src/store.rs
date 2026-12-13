@@ -764,7 +764,7 @@ impl Store {
         tx.delete(&k)?;
         for family in [
             "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "cursor", "dirty", "junk-filtered", "junk-senders", "label", "list",
-            "members", "msgid", "organizer-version", "pending", "record", "refby", "reindex", "reminded", "remote", "search",
+            "members", "msgid", "organizer-version", "pending", "recheck", "record", "refby", "reindex", "reminded", "remote", "search",
             "sequence", "signature", "thread", "topic",
         ] {
             for row in self.rows(key(&[family, account])) {
@@ -2061,9 +2061,8 @@ impl Store {
         self.db.put(key(&["settings", "theme"]), v.as_bytes())?;
         Ok(())
     }
-    /// Queues one change for the server; `from` is where a move took the
-    /// message from, kept so a move the server refuses can be undone.
-    fn queued(&self, tx: &Tx, account: &str, id: &str, action: &Value, from: &Value) -> Result<()> {
+    /// Queues one change for the server.
+    fn queued(&self, tx: &Tx, account: &str, id: &str, action: &Value) -> Result<()> {
         let seq_key = key(&["sequence", account]);
         let prev = tx
             .get_for_update(&seq_key, true)?
@@ -2083,7 +2082,7 @@ impl Store {
         tx.put(dirty, (count + 1).to_be_bytes())?;
         tx.put(
             key(&["pending", account, &format!("{seq:016x}")]),
-            self.pack(&json!({"message":id,"action":action,"sequence":seq,"from":from})),
+            self.pack(&json!({"message":id,"action":action,"sequence":seq})),
         )?;
         Ok(())
     }
@@ -2111,10 +2110,9 @@ impl Store {
             _ => return Err("Unknown mail action".into()),
         };
         if msg[field] != value {
-            let from = if field == "folder" { msg["folder"].clone() } else { Value::Null };
             msg[field] = value;
             if account != "sample" {
-                self.queued(tx, account, id, action, &from)?;
+                self.queued(tx, account, id, action)?;
             }
         }
         Ok(())
@@ -2394,10 +2392,16 @@ impl Store {
             return Ok(());
         };
         let msg = self.unpack(&row)?;
-        if msg["folder"] != folder
-            || msg["remote"] != remote
-            || tx.get(key(&["dirty", account, &id]))?.is_some()
-        {
+        if msg["remote"] != remote {
+            return Ok(());
+        }
+        // Changes of it still wait for the server, which skip it on sync; the
+        // queue settles it once they are through, deletion included.
+        if tx.get(key(&["dirty", account, &id]))?.is_some() {
+            tx.put(key(&["recheck", account, &id]), self.pack(&json!({"remote":remote})))?;
+            return self.commit(tx);
+        }
+        if msg["folder"] != folder {
             return Ok(());
         }
         self.unlist(&tx, account, &id, &msg)?;
@@ -2439,41 +2443,146 @@ impl Store {
         tx.delete(k)?;
         self.commit(tx)
     }
-    /// Drops queued change `k` the server refused for good. A refused move is
-    /// undone, unless a later change moved the message again: the message
-    /// goes back to the folder it came from, where the server still has it.
-    /// Returns that folder when the message moved back.
-    pub fn reject(&self, account: &str, id: &str, k: &[u8]) -> Result<Option<String>> {
+    /// The queued changes of message `id`, oldest first, locked.
+    fn queued_for(&self, tx: &Tx, account: &str, id: &str) -> Result<Vec<(Box<[u8]>, Value)>> {
+        let mut out = vec![];
+        for k in self.tx_keys(tx, key(&["pending", account]))? {
+            let Some(bytes) = tx.get(&k)? else { continue };
+            let job = self.unpack(&bytes)?;
+            if job["message"] == id && tx.get_for_update(&k, true)?.is_some() {
+                out.push((k, job));
+            }
+        }
+        Ok(out)
+    }
+    fn set_dirty(&self, tx: &Tx, account: &str, id: &str, count: usize) -> Result<()> {
+        let dirty = key(&["dirty", account, id]);
+        if count == 0 {
+            tx.delete(dirty)?;
+        } else {
+            tx.put(dirty, (count as u64).to_be_bytes())?;
+        }
+        Ok(())
+    }
+    /// Whether queued change `k` still waits for the server.
+    pub fn is_queued(&self, k: &[u8]) -> Result<bool> {
+        Ok(self.db.get(k)?.is_some())
+    }
+    /// Takes queued change `k` of message `id` out of the queue: the server
+    /// refused it for good, or found the message gone. With `later_moves`,
+    /// every later queued move of the message goes too (each assumed the
+    /// message was where the one before put it), and the message is marked
+    /// to be filed where the server has it ([`Self::settle`]); its other
+    /// changes (read, flag, category) stay queued. Returns whether `k` was
+    /// still queued.
+    pub fn unqueue(&self, account: &str, id: &str, k: &[u8], later_moves: bool) -> Result<bool> {
         self.retrying(|| {
             let tx = self.tx();
-            let Some(job) = tx.get_for_update(k, true)? else {
-                return Ok(None);
-            };
-            let job = self.unpack(&job)?;
-            let mk = Self::record_key(account, "Mail", id);
-            let old = tx.get_for_update(&mk, true)?.map(|b| self.unpack(&b)).transpose()?;
-            let dirty = key(&["dirty", account, id]);
-            if let Some(bytes) = tx.get_for_update(&dirty, true)? {
-                let count = u64::from_be_bytes(bytes.try_into().map_err(|_| "Invalid queue count")?);
-                if count <= 1 {
-                    tx.delete(&dirty)?;
+            if tx.get_for_update(k, true)?.is_none() {
+                return Ok(false);
+            }
+            let mut left = 0;
+            for (qk, job) in self.queued_for(&tx, account, id)? {
+                if *qk == *k || (later_moves && *qk > *k && job["action"]["type"] == "move") {
+                    tx.delete(qk)?;
                 } else {
-                    tx.put(&dirty, (count - 1).to_be_bytes())?;
+                    left += 1;
                 }
             }
-            tx.delete(k)?;
-            let from = val(&job, "/from");
-            let mut restored = None;
-            if let Some(old) = old {
-                if job["action"]["type"] == "move" && !from.is_empty() && old["folder"] == job["action"]["value"] {
-                    let mut msg = old.clone();
-                    msg["folder"] = json!(from);
-                    self.write_mail(&tx, account, id, Some(&old), &msg)?;
-                    restored = Some(from);
-                }
+            self.set_dirty(&tx, account, id, left)?;
+            if later_moves {
+                tx.put(key(&["recheck", account, id]), self.pack(&json!({})))?;
             }
             self.commit(tx)?;
-            Ok(restored)
+            Ok(true)
+        })
+    }
+    /// Messages marked to be filed where the server has them: after a change
+    /// was refused or found the message gone, or a deletion arrived while
+    /// changes of it waited for the server.
+    pub fn rechecks(&self, account: &str) -> Result<Vec<String>> {
+        let mut out = vec![];
+        for row in self.rows(key(&["recheck", account])) {
+            let (k, _) = row?;
+            if let Some(id) = split_key(&k).last() {
+                out.push(String::from_utf8(id.to_vec())?);
+            }
+        }
+        Ok(out)
+    }
+    /// Deletes a message and everything kept for it, queued changes included.
+    fn forget(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<()> {
+        self.unlist(tx, account, id, msg)?;
+        for k in self.refby_keys(account, id, msg) {
+            tx.delete(k)?;
+        }
+        for (k, _) in self.queued_for(tx, account, id)? {
+            tx.delete(k)?;
+        }
+        let rk = key(&["remote", account, &val(msg, "/remote")]);
+        if tx.get_for_update(&rk, true)?.as_deref() == Some(id.as_bytes()) {
+            tx.delete(rk)?;
+        }
+        tx.delete(Self::record_key(account, "Mail", id))?;
+        tx.delete(key(&["brief", account, id]))?;
+        tx.delete(key(&["dirty", account, id]))?;
+        tx.delete(key(&["recheck", account, id]))?;
+        Ok(())
+    }
+    /// Files marked message `id` where the server has it. `place` is the
+    /// queue's answer: `remote` and `folder`, or `gone` (it is deleted
+    /// here too). A copy Bareed already keeps under that remote key makes
+    /// this one redundant. While a move of it is queued, nothing changes:
+    /// returns false, and the mark stays for later.
+    pub fn settle(&self, account: &str, id: &str, place: &Value) -> Result<bool> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let marker = key(&["recheck", account, id]);
+            let mk = Self::record_key(account, "Mail", id);
+            let Some(bytes) = tx.get_for_update(&mk, true)? else {
+                tx.delete(marker)?;
+                self.commit(tx)?;
+                return Ok(true);
+            };
+            let old = self.unpack(&bytes)?;
+            let queued = self.queued_for(&tx, account, id)?;
+            if queued.iter().any(|(_, job)| job["action"]["type"] == "move") {
+                return Ok(false);
+            }
+            let remote = val(place, "/remote");
+            let folder = val(place, "/folder");
+            if place["gone"] == true || remote.is_empty() || folder.is_empty() {
+                self.forget(&tx, account, id, &old)?;
+                self.commit(tx)?;
+                return Ok(true);
+            }
+            let rk = key(&["remote", account, &remote]);
+            match tx.get_for_update(&rk, true)? {
+                Some(other) if other != id.as_bytes() => {
+                    self.forget(&tx, account, id, &old)?;
+                    self.commit(tx)?;
+                    return Ok(true);
+                }
+                Some(_) => {}
+                None => {
+                    let previous = key(&["remote", account, &val(&old, "/remote")]);
+                    if tx.get_for_update(&previous, true)?.as_deref() == Some(id.as_bytes()) {
+                        tx.delete(previous)?;
+                    }
+                    tx.put(rk, id.as_bytes())?;
+                }
+            }
+            let mut msg = old.clone();
+            msg["remote"] = json!(remote);
+            msg["folder"] = json!(folder);
+            if msg != old {
+                self.write_mail(&tx, account, id, Some(&old), &msg)?;
+            }
+            // Only changes still queued keep it apart from the server's copy.
+            self.set_dirty(&tx, account, id, queued.len())?;
+            tx.delete(marker)?;
+            self.commit(tx)?;
+            Ok(true)
         })
     }
     /// Stores a message as the provider has it, unless it has local changes
@@ -2589,12 +2698,13 @@ impl Store {
         };
         let msg = self.unpack(&row)?;
         let remote = val(&msg, "/remote");
-        if remote.is_empty()
-            || seen.contains(&remote)
-            || msg["folder"] != folder
-            || tx.get(key(&["dirty", account, id]))?.is_some()
-        {
+        if remote.is_empty() || seen.contains(&remote) || msg["folder"] != folder {
             return Ok(());
+        }
+        // As in remove_remote: settled by the queue once its changes are through.
+        if tx.get(key(&["dirty", account, id]))?.is_some() {
+            tx.put(key(&["recheck", account, id]), self.pack(&json!({"remote":remote})))?;
+            return self.commit(tx);
         }
         self.unlist(&tx, account, id, &msg)?;
         for k in self.refby_keys(account, id, &msg) {

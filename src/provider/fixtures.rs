@@ -137,8 +137,31 @@ pub struct ImapState {
     pub namespace: Option<(String, String)>,
     /// CREATE answers NO.
     pub refuse_create: bool,
+    /// The tagged answer to CREATE instead of OK, such as `NO [ALREADYEXISTS] ...`.
+    pub create_reply: Option<String>,
+    /// Tagged answers to successive UID MOVE commands instead of OK, such
+    /// as `NO [INUSE] Mailbox busy`; each is used once.
+    pub move_replies: std::collections::VecDeque<String>,
+    /// Every UID MOVE received, as its destination.
+    pub moves: Vec<String>,
+    /// A MOVE that goes through takes the invoice to its destination.
+    pub relocate: bool,
+    /// The invoice is in this folder (UID 12) instead of INBOX (UID 7).
+    pub elsewhere: Option<String>,
+    /// The invoice was deleted.
+    pub deleted: bool,
 }
-pub const INVOICE: &[u8] = b"From: Bills <bills@example.test>\r\nSubject: Invoice-07.pdf\r\n\r\nAmount due";
+impl ImapState {
+    /// Where the invoice is and its UID there.
+    fn invoice(&self) -> Option<(&str, u32)> {
+        match (&self.elsewhere, self.deleted) {
+            (_, true) => None,
+            (Some(f), _) => Some((f.as_str(), 12)),
+            (None, _) => Some(("INBOX", 7)),
+        }
+    }
+}
+pub const INVOICE: &[u8] = b"From: Bills <bills@example.test>\r\nSubject: Invoice-07.pdf\r\nMessage-ID: <invoice-07@example.test>\r\n\r\nAmount due";
 /// One INBOX message (UID 7, UIDVALIDITY 42) and an empty Archive.
 pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
     serve(tls, false, move |mut c| {
@@ -181,37 +204,59 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     c.say(&format!("{tag} NO [CANNOT] Mailbox can't be created"));
                     continue;
                 }
+                ("CREATE", _) if s.create_reply.is_some() => {
+                    c.say(&format!("{tag} {}", s.create_reply.clone().unwrap()));
+                    continue;
+                }
                 ("CREATE", _) => s.created.push(rest.trim().trim_matches('"').to_owned()),
                 ("SELECT" | "EXAMINE", _) => {
                     selected = rest.trim_matches('"').to_owned();
-                    let (n, v) = if selected == "INBOX" { (1, 42) } else { (0, 99) };
+                    let n = usize::from(s.invoice().is_some_and(|i| i.0 == selected));
+                    let v = if selected == "INBOX" { 42 } else { 99 };
                     c.say(&format!("* {n} EXISTS"));
                     c.say(&format!("* OK [UIDVALIDITY {v}] valid"));
                     c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged)] limited");
                 }
-                ("UID", "SEARCH") => c.say(if selected == "INBOX" { "* SEARCH 7" } else { "* SEARCH" }),
-                ("UID", "FETCH") if selected == "INBOX" => {
+                ("UID", "SEARCH") => {
+                    let all = rest.to_uppercase().contains("SEARCH ALL");
+                    match s.invoice() {
+                        Some((f, uid)) if f == selected && (all || rest.contains("<invoice-07@example.test>")) => c.say(&format!("* SEARCH {uid}")),
+                        _ => c.say("* SEARCH"),
+                    }
+                }
+                ("UID", "FETCH") if s.invoice().is_some_and(|i| i.0 == selected) => {
+                    let uid = s.invoice().unwrap().1;
                     let flags = if s.seen { r"\Seen" } else { "" };
                     if rest.to_uppercase().contains("BODY.PEEK[]") {
                         c.say(&format!(
-                            "* 1 FETCH (UID 7 FLAGS ({flags}) INTERNALDATE \"10-Dec-2026 08:00:00 +0000\" BODY[] {{{}}}",
+                            "* 1 FETCH (UID {uid} FLAGS ({flags}) INTERNALDATE \"10-Dec-2026 08:00:00 +0000\" BODY[] {{{}}}",
                             INVOICE.len()
                         ));
                         c.send(INVOICE);
                         c.say(")");
                     } else {
-                        c.say(&format!("* 1 FETCH (UID 7 FLAGS ({flags}))"));
+                        c.say(&format!("* 1 FETCH (UID {uid} FLAGS ({flags}))"));
                     }
                 }
                 ("UID", "STORE") => {
                     if !s.forget_flags {
                         s.seen = rest.contains("+FLAGS");
                         let flags = if s.seen { r"\Seen" } else { "" };
-                        c.say(&format!("* 1 FETCH (UID 7 FLAGS ({flags}))"));
+                        let uid = s.invoice().map_or(7, |i| i.1);
+                        c.say(&format!("* 1 FETCH (UID {uid} FLAGS ({flags}))"));
                     }
                 }
                 ("UID", "MOVE") => {
-                    s.moved_to = Some(rest.rsplit(' ').next().unwrap_or("").trim_matches('"').to_owned());
+                    let target = rest.rsplit(' ').next().unwrap_or("").trim_matches('"').to_owned();
+                    s.moves.push(target.clone());
+                    if let Some(reply) = s.move_replies.pop_front() {
+                        c.say(&format!("{tag} {reply}"));
+                        continue;
+                    }
+                    if s.relocate {
+                        s.elsewhere = Some(target.clone()).filter(|t| t != "INBOX");
+                    }
+                    s.moved_to = Some(target);
                     c.say("* OK [COPYUID 99 7 12] moved");
                     c.say("* 1 EXPUNGE");
                 }

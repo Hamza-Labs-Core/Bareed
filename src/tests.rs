@@ -919,6 +919,151 @@ fn outlook_mail_actions_replay_on_sync_and_failures_stay_queued() {
     assert!(s.pending(&id).unwrap().is_empty());
 }
 
+/// A loopback Graph mailbox with an Inbox and an Archive. `inbox` and
+/// `archive` list what each folder's first delta round returns; `later`
+/// gives each later round's items by folder ID. `message` answers GET,
+/// PATCH and POST .../move for one message ID: (status, body).
+fn graph_mailbox(
+    inbox: Vec<Value>,
+    later: impl Fn(&str) -> Vec<Value> + Send + Sync + 'static,
+    message: impl Fn(&str, &str, &str, &Value) -> (u16, Value) + Send + Sync + 'static,
+) -> (String, Log) {
+    graph_fixture(move |method, path, query, body, base| {
+        let folder = |id: &str, name: &str| json!({"id":id,"displayName":name,"childFolderCount":0});
+        match (method, path) {
+            ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id"})),
+            ("GET", "/v1.0/me/mailFolders/archive") => (200, json!({"id":"archive-id"})),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => graph_error(404, "ErrorFolderNotFound"),
+            ("GET", "/v1.0/me/mailFolders") => (200, json!({"value":[folder("inbox-id", "Inbox"), folder("archive-id", "Archive")]})),
+            ("GET", p) if p.ends_with("/messages/delta") => {
+                let fid = p.split('/').nth(4).unwrap();
+                let value = if fid == "inbox-id" { inbox.clone() } else { vec![] };
+                (200, json!({"value":value,"@odata.deltaLink":format!("{base}/v1.0/cursor/{fid}")}))
+            }
+            ("GET", p) if p.starts_with("/v1.0/cursor/") => {
+                (200, json!({"value":later(p.rsplit('/').next().unwrap()),"@odata.deltaLink":format!("{base}{p}")}))
+            }
+            (m, p) if p.starts_with("/v1.0/me/messages/") => message(m, p.split('/').nth(4).unwrap(), query, body),
+            _ => graph_error(404, "ErrorItemNotFound"),
+        }
+    })
+}
+fn graph_mail(id: &str) -> Value {
+    json!({"id":id,"subject":format!("Message {id}"),"isRead":false,"flag":{"flagStatus":"notFlagged"},
+        "categories":[],"receivedDateTime":"2026-12-10T09:00:00Z","from":{"emailAddress":{"address":"a@example.test"}},
+        "body":{"contentType":"text","content":"Hello"}})
+}
+
+#[test]
+fn outlook_a_message_deleted_while_its_move_waited_is_deleted_here_not_restored() {
+    use std::sync::{atomic::{AtomicBool, Ordering::SeqCst}, Arc};
+    let (deleted, busy) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (d1, d2, b2) = (deleted.clone(), deleted.clone(), busy.clone());
+    let (url, log) = graph_mailbox(
+        vec![graph_mail("m1"), graph_mail("m2")],
+        move |fid| if fid == "inbox-id" && d1.load(SeqCst) { vec![json!({"id":"m1","@removed":{"reason":"deleted"}})] } else { vec![] },
+        move |method, id, _, _| match (method, id) {
+            (_, "m1") if b2.load(SeqCst) => graph_error(503, "ServiceUnavailable"),
+            (_, "m1") if d2.load(SeqCst) => graph_error(404, "ErrorItemNotFound"),
+            ("GET", _) => (200, json!({"id":id,"parentFolderId":"inbox-id"})),
+            // Microsoft won't take m2 where it was asked to go.
+            ("POST", "m2") => graph_error(400, "ErrorInvalidRequest"),
+            _ => (200, json!({"id":id})),
+        },
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    jobs::execute(&s, &id, json!({"op":"sync"})).unwrap();
+    let (m1, m2) = (s.remote_id(&id, "m1").unwrap().unwrap(), s.remote_id(&id, "m2").unwrap().unwrap());
+    s.mail_action(&id, &m1, json!({"type":"move","value":"archive-id"})).unwrap();
+    s.mail_action(&id, &m2, json!({"type":"move","value":"archive-id"})).unwrap();
+    s.mail_action(&id, &m2, json!({"type":"flag"})).unwrap();
+    // Microsoft is busy for m1; meanwhile another client deletes it, and
+    // the sync that hears of it can't apply that yet.
+    busy.store(true, SeqCst);
+    deleted.store(true, SeqCst);
+    let e = jobs::execute(&s, &id, json!({"op":"sync"})).unwrap_err().to_string();
+    assert!(e.starts_with("The server refused to move a message to Archive: Microsoft Graph returned HTTP 400. ErrorInvalidRequest. It's in Inbox."), "{e}");
+    assert!(e.contains("HTTP 503"), "{e}");
+    // m2 stays in the inbox where Microsoft has it, flagged as asked.
+    let r2 = s.record(&id, "Mail", &m2).unwrap();
+    assert_eq!((val(&r2, "/folder"), r2["flagged"].clone()), ("inbox-id".to_owned(), json!(true)));
+    assert!(writes(&log).contains(&("PATCH".to_owned(), "/v1.0/me/messages/m2".to_owned(), json!({"flag":{"flagStatus":"flagged"}}))));
+    assert_eq!(val(&s.record(&id, "Mail", &m1).unwrap(), "/folder"), "archive-id", "still waiting");
+    assert_eq!(s.rechecks(&id).unwrap(), [m1.clone()]);
+
+    busy.store(false, SeqCst);
+    let e = jobs::execute(&s, &id, json!({"op":"sync"})).unwrap_err().to_string();
+    assert_eq!(e, "A message you moved to Archive was deleted on the server first.");
+    // Gone here too: not put back in the inbox as a copy nothing will ever remove.
+    assert!(s.record(&id, "Mail", &m1).is_err());
+    assert_eq!(s.remote_id(&id, "m1").unwrap(), None);
+    assert!(s.pending(&id).unwrap().is_empty());
+    assert!(s.rechecks(&id).unwrap().is_empty());
+    let shown = |folder: &str| s.mail(&id, folder, "", 0, false, false, &|| false).unwrap().len();
+    assert_eq!((shown("inbox-id"), shown("archive-id")), (1, 0));
+    jobs::execute(&s, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!((shown("inbox-id"), shown("archive-id")), (1, 0));
+}
+
+#[test]
+fn outlook_a_removal_heard_while_changes_wait_is_settled_once_they_are_through() {
+    use std::sync::{atomic::{AtomicBool, Ordering::SeqCst}, Arc};
+    let (changed, failing) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (c1, c2, f2) = (changed.clone(), changed.clone(), failing.clone());
+    let (url, _log) = graph_mailbox(
+        vec![graph_mail("m1"), graph_mail("m2")],
+        move |fid| match (fid, c1.load(SeqCst)) {
+            // Another client moves m1 to Archive and deletes m2.
+            ("inbox-id", true) => vec![json!({"id":"m1","@removed":{"reason":"changed"}}), json!({"id":"m2","@removed":{"reason":"deleted"}})],
+            ("archive-id", true) => {
+                let mut m = graph_mail("m1");
+                m["isRead"] = json!(true);
+                vec![m]
+            }
+            _ => vec![],
+        },
+        move |method, id, _, _| match (method, id) {
+            ("PATCH", _) if f2.load(SeqCst) => graph_error(500, "ErrorInternalServerError"),
+            // Microsoft still takes a change of m2 for a moment after deleting it.
+            ("PATCH", _) => (200, json!({"id":id})),
+            ("GET", "m1") if c2.load(SeqCst) => (200, json!({"id":"m1","parentFolderId":"archive-id"})),
+            ("GET", "m2") if c2.load(SeqCst) => graph_error(404, "ErrorItemNotFound"),
+            ("GET", _) => (200, json!({"id":id,"parentFolderId":"inbox-id"})),
+            _ => graph_error(400, "BadRequest"),
+        },
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &url);
+    jobs::execute(&s, &id, json!({"op":"sync"})).unwrap();
+    let (m1, m2) = (s.remote_id(&id, "m1").unwrap().unwrap(), s.remote_id(&id, "m2").unwrap().unwrap());
+    s.mail_action(&id, &m1, json!({"type":"mark read"})).unwrap();
+    s.mail_action(&id, &m2, json!({"type":"flag"})).unwrap();
+    failing.store(true, SeqCst);
+    changed.store(true, SeqCst);
+    let e = jobs::execute(&s, &id, json!({"op":"sync"})).unwrap_err().to_string();
+    assert!(e.contains("HTTP 500"), "{e}");
+    // Both removals came while their changes waited: noted, not lost.
+    let mut marked = s.rechecks(&id).unwrap();
+    marked.sort();
+    let mut both = vec![m1.clone(), m2.clone()];
+    both.sort();
+    assert_eq!(marked, both);
+    assert_eq!(val(&s.record(&id, "Mail", &m1).unwrap(), "/folder"), "inbox-id");
+
+    failing.store(false, SeqCst);
+    jobs::execute(&s, &id, json!({"op":"sync"})).unwrap();
+    let r1 = s.record(&id, "Mail", &m1).unwrap();
+    assert_eq!((val(&r1, "/folder"), r1["isRead"].clone()), ("archive-id".to_owned(), json!(true)));
+    assert!(s.record(&id, "Mail", &m2).is_err(), "the deletion applies once the change is through");
+    assert!(s.pending(&id).unwrap().is_empty());
+    assert!(s.rechecks(&id).unwrap().is_empty());
+    let shown = |folder: &str| s.mail(&id, folder, "", 0, false, false, &|| false).unwrap().len();
+    assert_eq!((shown("inbox-id"), shown("archive-id")), (0, 1));
+}
+
 #[test]
 fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() {
     use crate::calendar::{event_in, month_in, time_label};
@@ -3115,7 +3260,7 @@ fn any_move_to_a_junk_folder_the_server_lacks_creates_it_in_the_personal_namespa
 }
 
 #[test]
-fn a_move_the_server_refuses_is_undone_and_blocks_no_later_change() {
+fn a_move_the_server_refuses_is_filed_where_the_server_has_it_and_blocks_no_later_change() {
     let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState { refuse_create: true, ..Default::default() }));
     let (_tmp, store, id, invoice) = fixture_account(&server);
     assert_eq!(store.junk_folder(&id).unwrap().as_deref(), Some("Junk"));
@@ -3123,14 +3268,117 @@ fn a_move_the_server_refuses_is_undone_and_blocks_no_later_change() {
     store.mail_action(&id, &invoice, json!({"type":"mark read"})).unwrap();
     assert_eq!(val(&store.record(&id, "Mail", &invoice).unwrap(), "/folder"), "Junk");
     let e = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap_err().to_string();
-    assert_eq!(e, "The server refused to move a message to Junk: [CANNOT] Mailbox can't be created. It's back in INBOX.");
-    // Back where the server has it, out of the queue; the next change went through.
+    assert_eq!(e, "The server refused to move a message to Junk: [CANNOT] Mailbox can't be created. It's in INBOX.");
+    // Where the server has it, out of the queue; the next change went through.
     let msg = store.record(&id, "Mail", &invoice).unwrap();
     assert_eq!((val(&msg, "/folder"), msg["isRead"].clone()), ("INBOX".to_owned(), json!(true)));
     assert!(store.pending(&id).unwrap().is_empty());
+    assert!(store.rechecks(&id).unwrap().is_empty());
     assert!(server.lock().unwrap().seen);
     assert_eq!(server.lock().unwrap().moved_to, None);
     assert_eq!(store.mail(&id, "INBOX", "", 0, false, false, &|| false).unwrap().len(), 1);
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+}
+
+/// The fixture account's invoice, as Bareed has it: (folder, read, remote).
+fn invoice_state(store: &Store, id: &str, invoice: &str) -> (String, Value, String) {
+    let m = store.record(id, "Mail", invoice).unwrap();
+    (val(&m, "/folder"), m["isRead"].clone(), val(&m, "/remote"))
+}
+
+#[test]
+fn passing_imap_refusals_keep_a_move_queued_until_it_goes_through() {
+    let replies = ["NO [INUSE] Mailbox in use", "NO [LIMIT] Too many", "NO [OVERQUOTA] Quota exceeded", "NO [UNAVAILABLE] Try later", "NO [SERVERBUG] Oops", "NO Server busy"];
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState {
+        move_replies: replies.iter().map(|r| r.to_string()).collect(),
+        relocate: true,
+        ..Default::default()
+    }));
+    let (_tmp, store, id, invoice) = fixture_account(&server);
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"Archive"})).unwrap();
+    for reply in replies {
+        let e = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap_err().to_string();
+        assert_eq!(e, reply.split_once(' ').unwrap().1);
+        // Still queued and still shown where the user put it.
+        assert_eq!(store.pending(&id).unwrap().len(), 1, "{reply}");
+        assert_eq!(invoice_state(&store, &id, &invoice).0, "Archive");
+    }
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!(server.lock().unwrap().moves.len(), replies.len() + 1);
+    assert_eq!(invoice_state(&store, &id, &invoice), ("Archive".into(), json!(false), r#"["Archive",99,12]"#.into()));
+    assert!(store.pending(&id).unwrap().is_empty());
+    assert!(store.rechecks(&id).unwrap().is_empty());
+    assert_eq!(store.mail(&id, "Archive", "", 0, false, false, &|| false).unwrap().len(), 1);
+    assert!(store.mail(&id, "INBOX", "", 0, false, false, &|| false).unwrap().is_empty());
+}
+
+#[test]
+fn final_imap_refusals_file_the_message_where_the_server_has_it() {
+    for reply in ["NO [NONEXISTENT] No such mailbox", "NO [NOPERM] Not allowed", "BAD Invalid arguments"] {
+        let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState {
+            move_replies: [reply.to_owned()].into(),
+            ..Default::default()
+        }));
+        let (_tmp, store, id, invoice) = fixture_account(&server);
+        store.mail_action(&id, &invoice, json!({"type":"move","value":"Archive"})).unwrap();
+        store.mail_action(&id, &invoice, json!({"type":"mark read"})).unwrap();
+        let e = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap_err().to_string();
+        let said = reply.split_once(' ').unwrap().1;
+        assert_eq!(e, format!("The server refused to move a message to Archive: {said}. It's in INBOX."));
+        assert_eq!(invoice_state(&store, &id, &invoice), ("INBOX".into(), json!(true), crate::provider::imap::remote_key("INBOX", 42, 7)));
+        assert!(server.lock().unwrap().seen, "the read change still went through");
+        assert!(store.pending(&id).unwrap().is_empty());
+        jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+        assert_eq!(server.lock().unwrap().moves, ["Archive"], "never sent again");
+    }
+}
+
+#[test]
+fn refused_chained_moves_end_where_the_server_has_the_message() {
+    // Offline, Inbox to Archive, then Archive to Junk; the server refuses
+    // the first, so the second (built on it) is never sent.
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState {
+        move_replies: ["NO [NOPERM] Not allowed".to_owned()].into(),
+        listed: vec![r#"(\HasNoChildren \Junk) "/" "Junk""#.into()],
+        ..Default::default()
+    }));
+    let (_tmp, store, id, invoice) = fixture_account(&server);
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"Archive"})).unwrap();
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"Junk"})).unwrap();
+    store.mail_action(&id, &invoice, json!({"type":"mark read"})).unwrap();
+    let e = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap_err().to_string();
+    assert_eq!(e, "The server refused to move a message to Archive: [NOPERM] Not allowed. It's in INBOX.");
+    assert_eq!(server.lock().unwrap().moves, ["Archive"]);
+    assert_eq!(invoice_state(&store, &id, &invoice).0, "INBOX", "not Archive, which Bareed never confirmed");
+    assert!(server.lock().unwrap().seen, "the read change is kept");
+    assert!(store.pending(&id).unwrap().is_empty());
+
+    // Moved by another client while Bareed's moves waited: the queue finds
+    // it by its Message-ID and files it there.
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState::default()));
+    let (_tmp, store, id, invoice) = fixture_account(&server);
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"Junk"})).unwrap();
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"INBOX"})).unwrap();
+    server.lock().unwrap().elsewhere = Some("Archive".into());
+    let e = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap_err().to_string();
+    assert_eq!(e, "A message you moved to Junk was moved on the server first. It's in Archive.");
+    assert!(server.lock().unwrap().moves.is_empty());
+    assert_eq!(invoice_state(&store, &id, &invoice), ("Archive".into(), json!(false), r#"["Archive",99,12]"#.into()));
+    assert!(store.pending(&id).unwrap().is_empty());
+    assert_eq!(store.mail(&id, "Archive", "", 0, false, false, &|| false).unwrap().len(), 1, "one copy");
+}
+
+#[test]
+fn a_move_of_a_message_deleted_on_the_imap_server_deletes_it_here() {
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState::default()));
+    let (_tmp, store, id, invoice) = fixture_account(&server);
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"Archive"})).unwrap();
+    server.lock().unwrap().deleted = true;
+    let e = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap_err().to_string();
+    assert_eq!(e, "A message you moved to Archive was deleted on the server first.");
+    assert!(store.record(&id, "Mail", &invoice).is_err());
+    assert!(store.pending(&id).unwrap().is_empty());
+    assert!(store.mail(&id, "Archive", "", 0, false, false, &|| false).unwrap().is_empty());
     jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
 }
 

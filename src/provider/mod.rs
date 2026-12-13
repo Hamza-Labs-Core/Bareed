@@ -28,21 +28,71 @@ impl std::fmt::Display for Uncertain {
 }
 impl std::error::Error for Uncertain {}
 
-/// The server refused a request outright (an IMAP NO or BAD), rather than
-/// failing to answer: trying the same change again won't help.
+/// The server refused a change for good (an IMAP BAD, or a NO whose
+/// response code says retrying can't help), rather than failing to answer.
 #[derive(Debug)]
-pub struct Rejected(pub String);
-impl std::fmt::Display for Rejected {
+pub struct Refused(pub String);
+impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
-impl std::error::Error for Rejected {}
-/// Whether a failed change was refused for good: an IMAP NO or BAD, or a
-/// Graph answer that the request itself is wrong (bad request, forbidden,
-/// not found, gone). Connection trouble, throttling and server errors are not.
-pub fn rejected(e: &(dyn std::error::Error + 'static)) -> bool {
-    e.downcast_ref::<Rejected>().is_some() || matches!(graph::status_of(e), Some(400 | 403 | 404 | 410))
+impl std::error::Error for Refused {}
+/// The message a change was meant for is no longer where Bareed last saw it
+/// on the server: deleted, or moved by someone else.
+#[derive(Debug)]
+pub struct Gone(pub String);
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Gone {}
+
+/// What a failed change means for the change queue.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Outcome {
+    /// Try again later: connection trouble, a busy or full server,
+    /// throttling, a server error, or a refusal without a final reason.
+    Retry,
+    /// The server will never take this change.
+    Refused,
+    /// The message isn't where the change expected it on the server.
+    Gone,
+}
+/// Classifies a failed change. IMAP answers are classified where they arise
+/// (see `imap::No::is_final`); Graph's by status: 400 and 403 are final unless
+/// Microsoft names throttling, 404 and 410 mean the message is gone, and
+/// 429 and 5xx are worth retrying.
+pub fn outcome(e: &(dyn std::error::Error + 'static)) -> Outcome {
+    if e.downcast_ref::<Refused>().is_some() {
+        return Outcome::Refused;
+    }
+    if e.downcast_ref::<Gone>().is_some() {
+        return Outcome::Gone;
+    }
+    if let Some(no) = imap::no_of(e) {
+        return if no.is_final() { Outcome::Refused } else { Outcome::Retry };
+    }
+    if let Some(status) = e.downcast_ref::<graph::Status>() {
+        return match status.0 {
+            403 if status.1.to_ascii_lowercase().contains("throttl") || status.1.contains("Concurrency") => Outcome::Retry,
+            400 | 403 => Outcome::Refused,
+            404 | 410 => Outcome::Gone,
+            _ => Outcome::Retry,
+        };
+    }
+    Outcome::Retry
+}
+/// The queue's answer for a change that failed.
+fn failure(e: &(dyn std::error::Error + 'static)) -> Value {
+    let mut answer = json!({"error":e.to_string().chars().take(300).collect::<String>()});
+    match outcome(e) {
+        Outcome::Refused => answer["refused"] = json!(true),
+        Outcome::Gone => answer["gone"] = json!(true),
+        Outcome::Retry => {}
+    }
+    answer
 }
 
 /// Newline-delimited JSON to and from the desktop process.
@@ -136,7 +186,11 @@ pub fn main() -> ! {
     std::process::exit(0)
 }
 
-fn queue(io: &mut Io, mut apply: impl FnMut(&str, &Value) -> Result<String>) -> Result<()> {
+/// Runs the change queue. Each job is a change to replay (`remote`,
+/// `action`), answered with the message's remote key afterwards, or a
+/// request to locate a message (`reconcile`), answered with where the server
+/// has it (`remote`, `folder`) or `gone`.
+fn queue(io: &mut Io, mut each: impl FnMut(&Value) -> Result<Value>) -> Result<()> {
     io.emit(&json!({"ready":true}))?;
     loop {
         let job = io.receive()?;
@@ -145,9 +199,9 @@ fn queue(io: &mut Io, mut apply: impl FnMut(&str, &Value) -> Result<String>) -> 
         }
         // Report each failure and keep going, so one bad message cannot
         // reorder or block later changes.
-        match apply(&val(&job, "/remote"), &job["action"]) {
-            Ok(remote) => io.emit(&json!({"remote":remote}))?,
-            Err(e) => io.emit(&json!({"error":e.to_string().chars().take(300).collect::<String>(),"rejected":rejected(e.as_ref())}))?,
+        match each(&job) {
+            Ok(answer) => io.emit(&answer)?,
+            Err(e) => io.emit(&failure(e.as_ref()))?,
         }
     }
     io.emit(&json!({"ok":true}))
@@ -193,7 +247,13 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"ok":true}))
                 }
                 "attachments" => io.emit(&g.attachments(&val(&data, "/remote"))?),
-                "queue" => queue(io, |remote, action| g.apply(remote, action)),
+                "queue" => queue(io, |job| {
+                    let remote = val(job, "/remote");
+                    if job["reconcile"] == true {
+                        return g.locate(&remote);
+                    }
+                    Ok(json!({"remote":g.apply(&remote, &job["action"])?}))
+                }),
                 "folder" => {
                     g.req("POST", "/me/mailFolders", &[], Some(&json!({"displayName":val(&data, "/name")})))?;
                     io.emit(&json!({"folders":g.folders()?}))
@@ -238,7 +298,13 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             }
             let mut c = imap::open(&config)?;
             let result = match op.as_str() {
-                "queue" => queue(io, |remote, action| imap::apply(&config, &mut c, remote, action)),
+                "queue" => queue(io, |job| {
+                    let remote = val(job, "/remote");
+                    if job["reconcile"] == true {
+                        return imap::locate(&config, &mut c, &remote, &job["message"]);
+                    }
+                    Ok(json!({"remote":imap::apply(&config, &mut c, &remote, &job["action"])?}))
+                }),
                 "folder" => {
                     imap::create_folder(&config, &mut c, &val(&data, "/name"))?;
                     let folders = imap::folders(&config, &mut c)?;

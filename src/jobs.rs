@@ -252,12 +252,41 @@ fn for_server(action: &Value, synthetic_junk: Option<&str>) -> Value {
     }
     action
 }
+/// A folder's name for status messages; its ID when the account doesn't list it.
+fn folder_name(config: &Value, id: &str) -> String {
+    config["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| f["id"] == id)
+        .map(|f| val(f, "/name"))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| id.to_owned())
+}
+/// Sends the change queue to the server, oldest first. A change that fails
+/// for a passing reason stays queued, with every later change of the same
+/// message, for the next round. A change the server refuses for good, or
+/// that finds the message gone from where Bareed last saw it, leaves the
+/// queue with every later move of the message, and the message is then
+/// filed where the server has it, never where Bareed guesses it was. So are
+/// messages the server deleted while changes of them waited.
 fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
     let synthetic_junk = crate::junk::synthetic(config);
     let mut after: Option<Vec<u8>> = None;
     let mut failed = HashSet::new();
     let mut first_error = None;
+    // One status line per refused or overtaken move, finished once the
+    // message is located: (message, line).
+    let mut notes: Vec<(String, String, String)> = vec![];
     let mut transport = None;
+    fn open<'a>(s: &'a Store, config: &Value, transport: &mut Option<Transport<'a>>) -> Result<()> {
+        if transport.is_none() {
+            let mut t = Transport::open(s, config, json!({"op":"queue"}))?;
+            checked(t.read()?)?;
+            *transport = Some(t);
+        }
+        Ok(())
+    }
     loop {
         let batch = s.pending_after(account, after.as_deref())?;
         if batch.is_empty() {
@@ -266,45 +295,93 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
         for (key, job) in batch {
             let id = required(&job, "/message")?;
             after = Some(key.clone());
-            if failed.contains(&id) {
+            // Taken out of the queue by an earlier answer in this round.
+            if failed.contains(&id) || !s.is_queued(&key)? {
                 continue;
             }
-            if transport.is_none() {
-                let mut t = Transport::open(s, config, json!({"op":"queue"}))?;
-                checked(t.read()?)?;
-                transport = Some(t);
-            }
+            open(s, config, &mut transport)?;
             let t = transport.as_mut().unwrap();
             let m = s.record(account, "Mail", &id)?;
             let action = for_server(&job["action"], synthetic_junk.as_deref());
             t.write(&json!({"remote":m["remote"],"action":action,"message":m}))?;
             let ack = t.read()?;
-            if let Some(error) = ack["error"].as_str() {
-                if ack["rejected"] == true && job["action"]["type"] == "move" {
-                    // Refused for good: the move is undone and leaves the
-                    // queue, so it blocks no later change of the message.
-                    let target = val(&job, "/action/value");
-                    let error = error.trim_end_matches('.');
-                    let message = match s.reject(account, &id, &key)? {
-                        Some(back) => format!("The server refused to move a message to {target}: {error}. It's back in {back}."),
-                        None => format!("The server refused to move a message to {target}: {error}."),
-                    };
-                    first_error.get_or_insert(message);
-                    continue;
-                }
-                failed.insert(id);
-                first_error.get_or_insert_with(|| error.to_owned());
-            } else {
+            let Some(raw) = ack["error"].as_str() else {
                 s.ack(account, &id, &key, &required(&ack, "/remote")?)?;
+                continue;
+            };
+            let error = raw.trim().trim_end_matches('.');
+            let is_move = job["action"]["type"] == "move";
+            let target = folder_name(config, &val(&job, "/action/value"));
+            if ack["gone"] == true {
+                s.unqueue(account, &id, &key, true)?;
+                if is_move {
+                    notes.push((id, target, String::new()));
+                }
+            } else if ack["refused"] == true && is_move {
+                s.unqueue(account, &id, &key, true)?;
+                let line = format!("The server refused to move a message to {target}: {error}.");
+                notes.push((id, target, line));
+            } else if ack["refused"] == true {
+                s.unqueue(account, &id, &key, false)?;
+                first_error.get_or_insert_with(|| format!("The server refused a change: {error}."));
+            } else {
+                failed.insert(id);
+                first_error.get_or_insert_with(|| raw.to_owned());
             }
         }
     }
+    // File marked messages where the server has them, once no change of
+    // them waits for the server.
+    let mut lines = vec![];
+    for id in s.rechecks(account)? {
+        if failed.contains(&id) {
+            continue;
+        }
+        let Ok(m) = s.record(account, "Mail", &id) else {
+            s.settle(account, &id, &json!({"gone":true}))?;
+            continue;
+        };
+        open(s, config, &mut transport)?;
+        let t = transport.as_mut().unwrap();
+        t.write(&json!({"reconcile":true,"remote":m["remote"],"message":m}))?;
+        let place = t.read()?;
+        let note = notes.iter().position(|n| n.0 == id).map(|i| notes.remove(i));
+        if let Some(error) = place["error"].as_str() {
+            // Located next time; the mark stays.
+            first_error.get_or_insert_with(|| error.to_owned());
+            if let Some((_, _, line)) = note.filter(|n| !n.2.is_empty()) {
+                lines.push(line);
+            }
+            continue;
+        }
+        if !s.settle(account, &id, &place)? {
+            continue;
+        }
+        let Some((_, target, refused)) = note else { continue };
+        let gone = place["gone"] == true;
+        let folder = folder_name(config, &val(&place, "/folder"));
+        if refused.is_empty() {
+            // The message moved or vanished on the server first.
+            if gone {
+                lines.push(format!("A message you moved to {target} was deleted on the server first."));
+            } else if folder != target {
+                lines.push(format!("A message you moved to {target} was moved on the server first. It's in {folder}."));
+            }
+        } else if gone {
+            lines.push(format!("{refused} It's no longer on the server."));
+        } else {
+            lines.push(format!("{refused} It's in {folder}."));
+        }
+    }
+    // Refused moves whose message wasn't located this round.
+    lines.extend(notes.into_iter().map(|n| n.2).filter(|l| !l.is_empty()));
     if let Some(mut t) = transport {
         t.write(&Value::Null)?;
         checked(t.read()?)?;
     }
-    if let Some(e) = first_error {
-        return Err(e.into());
+    lines.extend(first_error);
+    if !lines.is_empty() {
+        return Err(lines.join("\n").into());
     }
     Ok(())
 }

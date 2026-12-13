@@ -292,6 +292,23 @@ impl Graph {
         self.req("PATCH", &path, &[], Some(&patch))?;
         Ok(remote.to_owned())
     }
+    /// Where Microsoft has a message now, for the change queue: its ID and
+    /// folder (`remote`, `folder`), or `gone` once it no longer exists.
+    pub fn locate(&self, remote: &str) -> Result<Value> {
+        let path = format!("/me/messages/{}", quote(remote));
+        match self.req("GET", &path, &[("$select", "id,parentFolderId")], None) {
+            Ok(m) => {
+                let folder = val(&m, "/parentFolderId");
+                if folder.is_empty() {
+                    return Err("Microsoft didn't say which folder the message is in. Try again.".into());
+                }
+                let id = Some(val(&m, "/id")).filter(|i| !i.is_empty()).unwrap_or_else(|| remote.to_owned());
+                Ok(json!({"remote":id,"folder":folder}))
+            }
+            Err(e) if matches!(status_of(e.as_ref()), Some(404 | 410)) => Ok(json!({"gone":true})),
+            Err(e) => Err(e),
+        }
+    }
     /// Reports a message Bareed already moved as junk or not junk, with
     /// Graph's documented v1.0 `POST /me/messages/{id}/reportMessage`,
     /// asking Microsoft not to move it again. The report only helps

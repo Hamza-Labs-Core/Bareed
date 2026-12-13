@@ -895,10 +895,106 @@ fn imap_creates_junk_in_the_personal_namespace_and_reports_a_refusal_as_final() 
     );
     result.unwrap();
     assert!(val(&events[1], "/error").contains("can't be created"), "{}", events[1]);
-    assert_eq!(events[1]["rejected"], true);
+    assert_eq!(events[1]["refused"], true);
     assert!(val(&events[2], "/error").contains("UID changed"));
-    assert_eq!(events[2]["rejected"], false, "a stale UID isn't a refusal by the server");
+    assert_eq!(events[2].get("refused"), None, "a stale UID isn't a refusal by the server");
+    assert_eq!(events[2]["gone"], true, "the queue looks for the message instead");
     assert_eq!(state.lock().unwrap().moved_to, None);
+}
+
+/// Replays `jobs` on a fresh IMAP fixture; returns the answers after
+/// "ready" and the fixture's state.
+fn imap_queue(state: ImapState, jobs: &[Value]) -> (Vec<Value>, Arc<Mutex<ImapState>>) {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(state));
+    let port = imap(cert.server.clone(), state.clone());
+    let mut input = jobs.to_vec();
+    input.push(Value::Null);
+    let (events, result) = run_with(json!({"op":"queue","config":proton(&cert, port, 1)}), &input);
+    result.unwrap();
+    assert_eq!(events.last(), Some(&json!({"ok":true})));
+    (events[1..events.len() - 1].to_vec(), state)
+}
+
+#[test]
+fn imap_refusals_are_final_only_for_bad_and_codes_that_say_so() {
+    let key = imap::remote_key("INBOX", 42, 7);
+    let archive = json!({"remote":key,"action":{"type":"move","value":"Archive"}});
+    for (reply, outcome) in [
+        ("NO [INUSE] Mailbox in use", "retry"),
+        ("NO [LIMIT] Too many moves", "retry"),
+        ("NO [OVERQUOTA] Over quota", "retry"),
+        ("NO [UNAVAILABLE] Try later", "retry"),
+        ("NO [SERVERBUG] Oops", "retry"),
+        ("NO Server busy", "retry"),
+        ("NO [NONEXISTENT] No such mailbox", "refused"),
+        ("NO [NOPERM] Not allowed", "refused"),
+        ("NO [CANNOT] Can't do that", "refused"),
+        ("BAD Invalid arguments", "refused"),
+    ] {
+        let (answers, state) = imap_queue(ImapState { move_replies: [reply.to_owned()].into(), ..Default::default() }, &[archive.clone()]);
+        let got = if answers[0]["refused"] == true { "refused" } else if answers[0]["gone"] == true { "gone" } else { "retry" };
+        assert_eq!(got, outcome, "{reply}: {}", answers[0]);
+        assert!(val(&answers[0], "/error").ends_with(reply.split_once(' ').unwrap().1), "{}", answers[0]);
+        assert_eq!(state.lock().unwrap().moves, ["Archive"]);
+    }
+    // [TRYCREATE]: the destination is created and the move tried once more.
+    let (answers, state) = imap_queue(ImapState { move_replies: ["NO [TRYCREATE] No such mailbox".to_owned()].into(), ..Default::default() }, &[archive.clone()]);
+    assert_eq!(answers, [json!({"remote":r#"["Archive",99,12]"#})]);
+    let after = state.lock().unwrap();
+    assert_eq!((after.created.clone(), after.moves.len()), (vec!["Archive".to_owned()], 2));
+    drop(after);
+    // ...and a server that won't create it refuses the move for good.
+    let (answers, _) = imap_queue(
+        ImapState { move_replies: ["NO [TRYCREATE] No such mailbox".to_owned()].into(), refuse_create: true, ..Default::default() },
+        &[archive.clone()],
+    );
+    assert_eq!(answers[0]["refused"], true, "{}", answers[0]);
+    // A mailbox that exists already is no failure to create one.
+    let junk = json!({"remote":key,"action":{"type":"move","value":"Junk","create":true}});
+    let (answers, state) = imap_queue(ImapState { create_reply: Some("NO [ALREADYEXISTS] Mailbox exists".into()), ..Default::default() }, &[junk]);
+    assert_eq!(answers, [json!({"remote":r#"["Junk",99,12]"#})]);
+    assert_eq!(state.lock().unwrap().moved_to.as_deref(), Some("Junk"));
+}
+
+#[test]
+fn imap_locates_a_message_by_uid_then_message_id_else_reports_it_gone() {
+    let key = imap::remote_key("INBOX", 42, 7);
+    let message = json!({"internetMessageId":"<invoice-07@example.test>"});
+    let locate = json!({"reconcile":true,"remote":key,"message":message});
+    let (answers, _) = imap_queue(ImapState::default(), &[locate.clone()]);
+    assert_eq!(answers, [json!({"remote":key,"folder":"INBOX"})]);
+    // Moved by another client: found by its Message-ID.
+    let (answers, _) = imap_queue(ImapState { elsewhere: Some("Archive".into()), ..Default::default() }, &[locate.clone()]);
+    assert_eq!(answers, [json!({"remote":r#"["Archive",99,12]"#,"folder":"Archive"})]);
+    // Deleted, or without a Message-ID to look for.
+    let (answers, _) = imap_queue(ImapState { deleted: true, ..Default::default() }, &[locate]);
+    assert_eq!(answers, [json!({"gone":true})]);
+    let (answers, _) = imap_queue(
+        ImapState { elsewhere: Some("Archive".into()), ..Default::default() },
+        &[json!({"reconcile":true,"remote":key,"message":{}})],
+    );
+    assert_eq!(answers, [json!({"gone":true})]);
+}
+
+#[test]
+fn graph_failures_are_final_gone_or_worth_retrying_by_status() {
+    use super::{outcome, Outcome};
+    let status = |code: u16, name: &str| -> Box<dyn std::error::Error> { Box::new(graph::Status(code, name.into())) };
+    for (code, name, want) in [
+        (400, "ErrorInvalidIdMalformed", Outcome::Refused),
+        (403, "ErrorAccessDenied", Outcome::Refused),
+        (403, "ApplicationThrottled", Outcome::Retry),
+        (404, "ErrorItemNotFound", Outcome::Gone),
+        (410, "", Outcome::Gone),
+        (429, "TooManyRequests", Outcome::Retry),
+        (500, "", Outcome::Retry),
+        (503, "", Outcome::Retry),
+    ] {
+        assert_eq!(outcome(status(code, name).as_ref()), want, "{code} {name}");
+    }
+    let plain: Box<dyn std::error::Error> = "The mail server closed the connection.".into();
+    assert_eq!(outcome(plain.as_ref()), Outcome::Retry);
 }
 
 #[test]
