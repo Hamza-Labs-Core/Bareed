@@ -208,6 +208,41 @@ fn bulk_error(items: &[Value], e: &(dyn std::error::Error + 'static)) -> Vec<Val
         "sequence": item["sequence"], "error": message, "review": review, "status": graph::status_of(e)
     })).collect()
 }
+/// The per-message change queue for providers without folder batches (Proton).
+pub(crate) fn queue_with(io: &mut Io, mut apply: impl FnMut(&mut Io, &str, &Value) -> Result<Value>) -> Result<()> {
+    io.emit(&json!({"ready":true}))?;
+    loop {
+        let job = io.receive()?;
+        if job.is_null() {
+            break;
+        }
+        if job.get("bulk").is_some() {
+            // Whole-folder jobs pause for review instead of guessing.
+            let items = bulk_items(&job)?;
+            let e: Box<dyn std::error::Error> = "Review: folder actions are not available for this account yet".into();
+            io.emit(&json!({"results": bulk_error(&items, e.as_ref())}))?;
+            continue;
+        }
+        if let Some(items) = job["batch"].as_array() {
+            let list: Vec<Value> = items
+                .iter()
+                .map(|j| match apply(io, &val(j, "/remote"), &j["action"]) {
+                    Ok(reply) => reply,
+                    Err(e) => provider_error(e.as_ref()),
+                })
+                .collect();
+            io.emit(&json!({"results": list}))?;
+            continue;
+        }
+        // Report each failure and keep going, so one bad message cannot
+        // reorder or block later changes.
+        match apply(io, &val(&job, "/remote"), &job["action"]) {
+            Ok(reply) => io.emit(&reply)?,
+            Err(e) => io.emit(&provider_error(e.as_ref()))?,
+        }
+    }
+    io.emit(&json!({"ok":true}))
+}
 fn queue(io: &mut Io, config: &Value, c: &mut imap::Imap) -> Result<()> {
     io.emit(&json!({"ready":true}))?;
     loop {

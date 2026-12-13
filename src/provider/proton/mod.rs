@@ -416,7 +416,7 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
             api.purge(&required(data, "/folder")?, data["remote"].as_str())?;
             io.emit(&json!({"ok":true}))
         }
-        "queue" => super::queue(io, |_, remote, action| api.apply(remote, action)),
+        "queue" => super::queue_with(io, |_, remote, action| api.apply(remote, action)),
         "attachments" | "body" => {
             io.emit(&api.fetch(&users, &required(data, "/remote")?, op == "attachments")?)
         }
