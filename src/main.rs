@@ -587,7 +587,7 @@ fn workers(
                                     "sync" | "refresh-organizer" => "Sync complete.".into(),
                                     "account" => "Account connected.".into(),
                                     "remove-account" => {
-                                        let note = security::handoff::notice();
+                                        let note = security::handoff::notice(v["kept"] == true);
                                         format!("Account removed from this computer. {note}").trim_end().to_owned()
                                     }
                                     "run" => format!("{} messages matched.", v["matched"]),
@@ -1047,8 +1047,8 @@ fn start() -> Result<()> {
                             Err(mpsc::RecvTimeoutError::Timeout) => {
                                 if last_print_sweep.elapsed() >= print_sweep_interval {
                                     last_print_sweep = std::time::Instant::now();
-                                    print::sweep_root(&settings_store.root, print::PRINT_LIFETIME);
-                                    let note = security::handoff::notice();
+                                    let kept = print::sweep_root(&settings_store.root, print::PRINT_LIFETIME);
+                                    let note = security::handoff::notice(kept);
                                     if !note.is_empty() {
                                         let _ = settings_ui.upgrade_in_event_loop(move |ui| ui.set_status(note.into()));
                                     }
@@ -1108,7 +1108,7 @@ fn start() -> Result<()> {
                         w.conversations = conversations;
                         w.focused_enabled = focused;
                         apply_theme(&ui, &theme);
-                        ui.set_status(security::handoff::notice().into());
+                        ui.set_status(security::handoff::notice(store.kept_at_startup).into());
                         let _ = w.refresh(&ui);
                         STATE.with(|s| *s.borrow_mut() = Some(w));
                         DB.with(|s| *s.borrow_mut() = Some(store));
@@ -1821,6 +1821,11 @@ fn startup_message(error: &(dyn std::error::Error + 'static)) -> &'static str {
             "Bareed E_UPDATE: Bareed Setup is updating the app. Try again when it finishes."
         }
         "Missing mailbox encryption key" => "Bareed E_KEY: Missing mailbox encryption key.",
+        "Invalid mailbox key" | "Cannot verify mailbox key" | "Cannot open search key" => {
+            "Bareed E_KEY: Cannot unlock the mailbox key."
+        }
+        #[cfg(unix)]
+        _ if error.is::<keyring::Error>() => "Bareed E_KEY: Cannot access the system keyring.",
         "Foreign storage owner" | "Unverified storage owner or file" => {
             "Bareed E_OWNER: Foreign storage owner."
         }
@@ -1840,7 +1845,7 @@ fn startup_message(error: &(dyn std::error::Error + 'static)) -> &'static str {
         | "Invalid storage root"
         | "Invalid storage path" => "Bareed E_PATH: Unsafe storage path.",
         _ if error.is::<rocksdb::Error>() => "Bareed E_DATABASE: Cannot open the mailbox database.",
-        _ if error.is::<std::io::Error>() => "Bareed E_IO: Cannot access local storage.",
+        _ if error.is::<std::io::Error>() || error.is::<tempfile::PersistError>() => "Bareed E_IO: Cannot access local storage.",
         _ => "Bareed E_START: Unable to start the application.",
     }
 }
@@ -1858,6 +1863,9 @@ fn startup_classes_are_specific_and_path_free() {
             "E_UPDATE",
         ),
         ("Missing mailbox encryption key", "E_KEY"),
+        ("Invalid mailbox key", "E_KEY"),
+        ("Cannot verify mailbox key", "E_KEY"),
+        ("Cannot open search key", "E_KEY"),
         ("Foreign storage owner", "E_OWNER"),
         ("Private permissions unavailable", "E_PRIVATE"),
         ("Choose a dedicated empty profile directory", "E_DIRECTORY"),

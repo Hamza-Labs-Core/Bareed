@@ -155,7 +155,9 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf) {
     if installed {
         let cache = cache.clone();
         std::thread::spawn(move || {
-            if crate::security::directory(&cache).is_err() {
+            if !matches!(crate::security::plain(&cache, true), Ok(true))
+                || crate::security::directory(&cache).is_err()
+            {
                 return;
             }
             if let Ok(files) = fs::read_dir(cache) {

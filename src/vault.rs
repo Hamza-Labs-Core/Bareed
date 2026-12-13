@@ -54,6 +54,9 @@ fn dpapi(bytes: &[u8], protect: bool, context: bool) -> Result<Zeroizing<Vec<u8>
                 &mut output,
             )
         };
+        if ok == 0 && !protect {
+            return Err("Invalid mailbox key".into());
+        }
         if ok == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -91,7 +94,7 @@ fn lock(root: &Path) -> Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    crate::security::nofollow(&mut options);
+    crate::security::nofollow(&mut options, &path)?;
     let lock = options
         .create(true)
         .truncate(false)
@@ -154,7 +157,8 @@ pub fn open(root: &Path) -> Result<Fernet> {
         Ok(key) => (key, false),
         Err(_) => (unprotect(&blob)?, true),
     };
-    let cipher = Fernet::new(std::str::from_utf8(&key)?).ok_or("Invalid mailbox key")?;
+    let cipher = Fernet::new(std::str::from_utf8(&key).map_err(|_| "Invalid mailbox key")?)
+        .ok_or("Invalid mailbox key")?;
     if legacy {
         publish(root, &key, true)?;
     }
@@ -170,7 +174,7 @@ pub fn open(root: &Path) -> Result<Fernet> {
     let identifier = if fresh {
         uuid::Uuid::new_v4()
     } else {
-        uuid::Uuid::parse_str(&fs::read_to_string(&path)?)?
+        uuid::Uuid::parse_str(&fs::read_to_string(&path)?).map_err(|_| "Invalid mailbox key")?
     };
     // The Secret Service can stall when one process makes several calls at
     // once, so a process talks to it one call at a time.

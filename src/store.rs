@@ -410,6 +410,7 @@ pub struct Store {
     db: TransactionDB,
     cipher: Fernet,
     pub root: PathBuf,
+    pub kept_at_startup: bool,
     pub revision: AtomicU64,
     /// Bumped on calendar changes only; see `Signal`.
     pub calendar: Signal,
@@ -507,6 +508,8 @@ impl Store {
         Self::open_profile(root, true)
     }
     pub fn open_profile(root: &Path, custom: bool) -> Result<Self> {
+        #[cfg(windows)]
+        let _ = crate::security::windows::prefer_user_owner();
         crate::security::profile(root, custom)?;
         let cipher = vault::open(root)?;
         crate::security::database(&root.join("mail.rocks"))?;
@@ -528,7 +531,7 @@ impl Store {
         let tag_key = key(&["settings", "search-key"]);
         let bytes = match db.get(&tag_key)? {
             Some(e) => cipher
-                .decrypt(std::str::from_utf8(&e)?)
+                .decrypt(std::str::from_utf8(&e).map_err(|_| "Cannot open search key")?)
                 .map_err(|_| "Cannot open search key")?,
             None => {
                 let bytes = Zeroizing::new(Fernet::generate_key());
@@ -537,7 +540,8 @@ impl Store {
             }
         };
         let search_key = Sha256::digest(Zeroizing::new(bytes).as_slice()).into();
-        let store = Self {
+        let mut store = Self {
+            kept_at_startup: false,
             db,
             cipher,
             root: root.to_owned(),
@@ -585,7 +589,7 @@ impl Store {
             store.db.put(focused_indexed, b"1")?;
         }
         // Clean up expired print files from earlier runs at startup (Store::open runs off the UI thread).
-        crate::print::sweep_root(root, crate::print::PRINT_LIFETIME);
+        store.kept_at_startup = crate::print::sweep_root(root, crate::print::PRINT_LIFETIME);
         // Open runs on the storage worker before any provider job can claim a draft.
         for account in store.accounts()? {
             for row in store.rows(key(&["record", &account.id, "drafts"])) {
@@ -1150,7 +1154,7 @@ impl Store {
     }
     /// Deletes a mailbox and everything cached for it in one transaction.
     /// Callers must hold the account's sync claims so no sync writes behind it.
-    pub fn remove_account(&self, account: &str) -> Result<()> {
+    pub fn remove_account(&self, account: &str) -> Result<bool> {
         self.mail_retries.forget(account);
         let config = self.retrying(|| {
             let tx = self.tx();
@@ -1184,11 +1188,11 @@ impl Store {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(acc, _), _| acc != account);
         self.calendar.bump();
-        crate::security::handoff::remove_account(&self.root, account);
+        let kept = crate::security::handoff::remove_account(&self.root, account);
         // A mailbox removed before Bareed ever adopted its old sign-in.
         #[cfg(windows)]
         let _ = self.forget_msal_account(&config);
-        Ok(())
+        Ok(kept)
     }
     pub fn change_folders(
         &self,

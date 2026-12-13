@@ -1405,7 +1405,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 .map(|k| AccountSync::claim(s, &format!("{account}{k}")))
                 .collect::<Result<Vec<_>>>()
                 .map_err(|_| "Wait for this mailbox to finish syncing, then try again.")?;
-            s.remove_account(account)?;
+            return Ok(json!({"kept": s.remove_account(account)?}));
         }
         "autoconfig" => {
             let email = required(b, "/email")?;

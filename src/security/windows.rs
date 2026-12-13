@@ -7,12 +7,14 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Security::{
     AclSizeInformation, AddAccessAllowedAceEx, CopySid, EqualSid, GetAce, GetAclInformation,
     GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation, InitializeAcl,
-    InitializeSecurityDescriptor, IsValidSid, SetKernelObjectSecurity,
+    InitializeSecurityDescriptor, IsValidSid, IsWellKnownSid, SetKernelObjectSecurity,
     SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
-    TokenOwner, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
-    CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
-    TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+    SetTokenInformation, TokenElevationType, TokenElevationTypeFull, TokenElevationTypeLimited,
+    TokenGroups, TokenOwner, TokenUser, WinBuiltinAdministratorsSid, ACCESS_ALLOWED_ACE,
+    ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION, CONTAINER_INHERIT_ACE,
+    DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR, SE_DACL_PROTECTED, TOKEN_ADJUST_DEFAULT,
+    TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -29,7 +31,7 @@ impl Drop for HandleGuard {
     }
 }
 
-fn token_sid(class: TOKEN_INFORMATION_CLASS) -> Result<Vec<u8>> {
+fn token_info(class: TOKEN_INFORMATION_CLASS) -> Result<Vec<u64>> {
     let mut raw_token: HANDLE = ptr::null_mut();
     let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
     if ok == 0 {
@@ -50,13 +52,12 @@ fn token_sid(class: TOKEN_INFORMATION_CLASS) -> Result<Vec<u8>> {
     if ok == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let sid: PSID = unsafe {
-        if class == TokenUser {
-            (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid
-        } else {
-            (*buf.as_ptr().cast::<TOKEN_OWNER>()).Owner
-        }
-    };
+    Ok(buf)
+}
+
+fn user_sid() -> Result<Vec<u8>> {
+    let buf = token_info(TokenUser)?;
+    let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
     if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
         return Err("Invalid Windows user SID.".into());
     }
@@ -94,6 +95,40 @@ impl Drop for Descriptor {
     }
 }
 
+fn validate_tag(tag: u32) -> Result<()> {
+    const APPEXECLINK: u32 = 0x8000001b;
+    if tag == 0 || tag & 0x20000000 != 0 || tag == APPEXECLINK {
+        return Err("Unsafe storage path".into());
+    }
+    if tag & !0xf000 == 0x9000001a {
+        static WARNING: std::sync::Once = std::sync::Once::new();
+        WARNING.call_once(|| eprintln!("Bareed W_CLOUD: Cloud storage may sync mailbox files. Use a local profile for privacy."));
+    }
+    Ok(())
+}
+
+pub(super) fn check_path_tag(path: &Path) -> Result<()> {
+    let mut data = WIN32_FIND_DATAW::default();
+    unsafe {
+        let handle = FindFirstFileW(wide_path(path).as_ptr(), &mut data);
+        if handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        FindClose(handle);
+    }
+    validate_tag(data.dwReserved0)
+}
+
+#[test]
+fn redirects_are_unsafe_but_storage_filters_are_allowed() {
+    for tag in [0, 0xa000000c, 0xa0000003, 0xa000001d, 0x8000001b] {
+        assert!(validate_tag(tag).is_err());
+    }
+    for tag in [0x80000017, 0x80000013, 0x9000001a, 0x9000f01a] {
+        validate_tag(tag).unwrap();
+    }
+}
+
 fn open(path: &Path, directory: bool, extra: u32) -> Result<File> {
     let file = OpenOptions::new()
         .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | extra)
@@ -105,7 +140,22 @@ fn open(path: &Path, directory: bool, extra: u32) -> Result<File> {
 }
 fn validate(file: &File, directory: bool) -> Result<()> {
     let meta = file.metadata()?;
-    if meta.is_dir() != directory || super::is_reparse_point(&meta) {
+    if super::is_reparse_point(&meta) {
+        let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileAttributeTagInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        validate_tag(info.ReparseTag)?;
+    }
+    if meta.is_dir() != directory {
         return Err("Unsafe storage path".into());
     }
     if !directory {
@@ -119,12 +169,63 @@ fn validate(file: &File, directory: bool) -> Result<()> {
     Ok(())
 }
 
-fn default_owner(owner: PSID, user: &[u8], default: &[u8]) -> Result<bool> {
+fn is_admin(sid: PSID) -> bool {
+    unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0 }
+}
+
+fn admin_token() -> Result<bool> {
+    admin_membership(token_info(TokenElevationType)?[0] as i32, admin_group)
+}
+
+fn admin_membership(elevation: i32, groups: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    Ok(elevation == TokenElevationTypeLimited || groups()?)
+}
+
+fn admin_group() -> Result<bool> {
+    // A filtered token retains Administrators as a deny-only group.
+    let buf = token_info(TokenGroups)?;
+    let groups = buf.as_ptr().cast::<TOKEN_GROUPS>();
+    unsafe {
+        let first = ptr::addr_of!((*groups).Groups)
+            .cast::<windows_sys::Win32::Security::SID_AND_ATTRIBUTES>();
+        Ok((0..(*groups).GroupCount as usize).any(|i| is_admin((*first.add(i)).Sid)))
+    }
+}
+
+// Advisory only. secure() still verifies and normalizes each existing object.
+pub(crate) fn prefer_user_owner() -> Result<()> {
+    if token_info(TokenElevationType)?[0] as i32 != TokenElevationTypeFull {
+        return Ok(());
+    }
+    let mut user = user_sid()?;
+    let owner = TOKEN_OWNER {
+        Owner: user.as_mut_ptr().cast(),
+    };
+    let mut raw = ptr::null_mut();
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT, &mut raw) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let token = HandleGuard(raw);
+        if SetTokenInformation(
+            token.0,
+            TokenOwner,
+            (&raw const owner).cast(),
+            size_of::<TOKEN_OWNER>() as u32,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+fn default_owner(owner: PSID, user: &[u8], admin: impl FnOnce() -> Result<bool>) -> Result<bool> {
     if !owner.is_null() {
         if unsafe { EqualSid(owner, user.as_ptr() as PSID) } != 0 {
             return Ok(false);
         }
-        if unsafe { EqualSid(owner, default.as_ptr() as PSID) } != 0 {
+        if is_admin(owner) && admin()? {
             return Ok(true);
         }
     }
@@ -150,8 +251,8 @@ fn check(file: &File, directory: bool, normalize: &mut bool) -> Result<bool> {
     if status != 0 {
         return Err(std::io::Error::from_raw_os_error(status as i32).into());
     }
-    let user_sid = token_sid(TokenUser)?;
-    *normalize = default_owner(owner, &user_sid, &token_sid(TokenOwner)?)?;
+    let user_sid = user_sid()?;
+    *normalize = default_owner(owner, &user_sid, admin_token)?;
     let mut control = 0;
     let mut revision = 0;
     if unsafe { GetSecurityDescriptorControl(sd.0, &mut control, &mut revision) } == 0 {
@@ -200,7 +301,7 @@ fn check(file: &File, directory: bool, normalize: &mut bool) -> Result<bool> {
 }
 
 fn with_acl<T>(directory: bool, apply: impl FnOnce(*mut ACL, PSID) -> Result<T>) -> Result<T> {
-    let user_sid = token_sid(TokenUser)?;
+    let user_sid = user_sid()?;
     let ace_size = size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + user_sid.len();
     let acl_bytes = ((size_of::<ACL>() + ace_size + 3) & !3) as u32;
     let mut acl_buf = vec![0u32; (acl_bytes as usize).div_ceil(4)];
@@ -353,13 +454,20 @@ pub(crate) fn private(path: &Path, directory: bool) -> Result<bool> {
 
 #[test]
 fn accepts_administrator_token_owner_but_rejects_foreign_sid() {
+    assert!(admin_membership(TokenElevationTypeLimited, || unreachable!()).unwrap());
+    let default = windows_sys::Win32::Security::TokenElevationTypeDefault;
+    assert!(!admin_membership(default, || Ok(false)).unwrap());
+    assert!(admin_membership(default, || Ok(true)).unwrap());
     // S-1-5-32-544 and S-1-5-18
     let mut admins = [0x201u32, 0x05000000, 32, 544];
     let mut system = [0x101u32, 0x05000000, 18];
-    let user = token_sid(TokenUser).unwrap();
-    let default = unsafe { std::slice::from_raw_parts(admins.as_ptr().cast::<u8>(), 16) }.to_vec();
-    assert!(default_owner(admins.as_mut_ptr().cast(), &user, &default).unwrap());
-    assert!(default_owner(system.as_mut_ptr().cast(), &user, &default).is_err());
+    let user = user_sid().unwrap();
+    let mut foreign = [0x201u32, 0x05000000, 32, 545];
+    assert!(default_owner(admins.as_mut_ptr().cast(), &user, || Ok(true)).unwrap());
+    assert!(default_owner(admins.as_mut_ptr().cast(), &user, || Ok(false)).is_err());
+    assert!(default_owner(system.as_mut_ptr().cast(), &user, || Ok(true)).is_err());
+    assert!(default_owner(foreign.as_mut_ptr().cast(), &user, || Ok(true)).is_err());
+    assert!(!default_owner(user.as_ptr() as PSID, &user, || Ok(false)).unwrap());
 }
 
 #[test]

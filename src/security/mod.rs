@@ -22,7 +22,11 @@ pub fn plain(path: &Path, directory: bool) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
-        Ok(m) if !is_reparse_point(&m) && (if directory { m.is_dir() } else { m.is_file() }) => {
+        Ok(m) if (directory && m.is_dir()) || (!directory && m.is_file()) => {
+            #[cfg(windows)]
+            if is_reparse_point(&m) {
+                windows::check_path_tag(path)?;
+            }
             Ok(true)
         }
         _ => Err("Unsafe storage object".into()),
@@ -66,7 +70,10 @@ fn no_acl(file: &fs::File, repair: bool) -> Result<()> {
     let empty = || unsafe {
         let acl = acl_get_fd_np(fd, EXTENDED);
         if acl.is_null() {
-            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+            return matches!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP)
+            );
         }
         let mut entry = std::ptr::null_mut();
         let none = acl_get_entry(acl, 0, &mut entry) == -1
@@ -92,14 +99,22 @@ fn no_acl(file: &fs::File, repair: bool) -> Result<()> {
     Err("Cannot clear storage ACL".into())
 }
 
-pub(crate) fn nofollow(options: &mut fs::OpenOptions) {
+pub(crate) fn nofollow(options: &mut fs::OpenOptions, _path: &Path) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    if let Ok(meta) = fs::symlink_metadata(_path) {
+        if is_reparse_point(&meta) {
+            // Let the storage filter hydrate or decompress verified data files.
+            return windows::check_path_tag(_path);
+        }
+    }
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::custom_flags(
         options,
         windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
     );
+    Ok(())
 }
 
 pub(crate) fn private_file(file: &fs::File) -> Result<()> {
@@ -136,7 +151,7 @@ fn secure(path: &Path, directory: bool) -> Result<()> {
         return Err("Unverified storage owner or file".into());
     }
     no_acl(&file, true)?;
-    if m.mode() & 0o7777 != mode {
+    if file.metadata()?.mode() & 0o7777 != mode {
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         if file.metadata()?.mode() & 0o7777 != mode {
             return Err("Private permissions unavailable".into());
@@ -321,6 +336,62 @@ mod tests {
         );
         assert!(no_acl(&file, false).is_err());
         directory(dir.path()).unwrap();
+        no_acl(&file, false).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clears_access_acl_and_restores_private_mode() {
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail");
+        let file = fs::File::create(&path).unwrap();
+        // Owner rw, named user r, group none, mask r, other none.
+        let acl = [
+            2u32,
+            0x60001,
+            u32::MAX,
+            0x40002,
+            12345,
+            4,
+            u32::MAX,
+            0x40010,
+            u32::MAX,
+            0x20,
+            u32::MAX,
+        ];
+        assert_eq!(
+            unsafe {
+                libc::fsetxattr(
+                    file.as_raw_fd(),
+                    c"system.posix_acl_access".as_ptr(),
+                    acl.as_ptr().cast(),
+                    size_of_val(&acl),
+                    0,
+                )
+            },
+            0
+        );
+        assert!(no_acl(&file, false).is_err());
+        existing_file(&path).unwrap();
+        no_acl(&file, false).unwrap();
+        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clears_extended_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail");
+        let file = fs::File::create(&path).unwrap();
+        assert!(std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        assert!(no_acl(&file, false).is_err());
+        existing_file(&path).unwrap();
         no_acl(&file, false).unwrap();
     }
 

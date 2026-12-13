@@ -541,8 +541,13 @@ pub fn sweep(base: &Path, age: std::time::Duration) {
 /// Sweeps `root/Print` if it exists and is a plain, user-owned directory
 /// (never creating it, never following symlinks or reparse points/junctions).
 /// When `age` is zero (e.g. account removal), purges all generated print files.
-pub fn sweep_root(root: &Path, age: std::time::Duration) {
-    handoff::sweep(root, age);
+pub fn sweep_root(root: &Path, age: std::time::Duration) -> bool {
+    let kept = handoff::sweep(root, age);
+    sweep_legacy(root, age);
+    kept
+}
+
+fn sweep_legacy(root: &Path, age: std::time::Duration) {
     let base = root.join("Print");
     let Ok(meta) = std::fs::symlink_metadata(&base) else { return };
     if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
@@ -557,7 +562,7 @@ pub fn sweep_root(root: &Path, age: std::time::Duration) {
     }
     #[cfg(windows)]
     {
-        if crate::security::windows::private(&base, true).is_err() {
+        if !matches!(crate::security::windows::private(&base, true), Ok(true)) {
             return;
         }
     }
@@ -837,6 +842,10 @@ mod tests {
         assert!(status.success(), "mklink /J failed");
 
         assert!(crate::security::directory(&junction.join("child")).is_err());
+        let resolved = crate::security::checked(&junction.join("profile")).unwrap();
+        assert_eq!(resolved, attachments::canonical_path(target.path()).unwrap().join("profile"));
+        crate::security::profile(&resolved, true).unwrap();
+        assert!(target.path().join("profile").is_dir());
         // sweep_root must refuse to follow the junction and leave target untouched.
         sweep_root(jroot.path(), std::time::Duration::ZERO);
         assert!(decoy.exists(), "sweep_root must never traverse a junction");
