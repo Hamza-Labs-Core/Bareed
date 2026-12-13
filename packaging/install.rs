@@ -90,9 +90,12 @@ pub fn run(
     let base = dir.parent().unwrap();
     fs::create_dir_all(base)?;
     let lock = lock(dir)?;
-    // While waiting, hold a shared lock on the request file: Bareed closes
-    // only while some setup holds it, and the system drops it when setup
-    // exits in any way, so a crashed or cancelled setup leaves no request.
+    // While waiting, hold an exclusive lock on the request file: Bareed
+    // closes only while some setup holds it, and the system drops it when
+    // setup exits in any way, so a crashed or cancelled setup leaves no
+    // request. Bareed probes with a shared lock, which never contends with
+    // another probe. A second setup takes the request over if the first goes.
+    let cancelled = || cancel.load(Ordering::Acquire);
     let mut asking = None;
     while let Err(e) = lock.try_lock() {
         if let fs::TryLockError::Error(err) = e {
@@ -101,6 +104,9 @@ pub fn run(
         if !wait {
             return Err("Close Bareed before installing.".into());
         }
+        if cancelled() {
+            return Err("Installation cancelled".into());
+        }
         if asking.is_none() {
             let request = fs::OpenOptions::new()
                 .create(true)
@@ -108,16 +114,25 @@ pub fn run(
                 .read(true)
                 .write(true)
                 .open(quit_request(dir))?;
-            request.lock_shared()?;
-            asking = Some(request);
+            match request.try_lock() {
+                Ok(()) => asking = Some(request),
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+            }
         }
         notify("Closing Bareed. If an editor is open in Bareed, save or cancel it.", true);
-        if cancel.load(Ordering::Acquire) {
-            return Err("Installation cancelled".into());
+        // Short steps, so Cancel lets go of the request at once.
+        for _ in 0..14 {
+            if cancelled() {
+                return Err("Installation cancelled".into());
+            }
+            thread::sleep(Duration::from_millis(25));
         }
-        thread::sleep(Duration::from_millis(350));
     }
     drop(asking);
+    if cancelled() {
+        return Err("Installation cancelled".into());
+    }
     notify("Preparing application files...", true);
     let stage = tempfile::Builder::new()
         .prefix(".bareed-stage-")

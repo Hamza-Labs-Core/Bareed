@@ -64,12 +64,14 @@ export component Setup inherits Window {
             Text{x:51px;y:97px;font-size:13px;color:root.failed ? #ffb4b4 : #f4f4f6;font-weight:600;text:root.failed ? "Setup didn't finish" : root.busy ? "Bareed Setup" : "Mail and settings stay separate";}
             Rectangle{x:404px;y:94px;width:65px;height:26px;border-radius:13px;visible:root.failed || root.noted;border-width:1px;border-color:#55555f;
                 background:copy-hit.has-hover ? #2c2b33 : #212027;
-                accessible-role:button;accessible-label:"Copy error";accessible-action-default=>{details.select-all();details.copy();details.clear-selection();}
+                accessible-role:button;accessible-label:root.failed ? "Copy error" : "Copy message";accessible-action-default=>{details.select-all();details.copy();details.clear-selection();}
                 Text{text:"Copy";color:#f4f4f6;font-size:12px;font-weight:600;horizontal-alignment:center;vertical-alignment:center;}
                 copy-hit:=TouchArea{mouse-cursor:pointer;clicked=>{details.select-all();details.copy();details.clear-selection();}}}
             // Selectable, so an error can be copied with the mouse or Ctrl+C.
             // Long errors scroll; Copy takes all of it either way.
             Flickable{x:51px;y:122px;width:419px;height:42px;
+                // No drag-to-pan, so a mouse drag selects text.
+                mouse-drag-pan-enabled:false;
                 viewport-width:self.width;viewport-height:max(self.height, details.preferred-height);
                 details:=TextInput{width:parent.width;read-only:true;single-line:false;wrap:word-wrap;font-size:12px;
                     color:root.failed ? #ffd0d0 : #c2c2ca;selection-background-color:#5a43c8;selection-foreground-color:#ffffff;

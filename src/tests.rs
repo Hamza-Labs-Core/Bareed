@@ -5575,13 +5575,20 @@ fn only_a_setup_still_holding_its_request_closes_bareed() {
     let request = tmp.path().join(".bareed-quit");
     assert!(!crate::setup_waiting(&request), "no request yet");
     let open = || std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&request).unwrap();
+    // Bareed's own probes (two threads, or two copies) never look like setup.
+    let probe = open();
+    probe.lock_shared().unwrap();
+    assert!(!crate::setup_waiting(&request));
+    drop(probe);
     let first = open();
-    first.lock_shared().unwrap();
+    first.lock().unwrap();
     assert!(crate::setup_waiting(&request));
-    // A second setup waiting too, then the first one cancelled: still asked.
+    // A second setup cannot take the request while the first holds it, and
+    // takes it over once the first is cancelled.
     let second = open();
-    second.lock_shared().unwrap();
+    assert!(matches!(second.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
     drop(first);
+    second.try_lock().unwrap();
     assert!(crate::setup_waiting(&request));
     // Every setup gone (cancelled, killed or done): the leftover file is ignored.
     drop(second);

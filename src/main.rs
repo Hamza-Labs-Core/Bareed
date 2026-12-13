@@ -1410,20 +1410,21 @@ fn watch_for_setup(ui: &Desktop, closing: Arc<std::sync::atomic::AtomicBool>) {
                     && STATE.with(|c| c.borrow().as_ref().is_none_or(|w| w.writes_pending == 0));
                 if idle && setup_waiting(&request) {
                     let _ = slint::quit_event_loop();
-                } else if !idle && tell {
+                } else if !idle && tell && setup_waiting(&request) {
                     ui.set_status("Bareed Setup is waiting to update. Save or cancel the open editor.".into());
                 }
             });
         }
     });
 }
-/// A waiting setup holds a shared lock on the request file. The file itself
-/// may be left over; only a live lock means a setup is waiting now.
+/// A waiting setup holds an exclusive lock on the request file. The file
+/// itself may be left over; only a live lock means a setup is waiting now.
+/// Probing shares the lock, so probes never mistake each other for setup.
 fn setup_waiting(request: &std::path::Path) -> bool {
     std::fs::OpenOptions::new()
         .read(true)
         .open(request)
-        .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+        .is_ok_and(|f| matches!(f.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock)))
 }
 /// Queues background work for a mailbox: it reports only failures, and
 /// only while that mailbox is shown. False when the queue is full or Bareed
