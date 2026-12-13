@@ -222,8 +222,12 @@ impl Client {
             if k["Flags"].as_u64().unwrap_or(0) & mask != mask {
                 continue;
             }
-            let key = SignedPublicKey::from_string(&required(k, "/PublicKey")?)?.0;
-            key.verify_bindings()?;
+            let Ok((key, _)) = SignedPublicKey::from_string(&val(k, "/PublicKey")) else {
+                continue;
+            };
+            if key.verify_bindings().is_err() {
+                continue;
+            }
             if !encrypt || send::encrypt_key(&key).is_ok() {
                 keys.push(key);
             }
@@ -320,7 +324,7 @@ impl Client {
         let body = String::from_utf8_lossy(&bytes);
         let mut patch =
             json!({"protonSignature":status,"body":{"contentType":"text","content":body}});
-        if m["MIMEType"] == "text/html" {
+        if kind == "text/html" {
             patch["html"] = json!(mime::safe_html(&body));
             patch["pictureHtml"] = json!(mime::picture_html(&body));
             patch["body"]["content"] = json!(crate::rich::plain(&val(&patch, "/html")));
@@ -349,9 +353,11 @@ impl Client {
                         {
                             if !keys.is_empty() {
                                 let bytes = signature.contents();
-                                let sig = if bytes.starts_with(b"-----BEGIN") {
-                                    DetachedSignature::from_string(&String::from_utf8_lossy(bytes))
-                                        .map(|(s, _)| s)
+                                let sig = if bytes.trim_ascii_start().starts_with(b"-----BEGIN") {
+                                    DetachedSignature::from_string(&String::from_utf8_lossy(
+                                        bytes.trim_ascii_start(),
+                                    ))
+                                    .map(|(s, _)| s)
                                 } else {
                                     DetachedSignature::from_bytes(bytes)
                                 };

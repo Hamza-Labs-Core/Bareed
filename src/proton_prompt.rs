@@ -6,9 +6,14 @@ use std::io::{BufRead, Write};
 use zeroize::Zeroizing;
 
 pub fn allowed(url: &str) -> bool {
+    allowed_navigation(url, false)
+}
+
+fn allowed_navigation(url: &str, subframe: bool) -> bool {
     url::Url::parse(url).is_ok_and(|u| {
         u.scheme() == "https"
-            && u.host_str() == Some("verify.proton.me")
+            && (u.host_str() == Some("verify.proton.me")
+                || (subframe && u.host_str() == Some("verify-api.proton.me")))
             && u.port().is_none()
             && u.username().is_empty()
             && u.password().is_none()
@@ -24,6 +29,9 @@ pub fn ask(kind: &str, url: &str) -> Result<Zeroizing<String>> {
     #[cfg(not(test))]
     {
         use std::process::{Command, Stdio};
+        // Tao exits the prompt process without running destructors. Keep ownership
+        // here so WebView2 has released the profile before we remove it.
+        let profile = (kind == "captcha").then(tempfile::tempdir).transpose()?;
         let mut child = Command::new(std::env::current_exe()?)
             .arg("--proton-prompt")
             .stdin(Stdio::piped())
@@ -31,9 +39,18 @@ pub fn ask(kind: &str, url: &str) -> Result<Zeroizing<String>> {
             .spawn()?;
         serde_json::to_writer(
             child.stdin.take().ok_or("Missing verification pipe.")?,
-            &serde_json::json!({"kind":kind,"url":url}),
+            &serde_json::json!({"kind":kind,"url":url,"profile":profile.as_ref().map(|p|p.path())}),
         )?;
         let out = child.wait_with_output()?;
+        if let Some(dir) = profile {
+            // WebView2 helper processes may outlive their controller briefly.
+            for _ in 0..20 {
+                if std::fs::remove_dir_all(dir.path()).is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         if !out.status.success() {
             return Err(
                 "Proton verification window unavailable. Check your system webview installation."
@@ -91,7 +108,7 @@ pub fn run() -> Result<()> {
     let input: Value = serde_json::from_str(&line)?;
     let label = match input["kind"].as_str() {
         Some("captcha") => {
-            return captcha(input["url"].as_str().ok_or("Missing verification URL.")?)
+            return captcha(input["url"].as_str().ok_or("Missing verification URL.")?, input["profile"].as_str().ok_or("Missing verification profile.")?)
         }
         Some("choose") => "Choose how to verify your Proton request.",
         Some("totp") => "Enter your Proton authenticator code.",
@@ -119,7 +136,31 @@ pub fn run() -> Result<()> {
     prompt.run()?;
     Ok(())
 }
-fn captcha(url: &str) -> Result<()> {
+fn completion(origin: &str, data: &Value) -> Option<String> {
+    let parsed;
+    let data = if let Some(raw) = data.as_str() {
+        parsed = serde_json::from_str::<Value>(raw).ok()?;
+        &parsed
+    } else {
+        data
+    };
+    let answer = match (origin, data["type"].as_str()?) {
+        ("https://verify-api.proton.me" | "https://verify.proton.me", "pm_captcha") => data,
+        ("https://verify.proton.me", "HUMAN_VERIFICATION_SUCCESS")
+            if data["payload"]["type"] == "captcha" =>
+        {
+            &data["payload"]
+        }
+        ("https://verify.proton.me", "captcha") => data,
+        _ => return None,
+    };
+    answer["token"]
+        .as_str()
+        .filter(|t| !t.is_empty() && t.len() < 16384 && !t.contains(['\r', '\n']))
+        .map(str::to_owned)
+}
+
+fn captcha(url: &str, profile: &str) -> Result<()> {
     use tao::{
         event::{Event, WindowEvent},
         event_loop::{ControlFlow, EventLoopBuilder},
@@ -134,25 +175,43 @@ fn captcha(url: &str) -> Result<()> {
         .with_title("Bareed - Proton verification")
         .with_inner_size(tao::dpi::LogicalSize::new(480., 620.))
         .build(&events)?;
+    // Some WebKit IPC callbacks report the top URL even for subframes.
+    // Only the top-frame initialization script knows the per-window nonce.
+    let nonce = uuid::Uuid::new_v4().to_string();
     const COMPLETION: &str = r#"
-        if (window === window.top && location.origin === 'https://verify.proton.me') {
+        (() => {
+            if (window !== window.top) return;
+            if (location.origin !== 'https://verify.proton.me') {
+                window.stop();
+                return;
+            }
+            const webview = window.chrome?.webview;
+            const send = webview ? webview.postMessage.bind(webview) : window.ipc.postMessage.bind(window.ipc);
+            const forward = (origin, data) => send(JSON.stringify({nonce: 'NONCE', origin, data}));
             window.addEventListener('message', e => {
-                if (e.origin !== location.origin) return;
-                let data = e.data;
-                if (typeof data === 'string') {
-                    try { data = JSON.parse(data); } catch { return; }
-                }
-                const answer = data?.payload ?? data;
-                if (['captcha', 'pm_captcha'].includes(answer?.type) && typeof answer.token === 'string') {
-                    window.ipc.postMessage(JSON.stringify({type: 'captcha', token: answer.token}));
-                }
+                if (e.origin === location.origin || e.origin === 'https://verify-api.proton.me')
+                    forward(e.origin, e.data);
             });
-        }"#;
-    let builder = wry::WebViewBuilder::new()
+            // Proton sends objects directly on WebView2. Wry expects strings.
+            if (webview) webview.postMessage = data => forward(location.origin, data);
+        })();"#;
+    let mut context = wry::WebContext::new(Some(profile.into()));
+    let cancel = events.create_proxy();
+    let builder = wry::WebViewBuilder::new_with_web_context(&mut context)
         .with_incognito(true)
-        .with_navigation_handler(|url| allowed(&url))
+        // WebKit sends every frame through this hook without a frame flag.
+        // Enforce the stricter main-frame policy at navigation commit and
+        // document start. WebView2's navigation hook is already top-only.
+        .with_navigation_handler(|url| {
+            allowed_navigation(&url, cfg!(any(target_os = "macos", target_os = "linux")))
+        })
+        .with_on_page_load_handler(move |_, url| {
+            if !allowed(&url) {
+                let _ = cancel.send_event(String::new());
+            }
+        })
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-        .with_initialization_script(COMPLETION)
+        .with_initialization_script(COMPLETION.replace("NONCE", &nonce))
         .with_ipc_handler(move |req| {
             if !allowed(&req.uri().to_string()) {
                 return;
@@ -160,14 +219,11 @@ fn captcha(url: &str) -> Result<()> {
             let Ok(v) = serde_json::from_str::<Value>(req.body()) else {
                 return;
             };
-            if v["type"] != "captcha" {
+            if v["nonce"] != nonce {
                 return;
             }
-            if let Some(token) = v["token"]
-                .as_str()
-                .filter(|t| !t.is_empty() && t.len() < 16384 && !t.contains(['\r', '\n']))
-            {
-                let _ = proxy.send_event(token.to_owned());
+            if let Some(token) = completion(v["origin"].as_str().unwrap_or_default(), &v["data"]) {
+                let _ = proxy.send_event(token);
             }
         })
         .with_url(url);
@@ -199,4 +255,49 @@ fn captcha(url: &str) -> Result<()> {
             _ => {}
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn frame_origins() {
+        assert!(allowed("https://verify.proton.me/?embed=true"));
+        let api = "https://verify-api.proton.me/core/v4/captcha?test";
+        assert!(!allowed(api));
+        assert!(allowed_navigation(api, true));
+        for bad in [
+            "http://verify-api.proton.me",
+            "https://verify.proton.me.attacker.test",
+            "https://verify-api.proton.me:123",
+            "https://user@verify.proton.me",
+            "data:text/html,test",
+        ] {
+            assert!(!allowed_navigation(bad, true));
+        }
+    }
+
+    #[test]
+    fn completion_contract() {
+        let top = "https://verify.proton.me";
+        let api = "https://verify-api.proton.me";
+        let success =
+            json!({"type":"HUMAN_VERIFICATION_SUCCESS","payload":{"type":"captcha","token":"ok"}});
+        let captcha = json!({"type":"pm_captcha","token":"ok"});
+        for (origin, data) in [(top, &success), (api, &captcha)] {
+            for value in [data.clone(), json!(data.to_string())] {
+                assert_eq!(completion(origin, &value).as_deref(), Some("ok"));
+                assert!(completion("https://foreign.test", &value).is_none());
+            }
+        }
+        assert!(completion(api, &success).is_none());
+        assert!(completion(top, &json!({"type":"captcha","token":"a\nb"})).is_none());
+        assert!(completion(
+            top,
+            &json!({"type":"HUMAN_VERIFICATION_SUCCESS","payload":{"type":"email","token":"ok"}})
+        )
+        .is_none());
+    }
 }

@@ -123,7 +123,7 @@ impl Client {
             ),
             (
                 "Disposition",
-                if file["isInline"] == true {
+                if file["isInline"] == true && !val(file, "/contentId").trim().is_empty() {
                     "inline"
                 } else {
                     "attachment"

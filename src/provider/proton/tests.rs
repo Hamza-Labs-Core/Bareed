@@ -45,10 +45,6 @@ fn api(c: &Value) -> Client {
         c,
         &Env {
             https_only: false,
-            browser: |url| {
-                assert!(url.starts_with("https://verify.proton.me/?"));
-                Ok(())
-            },
             ..Default::default()
         },
     )
@@ -213,12 +209,25 @@ fn folders_and_incremental_events() {
 #[test]
 fn actions_and_empty_respect_folder_membership() {
     let (base, log) = fixtures::http(|r| {
+        let headers = r.headers.to_ascii_lowercase();
+        assert!(headers.contains("x-pm-appversion: bareed_"));
         let result = match r.path.as_str() {
             "/core/v4/labels?Type=1" => json!({"Code":1000,"Labels":[{"Name":"Blue","ID":"tag"}]}),
             "/mail/v4/messages" => {
+                assert_eq!(r.method, "POST");
+                assert!(headers.contains("x-http-method-override: get"));
                 json!({"Code":1000,"Messages":[{"ID":"trash","LabelIDs":["3"]},{"ID":"moved","LabelIDs":["0"]}]})
             }
-            _ => json!({"Code":1000}),
+            "/mail/v4/messages/read"
+            | "/mail/v4/messages/unread"
+            | "/mail/v4/messages/label"
+            | "/mail/v4/messages/unlabel"
+            | "/mail/v4/messages/delete"
+                if r.method == "PUT" =>
+            {
+                json!({"Code":1000})
+            }
+            _ => return (404, "{}".into()),
         };
         (200, result.to_string())
     });
@@ -362,6 +371,9 @@ fn login_unlock_sign_and_send() {
                         && r.body.contains("Signature")
                 );
                 assert!(!r.body.contains("private attachment"));
+                assert!(r
+                    .body
+                    .contains("name=\"Disposition\"\r\n\r\nattachment\r\n"));
                 json!({"Attachment":{"ID":"file"}})
             }
             "/mail/v4/messages/draft" if r.method == "PUT" => {
@@ -460,11 +472,39 @@ fn login_unlock_sign_and_send() {
     assert!(api
         .submit(&users, &json!({"to":"keyless@example.test"}), true)
         .is_err());
-    api.submit(&users,&json!({"to":"outside@example.test, inline@example.test, TEST@example.test","cc":"test@example.test","body":"text","html":"<b>text</b>"}),true).unwrap();
+    api.submit(&users,&json!({"to":"outside@example.test, inline@example.test, TEST@example.test","cc":"test@example.test","body":"text","html":"<b>text</b>","attachments":[{"name":"test.txt","contentBytes":B64.encode("private attachment"),"isInline":true}]}),true).unwrap();
     let last: Value = serde_json::from_str(&log.lock().unwrap().last().unwrap().body).unwrap();
     let mixed = last["Packages"].as_array().unwrap();
     assert_eq!(mixed.len(), 3);
+    assert_eq!(
+        mixed
+            .iter()
+            .map(|p| p["Type"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 4, 8]
+    );
     assert_eq!(mixed[2]["MIMEType"], "text/plain");
+    assert!(mixed[2].get("BodyKey").is_none());
+    assert!(mixed[0]["Addresses"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()["AttachmentKeyPackets"]["file"]
+        .is_string());
+    assert!(mixed[1]["AttachmentKeys"]["file"]["Key"].is_string());
+    let recipient = &mixed[2]["Addresses"]["inline@example.test"];
+    assert!(recipient["AttachmentKeyPackets"]["file"].is_string());
+    let mut packet = B64.decode(val(recipient, "/BodyKeyPacket")).unwrap();
+    packet.extend(B64.decode(val(&mixed[2], "/Body")).unwrap());
+    let mut msg = pgp::composed::Message::from_bytes(&packet[..])
+        .unwrap()
+        .decrypt(&pgp::types::Password::from(&hash[29..]), &plain)
+        .unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut msg, &mut text).unwrap();
+    assert_eq!(text, "text");
+    msg.verify(&pk.primary_key).unwrap();
     assert_eq!(mixed[0]["Addresses"].as_object().unwrap().len(), 1);
     assert_ne!(mixed[0]["Body"], mixed[1]["Body"]);
     let requests = log.clone();
@@ -714,11 +754,15 @@ fn partial_events_reload_metadata_and_remove_missing_messages() {
             &[],
         )
         .unwrap();
+    for id in ["one", "two"] {
+        seed_cached(&store, id, false);
+    }
     jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
     for remote in ["one", "two"] {
         let id = store.remote_id("a", remote).unwrap().unwrap();
         let m = store.record("a", "Mail", &id).unwrap();
         assert_eq!(m["folder"], "new");
+        check_cache(&m, remote == "two");
         assert_eq!(m["subject"], "kept");
         assert_eq!(m["conversationId"], "conversation");
         assert_eq!(m["hasAttachments"], true);
@@ -740,6 +784,11 @@ fn refresh_rebuild_retries_stale_page_and_prunes_deleted_folder() {
             "/core/v4/labels?Type=3" | "/core/v4/labels?Type=1" => json!({"Labels":[]}),
             "/mail/v4/messages" if r.body.contains("\"LabelID\":\"5\"") => {
                 let query: Value = serde_json::from_str(&r.body).unwrap();
+                let headers = r.headers.to_ascii_lowercase();
+                assert_eq!(r.method, "POST");
+                assert!(headers.contains("x-http-method-override: get"));
+                assert!(headers.contains(concat!("x-pm-appversion: bareed_", env!("CARGO_PKG_VERSION"))));
+                assert_eq!(query["Sort"], "ID");
                 assert!(query.get("Page").is_none());
                 match pages.fetch_add(1, Ordering::SeqCst) {
                     0 => json!({"Stale":1}),
@@ -773,7 +822,13 @@ fn refresh_rebuild_retries_stale_page_and_prunes_deleted_folder() {
             &[],
         )
         .unwrap();
+    seed_cached(&store, "m0", true);
+    seed_cached(&store, "m1", false);
     jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    for remote in ["m0", "m1"] {
+        let id = store.remote_id("a", remote).unwrap().unwrap();
+        check_cache(&store.record("a", "Mail", &id).unwrap(), remote == "m1");
+    }
     assert!(store.remote_id("a", "old").unwrap().is_none());
     assert!(store.remote_id("a", "m2").unwrap().is_none());
     assert!(store.remote_id("a", "m100").unwrap().is_some());
@@ -785,4 +840,198 @@ fn refresh_rebuild_retries_stale_page_and_prunes_deleted_folder() {
             .count(),
         2
     );
+}
+
+fn seed_cached(store: &Store, id: &str, draft: bool) {
+    store
+        .merge_remote(
+            "a",
+            id,
+            &json!({"remote":id,"folder":"8","isDraft":draft,"protonBody":true,
+        "body":{"content":"old"},"html":"old","pictureHtml":"old","attachments":[{"name":"old"}],
+        "attachmentsSkipped":true,"protonSignature":"old"}),
+            &[],
+        )
+        .unwrap();
+}
+
+fn check_cache(msg: &Value, present: bool) {
+    for field in [
+        "body",
+        "html",
+        "pictureHtml",
+        "attachments",
+        "attachmentsSkipped",
+        "protonSignature",
+    ] {
+        assert_eq!(!msg[field].is_null(), present, "{field}");
+    }
+}
+
+#[test]
+fn choose_embedded_captcha() {
+    let mut client = api(&config("http://127.0.0.1:1"));
+    client.prompt = Some(|kind, input| match kind {
+        "choose" => {
+            assert_eq!(input, "captcha,email,sms");
+            Ok(Zeroizing::new("captcha".into()))
+        }
+        "captcha" => {
+            assert!(matches!(
+                input,
+                "https://verify.proton.me/?methods=captcha&token=a%26b&embed=true"
+                    | "https://verify.proton.me/challenge?id=123&embed=true"
+            ));
+            Ok(Zeroizing::new("answer".into()))
+        }
+        _ => panic!(),
+    });
+    for web in [
+        Value::Null,
+        json!("https://verify.proton.me/challenge?embed=false&id=123"),
+    ] {
+        let (method,token) = client.verify_human(&json!({"HumanVerificationToken":"a&b","HumanVerificationMethods":["email","sms","captcha"],"WebUrl":web})).unwrap();
+        assert_eq!(method, "captcha");
+        assert_eq!(&*token, "answer");
+    }
+}
+
+#[test]
+fn reader_waits_for_lifecycle_and_cancels_before_io() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    };
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let lock = jobs::account_lock(tmp.path(), "a");
+    let removing = lock.write().unwrap();
+    let epoch = Arc::new(AtomicU64::new(1));
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut record = json!({"protonBody":true,"remote":"m"});
+            tx.send(None).unwrap();
+            let err = jobs::proton_body(&store, "a", &mut record, Some((&epoch, 1))).unwrap_err();
+            tx.send(Some(err.to_string())).unwrap();
+        });
+        assert_eq!(rx.recv().unwrap(), None);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        epoch.store(2, Ordering::Release);
+        drop(removing);
+        assert_eq!(rx.recv().unwrap().as_deref(), Some("Selection changed."));
+    });
+}
+
+#[test]
+fn fetch_encrypted_attachments_and_signed_mime() {
+    use pgp::{
+        composed::{DetachedSignature, MessageBuilder},
+        crypto::{hash::HashAlgorithm, sym::SymmetricKeyAlgorithm},
+        packet::PacketParser,
+        ser::Serialize,
+        types::Password,
+    };
+    use rand::rngs::OsRng;
+    let mut key = test_key("abc");
+    let private = json!({"ID":"key","Primary":1,"Active":1,"PrivateKey":key.to_armored_string(Default::default()).unwrap()});
+    let users = json!({"User":{"Keys":[private]}});
+    key.primary_key
+        .remove_password(&Password::from("abc"))
+        .unwrap();
+    let public = key.to_public_key();
+    let armored = public.to_armored_string(Default::default()).unwrap();
+    let encrypt = |bytes: &[u8]| {
+        let mut builder = MessageBuilder::from_bytes("", bytes.to_vec())
+            .seipd_v1(OsRng, SymmetricKeyAlgorithm::AES256);
+        builder
+            .encrypt_to_key(OsRng, &public.public_subkeys[0].key)
+            .unwrap();
+        builder.to_vec(OsRng).unwrap()
+    };
+    let sign = |bytes: &[u8]| {
+        DetachedSignature::sign_binary_data(
+            OsRng,
+            &key.primary_key,
+            &Password::empty(),
+            HashAlgorithm::Sha256,
+            bytes,
+        )
+        .unwrap()
+    };
+    let bytes = b"attachment";
+    let raw = encrypt(bytes);
+    let packet = PacketParser::new(&raw[..])
+        .next()
+        .unwrap()
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    let data = raw.strip_prefix(&packet[..]).unwrap().to_vec();
+    let file = json!({"Name":"file.txt","ID":"file","MIMEType":"text/plain","KeyPackets":B64.encode(&packet),
+        "EncSignature":B64.encode(encrypt(&sign(bytes).to_bytes().unwrap()))});
+    let part = "Content-Type: text/plain\r\n\r\nverified text";
+    let signature = sign(part.as_bytes())
+        .to_armored_string(Default::default())
+        .unwrap();
+    let mime = format!("Content-Type: multipart/signed; boundary=b; protocol=\"application/pgp-signature\"\r\n\r\n--b\r\n{part}\r\n--b\r\nContent-Type: application/pgp-signature\r\n\r\n  {signature}\r\n--b--\r\n");
+    let body = |text: &str| {
+        let mut builder = MessageBuilder::from_bytes("", text.as_bytes().to_vec())
+            .seipd_v1(OsRng, SymmetricKeyAlgorithm::AES256);
+        builder
+            .encrypt_to_key(OsRng, &public.public_subkeys[0].key)
+            .unwrap();
+        builder
+            .to_armored_string(OsRng, Default::default())
+            .unwrap()
+    };
+    let valid = body(&mime);
+    let invalid = body(&mime.replace("verified text", "changed text"));
+    let unsigned = body("<b>hello</b>");
+    let (base, _) = fixtures::http_bytes(move |r| {
+        let mut result = match r.path.as_str() {
+            "/core/v4/addresses" => {
+                json!({"Addresses":[{"ID":"a","Email":"test@example.test","Status":1,"Send":1,"Keys":[private]}]})
+            }
+            "/mail/v4/attachments/file" => return (200, vec![], data.clone()),
+            "/mail/v4/messages/files" => {
+                json!({"Message":{"Sender":{"Address":"test@example.test"},"Attachments":[file]}})
+            }
+            "/mail/v4/messages/good" | "/mail/v4/messages/bad" | "/mail/v4/messages/unsigned" => {
+                let (content, kind) = if r.path.ends_with("good") {
+                    (&valid, "multipart/signed")
+                } else if r.path.ends_with("bad") {
+                    (&invalid, "multipart/signed")
+                } else {
+                    (&unsigned, "Text/HTML")
+                };
+                json!({"Message":{"Sender":{"Address":"test@example.test"},"Body":content,"MIMEType":kind}})
+            }
+            p if p.starts_with("/core/v4/keys?Email=test") => {
+                json!({"RecipientType":1,"Keys":[{"Flags":3,"PublicKey":"broken"},{"Flags":3,"PublicKey":armored}]})
+            }
+            _ => return (404, vec![], vec![]),
+        };
+        result["Code"] = json!(1000);
+        (200, vec![], serde_json::to_vec(&result).unwrap())
+    });
+    let client = api(&config(&base));
+    let files = client.fetch(&users, "files", true).unwrap();
+    assert_eq!(
+        files["attachments"][0]["protonSignature"],
+        "Signature verified"
+    );
+    assert_eq!(files["attachments"][0]["contentBytes"], B64.encode(bytes));
+    for (id, status) in [
+        ("good", "Signature verified"),
+        ("bad", "Invalid signature"),
+        ("unsigned", "Unsigned"),
+    ] {
+        let msg = client.fetch(&users, id, false).unwrap();
+        assert_eq!(msg["protonSignature"], status, "{id}");
+        if id == "unsigned" {
+            assert!(val(&msg, "/html").contains("hello"));
+        }
+    }
 }

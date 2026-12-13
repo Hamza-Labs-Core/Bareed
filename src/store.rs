@@ -5544,6 +5544,14 @@ impl Store {
                 msg[k] = v.clone();
             }
         }
+        // Snapshots do not tell us which drafts were edited or sent since the last cursor.
+        if patch["protonBody"] == true && old.as_ref().is_some_and(|m| m["isDraft"] == true) {
+            for field in ["body", "html", "pictureHtml", "attachments", "attachmentsSkipped", "protonSignature"] {
+                if !patch_obj.contains_key(field) {
+                    msg.as_object_mut().unwrap().remove(field);
+                }
+            }
+        }
         if patch_obj.contains_key("categories") && msg["categories"].is_array() {
             let mut merged = crate::categories::names_of(&msg);
             if let Some(previous) = &old {
@@ -5609,7 +5617,12 @@ impl Store {
             let Some(bytes) = self.db.get(hit?.1)? else {
                 continue;
             };
-            let id = val(&self.unpack(&bytes)?, "/id");
+            let brief = self.unpack(&bytes)?;
+            // All Mail also indexes messages owned by other folders.
+            if brief["folder"].as_str().is_some_and(|owner| owner != folder) {
+                continue;
+            }
+            let id = val(&brief, "/id");
             self.retrying(|| self.prune_one(account, folder, seen, &id))?;
         }
         Ok(())

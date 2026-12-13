@@ -295,6 +295,17 @@ pub(crate) fn proton_body(
     record: &mut Value,
     selection: Option<Selection<'_>>,
 ) -> Result<()> {
+    let lock = account_lock(&s.root, account);
+    let _guard = lock.read().unwrap_or_else(|e| e.into_inner());
+    proton_body_locked(s, account, record, selection)
+}
+
+fn proton_body_locked(
+    s: &Store,
+    account: &str,
+    record: &mut Value,
+    selection: Option<Selection<'_>>,
+) -> Result<()> {
     if record["protonBody"] != true || record["body"].is_object() {
         return Ok(());
     }
@@ -1345,7 +1356,7 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
             .as_deref()
         {
             let mut original = s.record(account, "Mail", source)?;
-            proton_body(s, account, &mut original, None)?;
+            proton_body_locked(s, account, &mut original, None)?;
             if original["protonBody"] == true {
                 draft["protonParent"] = original["remote"].clone();
                 draft["protonAction"] = json!(if forward { 2 } else if draft["replyMethod"] == "replyAll" { 1 } else { 0 });
@@ -1755,7 +1766,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 return Err("Only messages can be printed here.".into());
             }
             let mut record = s.record(account, &kind, &id)?;
-            proton_body(s, account, &mut record, None)?;
+            proton_body_locked(s, account, &mut record, None)?;
             let html = crate::print::render_message(&record, kind == "drafts");
             let path = crate::print::write_document(&s.root, &html)?;
             let note = crate::print::launch(&path)?;
@@ -1781,7 +1792,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 &chrono::Local,
                 members.into_iter().map(|mid| {
                     let mut m = s.record(account, "Mail", mid)?;
-                    proton_body(s, account, &mut m, None)?;
+                    proton_body_locked(s, account, &mut m, None)?;
                     Ok(m)
                 }),
                 crate::print::MAX_CONVERSATION_BYTES,

@@ -126,15 +126,31 @@ impl Client {
         crate::proton_prompt::ask(kind, url)
     }
     fn verify_human(&self, d: &Value) -> Result<(String, Zeroizing<String>)> {
-        let _challenge = required(d, "/HumanVerificationToken")?;
+        let challenge = required(d, "/HumanVerificationToken")?;
         let url = val(d, "/WebUrl");
         if !url.is_empty() && !crate::proton_prompt::allowed(&url) {
             return Err("Unexpected Proton verification page.".into());
         }
+        let mut url = if url.is_empty() {
+            let mut fallback = url::Url::parse("https://verify.proton.me/?methods=captcha")?;
+            fallback.query_pairs_mut().append_pair("token", &challenge);
+            fallback
+        } else {
+            url::Url::parse(&url)?
+        };
+        let params = url
+            .query_pairs()
+            .filter(|(name, _)| name != "embed")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect::<Vec<_>>();
+        url.query_pairs_mut()
+            .clear()
+            .extend_pairs(params)
+            .append_pair("embed", "true");
         let methods = list(d, "HumanVerificationMethods")?;
         let choices = ["captcha", "email", "sms"]
             .into_iter()
-            .filter(|m| (*m != "captcha" || !url.is_empty()) && methods.iter().any(|v| v == m))
+            .filter(|m| methods.iter().any(|v| v == m))
             .collect::<Vec<_>>();
         let selected = if choices.len() > 1 {
             Some(self.prompt("choose", &choices.join(","))?)
@@ -146,9 +162,7 @@ impl Client {
                 continue;
             }
             match method {
-                "captcha" if !url.is_empty() => {
-                    return Ok((method.into(), self.prompt(method, &url)?))
-                }
+                "captcha" => return Ok((method.into(), self.prompt(method, url.as_str())?)),
                 "email" | "sms" => {
                     let destination = self.prompt(
                         if method == "email" {

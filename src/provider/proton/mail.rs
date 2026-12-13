@@ -254,12 +254,13 @@ impl Client {
                 }
                 let mut msg = self.describe(io, &item, &mut catalogue)?;
                 // Message updates can replace the encrypted draft body and files.
-                if change["Action"] == 2 && msg["isDraft"] == true {
+                if change["Action"] == 2 {
                     for field in [
                         "body",
                         "html",
                         "pictureHtml",
                         "attachments",
+                        "attachmentsSkipped",
                         "protonSignature",
                     ] {
                         msg[field] = Value::Null;
