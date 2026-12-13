@@ -32,6 +32,8 @@ const ALIAS_HOPS: usize = 64;
 const WRITE_ATTEMPTS: u32 = 6;
 /// Messages of one conversation the migration indexes in one transaction.
 const INDEX_BATCH: usize = 256;
+/// Messages "Always move" reclassifies in one transaction.
+const RECLASSIFY_BATCH: usize = 64;
 /// Whether a store error is a lock conflict or a busy store, which clears
 /// once the other writer is done.
 fn transient(e: &(dyn std::error::Error + 'static)) -> bool {
@@ -344,6 +346,7 @@ impl Store {
         #[cfg(windows)]
         let _ = store.adopt_msal_tokens();
         store.resync_outlook_for_html()?;
+        store.check_outlook_sync_schema()?;
         store.plan_outlook_conversations()?;
         // A profile without mail has nothing to index.
         let indexed = key(&["settings", "conversation-index"]);
@@ -354,6 +357,8 @@ impl Store {
         if store.db.get(&focused_indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
             store.db.put(focused_indexed, b"1")?;
         }
+        // Clean up expired print files from earlier runs at startup (Store::open runs off the UI thread).
+        crate::print::sweep_root(root, crate::print::PRINT_LIFETIME);
         Ok(store)
     }
     /// Bareed 0.6.1 and earlier did not keep Outlook's conversation IDs.
@@ -467,6 +472,33 @@ impl Store {
             }
         }
         self.db.put(done, b"1")?;
+        Ok(())
+    }
+    /// Drops saved Graph delta cursors for Outlook accounts whenever
+    /// `graph::SYNC_SCHEMA_VERSION` advances (e.g. adding
+    /// `inferenceClassification` to `$select`), so the next sync re-selects
+    /// the new fields instead of replaying an older delta URL's `$select`.
+    /// IMAP/Proton cursors are untouched.
+    fn check_outlook_sync_schema(&self) -> Result<()> {
+        let key_ver = key(&["settings", "outlook-sync-schema"]);
+        let want = crate::provider::graph::SYNC_SCHEMA_VERSION.to_be_bytes();
+        if self.db.get(&key_ver)?.as_deref() == Some(want.as_slice()) {
+            return Ok(());
+        }
+        for row in self.rows(key(&["account"])) {
+            let config = self.unpack(&row?.1)?;
+            if config["provider"] != "outlook" {
+                continue;
+            }
+            let cursors: Vec<Box<[u8]>> = self
+                .rows(key(&["cursor", &val(&config, "/id")]))
+                .map(|r| r.map(|(k, _)| k))
+                .collect::<std::result::Result<_, _>>()?;
+            for cursor in cursors {
+                self.db.delete(cursor)?;
+            }
+        }
+        self.db.put(key_ver, want)?;
         Ok(())
     }
     /// Bareed 0.4 and earlier kept Microsoft sign-ins in a DPAPI-protected
@@ -761,7 +793,8 @@ impl Store {
         let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
         tx.delete(&k)?;
         for family in [
-            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "correspondent", "cursor", "dirty", "label", "list",
+            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "correspondent", "cursor", "dirty",
+            "focused-reindex", "label", "list",
             "members", "msgid", "organizer-version", "override", "pending", "record", "refby", "reindex", "reminded", "remote", "search",
             "sequence", "signature", "tablist", "tabstat", "tabthread", "thread", "topic",
         ] {
@@ -777,6 +810,8 @@ impl Store {
         }
         self.commit(tx)?;
         self.calendar.bump();
+        // Purge generated print files when a mailbox is removed so deleted mail never lingers on disk.
+        crate::print::sweep_root(&self.root, Duration::ZERO);
         // A mailbox removed before Bareed ever adopted its old sign-in.
         #[cfg(windows)]
         let _ = self.forget_msal_account(&config);
@@ -1494,57 +1529,286 @@ impl Store {
     }
     /// Indexes messages stored by Bareed 0.6.3 and earlier into `tablist`,
     /// `tabthread` and `tabstat`, in batches on a startup worker.
+    ///
+    /// Targeted and resumable: writes only the new tab index keys/counters
+    /// (never rewriting unrelated indexes or unchanged encrypted message
+    /// records), classifies legacy IMAP/Proton messages using stored headers
+    /// or sender heuristics + Sent correspondence + user overrides,
+    /// checkpoints after each batch, persists failed IDs in `focused-reindex`
+    /// for retry, and only marks complete once every message is covered.
     pub fn index_focused(&self) -> Result<bool> {
+        self.index_focused_in(INDEX_BATCH, usize::MAX)
+    }
+    /// `index_focused` in batches of `size`, stopping after `batches`.
+    pub fn index_focused_in(&self, size: usize, batches: usize) -> Result<bool> {
         let done = key(&["settings", "focused-index"]);
         if self.db.get(&done)?.is_some() {
             return Ok(false);
         }
-        let mut batch: Vec<(String, String)> = vec![];
-        let mut indexed = false;
-        let flush = |batch: &mut Vec<(String, String)>, indexed: &mut bool| -> Result<()> {
-            if batch.is_empty() {
-                return Ok(());
-            }
-            let items = std::mem::take(batch);
-            if self.retrying(|| self.index_focused_batch(&items)).is_err() {
-                for item in &items {
-                    let _ = self.retrying(|| self.index_focused_batch(std::slice::from_ref(item)));
+        let (mut indexed, mut first_error) = self.index_focused_set_aside()?;
+        let corr_done = key(&["settings", "focused-correspondents-done"]);
+        if self.db.get(&corr_done)?.is_none() {
+            self.seed_legacy_correspondents(size)?;
+            self.db.put(&corr_done, b"1")?;
+        }
+        let scanned = key(&["settings", "focused-index-scanned"]);
+        let checkpoint = key(&["settings", "focused-index-at"]);
+        let mut reached_end = self.db.get(&scanned)?.is_some();
+        if !reached_end {
+            let resume = self.db.get(&checkpoint)?;
+            let prefix = key(&["brief"]);
+            let mut bounds = ReadOptions::default();
+            bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+            let mode = match &resume {
+                Some(at) => IteratorMode::From(at, Direction::Forward),
+                None => IteratorMode::Start,
+            };
+            let (mut batch, mut left) = (Vec::<(String, String)>::new(), batches);
+            let mut last: Option<Box<[u8]>> = None;
+            let mut rows = self.db.iterator_opt(mode, bounds);
+            loop {
+                let row = rows.next().transpose()?;
+                let end = row.is_none();
+                if let Some((k, _)) = row {
+                    if resume.as_deref() == Some(&*k) {
+                        continue;
+                    }
+                    let parts = split_key(&k);
+                    if parts.len() == 3 {
+                        batch.push((
+                            String::from_utf8_lossy(parts[1]).into_owned(),
+                            String::from_utf8_lossy(parts[2]).into_owned(),
+                        ));
+                    }
+                    last = Some(k);
+                }
+                if batch.len() == size || (end && !batch.is_empty()) {
+                    if left == 0 {
+                        break;
+                    }
+                    if let Some(err) = self.index_focused_resilient(&batch)? {
+                        first_error.get_or_insert(err);
+                    }
+                    indexed = true;
+                    batch.clear();
+                    left -= 1;
+                    if let Some(at) = &last {
+                        self.db.put(&checkpoint, at)?;
+                    }
+                }
+                if end {
+                    self.db.put(&scanned, b"1")?;
+                    self.db.delete(&checkpoint)?;
+                    reached_end = true;
+                    break;
                 }
             }
-            *indexed = true;
-            Ok(())
-        };
-        for row in self.rows(key(&["brief"])) {
-            let (k, _) = row?;
-            let parts = split_key(&k);
-            if parts.len() == 3 {
-                batch.push((
-                    String::from_utf8_lossy(parts[1]).into_owned(),
-                    String::from_utf8_lossy(parts[2]).into_owned(),
-                ));
-            }
-            if batch.len() >= INDEX_BATCH {
-                flush(&mut batch, &mut indexed)?;
-            }
         }
-        flush(&mut batch, &mut indexed)?;
-        self.db.put(&done, b"1")?;
-        self.revision.fetch_add(1, Ordering::Release);
+        if indexed {
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+        if reached_end {
+            let remaining = self.rows(key(&["focused-reindex"])).count();
+            if remaining == 0 {
+                self.db.put(&done, b"1")?;
+                self.db.delete(&scanned)?;
+                self.revision.fetch_add(1, Ordering::Release);
+                return Ok(indexed);
+            }
+            let detail = first_error.unwrap_or_else(|| "one or more messages could not be indexed".into());
+            return Err(format!("Focused Inbox indexing incomplete ({remaining} failed): {detail}").into());
+        }
+        if let Some(err) = first_error {
+            return Err(format!("Focused Inbox indexing encountered an error: {err}").into());
+        }
         Ok(indexed)
     }
+    /// Seeds `correspondent` keys from legacy Sent messages of IMAP/Proton
+    /// accounts so local Focused Inbox classification recognizes prior
+    /// correspondence during migration without rewriting any message records.
+    fn seed_legacy_correspondents(&self, size: usize) -> Result<()> {
+        let mut targets: Vec<(String, Vec<String>)> = vec![];
+        for row in self.rows(key(&["account"])) {
+            let config = self.unpack(&row?.1)?;
+            let provider = val(&config, "/provider");
+            if !matches!(provider.as_str(), "imap" | "proton") {
+                continue;
+            }
+            let account = val(&config, "/id");
+            if account.is_empty() {
+                continue;
+            }
+            let mut folders: BTreeSet<String> = ["Sent", "Sent Items", "Sent Mail"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            for f in config["folders"].as_array().into_iter().flatten() {
+                if val(f, "/role") == "sent" {
+                    let fid = val(f, "/id");
+                    if !fid.is_empty() {
+                        folders.insert(fid);
+                    }
+                }
+            }
+            targets.push((account, folders.into_iter().collect()));
+        }
+        for (account, folders) in targets {
+            for folder in folders {
+                let mut ids = vec![];
+                for hit in self.rows(key(&["list", &account, &folder])) {
+                    let (k, _) = hit?;
+                    if let Some(id_bytes) = split_key(&k).get(4) {
+                        ids.push(String::from_utf8_lossy(id_bytes).into_owned());
+                    }
+                }
+                for chunk in ids.chunks(size.max(1)) {
+                    let mut addrs = vec![];
+                    for id in chunk {
+                        let Some(bytes) = self.db.get(Self::record_key(&account, "Mail", id))? else {
+                            continue;
+                        };
+                        let Ok(msg) = self.unpack(&bytes) else {
+                            continue;
+                        };
+                        for field in ["toRecipients", "ccRecipients"] {
+                            for r in msg[field].as_array().into_iter().flatten() {
+                                let addr = val(r, "/emailAddress/address").trim().to_lowercase();
+                                if !addr.is_empty() {
+                                    addrs.push(addr);
+                                }
+                            }
+                        }
+                    }
+                    if !addrs.is_empty() {
+                        self.note_correspondents(&account, &addrs)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Indexes a batch into the tab index, retrying lock conflicts; if the
+    /// batch still fails, tries each message on its own and persists any
+    /// failing IDs in `focused-reindex` for retry.
+    fn index_focused_resilient(&self, batch: &[(String, String)]) -> Result<Option<String>> {
+        if self.retrying(|| self.index_focused_batch(batch)).is_ok() {
+            return Ok(None);
+        }
+        let mut first_error = None;
+        for item in batch {
+            if let Err(e) = self.retrying(|| self.index_focused_batch(std::slice::from_ref(item))) {
+                self.db.put(key(&["focused-reindex", &item.0, &item.1]), b"")?;
+                first_error.get_or_insert_with(|| e.to_string());
+            }
+        }
+        Ok(first_error)
+    }
+    /// Retries messages persisted in `focused-reindex` by an earlier run.
+    fn index_focused_set_aside(&self) -> Result<(bool, Option<String>)> {
+        let keys: Vec<Box<[u8]>> = self
+            .rows(key(&["focused-reindex"]))
+            .map(|r| r.map(|(k, _)| k))
+            .collect::<std::result::Result<_, _>>()?;
+        let mut indexed = false;
+        let mut first_error = None;
+        for k in keys {
+            let parts = split_key(&k);
+            if parts.len() != 3 {
+                self.db.delete(&k)?;
+                continue;
+            }
+            let item = (
+                String::from_utf8_lossy(parts[1]).into_owned(),
+                String::from_utf8_lossy(parts[2]).into_owned(),
+            );
+            match self.retrying(|| self.index_focused_batch(std::slice::from_ref(&item))) {
+                Ok(()) => {
+                    self.db.delete(&k)?;
+                    indexed = true;
+                }
+                Err(e) => {
+                    first_error.get_or_insert_with(|| e.to_string());
+                }
+            }
+        }
+        Ok((indexed, first_error))
+    }
+    /// Targeted tab-index migration for one batch: locks message records in key
+    /// order, writes only `tablist`, `tabthread` and `tabstat` (never touching
+    /// unrelated indexes or rewriting unchanged encrypted records), and runs
+    /// the local IMAP classifier for legacy IMAP/Proton messages.
     fn index_focused_batch(&self, batch: &[(String, String)]) -> Result<()> {
         let mut batch = batch.to_vec();
         batch.sort();
+        batch.dedup();
         let tx = self.tx();
+        let mut tab_deltas: std::collections::BTreeMap<(String, String, &'static str), (i64, i64)> = Default::default();
+        let mut providers: std::collections::HashMap<&str, Option<String>> = Default::default();
         for (account, id) in &batch {
-            let Some(data) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+            let mk = Self::record_key(account, "Mail", id);
+            let Some(data) = tx.get_for_update(&mk, true)? else {
                 continue;
             };
-            let msg = self.unpack(&data)?;
+            let mut msg = self.unpack(&data)?;
+            // Already indexed by a concurrent write or earlier run.
             if tx.get_for_update(self.tab_key(account, id, &msg), true)?.is_some() {
                 continue;
             }
-            self.write_mail(&tx, account, id, Some(&msg), &msg)?;
+            let folder = val(&msg, "/folder");
+            let provider = providers
+                .entry(account.as_str())
+                .or_insert_with(|| self.provider_of(account))
+                .as_deref();
+            let mut msg_changed = false;
+            if msg["inferenceClassification"].is_null()
+                && matches!(provider, Some("imap" | "proton"))
+                && !self.is_sent_folder(account, &folder)
+            {
+                let sender = crate::focused::sender_address(&msg);
+                let ov = self.sender_override_tx(&tx, account, &sender)?;
+                let corr = self.is_correspondent_tx(&tx, account, &sender)?;
+                let classified = crate::focused::classify_imap(&msg, ov.as_deref(), corr);
+                if classified != crate::focused::FOCUSED {
+                    msg["inferenceClassification"] = json!(classified);
+                    msg_changed = true;
+                }
+            }
+            let tab = crate::focused::classification_of(&msg);
+            let sort = format!("{:016x}", !(received_micros(&msg).max(0) as u64));
+            let group = self.group(&tx, account, id, &msg)?;
+            let summary_key = key(&["brief", account, id]);
+            let tkey = key(&["tablist", account, &folder, tab, &sort, id]);
+            if tx.get_for_update(&tkey, true)?.is_some() {
+                continue;
+            }
+            tx.put(tkey, &summary_key)?;
+            tx.put(key(&["tabthread", account, &folder, tab, &sort, &group, id]), &summary_key)?;
+            // Only rewrite the small brief summary if its effective tab disagrees.
+            if let Some(brief_bytes) = tx.get_for_update(&summary_key, true)? {
+                let mut brief = self.unpack(&brief_bytes)?;
+                let brief_tab = crate::focused::normalize(&val(&brief, "/tab")).unwrap_or(crate::focused::FOCUSED);
+                if brief_tab != tab {
+                    brief["tab"] = json!(tab);
+                    tx.put(&summary_key, self.pack(&brief))?;
+                }
+            }
+            if msg_changed {
+                tx.put(&mk, self.pack(&msg))?;
+            }
+            let unread = if msg["isRead"] == true { 0 } else { 1 };
+            let entry = tab_deltas.entry((account.clone(), folder, tab)).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += unread;
+        }
+        let mut by_account: std::collections::BTreeMap<&str, Vec<(String, &'static str, i64, i64)>> = Default::default();
+        for ((account, folder, tab), (dt, du)) in &tab_deltas {
+            by_account
+                .entry(account.as_str())
+                .or_default()
+                .push((folder.clone(), *tab, *dt, *du));
+        }
+        for (account, deltas) in by_account {
+            self.adjust_tabstat(&tx, account, &deltas)?;
         }
         tx.commit()?;
         Ok(())
@@ -1607,11 +1871,7 @@ impl Store {
                 skip -= 1;
                 continue;
             }
-            let (total, unread) = if tab.is_none() {
-                counts(snapshot.get(key(&["convstat", account, folder, &tag]))?)
-            } else {
-                (0, 0)
-            };
+            let (total, unread) = counts(snapshot.get(key(&["convstat", account, folder, &tag]))?);
             // One conversation's members, newest first; only the first few are read.
             let members = key(&["conv", account, folder, &tag]);
             let mut bounds = ReadOptions::default();
@@ -1620,6 +1880,9 @@ impl Store {
             let mut tab_unread = false;
             // Every member's ID, so the row's actions cover all it counts.
             for member in snapshot.iterator_opt(IteratorMode::Start, bounds) {
+                if cancelled() {
+                    break;
+                }
                 let (k, summary) = member?;
                 let parts = split_key(&k);
                 let Some(id_bytes) = parts.get(5) else {
@@ -1631,6 +1894,14 @@ impl Store {
                         let sort = parts.get(4).map(|p| String::from_utf8_lossy(p)).unwrap_or_default();
                         if snapshot.get(key(&["tablist", account, folder, t, &sort, &id_str]))?.is_some() {
                             ids.push(id_str);
+                            // If this conversation still has unread mail we haven't seen in this tab yet,
+                            // check this member's summary too so conversations >100 members stay exact.
+                            if !tab_unread && (total == 0 || unread > 0) {
+                                if let Some(bytes) = snapshot.get(summary)? {
+                                    let v = self.unpack(&bytes)?;
+                                    tab_unread |= v["read"] != true;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -1707,6 +1978,9 @@ impl Store {
                     }
                     children.push(entry);
                 }
+            }
+            if cancelled() {
+                break;
             }
             let Some(mut row) = row else { continue };
             if tab.is_some() && skip > 0 {
@@ -1979,21 +2253,36 @@ impl Store {
         Ok(out)
     }
     /// Unread counts for the Focused and Other tabs of `folder` (usually Inbox).
+    #[cfg(test)]
     pub fn inbox_unread_counts(&self, account: &str, folder: &str) -> Result<(u64, u64)> {
-        if folder.is_empty() {
+        self.inbox_unread_counts_cancellable(account, folder, &|| false)
+    }
+    /// Like [`Self::inbox_unread_counts`], reading both counters from one
+    /// consistent snapshot when indexed and honoring `cancelled` during the
+    /// pre-migration fallback scan so the list reader is never blocked.
+    pub fn inbox_unread_counts_cancellable(
+        &self,
+        account: &str,
+        folder: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(u64, u64)> {
+        if folder.is_empty() || cancelled() {
             return Ok((0, 0));
         }
-        if self.focused_index_ready()? {
-            let focused = counts(self.db.get(key(&["tabstat", account, folder, crate::focused::FOCUSED]))?).1;
-            let other = counts(self.db.get(key(&["tabstat", account, folder, crate::focused::OTHER]))?).1;
+        let snapshot = self.db.snapshot();
+        if snapshot.get(key(&["settings", "focused-index"]))?.is_some() {
+            let focused = counts(snapshot.get(key(&["tabstat", account, folder, crate::focused::FOCUSED]))?).1;
+            let other = counts(snapshot.get(key(&["tabstat", account, folder, crate::focused::OTHER]))?).1;
             return Ok((focused, other));
         }
-        let snapshot = self.db.snapshot();
         let prefix = key(&["list", account, folder]);
         let mut bounds = ReadOptions::default();
         bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
         let (mut focused, mut other) = (0u64, 0u64);
         for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
+            if cancelled() {
+                return Ok((0, 0));
+            }
             let Some(bytes) = snapshot.get(hit?.1)? else { continue };
             let v = self.unpack(&bytes)?;
             if v["read"] == true {
@@ -2246,7 +2535,9 @@ impl Store {
             .collect()
     }
     /// Moves every message in `folder` (Inbox) from `address` to `classify_as`.
-    /// Locks matching records in key order and retries lock conflicts.
+    /// Processes matching records in bounded sorted batches with per-batch
+    /// commit and lock-conflict retry so large senders never hold one huge
+    /// transaction and partial progress survives retries cleanly.
     pub fn reclassify_sender_in_inbox(
         &self,
         account: &str,
@@ -2255,6 +2546,18 @@ impl Store {
         classify_as: &str,
         queue_remote: bool,
     ) -> Result<usize> {
+        self.reclassify_sender_in_inbox_in(account, folder, address, classify_as, queue_remote, RECLASSIFY_BATCH)
+    }
+    /// Like [`Self::reclassify_sender_in_inbox`], with an explicit transaction batch size.
+    pub fn reclassify_sender_in_inbox_in(
+        &self,
+        account: &str,
+        folder: &str,
+        address: &str,
+        classify_as: &str,
+        queue_remote: bool,
+        batch_size: usize,
+    ) -> Result<usize> {
         let addr = address.trim().to_lowercase();
         let Some(target) = crate::focused::normalize(classify_as) else {
             return Err("Unknown inbox tab.".into());
@@ -2262,9 +2565,13 @@ impl Store {
         if addr.is_empty() || folder.is_empty() {
             return Ok(0);
         }
+        let snapshot = self.db.snapshot();
+        let prefix = key(&["list", account, folder]);
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
         let mut ids = vec![];
-        for hit in self.rows(key(&["list", account, folder])) {
-            let Some(bytes) = self.db.get(hit?.1)? else { continue };
+        for hit in snapshot.iterator_opt(IteratorMode::Start, bounds) {
+            let Some(bytes) = snapshot.get(hit?.1)? else { continue };
             let brief = self.unpack(&bytes)?;
             if val(&brief, "/address").trim().eq_ignore_ascii_case(&addr) {
                 let id = val(&brief, "/id");
@@ -2278,37 +2585,42 @@ impl Store {
         }
         ids.sort();
         ids.dedup();
-        self.retrying(|| {
-            let tx = self.tx();
-            let mut changed = 0;
-            for id in &ids {
-                let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
-                    continue;
-                };
-                let old = self.unpack(&bytes)?;
-                if old["folder"] != folder
-                    || !val(&old, "/from/emailAddress/address").trim().eq_ignore_ascii_case(&addr)
-                {
-                    continue;
+        let mut total_changed = 0usize;
+        for chunk in ids.chunks(batch_size.max(1)) {
+            let moved = self.retrying(|| {
+                let tx = self.tx();
+                let mut changed = 0;
+                for id in chunk {
+                    let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+                        continue;
+                    };
+                    let old = self.unpack(&bytes)?;
+                    if old["folder"] != folder
+                        || !val(&old, "/from/emailAddress/address").trim().eq_ignore_ascii_case(&addr)
+                    {
+                        continue;
+                    }
+                    if crate::focused::classification_of(&old) == target
+                        && old["inferenceClassification"].as_str() == Some(target)
+                    {
+                        continue;
+                    }
+                    let mut msg = old.clone();
+                    msg["inferenceClassification"] = json!(target);
+                    if queue_remote && account != "sample" {
+                        self.queued(&tx, account, id, &json!({"type":"classify","value":target}))?;
+                    }
+                    self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                    changed += 1;
                 }
-                if crate::focused::classification_of(&old) == target
-                    && old["inferenceClassification"].as_str() == Some(target)
-                {
-                    continue;
+                if changed > 0 {
+                    self.commit(tx)?;
                 }
-                let mut msg = old.clone();
-                msg["inferenceClassification"] = json!(target);
-                if queue_remote && account != "sample" {
-                    self.queued(&tx, account, id, &json!({"type":"classify","value":target}))?;
-                }
-                self.write_mail(&tx, account, id, Some(&old), &msg)?;
-                changed += 1;
-            }
-            if changed > 0 {
-                self.commit(tx)?;
-            }
-            Ok(changed)
-        })
+                Ok(changed)
+            })?;
+            total_changed += moved;
+        }
+        Ok(total_changed)
     }
     /// True if the user has previously sent mail to `address` from `account`.
     #[cfg(test)]
@@ -2705,16 +3017,105 @@ impl Store {
         Ok(())
     }
     /// Makes the profile look as Bareed 0.6.3 left it: no Focused Inbox tab
-    /// index or counters.
+    /// index, counters, or migration markers.
     #[cfg(test)]
     pub fn forget_focused_index(&self) -> Result<()> {
-        for family in ["tablist", "tabthread", "tabstat"] {
+        for family in ["tablist", "tabthread", "tabstat", "focused-reindex"] {
             for row in self.rows(key(&[family])) {
                 self.db.delete(row?.0)?;
             }
         }
-        self.db.delete(key(&["settings", "focused-index"]))?;
+        for setting in [
+            "focused-index",
+            "focused-index-at",
+            "focused-index-scanned",
+            "focused-correspondents-done",
+        ] {
+            self.db.delete(key(&["settings", setting]))?;
+        }
         Ok(())
+    }
+    /// Makes the profile look like a genuine pre-Focused-Inbox profile: strips
+    /// `inferenceClassification` from stored Mail records, strips `tab` from
+    /// `brief` summaries, removes `correspondent` keys, and forgets the tab index.
+    #[cfg(test)]
+    pub fn make_legacy_focused_profile(&self) -> Result<()> {
+        self.forget_focused_index()?;
+        for row in self.rows(key(&["correspondent"])) {
+            self.db.delete(row?.0)?;
+        }
+        for row in self.rows(key(&["brief"])) {
+            let (k, v) = row?;
+            let mut brief = self.unpack(&v)?;
+            if let Some(obj) = brief.as_object_mut() {
+                if obj.remove("tab").is_some() {
+                    self.db.put(&k, self.pack(&brief))?;
+                }
+            }
+        }
+        for row in self.rows(key(&["record"])) {
+            let (k, v) = row?;
+            let parts = split_key(&k);
+            if parts.get(2).copied() != Some(b"Mail".as_slice()) {
+                continue;
+            }
+            let mut msg = self.unpack(&v)?;
+            if let Some(obj) = msg.as_object_mut() {
+                if obj.remove("inferenceClassification").is_some() {
+                    self.db.put(&k, self.pack(&msg))?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Writes an unversioned pre-upgrade cursor and clears the Outlook sync
+    /// schema marker, simulating a profile upgraded from Bareed 0.6.3.
+    #[cfg(test)]
+    pub fn set_legacy_cursor(&self, account: &str, folder: &str, value: &Value) -> Result<()> {
+        self.db.put(
+            key(&["cursor", account, folder]),
+            self.pack(&json!({"folder":folder,"value":value})),
+        )?;
+        self.db.delete(key(&["settings", "outlook-sync-schema"]))?;
+        Ok(())
+    }
+    /// Corrupts a stored Mail record's bytes directly (for migration fault-injection tests).
+    #[cfg(test)]
+    pub fn corrupt_mail_record(&self, account: &str, id: &str) -> Result<()> {
+        self.db.put(Self::record_key(account, "Mail", id), b"corrupted-record")?;
+        Ok(())
+    }
+    /// Raw encrypted bytes of a stored Mail record (for verifying migration doesn't rewrite it).
+    #[cfg(test)]
+    pub fn raw_mail_record(&self, account: &str, id: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.db.get(Self::record_key(account, "Mail", id))?)
+    }
+    /// Restores raw encrypted bytes of a stored Mail record (for fault-injection recovery tests).
+    #[cfg(test)]
+    pub fn restore_raw_mail_record(&self, account: &str, id: &str, bytes: &[u8]) -> Result<()> {
+        self.db.put(Self::record_key(account, "Mail", id), bytes)?;
+        Ok(())
+    }
+    /// Returns IDs currently persisted in `focused-reindex` for retry.
+    #[cfg(test)]
+    pub fn focused_reindex_ids(&self) -> Result<Vec<(String, String)>> {
+        let mut out = vec![];
+        for row in self.rows(key(&["focused-reindex"])) {
+            let (k, _) = row?;
+            let parts = split_key(&k);
+            if parts.len() == 3 {
+                out.push((
+                    String::from_utf8_lossy(parts[1]).into_owned(),
+                    String::from_utf8_lossy(parts[2]).into_owned(),
+                ));
+            }
+        }
+        Ok(out)
+    }
+    /// Whether a focused-index migration checkpoint is currently stored.
+    #[cfg(test)]
+    pub fn has_focused_checkpoint(&self) -> Result<bool> {
+        Ok(self.db.get(key(&["settings", "focused-index-at"]))?.is_some())
     }
     pub fn rules(&self, account: &str) -> Result<Vec<Value>> {
         self.rows(key(&["record", account, "Rules"]))
@@ -2795,9 +3196,15 @@ impl Store {
             .transpose()?)
     }
     pub fn cursors(&self, account: &str) -> Result<Value> {
+        let is_outlook = self.provider_of(account).as_deref() == Some("outlook");
         let mut cursors = json!({});
         for row in self.rows(key(&["cursor", account])) {
             let item = self.unpack(&row?.1)?;
+            if is_outlook
+                && item["schema"].as_u64() != Some(crate::provider::graph::SYNC_SCHEMA_VERSION as u64)
+            {
+                continue;
+            }
             cursors[val(&item, "/folder")] = item["value"].clone();
         }
         Ok(cursors)
@@ -2805,7 +3212,11 @@ impl Store {
     pub fn set_cursor(&self, account: &str, folder: &str, value: &Value) -> Result<()> {
         self.db.put(
             key(&["cursor", account, folder]),
-            self.pack(&json!({"folder":folder,"value":value})),
+            self.pack(&json!({
+                "folder": folder,
+                "value": value,
+                "schema": crate::provider::graph::SYNC_SCHEMA_VERSION,
+            })),
         )?;
         Ok(())
     }

@@ -217,8 +217,8 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
                 k => store.items(&account, k, &query, page, &cancelled)?,
             };
             let unread = match inbox_folder.as_deref() {
-                Some(f) => store.inbox_unread_counts(&account, f)?,
-                None => (0, 0),
+                Some(f) if !cancelled() => store.inbox_unread_counts_cancellable(&account, f, &cancelled)?,
+                _ => (0, 0),
             };
             Ok(Data::List(rows, accounts, unread))
         }

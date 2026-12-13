@@ -8,6 +8,10 @@ pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.
 const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,replyTo,body,receivedDateTime,\
 isRead,flag,categories,importance,hasAttachments,internetMessageId,conversationId,inferenceClassification";
+/// Version of `SYNC_FIELDS`. Bump whenever fields are added to `SYNC_FIELDS`
+/// so saved Graph delta URLs (which encode the old `$select` server-side) are
+/// dropped and the next sync re-selects the new fields.
+pub const SYNC_SCHEMA_VERSION: u32 = 2;
 /// A message whose request, files in base64 included, stays under this
 /// travels in one Graph request (Graph refuses bodies over about 4 MB);
 /// larger ones go through a draft.

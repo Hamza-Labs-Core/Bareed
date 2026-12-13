@@ -391,7 +391,215 @@ pub fn render_calendar(
     wrap_document(&title, &out)
 }
 
-/// Private folder for print files under `root`: 0700 on Unix, never a symlink.
+#[cfg(windows)]
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(windows)]
+mod win_acl {
+    use crate::Result;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        AddAccessAllowedAceEx, CopySid, EqualSid, GetAce, GetAclInformation, GetFileSecurityW,
+        GetLengthSid, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation,
+        InitializeAcl, InitializeSecurityDescriptor, IsValidSid, SetFileSecurityW,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, AclSizeInformation, TokenOwner,
+        TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+        CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR,
+        SE_DACL_PROTECTED, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn token_sid(class: i32) -> Result<Vec<u8>> {
+        let mut raw_token: HANDLE = ptr::null_mut();
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let token = HandleGuard(raw_token);
+        let mut needed = 0u32;
+        unsafe {
+            GetTokenInformation(token.0, class, ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let ok = unsafe {
+            GetTokenInformation(token.0, class, buf.as_mut_ptr().cast(), needed, &mut needed)
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let sid: PSID = unsafe {
+            if class == TokenUser {
+                (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid
+            } else {
+                (*(buf.as_ptr() as *const TOKEN_OWNER)).Owner
+            }
+        };
+        if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            return Err("Invalid Windows user SID.".into());
+        }
+        let len = unsafe { GetLengthSid(sid) };
+        let mut out = vec![0u8; len as usize];
+        if unsafe { CopySid(len, out.as_mut_ptr().cast(), sid) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(out)
+    }
+
+    fn wide_path(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain([0]).collect()
+    }
+
+    /// Checks that `path` is owned by the current Windows user/process owner.
+    /// Returns `Ok(true)` if the DACL is already restricted to the current user
+    /// only, `Ok(false)` if owned by us but the DACL needs tightening, and
+    /// `Err` if owned by someone else.
+    pub fn check_owner_and_dacl(path: &Path) -> Result<bool> {
+        let wide = wide_path(path);
+        let info = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let mut needed = 0u32;
+        unsafe {
+            GetFileSecurityW(wide.as_ptr(), info, ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut sd_buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let ok = unsafe {
+            GetFileSecurityW(wide.as_ptr(), info, sd_buf.as_mut_ptr().cast(), needed, &mut needed)
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let sd_ptr: PSECURITY_DESCRIPTOR = sd_buf.as_mut_ptr().cast();
+        let mut owner: PSID = ptr::null_mut();
+        let mut defaulted = 0;
+        if unsafe { GetSecurityDescriptorOwner(sd_ptr, &mut owner, &mut defaulted) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let user_sid = token_sid(TokenUser)?;
+        let owner_sid = token_sid(TokenOwner)?;
+        let owned_by_us = !owner.is_null()
+            && (unsafe { EqualSid(owner, user_sid.as_ptr() as PSID) } != 0
+                || unsafe { EqualSid(owner, owner_sid.as_ptr() as PSID) } != 0);
+        if !owned_by_us {
+            return Err("The print temp folder belongs to someone else.".into());
+        }
+        let mut present = 0;
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut dacl_defaulted = 0;
+        if unsafe { GetSecurityDescriptorDacl(sd_ptr, &mut present, &mut dacl, &mut dacl_defaulted) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if present == 0 || dacl.is_null() {
+            return Ok(false);
+        }
+        let mut size_info = ACL_SIZE_INFORMATION::default();
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut size_info as *mut ACL_SIZE_INFORMATION).cast(),
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if size_info.AceCount == 0 {
+            return Ok(false);
+        }
+        for i in 0..size_info.AceCount {
+            let mut ace_ptr: *mut c_void = ptr::null_mut();
+            if unsafe { GetAce(dacl, i, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                return Ok(false);
+            }
+            let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+            if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
+                return Ok(false);
+            }
+            let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+            let ace_sid = (&raw const ace.SidStart) as PSID;
+            if unsafe { EqualSid(ace_sid, user_sid.as_ptr() as PSID) } == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Sets a protected, owner-only DACL on `path` granting full control only
+    /// to the current Windows user SID, inherited by created print files.
+    pub fn set_owner_only(path: &Path) -> Result<()> {
+        let user_sid = token_sid(TokenUser)?;
+        let ace_size = size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + user_sid.len();
+        let acl_bytes = ((size_of::<ACL>() + ace_size + 3) & !3) as u32;
+        let mut acl_buf = vec![0u32; (acl_bytes as usize).div_ceil(4)];
+        let acl = acl_buf.as_mut_ptr().cast::<ACL>();
+        if unsafe { InitializeAcl(acl, acl_bytes, ACL_REVISION) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if unsafe {
+            AddAccessAllowedAceEx(
+                acl,
+                ACL_REVISION,
+                OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+                FILE_ALL_ACCESS,
+                user_sid.as_ptr() as PSID,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+        let sd_ptr: PSECURITY_DESCRIPTOR = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
+        if unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl, 0) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if unsafe { SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let wide = wide_path(path);
+        if unsafe { SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, sd_ptr) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+}
+
+/// Private folder for print files under `root`: 0700 on Unix, protected
+/// owner-only DACL on Windows, never a symlink or reparse point/junction.
 pub fn print_folder(root: &Path) -> Result<PathBuf> {
     let base = root.join("Print");
     std::fs::create_dir_all(root)?;
@@ -401,7 +609,7 @@ pub fn print_folder(root: &Path) -> Result<PathBuf> {
         Err(e) => return Err(e.into()),
     }
     let meta = std::fs::symlink_metadata(&base)?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
+    if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
         return Err("The print temp folder isn't a plain folder.".into());
     }
     #[cfg(unix)]
@@ -412,6 +620,19 @@ pub fn print_folder(root: &Path) -> Result<PathBuf> {
         }
         if meta.mode() & 0o077 != 0 {
             std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if !win_acl::check_owner_and_dacl(&base)? {
+            win_acl::set_owner_only(&base)?;
+            let meta = std::fs::symlink_metadata(&base)?;
+            if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
+                return Err("The print temp folder isn't a plain folder.".into());
+            }
+            if !win_acl::check_owner_and_dacl(&base)? {
+                return Err("Couldn't verify private permissions on the print temp folder.".into());
+            }
         }
     }
     Ok(base)
@@ -443,9 +664,14 @@ fn is_print_name(name: &std::ffi::OsStr) -> bool {
         .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
-/// Removes print files older than `age`: only regular files (never symlinks)
-/// matching `bareed-print-<32-hex>.html`. Bounded by `SWEEP_BATCH` and `SWEEP_TIME`.
+/// Removes print files older than `age`: only regular files (never symlinks or
+/// reparse points) matching `bareed-print-<32-hex>.html`. Bounded by
+/// `SWEEP_BATCH` and `SWEEP_TIME`.
 pub fn sweep(base: &Path, age: std::time::Duration) {
+    let Ok(base_meta) = std::fs::symlink_metadata(base) else { return };
+    if !base_meta.is_dir() || base_meta.file_type().is_symlink() || is_reparse_point(&base_meta) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(base) else { return };
     let started = std::time::Instant::now();
     let names: Vec<_> = entries
@@ -466,14 +692,55 @@ pub fn sweep(base: &Path, age: std::time::Duration) {
         }
         let path = base.join(&names[(start + k) % names.len()]);
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        if !meta.is_file() || meta.file_type().is_symlink() {
+        if !meta.is_file() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
             continue;
         }
-        let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|d| d >= age);
+        let old = age.is_zero()
+            || meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|d| d >= age);
         if old {
             let _ = std::fs::remove_file(&path);
         }
     }
+}
+
+/// Sweeps `root/Print` if it exists and is a plain, user-owned directory
+/// (never creating it, never following symlinks or reparse points/junctions).
+/// When `age` is zero (e.g. account removal), purges all generated print files.
+pub fn sweep_root(root: &Path, age: std::time::Duration) {
+    let base = root.join("Print");
+    let Ok(meta) = std::fs::symlink_metadata(&base) else { return };
+    if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point(&meta) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if win_acl::check_owner_and_dacl(&base).is_err() {
+            return;
+        }
+    }
+    if age.is_zero() {
+        let Ok(entries) = std::fs::read_dir(&base) else { return };
+        for entry in entries.flatten() {
+            if !is_print_name(&entry.file_name()) {
+                continue;
+            }
+            let path = base.join(entry.file_name());
+            let Ok(fmeta) = std::fs::symlink_metadata(&path) else { continue };
+            if !fmeta.is_file() || fmeta.file_type().is_symlink() || is_reparse_point(&fmeta) {
+                continue;
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        return;
+    }
+    sweep(&base, age);
 }
 
 /// Writes `html` into a fresh private file in `root/Print`, sweeping old print files first.
@@ -653,5 +920,70 @@ mod tests {
         let fresh = write_document(dir.path(), "<html>2</html>").unwrap();
         sweep(&base, PRINT_LIFETIME);
         assert!(fresh.exists());
+    }
+
+    #[test]
+    fn sweep_root_cleans_expired_files_without_creating_missing_folder() {
+        let empty = tempfile::tempdir().unwrap();
+        sweep_root(empty.path(), PRINT_LIFETIME);
+        assert!(!empty.path().join("Print").exists(), "sweep_root must not create Print/");
+
+        let dir = tempfile::tempdir().unwrap();
+        let old = write_document(dir.path(), "<html>old</html>").unwrap();
+        let fresh = write_document(dir.path(), "<html>fresh</html>").unwrap();
+        let bystander = print_folder(dir.path()).unwrap().join("keep.txt");
+        std::fs::write(&bystander, b"keep").unwrap();
+
+        let past = std::time::SystemTime::now() - PRINT_LIFETIME - std::time::Duration::from_secs(60);
+        std::fs::OpenOptions::new().write(true).open(&old).unwrap().set_modified(past).unwrap();
+
+        sweep_root(dir.path(), PRINT_LIFETIME);
+        assert!(!old.exists(), "expired print file must be removed");
+        assert!(fresh.exists(), "fresh print file must remain");
+        assert!(bystander.exists(), "unrelated file must remain");
+
+        // Zero-age purge (used on account removal) removes even fresh print files, leaving bystanders.
+        sweep_root(dir.path(), std::time::Duration::ZERO);
+        assert!(!fresh.exists(), "zero-age purge must remove all print files");
+        assert!(bystander.exists(), "unrelated file must remain after purge");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_print_folder_sets_owner_only_acl_and_rejects_junctions() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = print_folder(dir.path()).unwrap();
+        assert!(
+            win_acl::check_owner_and_dacl(&base).unwrap(),
+            "Print directory must have a protected owner-only DACL"
+        );
+        // Written print file inherits the owner-only DACL.
+        let file = write_document(dir.path(), "<html>private</html>").unwrap();
+        assert!(
+            win_acl::check_owner_and_dacl(&file).unwrap(),
+            "Generated print file must inherit owner-only DACL"
+        );
+
+        // Create a real NTFS directory junction at <root>/Print -> <target>.
+        let jroot = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let decoy = target.path().join(format!("{PRINT_PREFIX}0123456789abcdef0123456789abcdef{PRINT_SUFFIX}"));
+        std::fs::write(&decoy, b"do not delete").unwrap();
+        let junction = jroot.path().join("Print");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(target.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        let err = print_folder(jroot.path()).unwrap_err();
+        assert!(err.to_string().contains("plain folder"), "{err}");
+        // sweep_root must refuse to follow the junction and leave target untouched.
+        sweep_root(jroot.path(), std::time::Duration::ZERO);
+        assert!(decoy.exists(), "sweep_root must never traverse a junction");
+        // Clean up the junction itself (removes reparse point without deleting target contents).
+        let _ = std::fs::remove_dir(&junction);
     }
 }

@@ -3273,3 +3273,480 @@ fn print_jobs_generate_sanitized_message_and_calendar_files_without_launching_pr
     assert!(week_html.contains("Design &lt;Review&gt;"));
     assert!(!week_html.contains("Secret Event"));
 }
+
+#[test]
+fn pre_upgrade_graph_cursor_resets_once_to_fetch_inference_classification() {
+    let (url, log) = graph_fixture(move |method, path, query, _body, base| match (method, path) {
+        ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id"})),
+        ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => {
+            graph_error(404, "ErrorFolderNotFound")
+        }
+        ("GET", "/v1.0/me/mailFolders") => (200, json!({"value":[{"id":"inbox-id","displayName":"Inbox","childFolderCount":0}]})),
+        ("GET", "/v1.0/me/mailFolders/inbox-id/messages/delta") => {
+            assert!(query.contains("inferenceClassification"), "re-sync must select inferenceClassification: {query}");
+            (
+                200,
+                json!({
+                    "value": [
+                        {"id":"m1","subject":"Important","inferenceClassification":"focused","isRead":false,"flag":{"flagStatus":"notFlagged"},"categories":[],"receivedDateTime":"2026-12-10T10:00:00Z","from":{"emailAddress":{"address":"boss@corp.test"}},"body":{"contentType":"text","content":"Hi"}},
+                        {"id":"m2","subject":"Promo","inferenceClassification":"other","isRead":false,"flag":{"flagStatus":"notFlagged"},"categories":[],"receivedDateTime":"2026-12-10T09:00:00Z","from":{"emailAddress":{"address":"deals@shop.test"}},"body":{"contentType":"text","content":"Sale"}}
+                    ],
+                    "@odata.deltaLink": format!("{base}/v1.0/cursor/v2-inbox")
+                }),
+            )
+        }
+        ("GET", "/v1.0/cursor/v2-inbox") => {
+            (200, json!({"value":[],"@odata.deltaLink":format!("{base}/v1.0/cursor/v2-inbox")}))
+        }
+        ("GET", "/v1.0/cursor/legacy-no-select") => {
+            panic!("stale pre-upgrade delta cursor should have been dropped");
+        }
+        ("GET", "/v1.0/me/inferenceClassification/overrides") => (200, json!({"value":[]})),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let outlook = outlook_account(&s, &url);
+    let imap = s.connect_account(json!({
+        "email":"a@b.test","provider":"imap","imapHost":"i.b.test","smtpHost":"s.b.test",
+        "imapPort":993,"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"a","password":"p","folders":[]
+    })).unwrap();
+    // Pre-upgrade messages had no inferenceClassification, and both accounts had cursors.
+    s.merge_remote(&outlook, "m1", &json!({"folder":"inbox-id","subject":"Important","isRead":false,"receivedDateTime":"2026-12-10T10:00:00Z","from":{"emailAddress":{"address":"boss@corp.test"}},"body":{"content":"Hi"}}), &[]).unwrap();
+    s.merge_remote(&outlook, "m2", &json!({"folder":"inbox-id","subject":"Promo","isRead":false,"receivedDateTime":"2026-12-10T09:00:00Z","from":{"emailAddress":{"address":"deals@shop.test"}},"body":{"content":"Sale"}}), &[]).unwrap();
+    assert_eq!(s.inbox_unread_counts(&outlook, "inbox-id").unwrap(), (2, 0));
+
+    s.set_cursor(&imap, "INBOX", &json!({"uidvalidity":1,"last":5})).unwrap();
+    s.set_legacy_cursor(&outlook, "inbox-id", &json!(format!("{url}/v1.0/cursor/legacy-no-select"))).unwrap();
+    drop(s);
+
+    // Reopening upgrades schema: Outlook legacy delta cursor is dropped, IMAP cursor survives.
+    let s = Store::open(tmp.path()).unwrap();
+    assert_eq!(s.cursors(&outlook).unwrap(), json!({}), "pre-upgrade Outlook delta cursor dropped");
+    assert_eq!(s.cursors(&imap).unwrap(), json!({"INBOX":{"uidvalidity":1,"last":5}}), "IMAP cursor preserved");
+
+    // Next sync re-selects with inferenceClassification and updates existing messages.
+    jobs::execute(&s, &outlook, json!({"op":"sync"})).unwrap();
+    assert_eq!(s.inbox_unread_counts(&outlook, "inbox-id").unwrap(), (1, 1));
+    let m2_id = s.remote_id(&outlook, "m2").unwrap().unwrap();
+    assert_eq!(s.record(&outlook, "Mail", &m2_id).unwrap()["inferenceClassification"], "other");
+    assert_eq!(s.cursors(&outlook).unwrap()["inbox-id"], format!("{url}/v1.0/cursor/v2-inbox"));
+
+    // Subsequent restart keeps the v2 cursor and syncs incrementally without resetting again.
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    assert_eq!(s.cursors(&outlook).unwrap()["inbox-id"], format!("{url}/v1.0/cursor/v2-inbox"));
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &outlook, json!({"op":"sync"})).unwrap();
+    let paths: Vec<String> = log.lock().unwrap().iter().map(call_of).map(|c| c.1).collect();
+    assert!(paths.contains(&"/v1.0/cursor/v2-inbox".to_owned()), "resumes from v2 cursor: {paths:?}");
+    assert!(!paths.iter().any(|p| p.ends_with("/messages/delta")), "does not full-resync again: {paths:?}");
+}
+
+#[test]
+fn focused_migration_fault_injection_checkpoint_restart_and_targeted_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    for i in 0..9u32 {
+        let mut m = mail(&format!("Msg {i}"));
+        m["inferenceClassification"] = json!(if i % 2 == 0 { "focused" } else { "other" });
+        s.ingest("acct", &format!("{i}"), m, &[]).unwrap();
+    }
+    let backup_4 = s.raw_mail_record("acct", "4").unwrap().unwrap();
+    s.forget_focused_index().unwrap();
+    assert!(!s.focused_index_ready().unwrap());
+    let raw_before_0 = s.raw_mail_record("acct", "0").unwrap().unwrap();
+    let raw_before_1 = s.raw_mail_record("acct", "1").unwrap().unwrap();
+
+    // Corrupt record "4" before migration runs.
+    s.corrupt_mail_record("acct", "4").unwrap();
+
+    // Step 1: Partial run of 2 batches of 2 stops at checkpoint without marking complete.
+    assert!(s.index_focused_in(2, 2).unwrap());
+    assert!(!s.focused_index_ready().unwrap());
+    assert!(s.has_focused_checkpoint().unwrap(), "checkpoint persisted across batches");
+
+    // Step 2: Run to end hits corrupted record "4" -> persists failed ID, returns Err, keeps fallback active.
+    let err = s.index_focused().unwrap_err();
+    assert!(err.to_string().contains("1 failed"), "{err}");
+    assert!(!s.focused_index_ready().unwrap(), "must NOT mark complete while any message failed");
+    assert_eq!(s.focused_reindex_ids().unwrap(), vec![("acct".to_owned(), "4".to_owned())]);
+    // Unchanged encrypted message records were NOT rewritten by targeted migration.
+    assert_eq!(s.raw_mail_record("acct", "0").unwrap().unwrap(), raw_before_0, "focused record not rewritten");
+    assert_eq!(s.raw_mail_record("acct", "1").unwrap().unwrap(), raw_before_1, "other record not rewritten");
+    // Fallback reads still work while incomplete.
+    assert_eq!(s.inbox_unread_counts("acct", "Inbox").unwrap(), (5, 4));
+    assert_eq!(s.mail_tab("acct", "Inbox", "", 0, false, false, Some("other"), &|| false).unwrap().len(), 4);
+
+    // Step 3: Restart while still corrupted -> stays incomplete and still reports error.
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(!s.focused_index_ready().unwrap(), "stays incomplete across restart");
+    assert!(s.index_focused().is_err(), "error persists until failed record recovers");
+    assert!(!s.focused_index_ready().unwrap());
+
+    // Step 4: Repair record "4", restart, and retry -> retries persisted failed ID and completes cleanly.
+    s.restore_raw_mail_record("acct", "4", &backup_4).unwrap();
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(!s.focused_index_ready().unwrap(), "still incomplete until migration retries");
+    assert!(s.index_focused().unwrap(), "retries failed ID and completes");
+    assert!(s.focused_index_ready().unwrap(), "marked complete once full coverage achieved");
+    assert!(s.focused_reindex_ids().unwrap().is_empty());
+    assert_eq!(s.inbox_unread_counts("acct", "Inbox").unwrap(), (5, 4));
+    assert_eq!(s.mail_tab("acct", "Inbox", "", 0, false, false, Some("focused"), &|| false).unwrap().len(), 5);
+    assert_eq!(s.mail_tab("acct", "Inbox", "", 0, false, false, Some("other"), &|| false).unwrap().len(), 4);
+}
+
+#[test]
+fn focused_migration_concurrent_with_deletes_and_sync_keeps_exact_counts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    for i in 0..120u32 {
+        let mut m = mail(&format!("Legacy {i}"));
+        m["remote"] = json!(format!("rem-{i:03}"));
+        m["inferenceClassification"] = json!(if i % 3 == 0 { "other" } else { "focused" });
+        m["isRead"] = json!(i % 5 == 0);
+        s.merge_remote("acct", &format!("rem-{i:03}"), &m, &[]).unwrap();
+    }
+    s.forget_focused_index().unwrap();
+    assert!(!s.focused_index_ready().unwrap());
+
+    let gate = Barrier::new(3);
+    std::thread::scope(|scope| {
+        // Thread 1: Focused index migration in small batches.
+        scope.spawn(|| {
+            gate.wait();
+            s.index_focused_in(12, usize::MAX).unwrap();
+        });
+        // Thread 2: Concurrent deletes on every 4th message.
+        scope.spawn(|| {
+            gate.wait();
+            for i in (0..120u32).step_by(4) {
+                s.remove_remote("acct", "Inbox", &format!("rem-{i:03}")).unwrap();
+            }
+        });
+        // Thread 3: Concurrent sync updates (toggling read/tab) + brand-new messages arriving.
+        scope.spawn(|| {
+            gate.wait();
+            for i in (1..120u32).step_by(3) {
+                let mut patch = mail(&format!("Updated {i}"));
+                patch["isRead"] = json!(false);
+                patch["inferenceClassification"] = json!("other");
+                s.merge_remote("acct", &format!("rem-{i:03}"), &patch, &[]).unwrap();
+            }
+            for n in 0..20u32 {
+                let mut fresh = mail(&format!("Fresh {n}"));
+                fresh["inferenceClassification"] = json!(if n % 2 == 0 { "focused" } else { "other" });
+                s.merge_remote("acct", &format!("new-{n:02}"), &fresh, &[]).unwrap();
+            }
+        });
+    });
+
+    assert!(s.focused_index_ready().unwrap());
+    // Compute exact ground-truth unread counts and tab totals from all surviving records.
+    let mut want_f_unread = 0u64;
+    let mut want_o_unread = 0u64;
+    let mut want_f_total = 0usize;
+    let mut want_o_total = 0usize;
+    for i in 0..120u32 {
+        if let Some(id) = s.remote_id("acct", &format!("rem-{i:03}")).unwrap() {
+            let r = s.record("acct", "Mail", &id).unwrap();
+            let is_other = r["inferenceClassification"] == "other";
+            if is_other { want_o_total += 1; } else { want_f_total += 1; }
+            if r["isRead"] != true {
+                if is_other { want_o_unread += 1; } else { want_f_unread += 1; }
+            }
+        }
+    }
+    for n in 0..20u32 {
+        let id = s.remote_id("acct", &format!("new-{n:02}")).unwrap().unwrap();
+        let r = s.record("acct", "Mail", &id).unwrap();
+        let is_other = r["inferenceClassification"] == "other";
+        if is_other { want_o_total += 1; } else { want_f_total += 1; }
+        if r["isRead"] != true {
+            if is_other { want_o_unread += 1; } else { want_f_unread += 1; }
+        }
+    }
+    assert_eq!(s.inbox_unread_counts("acct", "Inbox").unwrap(), (want_f_unread, want_o_unread));
+    // Verify tab listings cover all surviving records (paginate).
+    let count_tab = |tab: &str| {
+        let mut total = 0;
+        let mut page = 0;
+        loop {
+            let rows = s.mail_tab("acct", "Inbox", "", page, false, false, Some(tab), &|| false).unwrap();
+            let more = rows.len() > store::PAGE;
+            total += rows.len().min(store::PAGE);
+            if !more { break; }
+            page += 1;
+        }
+        total
+    };
+    assert_eq!(count_tab("focused"), want_f_total);
+    assert_eq!(count_tab("other"), want_o_total);
+}
+
+#[test]
+fn large_conversation_over_100_members_computes_tab_unread_accurately() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut batch = Vec::new();
+    // 135 messages in one conversation in Focused: newest 120 are read, oldest #15 (beyond 100!) is unread.
+    for i in 0..135u32 {
+        let ts = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z").unwrap()
+            + chrono::Duration::minutes(i as i64);
+        let msg = json!({
+            "folder": "Inbox",
+            "subject": "Long thread",
+            "isRead": i != 10,
+            "categories": [],
+            "conversationId": "big-thread",
+            "inferenceClassification": "focused",
+            "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
+            "body": {"content": format!("Reply {i}")},
+            "receivedDateTime": ts.to_rfc3339()
+        });
+        batch.push((format!("f-{i:03}"), msg));
+    }
+    // 5 more messages in the same conversation in Other (all read).
+    for i in 0..5u32 {
+        let ts = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z").unwrap()
+            + chrono::Duration::minutes((140 + i) as i64);
+        let msg = json!({
+            "folder": "Inbox",
+            "subject": "Long thread",
+            "isRead": true,
+            "categories": [],
+            "conversationId": "big-thread",
+            "inferenceClassification": "other",
+            "from": {"emailAddress": {"name": "Bot", "address": "noreply@example.test"}},
+            "body": {"content": format!("Bot {i}")},
+            "receivedDateTime": ts.to_rfc3339()
+        });
+        batch.push((format!("o-{i:03}"), msg));
+    }
+    s.ingest_many("acct", batch).unwrap();
+    assert!(s.focused_index_ready().unwrap());
+
+    let focused_rows = s.conversations_tab("acct", "Inbox", 0, "", Some("focused"), &|| false).unwrap();
+    assert_eq!(focused_rows.len(), 1);
+    assert_eq!(focused_rows[0].count, 135);
+    assert!(focused_rows[0].unread, "unread message past 100 newest members must still mark conversation unread");
+
+    let other_rows = s.conversations_tab("acct", "Inbox", 0, "", Some("other"), &|| false).unwrap();
+    assert_eq!(other_rows.len(), 1);
+    assert_eq!(other_rows[0].count, 5);
+    assert!(!other_rows[0].unread, "Other tab members are all read");
+
+    // Marking the deep unread message read flips Focused conversation unread to false.
+    s.mail_action("acct", "f-010", json!({"type":"mark read"})).unwrap();
+    let focused_after = s.conversations_tab("acct", "Inbox", 0, "", Some("focused"), &|| false).unwrap();
+    assert!(!focused_after[0].unread, "all 135 Focused members are now read");
+}
+
+#[test]
+fn legacy_imap_migration_classifies_using_sender_heuristics_headers_and_sent_correspondence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = s.connect_account(json!({
+        "email": "me@example.test",
+        "provider": "imap",
+        "imapHost": "imap.example.test",
+        "imapPort": 993,
+        "imapTls": "TLS",
+        "smtpHost": "smtp.example.test",
+        "smtpPort": 465,
+        "smtpTls": "TLS",
+        "username": "me@example.test",
+        "password": "secret",
+        "folders": [
+            {"id":"INBOX","name":"INBOX","role":"inbox"},
+            {"id":"Sent","name":"Sent","role":"sent"}
+        ]
+    })).unwrap();
+
+    // Legacy Sent messages establishing prior correspondence with partner@example.test and noreply@trusted.test.
+    s.ingest(&acct, "sent-1", json!({
+        "folder": "Sent",
+        "subject": "Re: Project",
+        "isRead": true,
+        "from": {"emailAddress": {"address": "me@example.test"}},
+        "toRecipients": [{"emailAddress": {"address": "partner@example.test"}}],
+        "ccRecipients": [{"emailAddress": {"address": "noreply@trusted.test"}}],
+        "body": {"content": "Thanks"},
+        "receivedDateTime": "2026-12-08T10:00:00Z"
+    }), &[]).unwrap();
+
+    let add = |id: &str, addr: &str, subject: &str, extra: Value| {
+        let mut m = json!({
+            "folder": "INBOX",
+            "subject": subject,
+            "isRead": false,
+            "categories": [],
+            "from": {"emailAddress": {"name": addr, "address": addr}},
+            "body": {"content": "Hello"},
+            "receivedDateTime": "2026-12-10T10:00:00Z"
+        });
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                m[k] = v.clone();
+            }
+        }
+        s.ingest(&acct, id, m, &[]).unwrap();
+    };
+    add("m-personal", "alice@example.test", "Lunch", json!({}));
+    add("m-noreply", "noreply@bank.test", "Monthly statement", json!({}));
+    add("m-newsletter", "newsletter@daily.test", "Daily digest", json!({}));
+    add("m-trusted-noreply", "noreply@trusted.test", "Reply from trusted", json!({}));
+    add("m-bulk-header", "updates@shop.test", "Sale", json!({"listUnsubscribe": true}));
+    add("m-partner-bulk", "partner@example.test", "Partner update", json!({"listUnsubscribe": true}));
+
+    // Convert into a genuine legacy profile: no inferenceClassification, no brief.tab, no correspondents, no tab index.
+    s.make_legacy_focused_profile().unwrap();
+    assert!(!s.focused_index_ready().unwrap());
+    assert!(!s.is_correspondent(&acct, "partner@example.test").unwrap());
+    assert!(s.record(&acct, "Mail", "m-noreply").unwrap()["inferenceClassification"].is_null());
+
+    // Run migration.
+    assert!(s.index_focused().unwrap());
+    assert!(s.focused_index_ready().unwrap());
+    assert!(s.is_correspondent(&acct, "partner@example.test").unwrap(), "correspondents seeded from legacy Sent");
+    assert!(s.is_correspondent(&acct, "noreply@trusted.test").unwrap(), "CC correspondents seeded from legacy Sent");
+
+    // Verify classification results: 3 Focused (personal, trusted-noreply, partner-bulk), 3 Other (noreply, newsletter, bulk-header).
+    assert_eq!(s.inbox_unread_counts(&acct, "INBOX").unwrap(), (3, 3));
+    let mut focused_ids: Vec<String> = s
+        .mail_tab(&acct, "INBOX", "", 0, false, false, Some("focused"), &|| false)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    focused_ids.sort();
+    assert_eq!(focused_ids, vec!["m-partner-bulk", "m-personal", "m-trusted-noreply"]);
+
+    let mut other_ids: Vec<String> = s
+        .mail_tab(&acct, "INBOX", "", 0, false, false, Some("other"), &|| false)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    other_ids.sort();
+    assert_eq!(other_ids, vec!["m-bulk-header", "m-newsletter", "m-noreply"]);
+    assert_eq!(s.record(&acct, "Mail", "m-noreply").unwrap()["inferenceClassification"], "other");
+
+    // Subsequent action on a migrated-to-Other message updates tabstat cleanly (proving record & index agree).
+    s.mail_action(&acct, "m-noreply", json!({"type":"mark read"})).unwrap();
+    assert_eq!(s.inbox_unread_counts(&acct, "INBOX").unwrap(), (3, 2));
+}
+
+#[test]
+fn always_move_reclassifies_in_batches_with_retryable_progress() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    for i in 0..12u32 {
+        let mut m = mail(&format!("News {i}"));
+        m["from"] = json!({"emailAddress": {"name": "Promo", "address": "promo@vendor.test"}});
+        m["inferenceClassification"] = json!("focused");
+        s.ingest("acct", &format!("p{i:02}"), m, &[]).unwrap();
+    }
+    assert_eq!(s.inbox_unread_counts("acct", "Inbox").unwrap(), (12, 0));
+
+    // Corrupt a message in batch 2 (batch_size = 5 -> batch 1 is p00..p04, batch 2 is p05..p09).
+    let backup_p07 = s.raw_mail_record("acct", "p07").unwrap().unwrap();
+    s.corrupt_mail_record("acct", "p07").unwrap();
+
+    // First attempt commits batch 1 (5 messages), then fails on batch 2.
+    assert!(s.reclassify_sender_in_inbox_in("acct", "Inbox", "promo@vendor.test", "other", true, 5).is_err());
+    assert_eq!(s.inbox_unread_counts("acct", "Inbox").unwrap(), (7, 5), "batch 1 progress persisted");
+    assert_eq!(s.pending("acct").unwrap().len(), 5, "only batch 1 queued so far");
+
+    // Repair p07 and retry: skips already-moved batch 1 and moves remaining 7 in batches of 5.
+    s.restore_raw_mail_record("acct", "p07", &backup_p07).unwrap();
+    let moved = s.reclassify_sender_in_inbox_in("acct", "Inbox", "promo@vendor.test", "other", true, 5).unwrap();
+    assert_eq!(moved, 7, "only remaining messages moved on retry");
+    assert_eq!(s.inbox_unread_counts("acct", "Inbox").unwrap(), (0, 12));
+    assert_eq!(s.pending("acct").unwrap().len(), 12, "no duplicate queue entries for batch 1");
+}
+
+#[test]
+fn fallback_unread_count_cancels_quickly_on_large_fixture_and_snapshot_counters_stay_consistent() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    // Large fixture: 4,000 Inbox messages.
+    let batch: Vec<(String, Value)> = (0..4000u32)
+        .map(|i| {
+            let mut m = mail(&format!("Bulk {i}"));
+            m["inferenceClassification"] = json!(if i % 2 == 0 { "focused" } else { "other" });
+            (format!("m{i:04}"), m)
+        })
+        .collect();
+    s.ingest_many("acct", batch).unwrap();
+
+    // Verify atomic snapshot consistency for tabstat counters while concurrent moves flip tabs.
+    let stop = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let s_w = &s;
+        let stop_w = &stop;
+        scope.spawn(move || {
+            for round in 0..80u32 {
+                let id = format!("m{:04}", round % 40);
+                let tab = if round % 2 == 0 { "other" } else { "focused" };
+                s_w.mail_action("acct", &id, json!({"type":"classify","value":tab})).unwrap();
+            }
+            stop_w.store(true, Ordering::Release);
+        });
+        while !stop.load(Ordering::Acquire) {
+            let (f, o) = s.inbox_unread_counts("acct", "Inbox").unwrap();
+            assert_eq!(f + o, 4000, "both tab counters read from one snapshot must always sum to 4000");
+        }
+    });
+
+    // Drop focused index so fallback full-folder scan is active, then test cancellation latency.
+    s.forget_focused_index().unwrap();
+    assert!(!s.focused_index_ready().unwrap());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = cancel.clone();
+    let started = Instant::now();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        cancel_bg.store(true, Ordering::Release);
+    });
+    let _ = s.inbox_unread_counts_cancellable("acct", "Inbox", &|| cancel.load(Ordering::Acquire)).unwrap();
+    let elapsed = started.elapsed();
+    handle.join().unwrap();
+    assert!(
+        elapsed < std::time::Duration::from_millis(250),
+        "fallback count should abort promptly on cancellation, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn print_files_are_swept_at_startup_without_later_print_and_purged_on_account_removal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = s.connect_account(json!({
+        "email":"u@x.test","provider":"imap","imapHost":"i.x.test","smtpHost":"s.x.test",
+        "imapPort":993,"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"u","password":"p","folders":[]
+    })).unwrap();
+
+    // Generate two print files and backdate one past PRINT_LIFETIME.
+    let expired = crate::print::write_document(tmp.path(), "<html>expired</html>").unwrap();
+    let fresh = crate::print::write_document(tmp.path(), "<html>fresh</html>").unwrap();
+    let bystander = crate::print::print_folder(tmp.path()).unwrap().join("notes.txt");
+    std::fs::write(&bystander, b"keep").unwrap();
+    let past = std::time::SystemTime::now() - crate::print::PRINT_LIFETIME - std::time::Duration::from_secs(120);
+    std::fs::OpenOptions::new().write(true).open(&expired).unwrap().set_modified(past).unwrap();
+
+    // Restart (Store::open) WITHOUT any later print: expired print file is swept at startup.
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(!expired.exists(), "expired print file must be cleaned at startup without a later print");
+    assert!(fresh.exists(), "fresh print file survives startup");
+    assert!(bystander.exists(), "unrelated file untouched");
+
+    // Removing the mailbox immediately purges remaining print files so deleted mail never lingers.
+    s.remove_account(&acct).unwrap();
+    assert!(!fresh.exists(), "removing an account must purge generated print files");
+    assert!(bystander.exists(), "unrelated file untouched by account removal");
+}

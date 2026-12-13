@@ -604,13 +604,28 @@ fn start() -> Result<()> {
                             }
                         }
                     }
-                    let _ = indexer.index_focused();
+                    let mut pause = Duration::from_secs(2);
+                    for attempt in 1..=4 {
+                        match indexer.index_focused() {
+                            Ok(_) => break,
+                            Err(e) if attempt == 4 => {
+                                let message = e.to_string();
+                                let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_status(message.into()));
+                            }
+                            Err(_) => {
+                                std::thread::sleep(pause);
+                                pause *= 3;
+                            }
+                        }
+                    }
                 });
                 let settings_store = store.clone();
                 let settings_ui = ui.as_weak();
                 std::thread::spawn(move || {
                     #[cfg(windows)]
                     let mut previous = system_dark;
+                    let mut last_print_sweep = std::time::Instant::now();
+                    let print_sweep_interval = Duration::from_secs(10 * 60);
                     loop {
                         match theme_rx.recv_timeout(Duration::from_secs(3)) {
                             Ok(mode) => {
@@ -637,6 +652,10 @@ fn start() -> Result<()> {
                             }
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if last_print_sweep.elapsed() >= print_sweep_interval {
+                                    last_print_sweep = std::time::Instant::now();
+                                    print::sweep_root(&settings_store.root, print::PRINT_LIFETIME);
+                                }
                                 #[cfg(windows)]
                                 let dark = windows_dark();
                                 #[cfg(windows)]
