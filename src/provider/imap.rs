@@ -721,7 +721,16 @@ pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
         if proton && !delim.is_empty() && lower.starts_with(&format!("labels{}", delim.to_lowercase())) {
             role = "label".into();
         }
-        out.push(json!({"id":name,"name":name,"role":role}));
+        let mut row=json!({"id":name,"name":name,"role":role});
+        if tags.contains("trash") || tags.contains("junk") || tags.contains("spam") {
+            if tags.contains("spam") && role.is_empty() { row["role"]=json!("spam"); }
+            row["verified"]=json!(true);
+        }
+        if tags.contains("all") || tags.contains("flagged") || tags.contains("important")
+            || matches!(lower.as_str(),"all mail"|"[gmail]/all mail"|"starred") || role=="label" {
+            row["virtual"]=json!(true);
+        }
+        out.push(row);
     }
     Ok(out)
 }
@@ -810,18 +819,23 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
             meta = c.select_for_keywords(&fid)?;
             // A refreshed ACL cannot disprove a failed STORE for this mailbox.
             let refused = previous["validity"] == meta.validity && previous["storeRefused"] == true;
-            let cursor = keyword_cursor(&fid, &meta, refused);
+            let mut cursor = keyword_cursor(&fid, &meta, refused);
+            cursor["value"]["rights"] = folder_rights(c,&meta);
             io.emit(&cursor)?;
             cursor["value"]["keywords"] == true
         };
+        if proton { meta = c.select_for_keywords(&fid)?; }
         let validity = meta.validity;
         let no_keywords = !keywords;
+        io.emit(&json!({"begin":fid,"full":true}))?;
         let ids = c.search_all()?;
-        io.emit(&json!({"begin":fid}))?;
         for chunk in ids.chunks(64) {
-            let heads: Vec<Value> = c
-                .fetch(chunk, "(FLAGS)")?
-                .into_iter()
+            let fetched = c.fetch(chunk, "(FLAGS)")?;
+            if !chunk.iter().all(|uid| fetched.get(uid).is_some_and(|row| row.flags.is_some())) {
+                return Err("Incomplete IMAP flag list".into());
+            }
+            let heads: Vec<Value> = fetched.into_iter()
+                .filter(|(uid,_)| chunk.contains(uid))
                 .map(|(uid, row)| {
                     let mut head = mime::flags(row.flags.as_deref().unwrap_or_default());
                     head["remote"] = json!(remote_key(&fid, validity, uid as u64));
@@ -844,8 +858,10 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                 .filter(|r| r[0] == json!(fid) && r[1].as_u64() == Some(validity))
                 .filter_map(|r| r[2].as_u64().map(|u| u as u32))
                 .collect();
-            for (uid, row) in c.fetch(&uids, "(BODY.PEEK[] FLAGS INTERNALDATE)")? {
-                let Some(raw) = &row.body else { continue };
+            let bodies=c.fetch(&uids, "(BODY.PEEK[] FLAGS INTERNALDATE)")?;
+            if !uids.iter().all(|id|bodies.contains_key(id)) {return Err("Incomplete IMAP body list".into());}
+            for (uid, row) in bodies {
+                let raw = row.body.as_ref().ok_or("Missing IMAP body")?;
                 let mut msg = mime::read(raw, received(&row));
                 let state = mime::flags(row.flags.as_deref().unwrap_or_default());
                 for k in ["isRead", "flagged"] {
@@ -867,7 +883,10 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                 io.emit(&json!({"message":msg,"incoming":folder["role"] == "inbox"}))?;
             }
         }
-        io.emit(&json!({"end":fid}))?;
+        let rights = if !proton && cached.is_some() && previous["rights"]["validity"] == validity {
+            previous["rights"].clone()
+        } else { folder_rights(c,&meta) };
+        io.emit(&json!({"end":fid,"coverage":rights}))?;
     }
     Ok(())
 }
@@ -1113,5 +1132,262 @@ Sent"#).all().unwrap();
         assert_eq!(utf7_decode("broken&"), "broken&");
         // Matches Python's json.dumps([...], separators=(",", ":")).
         assert_eq!(remote_key("Entwürfe", 42, 7), r#"["Entw\u00fcrfe",42,7]"#);
+    }
+}
+fn uid_ranges(ids: &[u32]) -> String {
+    let mut parts = vec![];
+    let mut i = 0;
+    while i < ids.len() {
+        let first = ids[i];
+        while i + 1 < ids.len() && ids[i].checked_add(1) == Some(ids[i + 1]) {
+            i += 1
+        }
+        parts.push(if ids[i] == first {
+            first.to_string()
+        } else {
+            format!("{first}:{}", ids[i])
+        });
+        i += 1;
+    }
+    parts.join(",")
+}
+fn expand_uids(s: &str) -> Option<Vec<u32>> {
+    let mut ids = vec![];
+    for part in s.split(',') {
+        let (a, b) = part.split_once(':').unwrap_or((part, part));
+        let a = uid_number(a)?;
+        let b = uid_number(b)?;
+        if a > b || b - a >= 64 || ids.len() + (b - a) as usize >= 64 {
+            return None;
+        }
+        for id in a..=b {
+            if ids.contains(&id) {
+                return None;
+            }
+            ids.push(id)
+        }
+    }
+    Some(ids)
+}
+fn copy_map(code: &str, validity: u64, ids: &[u32]) -> Option<BTreeMap<u32, u32>> {
+    let parts = code.split_whitespace().collect::<Vec<_>>();
+    let [v, src, dst] = parts[..] else { return None };
+    let src = expand_uids(src)?;
+    let dst = expand_uids(dst)?;
+    if v.parse::<u64>().ok()? != validity || src.len() != dst.len() || src.iter().any(|id| !ids.contains(id))
+    {
+        return None;
+    }
+    Some(src.into_iter().zip(dst).collect())
+}
+fn folder_rights(c: &Imap, m: &Mailbox) -> Value {
+    let allows = |flag: &str| !m.readonly && m.permanent_flags.iter().any(|f| f.eq_ignore_ascii_case(flag));
+    json!({"validity":m.validity,"writable":!m.readonly,"read":allows(r"\Seen"),"move":!m.readonly&&c.has("MOVE")&&c.has("UIDPLUS"),"purge":allows(r"\Deleted")&&c.has("UIDPLUS")})
+}
+pub(super) fn folder_batch(config: &Value, c: &mut Imap, items: &[Value]) -> Result<Vec<Value>> {
+    if items.is_empty() || items.len() > 64 {
+        return Err("Review invalid UID set".into());
+    }
+    let a = &items[0]["action"];
+    let source = val(a, "/source");
+    let dest = val(a, "/value");
+    let kind = val(a, "/type");
+    let mut by_uid = BTreeMap::new();
+    for item in items {
+        let r: Value = serde_json::from_str(&val(item, "/remote"))?;
+        let id = r[2]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or("Invalid UID")?;
+        if r[0] != source
+            || r[1] != a["validity"]
+            || [
+                "source",
+                "value",
+                "type",
+                "validity",
+                "destinationValidity",
+                "role",
+            ]
+            .iter()
+            .any(|k| item["action"][*k] != a[*k])
+            || by_uid.insert(id, item).is_some()
+        {
+            return Err("Review message identity".into());
+        }
+    }
+    if items.iter().any(|i| i["keepServer"] == true) {
+        let meta = c.select(&source, true)?;
+        if a["validity"] != meta.validity || !items.iter().all(|i| i["keepServer"] == true) {
+            return Err("Review changed folder identity".into());
+        }
+        let ids: Vec<_> = by_uid.keys().copied().collect();
+        let present = c.search(&[Arg::Raw(&format!("UID SEARCH UID {}", uid_ranges(&ids)))])?;
+        let rows = c.fetch(&ids, "(UID FLAGS)")?;
+        let mut results = vec![];
+        for id in ids {
+            let seq = &by_uid[&id]["sequence"];
+            results.push(match rows.get(&id).and_then(|r|r.flags.as_ref()) {
+                Some(flags) => json!({"sequence":seq,"refused":true,"folder":source,
+                    "isRead":flags.iter().any(|f|f.eq_ignore_ascii_case(r"\Seen")),
+                    "error":"Kept the server version"}),
+                None if !present.contains(&id) => json!({"sequence":seq,"discardMissing":true,"gone":true,"ok":true}),
+                _ => json!({"sequence":seq,"review":true,"error":"Cannot verify the server copy"}),
+            });
+        }
+        return Ok(results);
+    }
+    c.caps.clear();
+    c.capabilities()?;
+    let list = folders(config, c)?;
+    let f = list
+        .iter()
+        .find(|f| f["id"] == source && f["virtual"] != true && f["role"] != "label")
+        .ok_or("Review folder identity")?;
+    if f["role"] != a["role"] {
+        return Err("Review changed folder role".into());
+    }
+    let mut dv = 0;
+    if kind == "move" {
+        let trash: Vec<_> = list
+            .iter()
+            .filter(|d| d["role"] == "trash" && d["verified"] == true && d["virtual"] != true)
+            .collect();
+        if trash.len() != 1 || trash[0]["id"] != dest || dest == source || !c.has("MOVE") || !c.has("UIDPLUS")
+        {
+            return Err("Review Trash or server capabilities".into());
+        }
+        let target = c.select(&dest, false)?;
+        dv = target.validity;
+        if target.readonly || a["destinationValidity"] != dv {
+            return Err("Review Trash identity".into());
+        }
+    }
+    let m = c.select(&source, false)?;
+    let rights = folder_rights(c, &m);
+    let permission = match kind.as_str() {
+        "mark read" => "read",
+        "move" => "move",
+        "purge" if f["verified"] == true && matches!(val(f, "/role").as_str(), "junk" | "trash" | "spam") => {
+            "purge"
+        }
+        _ => return Err("Review unsupported operation".into()),
+    };
+    if rights[permission] != true || m.validity == 0 || a["validity"] != m.validity {
+        return Err("Review changed folder access or UIDVALIDITY".into());
+    }
+    let mut ids = by_uid.keys().copied().collect::<Vec<_>>();
+    let mut out = vec![];
+    if items.iter().any(|i| i["verify"] == true) {
+        let present = c.search(&[Arg::Raw(&format!("UID SEARCH UID {}", uid_ranges(&ids)))])?;
+        ids.retain(|id| {
+            let item = by_uid[id];
+            if present.contains(id) {
+                if kind == "move" && item["verify"] == true {
+                    out.push(json!({"sequence":item["sequence"],"review":true,
+                        "error":"Prior move uncertain. Review the source and Trash."}));
+                    return false;
+                }
+                return true;
+            }
+            out.push(if kind == "purge" && item["verify"] == true {
+                json!({"sequence":item["sequence"],"ok":true,"gone":true,"evidence":"absent"})
+            } else {
+                json!({"sequence":item["sequence"],"review":true,"error":"Source UID missing. Review destination."})
+            });
+            false
+        });
+    }
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let set = uid_ranges(&ids);
+    if kind == "move" {
+        let encoded = utf7_encode(&dest);
+        let r = c.command(&[Arg::Raw(&format!("UID MOVE {set}")), Arg::Str(encoded.as_bytes())])?;
+        let codes = std::iter::once(r.text)
+            .chain(r.untagged.iter().map(|l| String::from_utf8_lossy(l).into_owned()))
+            .filter_map(|text| code(&text, "COPYUID"))
+            .collect::<Vec<_>>();
+        let map = if codes.len() == 1 {
+            copy_map(&codes[0], dv, &ids)
+        } else {
+            None
+        };
+        for id in ids {
+            let seq = &by_uid[&id]["sequence"];
+            out.push(match map.as_ref().and_then(|m| m.get(&id)) {
+                Some(new) => json!({"sequence":seq,"ok":true,"remote":remote_key(&dest,dv,*new as u64)}),
+                None => json!({"sequence":seq,"review":true,"error":"Move mapping uncertain. Review Trash."}),
+            });
+        }
+        return Ok(out);
+    }
+    let purge = kind == "purge";
+    let flag = if purge { r"\Deleted" } else { r"\Seen" };
+    if let Err(e) = c.command(&[Arg::Raw(&format!("UID STORE {set} +FLAGS.SILENT ({flag})"))]) {
+        if !e.is::<Refused>() { return Err(e); }
+        let rows = c.fetch(&ids, "(UID FLAGS)")?;
+        for id in ids {
+            let item = by_uid[&id];
+            let seq = &item["sequence"];
+            let flags = rows.get(&id).and_then(|row|row.flags.as_ref());
+            out.push(match flags {
+                Some(f) if !f.iter().any(|v|v.eq_ignore_ascii_case(flag)) =>
+                    json!({"sequence":seq,"refused":true,"folder":source,
+                        "isRead":f.iter().any(|v|v.eq_ignore_ascii_case(r"\Seen")),"error":"Server refused the flag change"}),
+                Some(_) if !purge => json!({"sequence":seq,"ok":true,"remote":item["remote"]}),
+                _ => json!({"sequence":seq,"review":true,"error":"Check whether messages are still marked for deletion"})
+            });
+        }
+        return Ok(out);
+    }
+    let checked = (|| -> Result<Vec<u32>> {
+        let rows = Imap::fetches(
+            &c.command(&[Arg::Raw(&format!("UID FETCH {set} (UID FLAGS)"))])?
+                .untagged,
+        )?;
+        let mut verified: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                rows.get(id)
+                    .and_then(|r| r.flags.as_ref())
+                    .is_some_and(|flags| flags.iter().any(|f| f.eq_ignore_ascii_case(flag)))
+            })
+            .collect();
+        if purge && !verified.is_empty() {
+            let exact = uid_ranges(&verified);
+            c.command(&[Arg::Raw(&format!("UID EXPUNGE {exact}"))])?;
+            let remaining = c.search(&[Arg::Raw(&format!("UID SEARCH UID {exact}"))])?;
+            verified.retain(|id| !remaining.contains(id));
+        }
+        Ok(verified)
+    })();
+    for id in ids {
+        let item = by_uid[&id];
+        out.push(if checked.as_ref().is_ok_and(|v| v.contains(&id)) {
+            json!({"sequence":item["sequence"],"ok":true,"remote":item["remote"],"gone":purge})
+        } else {
+            json!({"sequence":item["sequence"],"review":purge,
+                "error":if purge {"Messages may still be marked for deletion"} else {"Server did not confirm Seen"}})
+        });
+    }
+    Ok(out)
+}
+#[test]
+fn folder_sparse_uid_sets_and_copy_cardinality() {
+    assert_eq!(uid_ranges(&[3, 4, 5, 9, 14, 15]), "3:5,9,14:15");
+    assert_eq!(copy_map("8 3:4,9 6:7,11", 8, &[3, 4, 5, 9]).unwrap()[&9], 11);
+    for code in [
+        "8 3:5 7",
+        "8 3 1:*",
+        "9 3 1",
+        "8 2 5",
+        "8 3:4 1,1",
+        "8 1:4294967295 1",
+    ] {
+        assert!(copy_map(code, 8, &[3, 4, 5]).is_none());
     }
 }

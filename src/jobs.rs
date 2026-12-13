@@ -303,6 +303,10 @@ fn apply_batch_ack(
     Ok(())
 }
 pub(crate) fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
+    drain_at(s, account, config, Utc::now().timestamp())
+}
+pub(crate) fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
+    let mut budget = 4;
     let mut after: Option<Vec<u8>> = None;
     let mut failed = HashSet::new();
     let mut first_error = None;
@@ -326,6 +330,88 @@ pub(crate) fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
             let action = &job["action"];
             let action_type = val(action, "/type");
             let provider = val(config, "/provider");
+            if action["job"].is_string() {
+                let start = i;
+                let mut ids = HashSet::new();
+                let mut items = vec![];
+                let mut sent = vec![];
+                while i < batch.len() && i - start < if is_outlook { 20 } else { 64 } {
+                    let (k, p) = &batch[i];
+                    let gid = required(p, "/message")?;
+                    if p["action"]["job"] != action["job"] || !ids.insert(gid.clone()) {
+                        break;
+                    }
+                    i += 1;
+                    after = Some(k.clone());
+                    if failed.contains(&gid) || budget == 0 {
+                        failed.insert(gid);
+                        continue;
+                    }
+                    if let Some(item) = s.begin_delivery(account, p, now)? {
+                        items.push(item);
+                        sent.push((k, p, gid))
+                    } else {
+                        failed.insert(gid);
+                    }
+                }
+                if items.is_empty() {
+                    continue;
+                }
+                budget -= 1;
+                let reply = (|| -> Result<Value> {
+                    if transport.is_none() {
+                        let mut t = Transport::open(s, config, json!({"op":"queue"}))?;
+                        checked(t.read()?)?;
+                        transport = Some(t);
+                    }
+                    let t = transport.as_mut().ok_or("Provider unavailable")?;
+                    t.write(&json!({"bulk":items}))?;
+                    checked(t.read()?)
+                })();
+                let reply = match reply {
+                    Ok(v) => v,
+                    Err(e) => {
+                        for (_, p, _) in &sent {
+                            s.delay_folder(account, p, now, &json!({"error":e.to_string()}))?
+                        }
+                        return Err(e);
+                    }
+                };
+                for (k, p, gid) in sent {
+                    let mut matches = reply["results"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|r| r["sequence"] == p["sequence"]);
+                    let r = matches
+                        .next()
+                        .filter(|_| matches.next().is_none())
+                        .unwrap_or(&Value::Null);
+                    let success = r["ok"] == true
+                        && !r["error"].is_string()
+                        && match action_type.as_str() {
+                            "purge" => r["gone"] == true,
+                            "mark read" => r["remote"] == p["action"]["remote"],
+                            "move" => r["remote"].as_str().is_some_and(|id| !id.is_empty()),
+                            _ => false,
+                        };
+                    if r["discardMissing"] == true && r["gone"] == true && r["ok"] == true
+                        || success || r["refused"] == true && r["folder"].is_string() && r["isRead"].is_boolean()
+                    {
+                        s.settle_folder(account, k, p, r)?;
+                    } else {
+                        s.delay_folder(account, p, now, r)?;
+                        failed.insert(gid);
+                        first_error.get_or_insert_with(|| {
+                            r["error"]
+                                .as_str()
+                                .unwrap_or("Incomplete folder reply")
+                                .to_owned()
+                        });
+                    }
+                }
+                continue;
+            }
             let local_only_category = matches!(action_type.as_str(), "categorize" | "uncategorize")
                 && (provider == "proton"
                     || (provider == "imap"
@@ -743,7 +829,7 @@ pub(crate) fn flush_moves_at(s: &Store, account: &str, now: i64) -> Result<()> {
     s.mail_retries.run(account, "", now, || {
         let config = s.config(account)?;
         if config["provider"] != "sample" {
-            drain(s, account, &config)?;
+            drain_at(s, account, &config, now)?;
         }
         Ok(())
     })
@@ -805,13 +891,15 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
     let rules = s.rules(account)?;
     let mut seen = HashSet::new();
     let mut fresh = vec![];
+    let cursors = s.cursors(account)?;
+    let mut begun = HashSet::new();
     let mut labels = Value::Null;
     let mut bridge_label_folders = label_folder_ids(&config["folders"]);
     let recover_images = config["provider"] != "outlook" && s.needs_picture_sync(account)?;
     let mut t = Transport::open(
         s,
         &config,
-        json!({"op":"sync","cursors":s.cursors(account)?,"backfill":s.conversation_backfill(account)?}),
+        json!({"op":"sync","cursors":cursors,"backfill":s.conversation_backfill(account)?}),
     )?;
     loop {
         let event = checked(t.read()?)?;
@@ -827,11 +915,18 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
             s.store_synced_categories(account, &cats, cat_version)?;
         } else if let Some(fid) = event["cursor"].as_str() {
             s.set_cursor(account, fid, &event["value"])?;
+            if config["provider"]=="outlook" && event["value"].is_string() && begun.contains(fid) {
+                s.folder_coverage(account,fid,&json!({"read":true,"move":true,"purge":true,"writable":true}))?;
+            }
         } else if let Some(remote) = event["removed"].as_str() {
             s.remove_remote(account, &required(&event, "/folder")?, remote)?;
         } else if event["labels"].is_object() {
             labels = event["labels"].clone();
-        } else if event["begin"].is_string() {
+        } else if let Some(fid)=event["begin"].as_str() {
+            let restarted = !begun.insert(fid.to_owned());
+            if restarted || event["full"]==true || !cursors[fid].is_string() {
+                s.folder_coverage(account,fid,&Value::Null)?;
+            }
             seen.clear();
         } else if let Some(heads) = event["heads"].as_array() {
             let mut need = vec![];
@@ -889,6 +984,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
             }
         } else if let Some(fid) = event["end"].as_str() {
             s.prune(account, fid, &seen)?;
+            if event["coverage"].is_object() { s.folder_coverage(account,fid,&event["coverage"])?; }
         } else if let Some(listed) = event["conversations"].as_array() {
             s.set_conversation_ids(account, listed)?;
         } else if let Some(fid) = event["backfilled"].as_str() {
@@ -899,6 +995,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
             s.sync_sender_overrides(account, overrides, Some(overrides_version))?;
         }
     }
+    s.prune_layout(account)?;
     queue_result?;
     if recover_images { s.pictures_synced(account)?; }
     cal_queue_result?;
@@ -1359,6 +1456,20 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
     let id = val(&req, "/id");
     let kind = val(&req, "/kind");
     match op.as_str() {
+        "folder-layout" => return s.edit_layout(account, b),
+        "folder-check" | "folder-mark-read" => {
+            let sample = s.config(account)?["provider"] == "sample";
+            return s.start_folder(account, b, op == "folder-mark-read", || {
+                !sample && (b["offline"] == true || sync(s, account).is_err())
+            });
+        }
+        "folder-confirm" | "folder-control" | "folder-step" => {
+            let event = s.folder_command(account, b, &op)?;
+            if event["phase"] == "queued" || matches!(val(b, "/action").as_str(), "retry" | "resume" | "keep-server") {
+                let _ = flush_moves_at(s, account, now.timestamp());
+            }
+            return Ok(event);
+        }
         "continue-rename" => {
             let _edit = s.begin_category_change(account);
             let Some(mut migration) = s.category_rename_migration(account)? else {

@@ -320,6 +320,7 @@ impl Graph {
         for (name, role) in [
             ("inbox", "inbox"),
             ("deleteditems", "trash"),
+            ("junkemail", "junk"),
             ("sentitems", "sent"),
             ("archive", "archive"),
             ("drafts", "drafts"),
@@ -347,7 +348,12 @@ impl Graph {
         self.pages(path, &[], |f| {
             let id = val(&f, "/id");
             let name = format!("{prefix}{}", val(&f, "/displayName"));
-            out.push(json!({"id":id,"name":name,"role":roles.get(&id).copied().unwrap_or("")}));
+            let mut row = json!({"id":id,"name":name,"role":roles.get(&id).copied().unwrap_or("")});
+            if matches!(roles.get(&id), Some(&"trash" | &"junk")) {
+                row["verified"] = json!(true);
+            }
+            if val(&f,"/@odata.type").to_lowercase().contains("searchfolder") { row["virtual"] = json!(true); }
+            out.push(row);
             if f["childFolderCount"].as_u64().unwrap_or(0) > 0 {
                 children.push((id, name));
             }
@@ -1332,6 +1338,7 @@ pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Resul
     let g = &g.html();
     for folder in folders {
         let fid = val(folder, "/id");
+        if folder["virtual"] == true { continue; }
         let entry = format!("/me/mailFolders/{}/messages/delta", quote(&fid));
         let mut path = cursors[&fid].as_str().filter(|c| !c.is_empty()).unwrap_or(&entry).to_owned();
         let mut full = path == entry;
@@ -1469,5 +1476,200 @@ mod html_body_tests {
             html_body(&mut odd);
             assert!(odd.get("body").is_none() && odd.get("html").is_none(), "{odd}");
         }
+    }
+}
+impl Graph {
+    fn folder_evidence(&self, item: &Value, refusal: bool) -> Result<Option<Value>> {
+        let a = &item["action"];
+        let id = val(item, "/remote");
+        let m = match self.req(
+            "GET",
+            &format!("/me/messages/{}", quote(&id)),
+            &[("$select", "id,parentFolderId,isRead")],
+            None,
+        ) {
+            Ok(message) => message,
+            Err(e) if missing_item(e.as_ref()) && (a["type"] == "purge" || item["keepServer"] == true) => {
+                // A scoped 404 alone cannot prove deletion. Finish an independent
+                // source enumeration without changing the normal delta cursor.
+                let path = format!("/me/mailFolders/{}/messages", quote(&val(a,"/source")));
+                let mut present = false;
+                self.pages(&path, &[("$select", "id")], |row| {
+                    let listed = row["id"].as_str().filter(|s| !s.is_empty()).ok_or("Incomplete folder evidence")?;
+                    present |= listed == id;
+                    Ok(())
+                })?;
+                if present { return Err("Contradictory deletion evidence".into()); }
+                return Ok(Some(json!({"sequence":item["sequence"],"ok":true,"gone":true,"evidence":"absent",
+                    "discardMissing":item["keepServer"]==true})));
+            }
+            Err(e) => return Err(e),
+        };
+        if m["id"] != id || !m["parentFolderId"].is_string() || !m["isRead"].is_boolean() {
+            return Err("Incomplete message evidence".into());
+        }
+        let folder = &m["parentFolderId"];
+        if a["type"] == "move" && *folder == a["value"]
+            || a["type"] == "mark read" && m["isRead"] == true && *folder == a["source"]
+        {
+            return Ok(Some(
+                json!({"sequence":item["sequence"],"remote":id,"ok":true,"evidence":"verified"}),
+            ));
+        }
+        if refusal || *folder != a["source"] {
+            return Ok(Some(
+                json!({"sequence":item["sequence"],"refused":true,"folder":folder,"isRead":m["isRead"],"error":"Server kept the message or moved it elsewhere"}),
+            ));
+        }
+        Ok(None)
+    }
+    pub(super) fn folder_batch(&self, items: &[Value]) -> Result<Vec<Value>> {
+        let mut results = vec![];
+        for group in items.chunks(BATCH_LIMIT) {
+            let mut requests = vec![];
+            let mut pending = vec![];
+            let mut user = None;
+            let mut trash = None;
+            for item in group {
+                let a = &item["action"];
+                let id = val(item, "/remote");
+                let source = val(a, "/source");
+                let seq = item["sequence"].as_u64().ok_or("Invalid sequence")?;
+                if id.is_empty() || source.is_empty() {
+                    return Err("Missing folder identity".into());
+                }
+                if item["verify"] == true || item["keepServer"] == true {
+                    match self.folder_evidence(item, item["keepServer"] == true) {
+                        Ok(Some(v)) => {
+                            results.push(v);
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            results.push(json!({"sequence":seq,"review":missing_item(e.as_ref()),"error":"Unable to verify previous delivery"}));
+                            continue;
+                        }
+                    }
+                }
+                if item["keepServer"] == true { return Err("Review incomplete server evidence".into()); }
+                let path = format!("mailFolders/{}/messages/{}", quote(&source), quote(&id));
+                let mut req = json!({"id":seq.to_string(),"headers":{"Prefer":r#"IdType="ImmutableId""#,"Content-Type":"application/json"},"method":"POST"});
+                match val(a, "/type").as_str() {
+                    "mark read" => {
+                        req["method"] = json!("PATCH");
+                        req["url"] = json!(format!("/me/{path}"));
+                        req["body"] = json!({"isRead":true});
+                    }
+                    "move" => {
+                        if trash.is_none() {
+                            let known = self.req("GET","/me/mailFolders/deleteditems",&[("$select","id")],None)?;
+                            trash = Some(val(&known,"/id"));
+                        }
+                        if trash.as_deref().is_none_or(|id| id.is_empty() || a["value"] != id || id == source) {
+                            return Err("Review changed Deleted Items folder".into());
+                        }
+                        req["url"] = json!(format!("/me/{path}/move"));
+                        req["body"] = json!({"destinationId":"deleteditems"});
+                    }
+                    "purge" => {
+                        if user.is_none() {
+                            let role = match val(a, "/role").as_str() {
+                                "junk" => "junkemail",
+                                "trash" => "deleteditems",
+                                _ => return Err("Unverified purge role".into()),
+                            };
+                            if self.req(
+                                "GET",
+                                &format!("/me/mailFolders/{role}"),
+                                &[("$select", "id")],
+                                None,
+                            )?["id"]
+                                != source
+                            {
+                                return Err("Review changed purge folder".into());
+                            }
+                            let me = self.req("GET", "/me", &[("$select", "id")], None)?;
+                            user = Some(quote(
+                                me["id"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or("Missing signed-in user")?,
+                            ));
+                        }
+                        req["url"] = json!(format!(
+                            "/users/{}/{path}/permanentDelete",
+                            user.as_deref().unwrap_or_default()
+                        ));
+                    }
+                    _ => return Err("Unknown folder action".into()),
+                }
+                requests.push(req);
+                pending.push(item);
+            }
+            if requests.is_empty() {
+                continue;
+            }
+            let reply = self.call("POST", "/$batch", &[], Some(&json!({"requests":requests})))??;
+            let outer = reply.status().as_u16();
+            if outer != 200 {
+                let delay = parse_retry_after(
+                    reply.headers().get("retry-after").and_then(|h| h.to_str().ok()),
+                    0,
+                )
+                .as_secs();
+                for item in pending {
+                    results.push(json!({"sequence":item["sequence"],"status":outer,"retryAfter":delay,"error":format!("Graph returned {outer}")}))
+                }
+                continue;
+            }
+            let answer = Self::read(reply)?;
+            for item in pending {
+                let seq = &item["sequence"];
+                let id = seq.to_string();
+                let mut matches = answer["responses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| v["id"] == id);
+                let Some(r) = matches.next().filter(|_| matches.next().is_none()) else {
+                    continue;
+                };
+                let status = r["status"].as_u64().unwrap_or(0);
+                let body = &r["body"];
+                let mut v = json!({"sequence":seq,"status":status});
+                let success = match val(&item["action"], "/type").as_str() {
+                    "mark read" => status == 200 && body["isRead"] == true && body["id"] == item["remote"],
+                    "move" => {
+                        status == 201
+                            && body["id"].as_str().is_some_and(|s| !s.is_empty())
+                            && (!body["parentFolderId"].is_string()
+                                || body["parentFolderId"] == item["action"]["value"])
+                    }
+                    "purge" => status == 204,
+                    _ => false,
+                };
+                if success {
+                    v["ok"] = json!(true);
+                    v["remote"] = body["id"].clone();
+                    v["gone"] = json!(status == 204);
+                } else if matches!(status, 403 | 404 | 409 | 412) {
+                    if let Ok(Some(e)) = self.folder_evidence(item, true) {
+                        v = e
+                    } else {
+                        v["review"] = json!(true);
+                        v["error"] = json!("Cannot verify the server copy");
+                    }
+                } else {
+                    let delay = r["headers"]
+                        .as_object()
+                        .and_then(|h| h.iter().find(|(k, _)| k.eq_ignore_ascii_case("retry-after")))
+                        .and_then(|(_, v)| v.as_str());
+                    v["retryAfter"] = json!(parse_retry_after(delay, 0).as_secs());
+                    v["error"] = json!(format!("Graph did not confirm the change ({status})"));
+                }
+                results.push(v);
+            }
+        }
+        Ok(results)
     }
 }

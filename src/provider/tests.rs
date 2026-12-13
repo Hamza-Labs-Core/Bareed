@@ -2264,3 +2264,193 @@ fn graph_inline_rejects_decoded_bytes_over_picture_limit() {
     assert_eq!(files["attachments"],json!([]));
     assert!(files["skipped"][0].as_str().unwrap().contains("larger"));
 }
+#[test]
+fn folder_graph_scoped_shuffled_partial_and_throttled() {
+    let (url, log) = http(move |r| {
+        let req: Value = serde_json::from_str(&r.body).unwrap();
+        let mut responses = vec![];
+        for i in req["requests"].as_array().unwrap() {
+            let seq = val(i, "/id");
+            match seq.as_str() {
+                "1" => continue,
+                "2" => responses.push(json!({"id":seq,"status":429,"headers":{"Retry-After":"17"}})),
+                "3" => responses.push(json!({"id":seq,"status":503})),
+                "4" => {
+                    for _ in 0..2 {
+                        responses.push(json!({"id":seq,"status":200,"body":{"isRead":true,"id":seq}}))
+                    }
+                }
+                _ => responses.push(json!({"id":seq,"status":200,"body":{"isRead":true,"id":seq}})),
+            }
+        }
+        responses.reverse();
+        (200, json!({"responses":responses}).to_string())
+    });
+    let g = graph::Graph::new("token", &test_env(&url));
+    let items=(1..=21).map(|seq|json!({"sequence":seq,"remote":seq.to_string(),"action":{"type":"mark read","source":"in/box"}})).collect::<Vec<_>>();
+    let result = g.folder_batch(&items).unwrap();
+    assert_eq!(result.iter().filter(|r| r["ok"] == true).count(), 17);
+    assert!(!result.iter().any(|r| r["sequence"] == 1 || r["sequence"] == 4));
+    assert_eq!(
+        result.iter().find(|r| r["sequence"] == 2).unwrap()["retryAfter"],
+        17
+    );
+    let log = log.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(log.len(), 2);
+    for (r, len) in log.iter().zip([20, 1]) {
+        assert_eq!(r.path, "/v1.0/$batch");
+        let body: Value = serde_json::from_str(&r.body).unwrap();
+        let req = body["requests"].as_array().unwrap();
+        assert_eq!(req.len(), len);
+        for i in req {
+            assert_eq!(i["headers"]["Prefer"], r#"IdType="ImmutableId""#);
+            assert!(val(i, "/url").starts_with("/me/mailFolders/in%2Fbox/messages/"));
+            assert_eq!(i["method"], "PATCH");
+        }
+    }
+}
+#[test]
+fn folder_graph_verifies_lost_move_and_scopes_purge() {
+    let (url, log) = http(move |r| {
+        let path = r.path.split('?').next().unwrap();
+        let v = match path {
+            "/v1.0/me/messages/m" => json!({"id":"m","parentFolderId":"trash","isRead":true}),
+            "/v1.0/me/messages/other" => json!({"id":"other","parentFolderId":"elsewhere","isRead":false}),
+            "/v1.0/me/mailFolders/deleteditems" => json!({"id":"trash"}),
+            "/v1.0/me" => json!({"id":"user"}),
+            "/v1.0/$batch" => json!({"responses":[{"id":"3","status":204}]}),
+            _ => return (404, "{}".into()),
+        };
+        (200, v.to_string())
+    });
+    let g = graph::Graph::new("token", &test_env(&url));
+    let mut items = vec![];
+    for (seq, id) in [(1, "m"), (2, "other")] {
+        items.push(json!({"sequence":seq,"remote":id,"verify":true,"action":{"source":"in","value":"trash","type":"move"}}))
+    }
+    let v = g.folder_batch(&items).unwrap();
+    assert_eq!(v[0]["ok"], true);
+    assert_eq!(v[1]["refused"], true);
+    let purge = json!({"sequence":3,"remote":"m","action":{"source":"trash","role":"trash","type":"purge"}});
+    assert_eq!(g.folder_batch(&[purge]).unwrap()[0]["gone"], true);
+    let log = log.lock().unwrap_or_else(|e| e.into_inner());
+    let writes = log.iter().filter(|r| r.method != "GET").collect::<Vec<_>>();
+    assert_eq!(writes.len(), 1);
+    let body: Value = serde_json::from_str(&writes[0].body).unwrap();
+    let req = &body["requests"][0];
+    assert_eq!(req["method"], "POST");
+    assert_eq!(
+        req["url"],
+        "/users/user/mailFolders/trash/messages/m/permanentDelete"
+    );
+    assert!(req.get("body").is_none());
+}
+#[test]
+fn folder_imap_uidplus_and_flag_evidence() {
+    for case in [
+        "read",
+        "ignored",
+        "readonly",
+        "stale",
+        "no-move",
+        "no-plus",
+        "move",
+        "purge",
+        "interrupted",
+        "label",
+        "junk",
+    ] {
+        let cert = cert();
+        let state = Arc::new(Mutex::new(ImapState {
+            bulk_trash: true,
+            readonly: case == "readonly",
+            forget_flags: case == "ignored",
+            no_uidplus: case == "no-plus",
+            no_move: case == "no-move",
+            allow_keywords: true,
+            interrupt_expunge: case == "interrupted",
+            permanent_flags_override: Some(Some(r"\Seen \Deleted".into())),
+            ..Default::default()
+        }));
+        let port = imap(cert.server.clone(), state.clone());
+        let (source, role, validity, kind) = match case {
+            "purge" | "no-plus" | "interrupted" => ("Papierkorb", "trash", 99, "purge"),
+            "junk" => ("Junk", "junk", 99, "purge"),
+            "label" => ("Labels/Work", "label", 99, "mark read"),
+            "move" | "no-move" => ("INBOX", "inbox", 42, "move"),
+            _ => (
+                "INBOX",
+                "inbox",
+                if case == "stale" { 41 } else { 42 },
+                "mark read",
+            ),
+        };
+        let item = json!({"sequence":15,"remote":imap::remote_key(source,validity,7),"action":{"type":kind,"source":source,"role":role,"validity":validity,"value":"Papierkorb","destinationValidity":99}});
+        let (events, result) = run_with(
+            json!({"op":"queue","config":proton(&cert,port,1)}),
+            &[json!({"bulk":[item]}), Value::Null],
+        );
+        result.unwrap();
+        let r = &events[1]["results"][0];
+        assert_eq!(r["sequence"], 15, "{case} {events:?}");
+        assert_eq!(
+            r["ok"] == true,
+            matches!(case, "read" | "move" | "purge"),
+            "{case} {events:?}"
+        );
+        if case == "move" {
+            assert_eq!(r["remote"], imap::remote_key("Papierkorb", 99, 12));
+        }
+        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if case == "purge" {
+            assert!(state.expunged);
+            assert!(state.commands.iter().any(|c| c == "UID EXPUNGE 7"));
+        }
+        if matches!(
+            case,
+            "readonly" | "stale" | "no-plus" | "no-move" | "label" | "junk"
+        ) {
+            assert!(state.stored.is_empty());
+            assert!(state.moved_to.is_none());
+        }
+        assert!(!state.commands.iter().any(|c| c.starts_with("EXPUNGE")
+            || c.starts_with("CLOSE")
+            || c.contains("1:*")
+            || c.contains("SUBSCRIBE")
+            || c.contains("METADATA")));
+    }
+}
+#[test]
+fn folder_graph_lost_purge_needs_complete_evidence_and_move_rechecks_trash() {
+    let (url, log) = http(move |r| {
+        let path = r.path.split('?').next().unwrap();
+        let response = match path {
+            "/v1.0/me/messages/lost" => return (404, "{}".into()),
+            "/v1.0/me/mailFolders/bin/messages" => json!({"value":[{"id":"unrelated"}]}),
+            "/v1.0/me/mailFolders/deleteditems" => json!({"id":"bin"}),
+            "/v1.0/$batch" => {
+                json!({"responses":[{"id":"2","status":201,"body":{"id":"moved","parentFolderId":"bin"}}]})
+            }
+            _ => return (403, "{}".into()),
+        };
+        (200, response.to_string())
+    });
+    let g = graph::Graph::new("token", &test_env(&url));
+    let lost = json!({"verify":true,"sequence":1,"remote":"lost","action":{"source":"bin","role":"trash","type":"purge"}});
+    let proof = g.folder_batch(&[lost]).unwrap();
+    assert_eq!(proof[0]["evidence"], "absent");
+    let mut m =
+        json!({"sequence":2,"remote":"src/id","action":{"source":"Inbox","type":"move","value":"old"}});
+    assert!(g.folder_batch(&[m.clone()]).is_err());
+    m["action"]["value"] = json!("bin");
+    assert_eq!(g.folder_batch(&[m]).unwrap()[0]["remote"], "moved");
+    let log = log.lock().unwrap_or_else(|e| e.into_inner());
+    let writes = log.iter().filter(|r| r.method != "GET").collect::<Vec<_>>();
+    assert_eq!(writes.len(), 1);
+    let v: Value = serde_json::from_str(&writes[0].body).unwrap();
+    assert_eq!(
+        v["requests"][0]["url"],
+        "/me/mailFolders/Inbox/messages/src%2Fid/move"
+    );
+    assert_eq!(v["requests"][0]["body"], json!({"destinationId":"deleteditems"}));
+}

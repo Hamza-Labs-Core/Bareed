@@ -151,6 +151,12 @@ pub struct ImapState {
     pub exact_remove_case: bool,
     pub keywords: std::collections::BTreeSet<String>,
     pub stored: Vec<String>,
+    pub commands: Vec<String>,
+    pub bulk_trash: bool,
+    pub no_uidplus: bool,
+    pub no_move: bool,
+    pub expunged: bool,
+    pub interrupt_expunge: bool,
 }
 pub const INVOICE: &[u8] = b"From: Bills <bills@example.test>\r\nSubject: Invoice-07.pdf\r\n\r\nAmount due";
 /// One INBOX message (UID 7, UIDVALIDITY 42) and an empty Archive.
@@ -163,6 +169,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
             let (tag, cmd, rest) = (parts[0], parts.get(1).copied().unwrap_or("").to_uppercase(), parts.get(2).copied().unwrap_or(""));
             let sub = rest.split(' ').next().unwrap_or("").to_uppercase();
             let mut s = state.lock().unwrap();
+            s.commands.push(format!("{cmd} {rest}"));
             let current_flags = |s: &ImapState| -> String {
                 let mut list: Vec<String> = vec![];
                 if s.seen {
@@ -174,6 +181,8 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 list.join(" ")
             };
             match (cmd.as_str(), sub.as_str()) {
+                ("CAPABILITY", _) if s.no_uidplus => c.say("* CAPABILITY IMAP4rev1 STARTTLS MOVE"),
+                ("CAPABILITY", _) if s.no_move => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS"),
                 ("CAPABILITY", _) => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE"),
                 ("STARTTLS", _) => {
                     c.say(&format!("{tag} OK begin TLS"));
@@ -203,6 +212,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 ("LIST", _) => {
                     if s.snoozed_folder {
                         c.say(r#"* LIST (\HasNoChildren) "/" "Folders/Snoozed""#);
+                    }
+                    if s.bulk_trash {
+                        c.say(r#"* LIST (\Trash) "/" "Papierkorb""#);
+                        c.say(r#"* LIST () "/" "Junk""#);
+                        c.say(r#"* LIST () "/" "Labels/Work""#);
                     }
                     c.say(r#"* LIST (\HasNoChildren) "/" "INBOX""#);
                     c.say(r#"* LIST (\HasNoChildren \Archive) "/" "Archive""#);
@@ -252,10 +266,15 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         }
                     }
                 }
+                ("UID", "EXPUNGE") if selected == "Papierkorb" => {
+                    if s.interrupt_expunge { c.drop_connection(); return; }
+                    s.expunged=true;
+                }
+                ("UID", "SEARCH") if selected == "Papierkorb" => c.say(if s.expunged { "* SEARCH" } else { "* SEARCH 7" }),
                 ("UID", "SEARCH") => c.say(if selected == "INBOX" { "* SEARCH 7" } else { "* SEARCH" }),
                 ("UID", "FETCH") if s.gone && selected == "Folders/Snoozed" => (),
                 ("UID", "FETCH") if selected == "Folders/Snoozed" => c.say("* 1 FETCH (UID 12 FLAGS ())"),
-                ("UID", "FETCH") if selected == "INBOX" => {
+                ("UID", "FETCH") if selected == "INBOX" || selected == "Papierkorb" => {
                     let flags = current_flags(&s);
                     if s.vanish_after_store && rest.ends_with("(FLAGS)") {
                         c.say(&format!("{tag} OK gone"));
