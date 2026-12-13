@@ -348,12 +348,8 @@ impl Graph {
                 if m["isRead"].is_boolean() {
                     out["isRead"] = m["isRead"].clone();
                 }
-                if let Some(flag) = m.get("flag") {
-                    if flag.is_null() {
-                        out["flagged"] = json!(false);
-                    } else if let Some(status) = flag.get("flagStatus").and_then(Value::as_str) {
-                        out["flagged"] = json!(status == "flagged");
-                    }
+                if let Some(flagged) = m.get("flag").and_then(parse_flag) {
+                    out["flagged"] = json!(flagged);
                 }
                 if m["categories"].is_array() {
                     out["categories"] = m["categories"].clone();
@@ -863,6 +859,18 @@ impl Graph {
         }
     }
 }
+/// Parses Graph's `flag` field strictly: `null` means unflagged (`false`),
+/// a string `flagStatus` is `"flagged"` vs anything else, and malformed shapes
+/// (missing or non-string `flagStatus`) return `None` instead of fabricating
+/// `false`.
+fn parse_flag(flag: &Value) -> Option<bool> {
+    if flag.is_null() {
+        Some(false)
+    } else {
+        flag.get("flagStatus").and_then(Value::as_str).map(|status| status == "flagged")
+    }
+}
+
 /// A message Microsoft typed as a meeting request, carrying its event.
 pub fn is_meeting_request(m: &Value) -> bool {
     let request = val(m, "/@odata.type").ends_with("eventMessageRequest") || m["meetingMessageType"] == "meetingRequest";
@@ -906,8 +914,8 @@ pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Resul
                 m["remote"] = m["id"].clone();
                 m["folder"] = json!(fid);
                 html_body(&mut m);
-                if m.get("flag").is_some() {
-                    m["flagged"] = json!(m["flag"]["flagStatus"] == "flagged");
+                if let Some(flagged) = m.get("flag").and_then(parse_flag) {
+                    m["flagged"] = json!(flagged);
                 }
                 io.emit(&json!({"message":m,"incoming":folder["role"] == "inbox"}))?;
             }

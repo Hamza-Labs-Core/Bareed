@@ -110,7 +110,11 @@ impl<'a> Parser<'a> {
                     .position(|&c| c == b'}')
                     .ok_or("Bad literal")?
                     + self.i;
-                let digits = std::str::from_utf8(&self.b[self.i + 1..close])?.trim_end_matches('+');
+                let raw = std::str::from_utf8(&self.b[self.i + 1..close])?;
+                let digits = raw.strip_suffix('+').unwrap_or(raw);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("Bad literal".into());
+                }
                 let n: usize = digits.parse()?;
                 // "}\r\n" (a bare "\n" from lax servers is accepted too).
                 let mut start = close + 1;
@@ -392,9 +396,42 @@ impl Imap {
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }
+    /// Whether an initial physical IMAP response line may contain server-to-client
+    /// literals. Per RFC 3501, `+` continuations, tagged status lines, and
+    /// untagged `* OK`/`NO`/`BAD`/`BYE`/`PREAUTH` carry free-form `resp-text`
+    /// and never literals; treating trailing `{123}` in their text as a literal
+    /// would hang or desync the stream.
+    fn can_have_literal(trimmed: &[u8]) -> bool {
+        let Some(rest) = trimmed.strip_prefix(b"* ") else {
+            return false;
+        };
+        let word = rest.split(|&b| b == b' ').next().unwrap_or(b"");
+        !word.eq_ignore_ascii_case(b"OK")
+            && !word.eq_ignore_ascii_case(b"NO")
+            && !word.eq_ignore_ascii_case(b"BAD")
+            && !word.eq_ignore_ascii_case(b"BYE")
+            && !word.eq_ignore_ascii_case(b"PREAUTH")
+    }
+    /// Parses a trailing `{123}` or `{123+}` literal header from a physical line
+    /// segment, requiring an IMAP token delimiter (`SP` or `(`) before `{` and
+    /// strictly ASCII digits with at most one trailing `+`.
+    fn trailing_literal(trimmed: &[u8]) -> Option<usize> {
+        let before_close = trimmed.strip_suffix(b"}")?;
+        let open = before_close.iter().rposition(|&c| c == b'{')?;
+        if open > 0 && !matches!(before_close[open - 1], b' ' | b'(') {
+            return None;
+        }
+        let digits = &before_close[open + 1..];
+        let digits = digits.strip_suffix(b"+").unwrap_or(digits);
+        if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        std::str::from_utf8(digits).ok()?.parse::<usize>().ok()
+    }
     /// One logical response line, CRLF removed, with literals kept inline.
     fn read_line(&mut self) -> Result<Vec<u8>> {
         let mut line = vec![];
+        let mut allow_literals = false;
         loop {
             let before = line.len();
             let n = (&mut self.conn)
@@ -411,15 +448,13 @@ impl Imap {
             let Some(trimmed) = trimmed else {
                 return Err("The mail server closed the connection.".into());
             };
-            // "{123}" or "{123+}" at the end announces a literal of that many bytes.
-            let literal = trimmed
-                .strip_suffix(b"}")
-                .and_then(|t| t.iter().rposition(|&c| c == b'{').map(|p| &t[p + 1..]))
-                .and_then(|d| std::str::from_utf8(d).ok())
-                .and_then(|d| d.trim_end_matches('+').parse::<usize>().ok());
+            if before == 0 {
+                allow_literals = Self::can_have_literal(trimmed);
+            }
+            let literal = allow_literals.then(|| Self::trailing_literal(trimmed)).flatten();
             match literal {
                 Some(size) => {
-                    if line.len() + size > MAX_RESPONSE {
+                    if size > MAX_RESPONSE - line.len() {
                         return Err("The mail server sent a message that is too large.".into());
                     }
                     let start = line.len();
@@ -468,7 +503,7 @@ impl Imap {
                 untagged.push(rest.to_vec());
                 continue;
             }
-            if reply.starts_with(b"+") {
+            if reply == b"+" || reply.starts_with(b"+ ") {
                 out.extend_from_slice(s);
                 return Ok(());
             }
@@ -1518,5 +1553,66 @@ Sent"#).all().unwrap();
             assert!(res.is_err(), "{case}: must fail immediately instead of looping");
             assert!(imap.is_poisoned(), "{case}: must poison connection");
         }
+    }
+
+    #[test]
+    fn imap_read_line_does_not_desync_on_braces_in_continuation_or_status_lines() {
+        // Unit checks on trailing_literal and can_have_literal helpers.
+        assert!(!Imap::can_have_literal(b"+ Ready {5}"));
+        assert!(!Imap::can_have_literal(b"b1 NO [TOOBIG] Literal {999}"));
+        assert!(!Imap::can_have_literal(b"* OK Welcome {10}"));
+        assert!(!Imap::can_have_literal(b"* BYE Closing {1}"));
+        assert!(Imap::can_have_literal(b"* 1 FETCH (BODY[] {5}"));
+        assert!(Imap::can_have_literal(b"* LIST () \"/\" {5}"));
+        assert_eq!(Imap::trailing_literal(b"* 1 FETCH (BODY[] {5}"), Some(5));
+        assert_eq!(Imap::trailing_literal(b"* 1 FETCH ({0}"), Some(0));
+        assert_eq!(Imap::trailing_literal(b"* 1 FETCH (BODY[] {5+}"), Some(5));
+        assert_eq!(Imap::trailing_literal(b"* 1 FETCH (BODY[] {+5}"), None);
+        assert_eq!(Imap::trailing_literal(b"* 1 FETCH (BODY[] {5++}"), None);
+        assert_eq!(Imap::trailing_literal(b"* 1 FETCH (BODY[] foo{5}"), None);
+
+        // End-to-end wire check: greeting, `+` continuation, and tagged NO all
+        // ending with `{N}` must not trigger literal reads or desync the stream.
+        let cert = super::super::fixtures::cert();
+        let port = super::super::fixtures::serve(cert.server.clone(), true, move |mut c| {
+            c.say("* OK Welcome {42}");
+            while let Some(line) = c.line() {
+                let parts: Vec<&str> = line.trim().splitn(3, ' ').collect();
+                let (tag, cmd, rest) = (parts[0], parts.get(1).copied().unwrap_or(""), parts.get(2).copied().unwrap_or(""));
+                match cmd {
+                    "CAPABILITY" => {
+                        c.say("* CAPABILITY IMAP4rev1");
+                        c.say(&format!("{tag} OK done {{7}}"));
+                    }
+                    "ECHO" => {
+                        let n: usize = rest.trim_matches(['{', '}']).parse().unwrap();
+                        c.say("* OK [ALERT] Notice {9}");
+                        c.say("+ Ready for literal {5}");
+                        let payload = c.read_exact(n);
+                        let _crlf = c.line();
+                        // Untagged data line with TWO literals (including {0}) still works!
+                        c.say(&format!("* 1 FETCH (BODY[1] {{{}}}\r\n{} BODY[2] {{0}}\r\n)", payload.len(), String::from_utf8_lossy(&payload)));
+                        c.say(&format!("{tag} OK echoed {{3}}"));
+                    }
+                    "REJECT" => {
+                        c.say(&format!("{tag} NO [TOOBIG] Literal {{999}}"));
+                    }
+                    "NOOP" => c.say(&format!("{tag} OK noop {{1}}")),
+                    _ => c.say(&format!("{tag} OK")),
+                }
+            }
+        });
+        let tls = net::pinned_tls(&cert.pem).unwrap();
+        let mut imap = Imap::connect("127.0.0.1", port, "TLS", tls).unwrap();
+        let non_ascii = "héllo".as_bytes();
+        let r = imap.command(&[Arg::Raw("ECHO"), Arg::Str(non_ascii)]).unwrap();
+        assert_eq!(r.text, "echoed {3}");
+        let fetched = r.untagged.iter().find(|l| l.starts_with(b"1 FETCH")).unwrap();
+        let parsed = Parser::new(fetched).all().unwrap();
+        assert_eq!(parsed.len(), 3, "two-literal FETCH parsed cleanly: {parsed:?}");
+        let err = imap.command(&[Arg::Raw("REJECT"), Arg::Str(non_ascii)]).err().unwrap();
+        assert_eq!(no_of(err.as_ref()).map(|n| n.code.as_str()), Some("TOOBIG"));
+        assert!(!imap.is_poisoned(), "clean rejection with trailing {{999}} must not poison");
+        assert_eq!(imap.command(&[Arg::Raw("NOOP")]).unwrap().text, "noop {1}");
     }
 }

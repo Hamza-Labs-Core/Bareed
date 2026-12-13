@@ -459,6 +459,7 @@ impl Store {
                 compact.compact_range(Some(prefix.as_slice()), upper_bound.as_deref());
             }
             let db = TransactionDB::open(&opts, &txn, &db_path)?;
+            db.put(key(&["settings", "junk-filtered-hmac"]), b"1")?;
             store = Self {
                 db,
                 cipher,
@@ -484,12 +485,17 @@ impl Store {
     /// digests in RocksDB keys. Wrap every legacy key with `search_key`
     /// (`v0:<HMAC>`) in bounded batches and delete the unkeyed keys once so no
     /// unkeyed hashes remain on disk while preserving every 90-day anti-loop mark.
-    /// Returns whether any keys were migrated or removed (so `open` compacts).
+    /// Uses a two-phase marker: writes `"compact"` once key rewrites finish so
+    /// an interruption before compaction completes resumes compaction on the next
+    /// open; `Store::open` writes `"1"` only after `compact_range` completes.
+    /// Returns whether `Store::open` must run compaction.
     fn migrate_junk_filtered(&self) -> Result<bool> {
         const MIGRATE_BATCH: usize = 1000;
         let done = key(&["settings", "junk-filtered-hmac"]);
-        if self.db.get(&done)?.is_some() {
-            return Ok(false);
+        match self.db.get(&done)?.as_deref() {
+            Some(b"1") => return Ok(false),
+            Some(b"compact") => return Ok(true),
+            _ => {}
         }
         let prefix = key(&["junk-filtered"]);
         let upper_bound = prefix_upper(&prefix);
@@ -547,7 +553,11 @@ impl Store {
             }
             after = last_key;
         }
-        self.db.put(done, b"1")?;
+        if migrated {
+            self.db.put(done, b"compact")?;
+        } else {
+            self.db.put(done, b"1")?;
+        }
         Ok(migrated)
     }
     /// Keyed `junk-filtered` RocksDB key (`v1:<HMAC(search_key, basis)>`).
@@ -596,6 +606,20 @@ impl Store {
             }
         }
         Ok(out)
+    }
+    /// Reads the `junk-filtered-hmac` migration marker, for tests.
+    #[cfg(test)]
+    pub fn junk_filtered_migration_marker(&self) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .get(key(&["settings", "junk-filtered-hmac"]))?
+            .map(|b| String::from_utf8_lossy(&b).into_owned()))
+    }
+    /// Sets the `junk-filtered-hmac` migration marker, for tests.
+    #[cfg(test)]
+    pub fn set_junk_filtered_migration_marker(&self, value: &str) -> Result<()> {
+        self.db.put(key(&["settings", "junk-filtered-hmac"]), value.as_bytes())?;
+        Ok(())
     }
     /// Profiles from before the per-message queue index list each queued
     /// change under its message once, so a message's changes are found
@@ -2541,6 +2565,14 @@ impl Store {
         let hex = format!("{seq:016x}");
         tx.put(key(&["pending", account, &hex]), self.pack(&json!({"message":id,"action":action,"sequence":seq})))?;
         tx.put(key(&["queued", account, id, &hex]), b"")?;
+        // A new user action on a previously discarded Graph message wakes its
+        // targeted lookup immediately so it settles before replaying the action.
+        let marker = key(&["recheck", account, id]);
+        if let Some(bytes) = tx.get_for_update(&marker, true)? {
+            if self.unpack(&bytes)?["discarded"] == true {
+                tx.put(marker, self.pack(&json!({})))?;
+            }
+        }
         Ok(())
     }
     fn apply(
@@ -3140,6 +3172,43 @@ impl Store {
                 return Ok(None);
             };
             let mut note = self.unpack(&bytes)?;
+            if note["discarded"] == true {
+                // If the user discarded all waiting changes while a lookup was
+                // in flight, never resurface the message as user-unplaced.
+                if self.queued_for(&tx, account, id)?.is_empty() {
+                    return Ok(None);
+                }
+                if let Some(fields) = note.as_object_mut() {
+                    fields.remove("discarded");
+                }
+            }
+            let attempts = note["attempts"].as_u64().unwrap_or(0) + 1;
+            note["attempts"] = json!(attempts);
+            note["why"] = json!(why);
+            note["next"] = json!(now.saturating_add(placement_delay(attempts)));
+            if !note["since"].is_i64() {
+                note["since"] = json!(now);
+            }
+            tx.put(marker, self.pack(&note))?;
+            self.commit(tx)?;
+            Ok(Some(note))
+        })
+    }
+    /// Records backoff on a discarded message's targeted server lookup when
+    /// the server returned a non-transient `unsure` answer (e.g. 400/403),
+    /// keeping `discarded: true` so it does not resurface as user-unplaced.
+    pub fn backoff_discarded(&self, account: &str, id: &str, why: &str, now: i64) -> Result<Option<Value>> {
+        self.retrying(|| {
+            let tx = self.tx();
+            tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
+            let marker = key(&["recheck", account, id]);
+            let Some(bytes) = tx.get_for_update(&marker, true)? else {
+                return Ok(None);
+            };
+            let mut note = self.unpack(&bytes)?;
+            if note["discarded"] != true || !self.queued_for(&tx, account, id)?.is_empty() {
+                return Ok(None);
+            }
             let attempts = note["attempts"].as_u64().unwrap_or(0) + 1;
             note["attempts"] = json!(attempts);
             note["why"] = json!(why);
@@ -3164,6 +3233,9 @@ impl Store {
                 return Ok(false);
             };
             let mut note = self.unpack(&bytes)?;
+            if note["discarded"] == true && self.queued_for(&tx, account, id)?.is_empty() {
+                return Ok(false);
+            }
             if let Some(fields) = note.as_object_mut() {
                 for field in ["attempts", "next", "why", "since"] {
                     fields.remove(field);
@@ -3175,17 +3247,20 @@ impl Store {
         })
     }
     /// Discard waiting changes, on a message the queue couldn't place: its
-    /// changes leave the queue and its mark goes, so the next sync shows it
-    /// as the server has it. Only on the user's word. The copy here goes
-    /// back to the folder the server last confirmed it in (its remote key's),
-    /// where the next sync finds it, or forgets it and fetches the server's
-    /// copy from wherever that is now. A copy that can't go back there (that
-    /// folder isn't one sync reads), left in a folder sync reads, is settled
-    /// by that folder's sync the same way; one left in a folder sync never
-    /// reads (a Junk folder the server doesn't have yet) is forgotten here,
-    /// since no sync would ever settle it: the server's copy, wherever sync
-    /// reads, comes back with the next sync. Returns how many changes were
-    /// discarded, or None when it is no longer waiting to be placed.
+    /// changes leave the queue so the next sync shows it as the server has it.
+    /// Only on the user's word.
+    ///
+    /// On Outlook/Graph, keeps a targeted `{"discarded":true}` recheck marker
+    /// (without invalidating account delta cursors or deleting the local record)
+    /// so the next sync runs `GET /me/messages/{remote}` and settles folder and
+    /// flags directly (or forgets on 404/410), avoiding in-flight cursor races
+    /// and avoiding re-importing existing mail through incoming junk rules.
+    ///
+    /// On IMAP, drops the mark and moves the copy back to the folder the server
+    /// last confirmed it in (its remote key's), where the next sync settles it,
+    /// or forgets a copy stranded in a synthetic folder with no known confirmed
+    /// folder. Returns how many changes were discarded, or None when it is no
+    /// longer waiting to be placed.
     pub fn discard_unplaced(&self, account: &str, id: &str) -> Result<Option<usize>> {
         self.retrying(|| {
             let tx = self.tx();
@@ -3200,38 +3275,44 @@ impl Store {
             let mk = Self::record_key(account, "Mail", id);
             let record = tx.get_for_update(&mk, true)?;
             let marker = key(&["recheck", account, id]);
-            if tx.get_for_update(&marker, true)?.is_none() {
+            let Some(marker_bytes) = tx.get_for_update(&marker, true)? else {
+                return Ok(None);
+            };
+            let existing = self.unpack(&marker_bytes)?;
+            let queued = self.queued_for(&tx, account, id)?;
+            if existing["discarded"] == true && queued.is_empty() {
                 return Ok(None);
             }
-            let queued = self.queued_for(&tx, account, id)?;
             for (k, _) in &queued {
                 self.drop_queued(&tx, account, id, k)?;
             }
             self.set_dirty(&tx, account, id, 0)?;
-            tx.delete(&marker)?;
             if provider == "outlook" {
-                // Graph delta cursors only emit changes since the cursor; reset
-                // them atomically so the next sync fetches every folder in full
-                // and restores authoritative server folder/flags (or refetches
-                // any forgotten copy).
-                for ck in self.tx_keys(&tx, key(&["cursor", account]))? {
-                    tx.delete(ck)?;
-                }
-            }
-            let folders_list = config["folders"].as_array().filter(|list| !list.is_empty());
-            if let (Some(bytes), Some(list)) = (record, folders_list) {
-                let old = self.unpack(&bytes)?;
-                let synced: std::collections::HashSet<String> = list
-                    .iter()
-                    .filter(|f| f["synthetic"] != true && f["role"] != "label")
-                    .map(|f| val(f, "/id"))
-                    .collect();
-                let current_folder = val(&old, "/folder");
-                if provider == "outlook" {
-                    if !synced.contains(&current_folder) {
-                        self.forget(&tx, account, id, &old)?;
-                    }
+                // Keep a targeted recheck marker instead of resetting account-wide
+                // delta cursors: the next sync runs GET /me/messages/{remote} to
+                // settle authoritative folder/flags (or forget on 404/410) while
+                // preserving the remote identity so blocked-sender rules never refire.
+                let has_remote = record
+                    .as_ref()
+                    .map(|b| self.unpack(b))
+                    .transpose()?
+                    .is_some_and(|m| !val(&m, "/remote").is_empty());
+                if has_remote {
+                    tx.put(&marker, self.pack(&json!({"discarded":true})))?;
                 } else {
+                    tx.delete(&marker)?;
+                }
+            } else {
+                tx.delete(&marker)?;
+                let folders_list = config["folders"].as_array().filter(|list| !list.is_empty());
+                if let (Some(bytes), Some(list)) = (record, folders_list) {
+                    let old = self.unpack(&bytes)?;
+                    let synced: std::collections::HashSet<String> = list
+                        .iter()
+                        .filter(|f| f["synthetic"] != true && f["role"] != "label")
+                        .map(|f| val(f, "/id"))
+                        .collect();
+                    let current_folder = val(&old, "/folder");
                     let known: std::collections::HashSet<String> = config["knownFolders"]
                         .as_object()
                         .into_iter()
@@ -3271,7 +3352,8 @@ impl Store {
     pub fn unplaced_count(&self, account: &str) -> Result<usize> {
         let mut n = 0;
         for row in self.rows(key(&["recheck", account])) {
-            if self.unpack(&row?.1)?["attempts"].as_u64().is_some_and(|a| a > 0) {
+            let note = self.unpack(&row?.1)?;
+            if note["discarded"] != true && note["attempts"].as_u64().is_some_and(|a| a > 0) {
                 n += 1;
             }
         }
@@ -3454,10 +3536,17 @@ impl Store {
             }
             return Ok(());
         }
+        // Only clear `recheck` when the patch carries complete authoritative
+        // server state (folder, isRead, flagged, categories), so partial Graph
+        // incremental delta patches that omit unchanged fields cannot leave
+        // refused local flags or categories stuck.
+        let complete_state = patch["folder"].as_str().is_some_and(|f| !f.is_empty())
+            && patch["isRead"].is_boolean()
+            && patch["flagged"].is_boolean()
+            && patch["categories"].is_array();
         let marker = key(&["recheck", account, &id]);
-        let clear_recheck = old
-            .as_ref()
-            .is_some_and(|p| p["remote"] == remote)
+        let clear_recheck = complete_state
+            && old.as_ref().is_some_and(|p| p["remote"] == remote)
             && tx.get_for_update(&marker, true)?.is_some();
         if let (Some(previous), Some(changes)) = (&old, patch.as_object()) {
             if changes

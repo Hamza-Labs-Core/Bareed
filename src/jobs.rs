@@ -417,9 +417,12 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 continue;
             }
             // Not yet due for another look: its changes keep waiting.
-            if !crate::store::placement_due(&s.recheck_note(account, &id)?, now) {
+            let recheck_note = s.recheck_note(account, &id)?;
+            if !crate::store::placement_due(&recheck_note, now) {
                 continue;
             }
+            let queued = s.queued_actions(account, &id)?;
+            let discarded = recheck_note["discarded"] == true && queued.is_empty();
             let m = match s.mail_record(account, &id) {
                 Ok(Some(m)) => m,
                 // Deleted here already: nothing left to file.
@@ -434,13 +437,12 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 }
             };
             // A move still waiting, never sent: the user's last word on where it goes.
-            let waiting = s
-                .queued_actions(account, &id)?
+            let waiting = queued
                 .into_iter()
                 .rev()
                 .find(|a| a["type"] == "move")
                 .map(|a| a["value"].clone())
-                .or_else(|| Some(s.recheck_note(account, &id).ok()?["moved"].clone()).filter(|m| m.is_string()));
+                .or_else(|| Some(recheck_note["moved"].clone()).filter(|m| m.is_string()));
             open(s, config, &mut transport)?;
             let t = transport.as_mut().unwrap();
             t.write(&json!({"reconcile":true,"remote":m["remote"],"message":reconcile_identity(&m)}))?;
@@ -465,9 +467,19 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 if place["error"].is_string() {
                     first_error.get_or_insert_with(|| why.to_owned());
                 }
-                s.unplaced(account, &id, why, now)?;
-                if let Some((_, _, line)) = note.filter(|n| !n.2.is_empty()) {
-                    lines.push(format!("{line} Bareed couldn't tell where it is on the server yet and will look again."));
+                if discarded {
+                    // For a discarded Outlook message waiting on a targeted
+                    // authoritative GET: transient errors keep `recheck` without
+                    // backoff so the next sync retries immediately; permanent
+                    // `unsure` backs off quietly without resurfacing as unplaced.
+                    if place["unsure"].is_string() {
+                        s.backoff_discarded(account, &id, why, now)?;
+                    }
+                } else {
+                    s.unplaced(account, &id, why, now)?;
+                    if let Some((_, _, line)) = note.filter(|n| !n.2.is_empty()) {
+                        lines.push(format!("{line} Bareed couldn't tell where it is on the server yet and will look again."));
+                    }
                 }
                 if place["disconnected"] == true {
                     transport = None;

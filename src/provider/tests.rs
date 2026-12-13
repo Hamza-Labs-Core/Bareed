@@ -1623,3 +1623,59 @@ fn graph_resolve_folder_404_410_is_refused_and_locate_validates_flag_status() {
     assert_eq!(g.locate("m-empty-flag").unwrap().get("flagged"), None);
     assert_eq!(g.locate("m-bad-flag").unwrap().get("flagged"), None);
 }
+
+#[test]
+fn graph_sync_delta_validates_flag_status_like_locate() {
+    let base = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let base_for_http = base.clone();
+    let (url, _) = http(move |r| {
+        let (method, path, _, _) = parts(r);
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/v1.0/me/mailFolders/inbox/messages/delta") => {
+                let u = base_for_http.get().unwrap();
+                (
+                    200,
+                    json!({
+                        "value": [
+                            {"id":"m-null","flag":null},
+                            {"id":"m-flagged","flag":{"flagStatus":"flagged"}},
+                            {"id":"m-unflagged","flag":{"flagStatus":"notFlagged"}},
+                            {"id":"m-empty","flag":{}},
+                            {"id":"m-bad","flag":{"flagStatus":42}},
+                            {"id":"m-omit","isRead":true}
+                        ],
+                        "@odata.deltaLink": format!("{u}/v1.0/next")
+                    })
+                    .to_string(),
+                )
+            }
+            _ => (404, json!({}).to_string()),
+        }
+    });
+    base.set(url.clone()).unwrap();
+    let g = graph::Graph::new("live", &test_env(&url));
+    let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut io = super::Io::new(std::io::Cursor::new(Vec::<u8>::new()), SharedBuf(out.clone()));
+    graph::sync(&mut io, &g, &[json!({"id":"inbox","role":"inbox"})], &json!({})).unwrap();
+    let msgs: std::collections::HashMap<String, Value> = events(&out)
+        .into_iter()
+        .filter_map(|e| e.get("message").cloned())
+        .map(|m| (val(&m, "/id"), m))
+        .collect();
+    assert_eq!(msgs["m-null"]["flagged"], json!(false));
+    assert_eq!(msgs["m-flagged"]["flagged"], json!(true));
+    assert_eq!(msgs["m-unflagged"]["flagged"], json!(false));
+    assert_eq!(msgs["m-empty"].get("flagged"), None, "malformed empty flag must not fabricate flagged:false");
+    assert_eq!(msgs["m-bad"].get("flagged"), None, "non-string flagStatus must not fabricate flagged:false");
+    assert_eq!(msgs["m-omit"].get("flagged"), None, "omitted flag must stay absent");
+}

@@ -133,7 +133,7 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
             // A message the change queue couldn't place on the server yet.
             if kind == "Mail" {
                 let note = store.recheck_note(&account, &id)?;
-                if note["attempts"].as_u64().is_some_and(|a| a > 0) {
+                if note["discarded"] != true && note["attempts"].as_u64().is_some_and(|a| a > 0) {
                     record["unplaced"] = note;
                 }
             }
