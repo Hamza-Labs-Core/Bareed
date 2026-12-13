@@ -1231,7 +1231,8 @@ impl Workspace {
                 self.refresh(ui)?;
             }
             "Edit" | "Delete" | "Complete" | "Toggle" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
-            | "More" | "Download attachments" | "Accept" | "Tentative" | "Decline"
+            | "More" | "Download attachments" | "Accept" | "Tentative" | "Decline" | "Edit time" | "Send now"
+            | "Cancel send" | "Cancel & edit"
                 // Actions on the list row need only the row picked, not its
                 // detail, which may still be on its way.
                 if id.is_empty() && !(ROW_ACTIONS.contains(&action) && self.picked_row().is_some()) =>
@@ -1713,6 +1714,9 @@ impl Workspace {
                 if self.attaching > 0 {
                     return Err("Wait for the files to finish attaching.".into());
                 }
+                // Ctrl+Enter asks to "Send": once a send time is being
+                // chosen, that is the Schedule button, never sending now.
+                let action = if action == "Send" && self.fields.len() > 4 { "Schedule" } else { action };
                 if action == "Send later" {
                     self.fields.extend(time_fields(&Value::Null));
                     ui.set_fields(model(self.fields.clone()));
@@ -2759,12 +2763,13 @@ fn delete_target(entries: &[Entry], row_id: &str, child: bool, shown_id: &str) -
 /// Actions on the picked list row: they need the rows of the view shown.
 const ROW_ACTIONS: &[&str] = &[
     "Archive", "Trash", "Toggle read", "Toggle star", "Mark read", "Mark unread", "Move", "More", "Delete",
+    "Snooze", "Unsnooze",
 ];
 /// Actions on the item the reading pane shows (for mail, the focused
 /// message): they need its detail, not the one shown before it.
 const DETAIL_ACTIONS: &[&str] = &[
     "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
-    "Download attachments",
+    "Download attachments", "Edit time", "Send now", "Cancel send", "Cancel & edit",
 ];
 /// The reads the view waits on. Reads finish on the reader's threads and
 /// arrive on the UI thread, which never waits for them: until they do, the
@@ -2893,6 +2898,26 @@ mod list_target_tests {
         assert!(!l.detail_done(1), "an older detail is not the one waited on");
         assert!(l.detail_done(2));
         assert_eq!(l.wait("Reply"), None);
+    }
+
+    #[test]
+    fn scheduled_and_snooze_actions_wait_for_what_they_act_on() {
+        let mut l = Loading::default();
+        l.list_asked(1, "Mail scheduled".into());
+        assert!(l.list_done(1));
+        l.detail_asked(2);
+        for action in ["Edit time", "Send now", "Cancel send", "Cancel & edit"] {
+            assert_eq!(l.wait(action), Some("Wait for the item to finish loading."), "{action}");
+        }
+        assert!(l.detail_done(2));
+        l.list_asked(3, "Mail inbox from:ann".into());
+        for action in ["Snooze", "Unsnooze", "Edit time", "Send now", "Cancel send", "Cancel & edit"] {
+            assert_eq!(l.wait(action), Some("Wait for the list to finish loading."), "{action}");
+        }
+        assert!(l.list_done(3));
+        for action in ["Snooze", "Unsnooze", "Send now"] {
+            assert_eq!(l.wait(action), None, "{action}");
+        }
     }
 
     #[test]

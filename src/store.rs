@@ -103,6 +103,12 @@ fn recipients(msg: &Value) -> String {
 fn sort_key(micros: i64) -> String {
     format!("{:016x}", !(micros.max(0) as u64))
 }
+/// When a message sorts in its folder's list: when it woke from a snooze,
+/// never before it arrived, or else when it arrived.
+fn list_stamp(msg: &Value) -> i64 {
+    let received = received_micros(msg);
+    msg["wokeAt"].as_i64().map_or(received, |t| t.max(received))
+}
 /// Where a mail search looks.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scope {
@@ -1020,8 +1026,7 @@ impl Store {
     fn listing(&self, account: &str, id: &str, msg: &Value, group: &str) -> (Vec<Vec<u8>>, Value) {
         let folder = val(msg, "/folder");
         let date = val(msg, "/receivedDateTime");
-        let stamp = msg["wokeAt"].as_i64().unwrap_or_else(|| received_micros(msg));
-        let sort = format!("{:016x}", !(stamp.max(0) as u64));
+        let sort = sort_key(list_stamp(msg));
         let mut sender = val(msg, "/from/emailAddress/name");
         let address = val(msg, "/from/emailAddress/address");
         if sender.is_empty() {
@@ -1042,6 +1047,11 @@ impl Store {
         brief["attach"] = json!(msg["hasAttachments"] == true);
         brief["folder"] = json!(folder);
         let mut keys = vec![key(&["list", account, &folder, &sort, id])];
+        // A woken message sorts by its wake, newer than its date: `search_mail`
+        // finds it here when a `before:` bound would skip its keys.
+        if msg["wokeAt"].is_i64() {
+            keys.push(key(&["woke", account, &sort, id]));
+        }
         if msg["flagged"] == true {
             keys.push(key(&["list", account, "@star", &sort, id]));
         }
@@ -1069,7 +1079,7 @@ impl Store {
     fn thread_keys(&self, account: &str, id: &str, msg: &Value, group: &str) -> Vec<Vec<u8>> {
         let folder = val(msg, "/folder");
         let sort = format!("{:016x}", !(received_micros(msg).max(0) as u64));
-        let list_sort = msg["wokeAt"].as_i64().map(|t| format!("{:016x}", !(t.max(0) as u64)));
+        let list_sort = msg["wokeAt"].is_i64().then(|| sort_key(list_stamp(msg)));
         vec![
             key(&[
                 "thread",
@@ -1337,8 +1347,7 @@ impl Store {
                 let bytes = tx.get_for_update(Self::record_key(account, "Mail", id), true)?
                     .ok_or("Missing conversation member")?;
                 let msg = self.unpack(&bytes)?;
-                let stamp = msg["wokeAt"].as_i64().unwrap_or_else(|| received_micros(&msg));
-                let promoted = format!("{:016x}", !(stamp.max(0) as u64));
+                let promoted = sort_key(list_stamp(&msg));
                 (
                     key(&["thread", account, folder, &promoted, &child, id]),
                     key(&["thread", account, folder, &promoted, &to, id]),
@@ -1953,7 +1962,32 @@ impl Store {
             Start::After(cursor) => (0, Some(cursor.0.as_slice())),
         };
         let snapshot = self.db.snapshot();
-        let mut runs = vec![];
+        type Row = std::result::Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>;
+        let mut runs: Vec<(Box<dyn Iterator<Item = Row> + '_>, Option<(Box<[u8]>, Box<[u8]>)>)> = vec![];
+        // Woken messages sort by their wake, newer than their date, so a
+        // `before:` bound starts past them: they are read from the few
+        // `woke` keys instead, and `matches` judges them by their date.
+        let mut woken: Vec<(Vec<u8>, Vec<u8>)> = vec![];
+        if let Some(b) = until.filter(|b| *b > 0) {
+            let bound = sort_key(b - 1);
+            let prefix = key(&["woke", account]);
+            let mut opts = ReadOptions::default();
+            if let Some(end) = prefix_end(&prefix) {
+                opts.set_iterate_upper_bound(end);
+            }
+            for row in snapshot.iterator_opt(IteratorMode::From(&prefix, Direction::Forward), opts) {
+                if cancelled() {
+                    return Ok(vec![]);
+                }
+                let (k, _) = row?;
+                if let [_, _, sort, id] = split_key(&k).as_slice() {
+                    if *sort >= bound.as_bytes() {
+                        break;
+                    }
+                    woken.push((sort.to_vec(), id.to_vec()));
+                }
+            }
+        }
         // Each run's next entry, ordered by its (date, id) key tail as the
         // index orders it: the newest first across every run.
         let mut heads: BinaryHeap<Reverse<(Vec<u8>, usize)>> = BinaryHeap::new();
@@ -1980,7 +2014,25 @@ impl Store {
             if let Some(end) = end {
                 opts.set_iterate_upper_bound(end);
             }
-            let mut rows = snapshot.iterator_opt(IteratorMode::From(&begin, Direction::Forward), opts);
+            let mut rows: Box<dyn Iterator<Item = Row>> =
+                Box::new(snapshot.iterator_opt(IteratorMode::From(&begin, Direction::Forward), opts));
+            if let Some((k, ptr)) = rows.next().transpose()? {
+                heads.push(Reverse((tail(&k), runs.len())));
+                runs.push((rows, Some((k, ptr))));
+            }
+            let mut early: Vec<Row> = vec![];
+            for (sort, id) in &woken {
+                let parts = [sort.as_slice(), id.as_slice()];
+                let mut k = prefix.clone();
+                for p in parts {
+                    k.extend_from_slice(&(p.len() as u32).to_be_bytes());
+                    k.extend_from_slice(p);
+                }
+                if let Some(ptr) = snapshot.get(&k)? {
+                    early.push(Ok((k.into_boxed_slice(), ptr.into_boxed_slice())));
+                }
+            }
+            let mut rows: Box<dyn Iterator<Item = Row>> = Box::new(early.into_iter());
             if let Some((k, ptr)) = rows.next().transpose()? {
                 heads.push(Reverse((tail(&k), runs.len())));
                 runs.push((rows, Some((k, ptr))));
