@@ -125,7 +125,8 @@ export component Desktop inherits Window {
     // Event reminders, oldest first; each shown over everything until dismissed.
     in property <[string]> reminders;
     callback dismiss-reminder(int); callback dismiss-reminders();
-    in property <string> sync-state: "Local";
+    in property <string> sync-state;
+    in property <bool> syncing;
     in property <bool> busy;
     in property <string> theme-mode;
     in-out property <string> search;
@@ -237,7 +238,10 @@ export component Desktop inherits Window {
             HorizontalLayout { padding-left: 16px; spacing: 10px;
                 Image { width: 24px; height: 24px; source: @image-url("../../website/logo-small.svg"); }
                 Label { text: "Bareed"; width: 54px; font-weight: 700; font-size: 16px; }
-                Label { text: root.sync-state; color: Colors.muted; width: 95px; font-size: 11px; }
+                if root.has-account: Action { text: root.syncing ? "Syncing..." : "Sync"; height: 28px; y: 5px;
+                    hint: root.syncing ? "Syncing this mailbox" : "Sync this mailbox now (F9)";
+                    trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
+                Label { text: root.sync-state; color: Colors.muted; width: 110px; font-size: 11px; vertical-alignment: center; }
                 if root.available!="": Action { text:"Update"; primary:true; trigger=>{ root.cmd("Settings"); } }
                 Rectangle { }
                 search-input := LineEdit { enabled: root.form == "" && !root.cat-manage-open; preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
