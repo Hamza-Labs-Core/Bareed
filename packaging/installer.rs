@@ -113,11 +113,11 @@ fn start() -> Result<()> {
         let weak=weak.clone();
         let cancel=cancel.clone();
         std::thread::spawn(move||{
-            let mut previous=String::new();
+            let mut previous=(String::new(),true);
             let result=install::run(&dir,PAYLOAD,&cancel,true,|message,can_cancel|{
-                if previous==message {return}
-                previous=message.to_owned();
-                let text=previous.clone();
+                if previous.0==message&&previous.1==can_cancel {return}
+                previous=(message.to_owned(),can_cancel);
+                let text=previous.0.clone();
                 let _=weak.upgrade_in_event_loop(move|ui|{
                     ui.set_message(text.into());
                     ui.set_can_cancel(can_cancel);
@@ -136,7 +136,9 @@ fn start() -> Result<()> {
                         }
                         ui.set_message(text.into());
                     },
-                    Err(_) if cancel.load(Ordering::Acquire)=>{let _=slint::quit_event_loop();},
+                    // Only a cancel that actually stopped setup closes quietly; a real
+                    // failure after a late Cancel is still shown.
+                    Err(e) if e=="Installation cancelled"=>{let _=slint::quit_event_loop();},
                     Err(e)=>{
                         ui.set_confirm(false);
                         ui.set_failed(true);
