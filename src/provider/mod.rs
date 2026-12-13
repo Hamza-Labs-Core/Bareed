@@ -62,7 +62,7 @@ pub enum Outcome {
 }
 /// Classifies a failed change. IMAP answers are classified where they arise
 /// (see `imap::No::is_final`); Graph's by status: 400 and 403 are final unless
-/// Microsoft names throttling, 404 and 410 mean the message is gone, and
+/// Microsoft names throttling (see `throttled`), 404 and 410 mean the message is gone, and
 /// 429 and 5xx are worth retrying.
 pub fn outcome(e: &(dyn std::error::Error + 'static)) -> Outcome {
     if e.downcast_ref::<Refused>().is_some() {
@@ -76,13 +76,22 @@ pub fn outcome(e: &(dyn std::error::Error + 'static)) -> Outcome {
     }
     if let Some(status) = e.downcast_ref::<graph::Status>() {
         return match status.0 {
-            403 if status.1.to_ascii_lowercase().contains("throttl") || status.1.contains("Concurrency") => Outcome::Retry,
+            400 | 403 if throttled(&status.1) => Outcome::Retry,
             400 | 403 => Outcome::Refused,
             404 | 410 => Outcome::Gone,
             _ => Outcome::Retry,
         };
     }
     Outcome::Retry
+}
+/// Whether Microsoft's answer names throttling or too many requests at once
+/// (ApplicationThrottled, MailboxConcurrency, TooManyRequests and the
+/// like), which it sends with 400 and 403 too: worth retrying.
+fn throttled(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    ["throttl", "concurrency", "toomanyrequests", "too many requests", "ratelimit", "rate limit"]
+        .iter()
+        .any(|w| lower.contains(w))
 }
 /// The queue's answer for a change that failed.
 fn failure(e: &(dyn std::error::Error + 'static)) -> Value {

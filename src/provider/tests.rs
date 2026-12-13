@@ -938,18 +938,38 @@ fn imap_refusals_are_final_only_for_bad_and_codes_that_say_so() {
         assert!(val(&answers[0], "/error").ends_with(reply.split_once(' ').unwrap().1), "{}", answers[0]);
         assert_eq!(state.lock().unwrap().moves, ["Archive"]);
     }
-    // [TRYCREATE]: the destination is created and the move tried once more.
+    // [TRYCREATE] for a folder the user has: it was removed on purpose,
+    // and a move doesn't bring it back.
     let (answers, state) = imap_queue(ImapState { move_replies: ["NO [TRYCREATE] No such mailbox".to_owned()].into(), ..Default::default() }, &[archive.clone()]);
-    assert_eq!(answers, [json!({"remote":r#"["Archive",99,12]"#})]);
+    assert_eq!(answers[0]["refused"], true, "{}", answers[0]);
     let after = state.lock().unwrap();
-    assert_eq!((after.created.clone(), after.moves.len()), (vec!["Archive".to_owned()], 2));
+    assert_eq!((after.created.len(), after.moves.len()), (0, 1));
+    drop(after);
+    // For Bareed's own Junk folder: created, and the move tried once more.
+    let junk_listed = vec![r#"(\HasNoChildren) "/" "Junk""#.to_owned()];
+    let junk = json!({"remote":key,"action":{"type":"move","value":"Junk","create":true}});
+    let (answers, state) = imap_queue(
+        ImapState { move_replies: ["NO [TRYCREATE] No such mailbox".to_owned()].into(), listed: junk_listed.clone(), ..Default::default() },
+        &[junk.clone()],
+    );
+    assert_eq!(answers, [json!({"remote":r#"["Junk",99,12]"#})]);
+    let after = state.lock().unwrap();
+    assert_eq!((after.created.clone(), after.moves.len()), (vec!["Junk".to_owned()], 2));
     drop(after);
     // ...and a server that won't create it refuses the move for good.
     let (answers, _) = imap_queue(
-        ImapState { move_replies: ["NO [TRYCREATE] No such mailbox".to_owned()].into(), refuse_create: true, ..Default::default() },
-        &[archive.clone()],
+        ImapState { move_replies: ["NO [TRYCREATE] No such mailbox".to_owned()].into(), listed: junk_listed, refuse_create: true, ..Default::default() },
+        &[junk.clone()],
     );
     assert_eq!(answers[0]["refused"], true, "{}", answers[0]);
+    // A CREATE refused without a final reason leaves the move queued, as
+    // the same answer to the move would.
+    for (reply, outcome) in [("NO [XUNKNOWN] Odd", "retry"), ("NO Server busy", "retry"), ("NO [INUSE] Busy", "retry"), ("NO [NOPERM] Not allowed", "refused"), ("BAD Nope", "refused")] {
+        let (answers, state) = imap_queue(ImapState { create_reply: Some(reply.into()), ..Default::default() }, &[junk.clone()]);
+        let got = if answers[0]["refused"] == true { "refused" } else if answers[0]["error"].is_string() { "retry" } else { "ok" };
+        assert_eq!(got, outcome, "{reply}: {}", answers[0]);
+        assert!(state.lock().unwrap().moves.is_empty());
+    }
     // A mailbox that exists already is no failure to create one.
     let junk = json!({"remote":key,"action":{"type":"move","value":"Junk","create":true}});
     let (answers, state) = imap_queue(ImapState { create_reply: Some("NO [ALREADYEXISTS] Mailbox exists".into()), ..Default::default() }, &[junk]);
@@ -957,24 +977,96 @@ fn imap_refusals_are_final_only_for_bad_and_codes_that_say_so() {
     assert_eq!(state.lock().unwrap().moved_to.as_deref(), Some("Junk"));
 }
 
+/// The invoice as sync stores it.
+fn invoice_record() -> Value {
+    let date = chrono::DateTime::parse_from_str(INVOICE_DATE, "%d-%b-%Y %H:%M:%S %z").unwrap();
+    mime::read(INVOICE, date)
+}
+
 #[test]
-fn imap_locates_a_message_by_uid_then_message_id_else_reports_it_gone() {
+fn imap_locates_a_message_by_uid_then_by_its_identity_else_reports_it_gone() {
     let key = imap::remote_key("INBOX", 42, 7);
-    let message = json!({"internetMessageId":"<invoice-07@example.test>"});
-    let locate = json!({"reconcile":true,"remote":key,"message":message});
+    let locate = json!({"reconcile":true,"remote":key,"message":invoice_record()});
     let (answers, _) = imap_queue(ImapState::default(), &[locate.clone()]);
     assert_eq!(answers, [json!({"remote":key,"folder":"INBOX"})]);
-    // Moved by another client: found by its Message-ID.
+    // Moved by another client: found by its Message-ID, subject, sender and date.
     let (answers, _) = imap_queue(ImapState { elsewhere: Some("Archive".into()), ..Default::default() }, &[locate.clone()]);
     assert_eq!(answers, [json!({"remote":r#"["Archive",99,12]"#,"folder":"Archive"})]);
-    // Deleted, or without a Message-ID to look for.
-    let (answers, _) = imap_queue(ImapState { deleted: true, ..Default::default() }, &[locate]);
+    // Deleted: no folder has its Message-ID.
+    let (answers, _) = imap_queue(ImapState { deleted: true, ..Default::default() }, &[locate.clone()]);
     assert_eq!(answers, [json!({"gone":true})]);
+}
+
+#[test]
+fn imap_locate_is_unsure_rather_than_gone_or_wrong_when_it_cannot_tell() {
+    let key = imap::remote_key("INBOX", 42, 7);
+    let locate = json!({"reconcile":true,"remote":key,"message":invoice_record()});
+    let unsure = |answers: &[Value]| answers.len() == 1 && answers[0]["unsure"].is_string() && answers[0].get("gone").is_none();
+    // Without a Message-ID there is nothing to confirm it gone by.
     let (answers, _) = imap_queue(
         ImapState { elsewhere: Some("Archive".into()), ..Default::default() },
         &[json!({"reconcile":true,"remote":key,"message":{}})],
     );
-    assert_eq!(answers, [json!({"gone":true})]);
+    assert!(unsure(&answers), "{answers:?}");
+    let (answers, _) = imap_queue(ImapState { deleted: true, ..Default::default() }, &[json!({"reconcile":true,"remote":key,"message":{"subject":"x"}})]);
+    assert!(unsure(&answers), "{answers:?}");
+    // Another message shares its Message-ID: not taken for it, and not proof it's gone.
+    let impostor = b"From: Someone <else@example.test>\r\nSubject: Other\r\nMessage-ID: <invoice-07@example.test>\r\n\r\nHi".to_vec();
+    let (answers, _) = imap_queue(
+        ImapState { deleted: true, extra: vec![("Archive".into(), 30, impostor.clone(), INVOICE_DATE.into())], ..Default::default() },
+        &[locate.clone()],
+    );
+    assert!(unsure(&answers), "{answers:?}");
+    // ...nor is it picked over the real one.
+    let (answers, _) = imap_queue(
+        ImapState { elsewhere: Some("Archive".into()), extra: vec![("INBOX".into(), 30, impostor, INVOICE_DATE.into())], ..Default::default() },
+        &[locate.clone()],
+    );
+    assert_eq!(answers, [json!({"remote":r#"["Archive",99,12]"#,"folder":"Archive"})]);
+    // Two exact copies in folders of their own: which one is Bareed's can't be told.
+    let (answers, _) = imap_queue(
+        ImapState {
+            elsewhere: Some("Archive".into()),
+            listed: vec![r#"(\HasNoChildren) "/" "Copies""#.into()],
+            extra: vec![("Copies".into(), 5, INVOICE.to_vec(), INVOICE_DATE.into())],
+            ..Default::default()
+        },
+        &[locate.clone()],
+    );
+    assert!(unsure(&answers), "{answers:?}");
+    // A copy in a folder that mirrors others (\All) proves it isn't gone,
+    // and is where it is when no other folder has it...
+    let all = vec![r#"(\HasNoChildren \All) "/" "All Mail""#.to_owned()];
+    let (answers, _) = imap_queue(ImapState { elsewhere: Some("All Mail".into()), listed: all.clone(), ..Default::default() }, &[locate.clone()]);
+    assert_eq!(answers, [json!({"remote":r#"["All Mail",99,12]"#,"folder":"All Mail"})]);
+    // ...but the folder of its own wins when there is one.
+    let (answers, _) = imap_queue(
+        ImapState { elsewhere: Some("Archive".into()), listed: all, extra: vec![("All Mail".into(), 40, INVOICE.to_vec(), INVOICE_DATE.into())], ..Default::default() },
+        &[locate],
+    );
+    assert_eq!(answers, [json!({"remote":r#"["Archive",99,12]"#,"folder":"Archive"})]);
+}
+
+#[test]
+fn imap_a_uid_counts_as_there_only_when_the_fetch_answer_carries_it() {
+    // The server adds a FETCH line for another message (UID 99) unasked.
+    let key = imap::remote_key("INBOX", 42, 7);
+    let (answers, state) = imap_queue(
+        ImapState { deleted: true, unsolicited: true, ..Default::default() },
+        &[
+            json!({"remote":key,"action":{"type":"move","value":"Archive"}}),
+            json!({"reconcile":true,"remote":key,"message":invoice_record()}),
+        ],
+    );
+    assert_eq!(answers[0]["gone"], true, "{}", answers[0]);
+    assert_eq!(answers[1], json!({"gone":true}));
+    assert!(state.lock().unwrap().moves.is_empty());
+    // Still there: found as before.
+    let (answers, _) = imap_queue(
+        ImapState { unsolicited: true, ..Default::default() },
+        &[json!({"reconcile":true,"remote":key,"message":invoice_record()})],
+    );
+    assert_eq!(answers, [json!({"remote":key,"folder":"INBOX"})]);
 }
 
 #[test]
@@ -985,6 +1077,11 @@ fn graph_failures_are_final_gone_or_worth_retrying_by_status() {
         (400, "ErrorInvalidIdMalformed", Outcome::Refused),
         (403, "ErrorAccessDenied", Outcome::Refused),
         (403, "ApplicationThrottled", Outcome::Retry),
+        (400, "ApplicationThrottled", Outcome::Retry),
+        (400, "ErrorExceededMessageLimit MailboxConcurrency", Outcome::Retry),
+        (400, "TooManyRequests", Outcome::Retry),
+        (403, "MailboxConcurrency", Outcome::Retry),
+        (400, "ErrorInvalidRequest", Outcome::Refused),
         (404, "ErrorItemNotFound", Outcome::Gone),
         (410, "", Outcome::Gone),
         (429, "TooManyRequests", Outcome::Retry),

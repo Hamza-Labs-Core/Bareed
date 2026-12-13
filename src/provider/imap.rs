@@ -200,10 +200,6 @@ impl No {
     pub fn is_final(&self) -> bool {
         self.bad || matches!(self.code.as_str(), "NONEXISTENT" | "NOPERM" | "CANNOT")
     }
-    fn is_transient(&self) -> bool {
-        matches!(self.code.as_str(), "INUSE" | "LIMIT" | "OVERQUOTA" | "UNAVAILABLE" | "SERVERBUG" | "EXPUNGEISSUED" | "")
-            && !self.bad
-    }
 }
 /// The tagged NO or BAD behind error `e`, if that's what it is.
 pub fn no_of<'a>(e: &'a (dyn std::error::Error + 'static)) -> Option<&'a No> {
@@ -595,7 +591,7 @@ impl Imap {
                         }
                     }
                     "INTERNALDATE" => f.internal_date = Some(value.text()),
-                    "BODY[]" | "RFC822" => {
+                    "BODY[]" | "RFC822" | "BODY[HEADER]" => {
                         if let Item::Str(s) = value {
                             f.body = Some(s.clone());
                         }
@@ -875,23 +871,55 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
 }
 const NO_MOVE: &str = "This server lacks MOVE or UIDPLUS. Move the message in webmail.";
 const SOURCE_GONE: &str = "The source UID changed or disappeared. Check the server copy.";
-/// Creates the destination of a move. A server that won't create it refuses
-/// the move for good, unless it names a passing reason (busy, over quota).
+/// Creates the destination of a move. A server that won't create it
+/// refuses the move for good only with a final answer (`No::is_final`), as
+/// for the move itself; any other answer leaves the move queued.
 fn create_for_move(c: &mut Imap, name: &str) -> Result<()> {
     c.create(name).map_err(|e| match no_of(e.as_ref()) {
-        Some(n) if !n.is_transient() || n.is_final() => Box::new(super::Refused(n.text.clone())) as Box<dyn std::error::Error>,
+        Some(n) if n.is_final() => Box::new(super::Refused(n.text.clone())) as Box<dyn std::error::Error>,
         _ => e,
     })
 }
-/// Where the server has a message now, for the change queue: by its UID in
-/// the folder Bareed last confirmed (`remote`), else by its Message-ID in
-/// any folder. Answers `remote` and `folder`, or `gone` when neither finds it.
+/// Whether the selected mailbox still has `uid`. The answer must carry that
+/// UID: a server may add FETCH lines for other messages unasked.
+fn has_uid(c: &mut Imap, uid: u32) -> Result<bool> {
+    Ok(c.fetch(&[uid], "(UID)")?.contains_key(&uid))
+}
+/// More messages than this sharing one Message-ID in a folder are not worth
+/// telling apart: the answer is unsure.
+const MAX_CANDIDATES: usize = 8;
+/// Whether a message the server has (headers and INTERNALDATE, read as sync
+/// reads them) is the one Bareed keeps: the same Message-ID, subject, sender
+/// and arrival time. A Message-ID alone can be shared, by a copy sent to
+/// oneself or by a careless sender.
+fn same_message(found: &Value, ours: &Value) -> bool {
+    let id = val(ours, "/internetMessageId");
+    !id.trim().is_empty()
+        && val(found, "/internetMessageId") == id
+        && val(found, "/subject") == val(ours, "/subject")
+        && val(found, "/receivedDateTime") == val(ours, "/receivedDateTime")
+        && val(found, "/from/emailAddress/address").eq_ignore_ascii_case(&val(ours, "/from/emailAddress/address"))
+}
+/// Where the server has a message now, for the change queue, as one of
+/// three answers:
+/// - found (`remote`, `folder`): its UID in the folder Bareed last
+///   confirmed, when the server still has it; else the one message in the
+///   folders sync reads whose Message-ID, subject, sender and arrival time
+///   all match. A copy in a folder that only mirrors others (`\All`,
+///   `\Flagged`, `\Important`) counts when no other folder has it.
+/// - `gone`: every folder sync reads was searched and none has a message
+///   with its Message-ID.
+/// - `unsure` (with why): no Message-ID to look for, several matches, or
+///   only messages that share the Message-ID but aren't this one. Nothing is
+///   deleted on that; the queue looks again later.
+///
+/// A folder that can't be searched fails the whole lookup, which is unsure too.
 pub fn locate(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Result<Value> {
     let r: Value = serde_json::from_str(remote).map_err(|_| "Invalid remote message key.")?;
     if let (Some(folder), Some(validity), Some(uid)) = (r[0].as_str(), r[1].as_u64(), r[2].as_u64().and_then(|n| u32::try_from(n).ok())) {
         match c.select(folder, true) {
             Ok(meta) if meta.validity == validity => {
-                if !c.fetch(&[uid], "(UID)")?.is_empty() {
+                if has_uid(c, uid)? {
                     return Ok(json!({"remote":remote,"folder":folder}));
                 }
             }
@@ -901,14 +929,20 @@ pub fn locate(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Re
         }
     }
     let id = val(message, "/internetMessageId");
-    if id.trim().is_empty() {
-        return Ok(json!({"gone":true}));
+    let id = id.trim();
+    if id.is_empty() {
+        return Ok(json!({"unsure":"The message has no Message-ID to look for."}));
     }
     let proton = config["provider"] == "proton";
+    // (remote, folder) of each match, in folders of their own and in
+    // folders that mirror others; and how many candidates weren't it.
+    let (mut own, mut mirrored, mut others) = (vec![], vec![], 0usize);
     for (flags, delim, name) in c.list()? {
-        let skip = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Noselect") || f.eq_ignore_ascii_case("\\All"))
-            || (proton && !delim.is_empty() && name.to_lowercase().starts_with(&format!("labels{}", delim.to_lowercase())));
-        if skip {
+        let has = |flag: &str| flags.iter().any(|f| f.eq_ignore_ascii_case(flag));
+        // The folders sync reads (see `folders`): Bridge's labels only
+        // repeat messages kept in a folder.
+        let label = proton && !delim.is_empty() && name.to_lowercase().starts_with(&format!("labels{}", delim.to_lowercase()));
+        if has("\\Noselect") || has("\\NonExistent") || label {
             continue;
         }
         let validity = match c.select(&name, true) {
@@ -916,12 +950,43 @@ pub fn locate(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Re
             Err(e) if has_code(e.as_ref(), "NONEXISTENT") => continue,
             Err(e) => return Err(e),
         };
-        let found = c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(id.trim().as_bytes())])?;
-        if let Some(&uid) = found.first() {
-            return Ok(json!({"remote":remote_key(&name, validity, uid as u64),"folder":name}));
+        let uids = c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(id.as_bytes())])?;
+        if uids.is_empty() {
+            continue;
+        }
+        if uids.len() > MAX_CANDIDATES {
+            others += uids.len();
+            continue;
+        }
+        let fetched = c.fetch(&uids, "(UID INTERNALDATE BODY.PEEK[HEADER])")?;
+        for uid in &uids {
+            let same = fetched
+                .get(uid)
+                .and_then(|row| row.body.as_deref().map(|h| mime::read(h, received(row))))
+                .is_some_and(|found| same_message(&found, message));
+            if !same {
+                others += 1;
+                continue;
+            }
+            let place = (remote_key(&name, validity, *uid as u64), name.clone());
+            if has("\\All") || has("\\Flagged") || has("\\Important") {
+                mirrored.push(place);
+            } else {
+                own.push(place);
+            }
         }
     }
-    Ok(json!({"gone":true}))
+    let found = match (own.len(), mirrored.len()) {
+        (1, _) => own.pop(),
+        (0, 1) => mirrored.pop(),
+        (0, 0) if others == 0 => return Ok(json!({"gone":true})),
+        (0, 0) => return Ok(json!({"unsure":"Messages on the server share its Message-ID, but none is it."})),
+        _ => None,
+    };
+    match found {
+        Some((remote, folder)) => Ok(json!({"remote":remote,"folder":folder})),
+        None => Ok(json!({"unsure":"The server has more than one copy of it."})),
+    }
 }
 /// Replays one queued local change on the server; returns the message's
 /// remote key afterwards (a move gives it a new one).
@@ -964,7 +1029,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
         Err(e) if has_code(e.as_ref(), "NONEXISTENT") => return Err(Box::new(super::Gone(SOURCE_GONE.into()))),
         other => other?,
     };
-    if meta.validity != validity || c.fetch(&[uid], "(UID)")?.is_empty() {
+    if meta.validity != validity || !has_uid(c, uid)? {
         return Err(Box::new(super::Gone(SOURCE_GONE.into())));
     }
     if label {
@@ -977,13 +1042,18 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
             return Err(Box::new(super::Refused(NO_MOVE.into())));
         }
         let moved = match c.move_to(uid, &value) {
-            // The destination doesn't exist: create it, then try once more.
-            Err(e) if has_code(e.as_ref(), "TRYCREATE") => {
+            // Bareed's own Junk folder doesn't exist yet: create it, then
+            // try once more. Any other folder missing was removed on
+            // purpose, and is not brought back by a move.
+            Err(e) if has_code(e.as_ref(), "TRYCREATE") && action["create"] == true => {
                 create_for_move(c, &value)?;
                 c.move_to(uid, &value).map_err(|e| match no_of(e.as_ref()) {
                     Some(n) if n.code == "TRYCREATE" => Box::new(super::Refused(n.text.clone())),
                     _ => e,
                 })?
+            }
+            Err(e) if has_code(e.as_ref(), "TRYCREATE") => {
+                return Err(Box::new(super::Refused(no_of(e.as_ref()).map_or_else(|| e.to_string(), |n| n.text.clone()))));
             }
             other => other?,
         };

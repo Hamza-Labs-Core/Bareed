@@ -3453,3 +3453,188 @@ fn block_and_never_block_report_a_full_list_and_change_nothing() {
     assert_eq!(folder_of(&s, &id, "r1"), "INBOX");
     assert!(s.pending(&id).unwrap().is_empty());
 }
+
+#[test]
+fn unqueue_holds_the_message_so_a_change_queued_meanwhile_keeps_its_count() {
+    use std::sync::{mpsc, Mutex};
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.ingest("acct", "m", mail("race"), &[]).unwrap();
+    s.mail_action("acct", "m", json!({"type":"move","value":"Archive"})).unwrap();
+    s.mail_action("acct", "m", json!({"type":"flag"})).unwrap();
+    let refused = s.pending("acct").unwrap()[0].0.clone();
+    // unqueue stops right after counting the message's queue, until released.
+    let (reached_tx, reached) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let (reached_tx, release_rx) = (Mutex::new(reached_tx), Mutex::new(release_rx));
+    *s.unqueue_hook.lock().unwrap() = Some(Box::new(move || {
+        let _ = reached_tx.lock().unwrap().send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5));
+    }));
+    let (s, refused) = (&s, &refused);
+    std::thread::scope(|scope| {
+        let unqueue = scope.spawn(move || s.unqueue("acct", "m", refused, true).unwrap());
+        reached.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let (done_tx, done) = mpsc::channel();
+        let writer = scope.spawn(move || {
+            s.mail_action("acct", "m", json!({"type":"mark read"})).unwrap();
+            done_tx.send(()).unwrap();
+        });
+        // The new change waits for the message while unqueue holds it.
+        assert!(done.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "queued while unqueue counted");
+        release.send(()).unwrap();
+        assert!(unqueue.join().unwrap());
+        writer.join().unwrap();
+    });
+    *s.unqueue_hook.lock().unwrap() = None;
+    // The flag and the read change wait, and the count says so.
+    let pending: Vec<_> = s.pending("acct").unwrap();
+    let kinds: Vec<_> = pending.iter().map(|(_, j)| val(j, "/action/type")).collect();
+    assert_eq!(kinds, ["flag", "mark read"]);
+    assert_eq!(s.queue_count("acct", "m").unwrap(), 2);
+    for (k, _) in pending {
+        s.ack("acct", "m", &k, "").unwrap();
+    }
+    assert_eq!(s.queue_count("acct", "m").unwrap(), 0);
+    assert!(s.queued_actions("acct", "m").unwrap().is_empty());
+}
+
+#[test]
+fn a_profile_queued_before_the_queue_index_is_indexed_on_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    for id in ["m1", "m2"] {
+        s.ingest("acct", id, mail(id), &[]).unwrap();
+    }
+    s.mail_action("acct", "m1", json!({"type":"move","value":"Archive"})).unwrap();
+    s.mail_action("acct", "m2", json!({"type":"flag"})).unwrap();
+    s.mail_action("acct", "m1", json!({"type":"mark read"})).unwrap();
+    s.forget_queue_index().unwrap();
+    assert!(s.queued_actions("acct", "m1").unwrap().is_empty());
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    let types = |id: &str| s.queued_actions("acct", id).unwrap().iter().map(|a| val(a, "/type")).collect::<Vec<_>>();
+    assert_eq!((types("m1"), types("m2")), (vec!["move".to_owned(), "mark read".to_owned()], vec!["flag".to_owned()]));
+    // A refused move leaves with its message's queue counted from the index.
+    let first = s.pending("acct").unwrap()[0].0.clone();
+    assert!(s.unqueue("acct", "m1", &first, true).unwrap());
+    assert_eq!((s.queue_count("acct", "m1").unwrap(), types("m1")), (1, vec!["mark read".to_owned()]));
+    assert_eq!(s.queue_count("acct", "m2").unwrap(), 1);
+}
+
+#[test]
+fn settle_changes_nothing_on_an_answer_that_does_not_say_where_and_keeps_the_users_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let mut a = mail("Same");
+    a["folder"] = json!("Inbox");
+    s.merge_remote("acct", "r-old", &a, &[]).unwrap();
+    let mut b = a.clone();
+    b["folder"] = json!("Archive");
+    s.merge_remote("acct", "r-new", &b, &[]).unwrap();
+    let (ours, theirs) = (s.remote_id("acct", "r-old").unwrap().unwrap(), s.remote_id("acct", "r-new").unwrap().unwrap());
+    s.mail_action("acct", &ours, json!({"type":"mark read"})).unwrap();
+    // Malformed answers are errors: nothing is deleted or moved.
+    for place in [json!({}), json!({"folder":"Archive"}), json!({"remote":"r-new"}), json!({"gone":false})] {
+        assert!(s.settle("acct", &ours, &place).is_err(), "{place}");
+        assert_eq!(val(&s.record("acct", "Mail", &ours).unwrap(), "/remote"), "r-old");
+    }
+    // The copy Bareed keeps under the server's key has changes waiting: later.
+    s.mail_action("acct", &theirs, json!({"type":"flag"})).unwrap();
+    assert!(!s.settle("acct", &ours, &json!({"remote":"r-new","folder":"Archive"})).unwrap());
+    assert!(s.record("acct", "Mail", &theirs).is_ok());
+    let (k, _) = s.pending("acct").unwrap().into_iter().find(|(_, j)| j["message"] == json!(theirs)).unwrap();
+    s.ack("acct", &theirs, &k, "r-new").unwrap();
+    // Now it makes way for ours, which keeps the user's waiting change.
+    assert!(s.settle("acct", &ours, &json!({"remote":"r-new","folder":"Archive"})).unwrap());
+    assert!(s.record("acct", "Mail", &theirs).is_err());
+    let m = s.record("acct", "Mail", &ours).unwrap();
+    assert_eq!((val(&m, "/remote"), val(&m, "/folder"), m["isRead"].clone()), ("r-new".into(), "Archive".into(), json!(true)));
+    assert_eq!((s.remote_id("acct", "r-new").unwrap(), s.remote_id("acct", "r-old").unwrap()), (Some(ours.clone()), None));
+    assert_eq!(s.queue_count("acct", &ours).unwrap(), 1);
+    // A move queued since keeps the folder it chose, and replays from there.
+    s.mail_action("acct", &ours, json!({"type":"move","value":"Trash"})).unwrap();
+    assert!(s.settle("acct", &ours, &json!({"remote":"r-3","folder":"Inbox"})).unwrap());
+    let m = s.record("acct", "Mail", &ours).unwrap();
+    assert_eq!((val(&m, "/remote"), val(&m, "/folder")), ("r-3".into(), "Trash".into()));
+    assert_eq!(s.queue_count("acct", &ours).unwrap(), 2);
+}
+
+#[test]
+fn read_changes_after_an_outside_move_wait_for_its_new_place_and_replay_there() {
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState::default()));
+    let (_tmp, store, id, invoice) = fixture_account(&server);
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"Archive"})).unwrap();
+    store.mail_action(&id, &invoice, json!({"type":"mark read"})).unwrap();
+    // Another client moved it first: the move finds it gone from INBOX.
+    server.lock().unwrap().elsewhere = Some("Archive".into());
+    let e = jobs::execute(&store, &id, json!({"op":"sync"}));
+    assert!(e.is_ok(), "{e:?}");
+    // The read change went to it in Archive, not to the stale INBOX UID (which
+    // would have answered "gone" and dropped it).
+    assert!(server.lock().unwrap().seen);
+    assert!(server.lock().unwrap().moves.is_empty());
+    assert_eq!(invoice_state(&store, &id, &invoice), ("Archive".into(), json!(true), r#"["Archive",99,12]"#.into()));
+    assert!(store.pending(&id).unwrap().is_empty());
+    assert!(store.rechecks(&id).unwrap().is_empty());
+}
+
+#[test]
+fn a_message_the_server_cannot_place_for_certain_is_kept_with_its_changes() {
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState::default()));
+    let (_tmp, store, id, invoice) = fixture_account(&server);
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"Archive"})).unwrap();
+    store.mail_action(&id, &invoice, json!({"type":"mark read"})).unwrap();
+    // Gone from INBOX; Archive has another message with its Message-ID.
+    let impostor = b"From: Someone <else@example.test>\r\nSubject: Other\r\nMessage-ID: <invoice-07@example.test>\r\n\r\nHi".to_vec();
+    {
+        let mut s = server.lock().unwrap();
+        s.deleted = true;
+        s.extra = vec![("Archive".into(), 30, impostor, crate::provider::fixtures::INVOICE_DATE.into())];
+    }
+    let _ = jobs::execute(&store, &id, json!({"op":"sync"}));
+    // Not deleted, the read change not dropped, the mark kept.
+    let m = store.record(&id, "Mail", &invoice).unwrap();
+    assert_eq!(val(&m, "/remote"), crate::provider::imap::remote_key("INBOX", 42, 7));
+    assert_eq!(store.queued_actions(&id, &invoice).unwrap(), [json!({"type":"mark read"})]);
+    assert_eq!(store.rechecks(&id).unwrap(), [invoice.clone()]);
+    assert!(!server.lock().unwrap().seen);
+    // Once the server answers for certain, it settles.
+    server.lock().unwrap().extra.clear();
+    let e = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap_err().to_string();
+    assert_eq!(e, "A message you moved to Archive was deleted on the server first.");
+    assert!(store.record(&id, "Mail", &invoice).is_err());
+    assert!(store.pending(&id).unwrap().is_empty());
+    assert!(store.rechecks(&id).unwrap().is_empty());
+}
+
+#[test]
+fn a_move_to_a_folder_the_server_no_longer_has_does_not_recreate_it() {
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState {
+        move_replies: ["NO [TRYCREATE] No such mailbox".to_owned()].into(),
+        ..Default::default()
+    }));
+    let (_tmp, store, id, invoice) = fixture_account(&server);
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"Archive"})).unwrap();
+    let e = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap_err().to_string();
+    assert_eq!(e, "The server refused to move a message to Archive: [TRYCREATE] No such mailbox. It's in INBOX.");
+    assert!(server.lock().unwrap().created.is_empty());
+    assert_eq!(server.lock().unwrap().moves, ["Archive"]);
+    assert_eq!(invoice_state(&store, &id, &invoice).0, "INBOX");
+    assert!(store.pending(&id).unwrap().is_empty());
+}
+
+#[test]
+fn a_read_change_that_finds_its_message_moved_elsewhere_is_sent_there() {
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState::default()));
+    let (_tmp, store, id, invoice) = fixture_account(&server);
+    store.mail_action(&id, &invoice, json!({"type":"mark read"})).unwrap();
+    server.lock().unwrap().elsewhere = Some("Archive".into());
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    // Not dropped on the stale UID: it reached the message in Archive.
+    assert!(server.lock().unwrap().seen);
+    assert_eq!(invoice_state(&store, &id, &invoice), ("Archive".into(), json!(true), r#"["Archive",99,12]"#.into()));
+    assert!(store.pending(&id).unwrap().is_empty());
+    assert!(store.rechecks(&id).unwrap().is_empty());
+    assert_eq!(store.mail(&id, "Archive", "", 0, false, false, &|| false).unwrap().len(), 1, "one copy");
+}

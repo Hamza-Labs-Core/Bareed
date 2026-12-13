@@ -150,6 +150,11 @@ pub struct ImapState {
     pub elsewhere: Option<String>,
     /// The invoice was deleted.
     pub deleted: bool,
+    /// More messages: (folder, UID, MIME, INTERNALDATE).
+    pub extra: Vec<(String, u32, Vec<u8>, String)>,
+    /// Each FETCH answer starts with an unasked one for another message
+    /// (UID 99), as servers send for flag changes.
+    pub unsolicited: bool,
 }
 impl ImapState {
     /// Where the invoice is and its UID there.
@@ -160,7 +165,14 @@ impl ImapState {
             (None, _) => Some(("INBOX", 7)),
         }
     }
+    /// Every message the server has: (folder, UID, MIME, INTERNALDATE).
+    pub fn messages(&self) -> Vec<(String, u32, Vec<u8>, String)> {
+        let mut out: Vec<_> = self.invoice().map(|(f, uid)| (f.to_owned(), uid, INVOICE.to_vec(), INVOICE_DATE.to_owned())).into_iter().collect();
+        out.extend(self.extra.iter().cloned());
+        out
+    }
 }
+pub const INVOICE_DATE: &str = "10-Dec-2026 08:00:00 +0000";
 pub const INVOICE: &[u8] = b"From: Bills <bills@example.test>\r\nSubject: Invoice-07.pdf\r\nMessage-ID: <invoice-07@example.test>\r\n\r\nAmount due";
 /// One INBOX message (UID 7, UIDVALIDITY 42) and an empty Archive.
 pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
@@ -211,7 +223,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 ("CREATE", _) => s.created.push(rest.trim().trim_matches('"').to_owned()),
                 ("SELECT" | "EXAMINE", _) => {
                     selected = rest.trim_matches('"').to_owned();
-                    let n = usize::from(s.invoice().is_some_and(|i| i.0 == selected));
+                    let n = s.messages().iter().filter(|m| m.0 == selected).count();
                     let v = if selected == "INBOX" { 42 } else { 99 };
                     c.say(&format!("* {n} EXISTS"));
                     c.say(&format!("* OK [UIDVALIDITY {v}] valid"));
@@ -219,23 +231,36 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 }
                 ("UID", "SEARCH") => {
                     let all = rest.to_uppercase().contains("SEARCH ALL");
-                    match s.invoice() {
-                        Some((f, uid)) if f == selected && (all || rest.contains("<invoice-07@example.test>")) => c.say(&format!("* SEARCH {uid}")),
-                        _ => c.say("* SEARCH"),
-                    }
+                    let wanted = rest.split_once('"').and_then(|(_, t)| t.rsplit_once('"')).map(|(id, _)| format!("Message-ID: {id}\r\n"));
+                    let uids: Vec<String> = s
+                        .messages()
+                        .into_iter()
+                        .filter(|m| m.0 == selected && (all || wanted.as_ref().is_some_and(|w| m.2.windows(w.len()).any(|x| x == w.as_bytes()))))
+                        .map(|m| m.1.to_string())
+                        .collect();
+                    c.say(&format!("* SEARCH {}", uids.join(" ")).trim_end());
                 }
-                ("UID", "FETCH") if s.invoice().is_some_and(|i| i.0 == selected) => {
-                    let uid = s.invoice().unwrap().1;
-                    let flags = if s.seen { r"\Seen" } else { "" };
-                    if rest.to_uppercase().contains("BODY.PEEK[]") {
-                        c.say(&format!(
-                            "* 1 FETCH (UID {uid} FLAGS ({flags}) INTERNALDATE \"10-Dec-2026 08:00:00 +0000\" BODY[] {{{}}}",
-                            INVOICE.len()
-                        ));
-                        c.send(INVOICE);
-                        c.say(")");
-                    } else {
-                        c.say(&format!("* 1 FETCH (UID {uid} FLAGS ({flags}))"));
+                ("UID", "FETCH") => {
+                    let set: Vec<u32> = rest.split(' ').nth(1).unwrap_or("").split(',').filter_map(|u| u.parse().ok()).collect();
+                    let upper = rest.to_uppercase();
+                    if s.unsolicited {
+                        c.say("* 9 FETCH (UID 99 FLAGS ())");
+                    }
+                    for (i, (_, uid, raw, date)) in s.messages().into_iter().filter(|m| m.0 == selected && set.contains(&m.1)).enumerate() {
+                        let flags = if s.seen && raw == INVOICE { r"\Seen" } else { "" };
+                        let n = i + 1;
+                        if upper.contains("BODY.PEEK[HEADER]") {
+                            let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
+                            c.say(&format!("* {n} FETCH (UID {uid} INTERNALDATE \"{date}\" BODY[HEADER] {{{end}}}"));
+                            c.send(&raw[..end]);
+                            c.say(")");
+                        } else if upper.contains("BODY.PEEK[]") {
+                            c.say(&format!("* {n} FETCH (UID {uid} FLAGS ({flags}) INTERNALDATE \"{date}\" BODY[] {{{}}}", raw.len()));
+                            c.send(&raw);
+                            c.say(")");
+                        } else {
+                            c.say(&format!("* {n} FETCH (UID {uid} FLAGS ({flags}))"));
+                        }
                     }
                 }
                 ("UID", "STORE") => {
