@@ -38,13 +38,15 @@ fn settle(
         match step() {
             Err(e) if tries < 120 && busy(&e) => {
                 tries += 1;
+                thread::sleep(Duration::from_millis(250));
+                // Asked right before the next try, so a Cancel during the
+                // pause is never followed by a rename that goes ahead.
                 if hold(path, stoppable, tries) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
                         "Installation cancelled",
                     ));
                 }
-                thread::sleep(Duration::from_millis(250));
             }
             // Name the folder, so a copied error says what was in the way.
             Err(e) => return Err(std::io::Error::new(e.kind(), format!("{e} ({})", path.display()))),

@@ -136,7 +136,9 @@ fn start() -> Result<()> {
                         }
                         ui.set_message(text.into());
                     },
-                    Err(_) if cancel.load(Ordering::Acquire)=>{let _=slint::quit_event_loop();},
+                    // Only a cancel that actually stopped setup closes quietly; a real
+                    // failure after a late Cancel is still shown.
+                    Err(e) if e=="Installation cancelled"=>{let _=slint::quit_event_loop();},
                     Err(e)=>{
                         ui.set_confirm(false);
                         ui.set_failed(true);
