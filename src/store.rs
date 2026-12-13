@@ -504,10 +504,10 @@ impl Store {
         });
     }
     pub fn open(root: &Path) -> Result<Self> {
-        Self::open_profile(root,true)
+        Self::open_profile(root, true)
     }
-    pub fn open_profile(root:&Path,custom:bool)->Result<Self>{
-        crate::security::profile(root,custom)?;
+    pub fn open_profile(root: &Path, custom: bool) -> Result<Self> {
+        crate::security::profile(root, custom)?;
         let cipher = vault::open(root)?;
         crate::security::database(&root.join("mail.rocks"))?;
         let mut opts = Options::default();
@@ -3308,7 +3308,7 @@ impl Store {
         let attach = whole.as_ref().map_or(v["attach"] == true, |m| m["hasAttachments"] == true);
         Ok((!f.attachment || attach) && f.to.iter().all(|w| to.contains(w)))
     }
-    pub fn month(&self,account:&str,date:chrono::NaiveDate,query:&str,cancelled:&dyn Fn()->bool)->Result<crate::calendar::Month>{
+    pub fn month(&self,account: &str,date:chrono::NaiveDate,query:&str,cancelled:&dyn Fn()->bool)->Result<crate::calendar::Month>{
         // Events in calendars switched off in the calendar list stay out of the grid.
         let hidden=self.hidden_calendars(account)?;
         let events=self.rows(key(&["record",account,"calendar"])).take_while(|_|!cancelled()).map(|row| self.unpack(&row?.1))

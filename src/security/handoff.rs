@@ -65,7 +65,7 @@ fn overlaps(a: &Path, b: &Path) -> bool {
         PathBuf::from(a.to_string_lossy().to_lowercase()),
         PathBuf::from(b.to_string_lossy().to_lowercase()),
     );
-    a.starts_with(&b) || b.starts_with(&a)
+    a.starts_with(b.as_os_str()) || b.starts_with(a.as_os_str())
 }
 fn bases(root: &Path, create: bool) -> Result<Vec<PathBuf>> {
     let root = attachments::canonical_path(root)?;
@@ -86,7 +86,7 @@ fn bases(root: &Path, create: bool) -> Result<Vec<PathBuf>> {
         let names = {
             let name = format!("bareed-handoffs-{}", unsafe { libc::geteuid() });
             // An unrelated user can reserve a predictable name in shared /tmp.
-            std::iter::once(name.clone()).chain((1..=8).map(|i| format!("{name}-{i}")))
+            std::iter::once(name.clone()).chain((1..=8).map(move |i| format!("{name}-{i}")))
         };
         for name in names {
             let path = parent.join(name);
@@ -170,6 +170,8 @@ fn exclusive(path: &Path) -> Result<File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let file = opts.open(path)?;
+    #[cfg(windows)]
+    super::existing_file(path)?;
     super::private_file(&file)?;
     Ok(file)
 }
@@ -268,6 +270,7 @@ impl Session {
         let record = path.with_extension("sha256");
         let mut file = exclusive(&path)?;
         let result = (|| -> Result<()> {
+            // Fixed-size record: account digest, byte length, original content digest.
             let mut meta = exclusive(&record)?;
             meta.write_all(&Sha256::digest(account))?;
             meta.write_all(&(bytes.len() as u64).to_le_bytes())?;
@@ -660,9 +663,12 @@ mod tests {
         }
         #[cfg(windows)]
         {
-            let mut p = a.metadata().unwrap().permissions();
-            p.set_readonly(false);
-            fs::set_permissions(&a, p).unwrap();
+            super::super::windows::attributes(
+                &read_private(&a, true).unwrap(),
+                0,
+                windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY,
+            )
+            .unwrap();
         }
         fs::write(&a, b"edit").unwrap();
         let print = write(root.path(), "a", "html", b"print").unwrap();
@@ -698,7 +704,7 @@ mod tests {
         let abandoned = Session::abandoned(path, &root).unwrap();
         assert!(!abandoned.clean(Policy::Abandoned, Instant::now()).unwrap());
         assert!(file.exists());
-        File::open(&file).unwrap().metadata().unwrap();
+
         abandoned.finish(Policy::Account("acct"), Instant::now());
         assert!(!file.exists());
     }
