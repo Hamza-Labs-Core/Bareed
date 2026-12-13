@@ -360,6 +360,7 @@ pub struct Workspace {
     cal_range: Option<CalendarRange>,
     cal_range_view: Option<CalendarView>,
     cal_scroll_needed: bool,
+    pending_cal_selection: Option<String>,
     new_event_slot: Option<(NaiveDate, u32)>,
     /// Account the Accounts page has selected, which may differ from `current`.
     pub picked_account: String,
@@ -489,6 +490,7 @@ impl Workspace {
             cal_range: None,
             cal_range_view: None,
             cal_scroll_needed: true,
+            pending_cal_selection: None,
             new_event_slot: None,
             picked_account: String::new(),
             setup_email: String::new(),
@@ -678,6 +680,7 @@ impl Workspace {
         self.month = None;
         self.cal_range = None;
         self.cal_range_view = None;
+        self.pending_cal_selection = None;
         self.mini_picker_open = false;
         ui.set_mini_picker_open(false);
         ui.set_cal_sources(model(vec![]));
@@ -707,6 +710,7 @@ impl Workspace {
         self.month = None;
         self.cal_range = None;
         self.cal_range_view = None;
+        self.pending_cal_selection = None;
         self.selected_id.clear();
         self.selected = Value::Null;
         ui.set_cal_days(model(vec![]));
@@ -1056,6 +1060,9 @@ impl Workspace {
         }
         self.loading.detail_settled();
         ui.set_search_error("".into());
+        if let Some(id) = self.pending_cal_selection.take() {
+            self.selected_id = id;
+        }
         let start = month.days.first().map_or(calendar::grid_start(month.anchor), |d| d.date);
         let end = start + chrono::Duration::days(month.days.len() as i64);
         let mini_event_days = month.days.iter().filter(|d| !d.events.is_empty()).map(|d| d.date).collect();
@@ -1108,6 +1115,9 @@ impl Workspace {
         }
         self.loading.detail_settled();
         ui.set_search_error("".into());
+        if let Some(id) = self.pending_cal_selection.take() {
+            self.selected_id = id;
+        }
         self.month = (view == CalendarView::Month).then(|| range.to_month(anchor));
         self.cal_range_view = Some(view);
         self.cal_range = Some(range);
@@ -1435,7 +1445,7 @@ impl Workspace {
         }
         Ok(())
     }
-    pub fn pick_day(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+    fn pick_day_inner(&mut self, i: usize, pending_selection: Option<String>, ui: &Desktop) -> Result<()> {
         if !self.cal_range_matches() {
             return Ok(());
         }
@@ -1450,11 +1460,19 @@ impl Workspace {
             self.mini_anchor = calendar::first_of_month(date);
             self.mini_picker_year = date.year();
             self.invalidate_calendar_range(ui);
+            self.pending_cal_selection = pending_selection;
             return self.refresh(ui);
+        }
+        self.pending_cal_selection = None;
+        if let Some(id) = pending_selection {
+            self.selected_id = id;
         }
         self.draw_calendar(ui);
         self.show_day(ui);
         Ok(())
+    }
+    pub fn pick_day(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        self.pick_day_inner(i, None, ui)
     }
     /// A click on a day column header in Day / Work week / Week views.
     pub fn pick_grid_day(&mut self, col: usize, ui: &Desktop) -> Result<()> {
@@ -1477,8 +1495,7 @@ impl Workspace {
         if !self.cal_range.as_ref().is_some_and(|r| r.days.iter().any(|d| d.events.iter().any(|e| e.id == id))) {
             return Ok(());
         }
-        self.selected_id = id.to_string();
-        self.pick_day(i, ui)
+        self.pick_day_inner(i, Some(id.to_string()), ui)
     }
     /// A click on an event in Day / Work week / Week / Agenda views: selects it and opens its details.
     pub fn pick_calendar_event(&mut self, id: &str, date_iso: &str, ui: &Desktop) -> Result<()> {
@@ -1495,6 +1512,7 @@ impl Workspace {
         let Some(date) = found_date else {
             return Ok(());
         };
+        self.pending_cal_selection = None;
         self.day = date;
         self.selected_id = id.to_string();
         self.draw_calendar(ui);
@@ -1639,6 +1657,7 @@ impl Workspace {
             .and_then(|d| d.events.get(i))
             .or_else(|| self.month.as_ref().and_then(|m| m.day(day)).and_then(|d| d.events.get(i)));
         if let Some(e) = event {
+            self.pending_cal_selection = None;
             self.selected_id = e.id.clone();
         }
         self.show_day(ui);
@@ -6356,5 +6375,103 @@ mod view_tests {
         v.w.navigate("Mail", ui).unwrap();
         assert!(!v.w.mini_picker_open);
         assert!(!ui.get_mini_picker_open(), "mode switch resets mini_picker_open");
+    }
+
+    #[test]
+    fn clicking_month_event_in_adjacent_month_cell_preserves_selection_until_range_arrives() {
+        let mut v = View::new(false, &[]);
+        let jan2 = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        v.store
+            .save_item(
+                "a",
+                "calendar",
+                json!({
+                    "id": "jan-event",
+                    "subject": "New Year Brunch",
+                    "isAllDay": true,
+                    "start": {"dateTime": "2027-01-02T00:00:00", "timeZone": "UTC"},
+                    "end": {"dateTime": "2027-01-03T00:00:00", "timeZone": "UTC"}
+                }),
+            )
+            .unwrap();
+
+        v.command("Calendar").unwrap();
+        assert!(v.run(Lane::List));
+
+        // Anchor Month view on December 2026 (42-day grid runs 2026-11-30 .. 2027-01-10).
+        let dec15 = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        v.w.day = dec15;
+        v.w.anchor = dec15;
+        v.w.set_calendar_view(CalendarView::Month, &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+
+        let idx_jan2 = v
+            .w
+            .cal_range
+            .as_ref()
+            .unwrap()
+            .days
+            .iter()
+            .position(|d| d.date == jan2)
+            .expect("Jan 2 2027 is visible in Dec 2026 adjacent-month cells");
+
+        // Capture a stale generation before clicking the adjacent-month bar.
+        v.w.refresh(&v.ui).unwrap();
+        let (stale_gen, stale_q) = v.w.reader.take(Lane::List).unwrap();
+        let stale_data = crate::reader::read(&v.store, stale_q, stale_gen, &mut None, || false).unwrap();
+
+        // Click the event bar in the adjacent-month cell (Jan 2):
+        // triggers month navigation + range invalidation while keeping pending selection.
+        v.w.pick_bar("jan-event", idx_jan2, &v.ui).unwrap();
+        assert_eq!(v.w.day, jan2);
+        assert_eq!(v.w.anchor, jan2);
+        assert!(v.w.cal_range.is_none(), "stale range cleared while navigating");
+        assert_eq!(v.w.selected_id, "", "selection not active before matching range arrives");
+        assert_eq!(v.ui.get_cal_picked(), "");
+
+        // Stale out-of-order range must not apply or discard the pending selection.
+        crate::reader::answer(&mut v.w, &v.ui, Lane::List, stale_gen, Ok(stale_data));
+        assert!(v.w.cal_range.is_none());
+
+        // Once the matching Jan 2027 range arrives, the clicked event is selected.
+        assert!(v.run(Lane::List));
+        assert_eq!(v.w.selected_id, "jan-event");
+        assert_eq!(v.ui.get_cal_picked(), "jan-event");
+        assert!(v.ui.get_agenda_picked() >= 0);
+        assert!(v.tools().contains(&"Edit".to_string()));
+        assert!(v.tools().contains(&"Delete".to_string()));
+
+        // Clicking an adjacent-month bar and then navigating away before the range arrives
+        // must cancel the pending selection so it does not leak onto another range.
+        let feb1 = NaiveDate::from_ymd_opt(2027, 2, 1).unwrap();
+        v.store
+            .save_item(
+                "a",
+                "calendar",
+                json!({
+                    "id": "feb-event",
+                    "subject": "Feb Kickoff",
+                    "isAllDay": true,
+                    "start": {"dateTime": "2027-02-01T00:00:00", "timeZone": "UTC"},
+                    "end": {"dateTime": "2027-02-02T00:00:00", "timeZone": "UTC"}
+                }),
+            )
+            .unwrap();
+        v.w.refresh(&v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        let idx_feb1 = v
+            .w
+            .cal_range
+            .as_ref()
+            .unwrap()
+            .days
+            .iter()
+            .position(|d| d.date == feb1)
+            .expect("Feb 1 2027 is visible in Jan 2027 adjacent-month cells");
+        v.w.pick_bar("feb-event", idx_feb1, &v.ui).unwrap();
+        // Navigate away before Feb arrives
+        v.command("Next period").unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.w.selected_id, "", "abandoned pending selection must not leak");
     }
 }

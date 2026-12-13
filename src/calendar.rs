@@ -774,9 +774,13 @@ pub fn date_in_month(year: i32, month: u32, desired_day: u32) -> NaiveDate {
 }
 
 /// Whether `e` is an all-day event.
+/// Respects explicit `isAllDay` metadata (`true` or `false`), and only infers
+/// all-day from midnight-to-midnight boundaries when `isAllDay` is missing.
 pub fn is_all_day(e: &Event) -> bool {
-    e.raw["isAllDay"] == true
-        || (e.start.time() == NaiveTime::MIN && e.end.time() == NaiveTime::MIN && e.end > e.start)
+    match e.raw["isAllDay"].as_bool() {
+        Some(flag) => flag,
+        None => e.start.time() == NaiveTime::MIN && e.end.time() == NaiveTime::MIN && e.end > e.start,
+    }
 }
 
 /// Whether `e` should be shown in the all-day strip of a time-grid view
@@ -1235,7 +1239,6 @@ pub fn expand_recurrence_in<Tz: TimeZone>(
 #[derive(Clone, Debug)]
 struct ExplicitOccurrence {
     viewer_date: NaiveDate,
-    raw_date: NaiveDate,
     instant: Option<DateTime<Utc>>,
 }
 
@@ -1243,58 +1246,48 @@ fn explicit_occurrence_key<V: ViewerTz>(viewer: &V, e: &Event) -> ExplicitOccurr
     let all_day = is_all_day(e);
     let orig = &e.raw["originalStart"];
     if let Some(s) = orig.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        if all_day {
-            if let Some(d) = s.get(..10).and_then(|p| NaiveDate::parse_from_str(p, "%Y-%m-%d").ok()) {
-                return ExplicitOccurrence { viewer_date: d, raw_date: d, instant: None };
-            }
-        }
         if let Ok(t) = DateTime::parse_from_rfc3339(s) {
             let utc = t.with_timezone(&Utc);
             return ExplicitOccurrence {
                 viewer_date: viewer.to_local(utc).date(),
-                raw_date: t.date_naive(),
                 instant: Some(utc),
             };
         }
-        if let Ok(naive) = NaiveDateTime::parse_from_str(s.trim_end_matches('Z'), "%Y-%m-%dT%H:%M:%S%.f")
-            .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M"))
+        let has_z = s.ends_with(['Z', 'z']);
+        let trimmed = s.trim_end_matches(['Z', 'z']);
+        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S%.f")
+            .or_else(|_| NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M"))
         {
             let orig_tz = val(&e.raw, "/originalStartTimeZone");
             let utc = if !orig_tz.is_empty() && !orig_tz.eq_ignore_ascii_case("UTC") {
-                crate::zones::instant(naive, &orig_tz).or_else(|| viewer.to_utc(naive))
-            } else if orig_tz.is_empty() || orig_tz.eq_ignore_ascii_case("UTC") || s.ends_with('Z') {
+                crate::zones::instant(naive, &orig_tz)
+                    .or_else(|| if all_day { None } else { viewer.to_utc(naive) })
+            } else if has_z || orig_tz.eq_ignore_ascii_case("UTC") || (!all_day && orig_tz.is_empty()) {
                 Some(Utc.from_utc_datetime(&naive))
             } else {
-                viewer.to_utc(naive)
+                None
             };
             let viewer_date = utc.map_or(naive.date(), |u| viewer.to_local(u).date());
             return ExplicitOccurrence {
                 viewer_date,
-                raw_date: naive.date(),
                 instant: utc,
             };
         }
         if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            return ExplicitOccurrence { viewer_date: d, raw_date: d, instant: None };
+            return ExplicitOccurrence { viewer_date: d, instant: None };
         }
     } else if orig.is_object() {
         if let Some((local, inst)) = boundary_viewer(viewer, &e.raw, "originalStart") {
             return ExplicitOccurrence {
                 viewer_date: local.date(),
-                raw_date: local.date(),
-                instant: if all_day { None } else { inst },
+                instant: inst,
             };
         }
     }
     // Fallback to the event's own start date/instant when originalStart is absent.
-    let start_inst = if all_day {
-        None
-    } else {
-        boundary_viewer(viewer, &e.raw, "start").and_then(|(_, inst)| inst)
-    };
+    let start_inst = boundary_viewer(viewer, &e.raw, "start").and_then(|(_, inst)| inst);
     ExplicitOccurrence {
         viewer_date: e.start.date(),
-        raw_date: e.start.date(),
         instant: start_inst,
     }
 }
@@ -1303,13 +1296,9 @@ fn is_suppressed_occurrence(
     explicit_list: &[ExplicitOccurrence],
     occ_rec_date: NaiveDate,
     occ_viewer_date: NaiveDate,
-    all_day: bool,
     rec_tz_name: Option<&str>,
 ) -> bool {
     explicit_list.iter().any(|ex| {
-        if all_day {
-            return ex.raw_date == occ_rec_date || ex.viewer_date == occ_viewer_date;
-        }
         if let (Some(inst), Some(tz_name)) = (ex.instant, rec_tz_name) {
             if let Some(ex_rec_dt) = crate::zones::wall_clock(inst, tz_name) {
                 return ex_rec_dt.date() == occ_rec_date;
@@ -1465,17 +1454,16 @@ fn range_in_viewer<V: ViewerTz>(
             if e.raw["isCancelled"] == true {
                 continue;
             }
-            let all_day = is_all_day(e);
-            let rec_tz = if all_day { None } else { recurrence_tz_name(&e.raw) };
+            let rec_tz = recurrence_tz_name(&e.raw);
             let explicit_list = explicit_occurrences.get(&e.id).map(Vec::as_slice).unwrap_or(&[]);
             for (occ_rec_date, occ) in expand_recurrence_viewer(viewer, e, start, end) {
-                if is_suppressed_occurrence(explicit_list, occ_rec_date, occ.start.date(), all_day, rec_tz.as_deref()) {
+                if is_suppressed_occurrence(explicit_list, occ_rec_date, occ.start.date(), rec_tz.as_deref()) {
                     continue;
                 }
                 place_in_days(&occ, &mut days);
             }
             for (occ_rec_date, occ) in expand_recurrence_viewer(viewer, e, mini_start, mini_end) {
-                if is_suppressed_occurrence(explicit_list, occ_rec_date, occ.start.date(), all_day, rec_tz.as_deref()) {
+                if is_suppressed_occurrence(explicit_list, occ_rec_date, occ.start.date(), rec_tz.as_deref()) {
                     continue;
                 }
                 mark_mini(&occ, &mut mini_event_days);
@@ -2325,6 +2313,169 @@ mod tests {
         assert!(r_ad.day(d(2026, 12, 14)).unwrap().events.is_empty(), "all-day must not shift to Dec 14 in EST");
         assert_eq!(r_ad.day(d(2026, 12, 15)).unwrap().events.len(), 1);
         assert_eq!(r_ad.day(d(2026, 12, 16)).unwrap().events.len(), 1);
+    }
+
+    #[test]
+    fn all_day_cancellation_converts_original_start_instant_into_master_recurrence_timezone() {
+        // Tokyo daily all-day series (Dec 14..Dec 15) with Dec 15 cancelled:
+        // Dec 15 00:00 in Asia/Tokyo (UTC+9) is 2026-12-14T15:00:00Z.
+        // Must keep Dec 14 and suppress Dec 15 (counts [1, 0]) in every viewer timezone.
+        let tokyo_master = json!({
+            "id": "tokyo-ad",
+            "subject": "Tokyo Daily",
+            "isAllDay": true,
+            "start": {"dateTime": "2026-12-14T00:00:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-12-15T00:00:00", "timeZone": "UTC"},
+            "recurrence": {
+                "pattern": {"type": "daily", "interval": 1},
+                "range": {
+                    "type": "endDate",
+                    "startDate": "2026-12-14",
+                    "endDate": "2026-12-15",
+                    "recurrenceTimeZone": "Tokyo Standard Time"
+                }
+            }
+        });
+        let cancelled_dec15 = json!({
+            "id": "tokyo-can-15",
+            "type": "exception",
+            "seriesMasterId": "tokyo-ad",
+            "isAllDay": true,
+            "isCancelled": true,
+            "originalStart": "2026-12-14T15:00:00Z",
+            "subject": "Canceled: Tokyo Daily",
+            "start": {"dateTime": "2026-12-15T00:00:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-12-16T00:00:00", "timeZone": "UTC"}
+        });
+        let items = vec![tokyo_master, cancelled_dec15];
+
+        for viewer_zone in ["UTC", "America/New_York", "Asia/Tokyo"] {
+            let r = range_in_zone(
+                viewer_zone,
+                d(2026, 12, 14),
+                d(2026, 12, 16),
+                d(2026, 12, 1),
+                "",
+                items.clone().into_iter().map(Ok),
+            )
+            .unwrap();
+            let counts: Vec<usize> = [d(2026, 12, 14), d(2026, 12, 15)]
+                .iter()
+                .map(|day| r.day(*day).unwrap().events.len())
+                .collect();
+            assert_eq!(counts, vec![1, 0], "viewer={viewer_zone}: Dec 14 kept, Dec 15 cancelled");
+            assert!(r.mini_event_days.contains(&d(2026, 12, 14)), "viewer={viewer_zone}: Dec 14 dot kept");
+            assert!(!r.mini_event_days.contains(&d(2026, 12, 15)), "viewer={viewer_zone}: Dec 15 dot suppressed");
+        }
+
+        // Negative-offset zone (New York, UTC-5): Dec 15 00:00 EST is 2026-12-15T05:00:00Z;
+        // also check floating naive originalStart without Z keeps its written date.
+        let ny_master = json!({
+            "id": "ny-ad",
+            "subject": "NY Daily",
+            "isAllDay": true,
+            "start": {"dateTime": "2026-12-14T00:00:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-12-15T00:00:00", "timeZone": "UTC"},
+            "recurrence": {
+                "pattern": {"type": "daily", "interval": 1},
+                "range": {
+                    "type": "endDate",
+                    "startDate": "2026-12-14",
+                    "endDate": "2026-12-16",
+                    "recurrenceTimeZone": "Eastern Standard Time"
+                }
+            }
+        });
+        let ny_can_15 = json!({
+            "id": "ny-can-15",
+            "seriesMasterId": "ny-ad",
+            "isAllDay": true,
+            "isCancelled": true,
+            "originalStart": "2026-12-15T05:00:00Z",
+            "start": {"dateTime": "2026-12-15T00:00:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-12-16T00:00:00", "timeZone": "UTC"}
+        });
+        let ny_can_16_floating = json!({
+            "id": "ny-can-16",
+            "seriesMasterId": "ny-ad",
+            "isAllDay": true,
+            "isCancelled": true,
+            "originalStart": "2026-12-16T00:00:00",
+            "start": {"dateTime": "2026-12-16T00:00:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-12-17T00:00:00", "timeZone": "UTC"}
+        });
+        let r_ny = range_in_zone(
+            "Asia/Tokyo",
+            d(2026, 12, 14),
+            d(2026, 12, 17),
+            d(2026, 12, 1),
+            "",
+            [Ok(ny_master), Ok(ny_can_15), Ok(ny_can_16_floating)].into_iter(),
+        )
+        .unwrap();
+        let ny_counts: Vec<usize> = [d(2026, 12, 14), d(2026, 12, 15), d(2026, 12, 16)]
+            .iter()
+            .map(|day| r_ny.day(*day).unwrap().events.len())
+            .collect();
+        assert_eq!(ny_counts, vec![1, 0, 0]);
+    }
+
+    #[test]
+    fn timed_midnight_to_midnight_series_respects_explicit_is_all_day_false_across_dst() {
+        use chrono::Timelike;
+
+        // Daily UTC 05:00-05:00 series with explicit `isAllDay: false`.
+        // In America/New_York before spring-forward (2026-03-08 02:00 EST -> 03:00 EDT),
+        // the master starts at 00:00 EST and ends at 00:00 EST, which must NOT be
+        // reclassified as all-day.
+        let timed_utc_24h = json!({
+            "id": "utc-05-05",
+            "subject": "UTC 24h Shift",
+            "isAllDay": false,
+            "start": {"dateTime": "2026-03-07T05:00:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-03-08T05:00:00", "timeZone": "UTC"},
+            "recurrence": {
+                "pattern": {"type": "daily", "interval": 1},
+                "range": {
+                    "type": "endDate",
+                    "startDate": "2026-03-07",
+                    "endDate": "2026-03-09",
+                    "recurrenceTimeZone": "UTC"
+                }
+            }
+        });
+        let ny = crate::zones::zone("America/New_York").unwrap();
+        let base_ev = event_in_viewer(&JiffTz(&ny), timed_utc_24h.clone()).unwrap();
+        assert!(!is_all_day(&base_ev), "explicit isAllDay: false must not be overridden by midnight boundaries");
+
+        // When isAllDay metadata is missing, midnight-to-midnight still infers all-day.
+        let mut missing_flag = timed_utc_24h.clone();
+        missing_flag.as_object_mut().unwrap().remove("isAllDay");
+        let inferred_ev = event_in_viewer(&JiffTz(&ny), missing_flag).unwrap();
+        assert!(is_all_day(&inferred_ev), "missing isAllDay falls back to midnight boundary inference");
+
+        // On March 9 in New York (EDT, UTC-4):
+        // - March 8's occurrence (05:00Z Mar 8 -> 05:00Z Mar 9) is Mar 8 00:00 EST -> Mar 9 01:00 EDT (final hour on Mar 9)
+        // - March 9's occurrence (05:00Z Mar 9 -> 05:00Z Mar 10) is Mar 9 01:00 EDT -> Mar 10 01:00 EDT
+        for (q_start, q_end) in [(d(2026, 3, 7), d(2026, 3, 10)), (d(2026, 3, 9), d(2026, 3, 10))] {
+            let r = range_in_zone(
+                "America/New_York",
+                q_start,
+                q_end,
+                d(2026, 3, 1),
+                "",
+                [Ok(timed_utc_24h.clone())].into_iter(),
+            )
+            .unwrap();
+            let mar9 = &r.day(d(2026, 3, 9)).unwrap().events;
+            assert_eq!(mar9.len(), 2, "March 9 must include previous occurrence's final hour AND Mar 9 01:00 start");
+            assert_eq!(mar9[0].id, "utc-05-05@2026-03-08");
+            assert_eq!((mar9[0].start.date(), mar9[0].start.hour()), (d(2026, 3, 8), 0));
+            assert_eq!((mar9[0].end.date(), mar9[0].end.hour()), (d(2026, 3, 9), 1));
+            assert_eq!(mar9[1].id, "utc-05-05@2026-03-09");
+            assert_eq!((mar9[1].start.date(), mar9[1].start.hour()), (d(2026, 3, 9), 1));
+            assert_eq!((mar9[1].end.date(), mar9[1].end.hour()), (d(2026, 3, 10), 1));
+        }
     }
 
     #[test]
