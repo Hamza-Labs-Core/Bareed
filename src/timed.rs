@@ -102,7 +102,11 @@ impl Retries {
         if self.0.lock().unwrap().get(&key).is_some_and(|f| now < f.next) {
             return Ok(T::default());
         }
+        let started = std::time::Instant::now();
         let result = work();
+        // Count the delay from when the attempt ended: a slow timeout must
+        // not leave the next try already due.
+        let ended = now.saturating_add(started.elapsed().as_secs() as i64);
         let mut retries = self.0.lock().unwrap();
         let previous = retries.remove(&key);
         if let Err(e) = &result {
@@ -112,7 +116,7 @@ impl Retries {
             retries.insert(
                 key,
                 Failure {
-                    next: now.saturating_add(delay),
+                    next: ended.saturating_add(delay),
                     delay,
                     message,
                 },
@@ -126,6 +130,11 @@ impl Retries {
 
     pub(crate) fn reset(&self, account: &str, task: &str) {
         self.0.lock().unwrap().remove(&(account.to_owned(), task.to_owned()));
+    }
+
+    /// Forget every retry of a removed account.
+    pub(crate) fn forget(&self, account: &str) {
+        self.0.lock().unwrap().retain(|(a, _), _| a != account);
     }
 }
 
@@ -163,7 +172,9 @@ impl Clock {
     /// original deadline or revision again under the message lock.
     pub fn mail_due(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
         let mut notices = vec![];
+        let mut woke = false;
         for item in s.due(account, "wake", now.timestamp())? {
+            woke = true;
             let id = val(&item, "/id");
             let action = json!({"type":"wake","at":item["at"],"inbox":item["inbox"],"now":now.timestamp_micros()});
             if let Err(e) = s.mail_action(account, &id, action) {
@@ -176,6 +187,10 @@ impl Clock {
                 Ok(None) => (),
                 Err(e) => notices.push(format!("Could not process scheduled delivery. {e}")),
             }
+        }
+        if woke {
+            // A fresh wake is a new move: try it now, not after a backoff.
+            s.mail_retries.reset(account, "");
         }
         // A previous replay may have lost the account claim to sync, even
         // when automatic sync is disabled and no new wakes are due.

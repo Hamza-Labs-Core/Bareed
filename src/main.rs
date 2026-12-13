@@ -224,7 +224,12 @@ fn workers(
             let op = store::val(&work.request, "/op");
             let checked_message = store::val(&work.request, "/body/message");
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
-            let result = jobs::execute(&store, &work.account, work.request);
+            // A panicking job still reports back, so its in-flight marks
+            // (due timers, pending draft writes) are always released.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                jobs::execute(&store, &work.account, work.request)
+            }))
+            .unwrap_or_else(|_| Err("Background task failed unexpectedly.".into()));
             // The job is done with the picked files.
             drop(work._files);
             // Which calendars failed a calendar refresh (none when it worked).

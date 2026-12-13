@@ -792,7 +792,11 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
             s.mail_action(account, &id, action)?;
         }
-        "flush-moves" => flush_moves(s, account)?,
+        "flush-moves" => {
+            // The user just asked for this move: skip any offline backoff.
+            s.mail_retries.reset(account, "");
+            flush_moves(s, account)?
+        }
         "schedule-change" => {
             // Only the provider worker waits. Re-read the revision and time
             // after a concurrent timer pass has had a chance to finish.

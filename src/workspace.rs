@@ -203,8 +203,10 @@ pub struct Workspace {
     /// When the banner next changes on its own (a schedule starting or ending).
     auto_reply_due: std::cell::Cell<Option<chrono::DateTime<chrono::Utc>>>,
 }
-fn check_draft_action(action: &str, pending: usize, stale: bool) -> Result<()> {
-    if matches!(action, "Edit" | "Edit time" | "Send now" | "Cancel send" | "Cancel & edit")
+fn check_draft_action(section: &str, action: &str, pending: usize, stale: bool) -> Result<()> {
+    // Only Drafts actions touch a draft; Edit elsewhere opens other items.
+    if section == "Drafts"
+        && matches!(action, "Edit" | "Edit time" | "Send now" | "Cancel send" | "Cancel & edit")
         && (pending > 0 || stale)
     {
         return Err("Wait for the draft to finish saving.".into());
@@ -215,9 +217,12 @@ fn check_draft_action(action: &str, pending: usize, stale: bool) -> Result<()> {
 #[test]
 fn draft_actions_wait_for_current_revision() {
     for action in ["Edit", "Edit time", "Send now", "Cancel send", "Cancel & edit"] {
-        assert!(check_draft_action(action, 1, false).is_err());
-        assert!(check_draft_action(action, 0, true).is_err());
-        assert!(check_draft_action(action, 0, false).is_ok());
+        assert!(check_draft_action("Drafts", action, 1, false).is_err());
+        assert!(check_draft_action("Drafts", action, 0, true).is_err());
+        assert!(check_draft_action("Drafts", action, 0, false).is_ok());
+    }
+    for section in ["Calendar", "Tasks", "People", "Rules"] {
+        assert!(check_draft_action(section, "Edit", 1, true).is_ok(), "{section} Edit is not a draft action");
     }
 }
 
@@ -986,7 +991,7 @@ impl Workspace {
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
         let v = self.selected.clone();
         let id = self.selected_id.clone();
-        check_draft_action(action, self.writes_pending, self.stale_draft(&id, &v))?;
+        check_draft_action(&self.section, action, self.writes_pending, self.stale_draft(&id, &v))?;
         match action {
             "Mail" | "Rules" | "Tasks" | "People" | "Calendar" | "Accounts" | "Settings" => {
                 if action == "Mail" {

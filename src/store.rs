@@ -774,6 +774,7 @@ impl Store {
     /// Deletes a mailbox and everything cached for it in one transaction.
     /// Callers must hold the account's sync claims so no sync writes behind it.
     pub fn remove_account(&self, account: &str) -> Result<()> {
+        self.mail_retries.forget(account);
         let tx = self.tx();
         let k = key(&["account", account]);
         let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
@@ -2235,6 +2236,9 @@ impl Store {
         let stored = self.unpack(&bytes)?;
         if stored["sendAt"].is_number() {
             return Err("Cancel the scheduled delivery first.".into());
+        }
+        if crate::timed::checking(&stored) {
+            return Err("Checking delivery with Microsoft. Try again shortly.".into());
         }
         if stored["delivery"] == "sending" {
             return Err("Submission is in progress".into());
