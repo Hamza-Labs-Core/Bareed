@@ -150,7 +150,7 @@ component Action inherits Rectangle {
     border-radius: round ? self.height/2 : 6px;
     // Text buttons get an outline so they read as buttons; focus is a
     // thicker accent ring.
-    border-color: keys.has-focus ? Colors.accent : Colors.edge;
+    border-color: keys.has-focus ? (primary ? Colors.ink : Colors.accent) : Colors.edge;
     border-width: keys.has-focus ? 2px : (!primary && !round && text != "") ? 1px : 0;
     background: primary ? Colors.accent : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
     forward-focus: keys;
@@ -203,6 +203,10 @@ export component IconAction inherits Action {
     width: 34px;
 }
 export component ToolbarToggle inherits IconAction {
+    // Screen readers hear the feature and its checked state, not the
+    // tooltip's verb, which flips with the state.
+    in property <string> name: self.hint;
+    accessible-label: name;
     checkable: true;
     checked: self.selected;
 }
@@ -378,11 +382,12 @@ export component Desktop inherits Window {
     forward-focus: shortcuts;
     changed tools => { Tips.dismiss(); }
     changed mode => { Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
-    changed cat-manage-open => { if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
-    changed cat-menu-open => { if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
-    changed help-open => { if (root.help-open) { root.cat-menu-open = false; } }
+    changed cat-manage-open => { Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
+    changed cat-menu-open => { Tips.dismiss(); if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
+    changed help-open => { Tips.dismiss(); if (root.help-open) { root.cat-menu-open = false; } }
     changed form => { Tips.dismiss(); if (root.form == "") { shortcuts.focus(); } }
     changed mini-picker-open => {
+        Tips.dismiss();
         if (!root.mini-picker-open) {
             root.mini-year-focused = false;
             if (root.form == "" && !root.cat-manage-open && !root.help-open) { shortcuts.focus(); }
@@ -420,7 +425,7 @@ export component Desktop inherits Window {
                 Image { width: 24px; height: 24px; source: @image-url("../../website/logo-small.svg"); }
                 Label { text: "Bareed"; width: 54px; font-weight: 700; font-size: 16px; }
                 if root.has-account: Action { text: "Sync"; show-tip: true; height: 28px; y: 5px;
-                    hint: root.syncing ? "Syncing this mailbox" : "Sync this mailbox now (F9)";
+                    hint: root.syncing ? "Syncing this mailbox" : (Toolbar.mac ? "Sync this mailbox now (Cmd+K)" : "Sync this mailbox now (F9)");
                     trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
                 Label { text: root.sync-state; color: Colors.muted; width: 110px; font-size: 11px; vertical-alignment: center; }
                 if root.available!="": Action { text:"Update"; primary:true; trigger=>{ root.cmd("Settings"); } }
@@ -488,16 +493,16 @@ export component Desktop inherits Window {
                             Label{text:root.heading;font-weight:700;font-size:15px;horizontal-stretch:1;}
                             if root.mode=="Mail" && root.has-account: ToolbarToggle {
                                 y: 5px; command: root.conversations ? "Threads" : "List";
-                                selected: root.conversations;
+                                name: "Conversations"; selected: root.conversations;
                                 hint: root.conversations ? "Show individual messages" : "Show as conversations";
                                 trigger=>{root.show-conversations(!root.conversations);} }
                             if root.mode=="Mail" && root.has-account: ToolbarToggle {
-                                y: 5px; command: "Filter"; selected: root.filters-open;
+                                y: 5px; command: "Filter"; name: "Search filters"; selected: root.filters-open;
                                 hint: root.filters-open ? "Hide search filters" : "Show search filters";
                                 trigger=>{root.filters-open = !root.filters-open;} }
                             if root.is-inbox && root.search == "": ToolbarToggle {
                                 y: 5px; command: root.focused-enabled ? "Focused" : "All mail";
-                                selected: root.focused-enabled;
+                                name: "Focused Inbox"; selected: root.focused-enabled;
                                 hint: root.focused-enabled ? "Turn off Focused Inbox" : "Turn on Focused Inbox";
                                 trigger=>{root.toggle-focused(!root.focused-enabled);} }
                             IconAction { y: 5px; command: "Refresh"; trigger=>{root.cmd("Refresh");} } }

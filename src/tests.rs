@@ -8232,6 +8232,8 @@ mod toolbar {
             public function focus-toggle() { toggle.focus(); }
             toggle := ToolbarToggle { x: 0px; y: 0px; command: root.action; selected: root.active; }
             refresh := IconAction { x: 40px; y: 0px; command: "Refresh"; }
+            named := ToolbarToggle { x: 80px; y: 0px; command: "Focused"; name: "Focused Inbox"; hint: "Turn off Focused Inbox"; selected: true; }
+            out property <string> named-label: named.accessible-label;
         }
     }
 
@@ -8289,6 +8291,7 @@ mod toolbar {
         ui.window().set_size(slint::LogicalSize::new(100., 40.));
         ui.show().unwrap();
         assert!(ui.get_glyph().size().width > 0);
+        assert_eq!(ui.get_named_label(), "Focused Inbox");
         for name in ["Threads", "Filter", "Focused"] {
             ui.set_action(name.into());
             assert_eq!(ui.get_label(), name);
