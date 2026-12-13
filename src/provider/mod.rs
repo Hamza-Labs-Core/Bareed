@@ -165,7 +165,10 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 }
             }
             // Sending and downloading files may move tens of megabytes.
-            let g = if matches!(op.as_str(), "send" | "attachments") {
+            let g = if op == "attachments" && data["inline"] == true {
+                // One background picture worker serves the whole reading pane.
+                graph::Graph::with_timeout(&token, env, 10)
+            } else if matches!(op.as_str(), "send" | "attachments") {
                 graph::Graph::with_timeout(&token, env, 900)
             } else {
                 graph::Graph::new(&token, env)
@@ -175,6 +178,7 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     g.send(&data["body"])?;
                     io.emit(&json!({"ok":true}))
                 }
+                "attachments" if data["inline"] == true => io.emit(&g.inline_pictures(&val(&data, "/remote"))?),
                 "attachments" => io.emit(&g.attachments(&val(&data, "/remote"))?),
                 "queue" => queue(io, |remote, action| g.apply(remote, action)),
                 "folder" => {

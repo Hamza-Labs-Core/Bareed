@@ -551,6 +551,15 @@ fn worth_notifying(stored: &Value, synced: &Value, now: chrono::DateTime<chrono:
 fn first_text(v: &Value, pointers: &[&str]) -> String {
     pointers.iter().map(|p| val(v, p)).find(|t| !t.trim().is_empty()).unwrap_or_default()
 }
+/// Fetch only related parts. Do not flag the regular attachments as downloaded.
+pub fn inline_pictures(s: &Store, account: &str, id: &str) -> Result<Value> {
+    let config = s.config(account)?;
+    if config["provider"] != "outlook" { return Ok(Value::Null); }
+    let remote = required(&s.record(account, "Mail", id)?, "/remote")?;
+    let mut found = call(s, &config, json!({"op":"attachments","remote":remote,"inline":true}))?;
+    Ok(found["attachments"].take())
+}
+
 const NOT_DOWNLOADED: &str = "Download this message's attachments before forwarding it.";
 
 /// Fetches the files of a Microsoft Graph message on demand. IMAP mail
@@ -914,6 +923,13 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                     return Err("Check the recipients and subject.".into());
                 }
             }
+            if draft["quoted"] == true {
+                if let Some(source) = draft["quoteSource"].as_str() {
+                    let original = s.record(account, "Mail", source)?;
+                    crate::compose::quote(&mut draft, &original);
+                }
+            }
+            draft.as_object_mut().unwrap().remove("quoteSource");
             let plan = draft.as_object_mut().and_then(|d| d.remove("attachmentPlan"));
             // Files the compose form keeps come from this draft as last saved,
             // or else from the forwarded message.
@@ -950,6 +966,10 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                     if saved["revision"].as_u64().unwrap_or(0) != expected {
                         return Err(crate::store::STALE_DRAFT.into());
                     }
+                    if draft["quoted"] == true && !draft["quoteHtml"].is_string() {
+                        draft["quoteHtml"] = saved["quoteHtml"].clone();
+                        draft["quoteText"] = saved["quoteText"].clone();
+                    }
                     base = saved["attachments"].as_array().cloned().unwrap_or_default();
                 }
             } else if let Some(fields) = draft.as_object_mut() {
@@ -962,6 +982,7 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                 crate::attachments::check_send_size(files)?;
                 crate::attachments::ensure_ids(files);
             }
+            crate::compose::finish(&mut draft)?;
             for field in ["moreText", "textPart", "attachmentsCached", "attachmentList"] {
                 draft.as_object_mut().unwrap().remove(field);
             }
@@ -998,7 +1019,14 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             } else {
                 "failed"
             };
-            s.finish_send(account,&id,status,json!({"folder":"Sent","subject":draft["subject"],"body":{"content":draft["body"]},"isRead":true,"receivedDateTime":Utc::now().to_rfc3339(),"from":{"emailAddress":{"name":config["email"]}}}))?;
+            let sent = if local {
+                json!({"folder":"Sent","subject":draft["subject"],"body":{"content":draft["body"]},
+                    "html":draft["html"],"pictureHtml":draft["html"],"attachments":draft["attachments"],
+                    "isRead":true,"receivedDateTime":Utc::now().to_rfc3339(),"from":{"emailAddress":{"name":config["email"]}}})
+            } else {
+                Value::Null
+            };
+            s.finish_send(account, &id, status, sent)?;
             if status != "ok" {
                 return Ok(json!({"error":result["error"],"draftId":id,"revision":revision}));
             }

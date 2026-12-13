@@ -4,6 +4,8 @@ mod autoreply;
 mod calendar;
 mod install_paths;
 mod jobs;
+mod compose;
+mod pictures;
 mod provider;
 mod reader;
 mod reminders;
@@ -40,7 +42,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda, CalSource, Attachment} from "src/ui/desktop.slint"; }
+slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda, CalSource, Attachment, BodyBlock} from "src/ui/desktop.slint"; }
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -784,6 +786,88 @@ fn start() -> Result<()> {
                     });
                 });
             })
+        }
+    });
+    ui.on_body_edited({
+        let weak = ui.as_weak();
+        move |text| if let Some(ui) = weak.upgrade() {
+            with_state(|w| {
+                w.editor.edited(&text);
+                w.preview_version += 1;
+                ui.set_preview_blocks(workspace::model(vec![]));
+            });
+        }
+    });
+    ui.on_format_text({
+        let weak = ui.as_weak();
+        move |style, a, b, value| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_state(|w| {
+                if ui.get_busy() || w.attaching > 0 { return; }
+                w.preview_version += 1;
+                w.editor.edited(ui.get_editor_body().as_str());
+                ui.set_preview_blocks(workspace::model(vec![]));
+                if style != "Preview" {
+                    if let Err(e) = w.editor.format(&style, a, b, value.trim()) {
+                        ui.set_status(e.to_string().into());
+                        return;
+                    }
+                }
+                let Some(store) = DB.with(|db| db.borrow().clone()) else {return};
+                let (form, version) = (w.form_version, w.preview_version);
+                let draft = w.preview_draft(&ui);
+                let files = w.held_files();
+                let account = w.current().id.clone();
+                let weak = ui.as_weak();
+                w.attaching += 1;
+                ui.set_status("Preparing preview...".into());
+                std::thread::spawn(move || {
+                    let result = compose::preview(&store, &account, draft, files).map_err(|e| e.to_string());
+                    let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
+                        if w.form_version != form {return}
+                        w.attaching = w.attaching.saturating_sub(1);
+                        ui.set_status("".into());
+                        if w.preview_version != version {return}
+                        match result {
+                            Ok(blocks) => ui.set_preview_blocks(workspace::model(blocks.into_iter().map(pictures::Block::display).collect())),
+                            Err(e) => ui.set_status(e.into()),
+                        }
+                    }));
+                });
+            });
+        }
+    });
+    ui.on_picture({
+        let weak = ui.as_weak();
+        move |paste, at| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_state(|w| {
+                if ui.get_busy() || w.attaching > 0 {return}
+                let dialog = (!paste).then(|| rfd::AsyncFileDialog::new()
+                    .set_title("Insert picture")
+                    .add_filter("Pictures", &["png","jpg","jpeg","gif","webp"])
+                    .set_parent(&ui.window().window_handle()).pick_file());
+                let form = w.form_version;
+                w.attaching += 1;
+                let weak = ui.as_weak();
+                std::thread::spawn(move || {
+                    let result = match dialog {
+                        None => pictures::insert(None).map(Some),
+                        Some(dialog) => attachments::block_on(dialog).map(|file| pictures::insert(Some(file.path().to_owned()))).transpose(),
+                    }.map_err(|e| e.to_string());
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        let mut inserted = false;
+                        with_state(|w| {
+                            let previous = w.preview_version;
+                            w.add_picture(form, at.max(0) as usize, result, &ui);
+                            inserted = previous != w.preview_version;
+                        });
+                        if inserted {
+                            ui.invoke_format_text("Preview".into(), 0, 0, "".into());
+                        }
+                    });
+                });
+            });
         }
     });
     ui.on_attach_files({

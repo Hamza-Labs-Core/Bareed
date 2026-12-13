@@ -759,7 +759,7 @@ impl Store {
         for family in [
             "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "cursor", "dirty", "label", "list",
             "members", "msgid", "organizer-version", "pending", "record", "refby", "reindex", "reminded", "remote", "search",
-            "sequence", "signature", "thread", "topic",
+            "sequence", "signature", "pictures", "thread", "topic",
         ] {
             for row in self.rows(key(&[family, account])) {
                 tx.delete(row?.0)?;
@@ -1876,6 +1876,20 @@ impl Store {
             }
         }
         Ok(out)
+    }
+    /// Accessed by the single picture worker. Keep sender addresses encrypted.
+    pub fn pictures_allowed(&self, account: &str, sender: &str, remember: bool) -> Result<bool> {
+        if sender.is_empty() { return Ok(false); }
+        let mut list: std::collections::BTreeSet<String> = match self.db.get(key(&["pictures", account]))? {
+            Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+            None => Default::default(),
+        };
+        if list.contains(sender) { return Ok(true); }
+        if remember {
+            list.insert(sender.to_owned());
+            self.put_account_setting("pictures", account, &json!(list))?;
+        }
+        Ok(remember)
     }
     /// An account's signature, kept encrypted like its other settings.
     pub fn signature(&self, account: &str) -> Result<crate::signature::Signature> {

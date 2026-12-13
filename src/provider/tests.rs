@@ -786,3 +786,27 @@ fn graph_downloads_trust_no_listed_size() {
         assert!(!requested.iter().any(|p| p.ends_with(never)), "{never} in {requested:?}");
     }
 }
+
+#[test]
+fn graph_inline_download_and_send_preserve_the_same_cid() {
+    let (url, log) = http(|r| match (r.method.as_str(), r.path.split('?').next().unwrap()) {
+        ("GET", "/v1.0/me/messages/m/attachments") => (200, json!({"value":[
+            {"@odata.type":"#microsoft.graph.fileAttachment","id":"photo","isInline":true,"size":3,"name":"photo.png"},
+            {"@odata.type":"#microsoft.graph.fileAttachment","id":"document","size":3,"name":"memo.pdf"}]}).to_string()),
+        ("GET", "/v1.0/me/messages/m/attachments/photo") => (200, json!({"contentId":"photo@bareed",
+            "isInline":true,"name":"photo.png","contentBytes":"AQID","contentType":"image/png"}).to_string()),
+        ("POST", "/v1.0/me/sendMail") => (202, String::new()),
+        _ => (404, String::new()),
+    });
+    let graph = graph::Graph::new("live", &test_env(&url));
+    let files = graph.inline_pictures("m").unwrap();
+    graph.send(&json!({"to":"a@example.test","body":"photo","html":"<img src=\"cid:photo@bareed\">",
+        "attachments":files["attachments"]})).unwrap();
+    let reqs = log.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    let sent: Value = serde_json::from_str(&reqs[2].body).unwrap();
+    assert_eq!(sent["message"]["body"]["contentType"],"HTML");
+    assert_eq!(sent["message"]["body"]["content"],"<img src=\"cid:photo@bareed\">");
+    assert_eq!(sent["message"]["attachments"][0]["isInline"],true);
+    assert_eq!(sent["message"]["attachments"][0]["contentId"],"photo@bareed");
+}

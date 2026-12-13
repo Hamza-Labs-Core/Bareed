@@ -14,24 +14,62 @@ const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STA
 /// Remote images and CSS URLs can identify the reader. Keep typography,
 /// tables and links; drop everything that loads or runs.
 pub fn safe_html(html: &str) -> String {
-    let tags: HashSet<&str> = [
+    clean(html, false, false)
+}
+
+/// Only outbound mail may contain live image tags, and only for local CIDs.
+pub fn outgoing(html: &str) -> String {
+    clean(html, true, false)
+}
+
+/// The reading pane treats sources as data. Never give this copy to an HTML viewer.
+pub fn picture_html(html: &str) -> String {
+    if html.len() > 512 * 1024 || !html.to_ascii_lowercase().contains("<img") {
+        return String::new();
+    }
+    clean(html, true, true)
+}
+
+fn clean(html: &str, images: bool, remote: bool) -> String {
+    let mut tags: HashSet<&str> = [
         "a", "b", "blockquote", "br", "code", "dd", "div", "dl", "dt", "em", "h1", "h2", "h3",
         "h4", "h5", "h6", "hr", "i", "li", "ol", "p", "pre", "s", "small", "span", "strong",
         "sub", "sup", "table", "tbody", "td", "th", "thead", "tr", "u", "ul",
     ]
     .into();
-    let attrs: HashMap<&str, HashSet<&str>> = [
+    let mut attrs: HashMap<&str, HashSet<&str>> = [
         ("a", ["href", "title"].into()),
         ("td", ["colspan", "rowspan"].into()),
         ("th", ["colspan", "rowspan"].into()),
     ]
     .into();
+    if images {
+        tags.extend(["img", "font"]);
+        attrs.insert("img", ["src"].into());
+        attrs.insert("font", ["size"].into());
+    }
     ammonia::Builder::new()
+        .attribute_filter(move |tag, attr, value| {
+            if tag == "img" && attr == "src" {
+                let lower = value.to_ascii_lowercase();
+                if !(lower.starts_with("cid:") || remote && (lower.starts_with("https://") || lower.starts_with("http://"))) ||
+                    value.len() > 4096 || value.contains(['<', '>']) || value.chars().any(char::is_control) {
+                    return None;
+                }
+            }
+            if tag == "font" && !matches!(value, "1" | "2" | "3" | "4" | "5" | "6" | "7") {
+                return None;
+            }
+            if tag == "a" && attr == "href" && !["https://", "http://", "mailto:"].iter().any(|prefix| value.to_ascii_lowercase().starts_with(prefix)) {
+                return None;
+            }
+            Some(value.into())
+        })
         .tags(tags)
         .tag_attributes(attrs)
         .generic_attributes(HashSet::new())
         .set_tag_attribute_value("a", "target", "_blank")
-        .url_schemes(["http", "https", "mailto"].into())
+        .url_schemes(["http", "https", "mailto", "cid"].into())
         .url_relative(ammonia::UrlRelative::Deny)
         .clean(html)
         .to_string()
@@ -215,10 +253,11 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
             "html":"","importance":"normal","toRecipients":[],"ccRecipients":[],"replyTo":[],"from":{}});
     };
     let body = m.body_text(0).map(|t| t.to_string()).unwrap_or_default();
+    let mut pictures = String::new();
     let html = if m.html_body_count() > 0
         && m.html_part(0).is_some_and(|p| p.is_content_type("text", "html"))
     {
-        m.body_html(0).map(|h| safe_html(&h)).unwrap_or_default()
+        m.body_html(0).map(|h| { pictures = picture_html(&h); safe_html(&h) }).unwrap_or_default()
     } else {
         String::new()
     };
@@ -251,8 +290,13 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
                     None => c.ctype().to_string(),
                 })
                 .unwrap_or_else(|| "application/octet-stream".into());
-            json!({"name":p.attachment_name().unwrap_or("attachment"),"contentType":kind.to_lowercase(),
-                   "contentBytes":B64.encode(data)})
+            let mut file = json!({"name":p.attachment_name().unwrap_or("attachment"),"contentType":kind.to_lowercase(),
+                   "contentBytes":B64.encode(data)});
+            if let Some(id) = p.content_id() {
+                file["contentId"] = json!(id);
+                file["isInline"] = json!(true);
+            }
+            file
         })
         .collect();
     let importance = m
@@ -260,7 +304,7 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_else(|| "normal".into());
     json!({
-        "html": html,
+        "html": html, "pictureHtml":pictures,
         "subject": m.subject().unwrap_or(""),
         "internetMessageId": m.message_id().map(|i| format!("<{i}>")).unwrap_or_default(),
         "replyTo": addresses(m.reply_to()),
@@ -341,8 +385,7 @@ pub fn build(from: &str, draft: &Value) -> Result<Vec<u8>> {
     let mut b = mail_builder::MessageBuilder::new()
         .from(from.to_owned())
         .to(list("to")?)
-        .subject(field("subject"))
-        .text_body(field("body"));
+        .subject(field("subject"));
     let cc = list("cc")?;
     if !cc.is_empty() {
         b = b.cc(cc);
@@ -365,9 +408,12 @@ pub fn build(from: &str, draft: &Value) -> Result<Vec<u8>> {
         }
         b = b.references(unique);
     }
-    let html = field("html");
+    use mail_builder::mime::MimePart;
+    let html = outgoing(&field("html"));
+    let mut related = vec![];
+    let mut regular = vec![];
     if !html.is_empty() {
-        b = b.html_body(html);
+        related.push(MimePart::new("text/html", html));
     }
     for a in draft["attachments"].as_array().into_iter().flatten() {
         let data = B64
@@ -375,9 +421,23 @@ pub fn build(from: &str, draft: &Value) -> Result<Vec<u8>> {
             .map_err(|_| "An attachment is damaged.")?;
         let name = crate::attachments::safe_name(a["name"].as_str().unwrap_or("attachment"));
         let kind = crate::attachments::content_type_or(a["contentType"].as_str().unwrap_or(""), &name).to_owned();
-        b = b.attachment(kind, name, data);
+        let part = MimePart::new(kind, data);
+        if let Some(cid) = crate::pictures::inline_id(a).filter(|_| !related.is_empty()) {
+            related.push(part.inline().cid(cid.to_owned()));
+        } else {
+            regular.push(part.attachment(name));
+        }
     }
-    Ok(b.write_to_vec()?)
+    let mut body = MimePart::new("text/plain", field("body"));
+    if !related.is_empty() {
+        let rich = if related.len() == 1 { related.remove(0) } else { MimePart::new("multipart/related", related) };
+        body = MimePart::new("multipart/alternative", vec![body, rich]);
+    }
+    if !regular.is_empty() {
+        regular.insert(0, body);
+        body = MimePart::new("multipart/mixed", regular);
+    }
+    Ok(b.body(body).write_to_vec()?)
 }
 
 #[cfg(test)]
@@ -518,5 +578,38 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--X--\r\n";
         assert_eq!(back["toRecipients"][0]["emailAddress"]["address"], "ann@x.test");
         assert_eq!(back["attachments"][0]["name"], "a.txt");
         assert!(build("me@x", &json!({"to":"a@x","subject":"a\r\nBcc: b@x"})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+    #[test]
+    fn related_html_is_an_alternative_and_ordinary_files_are_mixed() {
+        let raw=build("me@example.test",&json!({"to":"a@example.test","body":"Plain","html":"<b>Rich</b><img src=\"cid:logo@bareed\">",
+            "attachments":[{"name":"logo.png","contentType":"image/png","contentBytes":"AQID","isInline":true,"contentId":"logo@bareed"},
+            {"name":"bill.pdf","contentType":"application/pdf","contentBytes":"BAUG"}]})).unwrap();
+        let msg=MessageParser::default().parse(&raw).unwrap();
+        let types:Vec<_>=msg.parts.iter().map(|p|p.content_type().unwrap().subtype().unwrap()).collect();
+        assert_eq!(types,["mixed","alternative","plain","related","html","png","pdf"]);
+        assert_eq!(msg.parts[5].content_id(),Some("logo@bareed"));
+        assert!(msg.body_html(0).unwrap().contains("cid:logo@bareed"));
+        assert_eq!(msg.body_text(0).unwrap().trim(),"Plain");
+        let back=read(&raw,Utc::now().fixed_offset());
+        assert_eq!(back["attachments"][0]["contentId"],"logo@bareed");
+        assert_eq!(back["attachments"][0]["isInline"],true);
+        assert!(back["pictureHtml"].as_str().unwrap().contains("cid:logo@bareed"));
+    }
+    #[test]
+    fn only_inert_reader_copy_preserves_remote_sources(){
+        let html=r#"<style>url(evil)</style><script>alert(1)</script><img src="https://host.test/a?b=1&amp;c=2" onerror="alert(2)" srcset="evil"><img src="cid:abc"><img src="data:image/svg+xml,evil"><img src="//evil"><a href="javascript:evil">X</a><font size="5" style="url(evil)">big</font>"#;
+        for rendered in [picture_html(html),safe_html(html),outgoing(html)]{
+            for bad in ["evil","alert","script","onerror","srcset","style","data:"] {assert!(!rendered.contains(bad),"{rendered}")}
+        }
+        assert!(picture_html(html).contains("https://host.test"));
+        assert!(!outgoing(html).contains("host.test"));
+        assert!(outgoing(html).contains("cid:abc"));
+        assert!(outgoing(html).contains("size=\"5\""));
+        assert!(!safe_html(html).contains("<img"));
     }
 }

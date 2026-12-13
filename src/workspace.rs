@@ -118,9 +118,12 @@ pub struct Workspace {
     pub selected: Value,
     selected_id: String,
     text_part: usize,
+    consent: Option<(String, String, bool)>,
     pub fields: Vec<Field>,
     editing: String,
     draft_base: Value,
+    pub editor: crate::compose::Editor,
+    pub preview_version: u64,
     /// Stand-in used when no mailbox is connected. Calendar, people and tasks
     /// still work on this computer; mail views ask the user to add an account.
     local: Account,
@@ -186,9 +189,12 @@ impl Workspace {
             selected: Value::Null,
             selected_id: String::new(),
             text_part: 0,
+            consent: None,
             fields: vec![],
             editing: String::new(),
             draft_base: Value::Null,
+            editor: Default::default(),
+            preview_version: 0,
             local: Account {
                 id: calendar::LOCAL.into(),
                 email: "No account connected".into(),
@@ -678,6 +684,7 @@ impl Workspace {
                     id,
                     index: i,
                     part: self.text_part,
+                    consent: self.consent.take(),
                     thread,
                 });
                 ui.set_picked(i as i32);
@@ -690,6 +697,8 @@ impl Workspace {
     pub fn show_detail(&mut self, i: usize, v: Value, ui: &Desktop) -> Result<()> {
         self.selected = Value::Null;
         self.selected_id.clear();
+        ui.set_body_blocks(model(vec![]));
+        ui.set_blocked_pictures(false);
         ui.set_text_previous(false);
         ui.set_text_next(false);
         ui.set_picked(-1);
@@ -877,6 +886,7 @@ impl Workspace {
         ui.set_form_height(height.clamp(240.0, 680.0));
         ui.set_form_title(name.into());
         ui.set_fields(model(self.fields.clone()));
+        ui.set_preview_blocks(model(vec![]));
         ui.set_form(name.into());
         ui.set_has_body(body.is_some());
         ui.set_editor_body(body.unwrap_or_default().into());
@@ -926,6 +936,14 @@ impl Workspace {
                     && matches!(action, "Calendar" | "People" | "Tasks")
                 {
                     return Ok(Some(json!({"op":"refresh-organizer","kind":self.kind()})));
+                }
+            }
+            "Download pictures" | "Always allow pictures" if self.section == "Mail" => {
+                if let Some(i) = self.picked_row() {
+                    let sender = val(&v, "/from/emailAddress/address").trim().to_lowercase();
+                    self.consent = Some((id, sender, action == "Always allow pictures"));
+                    self.open_row(i, ui)?;
+                    self.consent = None;
                 }
             }
             "Next text" | "Previous text" => {
@@ -1094,7 +1112,7 @@ impl Workspace {
                     return Err("This draft is locked by its delivery status.".into());
                 }
                 let long = v["moreText"] == true || v["textPart"].as_u64().unwrap_or(0) > 0;
-                if action == "Edit" && long {
+                if action == "Edit" && long && !v["editorText"].is_string() {
                     return Err("This draft exceeds the native editor's current size limit.".into());
                 }
                 self.editing = if action == "Edit" {
@@ -1115,12 +1133,12 @@ impl Workspace {
                                 "Download this message's attachments before forwarding it.".into()
                             );
                         }
-                        json!({"forwardSource":id,"includeOriginal":long})
+                        json!({"forwardSource":id})
                     }
                     _ => json!({}),
                 };
                 let (to, subject, body) = match action {
-                    "Edit" => (val(&v, "/to"), val(&v, "/subject"), val(&v, "/body")),
+                    "Edit" => (val(&v, "/to"), val(&v, "/subject"), v["editorText"].as_str().map(str::to_owned).unwrap_or_else(|| val(&v, "/body"))),
                     "Reply" => (
                         v.pointer("/replyTo/0/emailAddress/address")
                             .and_then(Value::as_str)
@@ -1137,15 +1155,15 @@ impl Workspace {
                     "Forward" => (
                         String::new(),
                         format!("Fwd: {}", val(&v, "/subject")),
-                        if long {
-                            String::new()
-                        } else {
-                            val(&v, "/body/content")
-                        },
+                        String::new(),
                     ),
                     _ => Default::default(),
                 };
+                if matches!(action, "Forward" | "Reply" | "Reply all") {
+                    self.draft_base["quoteSource"] = json!(id);
+                }
                 let body = signed_body(action, &body, self.current());
+                self.editor = crate::compose::Editor::open(&body, &self.draft_base);
                 self.dialog(
                     ui,
                     "New message",
@@ -1173,6 +1191,7 @@ impl Workspace {
                         .collect();
                     self.compose_bytes = self.compose_files.iter().map(|f| f.size).sum();
                 }
+                ui.set_has_quote(self.draft_base["quoteSource"].is_string() || self.draft_base["quoted"] == true);
                 ui.set_form_attach(true);
                 self.show_compose_files(ui);
                 if action == "Forward" {
@@ -1418,9 +1437,9 @@ impl Workspace {
                 d["bcc"] = json!(f(2));
                 d["subject"] = json!(f(3));
                 d["body"] = json!(ui.get_editor_body().as_str());
-                if val(&self.draft_base, "/body") != val(&d, "/body") {
-                    d["html"] = json!("");
-                }
+                self.editor.edited(ui.get_editor_body().as_str());
+                self.editor.save(&mut d);
+                d["quoted"] = json!(ui.get_has_quote());
                 if !self.editing.is_empty() {
                     d["id"] = json!(self.editing);
                 }
@@ -2051,9 +2070,37 @@ impl Workspace {
         self.show_compose_files(ui);
         ui.set_status(problems.join(" ").into());
     }
+    pub fn preview_draft(&self, ui: &Desktop) -> Value {
+        let mut d = self.draft_base.clone();
+        self.editor.save(&mut d);
+        d["quoted"] = json!(ui.get_has_quote());
+        if !self.editing.is_empty() { d["id"] = json!(self.editing); }
+        d
+    }
+    pub fn add_picture(&mut self, form: u64, at: usize, result: std::result::Result<Option<std::sync::Arc<crate::attachments::Picked>>, String>, ui: &Desktop) {
+        if form != self.form_version { return; }
+        match result {
+            Ok(Some(file)) => {
+                let id = file.id.clone();
+                self.add_files(form, vec![file], vec![], ui);
+                if self.compose_files.iter().any(|f| f.id == id) {
+                    self.editor.edited(ui.get_editor_body().as_str());
+                    self.preview_version += 1;
+                    ui.set_editor_body(self.editor.picture(at, &id).into());
+                    ui.set_preview_blocks(model(vec![]));
+                }
+            }
+            Ok(None) => self.add_files(form, vec![], vec![], ui),
+            Err(e) => self.add_files(form, vec![], vec![e], ui),
+        }
+    }
     pub fn remove_file(&mut self, i: usize, ui: &Desktop) {
         if i < self.compose_files.len() {
             let gone = self.compose_files.remove(i);
+            self.editor.edited(ui.get_editor_body().as_str());
+            self.preview_version += 1;
+            ui.set_editor_body(self.editor.remove(&gone.id).into());
+            ui.set_preview_blocks(model(vec![]));
             self.compose_bytes = self.compose_bytes.saturating_sub(gone.size);
             self.show_compose_files(ui);
         }

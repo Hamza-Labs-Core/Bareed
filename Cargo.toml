@@ -18,6 +18,9 @@ path = "packaging/installer.rs"
 required-features = ["installer"]
 
 [dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+arboard = "3.7"
+url = "2.5"
 ed25519-dalek = "2.2"
 ureq = {version="3.1", default-features=false, features=["rustls"]}
 semver = "1"

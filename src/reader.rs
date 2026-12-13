@@ -28,6 +28,7 @@ pub enum Query {
         id: String,
         index: usize,
         part: usize,
+        consent: Option<(String, String, bool)>,
         /// The conversation to list with the message; empty for none.
         thread: String,
     },
@@ -56,11 +57,13 @@ impl Reader {
         let (wake, rx) = mpsc::sync_channel(1);
         let current = epoch.clone();
         let requests = latest.clone();
+        let pictures = crate::pictures::Worker::new(store.clone(), ui.clone(), epoch.clone());
         std::thread::spawn(move || {
             while rx.recv().is_ok() {
                 let job = requests.lock().unwrap().take();
                 if let Some((generation, request)) = job {
-                    let result = read(&store, request, || {
+                    let mut job = None;
+                    let result = read(&store, request, generation, &mut job, || {
                         current.load(Ordering::Acquire) != generation
                     })
                     .map_err(|e| e.to_string());
@@ -92,6 +95,7 @@ impl Reader {
                             Err(error) => ui.set_status(error.into()),
                         });
                     });
+                    if let Some(job) = job { pictures.request(job); }
                 }
             }
         });
@@ -107,7 +111,7 @@ impl Reader {
         let _ = self.wake.try_send(());
     }
 }
-fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
+fn read(store: &Store, q: Query, generation: u64, job: &mut Option<crate::pictures::Request>, cancelled: impl Fn() -> bool) -> Result<Data> {
     match q {
         Query::Month {
             account,
@@ -124,6 +128,7 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
             id,
             index,
             part,
+            consent,
             thread,
         } => {
             let mut record = store.record(&account, &kind, &id)?;
@@ -133,13 +138,35 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
             if kind == "Mail" || kind == "drafts" {
                 if let Some(fields) = record.as_object_mut() {
                     // The UI thread gets names and sizes; the files stay in the store.
+                    fields.remove("quoteHtml");
+                    fields.remove("quoteText");
+                    // Only small, editable drafts cross the event-loop boundary.
+                    if fields.get("editorText").and_then(Value::as_str).is_some_and(|s| s.chars().take(8193).count() > 8192) {
+                        fields.remove("editorText");
+                        fields.remove("formats");
+                    }
                     let files = fields.remove("attachments");
                     let loaded = files.as_ref().is_some_and(Value::is_array);
                     fields.insert("attachmentsCached".into(), Value::Bool(loaded));
-                    let list = files.map(|f| crate::attachments::summary(&f)).unwrap_or_else(|| Value::Array(vec![]));
+                    let list = files.as_ref().map(crate::attachments::summary).unwrap_or_else(|| Value::Array(vec![]));
                     fields.insert("attachmentList".into(), list);
                     // Formatting is worked out here, off the UI thread. A very long
                     // message stays plain text, read a page at a time.
+                    let pictures = fields.remove("pictureHtml").unwrap_or_default();
+                    if kind == "Mail" && part == 0 {
+                        if let Value::String(html) = pictures {
+                            if html.contains("<img ") {
+                                let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
+                                    .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+                                let permission = consent.filter(|(message, from, _)| message == &id && from == &sender);
+                                *job = Some(crate::pictures::Request {
+                                    account, id, sender, html, generation, files: files.unwrap_or_default(),
+                                    always: permission.as_ref().is_some_and(|p| p.2),
+                                    once: permission.is_some_and(|p| !p.2),
+                                });
+                            }
+                        }
+                    }
                     let html = fields.remove("html");
                     if let Some(html) = html.as_ref().and_then(Value::as_str).filter(|h| part == 0 && !h.trim().is_empty()) {
                         if let Some(rich) = crate::rich::markdown(html) {

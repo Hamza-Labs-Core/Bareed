@@ -297,6 +297,12 @@ impl Graph {
     /// [`Self::attachments`] with the per-message limit and the JSON room
     /// for each file given, so tests can reach them with small files.
     pub(super) fn attachments_within(&self, remote: &str, per_message: u64, allowance: u64) -> Result<Value> {
+        self.download_files(remote, per_message, allowance, false)
+    }
+    pub fn inline_pictures(&self, remote: &str) -> Result<Value> {
+        self.download_files(remote, 24 << 20, JSON_ALLOWANCE, true)
+    }
+    fn download_files(&self, remote: &str, per_message: u64, allowance: u64, inline: bool) -> Result<Value> {
         use crate::attachments::{decoded_size, size_label, DOWNLOAD_LIMIT};
         let encoded = |size: u64| size.div_ceil(3) * 4;
         // What all of one message's answers may add up to on the wire.
@@ -311,7 +317,14 @@ impl Graph {
         let mut files = vec![];
         let mut skipped = vec![];
         let mut total = 0u64;
+        let started = std::time::Instant::now();
         for a in listed {
+            if inline {
+                if files.len() >= 16 || started.elapsed().as_secs() >= 15 { break; }
+                if a["isInline"] != true || a["size"].as_u64().unwrap_or(u64::MAX) > crate::pictures::BYTES as u64 {
+                    continue;
+                }
+            }
             // Shown in messages only; files on disk get crate::attachments::safe_name.
             let name: String = val(&a, "/name").chars().filter(|c| !c.is_control()).take(120).collect();
             let size = a["size"].as_u64();
@@ -380,9 +393,13 @@ impl Graph {
                 continue;
             }
             total += actual.max(size);
-            files.push(json!({"name":val(&file, "/name"),
+            let mut entry = json!({"name":val(&file, "/name"),
                 "contentType":crate::attachments::content_type_or(&val(&file, "/contentType"), &name),
-                "contentBytes":bytes,"isInline":file["isInline"] == true}));
+                "contentBytes":bytes,"isInline":file["isInline"] == true || a["isInline"] == true});
+            if file["contentId"].is_string() {
+                entry["contentId"] = file["contentId"].take();
+            }
+            files.push(entry);
         }
         Ok(json!({"attachments":files,"skipped":skipped}))
     }
@@ -403,8 +420,7 @@ impl Graph {
     fn inline_size(draft: &Value, files: &[Value]) -> Result<u64> {
         let mut size = json_size(&json!({"message":Self::message(draft)?}));
         for a in files {
-            let shell = json!({"@odata.type":"#microsoft.graph.fileAttachment","name":a["name"],
-                "contentType":a["contentType"],"contentBytes":""});
+            let shell = Self::file_shell(a);
             size += json_size(&shell) + json_size(&a["contentBytes"]) + 2;
         }
         // Room for the attachments array itself.
@@ -413,7 +429,7 @@ impl Graph {
     fn message(draft: &Value) -> Result<Value> {
         let mut msg = json!({"subject":val(draft, "/subject"),"body":{"contentType":"Text","content":val(draft, "/body")}});
         if !val(draft, "/html").is_empty() {
-            msg["body"] = json!({"contentType":"HTML","content":val(draft, "/html")});
+            msg["body"] = json!({"contentType":"HTML","content":mime::outgoing(&val(draft, "/html"))});
         }
         for field in ["to", "cc", "bcc"] {
             msg[format!("{field}Recipients")] = mime::graph_recipients(&val(draft, &format!("/{field}")))?;
@@ -489,6 +505,18 @@ impl Graph {
             )))),
         }
     }
+    fn with_cid(mut object: Value, file: &Value) -> Value {
+        if let Some(cid) = crate::pictures::inline_id(file) {
+            object["isInline"] = json!(true);
+            object["contentId"] = json!(cid);
+        }
+        object
+    }
+    fn file_shell(file: &Value) -> Value {
+        Self::with_cid(json!({"@odata.type":"#microsoft.graph.fileAttachment","name":file["name"],
+            "contentType":file["contentType"].as_str().unwrap_or("application/octet-stream"),
+            "contentBytes":""}), file)
+    }
     /// Adds one file to a server draft the way Microsoft documents it: a file
     /// under 3 MB in one POST (its base64 request stays under Graph's 4 MB
     /// limit), 3 MB or more through an upload session in chunks.
@@ -498,7 +526,7 @@ impl Graph {
         let b64 = file["contentBytes"].as_str().unwrap_or("");
         let shell = json!({"@odata.type":"#microsoft.graph.fileAttachment","name":name,"contentType":kind,"contentBytes":""});
         if crate::attachments::decoded_size(b64) < INLINE_LIMIT {
-            let mut request = shell;
+            let mut request = Self::with_cid(shell, file);
             request["contentBytes"] = json!(b64);
             let r = self.call("POST", &format!("{message}/attachments"), &[], Some(&request))??;
             let status = r.status().as_u16();
@@ -512,7 +540,7 @@ impl Graph {
         let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
             .map_err(|_| "An attachment is damaged.")?;
         let session = self.req("POST", &format!("{message}/attachments/createUploadSession"), &[],
-            Some(&json!({"AttachmentItem":{"attachmentType":"file","name":name,"size":bytes.len(),"contentType":kind}})))?;
+            Some(&json!({"AttachmentItem":Self::with_cid(json!({"attachmentType":"file","name":name,"size":bytes.len(),"contentType":kind}), file)})))?;
         let url = val(&session, "/uploadUrl");
         if url.is_empty() {
             return Err("Microsoft didn't start the upload. Try again.".into());
@@ -561,9 +589,11 @@ impl Graph {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|a| json!({"@odata.type":"#microsoft.graph.fileAttachment","name":a["name"],
-                "contentType":a["contentType"].as_str().unwrap_or("application/octet-stream"),
-                "contentBytes":a["contentBytes"]}))
+            .map(|a| {
+                let mut file = Self::file_shell(a);
+                file["contentBytes"] = a["contentBytes"].clone();
+                file
+            })
             .collect::<Vec<_>>());
         let path = match Self::reply_method(draft)? {
             Some((source, method)) => format!("/me/messages/{}/{method}", quote(&source)),
@@ -885,10 +915,13 @@ fn html_body(m: &mut Value) {
         return;
     };
     if val(m, "/body/contentType").eq_ignore_ascii_case("html") {
+        let pictures = mime::picture_html(content);
         let html = mime::safe_html(content);
+        m["pictureHtml"] = json!(pictures);
         m["body"] = json!({"contentType":"text","content":crate::rich::plain(&html)});
         m["html"] = json!(html);
     } else {
+        m["pictureHtml"] = json!("");
         m["html"] = json!("");
     }
 }

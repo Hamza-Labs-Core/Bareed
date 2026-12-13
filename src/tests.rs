@@ -2909,3 +2909,55 @@ fn merged_conversations_list_and_act_through_their_aliases() {
     s.remove_account("a").unwrap();
     assert!(s.thread("a", &root.conversation).unwrap().is_empty());
 }
+
+#[test]
+fn remote_picture_consent_is_local_and_per_mailbox() {
+    let temp = tempfile::tempdir().unwrap();
+    let account;
+    {
+        let s = Store::open(temp.path()).unwrap();
+        account = outlook_account(&s, "http://127.0.0.1:1");
+        assert!(!s.pictures_allowed(&account, "a@example.test", false).unwrap());
+        assert!(s.pictures_allowed(&account, "a@example.test", true).unwrap());
+    }
+    let s = Store::open(temp.path()).unwrap();
+    assert!(s.pictures_allowed(&account, "a@example.test", false).unwrap());
+    assert!(!s.pictures_allowed("other", "a@example.test", false).unwrap());
+    assert!(!s.pictures_allowed(&account, "b@example.test", false).unwrap());
+    assert!(!s.pictures_allowed(&account, "", true).unwrap());
+    s.remove_account(&account).unwrap();
+    assert!(!s.pictures_allowed(&account, "a@example.test", false).unwrap());
+}
+
+#[test]
+fn rich_draft_reopens_with_inline_file_and_sanitized_quote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let account = outlook_account(&s, "http://127.0.0.1:1");
+    let mut source = mail("Original");
+    source["html"] = json!("<b>Keep</b><script>drop()</script><img src='https://spy.test/open'>");
+    s.ingest(&account, "original", source, &[]).unwrap();
+    let file = attachments::stage("picture.png", vec![1, 2, 3]);
+    let mut editor = compose::Editor::open("Answer", &Value::Null);
+    editor.format("Bold", 0, 6, "").unwrap();
+    editor.picture(6, &file.id);
+    let mut d = json!({"to":"friend@example.test","quoted":true,"quoteSource":"original",
+        "replySource":"original","attachmentPlan":[{"new":file.id}]});
+    editor.save(&mut d);
+    let saved = jobs::execute(&s, &account, json!({"op":"draft","body":d})).unwrap();
+    let id = val(&saved, "/id");
+    let mut draft = s.record(&account, "drafts", &id).unwrap();
+    assert_eq!(draft["attachments"][0]["contentId"], format!("{}@bareed", file.id));
+    let before = val(&draft, "/html");
+    assert!(before.contains("<b>Answer</b>"));
+    assert!(before.contains("<blockquote><b>Keep</b></blockquote>"));
+    assert!(!before.contains("drop()") && !before.contains("spy.test"));
+    for key in ["quoteText", "quoteHtml", "html", "attachments"] {
+        draft.as_object_mut().unwrap().remove(key);
+    }
+    draft["attachmentPlan"] = json!([{"keep":file.id}]);
+    jobs::execute(&s, &account, json!({"op":"draft","body":draft})).unwrap();
+    let reopened = s.record(&account, "drafts", &id).unwrap();
+    assert_eq!(reopened["html"], before);
+    assert_eq!(reopened["body"], "Answer[Picture]\n\nFixture mail");
+}
