@@ -428,6 +428,9 @@ impl Imap {
                         text: detail.to_owned(),
                     });
                 }
+                if status.eq_ignore_ascii_case("NO") || status.eq_ignore_ascii_case("BAD") {
+                    return Err(Box::new(Refused(detail.trim().to_owned())));
+                }
                 return Err(detail.trim().to_owned().into());
             }
         }
@@ -608,7 +611,7 @@ fn port(config: &Value, key: &str) -> Result<u16> {
 }
 /// TLS for this account: the pinned Bridge certificate for Proton, public roots otherwise.
 pub fn tls(config: &Value) -> Result<std::sync::Arc<rustls::ClientConfig>> {
-    if config["provider"] == "proton" {
+    if config["provider"] == "proton" || (cfg!(test) && config["testPinnedTls"] == true) {
         for k in ["imapHost", "smtpHost"] {
             if !matches!(val(config, &format!("/{k}")).as_str(), "localhost" | "127.0.0.1" | "::1") {
                 return Err("Proton Mail Bridge must be on this computer.".into());
@@ -779,6 +782,15 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
     }
     Ok(())
 }
+#[derive(Debug)]
+struct Refused(String);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Refused {}
+
 /// A moved message has a new folder and UID. Look for its Message-ID
 /// without issuing any STORE or MOVE against the new copy.
 fn locate(config: &Value, c: &mut Imap, action: &Value) -> Result<Value> {
@@ -786,8 +798,14 @@ fn locate(config: &Value, c: &mut Imap, action: &Value) -> Result<Value> {
     if !mid.is_empty() {
         for f in folders(config, c)?.iter().filter(|f| f["role"] != "label") {
             let name = val(f, "/id");
-            let meta = c.select(&name, true)?;
-            let matches = c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(mid.as_bytes())])?;
+            let meta = match c.select(&name, true) {
+                Err(e) if e.is::<Refused>() => continue,
+                result => result?,
+            };
+            let matches = match c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(mid.as_bytes())]) {
+                Err(e) if e.is::<Refused>() => continue,
+                result => result?,
+            };
             for uid in matches {
                 if let Some(flags) = c.fetch(&[uid], "(FLAGS)")?.remove(&uid).and_then(|r| r.flags) {
                     return Ok(json!({"gone":true,"folder":name,"isRead":mime::flags(&flags)["isRead"],
@@ -818,8 +836,11 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
         return locate(config, c, action);
     }
     let meta = match c.select(&folder, false) {
-        Err(e) if timed && e.to_string().to_ascii_uppercase().contains("NONEXISTENT") => {
-            return locate(config, c, action)
+        Err(e) if timed && e.is::<Refused>() => {
+            if c.list()?.iter().any(|(_, _, name)| name == &folder) {
+                return Err(e);
+            }
+            return locate(config, c, action);
         }
         other => other?,
     };

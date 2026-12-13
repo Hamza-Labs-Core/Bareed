@@ -34,6 +34,11 @@ pub fn change_field(fields: &mut [Field], i: usize, value: SharedString, model: 
     use slint::Model;
     let Some(field) = fields.get_mut(i) else { return };
     field.value = value;
+    if field.choices.row_count() > 0 {
+        // Keep the source model current even after the widget has changed
+        // its own selection, so another change to Custom is observable.
+        model.set_row_data(i, field.clone());
+    }
     if field.label == CUSTOM_TIME && i > 0 && fields[i - 1].value != "Custom" {
         // Update only the combo box so typing keeps focus and the caret.
         fields[i - 1].value = "Custom".into();
@@ -198,6 +203,24 @@ pub struct Workspace {
     /// When the banner next changes on its own (a schedule starting or ending).
     auto_reply_due: std::cell::Cell<Option<chrono::DateTime<chrono::Utc>>>,
 }
+fn check_draft_action(action: &str, pending: usize, stale: bool) -> Result<()> {
+    if matches!(action, "Edit" | "Edit time" | "Send now" | "Cancel send" | "Cancel & edit")
+        && (pending > 0 || stale)
+    {
+        return Err("Wait for the draft to finish saving.".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn draft_actions_wait_for_current_revision() {
+    for action in ["Edit", "Edit time", "Send now", "Cancel send", "Cancel & edit"] {
+        assert!(check_draft_action(action, 1, false).is_err());
+        assert!(check_draft_action(action, 0, true).is_err());
+        assert!(check_draft_action(action, 0, false).is_ok());
+    }
+}
+
 impl Workspace {
     pub fn new(reader: crate::reader::Reader, accounts: Vec<Account>) -> Result<Self> {
         let mut s = Self {
@@ -814,7 +837,9 @@ impl Workspace {
                             self.written_drafts.remove(&row.id);
                         }
                         info = format!("To {}", val(&v, "/to"));
-                        if v["sendAt"].is_number() {
+                        if crate::timed::checking(&v) {
+                            info.push_str(" - Checking delivery...");
+                        } else if v["sendAt"].is_number() {
                             info.push_str(&format!(" · Scheduled {}", crate::timed::display(&v["sendAt"])));
                         }
                         body = val(&v, "/body");
@@ -961,6 +986,7 @@ impl Workspace {
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
         let v = self.selected.clone();
         let id = self.selected_id.clone();
+        check_draft_action(action, self.writes_pending, self.stale_draft(&id, &v))?;
         match action {
             "Mail" | "Rules" | "Tasks" | "People" | "Calendar" | "Accounts" | "Settings" => {
                 if action == "Mail" {
@@ -1148,11 +1174,6 @@ impl Workspace {
             "Compose" | "Reply" | "Reply all" | "Forward" | "Edit"
                 if action != "Edit" || self.section == "Drafts" =>
             {
-                // A cancelled save may still be writing this draft: editing the
-                // copy shown now could undo it.
-                if action == "Edit" && (self.writes_pending > 0 || self.stale_draft(&id, &v)) {
-                    return Err("Wait for the draft to finish saving.".into());
-                }
                 if action == "Edit" && (v["delivery"].is_string() || v["sendAt"].is_number()) {
                     return Err("This draft is locked by its delivery status.".into());
                 }
@@ -1520,7 +1541,8 @@ impl Workspace {
                     d["id"] = json!(self.editing);
                 }
                 return Ok(Some(
-                    json!({"op":if matches!(action,"Send"|"Schedule"){"send"}else{"draft"},"body":d}),
+                    json!({"op":if matches!(action,"Send"|"Schedule"){"send"}else{"draft"},
+                        "edited":self.draft_base["deliveryNote"].is_string(),"body":d}),
                 ));
             }
             "Remove account" => {
@@ -2867,6 +2889,10 @@ fn typing_custom_time_selects_custom_in_snooze_and_compose() {
         assert_eq!(fields[offset].value, "Custom");
         assert_eq!(shown.row_data(offset).unwrap().value, "Custom");
         assert_eq!(fields[offset + 1].value, "2027-05-01 11:15");
+        change_field(&mut fields, offset, "Monday 08:00".into(), shown.clone());
+        assert_eq!(shown.row_data(offset).unwrap().value, "Monday 08:00");
+        change_field(&mut fields, offset + 1, "2027-05-01 11:16".into(), shown.clone());
+        assert_eq!(shown.row_data(offset).unwrap().value, "Custom");
     }
 }
 

@@ -129,6 +129,18 @@ impl Retries {
     }
 }
 
+pub(crate) fn checking(draft: &Value) -> bool {
+    draft["recovering"] == true || draft["cancelling"] == true
+}
+
+pub(crate) fn schedule_label(draft: &Value) -> String {
+    if checking(draft) {
+        "Checking delivery...".into()
+    } else {
+        display(&draft["sendAt"])
+    }
+}
+
 pub(crate) fn clear_schedule(draft: &mut Value) {
     if let Some(fields) = draft.as_object_mut() {
         for key in [

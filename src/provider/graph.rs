@@ -502,7 +502,10 @@ impl Graph {
                 ("sentitems", "sent"),
                 ("deleteditems", "deleted"),
             ] {
-                let f = self.req("GET", &format!("/me/mailFolders/{folder}"), &[("$select", "id")], None)?;
+                let f = match self.req("GET", &format!("/me/mailFolders/{folder}"), &[("$select", "id")], None) {
+                    Err(e) if status_of(e.as_ref()) == Some(404) => continue,
+                    other => other?,
+                };
                 if val(&f, "/id") == parent && (state != "sent" || msg["isDraft"] == false) {
                     return Ok(state);
                 }
@@ -544,7 +547,7 @@ impl Graph {
             None,
         );
         match self.schedule_state(id)? {
-            "deleted" if deleted.is_ok() => Ok("cancelled"),
+            "deleted" | "missing" if deleted.is_ok() => Ok("cancelled"),
             "deleted" => self.sent_or_missing(id),
             state @ ("sent" | "missing") => Ok(state),
             _ => Err(UNKNOWN.into()),

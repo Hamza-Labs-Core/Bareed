@@ -1899,11 +1899,11 @@ impl Store {
                 break;
             }
             let v = self.unpack(&hit?.1)?;
-            if kind == "drafts" && v["sendAt"].is_number() != scheduled {
+            if kind == "drafts" && (v["sendAt"].is_number() || crate::timed::checking(&v)) != scheduled {
                 continue;
             }
             let (title, subtitle) = match kind {
-                "drafts" if scheduled => (val(&v, "/subject"), crate::timed::display(&v["sendAt"])),
+                "drafts" if scheduled => (val(&v, "/subject"), crate::timed::schedule_label(&v)),
                 "Rules" => (
                     val(&v, "/name"),
                     format!(
@@ -2619,6 +2619,9 @@ impl Store {
         self.commit(tx)
     }
     pub fn checkpoint_send(&self, account: &str, id: &str, remote: &str) -> Result<()> {
+        self.retrying(|| self.checkpoint_send_once(account, id, remote))
+    }
+    fn checkpoint_send_once(&self, account: &str, id: &str, remote: &str) -> Result<()> {
         let tx = self.tx();
         let k = Self::record_key(account, "drafts", id);
         let mut d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(STALE_DRAFT)?)?;
@@ -2626,11 +2629,6 @@ impl Store {
             return Err(STALE_DRAFT.into());
         }
         d["serverSchedule"] = json!(remote);
-        // A replacement sent immediately has no deferred time. Keep its
-        // submission time for recovery if the process stops after preparation.
-        if !d["sendAt"].is_number() {
-            d["sendAt"] = json!(chrono::Utc::now().timestamp());
-        }
         tx.put(k, self.pack(&d))?;
         self.commit(tx)
     }
@@ -2639,10 +2637,8 @@ impl Store {
             let d = self.unpack(&bytes)?;
             if d["revision"] == item["revision"]
                 && d["delivery"].is_null()
-                && d["sendAt"].is_i64()
-                && (d["recovering"] == true
-                    || d["cancelling"] == true
-                    || d.get("retryAt").unwrap_or(&d["sendAt"]) == &item["at"])
+                && (crate::timed::checking(&d)
+                    || (d["sendAt"].is_i64() && d.get("retryAt").unwrap_or(&d["sendAt"]) == &item["at"]))
             {
                 return Ok(Some(d));
             }
@@ -2652,6 +2648,9 @@ impl Store {
     }
     /// Discard only the exact timer we observed, preserving concurrent edits.
     pub fn discard_timer(&self, account: &str, kind: &str, item: &Value) -> Result<()> {
+        self.retrying(|| self.discard_timer_once(account, kind, item))
+    }
+    fn discard_timer_once(&self, account: &str, kind: &str, item: &Value) -> Result<()> {
         let tx = self.tx();
         let k = Self::record_key(account, kind, &val(item, "/id"));
         if let Some(bytes) = tx.get_for_update(&k, true)? {
@@ -2663,8 +2662,9 @@ impl Store {
     }
     fn index_send(&self, tx: &Tx, account: &str, id: &str, draft: &Value, claimed: bool) -> Result<()> {
         let k = Self::record_key(account, "outbox", id);
-        if !claimed && draft["sendAt"].is_number() {
-            let at = if draft["cancelling"] == true || draft["recovering"] == true {
+        let checking = crate::timed::checking(draft);
+        if !claimed && (draft["sendAt"].is_number() || checking) {
+            let at = if checking {
                 json!(0)
             } else {
                 draft.get("retryAt").unwrap_or(&draft["sendAt"]).clone()
@@ -2689,6 +2689,9 @@ impl Store {
         Ok(due)
     }
     pub fn expire_schedule(&self, account: &str, id: &str, revision: &Value) -> Result<()> {
+        self.retrying(|| self.expire_schedule_once(account, id, revision))
+    }
+    fn expire_schedule_once(&self, account: &str, id: &str, revision: &Value) -> Result<()> {
         let tx = self.tx();
         let k = Self::record_key(account, "drafts", id);
         let d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(STALE_DRAFT)?)?;
@@ -2718,10 +2721,6 @@ impl Store {
             draft.as_object_mut().unwrap().remove("delivery");
             if recover {
                 draft["recovering"] = json!(true);
-                if !draft["sendAt"].is_number() {
-                    // Older checkpoints did not record the submission time.
-                    draft["sendAt"] = json!(chrono::Utc::now().timestamp());
-                }
             } else {
                 let attempt = draft["attempt"].as_u64().unwrap_or(0).min(6);
                 draft["attempt"] = json!(attempt + 1);
@@ -2805,6 +2804,30 @@ mod conversation_write_tests {
         json!({"folder":"Inbox","subject":"Trip","isRead":false,"categories":[],"from":{"emailAddress":{"address":"a@x.test"}},
             "body":{"content":"Hi"},"receivedDateTime":format!("2026-12-10T{hour:02}:00:00Z"),
             "internetMessageId":own,"inReplyTo":parent,"references":parent})
+    }
+
+    #[test]
+    fn timer_writes_retry_when_their_records_are_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let claimed = store.store_item("acct", "drafts", json!({}), true).unwrap();
+        let pending = store.store_item("acct", "drafts", json!({"serverSchedule":"old","sendAt":100}), false).unwrap();
+        let item = store.due("acct", "outbox", 100).unwrap().pop().unwrap();
+        let to_expire = store.store_item("acct", "drafts", json!({"serverSchedule":"sent","sendAt":200}), false).unwrap();
+        let tx = store.tx();
+        for (kind, d) in [("drafts", &claimed), ("outbox", &pending), ("drafts", &to_expire)] {
+            tx.get_for_update(Store::record_key("acct", kind, &val(d, "/id")), true).unwrap();
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| store.checkpoint_send("acct", &val(&claimed, "/id"), "new").unwrap());
+            scope.spawn(|| store.discard_timer("acct", "outbox", &item).unwrap());
+            scope.spawn(|| store.expire_schedule("acct", &val(&to_expire, "/id"), &to_expire["revision"]).unwrap());
+            std::thread::sleep(Duration::from_millis(2600));
+            drop(tx);
+        });
+        assert!(store.due("acct", "outbox", i64::MAX).unwrap().is_empty());
+        assert_eq!(store.record("acct", "drafts", &val(&claimed, "/id")).unwrap()["serverSchedule"], "new");
+        assert!(store.record("acct", "drafts", &val(&to_expire, "/id")).is_err());
     }
 
     #[test]

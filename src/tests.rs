@@ -3174,3 +3174,36 @@ fn conversation_snooze_covers_the_list_row_and_waking_keeps_member_order() {
     );
     assert!(s.due("sample", "wake", i64::MAX).unwrap().is_empty());
 }
+
+#[test]
+fn due_work_is_coalesced_until_completion_and_retried_after_full_queue() {
+    let (local, _rx) = mpsc::sync_channel(1);
+    let (provider, rx) = mpsc::sync_channel(2);
+    let queues = WorkQueues { local, provider };
+    let submit = |account: &str, op: &str| queues.submit(Work {
+        account: account.into(), view: u64::MAX, form: u64::MAX,
+        request: json!({"op":op}), _files: vec![],
+    }, true);
+    for _ in 0..32 {
+        assert!(submit("a", "due"));
+    }
+    assert!(submit("a", "send"));
+    assert!(!submit("b", "due"));
+    assert_eq!(rx.try_recv().unwrap().request["op"], "due");
+    assert!(submit("b", "due"));
+    assert_eq!(rx.try_recv().unwrap().request["op"], "send");
+    assert!(submit("a", "due"));
+    assert_eq!(rx.try_recv().unwrap().account, "b");
+    assert!(rx.try_recv().is_err());
+    due_finished("a");
+    assert!(submit("a", "due"));
+    assert_eq!(rx.try_recv().unwrap().account, "a");
+    due_finished("a");
+    due_finished("b");
+}
+
+#[test]
+fn sent_copy_notices_report_submission_and_preserve_cancellation_warnings() {
+    assert_eq!(submission_status(&json!({"notice":"Copy failed"})), "Message submitted. Copy failed");
+    assert_eq!(submission_status(&json!({"cancelled":true,"notice":"Check Sent"})), "Returned to Drafts. Check Sent");
+}

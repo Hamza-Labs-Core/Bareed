@@ -131,6 +131,7 @@ pub struct ImapState {
     pub gone: bool,
     pub appended: Vec<u8>,
     pub logged_out: bool,
+    pub scan_failure: &'static str,
     /// The server acknowledges STORE but forgets the flag.
     pub forget_flags: bool,
 }
@@ -179,6 +180,22 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     c.say(r#"* LIST (\HasNoChildren) "/" "INBOX""#);
                     c.say(r#"* LIST (\HasNoChildren \Archive) "/" "Archive""#);
                     c.say(r#"* LIST (\Noselect) "/" "Labels""#);
+                }
+                ("SELECT", _) if !s.scan_failure.is_empty() => {
+                    c.say(&format!("{tag} NO Cannot select"));
+                    continue;
+                }
+                ("EXAMINE", _) if rest.contains("Snoozed") && s.scan_failure == "examine" => {
+                    c.say(&format!("{tag} NO Not accessible"));
+                    continue;
+                }
+                ("EXAMINE", _) if s.scan_failure == "disconnect" => {
+                    c.drop_connection();
+                    return;
+                }
+                ("UID", "SEARCH") if selected == "Folders/Snoozed" && s.scan_failure == "search" => {
+                    c.say(&format!("{tag} BAD Search not supported"));
+                    continue;
                 }
                 ("SELECT" | "EXAMINE", _) => {
                     selected = rest.trim_matches('"').to_owned();

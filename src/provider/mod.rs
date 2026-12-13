@@ -235,7 +235,7 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             imap::check(&mut config)?;
             if op == "send" {
                 let bytes = smtp::send(&config, &data["body"])?;
-                if data["due"] == true {
+                if data["due"] == true || data["replacement"] == true {
                     if let Err(e) = imap::append_sent(&config, &bytes) {
                         return io.emit(
                             &json!({"ok":true,"notice":format!("Message sent, but saving a Sent copy failed. {e}")}),

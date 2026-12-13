@@ -1234,7 +1234,6 @@ fn restart_checks_graph_claim_and_cancellation_before_expiry() {
     let sent = s.store_item("ms", "drafts", json!({"sendAt":100}), true).unwrap();
     s.checkpoint_send("ms", &val(&sent, "/id"), "sentitems").unwrap();
     let immediate = s.store_item("ms", "drafts", json!({"subject":"Send now"}), true).unwrap();
-    let started = chrono::Utc::now().timestamp();
     s.checkpoint_send("ms", &val(&immediate, "/id"), "outbox").unwrap();
     let pending = s.store_item("ms", "drafts", json!({"sendAt":300}), true).unwrap();
     s.checkpoint_send("ms", &val(&pending, "/id"), "outbox").unwrap();
@@ -1247,8 +1246,11 @@ fn restart_checks_graph_claim_and_cancellation_before_expiry() {
     assert!(s.record("ms", "drafts", &val(&sent, "/id")).is_err());
     let d = s.record("ms", "drafts", &val(&pending, "/id")).unwrap();
     let immediate = s.record("ms", "drafts", &val(&immediate, "/id")).unwrap();
-    assert!(immediate["sendAt"].as_i64().unwrap() >= started);
-    assert!(immediate["recovering"].is_null());
+    assert!(immediate["sendAt"].is_null());
+    assert_eq!(immediate["recovering"], true);
+    assert!(s.items("ms", "scheduled", "", 0, &|| false).unwrap().iter()
+        .any(|row| row.title == "Send now" && row.subtitle == "Checking delivery..."));
+    assert!(s.due("ms", "outbox", 200).unwrap().iter().any(|item| item["id"] == immediate["id"]));
     assert_eq!(d["sendAt"], 300);
     assert!(d["delivery"].is_null() && d["recovering"].is_null());
     assert!(log.lock().unwrap().iter().all(|r| r.method == "GET"));
@@ -1353,4 +1355,118 @@ fn graph_changes_within_one_minute_leave_the_schedule_untouched() {
     }
     assert_eq!(s.record("ms", "drafts", &val(&d, "/id")).unwrap(), d);
     assert!(log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn graph_soft_delete_allows_each_schedule_change() {
+    for mut req in [json!({"cancel":true}), json!({"cancel":true,"edit":true}), json!({"at":1800000300}), json!({})] {
+        let deleted = Mutex::new(false);
+        let (url, log) = http(move |r| {
+            let missing = (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string());
+            match (r.method.as_str(), r.path.split('?').next().unwrap()) {
+                ("GET", "/v1.0/me/messages/m") if !*deleted.lock().unwrap() =>
+                    (200, json!({"parentFolderId":"outbox"}).to_string()),
+                ("GET", "/v1.0/me/mailFolders/outbox") => (200, json!({"id":"outbox"}).to_string()),
+                ("DELETE", "/v1.0/me/mailFolders/outbox/messages/m") => {
+                    *deleted.lock().unwrap() = true;
+                    (204, String::new())
+                }
+                ("POST", "/v1.0/me/messages") => (201, json!({"id":"replacement"}).to_string()),
+                ("POST", "/v1.0/me/messages/replacement/send") => (202, String::new()),
+                _ => missing,
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::store::Store::open(tmp.path()).unwrap();
+        let mut config = outlook(&url, &url);
+        config["id"] = json!("ms");
+        s.save_config("ms", &config).unwrap();
+        let draft = s.store_item("ms", "drafts",
+            json!({"serverSchedule":"m","sendAt":1800000200,"body":"text","to":"a@example.test"}), false).unwrap();
+        req["op"] = json!("schedule-change");
+        req["id"] = draft["id"].clone();
+        req["revision"] = draft["revision"].clone();
+        let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+        let result = crate::jobs::run_at(&s, "ms", req.clone(), now).unwrap();
+        assert!(result["notice"].is_null() && result["error"].is_null(), "{result}");
+        if req["cancel"] == true {
+            assert_eq!(result["cancelled"], true);
+            assert_eq!(result["edit"], req["edit"]);
+        } else if req["at"].is_number() {
+            assert_eq!(result["scheduled"], true);
+        } else {
+            assert_eq!(result["ok"], true);
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(log.iter().filter(|r| r.method == "DELETE").count(), 1);
+        assert!(log.iter().any(|r| r.path.contains("/sentitems/messages/m")));
+    }
+}
+
+#[test]
+fn graph_schedule_checks_sent_even_without_an_outbox_folder() {
+    let (url, _) = http(|r| match r.path.split('?').next().unwrap() {
+        "/v1.0/me/messages/m" => (200, json!({"parentFolderId":"sent","isDraft":false}).to_string()),
+        "/v1.0/me/mailFolders/sentitems" => (200, json!({"id":"sent"}).to_string()),
+        _ => (404, json!({"error":{"code":"ErrorFolderNotFound"}}).to_string()),
+    });
+    let (events, result) = run_with(json!({"op":"schedule-state","remote":"m","config":outlook(&url,&url)}), &[]);
+    result.unwrap();
+    assert_eq!(events[0]["state"], "sent");
+}
+
+#[test]
+fn imap_timed_move_skips_refused_scan_folders_but_keeps_transport_errors() {
+    for failure in ["examine", "search", "disconnect"] {
+        let cert = cert();
+        let state = Arc::new(Mutex::new(ImapState {
+            scan_failure: failure, snoozed_folder: true, ..Default::default()
+        }));
+        let port = imap(cert.server.clone(), state);
+        let config = proton(&cert, port, 1);
+        let mut c = imap::open(&config).unwrap();
+        let action = |source| json!({"type":"move","source":source,"value":"Archive","messageId":"<a@example.test>"});
+        assert!(imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &action("INBOX")).is_err());
+        let result = imap::apply(&config, &mut c, &imap::remote_key("Vanished", 42, 7), &action("Vanished"));
+        if failure == "disconnect" {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap()["remote"], imap::remote_key("INBOX", 42, 7));
+        }
+    }
+}
+
+#[test]
+fn imap_send_now_appends_and_uncertain_normal_send_requires_edit() {
+    let cert = cert();
+    let incoming = Arc::new(Mutex::new(ImapState::default()));
+    let outgoing = Arc::new(Mutex::new(SmtpState::default()));
+    let mut config = proton(&cert, imap(cert.server.clone(), incoming.clone()), smtp(cert.server.clone(), outgoing.clone()));
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
+    config["id"] = json!("local");
+    config["folders"] = json!([{"id":"Sent Mail","role":"sent"}]);
+    let tmp = tempfile::tempdir().unwrap();
+    let s = crate::store::Store::open(tmp.path()).unwrap();
+    s.save_config("local", &config).unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    let run = |req| crate::jobs::run_at(&s, "local", req, now);
+    let d = run(json!({"op":"send","body":{"sendAt":1800000100,"to":"a@example.test","body":"Send now"}})).unwrap();
+    let result = run(json!({"op":"schedule-change","id":d["id"],"revision":d["revision"]})).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(incoming.lock().unwrap().logged_out);
+    assert!(!incoming.lock().unwrap().appended.is_empty());
+    outgoing.lock().unwrap().drop_after_data = true;
+    let result = run(json!({"op":"send","body":{"to":"a@example.test","body":"Check"}})).unwrap();
+    assert_eq!(result["uncertain"], true);
+    let mut saved = s.record("local", "drafts", &val(&result, "/draftId")).unwrap();
+    assert!(saved["deliveryNote"].is_string());
+    outgoing.lock().unwrap().drop_after_data = false;
+    outgoing.lock().unwrap().message.clear();
+    assert!(run(json!({"op":"send","body":saved})).is_err());
+    saved.as_object_mut().unwrap().remove("deliveryNote");
+    assert!(run(json!({"op":"send","body":saved})).is_err());
+    assert!(outgoing.lock().unwrap().message.is_empty());
+    saved["body"] = json!("Reviewed");
+    assert_eq!(run(json!({"op":"send","body":saved,"edited":true})).unwrap()["ok"], true);
 }

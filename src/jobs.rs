@@ -345,7 +345,9 @@ pub(crate) fn reconcile_schedule(s: &Store, account: &str, mut d: Value) -> Resu
             s.expire_schedule(account, &id, &d["revision"])?;
             return Ok(None);
         }
-        Some("pending") if d["cancelling"] != true && d["recovering"] != true => return Ok(None),
+        // An interrupted Send now has no deferred time. Keep checking the
+        // Outbox until it leaves, without ever submitting the draft again.
+        Some("pending") if !d["sendAt"].is_number() || !crate::timed::checking(&d) => return Ok(None),
         Some("pending") => (),
         _ => {
             for field in ["sendAt", "serverSchedule"] {
@@ -1129,10 +1131,18 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             // A save of an existing draft names the revision its form started
             // from (none for drafts stored before revisions: 0). The store
             // checks it again inside the write.
+            let needs_edit = op == "send" && req["edited"] != true;
+            const CHECK_SENT: &str = "Check Sent, then explicitly edit the draft before sending again.";
+            if needs_edit && draft["deliveryNote"].is_string() {
+                return Err(CHECK_SENT.into());
+            }
             if draft["id"].is_string() {
                 let expected = draft["revision"].as_u64().unwrap_or(0);
                 draft["revision"] = json!(expected);
                 if let Some(saved) = draft["id"].as_str().and_then(|id| s.record(account, "drafts", id).ok()) {
+                    if needs_edit && saved["deliveryNote"].is_string() {
+                        return Err(CHECK_SENT.into());
+                    }
                     if saved["serverSchedule"].is_string() {
                         return Err("Check delivery in Scheduled before editing or resending.".into());
                     }
@@ -1193,7 +1203,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 match Transport::open(
                     s,
                     &config,
-                    json!({"op":"send","body":draft,"checkpoint":scheduled || req["replacement"] == true,"due":due}),
+                    json!({"op":"send","body":draft,"checkpoint":scheduled || req["replacement"] == true,"due":due,"replacement":req["replacement"] == true}),
                 ) {
                     Ok(mut t) => t
                         .read()
@@ -1233,7 +1243,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             };
             s.finish_send(account, &id, status, settlement)?;
             if status != "ok" {
-                return Ok(json!({"error":result["error"],"draftId":id,"revision":revision,"retry":status=="retry","permanent":status=="permanent"}));
+                return Ok(json!({"error":result["error"],"draftId":id,"revision":revision,"retry":status=="retry","permanent":status=="permanent","uncertain":status=="uncertain"}));
             }
             return Ok(json!({"ok":true,"id":id,"revision":revision,"notice":result["notice"]}));
         }

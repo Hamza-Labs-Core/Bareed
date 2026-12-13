@@ -154,6 +154,22 @@ impl WorkQueues {
             Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => network_account,
             _ => false,
         };
+        if work.request["op"] == "due" {
+            // Submissions and completion callbacks both run on the UI thread.
+            // A full channel leaves the request in the timer's local queue.
+            return DUE_IN_FLIGHT.with(|pending| {
+                let mut pending = pending.borrow_mut();
+                if pending.contains(&work.account) {
+                    return true;
+                }
+                let account = work.account.clone();
+                if self.provider.try_send(work).is_err() {
+                    return false;
+                }
+                pending.insert(account);
+                true
+            });
+        }
         (if network { &self.provider } else { &self.local })
             .try_send(work)
             .is_ok()
@@ -220,6 +236,9 @@ fn workers(
             let result = result.map_err(|e| e.to_string());
             let (account, view, form) = (work.account, work.view, work.form);
             let _ = weak.upgrade_in_event_loop(move |ui| {
+                if op == "due" {
+                    due_finished(&account);
+                }
                 with_state(|w| {
                     if op == "check-invitation" {
                         // Quiet either way; a failed check is tried again next time
@@ -290,14 +309,6 @@ fn workers(
                     {
                         return;
                     }
-                    if op == "due" {
-                        if let Err(message) = result {
-                            if ui.get_form().is_empty() {
-                                ui.set_status(message.into());
-                            }
-                        }
-                        return;
-                    }
                     ui.set_busy(false);
                     if op == "schedule-change" {
                         if result.as_ref().map_or(true, |v| v["error"].is_string()) {
@@ -332,7 +343,10 @@ fn workers(
                     match result {
                         Err(e) => ui.set_status(e.into()),
                         Ok(v) if v["error"].is_string() => {
-                            if let Some(id) = v["draftId"]
+                            if op == "send" && v["uncertain"] == true {
+                                w.close_form(&ui);
+                                let _ = w.refresh(&ui);
+                            } else if let Some(id) = v["draftId"]
                                 .as_str()
                                 .filter(|_| op == "send" && !ui.get_form().is_empty())
                             {
@@ -359,9 +373,7 @@ fn workers(
                                     }
                                 }
                                 "schedule-change" if v["sent"] == true => "Message already sent. Check Sent.".into(),
-                                "schedule-change" if v["notice"].is_string() => format!("Returned to Drafts. {}", store::val(&v, "/notice")),
-                                "schedule-change" if v["cancelled"] == true => "Returned to Drafts.".into(),
-                                "send" | "schedule-change" => "Message submitted.".into(),
+                                "send" | "schedule-change" => submission_status(&v),
                                 "draft" => "Draft saved.".into(),
                                 "sync" | "refresh-organizer" => "Sync complete.".into(),
                                 "account" => "Account connected.".into(),
@@ -1109,7 +1121,20 @@ pub(crate) fn background(account: &str, request: Value) -> bool {
         })
     })
 }
+fn submission_status(v: &Value) -> String {
+    let status = if v["cancelled"] == true { "Returned to Drafts." } else { "Message submitted." };
+    match v["notice"].as_str() {
+        Some(note) => format!("{status} {note}"),
+        None => status.into(),
+    }
+}
+
+fn due_finished(account: &str) {
+    DUE_IN_FLIGHT.with(|pending| pending.borrow_mut().remove(account));
+}
+
 thread_local! {
+    static DUE_IN_FLIGHT: RefCell<std::collections::HashSet<String>> = RefCell::new(Default::default());
     static QUEUES: RefCell<Option<WorkQueues>> = const { RefCell::new(None) };
     /// Calendars whose background refresh failure was already reported, by mailbox.
     static WARNED: RefCell<std::collections::HashMap<String, std::collections::HashSet<String>>> = RefCell::new(Default::default());
