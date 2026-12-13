@@ -73,6 +73,14 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     *upper.last_mut()? += 1;
     Some(upper)
 }
+/// The encoded (date, id) tail of a list or search index key, which orders
+/// every folder's run of keys alike; empty for a malformed key.
+fn tail(k: &[u8]) -> Vec<u8> {
+    match split_key(k).as_slice() {
+        [.., sort, id] => k[k.len() - (8 + sort.len() + id.len())..].to_vec(),
+        _ => vec![],
+    }
+}
 /// A message's To recipients, names and addresses, for search's `to:`.
 fn recipients(msg: &Value) -> String {
     msg["toRecipients"]
@@ -173,6 +181,32 @@ pub struct Entry {
     pub members: Vec<String>,
     /// The message's folder, in a search of all folders; empty otherwise.
     pub folder: String,
+    /// Where the next page starts when this row ends one (ungrouped lists
+    /// and searches); None otherwise.
+    pub cursor: Option<Cursor>,
+}
+/// A row's place in a date-ordered mail index: its key's encoded (date, id)
+/// tail. A next page starts after it, so mail arriving or leaving while
+/// paging neither repeats nor skips a row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cursor(Vec<u8>);
+/// Where a page of mail starts.
+#[derive(Clone, Copy, Debug)]
+pub enum Start<'a> {
+    /// Skip this many pages (lists without cursors, and tests).
+    Page(usize),
+    /// Strictly after this row.
+    After(&'a Cursor),
+}
+impl From<usize> for Start<'_> {
+    fn from(page: usize) -> Self {
+        Start::Page(page)
+    }
+}
+impl<'a> From<&'a Cursor> for Start<'a> {
+    fn from(cursor: &'a Cursor) -> Self {
+        Start::After(cursor)
+    }
 }
 #[derive(Clone, Debug, Default)]
 pub struct Account {
@@ -1536,6 +1570,7 @@ impl Store {
                     child: true,
                     members: vec![],
                     folder: String::new(),
+                    cursor: None,
                 };
                 match &mut row {
                     None => row = Some(Entry { child: false, ..entry.clone() }),
@@ -1668,12 +1703,30 @@ impl Store {
         tx.put(Self::record_key(account, "Mail", id), self.pack(msg))?;
         Ok(())
     }
+    /// A page of a folder's mail by page number (tests; the reader pages
+    /// with cursors through `mail_from`).
+    #[cfg(test)]
     pub fn mail(
         &self,
         account: &str,
         folder: &str,
         query: &str,
         page: usize,
+        flagged: bool,
+        label: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Entry>> {
+        self.mail_from(account, folder, query, Start::Page(page), flagged, label, cancelled)
+    }
+    /// A page of a folder's mail, from a page number or, steadier while
+    /// mail arrives, after the last row of the page before (`Start::After`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mail_from(
+        &self,
+        account: &str,
+        folder: &str,
+        query: &str,
+        start: Start,
         flagged: bool,
         label: bool,
         cancelled: &dyn Fn() -> bool,
@@ -1686,7 +1739,7 @@ impl Store {
             } else {
                 Scope::Folder(folder.into())
             };
-            return self.search_mail(account, &scope, &crate::search::parse(query)?, page, cancelled);
+            return self.search_mail(account, &scope, &crate::search::parse(query)?, start, cancelled);
         }
         let prefix = key(&[
             if label { "label" } else { "list" },
@@ -1695,17 +1748,30 @@ impl Store {
         ]);
         let mut out = vec![];
         let snapshot = self.db.snapshot();
+        let (begin, skip, after) = match start {
+            Start::Page(page) => (prefix.clone(), page * PAGE, None),
+            Start::After(cursor) => ([prefix.clone(), cursor.0.clone()].concat(), 0, Some(cursor)),
+        };
         let mut bounds = ReadOptions::default();
-        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
-        for hit in snapshot.iterator_opt(IteratorMode::Start, bounds).skip(page * PAGE) {
+        bounds.set_iterate_lower_bound(begin.clone());
+        if let Some(end) = prefix_end(&prefix) {
+            bounds.set_iterate_upper_bound(end);
+        }
+        for hit in snapshot.iterator_opt(IteratorMode::From(&begin, Direction::Forward), bounds).skip(skip) {
             if cancelled() {
                 break;
             }
-            let ptr = hit?.1;
+            let (k, ptr) = hit?;
+            let tail = tail(&k);
+            if after.is_some_and(|c| tail.as_slice() <= c.0.as_slice()) {
+                continue;
+            }
             let Some(bytes) = snapshot.get(ptr)? else {
                 continue;
             };
-            out.push(Self::entry(&self.unpack(&bytes)?));
+            let mut entry = Self::entry(&self.unpack(&bytes)?);
+            entry.cursor = Some(Cursor(tail));
+            out.push(entry);
             if out.len() > PAGE {
                 break;
             }
@@ -1727,11 +1793,14 @@ impl Store {
     }
     /// The account's mail folders that hold messages, found by skipping
     /// from one folder's list entries to the next: a seek per folder.
-    fn mail_folders(&self, account: &str) -> Result<Vec<String>> {
+    fn mail_folders(&self, account: &str, cancelled: &dyn Fn() -> bool) -> Result<Vec<String>> {
         let base = key(&["list", account]);
         let Some(end) = prefix_end(&base) else { return Ok(vec![]) };
         let (mut out, mut at) = (vec![], base.clone());
         loop {
+            if cancelled() {
+                return Ok(out);
+            }
             let mut opts = ReadOptions::default();
             opts.set_iterate_lower_bound(base.clone());
             opts.set_iterate_upper_bound(end.clone());
@@ -1752,11 +1821,14 @@ impl Store {
     /// The index entries to read for a search of one folder: with words to
     /// look for, the posting list of their rarest trigram (probing a few
     /// entries per trigram); otherwise the folder's whole list. Every hit
-    /// is still checked against its summary.
-    fn candidates(&self, account: &str, folder: &str, tokens: &BTreeSet<String>) -> Vec<u8> {
+    /// is still checked against its summary. None once `cancelled`.
+    fn candidates(&self, account: &str, folder: &str, tokens: &BTreeSet<String>, cancelled: &dyn Fn() -> bool) -> Option<Vec<u8>> {
         let mut best = key(&["list", account, folder]);
         let mut smallest = usize::MAX;
         for token in tokens.iter().take(128) {
+            if cancelled() {
+                return None;
+            }
             let prefix = key(&["search", account, folder, token]);
             let n = self.rows(prefix.clone()).take(smallest.min(16)).count();
             if n < smallest {
@@ -1767,85 +1839,103 @@ impl Store {
                 break;
             }
         }
-        best
+        Some(best)
     }
     /// Mail matching a parsed search, newest first, a page of `PAGE` (and one
-    /// more, to tell there is a next page) at a time. All folders are read
-    /// side by side, merged by date. `before:` and `after:` bound each
-    /// folder's run of index keys, which are sorted by date, so a date range
-    /// reads only the messages in it. Runs on the reader thread; stops early
-    /// once `cancelled`.
-    pub fn search_mail(
+    /// more, to tell there is a next page) at a time, from a page number or
+    /// after a row's cursor. All folders are read side by side, merged by
+    /// date through a heap of each run's next key. `before:` and `after:`
+    /// bound each folder's run of index keys, which are sorted by date, so a
+    /// date range reads only the messages in it. Runs on the reader thread;
+    /// stops early once `cancelled`, also while finding where to read.
+    pub fn search_mail<'c>(
         &self,
         account: &str,
         scope: &Scope,
         filter: &crate::search::Filter,
-        page: usize,
+        start: impl Into<Start<'c>>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<Entry>> {
-        use chrono::TimeZone;
+        use std::{cmp::Reverse, collections::BinaryHeap};
+        let start = start.into();
         let mut tokens = BTreeSet::new();
         for term in filter.indexed_terms() {
             tokens.extend(self.tokens(term));
         }
-        let prefixes: Vec<Vec<u8>> = match scope {
-            Scope::Label(label) => vec![key(&["label", account, label])],
-            Scope::Folder(f) if f == "@star" => vec![key(&["list", account, "@star"])],
-            Scope::All if filter.flagged => vec![key(&["list", account, "@star"])],
-            Scope::Folder(f) => vec![self.candidates(account, f, &tokens)],
-            Scope::All => self.mail_folders(account)?.iter().map(|f| self.candidates(account, f, &tokens)).collect(),
-        };
-        // Local midnight of a day, as the index's microseconds.
-        let midnight = |d: chrono::NaiveDate| {
-            let start = d.and_hms_opt(0, 0, 0).unwrap_or_default();
-            chrono::Local.from_local_datetime(&start).earliest().map_or_else(|| start.and_utc().timestamp_micros(), |t| t.timestamp_micros())
-        };
-        let (from, until) = (filter.after.map(midnight), filter.before.map(midnight));
-        let snapshot = self.db.snapshot();
-        struct Run<'a> {
-            rows: rocksdb::DBIteratorWithThreadMode<'a, TransactionDB>,
-            head: Option<(Box<[u8]>, Box<[u8]>)>,
+        let mut prefixes: Vec<Vec<u8>> = vec![];
+        match scope {
+            Scope::Label(label) => prefixes.push(key(&["label", account, label])),
+            Scope::Folder(f) if f == "@star" => prefixes.push(key(&["list", account, "@star"])),
+            Scope::All if filter.flagged => prefixes.push(key(&["list", account, "@star"])),
+            Scope::Folder(f) => prefixes.extend(self.candidates(account, f, &tokens, cancelled)),
+            Scope::All => {
+                for f in self.mail_folders(account, cancelled)? {
+                    match self.candidates(account, &f, &tokens, cancelled) {
+                        Some(p) => prefixes.push(p),
+                        None => return Ok(vec![]),
+                    }
+                }
+            }
         }
+        if cancelled() {
+            return Ok(vec![]);
+        }
+        // The first instant of each day in this computer's time zone.
+        let zone = crate::zones::local();
+        let day = |d: chrono::NaiveDate| crate::zones::day_start(&zone, d);
+        let (from, until) = (filter.after.and_then(day), filter.before.and_then(day));
+        let (skip, after) = match start {
+            Start::Page(page) => (page * PAGE, None),
+            Start::After(cursor) => (0, Some(cursor.0.as_slice())),
+        };
+        let snapshot = self.db.snapshot();
         let mut runs = vec![];
+        // Each run's next entry, ordered by its (date, id) key tail as the
+        // index orders it: the newest first across every run.
+        let mut heads: BinaryHeap<Reverse<(Vec<u8>, usize)>> = BinaryHeap::new();
         for prefix in prefixes {
+            if cancelled() {
+                return Ok(vec![]);
+            }
             // Newest first: `before:` is where a run starts, `after:` where it ends.
-            let start = match until {
+            let mut begin = match until {
                 Some(b) if b <= 0 => continue,
                 Some(b) => [prefix.clone(), key(&[&sort_key(b - 1)])].concat(),
                 None => prefix.clone(),
             };
+            if let Some(c) = after {
+                let resume = [prefix.clone(), c.to_vec()].concat();
+                begin = begin.max(resume);
+            }
             let end = match from {
                 Some(a) if a > 0 => Some([prefix.clone(), key(&[&format!("{:016x}", !(a as u64) + 1)])].concat()),
                 _ => prefix_end(&prefix),
             };
             let mut opts = ReadOptions::default();
-            opts.set_iterate_lower_bound(start.clone());
+            opts.set_iterate_lower_bound(begin.clone());
             if let Some(end) = end {
                 opts.set_iterate_upper_bound(end);
             }
-            let mut rows = snapshot.iterator_opt(IteratorMode::From(&start, Direction::Forward), opts);
-            let head = rows.next().transpose()?;
-            runs.push(Run { rows, head });
-        }
-        // The (date, id) part of an index key, which orders every run alike.
-        fn tail(k: &[u8]) -> (&[u8], &[u8]) {
-            let parts = split_key(k);
-            match parts.as_slice() {
-                [.., sort, id] => (sort, id),
-                _ => (&[], &[]),
+            let mut rows = snapshot.iterator_opt(IteratorMode::From(&begin, Direction::Forward), opts);
+            if let Some((k, ptr)) = rows.next().transpose()? {
+                heads.push(Reverse((tail(&k), runs.len())));
+                runs.push((rows, Some((k, ptr))));
             }
         }
-        let (mut out, mut skip) = (vec![], page * PAGE);
+        let (mut out, mut skip) = (vec![], skip);
         while !cancelled() {
-            let Some(next) = (0..runs.len())
-                .filter(|&i| runs[i].head.is_some())
-                .min_by(|&a, &b| tail(&runs[a].head.as_ref().unwrap().0).cmp(&tail(&runs[b].head.as_ref().unwrap().0)))
-            else {
+            let Some(Reverse((sort, i))) = heads.pop() else {
                 break;
             };
-            let run = &mut runs[next];
-            let (k, ptr) = run.head.take().unwrap_or_default();
-            run.head = run.rows.next().transpose()?;
+            let (rows, head) = &mut runs[i];
+            let Some((k, ptr)) = head.take() else { continue };
+            if let Some((nk, nptr)) = rows.next().transpose()? {
+                heads.push(Reverse((tail(&nk), i)));
+                *head = Some((nk, nptr));
+            }
+            if after.is_some_and(|c| sort.as_slice() <= c) {
+                continue;
+            }
             let Some(bytes) = snapshot.get(&ptr)? else {
                 continue;
             };
@@ -1858,12 +1948,23 @@ impl Store {
                 continue;
             }
             let mut entry = Self::entry(&v);
+            entry.cursor = Some(Cursor(sort));
             if *scope == Scope::All {
-                entry.folder = v["folder"].as_str().map(str::to_owned).unwrap_or_else(|| {
-                    let parts = split_key(&k);
-                    let folder = parts.get(2).map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default();
-                    if folder == "@star" { String::new() } else { folder }
-                });
+                entry.folder = match v["folder"].as_str() {
+                    Some(f) => f.to_owned(),
+                    None => {
+                        // Stored before summaries named their folder: the
+                        // key names it, except a flagged message's (@star),
+                        // whose folder is on the message itself.
+                        let parts = split_key(&k);
+                        let folder = parts.get(2).map(|f| String::from_utf8_lossy(f).into_owned()).unwrap_or_default();
+                        if folder == "@star" {
+                            val(&self.record(account, "Mail", &entry.id)?, "/folder")
+                        } else {
+                            folder
+                        }
+                    }
+                };
             }
             out.push(entry);
             if out.len() > PAGE {
@@ -2829,6 +2930,20 @@ mod conversation_write_tests {
     }
 }
 
+#[cfg(test)]
+impl Store {
+    /// Rewrites every summary of `account` as an older Bareed stored it,
+    /// without the message's folder.
+    pub fn forget_summary_folders(&self, account: &str) {
+        let prefix = key(&["brief", account]);
+        let keys: Vec<Box<[u8]>> = self.rows(prefix).map(|r| r.unwrap().0).collect();
+        for k in keys {
+            let mut brief = self.unpack(&self.db.get(&k).unwrap().unwrap()).unwrap();
+            brief.as_object_mut().unwrap().remove("folder");
+            self.db.put(&k, self.pack(&brief)).unwrap();
+        }
+    }
+}
 #[cfg(test)]
 mod search_summary_tests {
     use super::*;

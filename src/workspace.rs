@@ -1,6 +1,6 @@
 use crate::{
     calendar::{self, Month},
-    store::{val, Account, Entry, PAGE},
+    store::{val, Account, Cursor, Entry, PAGE},
     Agenda, Attachment, CalBar, CalDay, CalSource, Desktop, Field, Nav, Result, Row, ThreadItem,
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
@@ -170,6 +170,15 @@ pub struct Workspace {
     auto_reply_versions: std::collections::HashMap<String, u64>,
     /// When the banner next changes on its own (a schedule starting or ending).
     auto_reply_due: std::cell::Cell<Option<chrono::DateTime<chrono::Utc>>>,
+    /// The list and detail reads the view waits on: actions on rows or on
+    /// the item shown wait for them (see `Loading::wait`).
+    loading: Loading,
+    /// Where each page of the list starts (by page number): after the last
+    /// row of the page before, so new mail never repeats or skips a row.
+    cursors: Vec<Option<Cursor>>,
+    /// The item the open "Delete selected item?" dialog deletes, fixed
+    /// when it opened: its kind and id.
+    delete_target: Option<(String, String)>,
 }
 impl Workspace {
     pub fn new(reader: crate::reader::Reader, accounts: Vec<Account>) -> Result<Self> {
@@ -220,6 +229,9 @@ impl Workspace {
             settings_account: String::new(),
             auto_reply_versions: Default::default(),
             auto_reply_due: Default::default(),
+            loading: Loading::default(),
+            cursors: vec![],
+            delete_target: None,
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
@@ -262,6 +274,10 @@ impl Workspace {
         self.view_version += 1;
         self.section = section.into();
         self.page = 0;
+        self.cursors.clear();
+        // A detail asked for in the view left behind never arrives.
+        self.loading.detail = None;
+        self.loading.detail_dropped = false;
         self.entries.clear();
         self.selected = Value::Null;
         self.selected_id.clear();
@@ -327,6 +343,7 @@ impl Workspace {
     }
     pub fn search(&mut self, ui: &Desktop) -> Result<()> {
         self.page = 0;
+        self.cursors.clear();
         self.refresh(ui)
     }
     pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
@@ -384,16 +401,25 @@ impl Workspace {
             } else {
                 "On this computer".into()
             }.into());
-            self.reader.request(crate::reader::Query::Month {
+            let view = format!("Calendar\u{1}{}\u{1}{}\u{1}{query}", acc.id, self.anchor);
+            let token = self.reader.request(crate::reader::Query::Month {
                 account: acc.id.clone(),
                 anchor: self.anchor,
                 query: query.to_string(),
             });
+            self.loading.list_asked(token, view);
             return Ok(());
         }
         // Without a mailbox, still read the account list: it supersedes any
         // outstanding read and notices a mailbox connected from this view.
         let disconnected = self.needs_mailbox() && !self.connected();
+        let all_folders = mail && ui.get_search_scope() == "All folders";
+        // What the rows list: actions on rows wait while a list of anything
+        // else is on its way (a new query, scope, folder or page).
+        let view = format!(
+            "{}\u{1}{}\u{1}{}\u{1}{query}\u{1}{all_folders}\u{1}{}\u{1}{}\u{1}{disconnected}",
+            self.section, acc.id, self.folder, self.page, self.conversations
+        );
         let job = crate::reader::Query::List {
             account: acc.id.clone(),
             kind: if disconnected { "none".into() } else { self.kind().to_owned() },
@@ -403,9 +429,11 @@ impl Workspace {
             label: folder.is_some_and(|f| f.2 == "label"),
             conversations: self.conversations && mail,
             expanded: self.expanded.clone(),
-            all_folders: mail && ui.get_search_scope() == "All folders",
+            all_folders,
+            after: if self.page > 0 { self.cursors.get(self.page).cloned().flatten() } else { None },
         };
-        self.reader.request(job);
+        let token = self.reader.request(job);
+        self.loading.list_asked(token, view);
         Ok(())
     }
     /// Installs a fresh account list. Returns true when the shown mailbox changed,
@@ -606,6 +634,13 @@ impl Workspace {
             .unwrap_or(entries.len());
         ui.set_has_next(end < entries.len());
         ui.set_has_prev(self.page > 0);
+        if end < entries.len() && end > 0 {
+            // The next page starts after this page's last row.
+            if self.cursors.len() < self.page + 2 {
+                self.cursors.resize(self.page + 2, None);
+            }
+            self.cursors[self.page + 1] = entries[end - 1].cursor.clone();
+        }
         entries.truncate(end);
         if !entries.iter().any(|e| !e.child && e.conversation == self.expanded) {
             self.expanded.clear();
@@ -663,9 +698,11 @@ impl Workspace {
     /// Reads row `i` into the reading pane, with its conversation for mail.
     fn open_row(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         if let Some(row) = self.entries.get(i) {
+            // Every view's list, Accounts too, keeps the row picked, so the
+            // keyboard moves on from it.
+            self.row_id = row.id.clone();
+            self.row_child = row.child;
             if self.section != "Accounts" {
-                self.row_id = row.id.clone();
-                self.row_child = row.child;
                 let thread = if self.section == "Mail" && !row.conversation.is_empty() {
                     row.conversation.clone()
                 } else {
@@ -679,7 +716,7 @@ impl Workspace {
                 if id != self.selected_id {
                     self.text_part = 0;
                 }
-                self.reader.request(crate::reader::Query::Detail {
+                let token = self.reader.request(crate::reader::Query::Detail {
                     account: self.current().id.clone(),
                     kind: self.kind().into(),
                     id,
@@ -687,12 +724,77 @@ impl Workspace {
                     part: self.text_part,
                     thread,
                 });
+                self.loading.detail_asked(token);
                 ui.set_picked(i as i32);
                 ui.set_tools(strings(&[]));
                 return Ok(());
             }
         }
+        // Shown at once: nothing to wait for.
+        self.loading.detail = None;
+        self.loading.detail_dropped = false;
         self.show_detail(i, Value::Null, ui)
+    }
+    /// A list read answered: shows it if it is the one the view waits on.
+    pub fn present_list(&mut self, token: u64, entries: Vec<Entry>, accounts: Vec<Account>, ui: &Desktop) -> Result<()> {
+        self.loading.list_done(token);
+        ui.set_search_error("".into());
+        self.present(entries, accounts, ui)
+    }
+    /// The calendar's month arrived (`present_month` drew it).
+    pub fn list_arrived(&mut self, token: u64, ui: &Desktop) {
+        if self.loading.list_done(token) {
+            // The calendar shows its items without detail reads.
+            self.loading.detail = None;
+            ui.set_search_error("".into());
+        }
+    }
+    /// A list read failed, such as a search that does not parse: the rows
+    /// of the query before are not left to act on, and the error stays by
+    /// the list until a read works.
+    pub fn list_failed(&mut self, token: u64, error: String, ui: &Desktop) {
+        if !self.loading.list_done(token) {
+            return;
+        }
+        self.entries.clear();
+        ui.set_rows(model(vec![]));
+        ui.set_has_next(false);
+        ui.set_has_prev(self.page > 0);
+        ui.set_search_error(error.into());
+        self.clear_thread(ui);
+        self.loading.detail = None;
+        self.loading.detail_dropped = false;
+        let _ = self.show_detail(0, Value::Null, ui);
+    }
+    /// A detail read answered.
+    pub fn detail_arrived(&mut self, token: u64, i: usize, v: Value, ui: &Desktop) -> Result<()> {
+        self.loading.detail_done(token);
+        self.show_detail(i, v, ui)
+    }
+    /// A detail read failed: no actions act on the item shown before it.
+    pub fn detail_failed(&mut self, token: u64, ui: &Desktop) {
+        if self.loading.detail_done(token) {
+            self.selected = Value::Null;
+            self.selected_id.clear();
+            ui.set_tools(strings(&[]));
+        }
+    }
+    /// A read the view waits on was dropped while a dialog was open.
+    pub fn read_dropped(&mut self, lane: crate::reader::Lane, token: u64) {
+        self.loading.dropped(lane, token);
+    }
+    /// Asks again for reads dropped while a dialog was open.
+    fn ask_again(&mut self, ui: &Desktop) -> Result<()> {
+        if self.loading.list_dropped {
+            self.loading.list_dropped = false;
+            self.refresh(ui)?;
+        } else if self.loading.detail_dropped {
+            self.loading.detail_dropped = false;
+            if let Some(i) = self.picked_row() {
+                self.open_row(i, ui)?;
+            }
+        }
+        Ok(())
     }
     pub fn show_detail(&mut self, i: usize, v: Value, ui: &Desktop) -> Result<()> {
         self.selected = Value::Null;
@@ -909,6 +1011,11 @@ impl Workspace {
         ui.set_fields(model(vec![]));
         ui.set_form("".into());
         ui.set_editor_body("".into());
+        self.delete_target = None;
+        // Reads answered while the dialog was open were not shown.
+        if let Err(e) = self.ask_again(ui) {
+            ui.set_status(e.to_string().into());
+        }
     }
     fn form_value(&self, i: usize) -> String {
         self.fields
@@ -917,6 +1024,10 @@ impl Workspace {
             .unwrap_or_default()
     }
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if let Some(wait) = self.loading.wait(action) {
+            self.ask_again(ui)?;
+            return Err(wait.into());
+        }
         let v = self.selected.clone();
         let id = self.selected_id.clone();
         match action {
@@ -1196,13 +1307,19 @@ impl Workspace {
                     }
                 }
             }
-            "Delete" => self.dialog(
-                ui,
-                "Delete selected item?",
-                vec![],
-                None,
-                &["Cancel", "Delete"],
-            ),
+            "Delete" => {
+                // The row picked now, even if its detail has not arrived:
+                // the dialog deletes this item and no other.
+                let target = delete_target(&self.entries, &self.row_id, self.row_child, &id);
+                self.dialog(
+                    ui,
+                    "Delete selected item?",
+                    vec![],
+                    None,
+                    &["Cancel", "Delete"],
+                );
+                self.delete_target = Some((self.kind().to_owned(), target));
+            }
             "Complete" => {
                 return Ok(Some(complete_task(&id, &v)));
             }
@@ -1377,7 +1494,6 @@ impl Workspace {
         }
         let form = ui.get_form().to_string();
         let f = |i| self.form_value(i);
-        let id = self.selected_id.clone();
         let mut body = match form.as_str() {
             "Message actions" => {
                 let action = f(0);
@@ -1403,8 +1519,9 @@ impl Workspace {
             }
             "New folder" => return Ok(Some(json!({"op":"folder","body":{"name":f(0)}}))),
             "Delete selected item?" => {
+                let (kind, target) = self.delete_target.clone().ok_or("Select an item first.")?;
                 return Ok(Some(
-                    json!({"op":if self.section=="Rules"{"remove-rule"}else{"remove-item"},"kind":self.kind(),"id":id}),
+                    json!({"op":if kind=="Rules"{"remove-rule"}else{"remove-item"},"kind":kind,"id":target}),
                 ))
             }
             "New message" => {
@@ -1895,6 +2012,7 @@ impl Workspace {
         self.conversations = on;
         self.expanded.clear();
         self.page = 0;
+        self.cursors.clear();
         if self.section == "Mail" {
             self.refresh(ui)?;
         }
@@ -2410,6 +2528,95 @@ fn list_target(section: &str, entries: &[Entry], row_id: &str, child: bool, show
         flagged: if current { shown_flag } else { row.flagged },
     })
 }
+/// The item a Delete acts on: the list row picked, whose detail may still
+/// be on its way, or with no row picked (the calendar), the item shown.
+fn delete_target(entries: &[Entry], row_id: &str, child: bool, shown_id: &str) -> String {
+    entries
+        .iter()
+        .find(|e| e.id == row_id && e.child == child)
+        .map_or_else(|| shown_id.to_owned(), |e| e.id.clone())
+}
+/// Actions on the picked list row: they need the rows of the view shown.
+const ROW_ACTIONS: &[&str] = &[
+    "Archive", "Trash", "Toggle read", "Toggle star", "Mark read", "Mark unread", "Move", "More", "Delete",
+];
+/// Actions on the item the reading pane shows (for mail, the focused
+/// message): they need its detail, not the one shown before it.
+const DETAIL_ACTIONS: &[&str] = &[
+    "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
+    "Download attachments",
+];
+/// The reads the view waits on. Reads finish on the reader's threads and
+/// arrive on the UI thread, which never waits for them: until they do, the
+/// actions that need them answer "wait" instead of acting on what was
+/// shown before.
+#[derive(Debug, Default)]
+struct Loading {
+    /// The list read asked for and not yet shown, and the view it lists.
+    list: Option<(u64, String)>,
+    /// The view the rows shown list.
+    shown: String,
+    /// The detail read asked for and not yet shown.
+    detail: Option<u64>,
+    /// A read was answered while a dialog was open, and not shown.
+    list_dropped: bool,
+    detail_dropped: bool,
+}
+impl Loading {
+    fn list_asked(&mut self, token: u64, view: String) {
+        self.list = Some((token, view));
+    }
+    /// The list read `token` arrived; true when the view waited on it (an
+    /// older one is superseded by a newer read).
+    fn list_done(&mut self, token: u64) -> bool {
+        match &self.list {
+            Some((asked, _)) if token < *asked => false,
+            _ => {
+                if let Some((_, view)) = self.list.take() {
+                    self.shown = view;
+                }
+                self.list_dropped = false;
+                true
+            }
+        }
+    }
+    fn detail_asked(&mut self, token: u64) {
+        self.detail = Some(token);
+        self.detail_dropped = false;
+    }
+    fn detail_done(&mut self, token: u64) -> bool {
+        if self.detail.is_some_and(|asked| token < asked) {
+            return false;
+        }
+        self.detail = None;
+        self.detail_dropped = false;
+        true
+    }
+    fn dropped(&mut self, lane: crate::reader::Lane, token: u64) {
+        match lane {
+            crate::reader::Lane::List if self.list.as_ref().is_some_and(|(asked, _)| token >= *asked) => self.list_dropped = true,
+            crate::reader::Lane::Detail if self.detail.is_some_and(|asked| token >= asked) => self.detail_dropped = true,
+            _ => {}
+        }
+    }
+    /// The rows shown are another view's than the one asked for (a new
+    /// search, scope, folder or page is on its way).
+    fn rows_stale(&self) -> bool {
+        self.list.as_ref().is_some_and(|(_, view)| *view != self.shown)
+    }
+    /// Why `action` has to wait, if it does.
+    fn wait(&self, action: &str) -> Option<&'static str> {
+        let row = ROW_ACTIONS.contains(&action);
+        let detail = DETAIL_ACTIONS.contains(&action);
+        if (row || detail) && self.rows_stale() {
+            Some("Wait for the list to finish loading.")
+        } else if detail && self.detail.is_some() {
+            Some("Wait for the item to finish loading.")
+        } else {
+            None
+        }
+    }
+}
 /// The request that asks Microsoft whether the message shown is a meeting
 /// invitation, once per message: the message's ID goes in the request and
 /// in `asked`.
@@ -2419,6 +2626,57 @@ fn invitation_check(asked: &mut std::collections::HashSet<String>, shown: &str) 
 #[cfg(test)]
 mod list_target_tests {
     use super::*;
+
+    #[test]
+    fn delete_acts_on_the_row_picked_even_before_its_detail_arrives() {
+        let rows = vec![row("a", 0, false, &[]), row("b", 0, false, &[])];
+        // A was shown; Down picked B, whose detail is still on its way.
+        assert_eq!(delete_target(&rows, "b", false, "a"), "b");
+        // No row picked (the calendar): the item shown.
+        assert_eq!(delete_target(&[], "", false, "event"), "event");
+        // While B loads, Delete may open (it needs only the row); replies,
+        // edits and toggles of the item shown wait for B.
+        let mut l = Loading::default();
+        l.list_asked(1, "Drafts".into());
+        assert!(l.list_done(1));
+        l.detail_asked(2);
+        assert_eq!(l.wait("Delete"), None);
+        assert_eq!(l.wait("Trash"), None);
+        for action in ["Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept"] {
+            assert_eq!(l.wait(action), Some("Wait for the item to finish loading."), "{action}");
+        }
+        assert_eq!(l.wait("Compose"), None, "new items need nothing shown");
+        assert!(!l.detail_done(1), "an older detail is not the one waited on");
+        assert!(l.detail_done(2));
+        assert_eq!(l.wait("Reply"), None);
+    }
+
+    #[test]
+    fn row_actions_wait_while_another_list_replaces_the_rows() {
+        let mut l = Loading::default();
+        l.list_asked(1, "Mail inbox".into());
+        assert!(l.list_done(1));
+        // The same view read again (a sync): its rows stay actionable.
+        l.list_asked(2, "Mail inbox".into());
+        assert_eq!(l.wait("Trash"), None);
+        // A new search is on its way: the old rows are not its results.
+        l.list_asked(3, "Mail inbox from:ann".into());
+        for action in ["Trash", "Archive", "Mark read", "Toggle star", "Move", "Delete", "Reply"] {
+            assert_eq!(l.wait(action), Some("Wait for the list to finish loading."), "{action}");
+        }
+        // A superseded answer does not end the wait; the newest does.
+        assert!(!l.list_done(2));
+        assert!(l.wait("Trash").is_some());
+        assert!(l.list_done(3));
+        assert_eq!(l.wait("Trash"), None);
+        // A read answered while a dialog was open is asked for again.
+        l.list_asked(4, "Mail archive".into());
+        l.dropped(crate::reader::Lane::List, 4);
+        assert!(l.list_dropped);
+        l.dropped(crate::reader::Lane::Detail, 9);
+        assert!(!l.detail_dropped, "no detail was waited on");
+        assert!(l.list_done(4) && !l.list_dropped);
+    }
 
     fn row(id: &str, count: usize, child: bool, members: &[&str]) -> Entry {
         Entry {

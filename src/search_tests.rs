@@ -2,7 +2,6 @@
 //! paging, and the time a 50,000-message mailbox takes.
 use crate::search::parse;
 use crate::store::{Entry, Scope, Store, PAGE};
-use chrono::TimeZone;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -110,8 +109,8 @@ fn results_come_a_page_at_a_time_and_stop_when_cancelled() {
 
 /// Local midnight of a day, as search reads `before:` and `after:`.
 fn midnight(day: &str) -> i64 {
-    let d = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap().and_hms_opt(0, 0, 0).unwrap();
-    chrono::Local.from_local_datetime(&d).earliest().unwrap().timestamp_micros()
+    let d = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap();
+    crate::zones::day_start(&crate::zones::local(), d).unwrap()
 }
 
 #[test]
@@ -165,4 +164,67 @@ fn searching_fifty_thousand_messages_stays_bounded() {
     assert!(ranged < Duration::from_millis(250), "{ranged:?}");
     assert!(everything < Duration::from_secs(5), "{everything:?}");
     assert!(ranged * 4 < everything, "the date range read less than the whole mailbox: {ranged:?} vs {everything:?}");
+}
+
+#[test]
+fn pages_continue_after_the_last_row_while_mail_arrives() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let at = |i: i64| (start + chrono::Duration::minutes(i)).to_rfc3339();
+    let messages: Vec<(String, Value)> = (0..150)
+        .map(|i| (format!("{i:04}"), message(["Inbox", "Archive"][i as usize % 2], &format!("Status {i}"), "Ann", "Bo", &at(i), false, false, false)))
+        .collect();
+    s.ingest_many("a", messages).unwrap();
+    let filter = parse("status").unwrap();
+    let first = s.search_mail("a", &Scope::All, &filter, 0, &|| false).unwrap();
+    assert_eq!(first.len(), PAGE + 1);
+    let cursor = first[PAGE - 1].cursor.clone().expect("search rows carry a cursor");
+    // Sync brings ten newer messages: page 1 by number would now repeat
+    // ten rows; the cursor continues where it was.
+    let newer: Vec<(String, Value)> =
+        (150..160).map(|i| (format!("{i:04}"), message("Inbox", &format!("Status {i}"), "Ann", "Bo", &at(i), false, false, false))).collect();
+    s.ingest_many("a", newer).unwrap();
+    let second = s.search_mail("a", &Scope::All, &filter, &cursor, &|| false).unwrap();
+    assert_eq!(second[0].id, first[PAGE].id, "the next page starts right after the last row shown");
+    assert_eq!(second[0].id, "0099");
+    let third = s.search_mail("a", &Scope::All, &filter, second[PAGE - 1].cursor.as_ref().unwrap(), &|| false).unwrap();
+    let ids: Vec<String> = first[..PAGE].iter().chain(&second[..PAGE]).chain(&third).map(|e| e.id.clone()).collect();
+    let mut unique = ids.clone();
+    unique.dedup();
+    assert_eq!(unique.len(), 150, "every row once, none skipped");
+    assert!(ids.windows(2).all(|w| w[0] > w[1]));
+    // The plain folder list pages the same way.
+    let inbox = s.mail("a", "Inbox", "", 0, false, false, &|| false).unwrap();
+    let next = s
+        .mail_from("a", "Inbox", "", crate::store::Start::After(inbox[PAGE - 1].cursor.as_ref().unwrap()), false, false, &|| false)
+        .unwrap();
+    assert_eq!(next[0].id, inbox[PAGE].id);
+}
+
+#[test]
+fn a_search_of_every_folder_stops_while_still_finding_where_to_read() {
+    let (_tmp, s) = mailbox();
+    // Cancelled after a few checks: during folder enumeration and the
+    // trigram probes, before any row is read.
+    for allowed in 0..6 {
+        let checks = std::cell::Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            checks.get() > allowed
+        };
+        let rows = s.search_mail("a", &Scope::All, &parse("quarterly").unwrap(), 0, &cancelled).unwrap();
+        assert!(rows.is_empty(), "cancelled after {allowed} checks: {rows:?}");
+    }
+    assert_eq!(search(&s, &Scope::All, "quarterly").len(), 2);
+}
+
+#[test]
+fn flagged_mail_stored_before_summaries_named_folders_keeps_its_folder() {
+    let (_tmp, s) = mailbox();
+    s.forget_summary_folders("a");
+    let found = search(&s, &Scope::All, "is:flagged");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].folder, "Inbox", "read from the message, not the @star key");
+    assert_eq!(search(&s, &Scope::All, "lunch")[0].folder, "Sent");
 }

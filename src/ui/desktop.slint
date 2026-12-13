@@ -153,6 +153,9 @@ export component Desktop inherits Window {
     in-out property <string> search-scope: "This folder";
     in-out property <string> filter-date: "Any time";
     in property <bool> filter-unread; in property <bool> filter-flagged; in property <bool> filter-attachment;
+    // Why the list could not be read (a search that does not parse), shown
+    // by the list until a read works.
+    in property <string> search-error;
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
@@ -269,6 +272,9 @@ export component Desktop inherits Window {
                                 trigger=>{ root.search-filter(name); search-input.focus(); search-input.set-selection-offsets(1000000, 1000000); } }
                         }
                         Rectangle { height:1px; background:Colors.edge; }
+                    }
+                    if root.search-error != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
+                        Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
                     }
                     ScrollView { content-width:self.width;vertical-stretch:1;
                         // Keeps a row moved to with the keyboard in view.

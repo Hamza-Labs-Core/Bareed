@@ -146,10 +146,14 @@ fn date_start(choice: &str, today: NaiveDate) -> Option<NaiveDate> {
         _ => None,
     }
 }
+/// Reads the query as `parse` does: a key with nothing after it yet is
+/// skipped, and of terms that exclude each other (`is:read` and
+/// `is:unread`, two `after:`s) the last one wins.
 pub fn shown(query: &str, today: NaiveDate) -> Shown {
-    let ts = terms(query);
+    let ts: Vec<Term> = terms(query).into_iter().filter(|t| !t.value.is_empty()).collect();
     let has = |k: &str, values: &[&str]| ts.iter().any(|t| t.key == k && values.contains(&t.value.as_str()));
-    let after = ts.iter().find(|t| t.key == "after").map(|t| t.value.clone());
+    let read = ts.iter().rev().find(|t| t.key == "is" && matches!(t.value.as_str(), "read" | "unread"));
+    let after = ts.iter().rev().find(|t| t.key == "after").map(|t| t.value.clone());
     let before = ts.iter().any(|t| t.key == "before");
     let date = match (after, before) {
         (None, false) => "Any time".to_owned(),
@@ -161,7 +165,7 @@ pub fn shown(query: &str, today: NaiveDate) -> Shown {
         _ => "Custom dates".to_owned(),
     };
     Shown {
-        unread: has("is", &["unread"]),
+        unread: read.is_some_and(|t| t.value == "unread"),
         flagged: has("is", &["flagged", "starred"]),
         attachment: has("has", &["attachment", "attachments"]),
         date,
@@ -169,26 +173,24 @@ pub fn shown(query: &str, today: NaiveDate) -> Shown {
 }
 
 /// The query after a click in the filter row: a toggle ("Unread", "Flagged",
-/// "Attachments") adds its term or takes it away; a date choice replaces any
+/// "Attachments") turns off what the row shows on, taking every term that
+/// asks for it away, or turns it on; a date choice replaces any
 /// `after:`/`before:`; "From", "To" and "Subject" add an empty `key:` to type
 /// into. Other text in the query is kept as typed.
 pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
     let mut ts = terms(query);
-    let toggle = |ts: &mut Vec<Term>, key: &str, values: &[&str], add: &str| {
-        let before = ts.len();
+    let on = shown(query, today);
+    let toggle = |ts: &mut Vec<Term>, was: bool, key: &str, values: &[&str], add: &str| {
         ts.retain(|t| !(t.key == key && values.contains(&t.value.as_str())));
-        if ts.len() == before {
-            if key == "is" {
-                // is:read and is:unread exclude each other.
-                ts.retain(|t| !(t.key == "is" && matches!(t.value.as_str(), "read" | "unread")) || values.contains(&"flagged"));
-            }
+        if !was {
             ts.push(Term { raw: add.into(), key: key.into(), value: String::new() });
         }
     };
     match choice {
-        "Unread" => toggle(&mut ts, "is", &["unread"], "is:unread"),
-        "Flagged" => toggle(&mut ts, "is", &["flagged", "starred"], "is:flagged"),
-        "Attachments" => toggle(&mut ts, "has", &["attachment", "attachments"], "has:attachment"),
+        // is:read and is:unread exclude each other: either goes.
+        "Unread" => toggle(&mut ts, on.unread, "is", &["unread", "read"], "is:unread"),
+        "Flagged" => toggle(&mut ts, on.flagged, "is", &["flagged", "starred"], "is:flagged"),
+        "Attachments" => toggle(&mut ts, on.attachment, "has", &["attachment", "attachments"], "has:attachment"),
         "From" | "To" | "Subject" => {
             let key = choice.to_lowercase();
             ts.retain(|t| !(t.key == key && t.value.is_empty()));
@@ -272,6 +274,21 @@ mod tests {
         assert_eq!(apply("x", "From", today), "x from:");
         assert_eq!(apply("", "Subject", today), "subject:");
         assert_eq!(apply("to: x", "To", today), "x to:", "an empty key is not added twice");
+        // The row shows what the query does: the last of is:read and
+        // is:unread wins, and so does the last after:.
+        let q = "is:unread is:read";
+        assert_eq!(parse(q).unwrap().read, Some(true));
+        assert!(!shown(q, today).unread);
+        assert_eq!(apply(q, "Unread", today), "is:unread", "turning it on drops the read term");
+        assert_eq!(parse(&apply(q, "Unread", today)).unwrap().read, Some(false));
+        let q = "is:read is:unread";
+        assert!(shown(q, today).unread);
+        assert_eq!(apply(q, "Unread", today), "", "turning it off drops both");
+        let q = "after:2026-05-01 after:2026-12-06";
+        assert_eq!(parse(q).unwrap().after, Some(day("2026-12-06")));
+        assert_eq!(shown(q, today).date, "Last 7 days");
+        assert_eq!(shown("after:2026-12-06 after:2026-05-01", today).date, "Custom dates");
+        assert!(shown("is:unread is:", today).unread, "a key with nothing after it yet is skipped");
         // Every query the row builds parses.
         for c in ["Unread", "Flagged", "Attachments", "Today", "Last 30 days", "This year"] {
             assert!(parse(&apply("hello", c, today)).is_ok(), "{c}");
