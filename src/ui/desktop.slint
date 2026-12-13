@@ -188,6 +188,9 @@ export component Desktop inherits Window {
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
+    changed cat-manage-open => { if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
+    changed cat-menu-open => { if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
+    changed help-open => { if (root.help-open) { root.cat-menu-open = false; } }
     changed form => { if (root.form == "") { shortcuts.focus(); } }
     property <[string]> pages: ["Mail","Calendar","People","Tasks","Rules","Accounts"];
     property <[image]> folder-icons: [@image-url("icons/inbox.svg"), @image-url("icons/starred.svg"), @image-url("icons/sent.svg"), @image-url("icons/drafts.svg"), @image-url("icons/archive.svg"), @image-url("icons/trash.svg")];
@@ -659,7 +662,13 @@ export component Desktop inherits Window {
             }
         }
     }
-    if root.cat-manage-open: Rectangle { y:38px; height:parent.height - 38px; background:#0006; TouchArea {}
+    if root.cat-manage-open: FocusScope { y:38px; width:parent.width; height:parent.height - 38px;
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.close-category-dialog(); return accept; }
+            return reject;
+        }
+        Rectangle { background:#0006; TouchArea {} }
         Rectangle { width:min(540px, parent.width - 60px); height:min(580px, parent.height - 50px);
             background:Colors.paper; border-radius:8px; border-color:Colors.edge; border-width:1px;
             VerticalLayout { padding:20px; spacing:10px;

@@ -1169,7 +1169,7 @@ fn imap_keyword_cache_expires_and_apply_tracks_acl_changes() {
     let key = imap::remote_key("INBOX", 42, 7);
     let mut cursor = json!({"validity":42,"keywords":true,"checkedAt":chrono::Utc::now().timestamp()-86400});
     state.lock().unwrap().readonly = true;
-    for readonly in [true, false, true] {
+    for (i, readonly) in [true, false, true].into_iter().enumerate() {
         state.lock().unwrap().readonly = readonly;
         let (mut io, out) = capture(&[json!([])]);
         imap::sync(&mut io, &config, &mut c, &[json!({"id":"INBOX"})], &json!({"INBOX":cursor})).unwrap();
@@ -1181,7 +1181,7 @@ fn imap_keyword_cache_expires_and_apply_tracks_acl_changes() {
             assert!(row["value"]["checkedAt"].as_i64().unwrap() > cursor["checkedAt"].as_i64().unwrap());
         }
         state.lock().unwrap().readonly = !readonly;
-        imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Work"}), |event| {
+        imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":format!("Work{i}")}), |event| {
             cursor = event["value"].clone();
             Ok(())
         }).unwrap();
@@ -1238,4 +1238,71 @@ fn graph_category_mutations_distinguish_refusal_from_uncertain_delivery() {
     let graph = graph::Graph::new("live", &test_env(&url));
     let error = graph.create_category("New", "preset0").unwrap_err();
     assert_eq!(provider_error(error.as_ref())["uncertain"], false);
+}
+
+#[test]
+fn keyword_refusal_survives_actions_and_expiry_until_store_or_new_validity() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { allow_keywords: true, refuse_store: true, ..Default::default() }));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = json!({"provider":"imap"});
+    let mut c = imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
+    c.login("user", "pw").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::store::Store::open(dir.path()).unwrap();
+    let key = imap::remote_key("INBOX", 42, 7);
+    let save = |v: &Value| db.set_cursor("a", "INBOX", &v["value"]);
+    let action = json!({"type":"categorize","value":"Work"});
+    imap::apply(&config, &mut c, &key, &action, save).unwrap();
+    state.lock().unwrap().refuse_store = false;
+    imap::apply(&config, &mut c, &key, &json!({"type":"mark read"}), save).unwrap();
+    state.lock().unwrap().readonly = true;
+    imap::apply(&config, &mut c, &key, &action, save).unwrap();
+    state.lock().unwrap().readonly = false;
+    let mut cursors = db.cursors("a").unwrap();
+    assert_eq!(cursors["INBOX"]["storeRefused"], true);
+    for validity in [42, 41] {
+        cursors["INBOX"]["checkedAt"] = json!(0);
+        cursors["INBOX"]["validity"] = json!(validity);
+        let (mut io, out) = capture(&[json!([])]);
+        imap::sync(&mut io, &config, &mut c, &[json!({"id":"INBOX"})], &cursors).unwrap();
+        let rows = events(&out);
+        assert!(rows.iter().any(|e| e["cursor"] == "INBOX" && e["value"]["keywords"] == (validity != 42)));
+        assert!(rows.iter().any(|e| e["heads"].is_array() && (e["heads"][0]["localCategories"] == true) == (validity == 42)));
+    }
+    imap::apply(&config, &mut c, &key, &action, save).unwrap();
+    assert_eq!(db.cursors("a").unwrap()["INBOX"]["keywords"], true);
+}
+
+#[test]
+fn keyword_errors_only_downgrade_on_definitive_refusal() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { allow_keywords: true, ..Default::default() }));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = json!({"provider":"imap"});
+    let mut c = imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
+    c.login("user", "pw").unwrap();
+    let key = imap::remote_key("INBOX", 42, 7);
+    let action = json!({"type":"categorize","value":"Work"});
+    for error in ["NO [UNAVAILABLE]", "NO [INUSE]", "NO [SERVERBUG]", "NO [OVERQUOTA]", "NO [CORRUPTION]",
+                  "NO [EXPIRED]", "NO [AUTHENTICATIONFAILED]", "NO try later", "NO text [CANNOT]"] {
+        state.lock().unwrap().store_error = Some(error);
+        assert!(imap::apply(&config, &mut c, &key, &action, |_| panic!("{error}")).is_err());
+    }
+    for error in ["BAD invalid", "NO [cannot]", "NO [LIMIT]", "NO [NOPERM]", "NO [READ-ONLY]", "NO [CLIENTBUG]"] {
+        state.lock().unwrap().store_error = Some(error);
+        let mut cursor = Value::Null;
+        imap::apply(&config, &mut c, &key, &action, |v| { cursor = v["value"].clone(); Ok(()) }).unwrap();
+        assert_eq!(cursor["storeRefused"], true, "{error}");
+        assert_eq!(cursor["keywords"], false);
+    }
+    for error in [Some("NO [NONEXISTENT]"), Some("NO [EXPUNGEISSUED]"), None] {
+        state.lock().unwrap().store_error = error;
+        state.lock().unwrap().vanish_after_store = error.is_none();
+        assert_eq!(imap::apply(&config, &mut c, &key, &action, |_| panic!("vanished")).unwrap(), key);
+    }
+    state.lock().unwrap().select_error = Some("NO [UNAVAILABLE]");
+    assert!(imap::apply(&config, &mut c, &key, &action, |_| panic!("transient SELECT")).is_err());
+    let (mut io, _) = capture(&[]);
+    assert!(imap::sync(&mut io, &config, &mut c, &[json!({"id":"INBOX"})], &json!({})).is_err());
 }

@@ -10,10 +10,36 @@ use std::{
 };
 
 #[derive(Debug)]
-struct Refused(String);
+struct Refused {
+    bad: bool,
+    response_code: Option<String>,
+    detail: String,
+}
+
+impl Refused {
+    fn new(status: &str, detail: &str) -> Self {
+        let detail = detail.trim();
+        let response_code = detail.starts_with('[').then(|| code(detail, "")).flatten()
+            .and_then(|v| v.split_whitespace().next().map(str::to_ascii_uppercase));
+        Self { bad: status.eq_ignore_ascii_case("BAD"), response_code, detail: detail.to_owned() }
+    }
+
+    fn permission_denied(&self) -> bool {
+        matches!(self.response_code.as_deref(), Some("NOPERM" | "READ-ONLY"))
+    }
+
+    fn vanished(&self) -> bool {
+        matches!(self.response_code.as_deref(), Some("EXPUNGEISSUED" | "NONEXISTENT"))
+    }
+
+    fn keyword_denied(&self) -> bool {
+        self.bad || self.permission_denied()
+            || matches!(self.response_code.as_deref(), Some("CANNOT" | "LIMIT" | "CLIENTBUG"))
+    }
+}
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.detail)
     }
 }
 impl std::error::Error for Refused {}
@@ -439,7 +465,7 @@ impl Imap {
                     });
                 }
                 if status.eq_ignore_ascii_case("NO") || status.eq_ignore_ascii_case("BAD") {
-                    return Err(Box::new(Refused(detail.trim().to_owned())));
+                    return Err(Box::new(Refused::new(status, detail)));
                 }
                 return Err(detail.trim().to_owned().into());
             }
@@ -487,6 +513,12 @@ impl Imap {
             validity: validity.ok_or("The mail server did not report UIDVALIDITY.")?,
             permanent_flags: permanent,
         })
+    }
+    fn select_for_keywords(&mut self, name: &str) -> Result<Mailbox> {
+        match self.select(name, false) {
+            Err(e) if e.downcast_ref::<Refused>().is_some_and(Refused::permission_denied) => self.select(name, true),
+            result => result,
+        }
     }
     pub fn search_all(&mut self) -> Result<Vec<u32>> {
         let r = self.command(&[Arg::Raw("UID SEARCH ALL")])?;
@@ -696,9 +728,9 @@ fn received(f: &Fetched) -> DateTime<chrono::FixedOffset> {
         .and_then(|d| DateTime::parse_from_str(d.trim(), "%d-%b-%Y %H:%M:%S %z").ok())
         .unwrap_or_else(|| chrono::Utc::now().fixed_offset())
 }
-fn keyword_cursor(folder: &str, meta: &Mailbox) -> Value {
-    let allowed = !meta.readonly && allows_arbitrary_keywords(&meta.permanent_flags);
-    json!({"cursor":folder,"value":{"validity":meta.validity,"keywords":allowed,
+fn keyword_cursor(folder: &str, meta: &Mailbox, refused: bool) -> Value {
+    let allowed = !refused && !meta.readonly && allows_arbitrary_keywords(&meta.permanent_flags);
+    json!({"cursor":folder,"value":{"validity":meta.validity,"keywords":allowed,"storeRefused":refused,
         "checkedAt":chrono::Utc::now().timestamp()}})
 }
 
@@ -764,8 +796,10 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         } else if let Some(known) = cached {
             known
         } else {
-            meta = c.select(&fid, false).or_else(|_| c.select(&fid, true))?;
-            let cursor = keyword_cursor(&fid, &meta);
+            meta = c.select_for_keywords(&fid)?;
+            // A refreshed ACL cannot disprove a failed STORE for this mailbox.
+            let refused = previous["validity"] == meta.validity && previous["storeRefused"] == true;
+            let cursor = keyword_cursor(&fid, &meta, refused);
             io.emit(&cursor)?;
             cursor["value"]["keywords"] == true
         };
@@ -842,13 +876,14 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     if config["provider"] == "proton" && matches!(kind.as_str(), "categorize" | "uncategorize") {
         return Ok(remote.to_owned());
     }
-    let meta = match c.select(&folder, false) {
-        Err(_) if matches!(kind.as_str(), "categorize" | "uncategorize") => c.select(&folder, true)?,
-        result => result?,
+    let meta = if matches!(kind.as_str(), "categorize" | "uncategorize") {
+        c.select_for_keywords(&folder)?
+    } else {
+        c.select(&folder, false)?
     };
-    if config["provider"] == "imap" {
-        // Persist the SELECT result before acknowledging even a local-only edit.
-        emit(&keyword_cursor(&folder, &meta))?;
+    if config["provider"] == "imap" && (meta.readonly || !allows_arbitrary_keywords(&meta.permanent_flags)) {
+        // A SELECT alone can downgrade access, never prove that STORE works.
+        emit(&keyword_cursor(&folder, &meta, false))?;
     }
     let fetched = if meta.validity != validity {
         BTreeMap::new()
@@ -876,22 +911,25 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
             // Server does not advertise PERMANENTFLAGS \*: keep category locally only.
             return Ok(remote.to_owned());
         }
-        // A tagged refusal or confirmed dropped flag means SELECT overstated
-        // keyword support. Transport and parsing errors still propagate for retry.
         let mut store_keyword = |add: bool, flag: &str| -> Result<bool> {
-            let marks = match c.store(uid, add, flag) {
-                Err(e) if e.is::<Refused>() => None,
+            // A vanished UID says nothing about the folder. Missing FLAGS on
+            // a returned UID is inconclusive and must stay queued for retry.
+            let result = c.store(uid, add, flag).and_then(|marks| match marks {
+                Some(flags) => Ok(Some(flags)),
+                None => match c.fetch(&[uid], "(FLAGS)")?.remove(&uid) {
+                    None => Ok(None),
+                    Some(f) => f.flags.map(Some).ok_or_else(|| "The server did not confirm FLAGS.".into()),
+                },
+            });
+            let retained = match result {
+                Ok(Some(flags)) => flags.iter().any(|f| f.eq_ignore_ascii_case(flag)) == add,
+                Ok(None) => return Ok(false),
+                Err(e) if e.downcast_ref::<Refused>().is_some_and(Refused::vanished) => return Ok(false),
+                Err(e) if e.downcast_ref::<Refused>().is_some_and(Refused::keyword_denied) => false,
                 Err(e) => return Err(e),
-                Ok(Some(flags)) => Some(flags),
-                Ok(None) => c.fetch(&[uid], "(FLAGS)")?.remove(&uid).and_then(|f| f.flags),
             };
-            if marks.is_some_and(|flags| flags.iter().any(|f| f.eq_ignore_ascii_case(flag)) == add) {
-                return Ok(true);
-            }
-            let mut cursor = keyword_cursor(&folder, &meta);
-            cursor["value"]["keywords"] = json!(false);
-            emit(&cursor)?;
-            Ok(false)
+            emit(&keyword_cursor(&folder, &meta, !retained))?;
+            Ok(retained)
         };
         if kind == "uncategorize" {
             let expected = mime::category_flag_checked(&value);

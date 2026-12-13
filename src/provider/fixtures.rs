@@ -132,6 +132,9 @@ pub struct ImapState {
     /// When true, advertises PERMANENTFLAGS (\Seen \Flagged \*) and persists custom keywords.
     pub allow_keywords: bool,
     pub refuse_store: bool,
+    pub store_error: Option<&'static str>,
+    pub select_error: Option<&'static str>,
+    pub vanish_after_store: bool,
     pub readonly: bool,
     pub refuse_select: bool,
     pub selects: usize,
@@ -182,8 +185,12 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 ("SELECT" | "EXAMINE", _) => {
                     if cmd == "SELECT" {
                         s.selects += 1;
+                        if let Some(error) = s.select_error {
+                            c.say(&format!("{tag} {error}"));
+                            continue;
+                        }
                         if s.refuse_select {
-                            c.say(&format!("{tag} NO insufficient rights"));
+                            c.say(&format!("{tag} NO [NOPERM] insufficient rights"));
                             continue;
                         }
                     }
@@ -206,6 +213,10 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 ("UID", "SEARCH") => c.say(if selected == "INBOX" { "* SEARCH 7" } else { "* SEARCH" }),
                 ("UID", "FETCH") if selected == "INBOX" => {
                     let flags = current_flags(&s);
+                    if s.vanish_after_store && rest.ends_with("(FLAGS)") {
+                        c.say(&format!("{tag} OK gone"));
+                        continue;
+                    }
                     if rest.to_uppercase().contains("BODY.PEEK[]") {
                         c.say(&format!(
                             "* 1 FETCH (UID 7 FLAGS ({flags}) INTERNALDATE \"10-Dec-2026 08:00:00 +0000\" BODY[] {{{}}}",
@@ -219,6 +230,14 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 }
                 ("UID", "STORE") => {
                     s.stored.push(rest.to_owned());
+                    if let Some(error) = s.store_error {
+                        c.say(&format!("{tag} {error}"));
+                        continue;
+                    }
+                    if s.vanish_after_store {
+                        c.say(&format!("{tag} OK gone"));
+                        continue;
+                    }
                     if s.refuse_store {
                         c.say(&format!("{tag} NO [CANNOT] Keyword length too long"));
                         continue;

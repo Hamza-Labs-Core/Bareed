@@ -1303,7 +1303,7 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move |choice| {
             let Some(ui) = weak.upgrade() else { return };
-            if !ui.get_form().is_empty() {
+            if !workspace_available(&ui) {
                 return;
             }
             match choice.as_str() {

@@ -3502,6 +3502,23 @@ impl Store {
         Ok(cursors)
     }
     pub fn set_cursor(&self, account: &str, folder: &str, value: &Value) -> Result<()> {
+        // An action's read-only SELECT has no previous cursor. Preserve a
+        // stronger STORE refusal even through intervening ACL downgrades.
+        if value["keywords"] == false && value["storeRefused"] != true {
+            return self.retrying(|| {
+                let tx = self.tx();
+                let k = key(&["cursor", account, folder]);
+                if let Some(bytes) = tx.get_for_update(&k, true)? {
+                    let previous = self.unpack(&bytes)?;
+                    if previous["value"]["validity"] == value["validity"] && previous["value"]["storeRefused"] == true {
+                        return Ok(());
+                    }
+                }
+                tx.put(k, self.pack(&json!({"folder":folder,"value":value})))?;
+                tx.commit()?;
+                Ok(())
+            });
+        }
         self.db.put(
             key(&["cursor", account, folder]),
             self.pack(&json!({"folder":folder,"value":value})),

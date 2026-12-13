@@ -1032,6 +1032,8 @@ impl Workspace {
     /// Empties the reading pane: no item, text, conversation, files or
     /// actions on them.
     fn clear_detail(&mut self, ui: &Desktop) {
+        ui.set_reading_chips(model(vec![]));
+        ui.set_cat_menu_open(false);
         self.selected = Value::Null;
         self.selected_id.clear();
         self.clear_thread(ui);
@@ -1276,6 +1278,7 @@ impl Workspace {
         body: Option<String>,
         actions: &[&str],
     ) {
+        ui.set_cat_menu_open(false);
         self.form_version += 1;
         self.fields = fields;
         // Size the dialog to its content: title, actions, fields and an optional body.
@@ -4040,6 +4043,35 @@ mod view_tests {
     }
 
     #[test]
+    fn escape_closes_category_management_and_restores_shortcuts() {
+        use slint::{ComponentHandle, platform::{Key, WindowEvent, update_timers_and_animations}};
+        let mut v = View::new(false, &[]);
+        let ui = &v.ui;
+        ui.show().unwrap();
+        let weak = ui.as_weak();
+        ui.on_close_category_dialog(move || weak.unwrap().set_cat_manage_open(false));
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let hits = count.clone();
+        ui.on_shortcut(move |_, _, _, _, _| { hits.set(hits.get() + 1); "Handled".into() });
+        let press = |text: slint::SharedString| {
+            update_timers_and_animations();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        v.w.open_category_dialog(false, ui);
+        press(Key::Escape.into());
+        assert!(!ui.get_cat_manage_open());
+        press("x".into());
+        assert_eq!(count.get(), 1);
+        ui.set_cat_menu_open(true);
+        update_timers_and_animations();
+        ui.set_cat_menu_open(false);
+        press("x".into());
+        assert_eq!(count.get(), 2);
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn a_detail_that_fails_leaves_nothing_of_the_item_before_it() {
         let mut v = View::new(true, &[
             ("a1", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a1@x>", "")),
@@ -4053,12 +4085,16 @@ mod view_tests {
         assert!(!v.tools().is_empty());
         // Budget is deleted before its detail is read.
         v.w.pick(1, &v.ui).unwrap();
+        v.ui.set_reading_chips(model(vec![CategoryChip::default()]));
+        v.ui.set_cat_menu_open(true);
         v.store.remove("a", "Mail", "b").unwrap();
         assert!(v.run(Lane::Detail));
         assert!(!v.ui.get_status().is_empty(), "the error is shown");
         assert_eq!((v.ui.get_subject(), v.ui.get_sender(), v.ui.get_info(), v.ui.get_body()), Default::default());
         assert_eq!(v.ui.get_thread_before().row_count() + v.ui.get_thread_after().row_count(), 0);
         assert_eq!(v.ui.get_attachments().row_count(), 0);
+        assert_eq!(v.ui.get_reading_chips().row_count(), 0);
+        assert!(!v.ui.get_cat_menu_open());
         assert!(v.tools().is_empty());
         assert_eq!(v.command("Reply"), Err("Select an item first.".into()));
         assert!(v.w.attachment_job(0, None).is_none());
