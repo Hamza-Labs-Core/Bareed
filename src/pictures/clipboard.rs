@@ -1,0 +1,212 @@
+//! Request encoded bytes only. Platform image conversion would decode before
+//! the picture worker could inspect dimensions or apply allocation limits.
+use super::{dimensions, read_image, ImageFormat, Result, BYTES};
+use image::ImageEncoder;
+use std::io::{self, Write};
+
+#[derive(Default)]
+struct Capped(Vec<u8>);
+impl Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > BYTES - self.0.len() {
+            return Err(io::Error::other("Encoded picture exceeds 8 MB."));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+fn encode(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    dimensions(w, h)?;
+    if rgba.len() != w as usize * h as usize * 4 {
+        return Err("Incomplete clipboard picture.".into());
+    }
+    let mut out = Capped::default();
+    image::codecs::png::PngEncoder::new(&mut out).write_image(
+        rgba,
+        w,
+        h,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(out.0)
+}
+pub(super) fn png() -> Result<Vec<u8>> {
+    let (data, format) = read()?;
+    #[cfg(windows)]
+    if format == ImageFormat::Bmp {
+        return dib(&data);
+    }
+    let img = read_image(&data, format)?.into_rgba8();
+    encode(img.width(), img.height(), img.as_raw())
+}
+
+#[cfg(windows)]
+fn read() -> Result<(Vec<u8>, ImageFormat)> {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    struct Open;
+    impl Drop for Open {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+    // Clipboard handles remain owned by Windows. Copy only while locked and open.
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let _open = Open;
+        let png = RegisterClipboardFormatA(c"PNG".as_ptr().cast());
+        for id in [png, 17, 8] {
+            // CF_DIBV5, CF_DIB
+            if id == 0 || IsClipboardFormatAvailable(id) == 0 {
+                continue;
+            }
+            let handle = GetClipboardData(id);
+            if handle.is_null() {
+                continue;
+            }
+            let len = GlobalSize(handle);
+            let cap = if id == png {
+                BYTES
+            } else {
+                super::PIXELS as usize * 4 + 124
+            };
+            if len == 0 || len > cap {
+                continue;
+            }
+            let ptr = GlobalLock(handle);
+            if ptr.is_null() {
+                continue;
+            }
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec();
+            GlobalUnlock(handle);
+            return Ok((
+                bytes,
+                if id == png {
+                    ImageFormat::Png
+                } else {
+                    ImageFormat::Bmp
+                },
+            ));
+        }
+    }
+    Err("Copy a PNG or bitmap within the picture limits first.".into())
+}
+
+// Accept standard uncompressed BGR/BGRA DIBs only. Validate the stride and
+// pixel span before allocating, including for top-down (negative height) DIBs.
+#[cfg(any(windows, test))]
+fn dib(data: &[u8]) -> Result<Vec<u8>> {
+    if data.len() < 40 {
+        return Err("Incomplete bitmap.".into());
+    }
+    let word = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+    let header = word(0) as usize;
+    let w = word(4);
+    let height = word(8) as i32;
+    let h = height.unsigned_abs();
+    dimensions(w, h)?;
+    let bits = word(12) >> 16;
+    let masks = word(16) == 3;
+    if !matches!(header, 40 | 108 | 124)
+        || data.len() < header
+        || word(12) & 65535 != 1
+        || !matches!(bits, 24 | 32)
+        || word(32) != 0
+        || !(word(16) == 0
+            || (masks
+                && header >= 108
+                && bits == 32
+                && [word(40), word(44), word(48)] == [0xff0000, 0xff00, 0xff]))
+    {
+        return Err("Unsupported clipboard bitmap. Copy a PNG instead.".into());
+    }
+    let alpha = masks && word(52) == 0xff000000;
+    let step = bits as usize / 8;
+    let stride = (w as usize * step).next_multiple_of(4);
+    let pixels = data
+        .get(header..header + stride * h as usize)
+        .ok_or("Incomplete bitmap.")?;
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h {
+        let start = if height < 0 { y } else { h - 1 - y } as usize * stride;
+        for px in pixels[start..start + w as usize * step].chunks_exact(step) {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], if alpha { px[3] } else { 255 }]);
+        }
+    }
+    encode(w, h, &rgba)
+}
+
+#[cfg(target_os = "macos")]
+fn read() -> Result<(Vec<u8>, ImageFormat)> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeTIFF};
+    let (tx, rx) = std::sync::mpsc::channel();
+    slint::invoke_from_event_loop(move || {
+        let board = NSPasteboard::generalPasteboard();
+        let types = unsafe {
+            [
+                (NSPasteboardTypePNG, ImageFormat::Png),
+                (NSPasteboardTypeTIFF, ImageFormat::Tiff),
+            ]
+        };
+        let bytes = types.into_iter().find_map(|(ty, format)| {
+            let data = board.dataForType(ty)?;
+            (data.length() <= BYTES).then(|| (data.to_vec(), format))
+        });
+        let _ = tx.send(bytes);
+    })?;
+    rx.recv_timeout(std::time::Duration::from_secs(5))?
+        .ok_or_else(|| "Copy a PNG or TIFF up to 8 MB first.".into())
+}
+
+#[cfg(target_os = "linux")]
+fn read() -> Result<(Vec<u8>, ImageFormat)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    gtk::glib::idle_add_once(move || {
+        let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+        clipboard.request_contents(&gtk::gdk::Atom::intern("image/png"), move |_, data| {
+            let _ = tx.send(
+                (1..=BYTES as i32)
+                    .contains(&data.length())
+                    .then(|| data.data()),
+            );
+        });
+    });
+    Ok((
+        rx.recv_timeout(std::time::Duration::from_secs(5))?
+            .ok_or("Copy a PNG up to 8 MB first.")?,
+        ImageFormat::Png,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn clipboard_limits_before_conversion_and_during_encoding() {
+        let mut raw = [0u8; 44];
+        raw[0] = 40;
+        raw[4] = 1;
+        raw[8] = 1;
+        raw[12] = 1;
+        raw[14] = 24;
+        raw[40..43].copy_from_slice(&[1, 2, 3]);
+        assert_eq!(
+            read_image(&dib(&raw).unwrap(), ImageFormat::Png)
+                .unwrap()
+                .into_rgba8()
+                .as_raw(),
+            &[3, 2, 1, 255]
+        );
+        raw[4..8].copy_from_slice(&8193u32.to_le_bytes());
+        assert!(dib(&raw).is_err());
+        assert!(encode(4000, 3001, &[]).is_err());
+        let mut out = Capped(vec![0; BYTES - 1]);
+        assert!(out.write_all(&[1, 2]).is_err());
+        assert_eq!(out.0.len(), BYTES - 1);
+    }
+}

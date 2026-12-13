@@ -152,7 +152,10 @@ fn read(store: &Store, q: Query, generation: u64, job: &mut Option<crate::pictur
                     fields.insert("attachmentList".into(), list);
                     // Formatting is worked out here, off the UI thread. A very long
                     // message stays plain text, read a page at a time.
-                    let pictures = fields.remove("pictureHtml").unwrap_or_default();
+                    let pictures = fields.remove("pictureHtml").unwrap_or_else(|| {
+                        Value::String(crate::provider::mime::picture_html(
+                            fields.get("html").and_then(Value::as_str).unwrap_or("")))
+                    });
                     if kind == "Mail" && part == 0 {
                         if let Value::String(html) = pictures {
                             if html.contains("<img ") {
@@ -238,4 +241,28 @@ fn read(store: &Store, q: Query, generation: u64, job: &mut Option<crate::pictur
             Ok(Data::List(rows, accounts))
         }
     }
+}
+
+#[test]
+fn legacy_mail_recovers_only_sanitized_picture_sources_off_thread() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.ingest("a", "m", json!({
+        "html": r#"<img src="cid:x"><img src="https://example.test/x" onerror="bad()">"#,
+        "attachments":[{"isInline":true,"contentId":"x","contentBytes":"AQID"}]
+    }), &[]).unwrap();
+    let mut job = None;
+    let result = read(&store, Query::Detail {
+        account: "a".into(), kind: "Mail".into(), id: "m".into(),
+        index: 0, part: 0, consent: None, thread: String::new(),
+    }, 42, &mut job, || false).unwrap();
+    let job = job.unwrap();
+    assert_eq!(job.generation,42);
+    assert!(job.html.contains("https://example.test/x"));
+    assert!(!job.html.contains("onerror"));
+    assert!(crate::pictures::references(&job.html).contains("x"));
+    assert_eq!(job.files[0]["contentId"],"x");
+    let Data::Detail(_, record) = result else { panic!("expected message") };
+    assert!(record["html"].is_null() && record["attachments"].is_null());
 }

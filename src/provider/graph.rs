@@ -305,6 +305,8 @@ impl Graph {
     fn download_files(&self, remote: &str, per_message: u64, allowance: u64, inline: bool) -> Result<Value> {
         use crate::attachments::{decoded_size, size_label, DOWNLOAD_LIMIT};
         let encoded = |size: u64| size.div_ceil(3) * 4;
+        let limit = if inline { crate::pictures::BYTES as u64 } else { DOWNLOAD_LIMIT };
+        let listed_limit = if inline { encoded(limit) + allowance } else { limit };
         // What all of one message's answers may add up to on the wire.
         let budget = encoded(per_message) + 16 * allowance;
         let mut spent = 0u64;
@@ -321,7 +323,7 @@ impl Graph {
         for a in listed {
             if inline {
                 if files.len() >= 16 || started.elapsed().as_secs() >= 15 { break; }
-                if a["isInline"] != true || a["size"].as_u64().unwrap_or(u64::MAX) > crate::pictures::BYTES as u64 {
+                if a["isInline"] != true {
                     continue;
                 }
             }
@@ -347,15 +349,15 @@ impl Graph {
                 skipped.push(format!("{name} didn't come with its size, so Bareed didn't download it."));
                 continue;
             };
-            if size > DOWNLOAD_LIMIT {
+            if size > listed_limit {
                 skipped.push(format!(
                     "{name} ({}) is larger than the {} Bareed downloads.",
                     size_label(size),
-                    size_label(DOWNLOAD_LIMIT)
+                    size_label(limit)
                 ));
                 continue;
             }
-            if total + size > per_message {
+            if !inline && total + size > per_message {
                 skipped.push(format!(
                     "{name} ({}) would take this message past the {} Bareed downloads per message.",
                     size_label(size),
@@ -367,7 +369,7 @@ impl Graph {
                 format!("{name} would take this message past the {} Bareed downloads per message.", size_label(per_message))
             };
             let left = budget.saturating_sub(spent);
-            let cap = encoded(size) + allowance;
+            let cap = encoded(size.min(limit)) + allowance;
             if cap > left {
                 skipped.push(past_message());
                 continue;
@@ -383,16 +385,18 @@ impl Graph {
                 return Err(format!("Microsoft didn't return the contents of {name}. Try again.").into());
             };
             // The listed size counts the whole attachment record; check the file itself too.
-            let actual = decoded_size(&bytes);
-            if actual > DOWNLOAD_LIMIT {
-                skipped.push(format!("{name} is larger than the {} Bareed downloads.", size_label(DOWNLOAD_LIMIT)));
+            let actual = decoded_size(bytes.trim());
+            if actual > limit {
+                skipped.push(format!("{name} is larger than the {} Bareed downloads.", size_label(limit)));
                 continue;
             }
-            if total + actual.max(size) > per_message {
+            // Graph may count the base64 and metadata in its listing.
+            let charge = if inline { actual } else { actual.max(size) };
+            if total + charge > per_message {
                 skipped.push(past_message());
                 continue;
             }
-            total += actual.max(size);
+            total += charge;
             let mut entry = json!({"name":val(&file, "/name"),
                 "contentType":crate::attachments::content_type_or(&val(&file, "/contentType"), &name),
                 "contentBytes":bytes,"isInline":file["isInline"] == true || a["isInline"] == true});

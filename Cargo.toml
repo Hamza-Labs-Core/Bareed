@@ -19,7 +19,6 @@ required-features = ["installer"]
 
 [dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-arboard = "3.7"
 url = "2.5"
 ed25519-dalek = "2.2"
 ureq = {version="3.1", default-features=false, features=["rustls"]}
@@ -68,8 +67,13 @@ libc = "0.2.191"
 gtk = "0.19"
 tray-icon = { version = "0.28", default-features = false, features = ["libappindicator"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = {version="0.3.2", default-features=false, features=["NSPasteboard"]}
+objc2-foundation = {version="0.3.2", default-features=false, features=["NSData","NSString"]}
+image = { version="0.25.10", default-features=false, features=["tiff"] }
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.61", features = ["Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [profile.release]
 lto = "thin"

@@ -805,7 +805,7 @@ fn graph_downloads_trust_no_listed_size() {
 fn graph_inline_download_and_send_preserve_the_same_cid() {
     let (url, log) = http(|r| match (r.method.as_str(), r.path.split('?').next().unwrap()) {
         ("GET", "/v1.0/me/messages/m/attachments") => (200, json!({"value":[
-            {"@odata.type":"#microsoft.graph.fileAttachment","id":"photo","isInline":true,"size":3,"name":"photo.png"},
+            {"@odata.type":"#microsoft.graph.fileAttachment","id":"photo","isInline":true,"size":(crate::pictures::BYTES.div_ceil(3)*4),"name":"photo.png"},
             {"@odata.type":"#microsoft.graph.fileAttachment","id":"document","size":3,"name":"memo.pdf"}]}).to_string()),
         ("GET", "/v1.0/me/messages/m/attachments/photo") => (200, json!({"contentId":"photo@bareed",
             "isInline":true,"name":"photo.png","contentBytes":"AQID","contentType":"image/png"}).to_string()),
@@ -823,4 +823,23 @@ fn graph_inline_download_and_send_preserve_the_same_cid() {
     assert_eq!(sent["message"]["body"]["content"],"<img src=\"cid:photo@bareed\">");
     assert_eq!(sent["message"]["attachments"][0]["isInline"],true);
     assert_eq!(sent["message"]["attachments"][0]["contentId"],"photo@bareed");
+}
+
+#[test]
+fn graph_inline_rejects_decoded_bytes_over_picture_limit() {
+    let (url, _) = http(|r| match r.path.split('?').next().unwrap() {
+        "/v1.0/me/messages/m/attachments" => (200, json!({"value":[
+            {"@odata.type":"#microsoft.graph.fileAttachment","id":"photo","isInline":true,
+             "size":crate::pictures::BYTES,"name":"photo.png"}]}).to_string()),
+        "/v1.0/me/messages/m/attachments/photo" => (200, format!(
+            r#"{{"contentId":"x","contentBytes":"{}"}}"#,
+            "A".repeat(crate::pictures::BYTES.div_ceil(3)*4))),
+        _ => (404, String::new()),
+    });
+    // The same encoded length as an 8 MiB image, but missing one padding
+    // character and thus one byte over the decoded cap.
+    let graph = graph::Graph::new("live", &test_env(&url));
+    let files = graph.inline_pictures("m").unwrap();
+    assert_eq!(files["attachments"],json!([]));
+    assert!(files["skipped"][0].as_str().unwrap().contains("larger"));
 }

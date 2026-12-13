@@ -3002,6 +3002,11 @@ fn toolbar_callbacks_format_saved_selection_and_navigation_resets_pictures() {
     assert_eq!(w.attaching, 0);
     w.editor.edited("changed");
     assert!(w.editor.format("Bold", 0, 0, "").is_err());
+    ui.set_preview_blocks(workspace::model(vec![BodyBlock::default()]));
+    ui.set_has_quote(true);
+    w.close_form(&ui);
+    assert!(!ui.get_has_quote());
+    assert_eq!(ui.get_preview_blocks().row_count(),0);
     ui.set_body_blocks(workspace::model(vec![BodyBlock::default()]));
     ui.set_blocked_pictures(true);
     w.navigate("Settings", &ui).unwrap();

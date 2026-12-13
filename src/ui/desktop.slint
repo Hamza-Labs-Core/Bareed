@@ -9,7 +9,7 @@ export struct CalDay { label: string, in-month: bool, today: bool, selected: boo
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
 export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
 export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool }
-export struct BodyBlock { text:styled-text, picture:image, has-text:bool }
+export struct BodyBlock { text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
 export struct Attachment { name: string, size: string, risky: bool }
 
 global Colors {
@@ -431,7 +431,9 @@ export component Desktop inherits Window {
                             if root.focus-open && root.body-blocks.length > 0: VerticalLayout {spacing:6px;
                                 for block in root.body-blocks: VerticalLayout {spacing:4px;
                                     if block.has-text: StyledText { text:block.text;default-color:Colors.body;link-color:Colors.accent;default-font-size:14px;selectable:true;
+                                        accessible-role:text;accessible-label:block.label;
                                         link-clicked(url)=>{root.open-link(url);} }
+                                    if block.failed: Action {text:"Picture unavailable. Retry HTTPS pictures";trigger=>{root.cmd("Download pictures");}}
                                     if block.picture.width > 0: Image {source:block.picture;image-fit:contain;
                                         height:min(block.picture.height * 1px,self.width * block.picture.height / max(1,block.picture.width));}
                                 }
@@ -539,7 +541,7 @@ export component Desktop inherits Window {
                                 if root.has-quote: Action {text:"Remove quoted message";trigger=>{root.has-quote=false;root.body-edited(root.editor-body);}}
                             }
                             for block in root.preview-blocks: VerticalLayout {spacing:4px;
-                                if block.has-text: StyledText {text:block.text;default-color:Colors.body;link-color:Colors.accent;default-font-size:14px;}
+                                if block.has-text: StyledText {text:block.text;default-color:Colors.body;link-color:Colors.accent;default-font-size:block.font-px * 1px;}
                                 if block.picture.width > 0: Image {source:block.picture;image-fit:contain;height:min(180px,block.picture.height * 1px);}
                             }
                         }

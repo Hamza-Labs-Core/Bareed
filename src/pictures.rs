@@ -1,5 +1,6 @@
 //! Only the picture worker resolves image sources. It has a single replaceable
 //! pending request, independent of the mailbox reader and the event loop.
+mod clipboard;
 use crate::{store::Store, Desktop, Result};
 use base64::Engine;
 use image::{ImageFormat, ImageReader};
@@ -43,16 +44,39 @@ fn dimensions(w: u32, h: u32) -> Result<()> {
     Ok(())
 }
 
-fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
-    if bytes.len() > BYTES {
-        return Err("Pictures must be 8 MB or smaller.".into());
+// Extended WebP can hide a much larger VP8 frame inside a small VP8X
+// canvas. Accept only a single simple bitstream, including its RIFF padding.
+fn simple_webp(bytes: &[u8]) -> Result<()> {
+    let header = bytes.get(..20).ok_or("Truncated WebP")?;
+    let size = u32::from_le_bytes(header[16..20].try_into()?) as usize;
+    if u32::from_le_bytes(header[4..8].try_into()?) as usize != bytes.len() - 8
+        || size > BYTES
+        || size.next_multiple_of(2) != bytes.len() - 20
+    {
+        return Err("Invalid WebP length.".into());
     }
-    let format = image::guess_format(bytes)?;
-    if !matches!(
-        format,
-        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
-    ) {
-        return Err("Choose a PNG, JPEG, GIF or WebP picture.".into());
+    let frame = &bytes[20..20 + size];
+    match &header[12..16] {
+        b"VP8 " if frame.len() >= 10 && frame[0] & 1 == 0 && frame[3..6] == [157, 1, 42] => {
+            dimensions(
+                u16::from_le_bytes(frame[6..8].try_into()?) as u32 & 0x3fff,
+                u16::from_le_bytes(frame[8..10].try_into()?) as u32 & 0x3fff,
+            )
+        }
+        b"VP8L" if frame.len() >= 5 && frame[0] == 47 => {
+            let bits = u32::from_le_bytes(frame[1..5].try_into()?);
+            dimensions((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
+        }
+        _ => Err("Use a simple, non-extended WebP or PNG picture.".into()),
+    }
+}
+
+fn read_image(bytes: &[u8], format: ImageFormat) -> Result<image::DynamicImage> {
+    if bytes.len() > BYTES {
+        return Err("Picture exceeds 8 MB.".into());
+    }
+    if format == ImageFormat::WebP {
+        simple_webp(bytes)?;
     }
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
@@ -67,7 +91,22 @@ fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
     if decoder.total_bytes() > 96 << 20 {
         return Err("Picture is too large.".into());
     }
-    let img = image::DynamicImage::from_decoder(decoder)?;
+    Ok(image::DynamicImage::from_decoder(decoder)?)
+}
+
+fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
+    if bytes.len() > BYTES {
+        return Err("Pictures must be 8 MB or smaller.".into());
+    }
+    let format = image::guess_format(bytes)?;
+    if !matches!(
+        format,
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
+    ) {
+        return Err("Choose a PNG, JPEG, GIF or WebP picture.".into());
+    }
+    let img = read_image(bytes, format)?;
+    let (w, h) = (img.width(), img.height());
     let img = if w > 1024 || h > 768 {
         img.thumbnail(1024, 768)
     } else {
@@ -90,24 +129,7 @@ pub fn insert(path: Option<std::path::PathBuf>) -> Result<Arc<crate::attachments
         let (_, format) = decode(&bytes)?;
         (bytes, format)
     } else {
-        let img = arboard::Clipboard::new()?.get_image()?;
-        dimensions(img.width.try_into()?, img.height.try_into()?)?;
-        if img.bytes.len() > BYTES {
-            return Err("Clipboard picture exceeds 8 MB.".into());
-        }
-        let mut png = Cursor::new(Vec::new());
-        image::write_buffer_with_format(
-            &mut png,
-            &img.bytes,
-            img.width as u32,
-            img.height as u32,
-            image::ExtendedColorType::Rgba8,
-            ImageFormat::Png,
-        )?;
-        if png.get_ref().len() > BYTES {
-            return Err("Encoded picture exceeds 8 MB.".into());
-        }
-        (png.into_inner(), ImageFormat::Png)
+        (clipboard::png()?, ImageFormat::Png)
     };
     Ok(crate::attachments::stage(
         &format!("picture.{}", format.extensions_str()[0]),
@@ -152,7 +174,7 @@ impl Resolver for PublicOnly {
 }
 fn remote(src: &str) -> Option<Vec<u8>> {
     let url = url::Url::parse(src).ok()?;
-    if !matches!(url.scheme(), "https" | "http")
+    if url.scheme() != "https"
         || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
@@ -194,6 +216,7 @@ fn cid<'a>(files: &'a Value, src: &str) -> Option<&'a str> {
         .find(|file| inline_id(file).is_some_and(|v| v.eq_ignore_ascii_case(id)))?;
     file["contentBytes"]
         .as_str()
+        .map(str::trim)
         .filter(|s| s.len() <= BYTES.div_ceil(3) * 4)
 }
 
@@ -216,7 +239,11 @@ impl Cache {
         let (key, data) = if embedded {
             let data = cid(files, src)?;
             (format!("{:x}", Sha256::digest(data)), Some(data))
-        } else if allowed {
+        } else if allowed
+            && src
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
             (format!("{scope}:{src}"), None)
         } else {
             return None;
@@ -244,6 +271,9 @@ pub struct Block {
     is_markdown: bool,
     src: String,
     pixels: Option<Pixels>,
+    font_px: i32,
+    failed: bool,
+    label: String,
 }
 impl Block {
     pub fn display(self) -> crate::BodyBlock {
@@ -259,11 +289,17 @@ impl Block {
                 .map(slint::Image::from_rgba8)
                 .unwrap_or_default(),
             has_text: !self.text.is_empty(),
+            label: self.label.into(),
+            font_px: self.font_px,
+            failed: self.failed,
         }
     }
     pub fn plain(text: String) -> Self {
         Self {
+            label: text.clone(),
             text,
+            font_px: 14,
+            failed: false,
             is_markdown: false,
             src: String::new(),
             pixels: None,
@@ -320,12 +356,20 @@ pub fn references(html: &str) -> std::collections::HashSet<String> {
 // The sanitizer has already balanced the tree. Close and reopen its ancestors
 // at image boundaries so both halves retain their links and quote levels.
 pub fn layout(html: &str) -> Option<Vec<Block>> {
+    split_blocks(html, false)
+}
+
+// Slint 1.19 supports one base size per StyledText. Split preview runs
+// at size changes, retaining the open emphasis/link stack on each side.
+fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
     if html.len() > HTML_LIMIT {
         return None;
     }
     let mut stack: Vec<(String, String)> = vec![];
     let mut part = String::new();
     let mut parts = vec![];
+    let mut sizes = vec![14];
+    let mut images = 0;
     let mut deep = false;
     tokens(html, |token| {
         if deep {
@@ -337,16 +381,44 @@ pub fn layout(html: &str) -> Option<Vec<Block>> {
             }
             Token::TagToken(tag) => {
                 let name = &*tag.name;
-                if name == "img" {
-                    if let Some(src) = source(&tag).filter(|_| parts.len() < COUNT) {
-                        for (n, _) in stack.iter().rev() {
-                            part.push_str(&format!("</{n}>"));
-                        }
-                        parts.push((std::mem::take(&mut part), src.to_owned()));
-                        for (_, open) in &stack {
-                            part.push_str(open);
-                        }
+                let resize = preview && name == "font";
+                let picture = source(&tag).filter(|_| images < COUNT);
+                if resize || picture.is_some() {
+                    if parts.len() >= 128 {
+                        deep = true;
+                        return;
                     }
+                    for (n, _) in stack.iter().rev() {
+                        part.push_str(&format!("</{n}>"));
+                    }
+                    parts.push((
+                        std::mem::take(&mut part),
+                        picture.unwrap_or_default().to_owned(),
+                        *sizes.last().unwrap(),
+                    ));
+                    for (_, open) in &stack {
+                        part.push_str(open);
+                    }
+                    if resize {
+                        if tag.kind == StartTag {
+                            let size = tag
+                                .attrs
+                                .iter()
+                                .find(|a| &*a.name.local == "size")
+                                .map(|a| &*a.value);
+                            sizes.push(match size {
+                                Some("1" | "2") => 11,
+                                Some("4" | "5" | "6" | "7") => 20,
+                                _ => 14,
+                            });
+                        } else if sizes.len() > 1 {
+                            sizes.pop();
+                        }
+                    } else {
+                        images += 1;
+                    }
+                } else if name == "img" {
+                    return;
                 } else if tag.kind == StartTag {
                     let mut open = format!("<{name}");
                     if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "href") {
@@ -375,13 +447,16 @@ pub fn layout(html: &str) -> Option<Vec<Block>> {
     if deep || parts.is_empty() {
         return None;
     }
-    parts.push((part, String::new()));
+    parts.push((part, String::new(), *sizes.last().unwrap()));
     let (mut bytes, mut lines) = (0, 0);
     let mut blocks = vec![];
-    for (fragment, src) in parts {
+    for (fragment, src, font_px) in parts {
         let markdown = crate::rich::markdown(&fragment);
         let is_markdown = markdown.is_some();
         let text = markdown.unwrap_or_else(|| crate::rich::plain(&fragment));
+        if preview && text.is_empty() && src.is_empty() {
+            continue;
+        }
         bytes += text.len();
         lines += if text.is_empty() {
             0
@@ -392,6 +467,9 @@ pub fn layout(html: &str) -> Option<Vec<Block>> {
             return None;
         }
         blocks.push(Block {
+            label: crate::rich::plain(&fragment),
+            failed: false,
+            font_px,
             text,
             is_markdown,
             src,
@@ -403,14 +481,19 @@ pub fn layout(html: &str) -> Option<Vec<Block>> {
 
 /// Compose previews share the bounded decoder, but can never access the network.
 pub fn preview(html: &str, files: &Value) -> Vec<Block> {
-    let mut blocks = layout(html).unwrap_or_else(|| {
-        vec![Block {
-            is_markdown: true,
-            text: crate::rich::markdown(html).unwrap_or_else(|| "Preview too long.".into()),
-            src: String::new(),
-            pixels: None,
-        }]
-    });
+    let mut blocks = split_blocks(html, true)
+        .or_else(|| layout(html))
+        .unwrap_or_else(|| {
+            vec![Block {
+                label: String::new(),
+                font_px: 14,
+                failed: false,
+                is_markdown: true,
+                text: crate::rich::markdown(html).unwrap_or_else(|| "Preview too long.".into()),
+                src: String::new(),
+                pixels: None,
+            }]
+        });
     let mut cache = Cache::default();
     for b in &mut blocks {
         if !b.src.is_empty() {
@@ -480,14 +563,14 @@ pub struct Worker {
 }
 impl Worker {
     pub fn new(store: Arc<Store>, ui: slint::Weak<Desktop>, epoch: Arc<AtomicU64>) -> Self {
-        Self::start(store, ui, epoch, remote, |_| {})
+        Self::start(store, ui, epoch, remote, |_, _| {})
     }
     fn start(
         store: Arc<Store>,
         ui: slint::Weak<Desktop>,
         epoch: Arc<AtomicU64>,
         download: fn(&str) -> Option<Vec<u8>>,
-        completed: impl Fn(bool) + Send + 'static,
+        completed: impl Fn(bool, bool) + Send + 'static,
     ) -> Self {
         let pending = Arc::new(Mutex::new(None::<Request>));
         let next = pending.clone();
@@ -534,17 +617,30 @@ impl Worker {
                     && blocks
                         .iter()
                         .any(|b| b.src.to_ascii_lowercase().starts_with("http"));
-                if job.files.is_null()
-                    && blocks
-                        .iter()
-                        .any(|b| b.src.to_ascii_lowercase().starts_with("cid:"))
-                    && !stale()
+                // Old Outlook attachment caches may predate Content-ID.
+                if blocks.iter().any(|b| {
+                    b.src
+                        .get(..4)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("cid:"))
+                        && cid(&job.files, &b.src).is_none()
+                }) && !stale()
                 {
                     let (store, account, id) = (store.clone(), job.account.clone(), job.id.clone());
-                    if let Some(files) = network(stale, move || {
-                        crate::jobs::inline_pictures(&store, &account, &id).ok()
+                    let selection = epoch.clone();
+                    if let Some(Value::Array(mut files)) = network(stale, move || {
+                        crate::jobs::inline_pictures(
+                            &store,
+                            &account,
+                            &id,
+                            (&selection, generation),
+                        )
+                        .ok()
                     }) {
-                        job.files = files
+                        if let Some(existing) = job.files.as_array_mut() {
+                            existing.append(&mut files);
+                        } else {
+                            job.files = Value::Array(files);
+                        }
                     }
                 }
                 let start = std::time::Instant::now();
@@ -563,7 +659,12 @@ impl Worker {
                 if stale() {
                     continue;
                 }
-                completed(blocked);
+                for b in &mut blocks {
+                    b.failed = allowed
+                        && b.pixels.is_none()
+                        && b.src.to_ascii_lowercase().starts_with("http");
+                }
+                completed(blocked, blocks.iter().any(|b| b.failed));
                 let current = epoch.clone();
                 let _ = ui.upgrade_in_event_loop(move |ui| {
                     if current.load(Ordering::Acquire) != generation {
@@ -579,7 +680,7 @@ impl Worker {
                         ui.set_blocked_pictures(blocked);
                         ui.set_trusted_pictures(trusted);
                         ui.set_known_sender(!job.sender.is_empty());
-                        if blocks.iter().any(|b| b.pixels.is_some()) {
+                        if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
                             ui.set_body_blocks(crate::workspace::model(
                                 blocks.into_iter().map(Block::display).collect(),
                             ));
@@ -617,8 +718,7 @@ mod tests {
     #[test]
     fn cid_resolves_inside_body_and_cache_is_content_addressed() {
         let data = base64::engine::general_purpose::STANDARD.encode(png());
-        let files =
-            json!([{"contentId":"<hero@example.test>","isInline":true,"contentBytes":data}]);
+        let files = json!([{"contentId":"<hero@example.test>","isInline":true,"contentBytes":format!(" \r\n{data}  ")}]);
         let html = crate::provider::mime::picture_html(
             r#"<p>Before</p><img src="CID:hero%40example.test"><p>After</p>"#,
         );
@@ -643,8 +743,15 @@ mod tests {
         cache.0.push_back((format!("a:{url}"), pixels));
         assert!(cache.load(&Value::Null, url, false, "a").is_none());
         assert!(cache.load(&Value::Null, url, true, "a").is_some());
+        assert!(cache
+            .load_with(&Value::Null, "http://example.test/x", true, "a", || panic!(
+                "HTTP must never reach the downloader"
+            ))
+            .is_none());
         for bad in [
-            "http://169.254.169.254/",
+            "https://169.254.169.254/",
+            "https://127.0.0.1/",
+            "http://example.test/photo",
             "http://10.0.0.1/",
             "http://100.64.0.1/",
             "http://[::ffff:127.0.0.1]/",
@@ -668,6 +775,9 @@ mod tests {
         let mut tiny = base64::engine::general_purpose::STANDARD
             .decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
             .unwrap();
+        let mut frame = tiny.clone();
+        frame[24..28].fill(255);
+        assert!(decode(&frame).is_err());
         tiny[6..10].copy_from_slice(&[255; 4]);
         assert!(decode(&tiny).is_err());
     }
@@ -701,12 +811,13 @@ mod tests {
                 CALLS.fetch_add(1, Ordering::Relaxed);
                 None
             },
-            move |blocked| tx.send(blocked).unwrap(),
+            move |blocked, failed| tx.send((blocked, failed)).unwrap(),
         );
         for (consent, calls) in [
             (None, 0),
             (Some(Consent::Once), 1),
-            (Some(Consent::Revoke), 1),
+            (Some(Consent::Once), 2),
+            (Some(Consent::Revoke), 2),
         ] {
             worker.request(Request {
                 account: "a".into(),
@@ -719,7 +830,10 @@ mod tests {
             });
             assert_eq!(
                 rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                consent != Some(Consent::Once)
+                (
+                    consent != Some(Consent::Once),
+                    consent == Some(Consent::Once)
+                )
             );
             assert_eq!(CALLS.load(Ordering::Relaxed), calls);
         }
@@ -743,6 +857,19 @@ mod tests {
         assert!(listener.accept().is_err());
     }
     #[test]
+    fn preview_preserves_size_and_emphasis_around_pictures() {
+        let blocks = preview(
+            r#"<b><font size="2">small</font>normal<font size="5">big<img src="cid:x">large</font></b>"#,
+            &Value::Null,
+        );
+        assert_eq!(
+            blocks.iter().map(|b| b.font_px).collect::<Vec<_>>(),
+            [11, 14, 20, 20]
+        );
+        assert!(blocks.iter().all(|b| b.text.contains("**")));
+        assert_eq!(blocks[0].label, "small");
+    }
+    #[test]
     fn newsletter_preserves_inline_context_and_aggregate_budget() {
         let html=format!("<blockquote><a href=\"https://example.test\"><b>Before<img src=\"cid:a\">After</b></a></blockquote>{}","<span></span>".repeat(6000));
         let parts = layout(&html).unwrap();
@@ -762,6 +889,13 @@ mod tests {
         let plain = layout(&literal).unwrap();
         assert!(!plain[0].is_markdown);
         assert!(plain[0].text.starts_with("[click]"));
+    }
+    #[test]
+    fn tiny_canvas_cannot_hide_a_large_webp_frame() {
+        let bytes = b"RIFF\x28\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0VP8 \x0a\0\0\0\x10\0\0\x9d\x01\x2a\xff\x3f\xff\x3f";
+        assert_eq!(bytes.len(), 48);
+        assert!(simple_webp(bytes).is_err());
+        assert!(decode(bytes).is_err());
     }
     #[test]
     fn compressed_headers_cannot_request_huge_canvases() {

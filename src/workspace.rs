@@ -904,6 +904,8 @@ impl Workspace {
     }
     pub fn close_form(&mut self, ui: &Desktop) {
         self.form_version += 1;
+        ui.set_preview_blocks(model(vec![]));
+        ui.set_has_quote(false);
         ui.set_busy(false);
         self.fields.clear();
         self.editing.clear();

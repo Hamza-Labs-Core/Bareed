@@ -58,7 +58,7 @@ struct Transport<'a> {
     input: Box<dyn Write>,
     reader: Box<dyn BufRead>,
     #[cfg(not(test))]
-    child: Child,
+    child: std::sync::Arc<Mutex<Child>>,
     #[cfg(all(windows, not(test)))]
     _job: OwnedHandle,
 }
@@ -91,8 +91,9 @@ impl Drop for Transport<'_> {
         self.input = Box::new(std::io::sink());
         #[cfg(not(test))]
         {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -133,7 +134,7 @@ impl<'a> Transport<'a> {
             refresh: None,
             input: Box::new(input),
             reader: Box::new(reader),
-            child,
+            child: std::sync::Arc::new(Mutex::new(child)),
             #[cfg(windows)]
             _job: job,
         };
@@ -295,6 +296,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
     let mut seen = HashSet::new();
     let mut fresh = vec![];
     let mut labels = Value::Null;
+    let recover_images = config["provider"] != "outlook" && s.needs_picture_sync(account)?;
     let mut t = Transport::open(
         s,
         &config,
@@ -322,13 +324,20 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
                 seen.insert(remote.clone());
                 if let Some(id) = s.remote_id(account, &remote)? {
                     let mut patch = h.clone();
-                    if labels.is_object() {
+                    if labels.is_object() || recover_images {
                         let old = s.record(account, "Mail", &id)?;
-                        let Some(key) = old["bridgeKey"].as_str() else {
+                        if recover_images && !old["pictureHtml"].is_string() {
+                            // Legacy HTML and MIME parts lost both src and Content-ID.
                             need.push(remote);
                             continue;
-                        };
-                        patch["categories"] = labels.get(key).cloned().unwrap_or_else(|| json!([]));
+                        }
+                        if labels.is_object() {
+                            let Some(key) = old["bridgeKey"].as_str() else {
+                                need.push(remote);
+                                continue;
+                            };
+                            patch["categories"] = labels.get(key).cloned().unwrap_or_else(|| json!([]));
+                        }
                     }
                     s.merge_remote(account, &remote, &patch, &[])?;
                 } else {
@@ -372,6 +381,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
         }
     }
     queue_result?;
+    if recover_images { s.pictures_synced(account)?; }
     Ok(json!({"newMail": fresh}))
 }
 
@@ -555,12 +565,54 @@ fn first_text(v: &Value, pointers: &[&str]) -> String {
 // attachments downloaded when Graph only returned related parts.
 #[derive(Default)]
 pub struct InlineCache(std::collections::VecDeque<((String, String, String), Value)>);
-pub fn inline_pictures(s: &Store, account: &str, id: &str) -> Result<Value> {
+type Selection<'a> = (&'a std::sync::Arc<std::sync::atomic::AtomicU64>, u64);
+fn outdated(selection: Option<Selection<'_>>) -> bool {
+    selection.is_some_and(|(epoch, generation)| {
+        epoch.load(std::sync::atomic::Ordering::Acquire) != generation
+    })
+}
+
+// The pipe reader can be blocked in read_line. Stop only this job's child
+// on navigation. Dropping the sender disarms the watcher on normal return.
+fn watch_selection(
+    (epoch, generation): Selection<'_>,
+    cancel: impl FnOnce() + Send + 'static,
+) -> Result<std::sync::mpsc::Sender<()>> {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel();
+    let epoch = epoch.clone();
+    std::thread::Builder::new().spawn(move || {
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            rx.recv_timeout(std::time::Duration::from_millis(30))
+        {
+            if outdated(Some((&epoch, generation))) {
+                cancel();
+                break;
+            }
+        }
+    })?;
+    Ok(tx)
+}
+
+#[cfg(test)]
+#[test]
+fn selection_cancels_only_its_own_pending_download() {
+    use std::sync::{atomic::{AtomicU64, Ordering}, mpsc, Arc};
+    let epoch = Arc::new(AtomicU64::new(1));
+    let (tx, rx) = mpsc::channel();
+    let _watch = watch_selection((&epoch, 1), move || tx.send(()).unwrap()).unwrap();
+    let (done, other) = mpsc::channel();
+    drop(watch_selection((&epoch, 1), move || done.send(()).unwrap()).unwrap());
+    epoch.store(2, Ordering::Release);
+    rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+    assert_eq!(other.recv_timeout(std::time::Duration::from_secs(3)), Err(mpsc::RecvTimeoutError::Disconnected));
+}
+pub fn inline_pictures(s: &Store, account: &str, id: &str, selection: Selection<'_>) -> Result<Value> {
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
-    inline_locked(s, account, id)
+    inline_locked(s, account, id, Some(selection))
 }
-fn inline_locked(s: &Store, account: &str, id: &str) -> Result<Value> {
+fn inline_locked(s: &Store, account: &str, id: &str, selection: Option<Selection<'_>>) -> Result<Value> {
     let config = s.config(account)?;
     if config["provider"] != "outlook" {
         return Ok(Value::Null);
@@ -577,11 +629,21 @@ fn inline_locked(s: &Store, account: &str, id: &str) -> Result<Value> {
     {
         return Ok(files.clone());
     }
-    let mut found = call(
+    if outdated(selection) { return Err("Selection changed.".into()); }
+    let mut transport = Transport::open(
         s,
         &config,
         json!({"op":"attachments","remote":remote,"inline":true}),
     )?;
+    #[cfg(not(test))]
+    let _stop = selection.map(|current| {
+        let child = transport.child.clone();
+        watch_selection(current, move || {
+            let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+        })
+    }).transpose()?;
+    let mut found = checked(transport.read()?)?;
+    if outdated(selection) { return Err("Selection changed.".into()); }
     let files = found["attachments"].take();
     let mut cache = s.inline_cache.lock().unwrap();
     cache.0.retain(|(k, _)| k != &key);
@@ -627,7 +689,7 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
                 && !crate::pictures::references(original["pictureHtml"].as_str().unwrap_or(""))
                     .is_empty()
             {
-                original["attachments"] = inline_locked(s, account, source)?;
+                original["attachments"] = inline_locked(s, account, source, None)?;
                 if let Some(files) = original["attachments"].as_array_mut() {
                     crate::attachments::ensure_ids(files);
                     for f in files.iter_mut() {

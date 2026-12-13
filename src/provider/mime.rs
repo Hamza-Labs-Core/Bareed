@@ -52,7 +52,7 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
         .attribute_filter(move |tag, attr, value| {
             if tag == "img" && attr == "src" {
                 let lower = value.to_ascii_lowercase();
-                if !(lower.starts_with("cid:") || remote && (lower.starts_with("https://") || lower.starts_with("http://"))) ||
+                if !(lower.starts_with("cid:") || remote && lower.starts_with("https://")) ||
                     value.len() > 4096 || value.contains(['<', '>']) || value.chars().any(char::is_control) {
                     return None;
                 }
@@ -636,6 +636,7 @@ mod picture_tests {
             }
         }
         assert!(picture_html(html).contains("https://host.test"));
+        assert!(!picture_html(r#"<img src="http://insecure.test/x">"#).contains("insecure.test"));
         assert!(!outgoing(html).contains("host.test"));
         assert!(outgoing(html).contains("cid:abc"));
         assert!(outgoing(html).contains("size=\"5\""));
