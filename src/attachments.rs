@@ -536,12 +536,17 @@ fn is_opened_name(name: &std::ffi::OsStr) -> bool {
 pub fn sweep(base: &Path, age: std::time::Duration) {
     let Ok(entries) = std::fs::read_dir(base) else { return };
     let started = std::time::Instant::now();
-    let names: Vec<_> = entries
-        .flatten()
-        .map(|e| e.file_name())
-        .take_while(|_| started.elapsed() < SWEEP_TIME)
-        .filter(|n| is_opened_name(n))
-        .collect();
+    // Always list the first opened folder, so a slow disk never stops a
+    // sweep from making progress.
+    let mut names = vec![];
+    for name in entries.flatten().map(|e| e.file_name()) {
+        if !names.is_empty() && started.elapsed() >= SWEEP_TIME {
+            break;
+        }
+        if is_opened_name(&name) {
+            names.push(name);
+        }
+    }
     if names.is_empty() {
         return;
     }

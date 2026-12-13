@@ -19,6 +19,7 @@ pub struct Event {
     pub end: NaiveDateTime,
     /// The provider calendar holding the event; empty for local events.
     pub calendar: String,
+    pub categories: Vec<String>,
     pub raw: Value,
 }
 /// One of the account's calendars, as the calendar list shows it.
@@ -327,6 +328,7 @@ pub fn event_in<Tz: TimeZone>(tz: &Tz, v: Value) -> Option<Event> {
         start,
         end,
         calendar: val(&v, "/calendarId"),
+        categories: crate::categories::names_of(&v),
         raw: v,
     })
 }

@@ -25,6 +25,11 @@ pub fn executable(dir: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     return dir.join("Contents/MacOS/Bareed");
 }
+/// Setup asks a running Bareed to close by creating this file next to the
+/// install lock; the installed app watches for it.
+pub fn quit_request(dir: &Path) -> PathBuf {
+    dir.parent().unwrap().join(".bareed-quit")
+}
 pub fn lock(dir: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .create(true)

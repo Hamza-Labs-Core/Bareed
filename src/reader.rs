@@ -48,9 +48,9 @@ pub enum Query {
     },
 }
 pub enum Data {
-    List(Vec<Entry>, Vec<Account>, (u64, u64)),
+    List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64)),
     Detail(usize, Value),
-    Month(String, crate::calendar::Month, Vec<Account>),
+    Month(String, crate::calendar::Month, Vec<Account>, Vec<crate::categories::Category>),
 }
 /// Reads come in two lanes, each with its own generation and thread: lists
 /// (and the calendar's month) and details. A newer request in a lane
@@ -138,7 +138,7 @@ impl Reader {
                 (latest.clone(), generations.clone(), store.clone(), ui.clone());
             threads.push(std::thread::spawn(move || {
                 while rx.recv().is_ok() {
-                    let job = requests.lock().unwrap().take();
+                    let job = requests.lock().unwrap_or_else(|e| e.into_inner()).take();
                     let Some((generation, request)) = job else { continue };
                     let mut picture_job = None;
                     let result = read(&store, request, generation, &mut picture_job, || {
@@ -180,7 +180,7 @@ impl Reader {
         let lane = q.lane();
         let token = self.generations.next(lane);
         let slot = if lane == Lane::List { &self.list } else { &self.detail };
-        *slot.latest.lock().unwrap() = Some((token, q));
+        *slot.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some((token, q));
         let _ = slot.wake.try_send(());
         token
     }
@@ -195,7 +195,7 @@ impl Reader {
     #[cfg(test)]
     pub fn take(&self, lane: Lane) -> Option<(u64, Query)> {
         let slot = if lane == Lane::List { &self.list } else { &self.detail };
-        slot.latest.lock().unwrap().take().filter(|(generation, _)| self.generations.current(lane, *generation))
+        slot.latest.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|(generation, _)| self.generations.current(lane, *generation))
     }
     #[cfg(test)]
     pub fn take_threads(&mut self) -> Vec<std::thread::JoinHandle<()>> {
@@ -211,9 +211,9 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         return;
     }
     let shown = match (lane, result) {
-        (_, Ok(Data::List(entries, accounts, unread))) => w.present_list(generation, entries, accounts, unread, ui),
-        (_, Ok(Data::Month(account, month, accounts))) => {
-            w.present_month(&account, month, accounts, ui).map(|()| w.list_arrived(generation, ui))
+        (_, Ok(Data::List(entries, accounts, local, unread))) => w.present_list(generation, entries, accounts, local, unread, ui),
+        (_, Ok(Data::Month(account, month, accounts, local))) => {
+            w.present_month(&account, month, accounts, local, ui).map(|()| w.list_arrived(generation, ui))
         }
         (_, Ok(Data::Detail(i, value))) => w.detail_arrived(generation, i, value, ui),
         (Lane::List, Err(error)) => {
@@ -246,6 +246,7 @@ pub(crate) fn read(
             account.clone(),
             store.month(&account, anchor, &query, &cancelled)?,
             store.accounts()?,
+            store.categories(crate::calendar::LOCAL)?,
         )),
         Query::Detail {
             account,
@@ -408,9 +409,79 @@ pub(crate) fn read(
                 Some(f) if !cancelled() => store.inbox_unread_counts_cancellable(&account, f, &cancelled)?,
                 _ => (0, 0),
             };
-            Ok(Data::List(rows, accounts, unread))
+            Ok(Data::List(rows, accounts, store.categories(crate::calendar::LOCAL)?, unread))
         }
     }
+}
+
+#[test]
+fn resumed_local_rename_refreshes_both_readers_and_modal_state() {
+    use crate::{calendar::LOCAL, workspace::Workspace};
+    use slint::platform::{software_renderer::{MinimalSoftwareWindow, RepaintBufferType}, Platform, WindowAdapter};
+    struct Headless;
+    impl Platform for Headless {
+        fn create_window_adapter(&self) -> std::result::Result<std::rc::Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+    slint::platform::set_platform(Box::new(Headless)).unwrap();
+    let ui = Desktop::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let (wake, requests) = mpsc::sync_channel(1);
+    let mut reader = Reader::manual();
+    reader.list.wake = wake;
+    let mut w = Workspace::new(reader, vec![]).unwrap();
+    let old = store.create_category(LOCAL, "work", "preset0", Some("old")).unwrap();
+    w.set_local_categories(vec![old]);
+    w.open_category_dialog(false, &ui);
+    assert!(!crate::workspace_available(&ui));
+    w.start_edit_category("old", &ui);
+    w.start_delete_category("old", &ui);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let queues = crate::WorkQueues { local: tx.clone(), provider: tx.clone(), toggles: tx };
+    let request = w.save_category(&ui);
+    crate::dispatch(&queues, &mut w, &ui, request);
+    let work = rx.try_recv().unwrap();
+    assert_eq!(work.request["op"], "categories-rename");
+    assert!(ui.get_busy());
+    w.close_category_dialog(&ui);
+    assert!(!ui.get_busy());
+    assert_eq!(w.category_ops.len(), 1);
+    w.open_category_dialog(false, &ui);
+    assert!(ui.get_busy());
+    w.view_version += 1;
+    w.form_version += 1;
+    assert!(!crate::finish_category_op(&mut w, &ui, LOCAL, "event-categories", false));
+    assert!(!crate::category_dialog_ready(&ui));
+    assert!(crate::finish_category_op(&mut w, &ui, LOCAL, "categories-rename", true));
+    assert!(crate::category_dialog_ready(&ui));
+    assert!(requests.try_recv().is_ok(), "failed rename must request a refresh");
+
+    store.save_category_rename_migration(LOCAL, &crate::tests::case_checkpoint()).unwrap();
+    crate::jobs::execute(&store, LOCAL, serde_json::json!({"op":"continue-rename"})).unwrap();
+    let month = Query::Month { account: LOCAL.into(), anchor: chrono::Local::now().date_naive(), query: String::new() };
+    let Data::Month(id, month, accounts, local) = read(&store, month, 0, &mut None, || false).unwrap() else { panic!() };
+    w.present_month(&id, month, accounts, local, &ui).unwrap();
+    assert_eq!(w.current().categories[0].name, "Work");
+    let list = Query::List {
+        account: LOCAL.into(), kind: "none".into(), tab: None, inbox_folder: None, all_folders: false, after: None, page: 0, label: false, conversations: false,
+        folder: String::new(), query: String::new(), expanded: String::new(),
+    };
+    let Data::List(_, _, local, _) = read(&store, list, 0, &mut None, || false).unwrap() else { panic!() };
+    assert_eq!(local[0].name, "Work");
+    // A refused restore can remove the master while both confirmations are open.
+    w.start_edit_category(&local[0].id, &ui);
+    w.start_delete_category(&local[0].id, &ui);
+    assert!(!ui.get_cat_edit_id().is_empty() && !ui.get_cat_delete_id().is_empty());
+    w.present(vec![], vec![], vec![], (0, 0), &ui).unwrap();
+    assert!(ui.get_cat_edit_id().is_empty() && ui.get_cat_delete_id().is_empty());
+    w.category_ops.push(LOCAL.into());
+    ui.set_busy(true);
+    w.present(vec![], vec![Account { id: "new".into(), ..Default::default() }], vec![], (0, 0), &ui).unwrap();
+    assert!(!ui.get_busy());
+    assert!(!crate::finish_category_op(&mut w, &ui, LOCAL, "categories-delete", false));
+    assert!(!ui.get_cat_manage_open() && crate::workspace_available(&ui));
 }
 
 #[cfg(test)]
@@ -480,6 +551,22 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("reader and picture threads end once the reader is dropped");
         assert_eq!(Arc::strong_count(&store), 1, "no thread keeps the store open");
+    }
+
+    #[test]
+    fn poisoned_slot_still_accepts_and_delivers_the_latest_request() {
+        let reader = Reader::manual();
+        let latest = reader.list.latest.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = latest.lock().unwrap_or_else(|e| e.into_inner());
+            panic!("simulate an interrupted reader");
+        }).join().is_err());
+        let generation = reader.request(Query::Month {
+            account: "a".into(),
+            anchor: chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            query: String::new(),
+        });
+        assert_eq!(reader.take(Lane::List).unwrap().0, generation);
     }
 
     #[test]

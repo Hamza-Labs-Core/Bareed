@@ -72,8 +72,8 @@ fn imap_uses_starttls_pinned_certificate_and_confirms_changes() {
     assert_eq!(events[0], json!({"ready":true}));
     assert_eq!(events[1], json!({"remote":key}));
     assert!(val(&events[2], "/error").contains("UID changed"));
-    // Proton categories are labels; "Bills" is not one Bridge exposes.
-    assert!(val(&events[3], "/error").contains("label"));
+    // Proton keeps colour categories local-only and acks locally instead of failing the queue.
+    assert_eq!(events[3], json!({"remote":key}));
     assert_eq!(events[4], json!({"remote":r#"["Archive",99,12]"#}));
     assert_eq!(state.lock().unwrap().moved_to.as_deref(), Some("Archive"));
     assert_eq!(events[5], json!({"ok":true}));
@@ -1703,6 +1703,526 @@ fn graph_sync_delta_validates_flag_status_like_locate() {
 }
 
 #[test]
+fn graph_master_categories_crud_and_message_uncategorize() {
+    let base = Arc::new(Mutex::new(String::new()));
+    let b2 = base.clone();
+    let need_settings = Arc::new(Mutex::new(false));
+    let ns2 = need_settings.clone();
+    let (url, log) = http(move |r| {
+        let base = b2.lock().unwrap().clone();
+        let (method, path, query, body) = parts(r);
+        if method == "POST" && path == "/token" {
+            return (
+                200,
+                json!({"access_token":"settings-live","refresh_token":"r2","expires_in":3600}).to_string(),
+            );
+        }
+        if *ns2.lock().unwrap() && path.contains("masterCategories") && !r.headers.contains("Bearer settings-live") {
+            return (403, json!({"error":{"code":"ErrorAccessDenied"}}).to_string());
+        }
+        match (method.as_str(), path.as_str(), query.as_str()) {
+            ("GET", "/v1.0/me/outlook/masterCategories", "") => (
+                200,
+                json!({
+                    "value":[{"id":"cat-1","displayName":"Bills","color":"preset0"}],
+                    "@odata.nextLink":format!("{base}/v1.0/me/outlook/masterCategories?page=2")
+                })
+                .to_string(),
+            ),
+            ("GET", "/v1.0/me/outlook/masterCategories", "page=2") => (
+                200,
+                json!({"value":[{"id":"cat-2","displayName":"Travel","color":"preset7"}]}).to_string(),
+            ),
+            ("POST", "/v1.0/me/outlook/masterCategories", _) => {
+                let name = val(&body, "/displayName");
+                let color = val(&body, "/color");
+                (201, json!({"id":format!("id-{name}"),"displayName":name,"color":color}).to_string())
+            }
+            ("PATCH", "/v1.0/me/outlook/masterCategories/cat-1", _) => {
+                let color = val(&body, "/color");
+                (200, json!({"id":"cat-1","displayName":"Bills","color":color}).to_string())
+            }
+            ("DELETE", "/v1.0/me/outlook/masterCategories/cat-1", _) => (204, String::new()),
+            ("DELETE", "/v1.0/me/outlook/masterCategories/gone", _) => {
+                (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string())
+            }
+            ("GET", "/v1.0/me/messages/m1", "$select=categories") => {
+                (200, json!({"categories":["Bills","Urgent"]}).to_string())
+            }
+            ("PATCH", "/v1.0/me/messages/m1", _) => (200, json!({"id":"m1"}).to_string()),
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+    *base.lock().unwrap() = url.clone();
+
+    // GET masterCategories follows @odata.nextLink.
+    let (events, result) = run_with(json!({"op":"categories","config":outlook(&url, &url)}), &[]);
+    result.unwrap();
+    assert_eq!(
+        events[0]["categories"],
+        json!([
+            {"id":"cat-1","displayName":"Bills","color":"preset0"},
+            {"id":"cat-2","displayName":"Travel","color":"preset7"}
+        ])
+    );
+
+    // POST create, PATCH recolor, rename (POST + DELETE), DELETE (including 404 idempotent).
+    log.lock().unwrap().clear();
+    let (events, result) = run_with(
+        json!({"op":"category-create","name":"Finance","color":"preset24","config":outlook(&url, &url)}),
+        &[],
+    );
+    result.unwrap();
+    assert_eq!(events[0]["category"]["id"], "id-Finance");
+    let (events, result) = run_with(
+        json!({"op":"category-recolor","id":"cat-1","color":"preset4","config":outlook(&url, &url)}),
+        &[],
+    );
+    result.unwrap();
+    assert_eq!(events[0]["category"]["color"], "preset4");
+    let (events, result) = run_with(
+        json!({"op":"category-create","name":"Invoices","color":"preset9","config":outlook(&url, &url)}),
+        &[],
+    );
+    result.unwrap();
+    assert_eq!(events[0]["category"], json!({"id":"id-Invoices","displayName":"Invoices","color":"preset9"}));
+    run_with(json!({"op":"category-delete","id":"cat-1","config":outlook(&url, &url)}), &[]).1.unwrap();
+    run_with(json!({"op":"category-delete","id":"gone","config":outlook(&url, &url)}), &[]).1.unwrap();
+
+    let calls: Vec<(String, String, Value)> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let (m, p, _, b) = parts(r);
+            (m, p, b)
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("POST".into(), "/v1.0/me/outlook/masterCategories".into(), json!({"displayName":"Finance","color":"preset24"})),
+            ("PATCH".into(), "/v1.0/me/outlook/masterCategories/cat-1".into(), json!({"color":"preset4"})),
+            ("POST".into(), "/v1.0/me/outlook/masterCategories".into(), json!({"displayName":"Invoices","color":"preset9"})),
+            ("DELETE".into(), "/v1.0/me/outlook/masterCategories/cat-1".into(), Value::Null),
+            ("DELETE".into(), "/v1.0/me/outlook/masterCategories/gone".into(), Value::Null),
+        ]
+    );
+
+    // A 403 triggers an automatic token upgrade with MailboxSettings.ReadWrite.
+    log.lock().unwrap().clear();
+    *need_settings.lock().unwrap() = true;
+    let (events, result) = run_with(json!({"op":"categories","config":outlook(&url, &url)}), &[]);
+    result.unwrap();
+    assert_eq!(events[0]["credentials"]["oauth"]["accessToken"], "settings-live");
+    assert_eq!(events[1]["categories"].as_array().unwrap().len(), 2);
+    assert!(log.lock().unwrap().iter().any(|r| r.path == "/token" && r.body.contains("MailboxSettings.ReadWrite")));
+    *need_settings.lock().unwrap() = false;
+
+    // Queue: categorize (case-insensitive dedup) and uncategorize PATCH exact category lists.
+    log.lock().unwrap().clear();
+    let (events, result) = run_with(
+        json!({"op":"queue","config":outlook(&url, &url)}),
+        &[
+            json!({"remote":"m1","action":{"type":"categorize","value":"bills"}}),
+            json!({"remote":"m1","action":{"type":"categorize","value":"Tax"}}),
+            json!({"remote":"m1","action":{"type":"uncategorize","value":"bills"}}),
+            Value::Null,
+        ],
+    );
+    result.unwrap();
+    assert_eq!(events, [json!({"ready":true}), json!({"remote":"m1"}), json!({"remote":"m1"}), json!({"remote":"m1"}), json!({"ok":true})]);
+    let patches: Vec<Value> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "PATCH")
+        .map(|r| parts(r).3)
+        .collect();
+    assert_eq!(
+        patches,
+        [
+            json!({"categories":["Bills","Urgent"]}),
+            json!({"categories":["Bills","Urgent","Tax"]}),
+            json!({"categories":["Urgent"]}),
+        ]
+    );
+}
+
+#[test]
+fn imap_keywords_round_trip_with_permanentflags_and_stay_local_without() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { allow_keywords: true, ..Default::default() }));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = json!({
+        "provider":"imap","email":"user@example.test","username":"user","password":"pw",
+        "imapHost":"127.0.0.1","imapPort":port,"imapTls":"STARTTLS",
+        "smtpHost":"127.0.0.1","smtpPort":1,"smtpTls":"STARTTLS"
+    });
+    let mut c = imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
+    c.login("user", "pw").unwrap();
+    let folders = imap::folders(&config, &mut c).unwrap();
+    let key = imap::remote_key("INBOX", 42, 7);
+
+    // With PERMANENTFLAGS \*: categorize adds Bareed-<base32>, sync reads it back, uncategorize removes it.
+    let res = imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Bills & Tax"}), |_| Ok(())).unwrap();
+    assert_eq!(res["remote"], key);
+    let flag = mime::category_flag("Bills & Tax");
+    assert!(state.lock().unwrap().keywords.contains(&flag));
+
+    // Sync reads the keyword back as the category name.
+    let (mut io, out) = capture(&[json!([key])]);
+    imap::sync(&mut io, &config, &mut c, &folders, &json!({})).unwrap();
+    let evs = events(&out);
+    let head_cats = evs
+        .iter()
+        .find_map(|e| e["heads"].as_array().and_then(|h| h.first()).map(|h| h["categories"].clone()))
+        .unwrap();
+    assert_eq!(head_cats, json!(["Bills & Tax"]));
+    let msg_cats = evs.iter().find_map(|e| e.get("message").map(|m| m["categories"].clone())).unwrap();
+    assert_eq!(msg_cats, json!(["Bills & Tax"]));
+
+    // Uncategorize removes the keyword with -FLAGS.
+    let res = imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Bills & Tax"}), |_| Ok(())).unwrap();
+    assert_eq!(res["remote"], key);
+    assert!(state.lock().unwrap().keywords.is_empty());
+
+    // A server advertising PERMANENTFLAGS \* that drops the keyword is reported.
+    state.lock().unwrap().forget_flags = true;
+    for refuse in [false, true] {
+        state.lock().unwrap().refuse_store = refuse;
+        let mut cursor = Value::Null;
+        let action = json!({"type":"categorize","value":"Lost"});
+        assert_eq!(imap::apply(&config, &mut c, &key, &action, |v| {
+            cursor = v.clone();
+            Ok(())
+        }).unwrap()["remote"], key);
+        assert_eq!(cursor["value"]["keywords"], false);
+    }
+    state.lock().unwrap().refuse_store = false;
+    for stale in [imap::remote_key("INBOX", 41, 7), imap::remote_key("INBOX", 42, 8)] {
+        let action = json!({"type":"uncategorize","value":"Lost"});
+        assert_eq!(imap::apply(&config, &mut c, &stale, &action, |_| Ok(())).unwrap()["remote"], stale);
+        assert!(imap::apply(&config, &mut c, &stale, &json!({"type":"flag"}), |_| Ok(())).is_err());
+    }
+    state.lock().unwrap().forget_flags = false;
+
+    // Without PERMANENTFLAGS \*: categorize/uncategorize succeed locally (no STORE sent) and sync retains local categories.
+    {
+        let mut s = state.lock().unwrap();
+        s.allow_keywords = false;
+        s.keywords.insert(flag.clone());
+        s.stored.clear();
+    }
+    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Local Only"}), |_| Ok(())).unwrap()["remote"], key);
+    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Local Only"}), |_| Ok(())).unwrap()["remote"], key);
+    assert!(state.lock().unwrap().stored.is_empty(), "must not send custom STORE without PERMANENTFLAGS \\*");
+    let (mut io, out) = capture(&[json!([])]);
+    imap::sync(&mut io, &config, &mut c, &folders, &json!({})).unwrap();
+    let head = events(&out)
+        .iter()
+        .find_map(|e| e["heads"].as_array().and_then(|h| h.first()).cloned())
+        .unwrap();
+    assert_eq!(head["localCategories"], true);
+    assert_eq!(head["categories"], json!(["Bills & Tax"]));
+    c.logout();
+}
+
+#[test]
+fn graph_rename_auth_retry_on_delete_never_repeats_post_and_consent_error_names_categories() {
+    let delete_attempts = Arc::new(Mutex::new(0usize));
+    let da2 = delete_attempts.clone();
+    let fail_consent = Arc::new(Mutex::new(false));
+    let fc2 = fail_consent.clone();
+    let (url, log) = http(move |r| {
+        let (method, path, _, body) = parts(r);
+        if method == "POST" && path == "/token" {
+            if *fc2.lock().unwrap() {
+                return (400, json!({"error":"invalid_grant"}).to_string());
+            }
+            return (
+                200,
+                json!({"access_token":"upgraded-token","refresh_token":"r-upgraded","expires_in":3600}).to_string(),
+            );
+        }
+        match (method.as_str(), path.as_str()) {
+            ("POST", "/v1.0/me/outlook/masterCategories") => (
+                201,
+                json!({"id":"g-new","displayName":body["displayName"],"color":body["color"]}).to_string(),
+            ),
+            ("DELETE", "/v1.0/me/outlook/masterCategories/g-old") => {
+                let mut n = da2.lock().unwrap();
+                *n += 1;
+                if *n == 1 && !r.headers.contains("Bearer upgraded-token") {
+                    return (403, json!({"error":{"code":"ErrorAccessDenied"}}).to_string());
+                }
+                (204, String::new())
+            }
+            ("GET", "/v1.0/me/outlook/masterCategories") => {
+                (403, json!({"error":{"code":"ErrorAccessDenied"}}).to_string())
+            }
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+
+    // POST succeeds on initial token; DELETE gets 403 -> retries ONLY DELETE after token upgrade.
+    let (events, result) = run_with(
+        json!({"op":"category-create","name":"Finance","color":"preset4","config":outlook(&url, &url)}),
+        &[],
+    );
+    result.unwrap();
+    assert_eq!(events[0]["category"]["id"], "g-new");
+    let (events, result) = run_with(
+        json!({"op":"category-delete","id":"g-old","config":outlook(&url, &url)}),
+        &[],
+    );
+    result.unwrap();
+    assert_eq!(events[0]["credentials"]["oauth"]["refreshToken"], "r-upgraded");
+    let posts = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == "/v1.0/me/outlook/masterCategories")
+        .count();
+    let deletes = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "DELETE" && r.path == "/v1.0/me/outlook/masterCategories/g-old")
+        .count();
+    assert_eq!(posts, 1, "403 on DELETE must not repeat POST");
+    assert_eq!(deletes, 2, "DELETE retried once with upgraded token");
+
+    // Missing MailboxSettings.ReadWrite consent produces category-specific error, not automatic replies.
+    *fail_consent.lock().unwrap() = true;
+    let (_, err) = run_with(json!({"op":"categories","config":outlook(&url, &url)}), &[]);
+    let msg = err.unwrap_err().to_string();
+    assert_eq!(msg, crate::categories::NEEDS_CONSENT);
+    assert!(msg.to_lowercase().contains("categories"), "{msg}");
+    assert!(!msg.to_lowercase().contains("automatic replies"), "{msg}");
+}
+
+#[test]
+fn imap_empty_omitted_specific_permanentflags_oversized_unicode_and_stored_spelling() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        allow_keywords: true,
+        exact_remove_case: true,
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = json!({
+        "provider":"imap","email":"user@example.test","username":"user","password":"pw",
+        "imapHost":"127.0.0.1","imapPort":port,"imapTls":"STARTTLS",
+        "smtpHost":"127.0.0.1","smtpPort":1,"smtpTls":"STARTTLS"
+    });
+    let mut c = imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
+    c.login("user", "pw").unwrap();
+    let folders = imap::folders(&config, &mut c).unwrap();
+    let key = imap::remote_key("INBOX", 42, 7);
+
+    // 1. Omitted PERMANENTFLAGS, empty PERMANENTFLAGS (), and specific-only PERMANENTFLAGS (no \*):
+    //    apply keeps local-only (no STORE) and sync retains local categories so local categories survive.
+    let specific = format!(r"\Seen \Flagged {}", mime::category_flag("Bills"));
+    for ov in [None, Some(String::new()), Some(specific)] {
+        {
+            let mut s = state.lock().unwrap();
+            s.permanent_flags_override = Some(ov.clone());
+            s.stored.clear();
+        }
+        assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Bills"}), |_| Ok(())).unwrap()["remote"], key);
+        assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Bills"}), |_| Ok(())).unwrap()["remote"], key);
+        assert!(state.lock().unwrap().stored.is_empty(), "must not STORE for {ov:?}");
+        let (mut io, out) = capture(&[json!([key])]);
+        imap::sync(&mut io, &config, &mut c, &folders, &json!({})).unwrap();
+        let evs = events(&out);
+        let head = evs.iter().find_map(|e| e["heads"].as_array().and_then(|h| h.first()).cloned()).unwrap();
+        assert_eq!(head["localCategories"], true);
+        let msg = evs.iter().find_map(|e| e.get("message").cloned()).unwrap();
+        assert_eq!(msg["localCategories"], true);
+    }
+
+    // 2. Oversized Unicode category name exceeds MAX_IMAP_KEYWORD_LEN -> kept local-only, no STORE.
+    let long_unicode = "🚀".repeat(60); // 240 UTF-8 bytes -> >384 Base32 bytes (>200 limit)
+    assert!(mime::category_flag(&long_unicode).len() > mime::MAX_IMAP_KEYWORD_LEN);
+    assert!(mime::category_flag_checked(&long_unicode).is_none());
+    {
+        let mut s = state.lock().unwrap();
+        s.permanent_flags_override = None;
+        s.stored.clear();
+    }
+    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":long_unicode}), |_| Ok(())).unwrap()["remote"], key);
+    assert!(state.lock().unwrap().stored.is_empty(), "oversized keyword must never be sent to IMAP STORE");
+
+    // 3. Removal uses the exact stored keyword spelling (both lowercase keyword and case-variant name).
+    let stored_lower_flag = mime::category_flag("bills").to_lowercase();
+    {
+        let mut s = state.lock().unwrap();
+        s.keywords.clear();
+        s.keywords.insert(stored_lower_flag.clone());
+        s.stored.clear();
+    }
+    // Uncategorizing "Bills" removes the server's exact "bareed-<base32('bills')>" spelling!
+    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Bills"}), |_| Ok(())).unwrap()["remote"], key);
+    assert!(state.lock().unwrap().keywords.is_empty(), "stored keyword removed with exact spelling");
+    assert!(
+        state.lock().unwrap().stored.iter().any(|cmd| cmd.contains(&format!("-FLAGS ({stored_lower_flag})"))),
+        "STORE must use exact stored spelling: {:?}",
+        state.lock().unwrap().stored
+    );
+    c.logout();
+}
+
+#[test]
+fn imap_keyword_cache_expires_and_apply_tracks_acl_changes() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { allow_keywords: true, ..Default::default() }));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = json!({"provider":"imap"});
+    let mut c = imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
+    c.login("user", "pw").unwrap();
+    let key = imap::remote_key("INBOX", 42, 7);
+    let mut cursor = json!({"validity":42,"keywords":true,"checkedAt":chrono::Utc::now().timestamp()-86400});
+    state.lock().unwrap().readonly = true;
+    for (i, readonly) in [true, false, true].into_iter().enumerate() {
+        state.lock().unwrap().readonly = readonly;
+        let (mut io, out) = capture(&[json!([])]);
+        imap::sync(&mut io, &config, &mut c, &[json!({"id":"INBOX"})], &json!({"INBOX":cursor})).unwrap();
+        let rows = events(&out);
+        let head = rows.iter().find(|e| e["heads"].is_array()).unwrap();
+        assert_eq!(head["heads"][0]["localCategories"] == true, readonly);
+        if let Some(row) = rows.iter().find(|e| e["cursor"] == "INBOX") {
+            assert_eq!(row["value"]["keywords"], !readonly);
+            assert!(row["value"]["checkedAt"].as_i64().unwrap() > cursor["checkedAt"].as_i64().unwrap());
+        }
+        state.lock().unwrap().readonly = !readonly;
+        imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":format!("Work{i}")}), |event| {
+            cursor = event["value"].clone();
+            Ok(())
+        }).unwrap();
+        assert_eq!(cursor["keywords"], readonly);
+    }
+    assert_eq!(state.lock().unwrap().selects, 4);
+}
+
+#[test]
+fn readonly_and_acl_mailboxes_sync_locally_and_cache_keyword_access_by_validity() {
+    for refuse in [false, true] {
+        let cert = cert();
+        let state = Arc::new(Mutex::new(ImapState {
+            allow_keywords: true, readonly: !refuse, refuse_select: refuse, ..Default::default()
+        }));
+        let port = imap(cert.server.clone(), state.clone());
+        let config = json!({"provider":"imap"});
+        let mut c = imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
+        c.login("user", "pw").unwrap();
+        let key = imap::remote_key("INBOX", 42, 7);
+        let mut cursors = json!({});
+        for expected in [1, 1, 2] {
+            if expected == 2 {
+                cursors["INBOX"]["validity"] = json!(41);
+            }
+            let (mut io, out) = capture(&[json!([key])]);
+            imap::sync(&mut io, &config, &mut c, &[json!({"id":"INBOX"})], &cursors).unwrap();
+            let rows = events(&out);
+            assert!(rows.iter().any(|e| e["heads"][0]["localCategories"] == true));
+            assert!(rows.iter().any(|e| e["message"]["localCategories"] == true));
+            for e in rows.iter().filter(|e| e["cursor"] == "INBOX") {
+                cursors["INBOX"] = e["value"].clone();
+            }
+            assert_eq!(state.lock().unwrap().selects, expected);
+        }
+        imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Work"}), |_| Ok(())).unwrap();
+        assert!(state.lock().unwrap().stored.is_empty());
+    }
+}
+
+#[test]
+fn graph_category_mutations_distinguish_refusal_from_uncertain_delivery() {
+    for status in [0, 400, 408, 422, 429, 500, 503] {
+        let (url, _) = http(move |_| (status, "{}".into()));
+        let graph = graph::Graph::new("live", &test_env(&url));
+        for error in [graph.create_category("New", "preset0").unwrap_err(), graph.delete_category("old").unwrap_err()] {
+            let failure = provider_error(error.as_ref());
+            assert_eq!(failure["uncertain"], matches!(status, 0 | 408 | 429 | 500 | 503), "{status}");
+        }
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let graph = graph::Graph::new("live", &test_env(&url));
+    let error = graph.create_category("New", "preset0").unwrap_err();
+    assert_eq!(provider_error(error.as_ref())["uncertain"], false);
+}
+
+#[test]
+fn keyword_refusal_survives_actions_and_expiry_until_store_or_new_validity() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { allow_keywords: true, refuse_store: true, ..Default::default() }));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = json!({"provider":"imap"});
+    let mut c = imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
+    c.login("user", "pw").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::store::Store::open(dir.path()).unwrap();
+    let key = imap::remote_key("INBOX", 42, 7);
+    let save = |v: &Value| db.set_cursor("a", "INBOX", &v["value"]);
+    let action = json!({"type":"categorize","value":"Work"});
+    imap::apply(&config, &mut c, &key, &action, save).unwrap();
+    state.lock().unwrap().refuse_store = false;
+    imap::apply(&config, &mut c, &key, &json!({"type":"mark read"}), save).unwrap();
+    state.lock().unwrap().readonly = true;
+    imap::apply(&config, &mut c, &key, &action, save).unwrap();
+    state.lock().unwrap().readonly = false;
+    let mut cursors = db.cursors("a").unwrap();
+    assert_eq!(cursors["INBOX"]["storeRefused"], true);
+    for validity in [42, 41] {
+        cursors["INBOX"]["checkedAt"] = json!(0);
+        cursors["INBOX"]["validity"] = json!(validity);
+        let (mut io, out) = capture(&[json!([])]);
+        imap::sync(&mut io, &config, &mut c, &[json!({"id":"INBOX"})], &cursors).unwrap();
+        let rows = events(&out);
+        assert!(rows.iter().any(|e| e["cursor"] == "INBOX" && e["value"]["keywords"] == (validity != 42)));
+        assert!(rows.iter().any(|e| e["heads"].is_array() && (e["heads"][0]["localCategories"] == true) == (validity == 42)));
+    }
+    imap::apply(&config, &mut c, &key, &action, save).unwrap();
+    assert_eq!(db.cursors("a").unwrap()["INBOX"]["keywords"], true);
+}
+
+#[test]
+fn keyword_errors_only_downgrade_on_definitive_refusal() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { allow_keywords: true, ..Default::default() }));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = json!({"provider":"imap"});
+    let mut c = imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
+    c.login("user", "pw").unwrap();
+    let key = imap::remote_key("INBOX", 42, 7);
+    let action = json!({"type":"categorize","value":"Work"});
+    for error in ["NO [UNAVAILABLE]", "NO [INUSE]", "NO [SERVERBUG]", "NO [OVERQUOTA]", "NO [CORRUPTION]",
+                  "NO [EXPIRED]", "NO [AUTHENTICATIONFAILED]", "NO try later", "NO text [CANNOT]"] {
+        state.lock().unwrap().store_error = Some(error);
+        assert!(imap::apply(&config, &mut c, &key, &action, |_| panic!("{error}")).is_err());
+    }
+    for error in ["BAD invalid", "NO [cannot]", "NO [LIMIT]", "NO [NOPERM]", "NO [READ-ONLY]", "NO [CLIENTBUG]"] {
+        state.lock().unwrap().store_error = Some(error);
+        let mut cursor = Value::Null;
+        imap::apply(&config, &mut c, &key, &action, |v| { cursor = v["value"].clone(); Ok(()) }).unwrap();
+        assert_eq!(cursor["storeRefused"], true, "{error}");
+        assert_eq!(cursor["keywords"], false);
+    }
+    for error in [Some("NO [NONEXISTENT]"), Some("NO [EXPUNGEISSUED]"), None] {
+        state.lock().unwrap().store_error = error;
+        state.lock().unwrap().vanish_after_store = error.is_none();
+        assert_eq!(imap::apply(&config, &mut c, &key, &action, |_| panic!("vanished")).unwrap()["remote"], key);
+    }
+    state.lock().unwrap().select_error = Some("NO [UNAVAILABLE]");
+    assert!(imap::apply(&config, &mut c, &key, &action, |_| panic!("transient SELECT")).is_err());
+    let (mut io, _) = capture(&[]);
+    assert!(imap::sync(&mut io, &config, &mut c, &[json!({"id":"INBOX"})], &json!({})).is_err());
+}
+
+#[test]
 fn graph_inference_classification_sync_patch_and_overrides() {
     let base = Arc::new(Mutex::new(String::new()));
     let b2 = base.clone();
@@ -2520,8 +3040,8 @@ fn imap_timed_move_refuses_unchecked_scan_folders_and_keeps_transport_errors() {
             "messageId":"<invoice-07@example.test>",
             "identity":identity,
         });
-        assert!(imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &action("INBOX")).is_err());
-        let err = imap::apply(&config, &mut c, &imap::remote_key("Vanished", 42, 7), &action("Vanished"))
+        assert!(imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &action("INBOX"), |_| Ok(())).is_err());
+        let err = imap::apply(&config, &mut c, &imap::remote_key("Vanished", 42, 7), &action("Vanished"), |_| Ok(()))
             .expect_err("unchecked folder or disconnect during locate_timed must retry, never bind");
         assert_eq!(super::outcome(err.as_ref()), super::Outcome::Retry, "{failure}: {err}");
         assert_eq!(c.is_poisoned(), failure == "disconnect", "{failure}");
@@ -2544,7 +3064,7 @@ fn imap_timed_move_refuses_unchecked_scan_folders_and_keeps_transport_errors() {
         "messageId":"<invoice-07@example.test>",
         "identity":identity,
     });
-    let result = imap::apply(&config, &mut c, &imap::remote_key("Vanished", 42, 7), &action).unwrap();
+    let result = imap::apply(&config, &mut c, &imap::remote_key("Vanished", 42, 7), &action, |_| Ok(())).unwrap();
     assert_eq!(result["gone"], true);
     assert_eq!(result["remote"], imap::remote_key("INBOX", 42, 7));
     assert_eq!(result["folder"], "INBOX");
@@ -2633,7 +3153,7 @@ fn imap_locate_timed_treats_unchecked_no_folders_as_uncertain_not_gone() {
             "messageId":"<missing@example.test>",
             "identity":identity,
         });
-        let err = imap::apply(&config, &mut c, &imap::remote_key("Vanished", 42, 7), &action)
+        let err = imap::apply(&config, &mut c, &imap::remote_key("Vanished", 42, 7), &action, |_| Ok(()))
             .expect_err("unchecked NO folder during locate_timed must retry, never answer gone");
         assert_eq!(
             super::outcome(err.as_ref()),
@@ -2831,7 +3351,7 @@ fn imap_locate_timed_checks_identity_uniqueness_and_destination_ack() {
         "messageId":"<invoice-07@example.test>",
         "identity":identity,
     });
-    let err = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &snooze)
+    let err = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &snooze, |_| Ok(()))
         .expect_err("duplicate copies must retry, never bind");
     assert_eq!(super::outcome(err.as_ref()), super::Outcome::Retry, "{err}");
 
@@ -2846,7 +3366,7 @@ fn imap_locate_timed_checks_identity_uniqueness_and_destination_ack() {
     let port = imap(cert.server.clone(), mismatch_state);
     let config = proton(&cert, port, 1);
     let mut c = imap::open(&config).unwrap();
-    let err = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &snooze)
+    let err = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &snooze, |_| Ok(()))
         .expect_err("non-matching Message-ID hit must retry, never bind");
     assert_eq!(super::outcome(err.as_ref()), super::Outcome::Retry, "{err}");
 
@@ -2861,14 +3381,14 @@ fn imap_locate_timed_checks_identity_uniqueness_and_destination_ack() {
     let port = imap(cert.server.clone(), moved_state);
     let config = proton(&cert, port, 1);
     let mut c = imap::open(&config).unwrap();
-    let manual = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &snooze).unwrap();
+    let manual = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &snooze, |_| Ok(())).unwrap();
     assert_eq!(manual["gone"], true, "unattempted move at destination must be gone: {manual}");
     assert_eq!(manual["folder"], "Folders/Snoozed");
     assert_eq!(manual["remote"], imap::remote_key("Folders/Snoozed", 99, 12));
 
     let mut attempted_snooze = snooze.clone();
     attempted_snooze["attempted"] = json!(true);
-    let ack = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &attempted_snooze).unwrap();
+    let ack = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &attempted_snooze, |_| Ok(())).unwrap();
     assert!(ack.get("gone").is_none(), "attempted move already at destination must ack, not gone: {ack}");
     assert_eq!(ack["remote"], imap::remote_key("Folders/Snoozed", 99, 12));
 }
@@ -2898,7 +3418,7 @@ fn imap_locate_timed_rejects_missing_last_or_dest_folder_in_list() {
         "identity":identity,
         "attempted":true,
     });
-    let err = imap::apply(&config, &mut c, &imap::remote_key("Archive", 99, 7), &action)
+    let err = imap::apply(&config, &mut c, &imap::remote_key("Archive", 99, 7), &action, |_| Ok(()))
         .expect_err("omitting last-confirmed folder from LIST must retry, never answer gone");
     assert_eq!(super::outcome(err.as_ref()), super::Outcome::Retry, "{err}");
 
@@ -2922,7 +3442,7 @@ fn imap_locate_timed_rejects_missing_last_or_dest_folder_in_list() {
         "identity":identity,
         "attempted":true,
     });
-    let err2 = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &action2)
+    let err2 = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &action2, |_| Ok(()))
         .expect_err("omitting move destination from LIST must retry, never answer gone");
     assert_eq!(super::outcome(err2.as_ref()), super::Outcome::Retry, "{err2}");
 }

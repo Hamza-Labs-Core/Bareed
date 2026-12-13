@@ -232,10 +232,16 @@ fn flagged_mail_stored_before_summaries_named_folders_keeps_its_folder() {
 #[test]
 fn a_woken_message_is_found_by_its_date_not_its_wake() {
     let (_tmp, s) = mailbox();
+    for id in ["1", "5"] {
+        s.mail_action("a", id, json!({"type":"categorize","value":"Work"})).unwrap();
+    }
     // Budget (5 January) snoozes and wakes long after every other message.
     s.mail_action("a", "5", json!({"type":"snooze","value":"Snoozed","at":1800000000,"inbox":"Inbox"})).unwrap();
     s.mail_action("a", "5", json!({"type":"wake","inbox":"Inbox","now":1800000000000000_i64})).unwrap();
     let (inbox, all) = (Scope::Folder("Inbox".into()), Scope::All);
+    let label = Scope::Label("Work".into());
+    assert_eq!(ids(&s, &label, "is:unread"), ["5", "1"]);
+    assert_eq!(ids(&s, &label, "category:Work before:2026-02-01"), ["5"]);
     // It lists first in its folder, where its wake puts it...
     assert_eq!(ids(&s, &inbox, "is:unread"), ["5", "1"]);
     // ...but date bounds judge it by when it arrived.

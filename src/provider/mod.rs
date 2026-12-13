@@ -118,7 +118,7 @@ fn is_throttled(e: &(dyn std::error::Error + 'static)) -> bool {
 }
 /// The queue's answer for a change that failed.
 fn failure(e: &(dyn std::error::Error + 'static)) -> Value {
-    let mut answer = json!({"error":e.to_string().chars().take(300).collect::<String>()});
+    let mut answer = provider_error(e);
     match outcome(e) {
         Outcome::Refused => answer["refused"] = json!(true),
         Outcome::Gone => answer["gone"] = json!(true),
@@ -219,9 +219,13 @@ fn watch_parent() {
     });
 }
 
-pub(crate) fn error_event(e: &(dyn std::error::Error + 'static)) -> Value {
-    let message: String = e.to_string().chars().take(300).collect();
-    json!({"error":message,"uncertain":e.is::<Uncertain>(),"permanent":e.is::<smtp::Permanent>()})
+pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
+    json!({
+        "error":e.to_string().chars().take(300).collect::<String>(),
+        "uncertain":e.downcast_ref::<Uncertain>().is_some(),
+        "status":graph::status_of(e),
+        "permanent":e.is::<smtp::Permanent>()
+    })
 }
 
 /// Entry point for `--provider`. Never returns.
@@ -231,7 +235,7 @@ pub fn main() -> ! {
     let mut io = Io::new(std::io::BufReader::new(std::io::stdin()), std::io::stdout());
     let outcome = io.receive().and_then(|req| run(&mut io, req, &Env::default()));
     if let Err(e) = outcome {
-        let _ = io.emit(&error_event(e.as_ref()));
+        let _ = io.emit(&provider_error(e.as_ref()));
     }
     std::process::exit(0)
 }
@@ -243,16 +247,45 @@ pub fn main() -> ! {
 /// poisoned (`stop == true`), marks the failure `"disconnected": true` and
 /// ends the queue so the caller stops immediately without burning attempts on
 /// remaining items.
-fn queue(io: &mut Io, mut each: impl FnMut(&Value) -> (Result<Value>, bool)) -> Result<()> {
+fn queue(io: &mut Io, mut each: impl FnMut(&mut Io, &Value) -> (Result<Value>, bool)) -> Result<()> {
     io.emit(&json!({"ready":true}))?;
     loop {
         let job = io.receive()?;
         if job.is_null() {
             break;
         }
+        if let Some(items) = job["batch"].as_array() {
+            let mut list = Vec::with_capacity(items.len());
+            let mut disconnected = false;
+            for item in items {
+                if disconnected {
+                    list.push(json!({"error":"The mail server closed the connection.","disconnected":true}));
+                    continue;
+                }
+                let (result, stop) = each(io, item);
+                match result {
+                    Ok(reply) => list.push(reply),
+                    Err(e) => {
+                        let mut answer = failure(e.as_ref());
+                        if stop {
+                            answer["disconnected"] = json!(true);
+                        }
+                        list.push(answer);
+                    }
+                }
+                if stop {
+                    disconnected = true;
+                }
+            }
+            io.emit(&json!({"results": list}))?;
+            if disconnected {
+                break;
+            }
+            continue;
+        }
         // Report each failure and keep going, so one bad message cannot
         // reorder or block later changes, unless the connection itself failed.
-        let (result, stop) = each(&job);
+        let (result, stop) = each(io, &job);
         match result {
             Ok(answer) => io.emit(&answer)?,
             Err(e) => {
@@ -268,6 +301,44 @@ fn queue(io: &mut Io, mut each: impl FnMut(&Value) -> (Result<Value>, bool)) -> 
         }
     }
     io.emit(&json!({"ok":true}))
+}
+
+/// Runs one Graph call that may require `MailboxSettings.ReadWrite`. On
+/// 401/403, refreshes using the latest rotated `config`, persists the new
+/// credentials, updates `config` and `g`, and retries only this single call.
+fn with_settings<T>(
+    io: &mut Io,
+    config: &mut Value,
+    g: &mut graph::Graph,
+    env: &Env,
+    needs_consent: &str,
+    f: impl Fn(&graph::Graph) -> Result<T>,
+) -> Result<T> {
+    let result = (|| match f(g) {
+        Ok(v) => Ok(v),
+        Err(e) if matches!(graph::status_of(e.as_ref()), Some(401 | 403)) => {
+            let (token, fresh) = oauth::settings_access(config, env, needs_consent)?;
+            config["oauth"] = fresh.clone();
+            io.emit(&json!({"credentials":{"oauth":fresh}}))?;
+            *g = graph::Graph::new(&token, env);
+            f(g).map_err(|err| {
+                if graph::status_of(err.as_ref()) == Some(403) {
+                    needs_consent.to_owned().into()
+                } else {
+                    err
+                }
+            })
+        }
+        Err(e) => Err(e),
+    })();
+    if needs_consent == crate::categories::NEEDS_CONSENT {
+        let missing = matches!(&result, Err(e) if e.to_string() == needs_consent);
+        if missing || (result.is_ok() && config["categoryConsentMissing"] == true) {
+            config["categoryConsentMissing"] = json!(missing);
+            io.emit(&json!({"credentials":{"categoryConsentMissing":missing}}))?;
+        }
+    }
+    result
 }
 
 fn queue_graph(io: &mut Io, g: &graph::Graph) -> Result<()> {
@@ -320,7 +391,8 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             }
             // Automatic replies need a token that may manage mailbox settings.
             if matches!(op.as_str(), "auto-replies" | "set-auto-replies") {
-                let (token, fresh) = oauth::settings_access(&config, env)?;
+                let (token, fresh) = oauth::settings_access(&config, env, crate::autoreply::NEEDS_CONSENT)?;
+                config["oauth"] = fresh.clone();
                 io.emit(&json!({"credentials":{"oauth":fresh}}))?;
                 let g = graph::Graph::new(&token, env);
                 let setting = if op == "auto-replies" { g.auto_replies()? } else { g.set_auto_replies(&data["setting"])? };
@@ -328,15 +400,16 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             }
             let (token, fresh) = oauth::access(&config, env)?;
             if let Some(fresh) = fresh {
-                if op == "connect" {
-                    config["oauth"] = fresh;
-                } else {
+                // Keep config in sync with rotated tokens so a later settings
+                // upgrade in this same job uses the latest refresh token.
+                config["oauth"] = fresh.clone();
+                if op != "connect" {
                     // The desktop process saves rotated tokens before anything else.
                     io.emit(&json!({"credentials":{"oauth":fresh}}))?;
                 }
             }
             // Sending and downloading files may move tens of megabytes.
-            let g = if op == "attachments" && data["inline"] == true {
+            let mut g = if op == "attachments" && data["inline"] == true {
                 // One background picture worker serves the whole reading pane.
                 graph::Graph::with_timeout(&token, env, 10)
             } else if matches!(op.as_str(), "send" | "attachments") {
@@ -382,6 +455,35 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     }
                     io.emit(&json!({"folders":g.folders()?}))
                 }
+                "categories" => {
+                    let list = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
+                        Ok(json!(g.master_categories()?))
+                    })?;
+                    io.emit(&json!({"categories":list}))
+                }
+                "category-create" => {
+                    let name = val(&data, "/name");
+                    let color = val(&data, "/color");
+                    let created = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
+                        g.create_category(&name, &color)
+                    })?;
+                    io.emit(&json!({"category":created}))
+                }
+                "category-recolor" => {
+                    let id = val(&data, "/id");
+                    let color = val(&data, "/color");
+                    let updated = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
+                        g.recolor_category(&id, &color)
+                    })?;
+                    io.emit(&json!({"category":updated}))
+                }
+                "category-delete" => {
+                    let id = val(&data, "/id");
+                    with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
+                        g.delete_category(&id)
+                    })?;
+                    io.emit(&json!({"ok":true}))
+                }
                 "list-organizer" => g.list_organizer(io, &data),
                 "organizer" => io.emit(&g.organizer(&data)?),
                 "rsvp" => io.emit(&g.respond(&data)?),
@@ -401,6 +503,14 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 "sync" => {
                     let folders = g.folders()?;
                     io.emit(&json!({"folders":folders}))?;
+                    if config["categoryConsentMissing"] != true {
+                        match with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
+                            Ok(json!(g.master_categories()?))
+                        }) {
+                            Ok(list) => io.emit(&json!({"masterCategories":list}))?,
+                            Err(_) => {}
+                        }
+                    }
                     graph::sync(io, &g, &folders, &data["cursors"])?;
                     if let Ok(overrides) = g.classification_overrides() {
                         io.emit(&json!({"classificationOverrides":overrides}))?;
@@ -440,12 +550,12 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             }
             let mut c = imap::open(&config)?;
             let result = match op.as_str() {
-                "queue" => queue(io, |job| {
+                "queue" => queue(io, |io, job| {
                     let remote = val(job, "/remote");
                     let res = if job["reconcile"] == true {
                         imap::locate(&config, &mut c, &remote, &job["message"])
                     } else {
-                        imap::apply(&config, &mut c, &remote, &job["action"])
+                        imap::apply(&config, &mut c, &remote, &job["action"], |event| io.emit(event))
                     };
                     (res, c.is_poisoned())
                 }),

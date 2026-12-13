@@ -1,5 +1,5 @@
 //! Search queries like Outlook's: free text combined with `from:`, `to:`,
-//! `subject:`, `has:attachment`, `is:unread`, `is:read`, `is:flagged`,
+//! `subject:`, `category:`, `has:attachment`, `is:unread`, `is:read`, `is:flagged`,
 //! `before:` and `after:` (dates as YYYY-MM-DD). Values with spaces go in
 //! double quotes: `subject:"quarterly report"`, `"exact phrase"`.
 //!
@@ -18,6 +18,8 @@ pub struct Filter {
     pub to: Vec<String>,
     /// Each must appear in the subject.
     pub subject: Vec<String>,
+    /// Each category must match an assigned name, ignoring case.
+    pub categories: Vec<String>,
     pub attachment: bool,
     /// `is:unread` (Some(false)) or `is:read` (Some(true)).
     pub read: Option<bool>,
@@ -43,7 +45,7 @@ struct Term {
     key: String,
     value: String,
 }
-const KEYS: &[&str] = &["from", "to", "subject", "has", "is", "before", "after"];
+const KEYS: &[&str] = &["from", "to", "subject", "category", "has", "is", "before", "after"];
 
 /// Splits a query into terms. Double quotes group words, also after `key:`;
 /// an unclosed quote runs to the end, so a query being typed still parses.
@@ -104,6 +106,7 @@ pub fn parse(query: &str) -> Result<Filter, String> {
             "from" => f.from.push(t.value),
             "to" => f.to.push(t.value),
             "subject" => f.subject.push(t.value),
+            "category" => f.categories.push(t.value),
             "has" => match t.value.as_str() {
                 "attachment" | "attachments" => f.attachment = true,
                 other => return Err(format!("has: takes has:attachment, not \"{other}\".")),

@@ -183,6 +183,23 @@ pub struct ImapState {
     /// Runs once, before the server answers the first FETCH of whole
     /// messages: a test acts there while a sync waits for mail.
     pub on_body_fetch: Option<Box<dyn FnOnce() + Send>>,
+    /// When true, advertises PERMANENTFLAGS (\Seen \Flagged \*) and persists custom keywords.
+    pub allow_keywords: bool,
+    pub refuse_store: bool,
+    pub store_error: Option<&'static str>,
+    pub select_error: Option<&'static str>,
+    pub vanish_after_store: bool,
+    pub readonly: bool,
+    pub refuse_select: bool,
+    pub selects: usize,
+    /// Optional override for the SELECT PERMANENTFLAGS response:
+    /// `None` uses `allow_keywords`; `Some(None)` omits PERMANENTFLAGS;
+    /// `Some(Some(flags))` sends `* OK [PERMANENTFLAGS (<flags>)]`.
+    pub permanent_flags_override: Option<Option<String>>,
+    /// When true, `-FLAGS` removes keywords only on exact case match.
+    pub exact_remove_case: bool,
+    pub keywords: std::collections::BTreeSet<String>,
+    pub stored: Vec<String>,
 }
 impl ImapState {
     /// Where the invoice is and its UID there.
@@ -212,6 +229,16 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
             let (tag, cmd, rest) = (parts[0], parts.get(1).copied().unwrap_or("").to_uppercase(), parts.get(2).copied().unwrap_or(""));
             let sub = rest.split(' ').next().unwrap_or("").to_uppercase();
             let mut s = state.lock().unwrap();
+            let current_flags = |s: &ImapState| -> String {
+                let mut list: Vec<String> = vec![];
+                if s.seen {
+                    list.push(r"\Seen".into());
+                }
+                for kw in &s.keywords {
+                    list.push(kw.clone());
+                }
+                list.join(" ")
+            };
             match (cmd.as_str(), sub.as_str()) {
                 ("CAPABILITY", _) => {
                     c.say(if s.namespace.is_some() { "* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE NAMESPACE" } else { "* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE" })
@@ -297,12 +324,33 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     continue;
                 }
                 ("SELECT" | "EXAMINE", _) => {
+                    if cmd == "SELECT" {
+                        s.selects += 1;
+                        if let Some(error) = s.select_error {
+                            c.say(&format!("{tag} {error}"));
+                            continue;
+                        }
+                        if s.refuse_select {
+                            c.say(&format!("{tag} NO [NOPERM] insufficient rights"));
+                            continue;
+                        }
+                    }
                     selected = rest.trim_matches('"').to_owned();
                     let n = s.messages().iter().filter(|m| m.0 == selected).count();
                     let v = if selected == "INBOX" { 42 } else { 99 };
                     c.say(&format!("* {n} EXISTS"));
                     c.say(&format!("* OK [UIDVALIDITY {v}] valid"));
-                    c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged)] limited");
+                    match &s.permanent_flags_override {
+                        _ if cmd == "EXAMINE" => c.say("* OK [PERMANENTFLAGS ()] read only"),
+                        Some(None) => {}
+                        Some(Some(flags)) => c.say(&format!("* OK [PERMANENTFLAGS ({flags})] custom")),
+                        None if s.allow_keywords => {
+                            c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged \*)] keywords allowed");
+                        }
+                        None => {
+                            c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged)] limited");
+                        }
+                    }
                 }
                 ("UID", "SEARCH") if s.hang_up_on_lookup && rest.to_uppercase().contains("HEADER MESSAGE-ID") => return,
                 ("UID", "SEARCH") if s.odd_search && rest.to_uppercase().contains("HEADER MESSAGE-ID") => {
@@ -339,6 +387,10 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     c.say("* 1 FETCH (UID 12 FLAGS ())");
                 }
                 ("UID", "FETCH") => {
+                    if s.vanish_after_store && selected == "INBOX" && rest.ends_with("(FLAGS)") {
+                        c.say(&format!("{tag} OK gone"));
+                        continue;
+                    }
                     let set: Vec<u32> = rest.split(' ').nth(1).unwrap_or("").split(',').filter_map(|u| u.parse().ok()).collect();
                     let upper = rest.to_uppercase();
                     if s.unsolicited {
@@ -350,7 +402,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         }
                     }
                     for (i, (_, uid, raw, date)) in s.messages().into_iter().filter(|m| m.0 == selected && set.contains(&m.1)).enumerate() {
-                        let flags = if s.seen && raw == INVOICE { r"\Seen" } else { "" };
+                        let flags = if raw == INVOICE { current_flags(&s) } else { String::new() };
                         let n = i + 1;
                         if upper.contains("BODY.PEEK[HEADER]") && s.undated.contains(&uid) {
                             let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
@@ -379,13 +431,43 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     }
                 }
                 ("UID", "STORE") => {
+                    s.stored.push(rest.to_owned());
                     if let Some(reply) = s.store_reply.clone() {
                         c.say(&format!("{tag} {reply}"));
                         continue;
                     }
+                    if let Some(error) = s.store_error {
+                        c.say(&format!("{tag} {error}"));
+                        continue;
+                    }
+                    if s.vanish_after_store {
+                        c.say(&format!("{tag} OK gone"));
+                        continue;
+                    }
+                    if s.refuse_store {
+                        c.say(&format!("{tag} NO [CANNOT] Keyword length too long"));
+                        continue;
+                    }
                     if !s.forget_flags {
-                        s.seen = rest.contains("+FLAGS");
-                        let flags = if s.seen { r"\Seen" } else { "" };
+                        let add = rest.contains("+FLAGS");
+                        let flag = rest
+                            .split('(')
+                            .nth(1)
+                            .and_then(|f| f.split(')').next())
+                            .unwrap_or("")
+                            .trim();
+                        if flag.eq_ignore_ascii_case(r"\Seen") {
+                            s.seen = add;
+                        } else if !flag.is_empty() && s.allow_keywords {
+                            if add {
+                                s.keywords.insert(flag.to_owned());
+                            } else if s.exact_remove_case {
+                                s.keywords.remove(flag);
+                            } else {
+                                s.keywords.retain(|k| !k.eq_ignore_ascii_case(flag));
+                            }
+                        }
+                        let flags = current_flags(&s);
                         let uid = s.invoice().map_or(7, |i| i.1);
                         c.say(&format!("* 1 FETCH (UID {uid} FLAGS ({flags}))"));
                     }
@@ -422,7 +504,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 }
                 _ => {}
             }
-            c.say(&format!("{tag} OK completed"));
+            if cmd == "SELECT" && s.readonly {
+                c.say(&format!("{tag} OK [READ-ONLY] selected"));
+            } else {
+                c.say(&format!("{tag} OK completed"));
+            }
         }
     })
 }
