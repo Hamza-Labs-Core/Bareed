@@ -640,6 +640,8 @@ fn start() -> Result<()> {
     let (theme_tx, theme_rx) = mpsc::channel::<String>();
     ui.set_status("Opening mailbox...".into());
     let weak = ui.as_weak();
+    let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_indexing = closing.clone();
     // Native controls are already available while the background thread resolves
     // the profile path and unlocks storage.
     std::thread::spawn(move || {
@@ -688,7 +690,8 @@ fn start() -> Result<()> {
                     }
                     let mut pause = Duration::from_secs(2);
                     for attempt in 1..=4 {
-                        match indexer.index_conversations() {
+                        let cancelled = || stop_indexing.load(std::sync::atomic::Ordering::Relaxed);
+                        match indexer.index_conversations().and_then(|_| indexer.index_search(&cancelled)) {
                             Ok(_) => break,
                             Err(e) if attempt == 4 => {
                                 let message = e.to_string();
@@ -702,6 +705,9 @@ fn start() -> Result<()> {
                     }
                     let mut pause = Duration::from_secs(2);
                     for attempt in 1..=4 {
+                        if stop_indexing.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
                         match indexer.index_focused() {
                             Ok(_) => break,
                             Err(e) if attempt == 4 => {
@@ -1268,6 +1274,7 @@ fn start() -> Result<()> {
     #[cfg(unix)]
     let _platform = unix::install(&ui);
     let ran = ui.run();
+    closing.store(true, std::sync::atomic::Ordering::Relaxed);
     // Stop the reminder clock before the window and tray go away.
     if let Some(clock) = CLOCK.with(|c| c.borrow_mut().take()) {
         clock.stop();

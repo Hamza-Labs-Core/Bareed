@@ -478,6 +478,10 @@ impl Store {
         if store.db.get(&indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
             store.db.put(indexed, b"1")?;
         }
+        let search = key(&["settings", "search-index"]);
+        if store.db.get(&search)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
+            store.db.put(search, b"1")?;
+        }
         let focused_indexed = key(&["settings", "focused-index"]);
         if store.db.get(&focused_indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
             store.db.put(key(&["settings", "focused-correspondents-done"]), b"1")?;
@@ -1230,16 +1234,28 @@ impl Store {
             })
             .collect()
     }
-    fn listing(&self, account: &str, id: &str, msg: &Value, group: &str) -> (Vec<Vec<u8>>, Value) {
-        let folder = val(msg, "/folder");
-        let date = val(msg, "/receivedDateTime");
+    fn has_search_entry(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<bool> {
+        let (title, sender, address) = Self::search_fields(msg);
+        let prefix: String = format!("{title} {sender} {address}").to_lowercase().chars().take(3).collect();
+        let Some(token) = self.tokens(&prefix).into_iter().next() else {
+            return Ok(true);
+        };
         let sort = sort_key(list_stamp(msg));
+        Ok(tx.get(key(&["search", account, &val(msg, "/folder"), &token, &sort, id]))?.is_some())
+    }
+    fn search_fields(msg: &Value) -> (String, String, String) {
         let mut sender = val(msg, "/from/emailAddress/name");
         let address = val(msg, "/from/emailAddress/address");
         if sender.is_empty() {
             sender = address.clone();
         }
-        let title = val(msg, "/subject");
+        (val(msg, "/subject"), sender, address)
+    }
+    fn listing(&self, account: &str, id: &str, msg: &Value, group: &str) -> (Vec<Vec<u8>>, Value) {
+        let folder = val(msg, "/folder");
+        let date = val(msg, "/receivedDateTime");
+        let sort = sort_key(list_stamp(msg));
+        let (title, sender, address) = Self::search_fields(msg);
         let preview: String = msg
             .pointer("/body/content")
             .and_then(Value::as_str)
@@ -1738,15 +1754,26 @@ impl Store {
     }
     /// `index_conversations` in batches of `size`, stopping after `batches`.
     pub fn index_conversations_in(&self, size: usize, batches: usize) -> Result<bool> {
-        let mut indexed = self.index_set_aside()?;
-        let done = key(&["settings", "conversation-index"]);
+        self.index_mail_in("conversation-index", size, batches, &|| false)
+    }
+    /// Versions 0.6.2 and 0.6.3 already assigned conversations but wrote no search postings.
+    /// Keep a separate checkpoint, sharing the locked re-list and retry path.
+    pub fn index_search(&self, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+        self.index_search_in(INDEX_BATCH, cancelled)
+    }
+    pub fn index_search_in(&self, size: usize, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+        self.index_mail_in("search-index", size, usize::MAX, cancelled)
+    }
+    fn index_mail_in(&self, marker: &str, size: usize, batches: usize, cancelled: &dyn Fn() -> bool) -> Result<bool> {
+        let mut indexed = self.index_set_aside(cancelled)?;
+        let done = key(&["settings", marker]);
         if self.db.get(&done)?.is_some() {
             if indexed {
                 self.revision.fetch_add(1, Ordering::Release);
             }
             return Ok(indexed);
         }
-        let checkpoint = key(&["settings", "conversation-index-at"]);
+        let checkpoint = key(&["settings", &format!("{marker}-at")]);
         let resume = self.db.get(&checkpoint)?;
         let prefix = key(&["brief"]);
         let mut bounds = ReadOptions::default();
@@ -1775,7 +1802,7 @@ impl Store {
                 last = Some(k);
             }
             if batch.len() == size || (end && !batch.is_empty()) {
-                if left == 0 {
+                if left == 0 || cancelled() {
                     break;
                 }
                 self.index_resilient(&batch)?;
@@ -1814,13 +1841,16 @@ impl Store {
         Ok(())
     }
     /// Tries the messages an earlier run set aside again.
-    fn index_set_aside(&self) -> Result<bool> {
+    fn index_set_aside(&self, cancelled: &dyn Fn() -> bool) -> Result<bool> {
         let keys: Vec<Box<[u8]>> = self
             .rows(key(&["reindex"]))
             .map(|r| r.map(|(k, _)| k))
             .collect::<std::result::Result<_, _>>()?;
         let mut indexed = false;
         for k in keys {
+            if cancelled() {
+                break;
+            }
             let parts = split_key(&k);
             if parts.len() != 3 {
                 continue;
@@ -1861,8 +1891,10 @@ impl Store {
         }
         let mut ctx = WriteBatchCtx::default();
         for (account, id, old) in &locked {
-            // Already indexed, by a write since or by an earlier run.
-            if !val(old, "/conversation").is_empty() {
+            // All postings for a message are written atomically. Probe just
+            // one trigram to avoid rewriting mail indexed by a concurrent sync
+            // or a previous run. A shorter string has no postings to repair.
+            if !val(old, "/conversation").is_empty() && self.has_search_entry(&tx, account, id, old)? {
                 continue;
             }
             self.write_mail_with(&tx, account, id, Some(old), old, &mut ctx)?;
@@ -3959,6 +3991,14 @@ impl Store {
             self.flush_batch_ctx(&tx, &mut ctx)?;
             self.commit(tx)?;
         }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn forget_search_index(&self) -> Result<()> {
+        for row in self.rows(key(&["search"])) {
+            self.db.delete(row?.0)?;
+        }
+        self.db.delete(key(&["settings", "search-index"]))?;
         Ok(())
     }
     /// Makes the profile look as Bareed 0.6.1 left it: no conversation index,

@@ -274,3 +274,29 @@ fn snoozing_and_waking_preserve_tab_and_promote_both_list_views() {
         assert_eq!(threads(tab)[0].id, "5");
     }
 }
+
+#[test]
+fn legacy_search_backfill_resumes_and_repairs_words_sender_and_subject() {
+    let (tmp, s) = mailbox();
+    s.forget_search_index().unwrap();
+    s.make_legacy_focused_profile().unwrap();
+    assert!(!s.index_conversations().unwrap());
+    for query in ["quarterly", "from:ann", "subject:report"] {
+        assert!(ids(&s, &Scope::All, query).is_empty());
+    }
+    let stop = std::cell::Cell::new(false);
+    assert!(s.index_search_in(2, &|| stop.replace(true)).unwrap());
+    assert_eq!(ids(&s, &Scope::All, "quarterly"), ["1"]);
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    // One more batch must reach message 3, even after reopening.
+    stop.set(false);
+    assert!(s.index_search_in(2, &|| stop.replace(true)).unwrap());
+    assert_eq!(ids(&s, &Scope::All, "quarterly"), ["1", "3"]);
+    assert!(s.index_search(&|| false).unwrap());
+    s.index_focused().unwrap();
+    for query in ["quarterly", "from:ann", "subject:report"] {
+        assert_eq!(ids(&s, &Scope::All, query), ["1", "3"]);
+    }
+    assert!(!s.index_search(&|| false).unwrap());
+}
