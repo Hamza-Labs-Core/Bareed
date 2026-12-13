@@ -63,7 +63,7 @@ struct Transport<'a> {
     input: Box<dyn Write>,
     reader: Box<dyn BufRead>,
     #[cfg(not(test))]
-    child: Child,
+    child: std::sync::Arc<Mutex<Child>>,
     #[cfg(all(windows, not(test)))]
     _job: OwnedHandle,
 }
@@ -96,8 +96,9 @@ impl Drop for Transport<'_> {
         self.input = Box::new(std::io::sink());
         #[cfg(not(test))]
         {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -138,7 +139,7 @@ impl<'a> Transport<'a> {
             refresh: None,
             input: Box::new(input),
             reader: Box::new(reader),
-            child,
+            child: std::sync::Arc::new(Mutex::new(child)),
             #[cfg(windows)]
             _job: job,
         };
@@ -511,6 +512,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
     let mut seen = HashSet::new();
     let mut fresh = vec![];
     let mut labels = Value::Null;
+    let recover_images = config["provider"] != "outlook" && s.needs_picture_sync(account)?;
     let mut t = Transport::open(
         s,
         &config,
@@ -538,13 +540,20 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
                 seen.insert(remote.clone());
                 if let Some(id) = s.remote_id(account, &remote)? {
                     let mut patch = h.clone();
-                    if labels.is_object() {
+                    if labels.is_object() || recover_images {
                         let old = s.record(account, "Mail", &id)?;
-                        let Some(key) = old["bridgeKey"].as_str() else {
+                        if recover_images && !old["pictureHtml"].is_string() {
+                            // Legacy HTML and MIME parts lost both src and Content-ID.
                             need.push(remote);
                             continue;
-                        };
-                        patch["categories"] = labels.get(key).cloned().unwrap_or_else(|| json!([]));
+                        }
+                        if labels.is_object() {
+                            let Some(key) = old["bridgeKey"].as_str() else {
+                                need.push(remote);
+                                continue;
+                            };
+                            patch["categories"] = labels.get(key).cloned().unwrap_or_else(|| json!([]));
+                        }
                     }
                     s.merge_remote(account, &remote, &patch, &[])?;
                 } else {
@@ -590,6 +599,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
         }
     }
     queue_result?;
+    if recover_images { s.pictures_synced(account)?; }
     Ok(json!({"newMail": fresh}))
 }
 
@@ -769,6 +779,194 @@ fn worth_notifying(stored: &Value, synced: &Value, now: chrono::DateTime<chrono:
 fn first_text(v: &Value, pointers: &[&str]) -> String {
     pointers.iter().map(|p| val(v, p)).find(|t| !t.trim().is_empty()).unwrap_or_default()
 }
+// Cache a bounded set of message-local CID collections. Never mark ordinary
+// attachments downloaded when Graph only returned related parts.
+#[derive(Default)]
+pub struct InlineCache(std::collections::VecDeque<((String, String, String), Value)>);
+type Selection<'a> = (&'a std::sync::Arc<std::sync::atomic::AtomicU64>, u64);
+fn outdated(selection: Option<Selection<'_>>) -> bool {
+    selection.is_some_and(|(epoch, generation)| {
+        epoch.load(std::sync::atomic::Ordering::Acquire) != generation
+    })
+}
+
+// The pipe reader can be blocked in read_line. Stop only this job's child
+// on navigation. Dropping the sender disarms the watcher on normal return.
+fn watch_selection(
+    (epoch, generation): Selection<'_>,
+    cancel: impl FnOnce() + Send + 'static,
+) -> Result<std::sync::mpsc::Sender<()>> {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel();
+    let epoch = epoch.clone();
+    std::thread::Builder::new().spawn(move || {
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            rx.recv_timeout(std::time::Duration::from_millis(30))
+        {
+            if outdated(Some((&epoch, generation))) {
+                cancel();
+                break;
+            }
+        }
+    })?;
+    Ok(tx)
+}
+
+#[cfg(test)]
+#[test]
+fn selection_cancels_only_its_own_pending_download() {
+    use std::sync::{atomic::{AtomicU64, Ordering}, mpsc, Arc};
+    let epoch = Arc::new(AtomicU64::new(1));
+    let (tx, rx) = mpsc::channel();
+    let _watch = watch_selection((&epoch, 1), move || tx.send(()).unwrap()).unwrap();
+    let (done, other) = mpsc::channel();
+    drop(watch_selection((&epoch, 1), move || done.send(()).unwrap()).unwrap());
+    epoch.store(2, Ordering::Release);
+    rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+    assert_eq!(other.recv_timeout(std::time::Duration::from_secs(3)), Err(mpsc::RecvTimeoutError::Disconnected));
+}
+pub fn inline_pictures(s: &Store, account: &str, id: &str, selection: Selection<'_>) -> Result<Value> {
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    inline_locked(s, account, id, Some(selection))
+}
+fn inline_locked(s: &Store, account: &str, id: &str, selection: Option<Selection<'_>>) -> Result<Value> {
+    let config = s.config(account)?;
+    if config["provider"] != "outlook" {
+        return Ok(Value::Null);
+    }
+    let remote = required(&s.record(account, "Mail", id)?, "/remote")?;
+    let key = (account.to_owned(), id.to_owned(), remote.clone());
+    if let Some((_, files)) = s
+        .inline_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+        .iter()
+        .find(|(k, _)| k == &key)
+    {
+        return Ok(files.clone());
+    }
+    if outdated(selection) { return Err("Selection changed.".into()); }
+    let mut transport = Transport::open(
+        s,
+        &config,
+        json!({"op":"attachments","remote":remote,"inline":true}),
+    )?;
+    #[cfg(not(test))]
+    let _stop = selection.map(|current| {
+        let child = transport.child.clone();
+        watch_selection(current, move || {
+            let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+        })
+    }).transpose()?;
+    let mut found = checked(transport.read()?)?;
+    if outdated(selection) { return Err("Selection changed.".into()); }
+    let files = found["attachments"].take();
+    let mut cache = s.inline_cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache.0.retain(|(k, _)| k != &key);
+    cache.0.push_back((key, files.clone()));
+    while cache.0.len() > 16
+        || cache
+            .0
+            .iter()
+            .map(|(_, f)| {
+                crate::attachments::total(f.as_array().map(Vec::as_slice).unwrap_or_default())
+            })
+            .sum::<u64>()
+            > 32 << 20
+    {
+        cache.0.pop_front();
+    }
+    Ok(files)
+}
+
+// Execute already holds the lifecycle lock. Preview acquires it independently.
+pub fn preview_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Value>> {
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    prepare_source(s, account, draft)
+}
+fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Value>> {
+    let forward = draft["forwardSource"].is_string();
+    let quoted = draft["quoted"] == true;
+    let mut fetched = vec![];
+    if forward || quoted && !draft["quoteHtml"].is_string() {
+        if let Some(source) = draft["forwardSource"]
+            .as_str()
+            .or_else(|| draft["quoteSource"].as_str())
+        {
+            let mut original = s.record(account, "Mail", source)?;
+            if forward && original["hasAttachments"] == true && !original["attachments"].is_array()
+            {
+                return Err(NOT_DOWNLOADED.into());
+            }
+            if forward && quoted {
+                let mut missing = crate::pictures::references(original["pictureHtml"].as_str().unwrap_or(""));
+                if let Some(files) = original["attachments"].as_array() {
+                    for cid in files.iter().filter_map(crate::pictures::inline_id) {
+                        missing.remove(&cid.to_ascii_lowercase());
+                    }
+                }
+                if !missing.is_empty() {
+                    if let Value::Array(recovered) = inline_locked(s, account, source, None)? {
+                        let mut files = match original["attachments"].take() {
+                            Value::Array(files) => files,
+                            _ => vec![],
+                        };
+                        crate::attachments::ensure_ids(&mut files);
+                        for mut image in recovered {
+                            let Some(cid) = crate::pictures::inline_id(&image) else { continue };
+                            if !missing.remove(&cid.to_ascii_lowercase()) { continue; }
+                            // Legacy Graph records have no remote attachment ID. Match
+                            // the payload as well as the name to preserve the form's ID.
+                            if let Some(old) = files.iter_mut().find(|f| {
+                                crate::pictures::inline_id(f).is_none()
+                                    && f["name"] == image["name"]
+                                    && f["contentBytes"] == image["contentBytes"]
+                            }) {
+                                // Already in the form's plan: the user's choice to keep
+                                // or remove it stands.
+                                old["contentId"] = image["contentId"].take();
+                                old["isInline"] = json!(true);
+                            } else {
+                                image["fileId"] = json!(crate::attachments::file_id(&image, files.len()));
+                                image["fetchedInline"] = json!(true);
+                                fetched.push(json!({"keep":image["fileId"]}));
+                                files.push(image);
+                            }
+                        }
+                        original["attachments"] = Value::Array(files);
+                    }
+                }
+            }
+            if quoted {
+                crate::compose::quote(draft, &original);
+            }
+            if forward {
+                if draft["includeOriginal"] == true {
+                    draft["body"] = json!(format!(
+                        "{}\n\n{}",
+                        val(draft, "/body"),
+                        val(&original, "/body/content")
+                    ));
+                }
+                if let Some(plan) = draft.get_mut("attachmentPlan").and_then(Value::as_array_mut) {
+                    for entry in fetched {
+                        if !plan.iter().any(|item| item["keep"] == entry["keep"]) {
+                            plan.push(entry);
+                        }
+                    }
+                }
+                if let Value::Array(files) = original["attachments"].take() {
+                    return Ok(files);
+                }
+            }
+        }
+    }
+    Ok(vec![])
+}
+
 const NOT_DOWNLOADED: &str = "Download this message's attachments before forwarding it.";
 
 /// Fetches the files of a Microsoft Graph message on demand. IMAP mail
@@ -823,6 +1021,7 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
                 return Err("Wait for this mailbox to finish its current work, then try again.".into());
             }
         };
+        s.inline_cache.lock().unwrap_or_else(|e| e.into_inner()).0.retain(|(k, _)| k.0 != account);
         return run(s, account, req);
     }
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
@@ -1348,29 +1547,16 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     return Err("Check the recipients and subject.".into());
                 }
             }
-            let plan = draft.as_object_mut().and_then(|d| d.remove("attachmentPlan"));
-            // Files the compose form keeps come from this draft as last saved,
-            // or else from the forwarded message.
-            let mut base = vec![];
-            if let Some(source) = draft["forwardSource"].as_str() {
-                let original = s.record(account, "Mail", source)?;
-                // Sync keeps only hasAttachments; forwarding without the files would drop them.
-                if original["hasAttachments"] == true && !original["attachments"].is_array() {
-                    return Err(NOT_DOWNLOADED.into());
-                }
-                if draft["includeOriginal"] == true {
-                    draft["body"] = json!(format!(
-                        "{}\n\n{}",
-                        val(&draft, "/body"),
-                        val(&original, "/body/content")
-                    ));
-                }
-                base = original["attachments"].as_array().cloned().unwrap_or_default();
-                if plan.is_none() {
-                    draft["attachments"] = json!(base);
-                }
-                draft.as_object_mut().unwrap().remove("forwardSource");
-                draft.as_object_mut().unwrap().remove("includeOriginal");
+            let forward = draft["forwardSource"].is_string();
+            let mut base = prepare_source(s, account, &mut draft)?;
+            let fields = draft.as_object_mut().ok_or("Malformed draft.")?;
+            for key in ["quoteSource", "forwardSource", "includeOriginal"] {
+                fields.remove(key);
+            }
+            let retry = fields.remove("retrySaved") == Some(Value::Bool(true));
+            let mut plan = fields.remove("attachmentPlan");
+            if forward && plan.is_none() {
+                draft["attachments"] = Value::Array(std::mem::take(&mut base));
             }
             // A draft saved before (or a send that failed and kept it) holds the
             // files in the order the form lists them.
@@ -1395,7 +1581,34 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     if saved["revision"].as_u64().unwrap_or(0) != expected {
                         return Err(crate::store::STALE_DRAFT.into());
                     }
+                    if !draft["editorText"].is_string()
+                        && !saved["editorText"].is_string()
+                        && draft["body"] == saved["body"]
+                        && saved["html"].is_string()
+                    {
+                        draft["html"] = saved["html"].clone();
+                    }
+                    if draft["quoted"] == true && !draft["quoteHtml"].is_string() {
+                        draft["quoteHtml"] = saved["quoteHtml"].clone();
+                        draft["quoteText"] = saved["quoteText"].clone();
+                    }
                     base = saved["attachments"].as_array().cloned().unwrap_or_default();
+                    // Graph-only related files were fetched after the form was opened.
+                    // Restore those hidden parts on retry, even if the source is gone.
+                    if retry && draft["quoted"] == true {
+                        let ids = crate::pictures::references(draft["quoteHtml"].as_str().unwrap_or(""));
+                        if let Some(entries) = plan.as_mut().and_then(Value::as_array_mut) {
+                            for file in &base {
+                                if file["fetchedInline"] == true
+                                    && crate::pictures::inline_id(file)
+                                        .is_some_and(|id| ids.contains(&id.to_ascii_lowercase()))
+                                    && !entries.iter().any(|e| e["keep"] == file["fileId"])
+                                {
+                                    entries.push(json!({"keep":file["fileId"]}));
+                                }
+                            }
+                        }
+                    }
                 }
             } else if let Some(fields) = draft.as_object_mut() {
                 fields.remove("revision");
@@ -1407,6 +1620,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 crate::attachments::check_send_size(files)?;
                 crate::attachments::ensure_ids(files);
             }
+            crate::compose::finish(&mut draft)?;
             for field in ["moreText", "textPart", "attachmentsCached", "attachmentList"] {
                 draft.as_object_mut().unwrap().remove(field);
             }
@@ -1483,6 +1697,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             };
             let settlement = if local {
                 json!({"folder":"Sent","subject":draft["subject"],"body":{"content":draft["body"]},
+                    "html":draft["html"],"pictureHtml":draft["html"],"attachments":draft["attachments"],
                     "isRead":true,"receivedDateTime":now.to_rfc3339(),"from":{"emailAddress":{"name":config["email"]}}})
             } else {
                 json!({"now":now.timestamp(),"error":result["error"]})

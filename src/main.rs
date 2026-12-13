@@ -2,9 +2,11 @@
 mod attachments;
 mod autoreply;
 mod calendar;
+mod compose;
 mod focused;
 mod install_paths;
 mod jobs;
+mod pictures;
 mod print;
 mod provider;
 mod reader;
@@ -45,7 +47,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda, CalSource, Attachment, KeyHelp} from "src/ui/desktop.slint"; }
+slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda, CalSource, Attachment, BodyBlock, KeyHelp} from "src/ui/desktop.slint"; }
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -594,6 +596,70 @@ fn open_profile(raw_root: &std::path::Path) -> Result<(PathBuf, Arc<store::Store
     Ok((resolved, store))
 }
 
+fn wire_formatting(ui: &Desktop, database: impl Fn() -> Option<Arc<store::Store>> + 'static) {
+    ui.on_selection(|a, b| with_state(|w| w.editor.selected(a, b)));
+    ui.on_body_edited({
+        let weak = ui.as_weak();
+        move |text| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    w.edit_body(&text, &ui);
+                    w.preview_version += 1;
+                    ui.set_preview_blocks(workspace::model(vec![]));
+                });
+            }
+        }
+    });
+    ui.on_format_text({
+        let preview = compose::PreviewWorker::new();
+        let weak = ui.as_weak();
+        move |style, a, b, value| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_state(|w| {
+                if ui.get_busy() {
+                    return;
+                }
+                w.preview_version += 1;
+                w.edit_body(ui.get_editor_body().as_str(), &ui);
+                ui.set_preview_blocks(workspace::model(vec![]));
+                if style != "Preview" {
+                    if let Err(e) = w.editor.format(&style, a, b, &value) {
+                        ui.set_status(e.to_string().into());
+                        return;
+                    }
+                }
+                let Some(store) = database() else { return };
+                let (form, version) = (w.form_version, w.preview_version);
+                let draft = w.preview_draft(&ui);
+                let files = w.held_files();
+                let account = w.current().id.clone();
+                let weak = ui.as_weak();
+                preview.request(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        compose::preview(&store, &account, draft, files).map_err(|e| e.to_string())
+                    }))
+                    .unwrap_or_else(|_| Err("Could not prepare preview.".into()));
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        with_state(|w| {
+                            if w.form_version != form || w.preview_version != version {
+                                return;
+                            }
+                            match result {
+                                Ok(blocks) => ui.set_preview_blocks(workspace::model(
+                                    blocks.into_iter().map(pictures::Block::display).collect(),
+                                )),
+                                Err(e) => ui.set_preview_blocks(workspace::model(vec![
+                                    pictures::Block::plain(e).display(),
+                                ])),
+                            }
+                        })
+                    });
+                });
+            });
+        }
+    });
+}
+
 fn start() -> Result<()> {
     #[cfg(unix)]
     let mut root = unix::profile()?;
@@ -956,6 +1022,40 @@ fn start() -> Result<()> {
                     });
                 });
             })
+        }
+    });
+    wire_formatting(&ui,||DB.with(|db| db.borrow().clone()));
+    ui.on_picture({
+        let weak = ui.as_weak();
+        move |paste, at| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_state(|w| {
+                if ui.get_busy() || w.attaching > 0 {return}
+                let dialog = (!paste).then(|| rfd::AsyncFileDialog::new()
+                    .set_title("Insert picture")
+                    .add_filter("Pictures", &["png","jpg","jpeg","gif","webp"])
+                    .set_parent(&ui.window().window_handle()).pick_file());
+                let form = w.form_version;
+                w.attaching += 1;
+                let weak = ui.as_weak();
+                std::thread::spawn(move || {
+                    let result = pictures::guard_insert(|| match dialog {
+                        None => pictures::insert(None).map(Some),
+                        Some(dialog) => attachments::block_on(dialog).map(|file| pictures::insert(Some(file.path().to_owned()))).transpose(),
+                    });
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        let mut inserted = false;
+                        with_state(|w| {
+                            let previous = w.preview_version;
+                            w.add_picture(form, at.max(0) as usize, result, &ui);
+                            inserted = previous != w.preview_version;
+                        });
+                        if inserted {
+                            ui.invoke_format_text("Preview".into(), 0, 0, "".into());
+                        }
+                    });
+                });
+            });
         }
     });
     ui.on_attach_files({

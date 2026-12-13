@@ -37,6 +37,7 @@ pub enum Query {
         id: String,
         index: usize,
         part: usize,
+        consent: Option<(String, String)>,
         /// The conversation to list with the message; empty for none.
         thread: String,
     },
@@ -74,7 +75,7 @@ impl Query {
 #[derive(Debug, Default)]
 pub struct Generations {
     list: AtomicU64,
-    detail: AtomicU64,
+    detail: Arc<AtomicU64>,
 }
 impl Generations {
     /// The generation of a new request in `lane`, superseding older ones.
@@ -89,9 +90,14 @@ impl Generations {
     pub fn current(&self, lane: Lane, generation: u64) -> bool {
         let now = match lane {
             Lane::List => &self.list,
-            Lane::Detail => &self.detail,
+            Lane::Detail => self.detail.as_ref(),
         };
         now.load(Ordering::Acquire) == generation
+    }
+    /// The Detail lane's generation counter, shared with the picture worker
+    /// so a newer detail read or list read cancels in-flight pictures too.
+    pub fn detail_epoch(&self) -> Arc<AtomicU64> {
+        self.detail.clone()
     }
 }
 /// A lane's newest request, shared with the lane's thread. Only the
@@ -107,8 +113,9 @@ pub struct Reader {
     generations: Arc<Generations>,
     list: Slot,
     detail: Slot,
-    /// The lanes' threads, joined only by tests: the UI thread never waits
-    /// for a read.
+    pictures: Option<crate::pictures::Worker>,
+    /// The lanes' and picture worker's threads, joined only by tests: the UI
+    /// thread never waits for a read.
     #[cfg_attr(not(test), allow(dead_code))]
     threads: Vec<std::thread::JoinHandle<()>>,
 }
@@ -121,31 +128,51 @@ impl Drop for Reader {
 impl Reader {
     pub fn new(store: Arc<Store>, ui: slint::Weak<Desktop>) -> Self {
         let generations = Arc::new(Generations::default());
-        let mut threads = vec![];
-        let mut lane = |lane: Lane| {
+        let (pictures, picture_thread) =
+            crate::pictures::Worker::new(store.clone(), ui.clone(), generations.detail_epoch());
+        let mut threads = vec![picture_thread];
+        let mut lane = |lane: Lane, dispatcher: Option<crate::pictures::Worker>| {
             let (wake, rx) = mpsc::sync_channel(1);
             let latest: Latest = Default::default();
-            let (requests, current, store, ui) = (latest.clone(), generations.clone(), store.clone(), ui.clone());
+            let (requests, current, store, ui) =
+                (latest.clone(), generations.clone(), store.clone(), ui.clone());
             threads.push(std::thread::spawn(move || {
                 while rx.recv().is_ok() {
                     let job = requests.lock().unwrap().take();
                     let Some((generation, request)) = job else { continue };
-                    let result = read(&store, request, || !current.current(lane, generation)).map_err(|e| e.to_string());
+                    let mut picture_job = None;
+                    let result = read(&store, request, generation, &mut picture_job, || {
+                        !current.current(lane, generation)
+                    })
+                    .map_err(|e| e.to_string());
                     if !current.current(lane, generation) {
                         continue;
                     }
+                    let ok = result.is_ok();
                     let current = current.clone();
                     let _ = ui.upgrade_in_event_loop(move |ui| {
                         if current.current(lane, generation) {
                             crate::with_state(|w| answer(w, &ui, lane, generation, result));
                         }
                     });
+                    if ok {
+                        if let (Some(dispatcher), Some(picture_job)) = (&dispatcher, picture_job) {
+                            dispatcher.request(picture_job);
+                        }
+                    }
                 }
             }));
             Slot { latest, wake }
         };
-        let (list, detail) = (lane(Lane::List), lane(Lane::Detail));
-        Self { generations, list, detail, threads }
+        let (list, detail) = (lane(Lane::List, None), lane(Lane::Detail, Some(pictures.clone())));
+        Self { generations, list, detail, pictures: Some(pictures), threads }
+    }
+    pub fn picture_permission(&self, account: String, sender: String, allow: bool) -> Result<()> {
+        self.generations.next(Lane::Detail);
+        match &self.pictures {
+            Some(pictures) => pictures.permission(account, sender, allow),
+            None => Ok(()),
+        }
     }
     /// Asks for a read; returns its generation, which the answer carries
     /// back to the workspace.
@@ -162,7 +189,7 @@ impl Reader {
     #[cfg(test)]
     pub fn manual() -> Self {
         let slot = || Slot { latest: Default::default(), wake: mpsc::sync_channel(1).0 };
-        Self { generations: Default::default(), list: slot(), detail: slot(), threads: vec![] }
+        Self { generations: Default::default(), list: slot(), detail: slot(), pictures: None, threads: vec![] }
     }
     /// The newest request of `lane` not yet taken, while it is current.
     #[cfg(test)]
@@ -203,7 +230,13 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         ui.set_status(e.to_string().into());
     }
 }
-pub(crate) fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
+pub(crate) fn read(
+    store: &Store,
+    q: Query,
+    generation: u64,
+    job: &mut Option<crate::pictures::Request>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Data> {
     match q {
         Query::Month {
             account,
@@ -220,6 +253,7 @@ pub(crate) fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Res
             id,
             index,
             part,
+            consent,
             thread,
         } => {
             let mut record = store.record(&account, &kind, &id)?;
@@ -229,13 +263,37 @@ pub(crate) fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Res
             if kind == "Mail" || kind == "drafts" {
                 if let Some(fields) = record.as_object_mut() {
                     // The UI thread gets names and sizes; the files stay in the store.
+                    fields.remove("quoteHtml");
+                    fields.remove("quoteText");
+                    // Only small, editable drafts cross the event-loop boundary.
+                    if fields.get("editorText").and_then(Value::as_str).is_some_and(|s| s.chars().take(8193).count() > 8192) {
+                        fields.remove("editorText");
+                        fields.remove("formats");
+                    }
                     let files = fields.remove("attachments");
                     let loaded = files.as_ref().is_some_and(Value::is_array);
                     fields.insert("attachmentsCached".into(), Value::Bool(loaded));
-                    let list = files.map(|f| crate::attachments::summary(&f)).unwrap_or_else(|| Value::Array(vec![]));
+                    let list = files.as_ref().map(crate::attachments::summary).unwrap_or_else(|| Value::Array(vec![]));
                     fields.insert("attachmentList".into(), list);
                     // Formatting is worked out here, off the UI thread. A very long
                     // message stays plain text, read a page at a time.
+                    let pictures = fields.remove("pictureHtml").unwrap_or_else(|| {
+                        Value::String(crate::provider::mime::picture_html(
+                            fields.get("html").and_then(Value::as_str).unwrap_or("")))
+                    });
+                    if kind == "Mail" && part == 0 {
+                        if let Value::String(html) = pictures {
+                            if html.contains("<img ") {
+                                let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
+                                    .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+                                let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
+                                *job = Some(crate::pictures::Request {
+                                    account, id, sender, html, generation, files: files.unwrap_or_default(),
+                                    once: permission,
+                                });
+                            }
+                        }
+                    }
                     let html = fields.remove("html");
                     if let Some(html) = html.as_ref().and_then(Value::as_str).filter(|h| part == 0 && !h.trim().is_empty()) {
                         if let Some(rich) = crate::rich::markdown(html) {
@@ -353,6 +411,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_mail_recovers_only_sanitized_picture_sources_off_thread() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        store.ingest("a", "m", json!({
+            "html": r#"<img src="cid:x"><img src="https://example.test/x" onerror="bad()">"#,
+            "attachments":[{"isInline":true,"contentId":"x","contentBytes":"AQID"}]
+        }), &[]).unwrap();
+        let mut job = None;
+        let result = read(&store, Query::Detail {
+            account: "a".into(), kind: "Mail".into(), id: "m".into(),
+            index: 0, part: 0, consent: None, thread: String::new(),
+        }, 42, &mut job, || false).unwrap();
+        let job = job.unwrap();
+        assert_eq!(job.generation, 42);
+        assert!(job.html.contains("https://example.test/x"));
+        assert!(!job.html.contains("onerror"));
+        assert!(crate::pictures::references(&job.html).contains("x"));
+        assert_eq!(job.files[0]["contentId"], "x");
+        let Data::Detail(_, record) = result else { panic!("expected message") };
+        assert!(record["html"].is_null() && record["attachments"].is_null());
+    }
+
+    #[test]
     fn moving_through_the_list_never_cancels_a_search() {
         let g = Generations::default();
         let search = g.next(Lane::List);
@@ -375,10 +457,10 @@ mod tests {
         let store = Arc::new(Store::open(tmp.path()).unwrap());
         let mut reader = Reader::new(store.clone(), slint::Weak::default());
         // Both lanes have run a read (answered to no window).
-        reader.request(Query::Detail { account: "a".into(), kind: "Mail".into(), id: "x".into(), index: 0, part: 0, thread: String::new() });
+        reader.request(Query::Detail { account: "a".into(), kind: "Mail".into(), id: "x".into(), index: 0, part: 0, consent: None, thread: String::new() });
         reader.request(Query::Month { account: "a".into(), anchor: chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), query: String::new() });
         let threads = reader.take_threads();
-        assert_eq!(threads.len(), 2);
+        assert_eq!(threads.len(), 3);
         drop(reader);
         let (done, ended) = mpsc::channel();
         std::thread::spawn(move || {
@@ -389,7 +471,33 @@ mod tests {
         });
         ended
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("both reader threads end once the reader is dropped");
+            .expect("reader and picture threads end once the reader is dropped");
         assert_eq!(Arc::strong_count(&store), 1, "no thread keeps the store open");
+    }
+
+    #[test]
+    fn picture_permission_cancels_detail_without_cancelling_list() {
+        let reader = Reader::manual();
+        let list_gen = reader.request(Query::Month {
+            account: "a".into(),
+            anchor: chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            query: String::new(),
+        });
+        let detail_gen = reader.request(Query::Detail {
+            account: "a".into(),
+            kind: "Mail".into(),
+            id: "m1".into(),
+            index: 0,
+            part: 0,
+            consent: None,
+            thread: String::new(),
+        });
+        assert!(reader.generations.current(Lane::List, list_gen));
+        assert!(reader.generations.current(Lane::Detail, detail_gen));
+        reader.picture_permission("a".into(), "s@x.test".into(), true).unwrap();
+        assert!(reader.generations.current(Lane::List, list_gen), "search/list keeps running");
+        assert!(!reader.generations.current(Lane::Detail, detail_gen), "stale detail/pictures cancelled");
+        assert!(reader.take(Lane::Detail).is_none());
+        assert!(reader.take(Lane::List).is_some());
     }
 }
