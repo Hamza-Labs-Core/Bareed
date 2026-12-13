@@ -193,6 +193,31 @@ pub fn instant(local: NaiveDateTime, name: &str) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp(at.as_second(), at.subsec_nanosecond().try_into().ok()?)
 }
 
+/// This computer's time zone, with its rules from the bundled database;
+/// a fixed offset (the one in effect now) if the system names a zone the
+/// database lacks.
+pub fn local() -> TimeZone {
+    iana_time_zone::get_timezone()
+        .ok()
+        .and_then(|name| zone(&name))
+        .unwrap_or_else(|| {
+            let seconds = chrono::Local::now().offset().local_minus_utc();
+            jiff::tz::Offset::from_seconds(seconds).map(TimeZone::fixed).unwrap_or(TimeZone::UTC)
+        })
+}
+
+/// The first instant of a day in `tz`, as microseconds since the epoch:
+/// local midnight, or where a daylight saving change skips midnight (as in
+/// Santiago or Havana), the first time the clocks show that day. When
+/// midnight happens twice, the first one.
+pub fn day_start(tz: &TimeZone, day: NaiveDate) -> Option<i64> {
+    let civil = jiff::civil::date(day.year().try_into().ok()?, day.month() as i8, day.day() as i8).to_datetime(jiff::civil::Time::midnight());
+    // `compatible` reads a time in a gap as the instant the gap ends, and a
+    // repeated time as its first occurrence.
+    let at = tz.to_ambiguous_timestamp(civil).compatible().ok()?;
+    Some(at.as_microsecond())
+}
+
 /// An instant as wall-clock time in the named zone.
 pub fn wall_clock(at: DateTime<Utc>, name: &str) -> Option<NaiveDateTime> {
     let stamp = jiff::Timestamp::new(at.timestamp(), at.timestamp_subsec_nanos().try_into().ok()?).ok()?;
@@ -214,6 +239,51 @@ mod tests {
     }
     fn utc(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().to_utc()
+    }
+
+    fn day(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+    fn start(zone_name: &str, d: &str) -> DateTime<Utc> {
+        let micros = day_start(&zone(zone_name).unwrap(), day(d)).unwrap();
+        DateTime::from_timestamp_micros(micros).unwrap()
+    }
+    fn hours(zone_name: &str, d: &str) -> i64 {
+        let next = (day(d) + chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        (start(zone_name, &next) - start(zone_name, d)).num_minutes() / 60
+    }
+
+    #[test]
+    fn a_day_starts_at_its_first_real_instant_even_when_midnight_is_skipped() {
+        // Santiago springs forward at midnight (00:00 -> 01:00, 2026-09-06):
+        // that day starts at 01:00 -03, the instant the gap ends, not at a
+        // UTC guess; it is 23 hours long.
+        assert_eq!(start("America/Santiago", "2026-09-06"), utc("2026-09-06T04:00:00Z"));
+        assert_eq!(wall_clock(start("America/Santiago", "2026-09-06"), "America/Santiago"), Some(local("2026-09-06T01:00")));
+        assert_eq!(hours("America/Santiago", "2026-09-06"), 23);
+        // It falls back at midnight (2026-04-05 00:00 -03 -> 2026-04-04
+        // 23:00 -04): the day before runs 25 hours and the 5th starts at
+        // the only midnight it has, 00:00 -04.
+        assert_eq!(hours("America/Santiago", "2026-04-04"), 25);
+        assert_eq!(start("America/Santiago", "2026-04-05"), utc("2026-04-05T04:00:00Z"));
+        // Havana springs forward at midnight too (2026-03-08).
+        assert_eq!(start("America/Havana", "2026-03-08"), utc("2026-03-08T05:00:00Z"));
+        assert_eq!(hours("America/Havana", "2026-03-08"), 23);
+        // A zone that falls back from 01:00 to midnight shows midnight
+        // twice (2026-11-01 here): the day starts at the first.
+        let doubled = TimeZone::posix("CST5CDT,M3.2.0/0,M11.1.0/1").unwrap();
+        let at = |d: &str| day_start(&doubled, day(d)).unwrap();
+        assert_eq!(DateTime::from_timestamp_micros(at("2026-11-01")).unwrap(), utc("2026-11-01T04:00:00Z"));
+        assert_eq!((at("2026-11-02") - at("2026-11-01")) / 3_600_000_000, 25);
+        assert_eq!((at("2026-03-09") - at("2026-03-08")) / 3_600_000_000, 23);
+        // Changes at 02:00 leave midnight alone: 23- and 25-hour days.
+        assert_eq!(start("America/New_York", "2026-03-08"), utc("2026-03-08T05:00:00Z"));
+        assert_eq!(hours("America/New_York", "2026-03-08"), 23);
+        assert_eq!(hours("America/New_York", "2026-11-01"), 25);
+        assert_eq!(hours("America/New_York", "2026-06-01"), 24);
+        assert_eq!(start("UTC", "2026-06-01"), utc("2026-06-01T00:00:00Z"));
+        // The system's zone always resolves to something usable.
+        assert!(day_start(&super::local(), day("2026-06-01")).is_some());
     }
 
     #[test]

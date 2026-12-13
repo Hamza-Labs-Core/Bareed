@@ -4165,6 +4165,32 @@ fn graph_interrupted_restore_reuses_original_without_repeating_delete_or_create(
 }
 
 #[test]
+fn category_search_pages_label_results_and_follows_renames() {
+    use crate::store::{PAGE, Scope};
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    s.save_config("a", &json!({"id":"a","provider":"imap"})).unwrap();
+    s.create_category("a", "Tax prep", "preset0", Some("old")).unwrap();
+    for n in 0..=PAGE {
+        s.ingest("a", &format!("m{n}"), json!({"folder":"Inbox","subject":"Plans",
+            "receivedDateTime":"2026-12-10T09:00:00Z","categories":["Tax prep","Work"]}), &[]).unwrap();
+    }
+    let scope = Scope::Label("Work".into());
+    let filter = crate::search::parse(r#"category:"TAX PREP" subject:plans"#).unwrap();
+    let first = s.search_mail("a", &scope, &filter, 0, &|| false).unwrap();
+    assert_eq!(first.len(), PAGE + 1);
+    let next = s.search_mail("a", &scope, &filter, first[PAGE - 1].cursor.as_ref().unwrap(), &|| false).unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].id, first[PAGE].id);
+    assert!(next[0].categories.iter().any(|name| name == "Tax prep"));
+    s.rename_category("a", "old", "Finance", None, None).unwrap();
+    assert!(s.search_mail("a", &scope, &filter, 0, &|| false).unwrap().is_empty());
+    let renamed = crate::search::parse("category:finance").unwrap();
+    let results = s.search_mail("a", &Scope::Label("Finance".into()), &renamed, 0, &|| false).unwrap();
+    assert_eq!(results.len(), PAGE + 1);
+}
+
+#[test]
 fn terminal_graph_categories_release_mail_and_calendar_updates() {
     for status in [403, 404] {
         let (url, _) = graph_fixture(move |method, _, _, _, _| {

@@ -1,0 +1,355 @@
+//! Keyboard shortcuts like Outlook's: the Windows set, and on macOS the
+//! Mac Outlook keys where they differ (Slint reports ⌘ as `control` there).
+//!
+//! `command` is the whole dispatch table: a pure function from a key press
+//! and what the window shows to the command it runs, the same names the
+//! toolbar buttons send (`Workspace::command`), plus a few the window or
+//! `Workspace::shortcut` handles: list movement, search focus and help.
+use slint::platform::Key;
+
+/// A key press: the event's text (a character, or one of Slint's `Key`
+/// codes) and its modifiers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Press<'a> {
+    pub text: &'a str,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+/// What the window shows when the key is pressed.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Context<'a> {
+    pub mode: &'a str,
+    /// The open dialog's name; empty when none is open.
+    pub form: &'a str,
+    /// A text field outside a dialog (the search box) has the focus.
+    pub typing: bool,
+    /// The search box holds a query.
+    pub searching: bool,
+    /// The shortcuts list is open.
+    pub help: bool,
+    pub mac: bool,
+}
+/// The compose dialog's name; its last action sends.
+pub const COMPOSE: &str = "New message";
+
+fn is(text: &str, key: Key) -> bool {
+    text.chars().eq(std::iter::once(char::from(key)))
+}
+/// Views with a list of rows to move through.
+fn has_list(mode: &str) -> bool {
+    !matches!(mode, "Calendar" | "Settings")
+}
+
+pub fn command(p: Press, c: &Context) -> Option<&'static str> {
+    let plain = !p.ctrl && !p.alt;
+    let escape = is(p.text, Key::Escape) && plain && !p.shift;
+    if c.help {
+        return (escape || (is(p.text, Key::F1) && plain)).then_some("Close help");
+    }
+    // A dialog takes only its own keys: close it, and send from compose.
+    if !c.form.is_empty() {
+        if escape {
+            return Some("Cancel");
+        }
+        let enter = is(p.text, Key::Return) && p.ctrl && !p.alt && !p.shift;
+        return (enter && c.form == COMPOSE).then_some("Send");
+    }
+    if escape && (c.typing || c.searching) {
+        return Some("Clear search");
+    }
+    // Typing in the search box keeps every other key for the text.
+    if c.typing {
+        return None;
+    }
+    let mail = c.mode == "Mail";
+    let only_mail = |name| mail.then_some(name);
+    if plain {
+        let t = p.text;
+        let shiftless = !p.shift;
+        return match () {
+            _ if is(t, Key::F1) || t == "?" => Some("Help"),
+            _ if is(t, Key::F3) && shiftless => Some("Search"),
+            _ if (is(t, Key::F5) || is(t, Key::F9)) && shiftless => Some("Refresh"),
+            _ if is(t, Key::Insert) && shiftless => only_mail("Toggle star"),
+            _ if (is(t, Key::Delete) || (c.mac && is(t, Key::Backspace))) && shiftless => delete(c.mode),
+            _ if !has_list(c.mode) || !shiftless => None,
+            _ if is(t, Key::UpArrow) => Some("Previous item"),
+            _ if is(t, Key::DownArrow) => Some("Next item"),
+            _ if is(t, Key::Home) => Some("First item"),
+            _ if is(t, Key::End) => Some("Last item"),
+            _ if is(t, Key::PageUp) => Some("Page up"),
+            _ if is(t, Key::PageDown) => Some("Page down"),
+            _ if is(t, Key::Return) => Some("Open item"),
+            _ => None,
+        };
+    }
+    if !p.ctrl {
+        return None;
+    }
+    // Shift may turn a letter upper case; caps lock may too, without shift.
+    let letter = p.text.to_lowercase();
+    let (s, a) = (p.shift, p.alt);
+    if c.mac {
+        // Mac Outlook: ⌘J forwards, ⌘T / ⇧⌘T mark read / unread, ⇧⌘M moves,
+        // ⌥⌘F searches, ⌘K syncs, ⌘⌫ deletes.
+        match (letter.as_str(), s, a) {
+            ("j", false, false) => return only_mail("Forward"),
+            ("t", false, false) => return only_mail("Mark read"),
+            ("t", true, false) => return only_mail("Mark unread"),
+            ("m", true, false) => return only_mail("Move"),
+            ("f", false, true) => return Some("Search"),
+            ("k", false, false) => return Some("Refresh"),
+            ("f", _, _) | ("q", _, _) | ("u", _, _) => return None,
+            _ if is(p.text, Key::Backspace) && !s && !a => return delete(c.mode),
+            _ => {}
+        }
+    }
+    if a {
+        return None;
+    }
+    match (letter.as_str(), s) {
+        ("n", false) => Some(new_item(c.mode)),
+        ("r", false) => only_mail("Reply"),
+        ("r", true) => only_mail("Reply all"),
+        ("f", false) => only_mail("Forward"),
+        ("e", false) => Some("Search"),
+        ("q", false) => only_mail("Mark read"),
+        ("u", false) => only_mail("Mark unread"),
+        ("v", true) => only_mail("Move"),
+        ("g", true) => only_mail("Toggle star"),
+        ("1", false) => Some("Mail"),
+        ("2", false) => Some("Calendar"),
+        ("3", false) => Some("People"),
+        ("4", false) => Some("Tasks"),
+        _ => None,
+    }
+}
+/// Ctrl+N makes a new item of the kind shown, like Outlook.
+fn new_item(mode: &str) -> &'static str {
+    match mode {
+        "Calendar" => "New event",
+        "People" | "Tasks" | "Rules" => "New",
+        _ => "Compose",
+    }
+}
+fn delete(mode: &str) -> Option<&'static str> {
+    match mode {
+        "Mail" => Some("Trash"),
+        "Drafts" | "Calendar" | "People" | "Tasks" | "Rules" => Some("Delete"),
+        _ => None,
+    }
+}
+
+/// Rows a Page Up or Page Down moves.
+pub const PAGE_STEP: usize = 8;
+/// The row a list movement lands on, from the picked row (if any) in a list
+/// of `len` rows; None for an empty list or a command that is not movement.
+pub fn step(current: Option<usize>, len: usize, command: &str) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    Some(match (command, current) {
+        ("First item", _) => 0,
+        ("Last item", _) => last,
+        ("Next item" | "Previous item" | "Page down" | "Page up", None) => 0,
+        ("Next item", Some(i)) => (i + 1).min(last),
+        ("Previous item", Some(i)) => i.saturating_sub(1).min(last),
+        ("Page down", Some(i)) => (i + PAGE_STEP).min(last),
+        ("Page up", Some(i)) => i.saturating_sub(PAGE_STEP).min(last),
+        _ => return None,
+    })
+}
+
+/// The shortcuts list shown from Settings or with F1 / "?": keys and what they do.
+pub fn help(mac: bool) -> Vec<(String, &'static str)> {
+    let k = |s: &str| if mac { s.replace("Ctrl+", "⌘").replace("Shift+", "⇧").replace("Alt+", "⌥") } else { s.to_owned() };
+    let mut rows: Vec<(String, &'static str)> = vec![
+        (k("Ctrl+N"), "New message (new event, contact or task in those views)"),
+        (k("Ctrl+R"), "Reply"),
+        (k("Ctrl+Shift+R"), "Reply all"),
+        (k(if mac { "Ctrl+J" } else { "Ctrl+F" }), "Forward"),
+        (k(if mac { "Ctrl+T" } else { "Ctrl+Q" }), "Mark as read"),
+        (k(if mac { "Ctrl+Shift+T" } else { "Ctrl+U" }), "Mark as unread"),
+        (if mac { "Delete or ⌘⌫".into() } else { "Delete".into() }, "Delete (moves mail to Deleted Items)"),
+        (k(if mac { "Ctrl+Shift+M" } else { "Ctrl+Shift+V" }), "Move to folder"),
+        (if mac { k("Ctrl+Shift+G") } else { "Insert or Ctrl+Shift+G".into() }, "Flag or unflag"),
+        (k("Ctrl+Enter"), "Send (in a new message)"),
+        ("Esc".into(), "Close the dialog, or leave search"),
+        ("↑ ↓ Home End PgUp PgDn".into(), "Move through the list"),
+        ("Enter".into(), "Open the row; expands a conversation"),
+        (k("Ctrl+1  2  3  4"), "Mail, Calendar, People, Tasks"),
+        (if mac { k("Ctrl+E or Ctrl+Alt+F") } else { "Ctrl+E or F3".into() }, "Search"),
+        (if mac { k("Ctrl+K") } else { "F5 or F9".into() }, "Sync now"),
+        (if mac { "?".into() } else { "F1 or ?".into() }, "This list"),
+    ];
+    rows.push(("Search terms".into(), "from: to: subject: has:attachment is:unread is:read is:flagged before:YYYY-MM-DD after:YYYY-MM-DD \"exact words\""));
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn key(k: Key) -> String {
+        char::from(k).to_string()
+    }
+    fn press(text: &str, ctrl: bool, shift: bool) -> Press<'_> {
+        Press { text, ctrl, shift, alt: false }
+    }
+    fn mail() -> Context<'static> {
+        Context { mode: "Mail", ..Default::default() }
+    }
+
+    #[test]
+    fn the_windows_table_matches_outlook() {
+        let c = mail();
+        let table: &[(&str, bool, bool, Option<&str>)] = &[
+            ("n", true, false, Some("Compose")),
+            ("r", true, false, Some("Reply")),
+            ("R", true, true, Some("Reply all")),
+            ("f", true, false, Some("Forward")),
+            ("F", true, false, Some("Forward")), // caps lock
+            ("e", true, false, Some("Search")),
+            ("q", true, false, Some("Mark read")),
+            ("u", true, false, Some("Mark unread")),
+            ("V", true, true, Some("Move")),
+            ("v", true, false, None), // Ctrl+V pastes
+            ("G", true, true, Some("Toggle star")),
+            ("1", true, false, Some("Mail")),
+            ("2", true, false, Some("Calendar")),
+            ("3", true, false, Some("People")),
+            ("4", true, false, Some("Tasks")),
+            ("5", true, false, None),
+            ("r", false, false, None), // a plain letter does nothing
+        ];
+        for &(text, ctrl, shift, want) in table {
+            assert_eq!(command(press(text, ctrl, shift), &c), want, "{text} ctrl={ctrl} shift={shift}");
+        }
+        let keys: &[(Key, Option<&str>)] = &[
+            (Key::Delete, Some("Trash")),
+            (Key::Insert, Some("Toggle star")),
+            (Key::F1, Some("Help")),
+            (Key::F3, Some("Search")),
+            (Key::F5, Some("Refresh")),
+            (Key::F9, Some("Refresh")),
+            (Key::UpArrow, Some("Previous item")),
+            (Key::DownArrow, Some("Next item")),
+            (Key::Home, Some("First item")),
+            (Key::End, Some("Last item")),
+            (Key::PageUp, Some("Page up")),
+            (Key::PageDown, Some("Page down")),
+            (Key::Return, Some("Open item")),
+            (Key::Escape, None),
+            (Key::Backspace, None),
+        ];
+        for (k, want) in keys {
+            assert_eq!(command(press(&key(*k), false, false), &c), *want, "{k:?}");
+        }
+        assert_eq!(command(press("?", false, true), &c), Some("Help"));
+        // Alt combinations belong to the system and the menus.
+        assert_eq!(command(Press { text: "r", ctrl: true, shift: false, alt: true }, &c), None);
+    }
+
+    #[test]
+    fn each_view_gets_its_own_new_and_delete_and_mail_keys_stay_in_mail() {
+        let del = key(Key::Delete);
+        for (mode, new, delete) in [
+            ("Calendar", Some("New event"), Some("Delete")),
+            ("People", Some("New"), Some("Delete")),
+            ("Tasks", Some("New"), Some("Delete")),
+            ("Rules", Some("New"), Some("Delete")),
+            ("Drafts", Some("Compose"), Some("Delete")),
+            ("Settings", Some("Compose"), None),
+            ("Accounts", Some("Compose"), None),
+        ] {
+            let c = Context { mode, ..Default::default() };
+            assert_eq!(command(press("n", true, false), &c), new, "{mode}");
+            assert_eq!(command(press(&del, false, false), &c), delete, "{mode}");
+            for mail_only in ["r", "f", "q", "u"] {
+                assert_eq!(command(press(mail_only, true, false), &c), None, "{mode} {mail_only}");
+            }
+            assert_eq!(command(press(&key(Key::Insert), false, false), &c), None);
+            assert_eq!(command(press("2", true, false), &c), Some("Calendar"));
+        }
+        // No list to move through in Calendar or Settings.
+        let c = Context { mode: "Calendar", ..Default::default() };
+        assert_eq!(command(press(&key(Key::DownArrow), false, false), &c), None);
+        assert_eq!(command(press(&key(Key::Return), false, false), &c), None);
+    }
+
+    #[test]
+    fn typing_in_a_text_field_suppresses_all_but_leaving_it() {
+        let c = Context { typing: true, ..mail() };
+        for text in ["r", "f", "n", "q", "1", "e"] {
+            assert_eq!(command(press(text, true, false), &c), None, "Ctrl+{text}");
+            assert_eq!(command(press(text, false, false), &c), None, "{text}");
+        }
+        for k in [Key::Delete, Key::Insert, Key::UpArrow, Key::Home, Key::End, Key::Return, Key::F5, Key::F1, Key::Backspace] {
+            assert_eq!(command(press(&key(k), false, false), &c), None, "{k:?}");
+        }
+        assert_eq!(command(press(&key(Key::Escape), false, false), &c), Some("Clear search"));
+        // Out of the box, Escape still leaves a search that is shown.
+        let c = Context { searching: true, ..mail() };
+        assert_eq!(command(press(&key(Key::Escape), false, false), &c), Some("Clear search"));
+        assert_eq!(command(press(&key(Key::Escape), false, false), &mail()), None);
+    }
+
+    #[test]
+    fn a_dialog_takes_only_escape_and_compose_takes_ctrl_enter() {
+        let enter = key(Key::Return);
+        let compose = Context { form: COMPOSE, typing: true, ..mail() };
+        assert_eq!(command(press(&enter, true, false), &compose), Some("Send"));
+        assert_eq!(command(press(&enter, false, false), &compose), None, "a plain Enter is a new line");
+        assert_eq!(command(press(&key(Key::Escape), false, false), &compose), Some("Cancel"));
+        for text in ["r", "n", "1", "e", "q"] {
+            assert_eq!(command(press(text, true, false), &compose), None);
+        }
+        assert_eq!(command(press(&key(Key::Delete), false, false), &compose), None);
+        assert_eq!(command(press(&key(Key::F5), false, false), &compose), None);
+        let other = Context { form: "Move", ..mail() };
+        assert_eq!(command(press(&enter, true, false), &other), None, "only compose sends");
+        assert_eq!(command(press(&key(Key::Escape), false, false), &other), Some("Cancel"));
+        // Ctrl+Enter does nothing outside a dialog.
+        assert_eq!(command(press(&enter, true, false), &mail()), None);
+        // The shortcuts list closes with Escape and blocks the rest.
+        let help = Context { help: true, ..mail() };
+        assert_eq!(command(press(&key(Key::Escape), false, false), &help), Some("Close help"));
+        assert_eq!(command(press("r", true, false), &help), None);
+    }
+
+    #[test]
+    fn macos_uses_command_and_mac_outlook_keys() {
+        let c = Context { mac: true, ..mail() };
+        let alt = |text| Press { text, ctrl: true, shift: false, alt: true };
+        assert_eq!(command(press("j", true, false), &c), Some("Forward"));
+        assert_eq!(command(press("f", true, false), &c), None, "⌘F is not forward on a Mac");
+        assert_eq!(command(alt("f"), &c), Some("Search"));
+        assert_eq!(command(press("t", true, false), &c), Some("Mark read"));
+        assert_eq!(command(press("T", true, true), &c), Some("Mark unread"));
+        assert_eq!(command(press("q", true, false), &c), None, "⌘Q quits");
+        assert_eq!(command(press("M", true, true), &c), Some("Move"));
+        assert_eq!(command(press("k", true, false), &c), Some("Refresh"));
+        assert_eq!(command(press("r", true, false), &c), Some("Reply"));
+        assert_eq!(command(press("n", true, false), &c), Some("Compose"));
+        assert_eq!(command(press(&key(Key::Backspace), true, false), &c), Some("Trash"));
+        assert_eq!(command(press(&key(Key::Backspace), false, false), &c), Some("Trash"));
+        assert_eq!(command(press("1", true, false), &c), Some("Mail"));
+        let help = help(true);
+        assert!(help.iter().any(|(k, _)| k == "⌘J") && !help.iter().any(|(k, _)| k.contains("Ctrl")));
+    }
+
+    #[test]
+    fn list_movement_stays_in_the_list() {
+        assert_eq!(step(None, 0, "Next item"), None);
+        assert_eq!(step(None, 5, "Next item"), Some(0));
+        assert_eq!(step(Some(2), 5, "Next item"), Some(3));
+        assert_eq!(step(Some(4), 5, "Next item"), Some(4));
+        assert_eq!(step(Some(0), 5, "Previous item"), Some(0));
+        assert_eq!(step(Some(3), 5, "Previous item"), Some(2));
+        assert_eq!(step(Some(3), 5, "First item"), Some(0));
+        assert_eq!(step(Some(1), 5, "Last item"), Some(4));
+        assert_eq!(step(Some(1), 30, "Page down"), Some(1 + PAGE_STEP));
+        assert_eq!(step(Some(28), 30, "Page down"), Some(29));
+        assert_eq!(step(Some(3), 30, "Page up"), Some(0));
+        assert_eq!(step(Some(9), 5, "Previous item"), Some(4), "a stale pick is brought back in");
+        assert_eq!(step(Some(1), 5, "Open item"), None);
+    }
+}
