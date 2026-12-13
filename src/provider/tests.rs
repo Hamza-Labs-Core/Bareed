@@ -950,7 +950,7 @@ fn imap_keywords_round_trip_with_permanentflags_and_stay_local_without() {
     let key = imap::remote_key("INBOX", 42, 7);
 
     // With PERMANENTFLAGS \*: categorize adds Bareed-<base32>, sync reads it back, uncategorize removes it.
-    let res = imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Bills & Tax"})).unwrap();
+    let res = imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Bills & Tax"}), |_| Ok(())).unwrap();
     assert_eq!(res, key);
     let flag = mime::category_flag("Bills & Tax");
     assert!(state.lock().unwrap().keywords.contains(&flag));
@@ -968,13 +968,13 @@ fn imap_keywords_round_trip_with_permanentflags_and_stay_local_without() {
     assert_eq!(msg_cats, json!(["Bills & Tax"]));
 
     // Uncategorize removes the keyword with -FLAGS.
-    let res = imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Bills & Tax"})).unwrap();
+    let res = imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Bills & Tax"}), |_| Ok(())).unwrap();
     assert_eq!(res, key);
     assert!(state.lock().unwrap().keywords.is_empty());
 
     // A server advertising PERMANENTFLAGS \* that drops the keyword is reported.
     state.lock().unwrap().forget_flags = true;
-    let err = imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Lost"})).unwrap_err();
+    let err = imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Lost"}), |_| Ok(())).unwrap_err();
     assert!(err.to_string().contains("did not retain"), "{err}");
     state.lock().unwrap().forget_flags = false;
 
@@ -985,8 +985,8 @@ fn imap_keywords_round_trip_with_permanentflags_and_stay_local_without() {
         s.keywords.insert(flag.clone());
         s.stored.clear();
     }
-    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Local Only"})).unwrap(), key);
-    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Local Only"})).unwrap(), key);
+    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Local Only"}), |_| Ok(())).unwrap(), key);
+    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Local Only"}), |_| Ok(())).unwrap(), key);
     assert!(state.lock().unwrap().stored.is_empty(), "must not send custom STORE without PERMANENTFLAGS \\*");
     let (mut io, out) = capture(&[json!([])]);
     imap::sync(&mut io, &config, &mut c, &folders, &json!({})).unwrap();
@@ -1101,8 +1101,8 @@ fn imap_empty_omitted_specific_permanentflags_oversized_unicode_and_stored_spell
             s.permanent_flags_override = Some(ov.clone());
             s.stored.clear();
         }
-        assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Bills"})).unwrap(), key);
-        assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Bills"})).unwrap(), key);
+        assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Bills"}), |_| Ok(())).unwrap(), key);
+        assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Bills"}), |_| Ok(())).unwrap(), key);
         assert!(state.lock().unwrap().stored.is_empty(), "must not STORE for {ov:?}");
         let (mut io, out) = capture(&[json!([key])]);
         imap::sync(&mut io, &config, &mut c, &folders, &json!({})).unwrap();
@@ -1122,7 +1122,7 @@ fn imap_empty_omitted_specific_permanentflags_oversized_unicode_and_stored_spell
         s.permanent_flags_override = None;
         s.stored.clear();
     }
-    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":long_unicode})).unwrap(), key);
+    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":long_unicode}), |_| Ok(())).unwrap(), key);
     assert!(state.lock().unwrap().stored.is_empty(), "oversized keyword must never be sent to IMAP STORE");
 
     // 3. Removal uses the exact stored keyword spelling (both lowercase keyword and case-variant name).
@@ -1134,7 +1134,7 @@ fn imap_empty_omitted_specific_permanentflags_oversized_unicode_and_stored_spell
         s.stored.clear();
     }
     // Uncategorizing "Bills" removes the server's exact "bareed-<base32('bills')>" spelling!
-    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Bills"})).unwrap(), key);
+    assert_eq!(imap::apply(&config, &mut c, &key, &json!({"type":"uncategorize","value":"Bills"}), |_| Ok(())).unwrap(), key);
     assert!(state.lock().unwrap().keywords.is_empty(), "stored keyword removed with exact spelling");
     assert!(
         state.lock().unwrap().stored.iter().any(|cmd| cmd.contains(&format!("-FLAGS ({stored_lower_flag})"))),
@@ -1142,6 +1142,38 @@ fn imap_empty_omitted_specific_permanentflags_oversized_unicode_and_stored_spell
         state.lock().unwrap().stored
     );
     c.logout();
+}
+
+#[test]
+fn imap_keyword_cache_expires_and_apply_tracks_acl_changes() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { allow_keywords: true, ..Default::default() }));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = json!({"provider":"imap"});
+    let mut c = imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
+    c.login("user", "pw").unwrap();
+    let key = imap::remote_key("INBOX", 42, 7);
+    let mut cursor = json!({"validity":42,"keywords":true,"checkedAt":chrono::Utc::now().timestamp()-86400});
+    state.lock().unwrap().readonly = true;
+    for readonly in [true, false, true] {
+        state.lock().unwrap().readonly = readonly;
+        let (mut io, out) = capture(&[json!([])]);
+        imap::sync(&mut io, &config, &mut c, &[json!({"id":"INBOX"})], &json!({"INBOX":cursor})).unwrap();
+        let rows = events(&out);
+        let head = rows.iter().find(|e| e["heads"].is_array()).unwrap();
+        assert_eq!(head["heads"][0]["localCategories"] == true, readonly);
+        if let Some(row) = rows.iter().find(|e| e["cursor"] == "INBOX") {
+            assert_eq!(row["value"]["keywords"], !readonly);
+            assert!(row["value"]["checkedAt"].as_i64().unwrap() > cursor["checkedAt"].as_i64().unwrap());
+        }
+        state.lock().unwrap().readonly = !readonly;
+        imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Work"}), |event| {
+            cursor = event["value"].clone();
+            Ok(())
+        }).unwrap();
+        assert_eq!(cursor["keywords"], readonly);
+    }
+    assert_eq!(state.lock().unwrap().selects, 4);
 }
 
 #[test]
@@ -1171,7 +1203,7 @@ fn readonly_and_acl_mailboxes_sync_locally_and_cache_keyword_access_by_validity(
             }
             assert_eq!(state.lock().unwrap().selects, expected);
         }
-        imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Work"})).unwrap();
+        imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Work"}), |_| Ok(())).unwrap();
         assert!(state.lock().unwrap().stored.is_empty());
     }
 }

@@ -225,6 +225,20 @@ fn rename_retry_is_bounded_and_stops_for_removed_accounts() {
     assert!(rename_retry("Account not found", 0).is_none());
 }
 
+fn wake_rename(pending: &mut std::collections::VecDeque<(String, std::time::Instant, u32)>, account: String) {
+    pending.retain(|(a, _, _)| a != &account);
+    pending.push_back((account, std::time::Instant::now(), 0));
+}
+
+#[test]
+fn rename_trigger_wakes_backoff_without_duplicates() {
+    let mut pending = std::collections::VecDeque::from([("a".into(), std::time::Instant::now() + std::time::Duration::from_secs(30), 7)]);
+    wake_rename(&mut pending, "a".into());
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].1 <= std::time::Instant::now());
+    assert_eq!(pending[0].2, 0);
+}
+
 fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::Sender<String> {
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -232,9 +246,7 @@ fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::
         let mut pending = std::collections::VecDeque::<(String, Instant, u32)>::new();
         loop {
             for account in rx.try_iter() {
-                if !pending.iter().any(|(a, _, _)| a == &account) {
-                    pending.push_back((account, Instant::now(), 0));
-                }
+                wake_rename(&mut pending, account);
             }
             let now = Instant::now();
             let Some(index) = pending.iter().position(|(_, at, _)| *at <= now) else {
@@ -250,9 +262,7 @@ fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::
                         Err(_) => break,
                     },
                 };
-                if !pending.iter().any(|(a, _, _)| a == &account) {
-                    pending.push_back((account, Instant::now(), 0));
-                }
+                wake_rename(&mut pending, account);
                 continue;
             };
             let (account, _, attempts) = pending.remove(index).unwrap();
@@ -269,11 +279,12 @@ fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::
                     }
                 }
                 Err(e) => {
-                    let retry = rename_retry(&e.to_string(), attempts);
+                    let active = !matches!(store.category_rename_migration(&account), Ok(None));
+                    let retry = active.then(|| rename_retry(&e.to_string(), attempts)).flatten();
                     if let Some(delay) = retry {
                         pending.push_back((account.clone(), Instant::now() + delay, attempts.saturating_add(1)));
                     }
-                    (format!("Category rename paused. {e}"), retry.is_none())
+                    (if active { format!("Category rename paused. {e}") } else { e.to_string() }, retry.is_none())
                 }
             };
             let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
@@ -310,7 +321,7 @@ fn workers(
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
             let result = jobs::execute(&store, &work.account, work.request);
             let resume = (op == "sync" || op.starts_with("categories-"))
-                && store.category_rename_migration(&work.account).ok().flatten().is_some_and(|m| m.master_updated);
+                && store.category_rename_migration(&work.account).ok().flatten().is_some();
             let resume_account = work.account.clone();
             // The job is done with the picked files.
             drop(work._files);

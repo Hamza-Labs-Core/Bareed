@@ -684,6 +684,12 @@ fn received(f: &Fetched) -> DateTime<chrono::FixedOffset> {
         .and_then(|d| DateTime::parse_from_str(d.trim(), "%d-%b-%Y %H:%M:%S %z").ok())
         .unwrap_or_else(|| chrono::Utc::now().fixed_offset())
 }
+fn keyword_cursor(folder: &str, meta: &Mailbox) -> Value {
+    let allowed = !meta.readonly && allows_arbitrary_keywords(&meta.permanent_flags);
+    json!({"cursor":folder,"value":{"validity":meta.validity,"keywords":allowed,
+        "checkedAt":chrono::Utc::now().timestamp()}})
+}
+
 /// True only when the mailbox explicitly advertises `PERMANENTFLAGS (\*)`,
 /// meaning arbitrary custom keywords can be persisted. Empty/omitted
 /// `PERMANENTFLAGS` or servers listing only specific keywords stay local-only
@@ -733,21 +739,23 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
     }
     for folder in folders.iter().filter(|f| f["role"] != "label") {
         let fid = val(folder, "/id");
-        // EXAMINE preserves Recent. Probe write access only for a new
-        // mailbox generation, since EXAMINE itself reports read-only flags.
+        // EXAMINE preserves Recent but cannot establish write access.
+        // ACLs and PERMANENTFLAGS can change without a new UIDVALIDITY.
         let mut meta = c.select(&fid, true)?;
         let previous = &cursors[&fid];
+        let now = chrono::Utc::now().timestamp();
         let cached = previous["keywords"].as_bool()
-            .filter(|_| previous["validity"].as_u64() == Some(meta.validity));
+            .filter(|_| previous["validity"].as_u64() == Some(meta.validity))
+            .filter(|_| previous["checkedAt"].as_i64().is_some_and(|at| (0..86400).contains(&now.saturating_sub(at))));
         let keywords = if proton {
             false
         } else if let Some(known) = cached {
             known
         } else {
             meta = c.select(&fid, false).or_else(|_| c.select(&fid, true))?;
-            let allowed = !meta.readonly && allows_arbitrary_keywords(&meta.permanent_flags);
-            io.emit(&json!({"cursor":fid,"value":{"validity":meta.validity,"keywords":allowed}}))?;
-            allowed
+            let cursor = keyword_cursor(&fid, &meta);
+            io.emit(&cursor)?;
+            cursor["value"]["keywords"] == true
         };
         let validity = meta.validity;
         let no_keywords = !keywords;
@@ -808,7 +816,7 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
 }
 /// Replays one queued local change on the server; returns the message's
 /// remote key afterwards (a move gives it a new one).
-pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Result<String> {
+pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, emit: impl FnOnce(&Value) -> Result<()>) -> Result<String> {
     let r: Value = serde_json::from_str(remote).map_err(|_| "Invalid remote message key.")?;
     let (folder, validity, uid) = (
         r[0].as_str().ok_or("Invalid remote message key.")?.to_owned(),
@@ -826,6 +834,10 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
         Err(_) if matches!(kind.as_str(), "categorize" | "uncategorize") => c.select(&folder, true)?,
         result => result?,
     };
+    if config["provider"] == "imap" {
+        // Persist the SELECT result before acknowledging even a local-only edit.
+        emit(&keyword_cursor(&folder, &meta))?;
+    }
     let fetched = if meta.validity != validity {
         BTreeMap::new()
     } else {

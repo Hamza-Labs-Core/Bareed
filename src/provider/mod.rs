@@ -126,7 +126,7 @@ pub fn main() -> ! {
     std::process::exit(0)
 }
 
-fn queue(io: &mut Io, mut apply: impl FnMut(&str, &Value) -> Result<String>) -> Result<()> {
+fn queue(io: &mut Io, mut apply: impl FnMut(&mut Io, &str, &Value) -> Result<String>) -> Result<()> {
     io.emit(&json!({"ready":true}))?;
     loop {
         let job = io.receive()?;
@@ -135,7 +135,7 @@ fn queue(io: &mut Io, mut apply: impl FnMut(&str, &Value) -> Result<String>) -> 
         }
         // Report each failure and keep going, so one bad message cannot
         // reorder or block later changes.
-        match apply(&val(&job, "/remote"), &job["action"]) {
+        match apply(io, &val(&job, "/remote"), &job["action"]) {
             Ok(remote) => io.emit(&json!({"remote":remote}))?,
             Err(e) => io.emit(&json!({"error":e.to_string().chars().take(300).collect::<String>()}))?,
         }
@@ -223,7 +223,7 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"ok":true}))
                 }
                 "attachments" => io.emit(&g.attachments(&val(&data, "/remote"))?),
-                "queue" => queue(io, |remote, action| g.apply(remote, action)),
+                "queue" => queue(io, |_, remote, action| g.apply(remote, action)),
                 "folder" => {
                     g.req("POST", "/me/mailFolders", &[], Some(&json!({"displayName":val(&data, "/name")})))?;
                     io.emit(&json!({"folders":g.folders()?}))
@@ -305,7 +305,7 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             }
             let mut c = imap::open(&config)?;
             let result = match op.as_str() {
-                "queue" => queue(io, |remote, action| imap::apply(&config, &mut c, remote, action)),
+                "queue" => queue(io, |io, remote, action| imap::apply(&config, &mut c, remote, action, |event| io.emit(event))),
                 "folder" => {
                     imap::create_folder(&config, &mut c, &val(&data, "/name"))?;
                     let folders = imap::folders(&config, &mut c)?;

@@ -831,18 +831,20 @@ impl Store {
             &provider,
             &format!("{:x}", Sha256::digest(identity.as_bytes())),
         ]);
-        let tx = self.tx();
-        let id = tx
-            .get_for_update(&lookup, true)?
-            .map(String::from_utf8)
-            .transpose()?
-            .unwrap_or_else(uid);
-        config["id"] = json!(id);
-        config.as_object_mut().unwrap().remove("categoryConsentMissing");
-        tx.put(lookup, id.as_bytes())?;
-        tx.put(key(&["account", &id]), self.pack(&config))?;
-        self.commit(tx)?;
-        Ok(id)
+        self.retrying(|| {
+            let tx = self.tx();
+            let id = tx
+                .get_for_update(&lookup, true)?
+                .map(String::from_utf8)
+                .transpose()?
+                .unwrap_or_else(uid);
+            config["id"] = json!(id);
+            config.as_object_mut().unwrap().remove("categoryConsentMissing");
+            tx.put(&lookup, id.as_bytes())?;
+            tx.put(key(&["account", &id]), self.pack(&config))?;
+            self.commit(tx)?;
+            Ok(id)
+        })
     }
     /// Deletes a mailbox and everything cached for it in one transaction.
     /// Callers must hold the account's sync claims so no sync writes behind it.
@@ -942,16 +944,19 @@ impl Store {
                 if item["categories"].is_array() {
                     item["categories"] = json!(crate::categories::names_of(&item));
                 }
-                if let Some(old) = tx.get_for_update(&k, true)? {
+                let unchanged = if let Some(old) = tx.get_for_update(&k, true)? {
                     let old_val = self.unpack(&old)?;
                     if kind == "calendar" && tx.get(key(&["cal-dirty", account, id]))?.is_some() {
                         item["categories"] = json!(crate::categories::names_of(&old_val));
                     }
-                    if old_val == item && migration.is_none() {
-                        return Ok(());
-                    }
+                    old_val == item
+                } else {
+                    false
+                };
+                let renamed = self.rename_synced_item(&tx, account, id, &mut item, migration.as_ref(), true)?;
+                if unchanged && !renamed {
+                    return Ok(());
                 }
-                self.rename_synced_item(&tx, account, id, &mut item, migration.as_ref(), true)?;
                 tx.put(k, self.pack(&item))?;
             } else {
                 tx.delete(k)?;
@@ -1009,15 +1014,17 @@ impl Store {
     /// Keeps what Microsoft said about a message's meeting on the message,
     /// so the answer buttons need asking once. A later sync keeps it too.
     pub fn note_meeting(&self, account: &str, id: &str, meeting: &Value) -> Result<()> {
-        let tx = self.tx();
-        let k = Self::record_key(account, "Mail", id);
-        let mut msg = self.unpack(&tx.get_for_update(&k, true)?.ok_or("This item is no longer available.")?)?;
-        if msg["meeting"] == *meeting {
-            return Ok(());
-        }
-        msg["meeting"] = meeting.clone();
-        tx.put(k, self.pack(&msg))?;
-        self.commit(tx)
+        self.retrying(|| {
+            let tx = self.tx();
+            let k = Self::record_key(account, "Mail", id);
+            let mut msg = self.unpack(&tx.get_for_update(&k, true)?.ok_or("This item is no longer available.")?)?;
+            if msg["meeting"] == *meeting {
+                return Ok(());
+            }
+            msg["meeting"] = meeting.clone();
+            tx.put(k, self.pack(&msg))?;
+            self.commit(tx)
+        })
     }
     pub fn record_if_present(&self, account: &str, kind: &str, id: &str) -> Result<Option<Value>> {
         self.db.get(Self::record_key(account, kind, id))?.map(|raw| self.unpack(&raw)).transpose()
@@ -2186,11 +2193,11 @@ impl Store {
     fn rename_synced_item(
         &self, tx: &Tx, account: &str, id: &str, item: &mut Value,
         migration: Option<&CategoryRenameMigration>, calendar: bool,
-    ) -> Result<()> {
-        let Some(m) = migration else { return Ok(()) };
+    ) -> Result<bool> {
+        let Some(m) = migration else { return Ok(false) };
         let mut names = crate::categories::names_of(item);
         let Some(old) = names.iter_mut().find(|n| **n != m.new_name && crate::categories::same_name(n, &m.old_name)) else {
-            return Ok(());
+            return Ok(false);
         };
         let removed = std::mem::replace(old, m.new_name.clone());
         item["categories"] = json!(crate::categories::dedupe_names(names));
@@ -2207,7 +2214,7 @@ impl Store {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Saves or updates the persisted rename migration record for `account`.
@@ -2228,6 +2235,22 @@ impl Store {
             tx.delete(key(&["cat-rename", account]))?;
             self.commit(tx)
         })
+    }
+    /// Caller holds the category edit guard. Publish Graph's final list and
+    /// release the failed rename together, without opening a sync race.
+    pub fn abandon_category_restore(&self, account: &str, list: Vec<crate::categories::Category>) -> Result<()> {
+        let encoded = serde_json::to_value(crate::categories::dedupe_master(list))?;
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Err("Account not found".into());
+            }
+            tx.delete(key(&["cat-rename", account]))?;
+            tx.put(key(&["categories", account]), self.pack(&encoded))?;
+            self.commit(tx)
+        })?;
+        self.bump_category_version(account);
+        Ok(())
     }
     /// Stores the master category list synced from the provider, unless a user
     /// edit is in flight, overtook the sync (`read_at` no longer matches), or
@@ -2527,7 +2550,6 @@ impl Store {
                     }
                     let mut msg = old.clone();
                     msg["categories"] = json!(next_cats);
-                    self.write_mail(&tx, account, mid, Some(&old), &msg)?;
                     if !removed.is_empty() {
                         for r in &removed {
                             if Self::should_queue_mail_category(&provider, r) {
@@ -2539,6 +2561,7 @@ impl Store {
                         }
                         affected += 1;
                     }
+                    self.write_mail(&tx, account, mid, Some(&old), &msg)?;
                 }
                 let mut next = next.clone();
                 next.affected_messages += affected;
@@ -2642,7 +2665,16 @@ impl Store {
         }
 
         if migration.messages_done && migration.events_done {
-            self.clear_category_rename_migration(account)?;
+            // Fence refreshes started during the last batch, even when no
+            // cached event matched or a restart resumed after events_done.
+            self.retrying(|| {
+                let tx = self.tx();
+                if old_name != new_name {
+                    Self::mark_organizer_edit(&tx, account, "calendar")?;
+                }
+                tx.delete(key(&["cat-rename", account]))?;
+                self.commit(tx)
+            })?;
             self.bump_category_version(account);
             return Ok(true);
         }
@@ -3180,34 +3212,36 @@ impl Store {
         self.commit(tx)
     }
     pub fn ack(&self, account: &str, id: &str, k: &[u8], remote: &str) -> Result<()> {
-        let tx = self.tx();
-        let mk = Self::record_key(account, "Mail", id);
-        let mut msg = self.unpack(
-            &tx.get_for_update(&mk, true)?
-                .ok_or("Pending message disappeared")?,
-        )?;
-        if tx.get_for_update(k, true)?.is_none() {
-            return Ok(());
-        }
-        let old = val(&msg, "/remote");
-        if old != remote {
-            tx.delete(key(&["remote", account, &old]))?;
-            tx.put(key(&["remote", account, remote]), id.as_bytes())?;
-            msg["remote"] = json!(remote);
-            tx.put(mk, self.pack(&msg))?;
-        }
-        let dirty = key(&["dirty", account, id]);
-        let bytes = tx
-            .get_for_update(&dirty, true)?
-            .ok_or("Missing queue count")?;
-        let count = u64::from_be_bytes(bytes.try_into().map_err(|_| "Invalid queue count")?);
-        if count <= 1 {
-            tx.delete(dirty)?;
-        } else {
-            tx.put(dirty, (count - 1).to_be_bytes())?;
-        }
-        tx.delete(k)?;
-        self.commit(tx)
+        self.retrying(|| {
+            let tx = self.tx();
+            let mk = Self::record_key(account, "Mail", id);
+            let mut msg = self.unpack(
+                &tx.get_for_update(&mk, true)?
+                    .ok_or("Pending message disappeared")?,
+            )?;
+            if tx.get_for_update(k, true)?.is_none() {
+                return Ok(());
+            }
+            let old = val(&msg, "/remote");
+            if old != remote {
+                tx.delete(key(&["remote", account, &old]))?;
+                tx.put(key(&["remote", account, remote]), id.as_bytes())?;
+                msg["remote"] = json!(remote);
+                tx.put(mk, self.pack(&msg))?;
+            }
+            let dirty = key(&["dirty", account, id]);
+            let bytes = tx
+                .get_for_update(&dirty, true)?
+                .ok_or("Missing queue count")?;
+            let count = u64::from_be_bytes(bytes.try_into().map_err(|_| "Invalid queue count")?);
+            if count <= 1 {
+                tx.delete(dirty)?;
+            } else {
+                tx.put(dirty, (count - 1).to_be_bytes())?;
+            }
+            tx.delete(k)?;
+            self.commit(tx)
+        })
     }
     /// Stores a message as the provider has it, unless it has local changes
     /// still waiting for the server. A lock conflict is retried.
@@ -3272,15 +3306,15 @@ impl Store {
         }
         msg["id"] = json!(id);
         msg["remote"] = json!(remote);
-        if old.as_ref() == Some(&msg) && migration.is_none() {
-            return Ok(());
-        }
         if old.is_none() {
             for action in crate::rules::actions(rules, &msg) {
                 self.apply(&tx, account, &id, &mut msg, &action)?;
             }
         }
-        self.rename_synced_item(&tx, account, &id, &mut msg, migration.as_ref(), false)?;
+        let renamed = self.rename_synced_item(&tx, account, &id, &mut msg, migration.as_ref(), false)?;
+        if !renamed && old.as_ref() == Some(&msg) {
+            return Ok(());
+        }
         self.write_mail(&tx, account, &id, old.as_ref(), &msg)?;
         tx.put(rk, id.as_bytes())?;
         self.commit(tx)
@@ -3565,6 +3599,58 @@ mod conversation_write_tests {
 #[cfg(test)]
 mod category_concurrency_tests {
     use super::*;
+
+    #[test]
+    fn reconnect_ack_and_meeting_retry_after_record_lock_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let config = json!({"provider":"outlook","homeId":"test"});
+        let a = s.connect_account(config.clone()).unwrap();
+        s.ingest(&a, "m", json!({"folder":"Inbox","remote":"r"}), &[]).unwrap();
+        let queue = s.tx();
+        s.queued(&queue, &a, "m", &json!({"type":"read"})).unwrap();
+        s.commit(queue).unwrap();
+        let k = s.pending(&a).unwrap().remove(0).0;
+        let tx = s.tx();
+        tx.get_for_update(key(&["account",&a]), true).unwrap();
+        tx.get_for_update(Store::record_key(&a, "Mail", "m"), true).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(s.connect_account(config).unwrap(), a));
+            scope.spawn(|| s.ack(&a, "m", &k, "next").unwrap());
+            scope.spawn(|| s.note_meeting(&a, "m", &json!({"id":"meeting"})).unwrap());
+            std::thread::sleep(Duration::from_millis(2600));
+            drop(tx);
+        });
+        let msg = s.record(&a, "Mail", "m").unwrap();
+        assert_eq!(msg["remote"], "next");
+        assert_eq!(msg["meeting"]["id"], "meeting");
+        assert!(s.pending(&a).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_checks_queue_sequence_before_locking_conversation_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        s.save_config("a", &json!({"provider":"outlook","id":"a"})).unwrap();
+        s.create_category("a", "Old", "preset0", Some("c")).unwrap();
+        s.ingest("a", "m", json!({"folder":"Inbox","categories":["Old"]}), &[]).unwrap();
+        let group = s.grouped_as("a", "m").unwrap();
+        s.db.put(key(&["sequence", "a"]), [1]).unwrap();
+        let tx = s.tx();
+        tx.get_for_update(key(&["convstat", "a", "Inbox", &group]), true).unwrap();
+        std::thread::scope(|scope| {
+            let (send, recv) = std::sync::mpsc::channel();
+            let store = &s;
+            scope.spawn(move || {
+                let error = store.rename_category("a", "c", "New", None, None).unwrap_err();
+                send.send(error.to_string()).unwrap();
+            });
+            let result = recv.recv_timeout(Duration::from_secs(2));
+            drop(tx);
+            assert_eq!(result.unwrap(), "Invalid queue sequence");
+        });
+        assert_eq!(s.record("a", "Mail", "m").unwrap()["categories"], json!(["Old"]));
+    }
 
     #[test]
     fn account_and_organizer_writes_retry_while_batches_only_read_the_account() {

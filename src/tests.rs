@@ -3593,9 +3593,12 @@ fn imap_empty_permanentflags_and_oversized_unicode_categories_end_to_end() {
     c.login("u", "pw").unwrap();
     let cfg = s.config(&acc).unwrap();
     let folders = crate::provider::imap::folders(&cfg, &mut c).unwrap();
-    // Drain the pending op via imap::apply -> acks locally without STORE.
+    // An apply must replace stale capability data before the local-only ack.
+    s.set_cursor(&acc, "INBOX", &json!({"validity":42,"keywords":true,"checkedAt":chrono::Utc::now().timestamp()})).unwrap();
     for (pk, job) in s.pending(&acc).unwrap() {
-        let next = crate::provider::imap::apply(&cfg, &mut c, &key, &job["action"]).unwrap();
+        let next = crate::provider::imap::apply(&cfg, &mut c, &key, &job["action"], |event| {
+            s.set_cursor(&acc, &val(event, "/cursor"), &event["value"])
+        }).unwrap();
         s.ack(&acc, &mid, &pk, &next).unwrap();
     }
     assert!(server.lock().unwrap().stored.is_empty());
@@ -3615,7 +3618,9 @@ fn imap_empty_permanentflags_and_oversized_unicode_categories_end_to_end() {
         std::io::BufReader::new(std::io::Cursor::new(b"[]\n".to_vec())),
         Buf(out.clone()),
     );
-    crate::provider::imap::sync(&mut io, &cfg, &mut c, &folders, &json!({})).unwrap();
+    let cursors = s.cursors(&acc).unwrap();
+    assert_eq!(cursors["INBOX"]["keywords"], false);
+    crate::provider::imap::sync(&mut io, &cfg, &mut c, &folders, &cursors).unwrap();
     let raw_out = String::from_utf8(out.lock().unwrap().clone()).unwrap();
     for line in raw_out.lines().filter(|l| !l.trim().is_empty()) {
         let ev: Value = serde_json::from_str(line).unwrap();
@@ -4051,10 +4056,8 @@ fn graph_uncertain_creation_rejects_foreign_spelling_colour_and_empty_id() {
         let rename = |name, color| jobs::execute(&s, &a,
             json!({"op":"categories-rename","body":{"id":"old","name":name,"color":color}}));
         assert!(rename("New", "preset0").is_err());
-        for (target, preset) in [("NEW","preset0"), ("New","preset1")] {
-            assert_eq!(rename(target, preset).unwrap_err().to_string(), "A category rename is still in progress.");
-        }
-        assert!(rename("New", "preset0").is_err());
+        // A different action first settles the previous uncertain write.
+        assert!(rename("NEW", "preset1").unwrap_err().to_string().contains("already exists"));
         assert!(s.category_rename_migration(&a).unwrap().is_none());
         assert_eq!(s.categories(&a).unwrap()[0].id, "old");
         assert_eq!(writes(&log).len(), 1);
@@ -4159,4 +4162,169 @@ fn graph_interrupted_restore_reuses_original_without_repeating_delete_or_create(
     assert!(s.category_rename_migration(&a).unwrap().is_none());
     assert_eq!(s.categories(&a).unwrap()[0].id, "restored");
     assert_eq!(writes(&log).len(), 3);
+}
+
+fn case_checkpoint() -> crate::store::CategoryRenameMigration {
+    crate::store::CategoryRenameMigration {
+        old_id: "old".into(), old_name: "work".into(), new_name: "Work".into(), color: "preset3".into(),
+        new_id: None, delete_attempted: false, restoring: false,
+        remote_attempted: false, remote_created: false, remote_deleted: false, master_updated: false,
+        messages_done: false, events_done: false, affected_messages: 0, cursor: None,
+    }
+}
+
+#[test]
+fn graph_case_rename_failure_and_restart_matrix() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    for (case, expected) in [
+        ("pre-request", "work"), ("delete refused", "work"), ("delete uncertain", "Work"),
+        ("post refused", "work"), ("post uncertain", "Work"), ("post never sent", "Work"),
+        ("restore refused", "work"), ("foreign colour", "work"), ("foreign variant", "WORK"), ("restore race", "WORK"),
+        ("before delete", "Work"), ("after delete intent", "Work"), ("after delete", "Work"),
+        ("before post", "Work"), ("after post", "Work"), ("before master", "Work"),
+        ("after master", "Work"), ("after mail", "Work"), ("after events", "Work"),
+        ("before restore", "work"), ("after restore", "work"),
+    ] {
+        let reads = AtomicUsize::new(0);
+        let (url, log) = graph_fixture(move |method, _, _, body, _| match method {
+            "POST" if body["displayName"] == "Fresh" => (201, json!({"id":"fresh","displayName":"Fresh","color":"preset1"})),
+            "DELETE" if case == "delete refused" => graph_error(400, "Denied"),
+            "DELETE" if case == "delete uncertain" => (0, Value::Null),
+            "DELETE" => (204, Value::Null),
+            "POST" if body["displayName"] == "Work" => match case {
+                "post refused" | "restore refused" | "foreign colour" | "foreign variant" | "restore race" => graph_error(409, "Conflict"),
+                "post uncertain" => (0, Value::Null),
+                _ => (201, json!({"id":"new","displayName":"Work","color":"preset3"})),
+            },
+            "POST" if matches!(case, "restore refused" | "restore race") => graph_error(409, "Conflict"),
+            "POST" => (201, json!({"id":"restored","displayName":"work","color":"preset0"})),
+            "GET" => {
+                let n = reads.fetch_add(1, SeqCst);
+                let cats = match case {
+                    "after delete intent" => json!([{"id":"old","displayName":"work","color":"preset0"}]),
+                    "after post" | "post uncertain" => json!([{"id":"new","displayName":"Work","color":"preset3"}]),
+                    "after restore" => json!([{"id":"restored","displayName":"work","color":"preset0"}]),
+                    "foreign colour" => json!([{"id":"other","displayName":"work","color":"preset5"}]),
+                    "foreign variant" | "restore race" if case == "foreign variant" || n > 0 =>
+                        json!([{"id":"other","displayName":"WORK","color":"preset5"}]),
+                    "restore refused" if n > 0 => json!([{"id":"untouched","displayName":"Other","color":"preset1"}]),
+                    _ => json!([]),
+                };
+                (200, json!({"value":cats}))
+            }
+            _ => graph_error(404, "Missing"),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let a = outlook_account(&s, &url);
+        let config = s.config(&a).unwrap();
+        s.create_category(&a, "work", "preset0", Some("old")).unwrap();
+        s.ingest(&a, "m", json!({"folder":"Inbox","categories":["work"]}), &[]).unwrap();
+        s.save_item(&a, "calendar", json!({"id":"e","categories":["work"]})).unwrap();
+        let mut m = case_checkpoint();
+        m.delete_attempted = matches!(case, "after delete intent" | "after delete" | "before post" | "after post"
+            | "post never sent" | "before master" | "after master" | "after mail" | "after events" | "before restore" | "after restore");
+        m.remote_deleted = m.delete_attempted && !matches!(case, "after delete intent" | "after delete");
+        m.remote_attempted = m.remote_deleted && !matches!(case, "before post" | "post never sent");
+        m.restoring = matches!(case, "before restore" | "after restore");
+        if matches!(case, "before master" | "after master" | "after mail" | "after events") {
+            m.remote_created = true;
+            m.new_id = Some("new".into());
+        }
+        s.save_category_rename_migration(&a, &m).unwrap();
+        if m.remote_created && case != "before master" {
+            s.apply_rename_master_step(&a, &mut m).unwrap();
+            if matches!(case, "after mail" | "after events") {
+                s.apply_rename_batches(&a, &mut m, 50, 1).unwrap();
+                assert!(m.messages_done);
+                if case == "after events" {
+                    s.apply_rename_batches(&a, &mut m, 50, 1).unwrap();
+                    assert!(m.events_done);
+                    s.save_category_rename_migration(&a, &m).unwrap();
+                }
+            }
+        }
+        if case == "post never sent" {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut offline = config.clone();
+            offline["testEnv"]["graph"] = json!(format!("http://{}/v1.0", listener.local_addr().unwrap()));
+            drop(listener);
+            s.save_config(&a, &offline).unwrap();
+        } else if case == "pre-request" {
+            s.merge_credentials(&a, &json!({"oauth":{}}), Some("r1")).unwrap();
+        }
+        drop(s);
+        let s = Store::open(dir.path()).unwrap();
+        let run = || jobs::execute(&s, &a, json!({"op":"continue-rename"}));
+        let result = run();
+        if matches!(case, "pre-request" | "post never sent") {
+            assert!(result.is_err());
+            assert!(writes(&log).is_empty());
+            s.save_config(&a, &config).unwrap();
+        }
+        if matches!(case, "delete uncertain" | "post uncertain" | "post never sent") {
+            let saved = s.category_rename_migration(&a).unwrap().unwrap();
+            assert!(!saved.restoring);
+            assert_eq!(saved.remote_attempted, case == "post uncertain");
+            run().unwrap();
+        }
+        if expected == "WORK" || case == "foreign colour" {
+            assert!(result.unwrap_err().to_string().contains("server copy"));
+        }
+        assert!(s.category_rename_migration(&a).unwrap().is_none(), "{case}");
+        let list = s.categories(&a).unwrap();
+        assert_eq!(list.len(), 1, "{case}");
+        if case == "restore refused" {
+            // Graph removed the master. Keep the orphaned labels available for recreation.
+            assert_eq!(list[0].id, "untouched");
+            s.create_category(&a, "work", "preset0", Some("recreated")).unwrap();
+        } else {
+            assert_eq!(list[0].name, expected, "{case}");
+            assert_eq!(list[0].color, match expected { _ if case == "foreign colour" => "preset5", "WORK" => "preset5", "Work" => "preset3", _ => "preset0" }, "{case}");
+        }
+        for (kind, id) in [("Mail", "m"), ("calendar", "e")] {
+            assert_eq!(s.record(&a, kind, id).unwrap()["categories"], json!([expected]), "{case}");
+        }
+        assert!(writes(&log).iter().filter(|w| w.0 == "DELETE").count() <= 1, "{case}");
+        if matches!(case, "foreign variant" | "post never sent" | "post uncertain") {
+            assert_eq!(writes(&log).iter().filter(|w| w.0 == "POST").count(), 1, "{case}");
+        }
+        jobs::execute(&s, &a, json!({"op":"categories-create","body":{"name":"Fresh","color":"preset1"}})).unwrap();
+        assert!(s.categories(&a).unwrap().iter().any(|c| c.id == "fresh"), "{case}");
+    }
+}
+
+#[test]
+fn local_pre_master_restart_and_empty_calendar_fence() {
+    for op in ["continue-rename", "categories-rename"] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let a = crate::calendar::LOCAL;
+        s.create_category(a, "work", "preset0", Some("old")).unwrap();
+        s.save_category_rename_migration(a, &case_checkpoint()).unwrap();
+        let version = s.organizer_version(a, "calendar").unwrap();
+        jobs::execute(&s, a, json!({"op":op,"body":{"id":"old","name":"Next"}})).unwrap();
+        assert!(s.category_rename_migration(a).unwrap().is_none());
+        assert_eq!(s.categories(a).unwrap()[0].name, if op == "continue-rename" { "Work" } else { "Next" });
+        s.cache_organizer(a, "calendar", &version, "late", Some(&json!({"id":"late","categories":["work"]}))).unwrap();
+        assert!(s.record_if_present(a, "calendar", "late").unwrap().is_none());
+    }
+}
+
+#[test]
+fn active_rename_skips_unchanged_sync_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = outlook_account(&s, "http://127.0.0.1:1");
+    s.create_category(&a, "work", "preset0", Some("old")).unwrap();
+    s.apply_rename_master_step(&a, &mut case_checkpoint()).unwrap();
+    let v = s.organizer_version(&a, "calendar").unwrap();
+    let sync = || {
+        s.merge_remote(&a, "r", &json!({"folder":"Inbox","categories":["Other"]}), &[]).unwrap();
+        s.cache_organizer(&a, "calendar", &v, "e", Some(&json!({"id":"e","categories":["Other"]}))).unwrap();
+    };
+    sync();
+    let before = s.revision.load(std::sync::atomic::Ordering::Acquire);
+    sync();
+    assert_eq!(before, s.revision.load(std::sync::atomic::Ordering::Acquire));
 }

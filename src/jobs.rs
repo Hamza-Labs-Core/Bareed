@@ -284,7 +284,11 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
             let t = transport.as_mut().unwrap();
             let m = s.record(account, "Mail", &id)?;
             t.write(&json!({"remote":m["remote"],"action":action,"message":m}))?;
-            let ack = t.read()?;
+            let mut ack = t.read()?;
+            while let Some(folder) = ack["cursor"].as_str() {
+                s.set_cursor(account, folder, &ack["value"])?;
+                ack = t.read()?;
+            }
             if let Some(error) = ack["error"].as_str() {
                 failed.insert(id);
                 first_error.get_or_insert_with(|| error.to_owned());
@@ -384,36 +388,58 @@ fn rename_write(s: &Store, account: &str, request: Value) -> Result<Value> {
     Ok(response)
 }
 
+fn refused(response: &Value) -> bool {
+    response["status"].as_u64().is_some_and(|code| (400..500).contains(&code) && !matches!(code, 408 | 429))
+        && response["error"] != crate::categories::NEEDS_CONSENT
+}
+
 fn reconcile_deleted(
     s: &Store, account: &str, m: &mut crate::store::CategoryRenameMigration,
 ) -> Result<()> {
-    let list = remote_categories(s, account)?;
-    if let Some(target) = list.iter().find(|c| !c.id.is_empty() && c.name == m.new_name && c.color == m.color) {
-        m.new_id = Some(target.id.clone());
-        m.remote_created = true;
-        m.restoring = false;
-        return s.save_category_rename_migration(account, m);
-    }
-    // Keep the original master and assignments until Graph confirms recovery.
     let original = s.categories(account)?.into_iter().find(|c| c.id == m.old_id)
         .ok_or("Category not found.")?;
-    let id = match list.iter().find(|c| !c.id.is_empty() && c.name == original.name && c.color == original.color) {
-        Some(c) => c.id.clone(),
-        None => {
-            let answer = checked(rename_write(s, account, json!({
-                "op":"category-create","name":original.name,"color":original.color
-            }))?)?;
-            required(&answer, "/category/id")?
+    let matches = |c: &&crate::categories::Category| {
+        !c.id.is_empty() && crate::categories::same_name(&c.name, &original.name)
+    };
+    let list = remote_categories(s, account)?;
+    let recovered = if let Some(c) = list.iter().find(matches) {
+        c.clone()
+    } else {
+        let response = rename_write(s, account, json!({
+            "op":"category-create","name":original.name,"color":original.color
+        }))?;
+        if refused(&response) {
+            // A concurrent creator can win between the list and restore.
+            let fresh = remote_categories(s, account)?;
+            let Some(c) = fresh.iter().find(matches) else {
+                s.abandon_category_restore(account, fresh)?;
+                return Err("Microsoft refused the rename and restore. The category list was refreshed. Existing assignments were kept.".into());
+            };
+            c.clone()
+        } else {
+            crate::categories::Category {
+                id: required(&checked(response)?, "/category/id")?,
+                ..original.clone()
+            }
         }
     };
-    m.new_id = Some(id);
-    m.new_name = original.name;
-    m.color = original.color;
+    let target = recovered.name == m.new_name && recovered.color == m.color;
+    let restored = recovered.name == original.name && recovered.color == original.color;
+    m.new_id = Some(recovered.id);
+    m.new_name = recovered.name;
+    m.color = recovered.color;
     m.remote_created = true;
     m.restoring = false;
+    if target {
+        return s.save_category_rename_migration(account, m);
+    }
     s.apply_rename_master_step(account, m)?;
-    s.clear_category_rename_migration(account)?;
-    Err("Microsoft refused the rename. The original category was restored.".into())
+    s.apply_rename_batches(account, m, crate::store::CATEGORY_RENAME_BATCH, 2)?;
+    if restored {
+        Err("Microsoft refused the rename. The original category was restored.".into())
+    } else {
+        Err(format!("Microsoft refused the rename. Adopted the server copy of {}.", m.new_name).into())
+    }
 }
 
 fn rename_on_graph(s: &Store, account: &str, m: &mut crate::store::CategoryRenameMigration) -> Result<()> {
@@ -459,6 +485,7 @@ fn rename_on_graph(s: &Store, account: &str, m: &mut crate::store::CategoryRenam
         m.remote_attempted = true;
         s.save_category_rename_migration(account, m)?;
         let response = rename_write(s, account, json!({"op":"category-create","name":m.new_name,"color":m.color}))?;
+        let restore = refused(&response) || response["error"] == crate::categories::NEEDS_CONSENT;
         match checked(response) {
             Ok(answer) => {
                 m.new_id = Some(required(&answer, "/category/id")?);
@@ -467,6 +494,12 @@ fn rename_on_graph(s: &Store, account: &str, m: &mut crate::store::CategoryRenam
             }
             Err(e) if !m.remote_deleted => {
                 s.clear_category_rename_migration(account)?;
+                return Err(e);
+            }
+            Err(e) if !restore => {
+                // No request reached Graph. Retry the intended name directly.
+                m.remote_attempted = false;
+                s.save_category_rename_migration(account, m)?;
                 return Err(e);
             }
             Err(_) => {
@@ -882,7 +915,9 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                 return Ok(Value::Null);
             };
             if !migration.master_updated {
-                return Ok(Value::Null);
+                let config = if account == crate::calendar::LOCAL { None } else { Some(s.config(account)?) };
+                let (_, affected) = resume_category_rename(s, account, config.as_ref())?;
+                return Ok(json!({"done":s.category_rename_migration(account)?.is_none(),"affected":affected}));
             }
             let done = s.apply_rename_batches(account, &mut migration, crate::store::CATEGORY_RENAME_BATCH, 2)?;
             return Ok(json!({"done":done,"affected":migration.affected_messages}));
@@ -1109,7 +1144,12 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                     }
                     return Ok(out);
                 }
-                return Err("A category rename is still in progress.".into());
+                if !existing.master_updated {
+                    resume_category_rename(s, account, config.as_ref())?;
+                }
+                if s.category_rename_migration(account)?.is_some() {
+                    return Err("A category rename is still in progress.".into());
+                }
             }
             let list = s.categories(account)?;
             let Some(old) = list.iter().find(|c| c.id == cid).cloned() else {
