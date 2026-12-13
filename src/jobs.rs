@@ -576,6 +576,7 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 let timed = action["source"].is_string();
                 if timed {
                     action["messageId"] = m["internetMessageId"].clone();
+                    action["identity"] = reconcile_identity(&m);
                 }
                 // Send only the remote ID and action — never the full Mail record.
                 t.write(&json!({"remote":m["remote"],"action":action}))?;
@@ -731,10 +732,17 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                     continue;
                 }
                 Err(e) => {
+                    let why = e.to_string();
+                    looked.insert(id.clone());
+                    if discarded {
+                        let _ = s.backoff_discarded(account, &id, &why, now, true);
+                    } else {
+                        let _ = s.unplaced(account, &id, &why, now);
+                    }
                     if let Some(n) = note {
                         notes.push(n);
                     }
-                    first_error.get_or_insert_with(|| e.to_string());
+                    first_error.get_or_insert_with(|| why);
                     continue;
                 }
             }
@@ -1194,6 +1202,19 @@ fn first_text(v: &Value, pointers: &[&str]) -> String {
 // attachments downloaded when Graph only returned related parts.
 #[derive(Default)]
 pub struct InlineCache(std::collections::VecDeque<((String, String, String), Value)>);
+impl InlineCache {
+    pub(crate) fn forget(&mut self, account: &str) {
+        self.0.retain(|(k, _)| k.0 != account);
+    }
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&mut self, account: &str, id: &str, remote: &str, files: Value) {
+        self.0.push_back(((account.to_owned(), id.to_owned(), remote.to_owned()), files));
+    }
+    #[cfg(test)]
+    pub(crate) fn has_account(&self, account: &str) -> bool {
+        self.0.iter().any(|(k, _)| k.0 == account)
+    }
+}
 type Selection<'a> = (&'a std::sync::Arc<std::sync::atomic::AtomicU64>, u64);
 fn outdated(selection: Option<Selection<'_>>) -> bool {
     selection.is_some_and(|(epoch, generation)| {
@@ -1432,7 +1453,7 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
                 return Err("Wait for this mailbox to finish its current work, then try again.".into());
             }
         };
-        s.inline_cache.lock().unwrap_or_else(|e| e.into_inner()).0.retain(|(k, _)| k.0 != account);
+        s.inline_cache.lock().unwrap_or_else(|e| e.into_inner()).forget(account);
         return run(s, account, req);
     }
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());

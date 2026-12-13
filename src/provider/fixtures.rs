@@ -151,6 +151,8 @@ pub struct ImapState {
     pub moves: Vec<String>,
     /// A MOVE that goes through takes the invoice to its destination.
     pub relocate: bool,
+    /// After relocating on UID MOVE, drop the connection before sending OK (lost ack).
+    pub drop_after_move: bool,
     /// The invoice is in this folder (UID 12) instead of INBOX (UID 7).
     pub elsewhere: Option<String>,
     /// The invoice was deleted.
@@ -306,9 +308,6 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 ("UID", "SEARCH") if s.odd_search && rest.to_uppercase().contains("HEADER MESSAGE-ID") => {
                     // Answers OK with no `* SEARCH` line (incomplete/odd search answer).
                 }
-                ("UID", "SEARCH") if s.snoozed_folder && s.extra.is_empty() => {
-                    c.say(if selected == "INBOX" { "* SEARCH 7" } else { "* SEARCH" });
-                }
                 ("UID", "SEARCH") => {
                     let all = rest.to_uppercase().contains("SEARCH ALL");
                     let wanted = rest
@@ -362,7 +361,12 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             c.say(&format!("* {n} FETCH (UID {uid} INTERNALDATE \"{date}\")"));
                         } else if upper.contains("BODY.PEEK[HEADER]") {
                             let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
-                            c.say(&format!("* {n} FETCH (UID {uid} INTERNALDATE \"{date}\" BODY[HEADER] {{{end}}}"));
+                            let flag_part = if upper.contains("FLAGS") {
+                                format!("FLAGS ({flags}) ")
+                            } else {
+                                String::new()
+                            };
+                            c.say(&format!("* {n} FETCH (UID {uid} {flag_part}INTERNALDATE \"{date}\" BODY[HEADER] {{{end}}}"));
                             c.send(&raw[..end]);
                             c.say(")");
                         } else if upper.contains("BODY.PEEK[]") {
@@ -397,6 +401,12 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         s.elsewhere = Some(target.clone()).filter(|t| t != "INBOX");
                     }
                     s.moved_to = Some(target);
+                    if s.drop_after_move {
+                        s.drop_after_move = false;
+                        drop(s);
+                        c.drop_connection();
+                        return;
+                    }
                     c.say(if selected == "Folders/Snoozed" {
                         "* OK [COPYUID 42 12 7] moved"
                     } else {

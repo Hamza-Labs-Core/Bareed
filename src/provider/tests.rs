@@ -2206,27 +2206,43 @@ fn imap_existing_snoozed_and_missing_uid_do_not_leave_dirty_mail() {
         let s = Store::open(tmp.path()).unwrap();
         s.save_config("local", &config).unwrap();
         let remote = imap::remote_key("INBOX", 42, 7);
-        let mut message = json!({"folder":"INBOX","isRead":true});
-        if moved {
-            message["internetMessageId"] = json!("<moved@example.test>");
-        }
+        let archive_remote = imap::remote_key("Archive", 99, 12);
+        let mut message = if moved {
+            let mut m = invoice_record();
+            m["folder"] = json!("INBOX");
+            m["isRead"] = json!(true);
+            m
+        } else {
+            json!({"folder":"INBOX","isRead":true})
+        };
         s.merge_remote("local", &remote, &message, &[]).unwrap();
         let id = s.remote_id("local", &remote).unwrap().unwrap();
         let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
         jobs::run_at(&s, "local", json!({"op":"snooze","id":id,"at":1800000100}), now).unwrap();
         jobs::flush_moves(&s, "local").unwrap();
-        state.lock().unwrap().gone = true;
+        {
+            let mut st = state.lock().unwrap();
+            st.gone = true;
+            if moved {
+                st.elsewhere = Some("Archive".into());
+            } else {
+                st.deleted = true;
+            }
+        }
         if synced {
             s.prune("local", "Folders/Snoozed", &Default::default()).unwrap();
             if moved {
-                s.merge_remote("local", &remote, &message, &[]).unwrap();
+                message["folder"] = json!("Archive");
+                s.merge_remote("local", &archive_remote, &message, &[]).unwrap();
             }
         }
         crate::reminders::Clock::mail_due(&s, "local", now + chrono::Duration::seconds(101)).unwrap();
         assert!(s.pending("local").unwrap().is_empty());
         if moved {
-            let located = s.remote_id("local", &remote).unwrap().unwrap();
-            assert_eq!(s.record("local", "Mail", &located).unwrap()["isRead"], true);
+            let located = s.remote_id("local", &archive_remote).unwrap().unwrap();
+            let rec = s.record("local", "Mail", &located).unwrap();
+            assert_eq!(rec["folder"], "Archive");
+            assert_eq!(rec["isRead"], true);
         } else {
             assert!(s.record("local", "Mail", &id).is_err());
         }
@@ -2483,7 +2499,8 @@ fn graph_schedule_checks_sent_even_without_an_outbox_folder() {
 }
 
 #[test]
-fn imap_timed_move_skips_refused_scan_folders_but_keeps_transport_errors() {
+fn imap_timed_move_refuses_unchecked_scan_folders_and_keeps_transport_errors() {
+    let identity = invoice_record();
     for failure in ["examine", "search", "disconnect"] {
         let cert = cert();
         let state = Arc::new(Mutex::new(ImapState {
@@ -2492,15 +2509,36 @@ fn imap_timed_move_skips_refused_scan_folders_but_keeps_transport_errors() {
         let port = imap(cert.server.clone(), state);
         let config = proton(&cert, port, 1);
         let mut c = imap::open(&config).unwrap();
-        let action = |source| json!({"type":"move","source":source,"value":"Archive","messageId":"<a@example.test>"});
+        let action = |source| json!({
+            "type":"move",
+            "source":source,
+            "value":"Archive",
+            "messageId":"<invoice-07@example.test>",
+            "identity":identity,
+        });
         assert!(imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &action("INBOX")).is_err());
-        let result = imap::apply(&config, &mut c, &imap::remote_key("Vanished", 42, 7), &action("Vanished"));
-        if failure == "disconnect" {
-            assert!(result.is_err());
-        } else {
-            assert_eq!(result.unwrap()["remote"], imap::remote_key("INBOX", 42, 7));
-        }
+        let err = imap::apply(&config, &mut c, &imap::remote_key("Vanished", 42, 7), &action("Vanished"))
+            .expect_err("unchecked folder or disconnect during locate_timed must retry, never bind");
+        assert_eq!(super::outcome(err.as_ref()), super::Outcome::Retry, "{failure}: {err}");
+        assert_eq!(c.is_poisoned(), failure == "disconnect", "{failure}");
     }
+    // When every folder is readable and searchable, locate_timed uniquely locates the matching copy.
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { snoozed_folder: true, ..Default::default() }));
+    let port = imap(cert.server.clone(), state);
+    let config = proton(&cert, port, 1);
+    let mut c = imap::open(&config).unwrap();
+    let action = json!({
+        "type":"move",
+        "source":"Vanished",
+        "value":"Archive",
+        "messageId":"<invoice-07@example.test>",
+        "identity":identity,
+    });
+    let result = imap::apply(&config, &mut c, &imap::remote_key("Vanished", 42, 7), &action).unwrap();
+    assert_eq!(result["gone"], true);
+    assert_eq!(result["remote"], imap::remote_key("INBOX", 42, 7));
+    assert_eq!(result["folder"], "INBOX");
 }
 
 #[test]
@@ -2575,7 +2613,15 @@ fn imap_locate_timed_treats_unchecked_no_folders_as_uncertain_not_gone() {
         let port = imap(cert.server.clone(), state);
         let config = proton(&cert, port, 1);
         let mut c = imap::open(&config).unwrap();
-        let action = json!({"type":"move","source":"Vanished","value":"Archive","messageId":"<missing@example.test>"});
+        let mut identity = invoice_record();
+        identity["internetMessageId"] = json!("<missing@example.test>");
+        let action = json!({
+            "type":"move",
+            "source":"Vanished",
+            "value":"Archive",
+            "messageId":"<missing@example.test>",
+            "identity":identity,
+        });
         let err = imap::apply(&config, &mut c, &imap::remote_key("Vanished", 42, 7), &action)
             .expect_err("unchecked NO folder during locate_timed must retry, never answer gone");
         assert_eq!(
@@ -2692,4 +2738,117 @@ fn graph_inline_rejects_decoded_bytes_over_picture_limit() {
     let files = graph.inline_pictures("m").unwrap();
     assert_eq!(files["attachments"],json!([]));
     assert!(files["skipped"][0].as_str().unwrap().contains("larger"));
+}
+
+#[test]
+fn graph_locate_normalizes_null_classification_and_rejects_malformed() {
+    let (url, _) = http(|r| {
+        let (_, path, _, _) = parts(r);
+        match path.as_str() {
+            "/v1.0/me/messages/m-null" => (
+                200,
+                json!({
+                    "id":"m-null","parentFolderId":"inbox-id","isRead":false,
+                    "flag":{"flagStatus":"notFlagged"},"categories":[],
+                    "inferenceClassification":null
+                })
+                .to_string(),
+            ),
+            "/v1.0/me/messages/m-num" => (
+                200,
+                json!({
+                    "id":"m-num","parentFolderId":"inbox-id","isRead":false,
+                    "flag":{"flagStatus":"notFlagged"},"categories":[],
+                    "inferenceClassification":42
+                })
+                .to_string(),
+            ),
+            "/v1.0/me/messages/m-badstr" => (
+                200,
+                json!({
+                    "id":"m-badstr","parentFolderId":"inbox-id","isRead":false,
+                    "flag":{"flagStatus":"notFlagged"},"categories":[],
+                    "inferenceClassification":"unknown-tab"
+                })
+                .to_string(),
+            ),
+            "/v1.0/me/messages/m-draft" => (
+                200,
+                json!({
+                    "id":"m-draft","parentFolderId":"drafts-id","isRead":true,
+                    "flag":{"flagStatus":"notFlagged"},"categories":[]
+                })
+                .to_string(),
+            ),
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+    let g = graph::Graph::new("live", &test_env(&url));
+    let nulled = g.locate("m-null").unwrap();
+    assert_eq!(nulled["inferenceClassification"], "focused", "explicit null normalizes to focused: {nulled}");
+    let num = g.locate("m-num").unwrap();
+    assert!(num["unsure"].is_string(), "malformed non-string must be unsure: {num}");
+    let bad = g.locate("m-badstr").unwrap();
+    assert!(bad["unsure"].is_string(), "malformed string must be unsure: {bad}");
+    let draft = g.locate("m-draft").unwrap();
+    assert!(draft.get("unsure").is_none(), "omitted field on Drafts is returned without unsure: {draft}");
+    assert!(draft.get("inferenceClassification").is_none());
+}
+
+#[test]
+fn imap_locate_timed_checks_identity_uniqueness_and_destination_ack() {
+    let cert = cert();
+    let identity = invoice_record();
+
+    // 1. Two identical copies sharing Message-ID across folders -> uncertain (retry), never found.
+    let dup_state = Arc::new(Mutex::new(ImapState {
+        deleted: true,
+        snoozed_folder: true,
+        extra: vec![
+            ("Archive".into(), 14, INVOICE.to_vec(), INVOICE_DATE.into()),
+            ("Folders/Snoozed".into(), 15, INVOICE.to_vec(), INVOICE_DATE.into()),
+        ],
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), dup_state);
+    let config = proton(&cert, port, 1);
+    let mut c = imap::open(&config).unwrap();
+    let snooze = json!({
+        "type":"move",
+        "source":"INBOX",
+        "value":"Folders/Snoozed",
+        "messageId":"<invoice-07@example.test>",
+        "identity":identity,
+    });
+    let err = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &snooze)
+        .expect_err("duplicate copies must retry, never bind");
+    assert_eq!(super::outcome(err.as_ref()), super::Outcome::Retry, "{err}");
+
+    // 2. Single hit with same Message-ID but different sender -> uncertain (retry), never bound.
+    let impostor = b"From: Impostor <other@example.test>\r\nSubject: Invoice-07.pdf\r\nMessage-ID: <invoice-07@example.test>\r\n\r\nDifferent";
+    let mismatch_state = Arc::new(Mutex::new(ImapState {
+        deleted: true,
+        snoozed_folder: true,
+        extra: vec![("Archive".into(), 19, impostor.to_vec(), INVOICE_DATE.into())],
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), mismatch_state);
+    let config = proton(&cert, port, 1);
+    let mut c = imap::open(&config).unwrap();
+    let err = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &snooze)
+        .expect_err("non-matching Message-ID hit must retry, never bind");
+    assert_eq!(super::outcome(err.as_ref()), super::Outcome::Retry, "{err}");
+
+    // 3. Unique matching copy already in destination folder (lost snooze ack) -> ack without `gone`.
+    let moved_state = Arc::new(Mutex::new(ImapState {
+        elsewhere: Some("Folders/Snoozed".into()),
+        snoozed_folder: true,
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), moved_state);
+    let config = proton(&cert, port, 1);
+    let mut c = imap::open(&config).unwrap();
+    let ack = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &snooze).unwrap();
+    assert!(ack.get("gone").is_none(), "already at destination must ack, not gone: {ack}");
+    assert_eq!(ack["remote"], imap::remote_key("Folders/Snoozed", 99, 12));
 }

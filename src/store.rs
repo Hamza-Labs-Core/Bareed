@@ -445,6 +445,13 @@ struct WriteBatchCtx {
     tab_deltas: std::collections::BTreeMap<(String, String, &'static str), (i64, i64)>,
     correspondents: BTreeSet<Vec<u8>>,
     queued: Vec<(String, String, Value)>,
+    dirty_deletes: BTreeSet<(String, String)>,
+}
+fn is_inbox_folder(config: &Value, folder: &str) -> bool {
+    folder.eq_ignore_ascii_case("inbox")
+        || config["folders"].as_array().into_iter().flatten().any(|f| {
+            val(f, "/role").eq_ignore_ascii_case("inbox") && val(f, "/id") == folder
+        })
 }
 type Tx<'a> = Transaction<'a, TransactionDB>;
 // Length-prefixed components keep arbitrary provider IDs and folder names distinct.
@@ -1433,6 +1440,18 @@ impl Store {
             Ok(config)
         })?;
         self.calendar.bump();
+        self.auto_reply_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account);
+        self.override_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(account);
+        self.inline_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(account);
         // Purge generated print files when a mailbox is removed so deleted mail never lingers on disk.
         crate::print::sweep_root(&self.root, Duration::ZERO);
         // A mailbox removed before Bareed ever adopted its old sign-in.
@@ -3116,13 +3135,24 @@ impl Store {
                     // replaying the action.
                     let marker = key(&["recheck", account, id]);
                     if let Some(bytes) = tx.get_for_update(&marker, true)? {
-                        if self.unpack(&bytes)?["discarded"] == true {
-                            tx.put(marker, self.pack(&json!({})))?;
+                        let existing = self.unpack(&bytes)?;
+                        if existing["discarded"] == true {
+                            let mut note = json!({});
+                            if existing["classify"] == true {
+                                note["classify"] = json!(true);
+                            }
+                            tx.put(marker, self.pack(&note))?;
                         }
                     }
                 }
             }
             ctx.queued.clear();
+        }
+        if !ctx.dirty_deletes.is_empty() {
+            for (account, id) in &ctx.dirty_deletes {
+                tx.delete(key(&["dirty", account, id]))?;
+            }
+            ctx.dirty_deletes.clear();
         }
         Ok(())
     }
@@ -5038,6 +5068,7 @@ impl Store {
         tx.delete(mk)?;
         tx.delete(Self::record_key(account, "wake", &id))?;
         tx.delete(key(&["brief", account, &id]))?;
+        tx.delete(key(&["focused-reindex", account, &id]))?;
         tx.delete(rk)?;
         self.commit(tx)
     }
@@ -5389,6 +5420,9 @@ impl Store {
                         note["moved"] = json!(target);
                     }
                 }
+                if job["action"]["type"] == "classify" {
+                    note["classify"] = json!(true);
+                }
                 tx.put(marker, self.pack(&note))?;
             }
             self.commit(tx)?;
@@ -5461,6 +5495,7 @@ impl Store {
                 }
                 if let Some(fields) = note.as_object_mut() {
                     fields.remove("discarded");
+                    fields.remove("unsureAttempts");
                 }
             }
             let attempts = note["attempts"].as_u64().unwrap_or(0) + 1;
@@ -5500,9 +5535,14 @@ impl Store {
             if !note["since"].is_i64() {
                 note["since"] = json!(now);
             }
-            if resurface && attempts >= 2 {
-                if let Some(fields) = note.as_object_mut() {
-                    fields.remove("discarded");
+            if resurface {
+                let unsure_attempts = note["unsureAttempts"].as_u64().unwrap_or(0) + 1;
+                note["unsureAttempts"] = json!(unsure_attempts);
+                if unsure_attempts >= 2 {
+                    if let Some(fields) = note.as_object_mut() {
+                        fields.remove("discarded");
+                        fields.remove("unsureAttempts");
+                    }
                 }
             }
             tx.put(marker, self.pack(&note))?;
@@ -5526,7 +5566,7 @@ impl Store {
                 return Ok(false);
             }
             if let Some(fields) = note.as_object_mut() {
-                for field in ["attempts", "next", "why", "since"] {
+                for field in ["attempts", "next", "why", "since", "unsureAttempts"] {
                     fields.remove(field);
                 }
             }
@@ -5572,6 +5612,8 @@ impl Store {
             if existing["discarded"] == true && queued.is_empty() {
                 return Ok(None);
             }
+            let had_classify = existing["classify"] == true
+                || queued.iter().any(|(_, j)| j["action"]["type"] == "classify");
             for (k, _) in &queued {
                 self.drop_queued(&tx, account, id, k)?;
             }
@@ -5587,7 +5629,11 @@ impl Store {
                     .transpose()?
                     .is_some_and(|m| !val(&m, "/remote").is_empty());
                 if has_remote {
-                    tx.put(&marker, self.pack(&json!({"discarded":true})))?;
+                    let mut note = json!({"discarded":true});
+                    if had_classify {
+                        note["classify"] = json!(true);
+                    }
+                    tx.put(&marker, self.pack(&note))?;
                 } else {
                     tx.delete(&marker)?;
                 }
@@ -5671,7 +5717,29 @@ impl Store {
     }
     /// Deletes a message and everything kept for it, queued changes included.
     fn forget(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<()> {
-        self.unlist(tx, account, id, msg)?;
+        let mut ctx = WriteBatchCtx::default();
+        self.forget_with(tx, account, id, msg, &mut ctx)?;
+        self.flush_batch_ctx(tx, &mut ctx)
+    }
+    /// Like [`Self::forget`], deferring `tabstat` and `dirty` updates into
+    /// `ctx` so callers updating another message in the same transaction obey
+    /// the unified lock order (sorted `record(Mail)` -> alias/conv/tablist/
+    /// convstat -> correspondent -> tabstat -> sequence -> dirty).
+    fn forget_with(
+        &self,
+        tx: &Tx,
+        account: &str,
+        id: &str,
+        msg: &Value,
+        ctx: &mut WriteBatchCtx,
+    ) -> Result<()> {
+        if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, msg)? {
+            let entry = ctx.tab_deltas.entry((account.to_owned(), folder, tab)).or_insert((0, 0));
+            entry.0 -= 1;
+            if unread {
+                entry.1 -= 1;
+            }
+        }
         for k in self.refby_keys(account, id, msg) {
             tx.delete(k)?;
         }
@@ -5685,9 +5753,9 @@ impl Store {
         tx.delete(Self::record_key(account, "Mail", id))?;
         tx.delete(Self::record_key(account, "wake", id))?;
         tx.delete(key(&["brief", account, id]))?;
-        tx.delete(key(&["dirty", account, id]))?;
         tx.delete(key(&["recheck", account, id]))?;
         tx.delete(key(&["focused-reindex", account, id]))?;
+        ctx.dirty_deletes.insert((account.to_owned(), id.to_owned()));
         Ok(())
     }
     /// Files marked message `id` where the server has it. `place` is the
@@ -5716,17 +5784,22 @@ impl Store {
                 .map(|b| self.unpack(&b))
                 .transpose()?
                 .unwrap_or_default();
-            if !gone && val(&config, "/provider") == "outlook" {
-                let complete = !folder.is_empty()
-                    && place["isRead"].is_boolean()
-                    && place["flagged"].is_boolean()
-                    && place["categories"].is_array();
-                if !complete {
-                    return Err("The server's answer was incomplete.".into());
-                }
-            }
             let marker = key(&["recheck", account, id]);
             let mk = Self::record_key(account, "Mail", id);
+            let rk = key(&["remote", account, &remote]);
+            // If another local record already owns `remote` and sorts before `id`,
+            // lock its Mail record first so multi-record locks follow sorted order.
+            if !gone {
+                if let Some(hint_other) = self
+                    .db
+                    .get(&rk)?
+                    .map(String::from_utf8)
+                    .transpose()?
+                    .filter(|o| o.as_str() < id)
+                {
+                    tx.get_for_update(Self::record_key(account, "Mail", &hint_other), true)?;
+                }
+            }
             let Some(bytes) = tx.get_for_update(&mk, true)? else {
                 tx.delete(marker)?;
                 self.commit(tx)?;
@@ -5734,9 +5807,10 @@ impl Store {
             };
             // No longer marked: placed meanwhile, or its changes discarded
             // by the user, who then wants it as the server has it.
-            if tx.get_for_update(&marker, true)?.is_none() {
+            let Some(marker_bytes) = tx.get_for_update(&marker, true)? else {
                 return Ok(false);
-            }
+            };
+            let note = self.unpack(&marker_bytes)?;
             let old = self.unpack(&bytes)?;
             if gone {
                 self.forget(&tx, account, id, &old)?;
@@ -5744,13 +5818,43 @@ impl Store {
                 return Ok(true);
             }
             let queued = self.queued_for(&tx, account, id)?;
-            let rk = key(&["remote", account, &remote]);
+            let has_queued = |kinds: &[&str]| {
+                queued
+                    .iter()
+                    .any(|(_, job)| kinds.contains(&val(job, "/action/type").as_str()))
+            };
+            if val(&config, "/provider") == "outlook" {
+                let dest_folder = if has_queued(&["move"]) {
+                    val(&old, "/folder")
+                } else {
+                    folder.clone()
+                };
+                let need_tab = note["classify"] == true
+                    || is_inbox_folder(&config, &folder)
+                    || is_inbox_folder(&config, &dest_folder);
+                let has_tab = place["inferenceClassification"]
+                    .as_str()
+                    .and_then(crate::focused::normalize)
+                    .is_some();
+                let complete = !folder.is_empty()
+                    && place["isRead"].is_boolean()
+                    && place["flagged"].is_boolean()
+                    && place["categories"].is_array()
+                    && (!need_tab || has_tab);
+                if !complete {
+                    return Err("The server's answer was incomplete.".into());
+                }
+            }
+            let mut ctx = WriteBatchCtx::default();
             match tx.get_for_update(&rk, true)?.map(String::from_utf8).transpose()? {
                 Some(other) if other != id => {
                     let ok = Self::record_key(account, "Mail", &other);
                     match tx.get_for_update(&ok, true)? {
-                        Some(_) if tx.get_for_update(key(&["dirty", account, &other]), true)?.is_some() => return Ok(false),
-                        Some(theirs) => self.forget(&tx, account, &other, &self.unpack(&theirs)?)?,
+                        // Holding `record(Mail, other)` exclusively prevents any concurrent
+                        // writer from changing `dirty/<account>/<other>`, so reading via
+                        // `tx.get` avoids acquiring `dirty` before conversation/tabstat locks.
+                        Some(_) if tx.get(key(&["dirty", account, &other]))?.is_some() => return Ok(false),
+                        Some(theirs) => self.forget_with(&tx, account, &other, &self.unpack(&theirs)?, &mut ctx)?,
                         None => {}
                     }
                     self.rebind(&tx, account, id, &old, &rk)?;
@@ -5760,11 +5864,6 @@ impl Store {
             }
             let mut msg = old.clone();
             msg["remote"] = json!(remote);
-            let has_queued = |kinds: &[&str]| {
-                queued
-                    .iter()
-                    .any(|(_, job)| kinds.contains(&val(job, "/action/type").as_str()))
-            };
             if !has_queued(&["move"]) {
                 msg["folder"] = json!(folder);
             }
@@ -5790,8 +5889,9 @@ impl Store {
                 }
             }
             if msg != old {
-                self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
             }
+            self.flush_batch_ctx(&tx, &mut ctx)?;
             // Only changes still queued keep it apart from the server's copy.
             self.set_dirty(&tx, account, id, queued.len())?;
             tx.delete(marker)?;
@@ -5832,6 +5932,12 @@ impl Store {
         junk: Option<Option<&str>>,
     ) -> Result<()> {
         let tx = self.tx();
+        // Lock account (shared) first, matching settle, discard_unplaced and remove_account.
+        let config = tx
+            .get_for_update(key(&["account", account]), false)?
+            .map(|b| self.unpack(&b))
+            .transpose()?
+            .unwrap_or_default();
         // Hold a shared readiness lock through commit so the seeder cannot
         // publish completion and drain the retry queue before this write lands.
         let ready = key(&["settings", "focused-correspondents-done"]);
@@ -5860,17 +5966,38 @@ impl Store {
             return Ok(());
         }
         // Only clear `recheck` when the patch carries complete authoritative
-        // server state (folder, isRead, flagged, categories), so partial Graph
-        // incremental delta patches that omit unchanged fields cannot leave
-        // refused local flags or categories stuck.
-        let complete_state = patch["folder"].as_str().is_some_and(|f| !f.is_empty())
+        // server state (folder, isRead, flagged, categories, and
+        // inferenceClassification when Outlook classification matters), so
+        // partial Graph incremental delta patches that omit unchanged fields
+        // cannot leave refused local flags, categories, or tabs stuck.
+        let marker = key(&["recheck", account, &id]);
+        let marker_note = if old.as_ref().is_some_and(|p| p["remote"] == remote) {
+            tx.get_for_update(&marker, true)?
+                .map(|b| self.unpack(&b))
+                .transpose()?
+        } else {
+            None
+        };
+        let patch_folder = val(patch, "/folder");
+        let old_folder = old.as_ref().map(|p| val(p, "/folder")).unwrap_or_default();
+        let effective_folder = if !patch_folder.is_empty() {
+            &patch_folder
+        } else {
+            &old_folder
+        };
+        let need_tab = val(&config, "/provider") == "outlook"
+            && (marker_note.as_ref().is_some_and(|n| n["classify"] == true)
+                || is_inbox_folder(&config, effective_folder));
+        let has_tab = patch["inferenceClassification"]
+            .as_str()
+            .and_then(crate::focused::normalize)
+            .is_some();
+        let complete_state = !patch_folder.is_empty()
             && patch["isRead"].is_boolean()
             && patch["flagged"].is_boolean()
-            && patch["categories"].is_array();
-        let marker = key(&["recheck", account, &id]);
-        let clear_recheck = complete_state
-            && old.as_ref().is_some_and(|p| p["remote"] == remote)
-            && tx.get_for_update(&marker, true)?.is_some();
+            && patch["categories"].is_array()
+            && (!need_tab || has_tab);
+        let clear_recheck = complete_state && marker_note.is_some();
         if let (Some(previous), Some(changes)) = (&old, patch.as_object()) {
             if changes
                 .iter()
@@ -5983,6 +6110,7 @@ impl Store {
         tx.delete(mk)?;
         tx.delete(Self::record_key(account, "wake", id))?;
         tx.delete(key(&["brief", account, id]))?;
+        tx.delete(key(&["focused-reindex", account, id]))?;
         tx.delete(key(&["remote", account, &remote]))?;
         self.commit(tx)
     }
@@ -6473,5 +6601,85 @@ mod search_summary_tests {
             assert!(search(q, scope, &|| false).unwrap().is_empty(), "{q}");
             legacy(&store, "1", "Plans");
         }
+    }
+
+    #[test]
+    fn remove_remote_and_prune_delete_focused_reindex_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let acct = store
+            .connect_account(json!({
+                "provider":"imap","email":"a@example.test","host":"127.0.0.1","port":143,
+                "folders":[{"id":"INBOX","name":"INBOX","role":"inbox"}]
+            }))
+            .unwrap();
+        // Put the profile into unseeded correspondent state so merge_remote writes
+        // `focused-reindex/<acct>/<id>` markers for new IMAP messages.
+        store.db.delete(key(&["settings", "focused-correspondents-done"])).unwrap();
+        let m1 = json!({"folder":"INBOX","subject":"Remove me","isRead":false,"categories":[]});
+        let m2 = json!({"folder":"INBOX","subject":"Prune me","isRead":false,"categories":[]});
+        store.merge_remote(&acct, r#"["INBOX",1,1]"#, &m1, &[]).unwrap();
+        store.merge_remote(&acct, r#"["INBOX",1,2]"#, &m2, &[]).unwrap();
+        assert_eq!(store.focused_reindex_ids().unwrap().len(), 2);
+
+        store.remove_remote(&acct, "INBOX", r#"["INBOX",1,1]"#).unwrap();
+        assert_eq!(store.focused_reindex_ids().unwrap().len(), 1);
+
+        store.prune(&acct, "INBOX", &std::collections::HashSet::new()).unwrap();
+        assert!(store.focused_reindex_ids().unwrap().is_empty());
+    }
+
+    #[test]
+    fn remove_account_clears_version_maps_and_inline_cache_recovering_poisoned_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let a = store
+            .connect_account(json!({
+                "provider":"outlook","email":"a@outlook.com","homeId":"u.a",
+                "folders":[{"id":"inbox-a","name":"Inbox","role":"inbox"}]
+            }))
+            .unwrap();
+        let b = store
+            .connect_account(json!({
+                "provider":"outlook","email":"b@outlook.com","homeId":"u.b",
+                "folders":[{"id":"inbox-b","name":"Inbox","role":"inbox"}]
+            }))
+            .unwrap();
+        store.begin_auto_reply_change(&a);
+        store.begin_auto_reply_change(&b);
+        store.begin_override_change(&a);
+        store.begin_override_change(&b);
+        {
+            let mut cache = store.inline_cache.lock().unwrap();
+            cache.insert_for_test(&a, "m1", "r1", json!([{"contentId":"c1"}]));
+            cache.insert_for_test(&b, "m2", "r2", json!([{"contentId":"c2"}]));
+        }
+        assert!(store.auto_reply_version(&a) > 0);
+        assert!(store.override_version(&a) > 0);
+        assert!(store.inline_cache.lock().unwrap().has_account(&a));
+
+        // Poison all three mutexes to ensure remove_account recovers poisoned locks cleanly.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = store.auto_reply_versions.lock().unwrap();
+            panic!("poison auto_reply_versions");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = store.override_versions.lock().unwrap();
+            panic!("poison override_versions");
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = store.inline_cache.lock().unwrap();
+            panic!("poison inline_cache");
+        }));
+
+        store.remove_account(&a).unwrap();
+
+        assert_eq!(store.auto_reply_version(&a), 0, "removed account auto_reply_versions cleared");
+        assert!(store.auto_reply_version(&b) > 0, "other account auto_reply_versions kept");
+        assert_eq!(store.override_version(&a), 0, "removed account override_versions cleared");
+        assert!(store.override_version(&b) > 0, "other account override_versions kept");
+        let cache = store.inline_cache.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!cache.has_account(&a), "removed account inline_cache cleared");
+        assert!(cache.has_account(&b), "other account inline_cache kept");
     }
 }

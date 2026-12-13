@@ -401,26 +401,40 @@ impl Graph {
     }
     /// Replays one queued local change; returns the message's ID afterwards
     /// (plus resolved `folder` when a move target alias resolved, or `gone`
-    /// for a conditional snooze/wake action whose source folder changed).
+    /// for a conditional snooze/wake action whose source folder changed to
+    /// somewhere other than the move's destination).
     pub fn apply(&self, remote: &str, action: &Value) -> Result<Value> {
         if let Some(source) = action["source"].as_str() {
             let lookup = || -> Result<Value> {
                 match self.req(
                     "GET",
                     &format!("/me/messages/{}", quote(remote)),
-                    &[("$select", "parentFolderId,isRead")],
+                    &[("$select", "id,parentFolderId,isRead")],
                     None,
                 ) {
                     Ok(m) if !val(&m, "/parentFolderId").is_empty() => {
-                        Ok(json!({"gone":true,"remote":remote,"folder":m["parentFolderId"],"isRead":m["isRead"]}))
+                        let id = Some(val(&m, "/id"))
+                            .filter(|i| !i.is_empty())
+                            .unwrap_or_else(|| remote.to_owned());
+                        Ok(json!({"gone":true,"remote":id,"folder":m["parentFolderId"],"isRead":m["isRead"]}))
                     }
                     Ok(_) => Err("Microsoft did not return the current folder.".into()),
                     Err(e) if super::outcome(e.as_ref()) == super::Outcome::Gone => Ok(json!({"gone":true})),
                     Err(e) => Err(e),
                 }
             };
+            let dest = (action["type"] == "move")
+                .then(|| val(action, "/value"))
+                .filter(|d| !d.is_empty());
+            let already_moved = |found: &Value| {
+                dest.as_deref()
+                    .is_some_and(|d| found["folder"].as_str() == Some(d))
+            };
             let current = lookup()?;
             if current["folder"] != source {
+                if already_moved(&current) {
+                    return Ok(json!({"remote": current["remote"]}));
+                }
                 return Ok(current);
             }
             let path = format!("/me/mailFolders/{}/messages/{}", quote(source), quote(remote));
@@ -441,6 +455,8 @@ impl Graph {
                     let latest = lookup()?;
                     if latest["folder"] == source {
                         Err(e)
+                    } else if already_moved(&latest) {
+                        Ok(json!({"remote": latest["remote"]}))
                     } else {
                         Ok(latest)
                     }
@@ -549,12 +565,20 @@ impl Graph {
                     "flagged": flagged.unwrap(),
                     "categories": categories.unwrap(),
                 });
-                if let Some(tab) = m
-                    .get("inferenceClassification")
-                    .and_then(Value::as_str)
-                    .and_then(crate::focused::normalize)
-                {
-                    out["inferenceClassification"] = json!(tab);
+                match m.get("inferenceClassification") {
+                    None => {}
+                    Some(Value::Null) => {
+                        out["inferenceClassification"] = json!(crate::focused::FOCUSED);
+                    }
+                    Some(Value::String(s)) => {
+                        let Some(tab) = crate::focused::normalize(s) else {
+                            return Ok(json!({"unsure":"Microsoft returned an invalid inbox classification."}));
+                        };
+                        out["inferenceClassification"] = json!(tab);
+                    }
+                    Some(_) => {
+                        return Ok(json!({"unsure":"Microsoft returned an invalid inbox classification."}));
+                    }
                 }
                 Ok(out)
             }
@@ -659,10 +683,17 @@ impl Graph {
                 ) {
                     Ok(v) => v,
                     Err(e) => {
-                        let status = e.downcast_ref::<Status>().map(|s| (s.0, s.1.clone()));
+                        // Only per-subrequest statuses inside a 200 `$batch` response may
+                        // produce per-message Refused or Gone; an outer error keeps throttle
+                        // handling (429/503 or throttled 400/403) and is otherwise retryable.
+                        let outer_throttle = e.downcast_ref::<Status>().and_then(|s| {
+                            let is_throttle = matches!(s.0, 429 | 503)
+                                || (matches!(s.0, 400 | 403) && super::throttled(&s.1));
+                            is_throttle.then(|| (s.0, s.1.clone()))
+                        });
                         let msg = e.to_string();
                         for (idx, _, _) in pending {
-                            results[idx] = Some(match &status {
+                            results[idx] = Some(match &outer_throttle {
                                 Some((code, tag)) => Err(Box::new(Status(*code, tag.clone()))),
                                 None => Err(msg.clone().into()),
                             });
@@ -1451,10 +1482,16 @@ pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Resul
                 if let Some(flagged) = m.get("flag").and_then(parse_flag) {
                     m["flagged"] = json!(flagged);
                 }
-                if let Some(raw) = m["inferenceClassification"].as_str() {
-                    if let Some(tab) = crate::focused::normalize(raw) {
-                        m["inferenceClassification"] = json!(tab);
+                match m.get("inferenceClassification") {
+                    Some(Value::Null) => {
+                        m["inferenceClassification"] = json!(crate::focused::FOCUSED);
                     }
+                    Some(Value::String(raw)) => {
+                        if let Some(tab) = crate::focused::normalize(raw) {
+                            m["inferenceClassification"] = json!(tab);
+                        }
+                    }
+                    _ => {}
                 }
                 io.emit(&json!({"message":m,"incoming":folder["role"] == "inbox"}))?;
             }

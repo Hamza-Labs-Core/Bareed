@@ -1303,51 +1303,170 @@ fn locate_checked(config: &Value, c: &mut Imap, remote: &str, message: &Value) -
         None => unsure("The server has more than one copy of it."),
     }
 }
-/// A moved snoozed message has a new folder and UID. Look for its Message-ID
-/// without issuing any STORE or MOVE against the new copy. If any folder could
-/// not be selected or searched (`NO` or odd SEARCH reply), treat the answer as
-/// uncertain (retry) rather than gone.
+/// A moved snoozed message has a new folder and UID. Look for it using the
+/// same strict identity, uniqueness, and folder-completeness checks as
+/// `locate`, without issuing any STORE or MOVE against the new copy.
+/// - If any folder cannot be listed, opened, searched, or read (`NO`/odd SEARCH),
+///   or several copies match, or candidates share the Message-ID without
+///   matching this message, return a retryable error (uncertain), never found
+///   or gone.
+/// - When the single matching copy is already in a timed move's destination
+///   folder (e.g. a lost snooze acknowledgement), return `{"remote": ...}` so
+///   the move is acknowledged and the wake is kept.
+/// - When the message has no Message-ID at all, return `{"gone": true}` without
+///   a `remote` so `source_gone` never binds a queued change to another message.
 fn locate_timed(config: &Value, c: &mut Imap, action: &Value) -> Result<Value> {
-    let mid = val(action, "/messageId");
+    let identity = &action["identity"];
+    let raw_mid = {
+        let from_id = val(identity, "/internetMessageId");
+        if from_id.is_empty() {
+            val(action, "/messageId")
+        } else {
+            from_id
+        }
+    };
+    if raw_mid.trim().is_empty() {
+        return Ok(json!({"gone":true}));
+    }
+    let Some(core_id) = normalize_message_id(&raw_mid) else {
+        return Err("The message has no usable Message-ID to look for.".into());
+    };
+    let bracketed_id = format!("<{core_id}>");
+    if DateTime::parse_from_rfc3339(&val(identity, "/receivedDateTime")).is_err()
+        || val(identity, "/from/emailAddress/address").trim().is_empty()
+    {
+        return Err("Bareed's copy lacks the sender or arrival time to tell it apart by.".into());
+    }
+    let (listed, malformed) = match c.list_checked() {
+        Ok(v) => v,
+        Err(e) if no_of(e.as_ref()).is_some() => return Err(e.to_string().into()),
+        Err(e) => return Err(e),
+    };
+    if listed.is_empty() {
+        return Err("The server listed no folders to look in.".into());
+    }
+    if malformed > 0 {
+        return Err("The server's folder list couldn't be read in full.".into());
+    }
+    let flagged = |flags: &[String], flag: &str| flags.iter().any(|f| f.eq_ignore_ascii_case(flag));
+    let selectable = |flags: &[String]| !flagged(flags, "\\Noselect") && !flagged(flags, "\\NonExistent");
+    let is_listed = |want: &str| {
+        listed.iter().any(|(flags, _, name)| {
+            (name == want || (want.eq_ignore_ascii_case("INBOX") && name.eq_ignore_ascii_case("INBOX")))
+                && selectable(flags)
+        })
+    };
+    if !is_listed("INBOX") {
+        return Err("The server's folder list has no INBOX.".into());
+    }
+    if let Some(missing) = known_folders(config).into_iter().find(|f| !is_listed(f)) {
+        return Err(format!("{missing}, listed before, isn't on the server's folder list now.").into());
+    }
+    let proton = config["provider"] == "proton";
+    let (mut own, mut mirrored, mut others) = (vec![], vec![], 0usize);
     let mut unchecked: Option<String> = None;
-    if !mid.is_empty() {
-        for f in folders(config, c)?.iter().filter(|f| f["role"] != "label" && f["synthetic"] != true) {
-            let name = val(f, "/id");
-            let meta = match c.select(&name, true) {
-                Err(e) if no_of(e.as_ref()).is_some() => {
-                    unchecked.get_or_insert_with(|| format!("The server wouldn't open {name}."));
-                    continue;
-                }
-                result => result?,
-            };
-            let matches = match c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(mid.as_bytes())]) {
-                Err(e) if no_of(e.as_ref()).is_some() || e.downcast_ref::<SearchOdd>().is_some() => {
+    let refused = |e: &Box<dyn std::error::Error>| no_of(e.as_ref()).is_some();
+    for (flags, delim, name) in listed {
+        let has = |flag: &str| flagged(&flags, flag);
+        let label = proton
+            && !delim.is_empty()
+            && name.to_lowercase().starts_with(&format!("labels{}", delim.to_lowercase()));
+        if !selectable(&flags) || label {
+            continue;
+        }
+        let validity = match c.select(&name, true) {
+            Ok(meta) => meta.validity,
+            Err(e) if refused(&e) => {
+                unchecked.get_or_insert_with(|| format!("The server wouldn't open {name}."));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let mut uids = vec![];
+        let mut search_failed = false;
+        for form in [bracketed_id.as_str(), core_id.as_str()] {
+            match c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(form.as_bytes())]) {
+                Ok(found) => uids.extend(found),
+                Err(e) if refused(&e) || e.downcast_ref::<SearchOdd>().is_some() => {
                     unchecked.get_or_insert_with(|| format!("The server wouldn't search {name}."));
-                    continue;
+                    search_failed = true;
+                    break;
                 }
-                result => result?,
+                Err(e) => return Err(e),
+            }
+        }
+        if search_failed {
+            continue;
+        }
+        uids.sort_unstable();
+        uids.dedup();
+        if uids.is_empty() {
+            continue;
+        }
+        if uids.len() > MAX_CANDIDATES {
+            unchecked.get_or_insert_with(|| format!("Too many messages in {name} share its Message-ID."));
+            continue;
+        }
+        let fetched = match c.fetch(&uids, "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER])") {
+            Ok(f) => f,
+            Err(e) if refused(&e) => {
+                unchecked.get_or_insert_with(|| format!("The server wouldn't read messages in {name}."));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        for uid in &uids {
+            let Some(row) = fetched.get(uid) else {
+                unchecked.get_or_insert_with(|| format!("The server didn't send a message in {name} it found."));
+                continue;
             };
-            for uid in matches {
-                match c.fetch(&[uid], "(FLAGS)") {
-                    Ok(mut rows) => {
-                        if let Some(flags) = rows.remove(&uid).and_then(|r| r.flags) {
-                            return Ok(json!({"gone":true,"folder":name,"isRead":mime::flags(&flags)["isRead"],
-                                "remote":remote_key(&name, meta.validity, uid.into())}));
-                        }
-                        unchecked.get_or_insert_with(|| format!("The server didn't send flags for a message in {name}."));
-                    }
-                    Err(e) if no_of(e.as_ref()).is_some() => {
-                        unchecked.get_or_insert_with(|| format!("The server wouldn't read messages in {name}."));
-                    }
-                    Err(e) => return Err(e),
-                }
+            let (Some(head), Some(arrived), Some(msg_flags)) =
+                (row.body.as_deref(), arrival(row), row.flags.as_deref())
+            else {
+                unchecked.get_or_insert_with(|| {
+                    format!("The server didn't send the flags, headers and arrival time of a message in {name}.")
+                });
+                continue;
+            };
+            let found = mime::read(head, arrived);
+            if val(&found, "/from/emailAddress/address").trim().is_empty() {
+                unchecked.get_or_insert_with(|| format!("A message in {name} has no sender to compare."));
+                continue;
+            }
+            if !same_message(&found, identity) {
+                others += 1;
+                continue;
+            }
+            let is_read = mime::flags(msg_flags)["isRead"] == true;
+            let place = (remote_key(&name, validity, *uid as u64), name.clone(), is_read);
+            if has("\\All") || has("\\Flagged") || has("\\Important") {
+                mirrored.push(place);
+            } else {
+                own.push(place);
             }
         }
     }
     if let Some(why) = unchecked {
         return Err(why.into());
     }
-    Ok(json!({"gone":true}))
+    let found = match (own.len(), mirrored.len()) {
+        (1, _) => own.pop(),
+        (0, 1) => mirrored.pop(),
+        (0, 0) if others == 0 => return Ok(json!({"gone":true})),
+        (0, 0) => return Err("Messages on the server share its Message-ID, but none is it.".into()),
+        _ => None,
+    };
+    let Some((remote, folder, is_read)) = found else {
+        return Err("The server has more than one copy of it.".into());
+    };
+    let dest = val(action, "/value");
+    if val(action, "/type") == "move"
+        && !dest.is_empty()
+        && (folder == dest || (folder.eq_ignore_ascii_case("INBOX") && dest.eq_ignore_ascii_case("INBOX")))
+    {
+        return Ok(json!({"remote":remote}));
+    }
+    Ok(json!({"gone":true,"folder":folder,"isRead":is_read,"remote":remote}))
 }
 /// Replays one queued local change on the server; returns `{"remote": ...}`
 /// (or `{"gone": true, ...}` for conditional timed actions whose source moved).
