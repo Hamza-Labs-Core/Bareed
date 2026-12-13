@@ -71,6 +71,10 @@ pub struct Graph {
     body: &'static str,
 }
 type Response = ureq::http::Response<ureq::Body>;
+fn missing_item(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<Status>().is_some_and(|s| s.0 == 404 || s.1 == "ErrorItemNotFound")
+}
+
 impl Graph {
     pub fn new(token: &str, env: &Env) -> Self {
         Self::with_timeout(token, env, 60)
@@ -488,7 +492,7 @@ impl Graph {
             None,
         ) {
             Ok(m) => m,
-            Err(e) if status_of(e.as_ref()) == Some(404) => return Ok("unknown"),
+            Err(e) if missing_item(e.as_ref()) => return self.sent_or_missing(id),
             Err(e) => return Err(e),
         };
         let parent = val(&msg, "/parentFolderId");
@@ -506,15 +510,32 @@ impl Graph {
         }
         Ok("unknown")
     }
-    // Immutable IDs survive submission. Scope the mutation itself to Outbox.
-    // Neither a missing item nor a successful DELETE alone proves cancellation.
-    pub fn cancel_schedule(&self, id: &str) -> Result<()> {
-        const SENT: &str = "Message already sent. Check Sent.";
+    // A missing Outbox item may have moved during submission. Check Sent
+    // with the same immutable ID before releasing the local copy.
+    fn sent_or_missing(&self, id: &str) -> Result<&'static str> {
+        match self.req(
+            "GET",
+            &format!("/me/mailFolders/sentitems/messages/{}", quote(id)),
+            &[("$select", "id,isDraft")],
+            None,
+        ) {
+            Ok(msg) if msg["id"] == id && msg["isDraft"] == false => Ok("sent"),
+            Err(e) if missing_item(e.as_ref()) => Ok("missing"),
+            Err(e) => Err(e),
+            _ => Err("Could not verify delivery in Sent Items.".into()),
+        }
+    }
+    pub fn cancel_schedule(&self, id: &str, deadline: i64) -> Result<&'static str> {
         const UNKNOWN: &str = "Could not cancel delivery. Check Outlook before trying again.";
-        match self.schedule_state(id) {
-            Ok("sent") => return Err(SENT.into()),
-            Ok("pending") => (),
+        match self.schedule_state(id)? {
+            state @ ("sent" | "missing") => return Ok(state),
+            "deleted" => return self.sent_or_missing(id),
+            "pending" => (),
             _ => return Err(UNKNOWN.into()),
+        }
+        // Token refresh and the folder lookups can consume the margin.
+        if chrono::Utc::now().timestamp() >= deadline {
+            return Err(crate::timed::TOO_CLOSE.into());
         }
         let deleted = self.req(
             "DELETE",
@@ -522,9 +543,10 @@ impl Graph {
             &[],
             None,
         );
-        match self.schedule_state(id) {
-            Ok("deleted") if deleted.is_ok() => Ok(()),
-            Ok("sent") => Err(SENT.into()),
+        match self.schedule_state(id)? {
+            "deleted" if deleted.is_ok() => Ok("cancelled"),
+            "deleted" => self.sent_or_missing(id),
+            state @ ("sent" | "missing") => Ok(state),
             _ => Err(UNKNOWN.into()),
         }
     }

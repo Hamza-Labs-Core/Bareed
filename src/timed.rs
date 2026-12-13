@@ -45,6 +45,7 @@ pub fn future(at: &Value, now: DateTime<Utc>) -> Result<()> {
     }
     Ok(())
 }
+pub const TOO_CLOSE: &str = "This message is too close to its send time to change. Check Sent in Outlook.";
 pub const PRESETS: &[&str] = &["Tomorrow 08:00", "Monday 08:00", "Custom"];
 pub fn when(
     choice: &str,

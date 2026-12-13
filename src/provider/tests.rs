@@ -981,6 +981,13 @@ fn graph_cancel_races_and_failed_replacements_never_lose_the_local_copy() {
                 req["at"] = json!(1800000200);
             }
             let result = crate::jobs::run_at(&s, "ms", req, now);
+            if outcome == "sentitems" {
+                assert_eq!(result.unwrap()["sent"], true);
+                assert!(s.record("ms", "drafts", &val(&d, "/id")).is_err());
+                assert!(s.due("ms", "outbox", i64::MAX).unwrap().is_empty());
+                assert!(!log.lock().unwrap().iter().any(|r| r.method == "POST"));
+                continue;
+            }
             let saved = s.record("ms", "drafts", &val(&d, "/id")).unwrap();
             assert_eq!(saved["body"], "keep");
             let posts = log.lock().unwrap().iter().filter(|r| r.method == "POST").count();
@@ -990,14 +997,7 @@ fn graph_cancel_races_and_failed_replacements_never_lose_the_local_copy() {
                 assert_eq!(posts, 1);
             } else {
                 let error = result.unwrap_err().to_string();
-                assert!(
-                    error.contains(if outcome == "sentitems" {
-                        "already sent"
-                    } else {
-                        "Could not cancel"
-                    }),
-                    "{error}"
-                );
+                assert!(error.contains("Could not cancel"), "{error}");
                 assert_eq!(posts, 0);
                 assert_eq!(saved["cancelling"], true);
             }
@@ -1218,4 +1218,86 @@ fn graph_snooze_folder_conflict_refreshes_existing_folder() {
     );
     result.unwrap();
     assert_eq!(events[0]["folders"][0]["id"], "existing");
+}
+
+#[test]
+fn missing_graph_schedule_checks_sent_before_returning_to_drafts() {
+    for outcome in ["sent", "missing", "deleted", "delete-race", "offline"] {
+        let removed = Mutex::new(false);
+        let (url, log) = http(move |r| {
+            let gone = (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string());
+            match (r.method.as_str(), r.path.split('?').next().unwrap()) {
+                ("GET", "/v1.0/me/messages/m") if outcome == "deleted" =>
+                    (200, json!({"parentFolderId":"deleteditems"}).to_string()),
+                ("GET", "/v1.0/me/messages/m") if outcome == "delete-race" && !*removed.lock().unwrap() =>
+                    (200, json!({"parentFolderId":"outbox"}).to_string()),
+                ("DELETE", "/v1.0/me/mailFolders/outbox/messages/m") => {
+                    *removed.lock().unwrap() = true;
+                    gone
+                }
+                ("GET", "/v1.0/me/mailFolders/sentitems/messages/m") => match outcome {
+                    "sent" => (200, json!({"id":"m","isDraft":false}).to_string()),
+                    "offline" => (403, String::new()),
+                    _ => gone,
+                },
+                ("GET", path) if path.starts_with("/v1.0/me/mailFolders/") =>
+                    (200, json!({"id":path.rsplit('/').next()}).to_string()),
+                _ => gone,
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::store::Store::open(tmp.path()).unwrap();
+        let mut config = outlook(&url, &url);
+        config["id"] = json!("ms");
+        s.save_config("ms", &config).unwrap();
+        let d = s.store_item("ms", "drafts",
+            json!({"serverSchedule":"m","sendAt":1800000100,"body":"keep","to":"a@example.test"}), false).unwrap();
+        let req = json!({"op":"schedule-change","id":d["id"],"revision":d["revision"]});
+        let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+        let result = crate::jobs::run_at(&s, "ms", req, now);
+        let saved = s.record("ms", "drafts", &val(&d, "/id"));
+        let requests = log.lock().unwrap();
+        assert!(requests.iter().any(|r| r.path.contains("/sentitems/messages/m")));
+        assert!(!requests.iter().any(|r| r.method == "POST"));
+        assert_eq!(requests.iter().any(|r| r.method == "DELETE"), outcome == "delete-race");
+        if outcome == "offline" {
+            assert!(result.is_err());
+            assert_eq!(saved.unwrap()["serverSchedule"], "m");
+            continue;
+        }
+        assert!(s.due("ms", "outbox", i64::MAX).unwrap().is_empty());
+        if outcome == "sent" {
+            assert_eq!(result.unwrap()["sent"], true);
+            assert!(saved.is_err());
+        } else {
+            let saved = saved.unwrap();
+            assert_eq!(saved["body"], "keep");
+            assert!(saved["deliveryNote"].is_string());
+            assert_eq!(result.unwrap()["notice"], saved["deliveryNote"]);
+            for key in ["serverSchedule", "sendAt", "cancelling"] {
+                assert!(saved[key].is_null());
+            }
+        }
+    }
+}
+
+#[test]
+fn graph_changes_within_one_minute_leave_the_schedule_untouched() {
+    let (url, log) = http(|_| (400, String::new()));
+    let tmp = tempfile::tempdir().unwrap();
+    let s = crate::store::Store::open(tmp.path()).unwrap();
+    let mut config = outlook(&url, &url);
+    config["id"] = json!("ms");
+    s.save_config("ms", &config).unwrap();
+    let d = s.store_item("ms", "drafts", json!({"serverSchedule":"m","sendAt":1800000060}), false).unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    for mut req in [json!({"cancel":true}), json!({"at":1800000200}), json!({})] {
+        req["op"] = json!("schedule-change");
+        req["id"] = d["id"].clone();
+        req["revision"] = d["revision"].clone();
+        let err = crate::jobs::run_at(&s, "ms", req, now).unwrap_err();
+        assert!(err.to_string().contains("too close"));
+    }
+    assert_eq!(s.record("ms", "drafts", &val(&d, "/id")).unwrap(), d);
+    assert!(log.lock().unwrap().is_empty());
 }

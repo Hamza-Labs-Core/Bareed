@@ -363,6 +363,8 @@ fn workers(
                                         "Scheduled. If Bareed is closed, it will send on next start.".into()
                                     }
                                 }
+                                "schedule-change" if v["sent"] == true => "Message already sent. Check Sent.".into(),
+                                "schedule-change" if v["notice"].is_string() => format!("Returned to Drafts. {}", store::val(&v, "/notice")),
                                 "schedule-change" if v["cancelled"] == true => "Returned to Drafts.".into(),
                                 "send" | "schedule-change" => "Message submitted.".into(),
                                 "draft" => "Draft saved.".into(),
@@ -780,12 +782,11 @@ fn start() -> Result<()> {
             }
         }
     });
+    let fields_ui = ui.as_weak();
     ui.on_change_field(move |i, v| {
-        with_state(|w| {
-            if let Some(f) = w.fields.get_mut(i as usize) {
-                f.value = v;
-            }
-        })
+        if let Some(ui) = fields_ui.upgrade() {
+            with_state(|w| workspace::change_field(&mut w.fields, i as usize, v, ui.get_fields()));
+        }
     });
     ui.on_open_link(|url| {
         let url = url.to_string();

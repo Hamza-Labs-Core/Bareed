@@ -28,6 +28,19 @@ fn choose_value(label: &str, options: &[&str], current: String) -> Field {
         ..field(label, current)
     }
 }
+const CUSTOM_TIME: &str = "Custom date and time (YYYY-MM-DD HH:MM)";
+
+pub fn change_field(fields: &mut [Field], i: usize, value: SharedString, model: ModelRc<Field>) {
+    use slint::Model;
+    let Some(field) = fields.get_mut(i) else { return };
+    field.value = value;
+    if field.label == CUSTOM_TIME && i > 0 && fields[i - 1].value != "Custom" {
+        // Update only the combo box so typing keeps focus and the caret.
+        fields[i - 1].value = "Custom".into();
+        model.set_row_data(i - 1, fields[i - 1].clone());
+    }
+}
+
 fn time_fields(at: &Value) -> Vec<Field> {
     let preset = if at.is_number() {
         "Custom"
@@ -36,7 +49,7 @@ fn time_fields(at: &Value) -> Vec<Field> {
     };
     vec![
         choose_value("When (local time)", crate::timed::PRESETS, preset.into()),
-        field("Custom date and time (YYYY-MM-DD HH:MM)", crate::timed::display(at)),
+        field(CUSTOM_TIME, crate::timed::display(at)),
     ]
 }
 fn chosen_time(choice: &str, custom: &str) -> Result<i64> {
@@ -1466,7 +1479,7 @@ impl Workspace {
                     ui.set_fields(model(self.fields.clone()));
                     ui.set_form_title("Schedule send".into());
                     ui.set_form_actions(strings(&["Cancel", "Save draft", "Back", "Schedule"]));
-                    ui.set_form_height(680.);
+                    self.show_compose_files(ui);
                     if self.current().provider != "outlook" {
                         ui.set_status("Keep Bareed open to send on time. Otherwise it sends on next start.".into());
                     }
@@ -1475,6 +1488,7 @@ impl Workspace {
                 if action == "Back" {
                     self.fields.truncate(4);
                     ui.set_fields(model(self.fields.clone()));
+                    self.show_compose_files(ui);
                     ui.set_form_title("New message".into());
                     ui.set_form_actions(strings(&["Cancel", "Save draft", "Send later", "Send"]));
                     ui.set_status("".into());
@@ -2158,9 +2172,13 @@ impl Workspace {
                 .collect(),
         ));
         // Room for the attach row and each file under the message body.
-        let height = 150.0 + 75.0 * self.fields.len() as f32 + 190.0 + 44.0 + 34.0 * self.compose_files.len() as f32;
-        ui.set_form_height(height.clamp(240.0, 760.0));
+        ui.set_form_height(compose_height(self.fields.len(), self.compose_files.len()));
     }
+}
+
+fn compose_height(fields: usize, files: usize) -> f32 {
+    let height = 150.0 + 75.0 * fields as f32 + 190.0 + 44.0 + 34.0 * files as f32;
+    height.clamp(240.0, 760.0)
 }
 /// A file listed in the compose form: one the message already has (kept by
 /// its stored id), or one the user picked, whose bytes `picked` holds.
@@ -2836,4 +2854,25 @@ mod account_settings_tests {
         assert!(newest_auto_replies(&mut shown, "a", &answer(2, false)), "a later read at the same version");
         assert!(newest_auto_replies(&mut shown, "b", &answer(0, false)), "accounts are separate");
     }
+}
+
+#[test]
+fn typing_custom_time_selects_custom_in_snooze_and_compose() {
+    use slint::Model;
+    for offset in [0, 4] {
+        let mut fields = vec![Field::default(); offset];
+        fields.extend(time_fields(&Value::Null));
+        let shown = model(fields.clone());
+        change_field(&mut fields, offset + 1, "2027-05-01 11:15".into(), shown.clone());
+        assert_eq!(fields[offset].value, "Custom");
+        assert_eq!(shown.row_data(offset).unwrap().value, "Custom");
+        assert_eq!(fields[offset + 1].value, "2027-05-01 11:15");
+    }
+}
+
+#[test]
+fn compose_height_accounts_for_schedule_fields_and_files() {
+    assert!(compose_height(4, 1) > compose_height(4, 0));
+    assert!(compose_height(6, 1) > compose_height(4, 1));
+    assert_eq!(compose_height(6, 100), 760.0);
 }

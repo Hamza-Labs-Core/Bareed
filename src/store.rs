@@ -702,12 +702,10 @@ impl Store {
         Ok(out)
     }
     pub fn config(&self, account: &str) -> Result<Value> {
-        self.unpack(
-            &self
-                .db
-                .get(key(&["account", account]))?
-                .ok_or("Account not found")?,
-        )
+        self.try_config(account)?.ok_or_else(|| "Account not found".into())
+    }
+    pub(crate) fn try_config(&self, account: &str) -> Result<Option<Value>> {
+        self.db.get(key(&["account", account]))?.map(|bytes| self.unpack(&bytes)).transpose()
     }
     #[cfg(test)]
     pub fn save_config(&self, id: &str, config: &Value) -> Result<()> {

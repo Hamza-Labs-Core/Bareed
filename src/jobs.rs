@@ -673,7 +673,12 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     }
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     // Queued work for a mailbox removed while it waited must not recreate its data.
-    s.config(account)?;
+    if s.try_config(account)?.is_none() {
+        if op == "due" {
+            return Ok(json!({}));
+        }
+        return Err("Account not found".into());
+    }
     run(s, account, req)
 }
 fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
@@ -779,21 +784,50 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         }
         "flush-moves" => flush_moves(s, account)?,
         "schedule-change" => {
-            let _guard = AccountSync::claim(s, &format!("timed/{account}"))?;
+            // Only the provider worker waits. Re-read the revision and time
+            // after a concurrent timer pass has had a chance to finish.
+            let started = std::time::Instant::now();
+            let key = format!("timed/{account}");
+            let _guard = loop {
+                if let Ok(guard) = AccountSync::claim(s, &key) {
+                    break guard;
+                }
+                if started.elapsed() >= std::time::Duration::from_secs(3) {
+                    return Err("Scheduled mail is still being processed. Try the change again shortly.".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            };
             let mut draft = s.record(account, "drafts", &id)?;
+            let now = now + started.elapsed();
             if !draft["sendAt"].is_number() || draft["revision"] != req["revision"] {
                 return Err(crate::store::STALE_DRAFT.into());
             }
             if req["at"].is_number() {
                 crate::timed::future(&req["at"], now)?;
             }
+            let mut missing = false;
             if let Some(remote) = draft["serverSchedule"].as_str().map(str::to_owned) {
-                if draft["sendAt"].as_i64().ok_or("Invalid scheduled time")? <= now.timestamp() {
-                    return Err("Delivery has started. Check Sent.".into());
+                let at = draft["sendAt"].as_i64().ok_or("Invalid scheduled time")?;
+                let remaining = at.saturating_sub(now.timestamp());
+                if remaining <= 60 {
+                    return Err(crate::timed::TOO_CLOSE.into());
                 }
+                let deadline = Utc::now().timestamp().saturating_add(remaining - 60);
                 draft["cancelling"] = json!(true);
                 draft = s.store_item(account, "drafts", draft, false)?;
-                call(s, &s.config(account)?, json!({"op":"cancel-schedule","remote":remote}))?;
+                let result = call(s, &s.config(account)?, json!({"op":"cancel-schedule","remote":remote,"deadline":deadline}))?;
+                match result["state"].as_str() {
+                    Some("sent") => {
+                        s.expire_schedule(account, &id, &draft["revision"])?;
+                        return Ok(json!({"sent":true}));
+                    }
+                    Some("missing") => {
+                        missing = true;
+                        draft["deliveryNote"] = json!("Outlook schedule missing. Check Sent before resending.");
+                    }
+                    Some("cancelled") => (),
+                    _ => return Err("Could not verify cancellation. Check Outlook.".into()),
+                }
             }
             for field in [
                 "serverSchedule",
@@ -807,6 +841,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
             if req["cancel"] == true || s.config(account)?["provider"] == "outlook" {
                 draft = s.store_item(account, "drafts", draft, false)?;
+            }
+            if missing {
+                return Ok(json!({"cancelled":true,"notice":draft["deliveryNote"],"id":id,"revision":draft["revision"]}));
             }
             if req["cancel"] == true {
                 return Ok(json!({"cancelled":true,"edit":req["edit"],"id":id,"revision":draft["revision"]}));
@@ -1213,4 +1250,22 @@ mod notify_tests {
         assert!(!worth_notifying(&mail("inbox", false, "2026-12-12T09:00:00Z"), &synced, now), "old mail from a first sync");
         assert!(!worth_notifying(&mail("inbox", false, "not a date"), &synced, now));
     }
+}
+
+#[test]
+fn schedule_change_waits_for_a_timer_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let d = s.store_item("sample", "drafts", json!({"sendAt":1800000100}), false).unwrap();
+    let guard = AccountSync::claim(&s, "timed/sample").unwrap();
+    std::thread::scope(|scope| {
+        let change = scope.spawn(|| {
+            let req = json!({"op":"schedule-change","id":d["id"],"revision":d["revision"],"cancel":true});
+            run_at(&s, "sample", req, DateTime::from_timestamp(1800000000, 0).unwrap()).unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(guard);
+        assert_eq!(change.join().unwrap()["cancelled"], true);
+    });
 }

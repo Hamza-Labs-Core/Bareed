@@ -189,8 +189,8 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 }
                 "schedule-state" => io.emit(&json!({"state":g.schedule_state(&val(&data,"/remote"))?})),
                 "cancel-schedule" => {
-                    g.cancel_schedule(&val(&data, "/remote"))?;
-                    io.emit(&json!({"ok":true}))
+                    let deadline = data["deadline"].as_i64().ok_or("Missing cancellation deadline")?;
+                    io.emit(&json!({"state":g.cancel_schedule(&val(&data, "/remote"), deadline)?}))
                 }
                 "attachments" => io.emit(&g.attachments(&val(&data, "/remote"))?),
                 "queue" => queue(io, |remote, action| g.apply(remote, action)),

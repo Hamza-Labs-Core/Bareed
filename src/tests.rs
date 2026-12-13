@@ -626,6 +626,7 @@ fn local_calendar_items_need_no_account_and_removal_deletes_only_that_mailbox() 
     s.save_config("keep", &json!({"id":"keep","provider":"imap","email":"keep@example.test"})).unwrap();
     s.save_item("keep", "tasks", json!({"title":"keep me"})).unwrap();
     jobs::execute(&s, "sample", json!({"op":"remove-account"})).unwrap();
+    assert_eq!(jobs::execute(&s, "sample", json!({"op":"due"})).unwrap(), json!({}));
     assert!(s.config("sample").is_err());
     assert!(s.mail("sample", "Inbox", "", 0, false, false, &|| false).unwrap().is_empty());
     assert!(s.items("sample", "Rules", "", 0, &|| false).unwrap().is_empty());
