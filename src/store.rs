@@ -35,6 +35,18 @@ const INDEX_BATCH: usize = 256;
 /// Messages or calendar events updated per transaction during a category rename.
 pub const CATEGORY_RENAME_BATCH: usize = 128;
 
+/// Outcome of acknowledging one queued mail change in [`Store::ack_with_folder_outcome`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AckOutcome {
+    /// The change was acknowledged (or was already absent from the queue).
+    Applied,
+    /// Deferred because dirty duplicate `owner` (currently in `folder`) owns `remote`.
+    Deferred { owner: String, folder: String },
+    /// Ownership or placement of `remote` changed since deferral; the acked op
+    /// was dropped and `recheck` was marked so placement is revalidated before binding.
+    Revalidate,
+}
+
 /// Persisted state of an in-progress category rename so remote Graph steps
 /// and bounded local batches can resume idempotently after any failure or restart.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -6144,38 +6156,58 @@ impl Store {
         self.retrying(|| self.remove_remote_once(account, folder, remote))
     }
     fn remove_remote_once(&self, account: &str, folder: &str, remote: &str) -> Result<()> {
-        let tx = self.tx();
         let rk = key(&["remote", account, remote]);
-        let Some(ptr) = tx.get_for_update(&rk, true)? else {
-            return Ok(());
-        };
-        let id = String::from_utf8(ptr)?;
-        let mk = Self::record_key(account, "Mail", &id);
-        let Some(row) = tx.get_for_update(&mk, true)? else {
-            return Ok(());
-        };
-        let msg = self.unpack(&row)?;
-        if msg["remote"] != remote {
-            return Ok(());
-        }
-        // Changes of it still wait for the server, or the queue is finding
-        // out where the server has it: the queue settles it, deletion included.
-        if self.held_for_queue(&tx, account, &id, remote)? {
+        let mut hint_id: Option<String> = None;
+        for _ in 0..8 {
+            // Lock `record(Mail, id)` BEFORE `remote/<account>/<remote>`, matching
+            // ack_with_folder, settle, source_gone and prune_one so concurrent sync
+            // and queue writes never invert lock order.
+            let hinted = match hint_id.take() {
+                Some(id) => Some(id),
+                None => self.db.get(&rk)?.map(String::from_utf8).transpose()?,
+            };
+            let tx = self.tx();
+            let prelocked = if let Some(ref hid) = hinted {
+                tx.get_for_update(Self::record_key(account, "Mail", hid), true)?
+            } else {
+                None
+            };
+            let Some(ptr) = tx.get_for_update(&rk, true)? else {
+                return Ok(());
+            };
+            let id = String::from_utf8(ptr)?;
+            if hinted.as_deref() != Some(id.as_str()) {
+                hint_id = Some(id);
+                continue;
+            }
+            let mk = Self::record_key(account, "Mail", &id);
+            let Some(row) = prelocked else {
+                return Ok(());
+            };
+            let msg = self.unpack(&row)?;
+            if msg["remote"] != remote {
+                return Ok(());
+            }
+            // Changes of it still wait for the server, or the queue is finding
+            // out where the server has it: the queue settles it, deletion included.
+            if self.held_for_queue(&tx, account, &id, remote)? {
+                return self.commit(tx);
+            }
+            if msg["folder"] != folder {
+                return Ok(());
+            }
+            self.unlist(&tx, account, &id, &msg)?;
+            for k in self.refby_keys(account, &id, &msg) {
+                tx.delete(k)?;
+            }
+            tx.delete(mk)?;
+            tx.delete(Self::record_key(account, "wake", &id))?;
+            tx.delete(key(&["brief", account, &id]))?;
+            tx.delete(key(&["focused-reindex", account, &id]))?;
+            tx.delete(&rk)?;
             return self.commit(tx);
         }
-        if msg["folder"] != folder {
-            return Ok(());
-        }
-        self.unlist(&tx, account, &id, &msg)?;
-        for k in self.refby_keys(account, &id, &msg) {
-            tx.delete(k)?;
-        }
-        tx.delete(mk)?;
-        tx.delete(Self::record_key(account, "wake", &id))?;
-        tx.delete(key(&["brief", account, &id]))?;
-        tx.delete(key(&["focused-reindex", account, &id]))?;
-        tx.delete(rk)?;
-        self.commit(tx)
+        Err("Message remote ownership changed repeatedly during removal.".into())
     }
     /// Resolve a conditional move and its dependent flag change together.
     /// If IMAP already synced the new UID, keep that copy and retire this one.
@@ -6306,28 +6338,84 @@ impl Store {
             Ok(Some(was_attempted))
         })
     }
+    /// Clears the `attempted` marker on queued timed move `k` after the server
+    /// definitively rejected the MOVE without executing it (e.g. Graph 4xx or
+    /// IMAP tagged NO/BAD), so a subsequent manual move is never mistaken for
+    /// a lost acknowledgement.
+    pub fn clear_move_attempted(&self, account: &str, id: &str, k: &[u8]) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
+            let Some(bytes) = tx.get_for_update(k, true)? else {
+                return Ok(());
+            };
+            let mut job = self.unpack(&bytes)?;
+            if job.as_object_mut().and_then(|o| o.remove("attempted")).is_some() {
+                tx.put(k, self.pack(&job))?;
+                self.commit(tx)?;
+            }
+            Ok(())
+        })
+    }
+    /// Acknowledges a replayed change, returning `true` when acknowledged and
+    /// `false` when deferred on a dirty duplicate. See [`Self::ack_with_folder_outcome`].
+    pub fn ack_with_folder(&self, account: &str, id: &str, k: &[u8], remote: &str, folder: Option<&str>) -> Result<bool> {
+        Ok(matches!(
+            self.ack_with_folder_outcome(account, id, k, remote, folder, None)?,
+            AckOutcome::Applied
+        ))
+    }
+    /// Drops a deferred ack whose duplicate owner moved or disappeared and marks
+    /// `recheck` atomically so placement is revalidated before binding.
+    fn revalidate_deferred_ack(&self, tx: Tx, account: &str, id: &str, k: &[u8]) -> Result<AckOutcome> {
+        self.drop_queued(&tx, account, id, k)?;
+        let left = self.queued_for(&tx, account, id)?.len();
+        self.set_dirty(&tx, account, id, left)?;
+        let marker = key(&["recheck", account, id]);
+        let note = tx
+            .get_for_update(&marker, true)?
+            .map(|b| self.unpack(&b))
+            .transpose()?
+            .unwrap_or_else(|| json!({}));
+        tx.put(marker, self.pack(&note))?;
+        self.commit(tx)?;
+        Ok(AckOutcome::Revalidate)
+    }
     /// Acknowledges a replayed change, retrying transient lock conflicts.
     /// If the provider resolved a folder alias (such as Graph `"junkemail"` ->
     /// real folder ID), updates the local message folder when no later move is
     /// queued. If the remote changed and `remote/<account>/<remote>` already
     /// points to another local record (e.g., an intervening sync imported the
     /// destination UID after a lost MOVE ack), reconciles the duplicate like
-    /// [`Self::settle`]: pre-locks `record(Mail)` in sorted order, defers
-    /// (`Ok(false)`) if that other copy is dirty, and otherwise retires it via
-    /// `forget_with` + `flush_batch_ctx` before updating `dirty` last.
+    /// [`Self::settle`]: takes `account` (S) -> `cat-rename` (S) -> sorted
+    /// `record(Mail)` (X), defers (`AckOutcome::Deferred`) if that other copy
+    /// is dirty, and otherwise retires it via `forget_with` + `flush_batch_ctx`
+    /// before recomputing remaining queued count and updating `dirty` last.
+    /// When retrying a deferred ack (`expected_owner = Some((owner, folder))`)
+    /// and `remote` is no longer owned by `owner` in `folder`, drops `k` and
+    /// marks `recheck` (`AckOutcome::Revalidate`) instead of binding a stale remote.
     /// If the Mail record disappeared meanwhile, drops the orphan op.
-    pub fn ack_with_folder(&self, account: &str, id: &str, k: &[u8], remote: &str, folder: Option<&str>) -> Result<bool> {
+    pub fn ack_with_folder_outcome(
+        &self,
+        account: &str,
+        id: &str,
+        k: &[u8],
+        remote: &str,
+        folder: Option<&str>,
+        expected_owner: Option<(&str, &str)>,
+    ) -> Result<AckOutcome> {
         self.retrying(|| {
             let mut hint_other: Option<String> = None;
             for _attempt in 0..8 {
                 let tx = self.tx();
-                // Lock account (shared) before Mail record, matching settle,
-                // discard_unplaced, merge_remote_once and remove_account.
+                // Lock account (shared) and active rename (shared) before sorted
+                // Mail records, matching settle and merge_remote_once.
                 let config = tx
                     .get_for_update(key(&["account", account]), false)?
                     .map(|b| self.unpack(&b))
                     .transpose()?
                     .unwrap_or_default();
+                let migration = self.active_rename(&tx, account)?;
                 let mk = Self::record_key(account, "Mail", id);
                 let rk = key(&["remote", account, remote]);
                 let prelocked = if !remote.is_empty() {
@@ -6350,15 +6438,50 @@ impl Store {
                     hook(_attempt);
                 }
                 if tx.get_for_update(k, true)?.is_none() {
-                    return Ok(true);
+                    return Ok(AckOutcome::Applied);
                 }
                 let mut ctx = WriteBatchCtx::default();
-                let remaining_count = if let Some(bytes) = record {
+                if let Some(bytes) = record {
                     let old = self.unpack(&bytes)?;
                     let mut msg = old.clone();
                     let prev_remote = val(&old, "/remote");
                     let mut retired_local_cats = vec![];
-                    if prev_remote != remote {
+                    if let Some((exp_owner, exp_folder)) = expected_owner {
+                        if remote.is_empty() || prev_remote == remote {
+                            return self.revalidate_deferred_ack(tx, account, id, k);
+                        }
+                        match tx.get_for_update(&rk, true)?.map(String::from_utf8).transpose()? {
+                            Some(other) if other == exp_owner && other != id => {
+                                if other.as_str() < id && prelocked.as_deref() != Some(other.as_str()) {
+                                    hint_other = Some(other);
+                                    continue;
+                                }
+                                let ok = Self::record_key(account, "Mail", &other);
+                                let Some(theirs_bytes) = tx.get_for_update(&ok, true)? else {
+                                    return self.revalidate_deferred_ack(tx, account, id, k);
+                                };
+                                let theirs = self.unpack(&theirs_bytes)?;
+                                if val(&theirs, "/folder") != exp_folder {
+                                    return self.revalidate_deferred_ack(tx, account, id, k);
+                                }
+                                // Holding `record(Mail, other)` exclusively prevents any
+                                // concurrent writer from changing `dirty/<account>/<other>`,
+                                // so `tx.get` avoids acquiring `dirty` before tabstat/convstat.
+                                if tx.get(key(&["dirty", account, &other]))?.is_some() {
+                                    return Ok(AckOutcome::Deferred {
+                                        owner: other,
+                                        folder: exp_folder.to_owned(),
+                                    });
+                                }
+                                retired_local_cats =
+                                    self.local_only_categories_of(&tx, account, &config, &theirs)?;
+                                self.forget_with(&tx, account, &other, &theirs, &mut ctx)?;
+                                self.rebind(&tx, account, id, &old, &rk)?;
+                                msg["remote"] = json!(remote);
+                            }
+                            _ => return self.revalidate_deferred_ack(tx, account, id, k),
+                        }
+                    } else if prev_remote != remote {
                         if !remote.is_empty() {
                             match tx.get_for_update(&rk, true)?.map(String::from_utf8).transpose()? {
                                 Some(other) if other != id => {
@@ -6368,14 +6491,17 @@ impl Store {
                                     }
                                     let ok = Self::record_key(account, "Mail", &other);
                                     match tx.get_for_update(&ok, true)? {
-                                        // Holding `record(Mail, other)` exclusively prevents any
-                                        // concurrent writer from changing `dirty/<account>/<other>`,
-                                        // so `tx.get` avoids acquiring `dirty` before tabstat/convstat.
-                                        Some(_) if tx.get(key(&["dirty", account, &other]))?.is_some() => {
-                                            return Ok(false);
-                                        }
-                                        Some(theirs) => {
-                                            let theirs = self.unpack(&theirs)?;
+                                        Some(theirs_bytes) => {
+                                            let theirs = self.unpack(&theirs_bytes)?;
+                                            // Holding `record(Mail, other)` exclusively prevents any
+                                            // concurrent writer from changing `dirty/<account>/<other>`,
+                                            // so `tx.get` avoids acquiring `dirty` before tabstat/convstat.
+                                            if tx.get(key(&["dirty", account, &other]))?.is_some() {
+                                                return Ok(AckOutcome::Deferred {
+                                                    owner: other,
+                                                    folder: val(&theirs, "/folder"),
+                                                });
+                                            }
                                             retired_local_cats =
                                                 self.local_only_categories_of(&tx, account, &config, &theirs)?;
                                             self.forget_with(&tx, account, &other, &theirs, &mut ctx)?;
@@ -6398,28 +6524,29 @@ impl Store {
                     self.drop_queued(&tx, account, id, k)?;
                     let remaining = self.queued_for(&tx, account, id)?;
                     Self::merge_transferred_categories(&mut msg, retired_local_cats, &remaining);
+                    let renamed =
+                        self.rename_synced_item(&tx, account, id, &mut msg, migration.as_ref(), Some(&mut ctx))?;
                     let refile = folder
                         .filter(|f| !f.is_empty() && msg["folder"] != *f)
                         .filter(|_| !remaining.iter().any(|(_, job)| job["action"]["type"] == "move"));
                     if let Some(real_folder) = refile {
                         msg["folder"] = json!(real_folder);
                         self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
-                    } else if msg["categories"] != old["categories"] {
+                    } else if renamed || msg["categories"] != old["categories"] {
                         self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
                     } else if msg != old {
                         tx.put(&mk, self.pack(&msg))?;
                     }
-                    remaining.len()
                 } else {
                     self.drop_queued(&tx, account, id, k)?;
-                    self.queued_for(&tx, account, id)?.len()
-                };
+                }
                 self.flush_batch_ctx(&tx, &mut ctx)?;
+                let remaining_count = self.queued_for(&tx, account, id)?.len();
                 self.set_dirty(&tx, account, id, remaining_count)?;
                 self.commit(tx)?;
-                return Ok(true);
+                return Ok(AckOutcome::Applied);
             }
-            Ok(false)
+            Err("Message remote ownership changed repeatedly during acknowledgement.".into())
         })
     }
     /// Drops a queued `"move"` `k` when a later queued `"move"` for the same
@@ -7106,7 +7233,7 @@ impl Store {
                 if place["flagged"].is_boolean() && !has_queued(&["flag", "unflag"]) {
                     msg["flagged"] = place["flagged"].clone();
                 }
-                if place["categories"].is_array() && !has_queued(&["categorize", "uncategorize"]) {
+                if place["categories"].is_array() {
                     let mut merged = crate::categories::names_of(place);
                     let old_folder = val(&old, "/folder");
                     for local in crate::categories::names_of(&old) {
@@ -7114,6 +7241,27 @@ impl Store {
                             && !merged.iter().any(|c| crate::categories::same_name(c, &local))
                         {
                             merged.push(local);
+                        }
+                    }
+                    // Replay still-outstanding category ops in sequence on top of the
+                    // authoritative server state + local-only assignments so local state
+                    // matches what the server will hold once the remaining queue applies.
+                    for (_, job) in &queued {
+                        let kind = val(job, "/action/type");
+                        if !matches!(kind.as_str(), "categorize" | "uncategorize") {
+                            continue;
+                        }
+                        let raw_name = val(job, "/action/value");
+                        let name = crate::categories::clean_name(&raw_name).unwrap_or(raw_name);
+                        if name.is_empty() {
+                            continue;
+                        }
+                        if kind == "categorize" {
+                            if !merged.iter().any(|c| crate::categories::same_name(c, &name)) {
+                                merged.push(name);
+                            }
+                        } else {
+                            merged.retain(|c| !crate::categories::same_name(c, &name));
                         }
                     }
                     msg["categories"] = json!(merged);
@@ -7200,29 +7348,54 @@ impl Store {
         junk: Option<Option<&str>>,
         bridge_label_folders: &std::collections::HashSet<String>,
     ) -> Result<()> {
-        let tx = self.tx();
-        // Lock account (shared) first, matching settle, discard_unplaced and remove_account.
-        let config = tx
-            .get_for_update(key(&["account", account]), false)?
-            .map(|b| self.unpack(&b))
-            .transpose()?
-            .unwrap_or_default();
-        let migration = self.active_rename(&tx, account)?;
-        // Hold a shared readiness lock through commit so the seeder cannot
-        // publish completion and drain the retry queue before this write lands.
-        let ready = key(&["settings", "focused-correspondents-done"]);
-        let seeded = tx.get_for_update(ready, false)?.is_some();
         let rk = key(&["remote", account, remote]);
-        let id = tx
-            .get_for_update(&rk, true)?
-            .map(String::from_utf8)
-            .transpose()?
-            .unwrap_or_else(uid);
-        let mk = Self::record_key(account, "Mail", &id);
-        let old = tx
-            .get_for_update(&mk, true)?
-            .map(|b| self.unpack(&b))
-            .transpose()?;
+        let mut hint_id: Option<String> = None;
+        for _ in 0..8 {
+            let tx = self.tx();
+            // Lock account (shared), active rename (shared), and readiness (shared) first,
+            // then pre-lock the hinted `record(Mail, id)` BEFORE `remote/<account>/<remote>`
+            // so lock order matches ack_with_folder, settle, source_gone and prune_one.
+            let config = tx
+                .get_for_update(key(&["account", account]), false)?
+                .map(|b| self.unpack(&b))
+                .transpose()?
+                .unwrap_or_default();
+            let migration = self.active_rename(&tx, account)?;
+            // Hold a shared readiness lock through commit so the seeder cannot
+            // publish completion and drain the retry queue before this write lands.
+            let ready = key(&["settings", "focused-correspondents-done"]);
+            let seeded = tx.get_for_update(ready, false)?.is_some();
+            let hinted = match hint_id.take() {
+                Some(id) => Some(id),
+                None => self.db.get(&rk)?.map(String::from_utf8).transpose()?,
+            };
+            let prelocked = if let Some(ref hid) = hinted {
+                tx.get_for_update(Self::record_key(account, "Mail", hid), true)?
+            } else {
+                None
+            };
+            let existing = tx.get_for_update(&rk, true)?.map(String::from_utf8).transpose()?;
+            let (id, old) = match (hinted, existing) {
+                (Some(hid), Some(cur)) if hid == cur => {
+                    (cur, prelocked.map(|b| self.unpack(&b)).transpose()?)
+                }
+                (_, Some(cur)) => {
+                    // Remote ownership appeared or changed after our unlocked hint;
+                    // retry with `cur`'s Mail record pre-locked before `rk`.
+                    hint_id = Some(cur);
+                    continue;
+                }
+                (_, None) => {
+                    // Brand-new message: a fresh UUIDv4 cannot be held by any other
+                    // transaction, so locking it after `rk` cannot form a cycle.
+                    let new_id = uid();
+                    let old = tx
+                        .get_for_update(Self::record_key(account, "Mail", &new_id), true)?
+                        .map(|b| self.unpack(&b))
+                        .transpose()?;
+                    (new_id, old)
+                }
+            };
         let dirty = old.is_some() && tx.get(key(&["dirty", account, &id]))?.is_some();
         if let Some(previous) = old.as_ref().filter(|_| dirty) {
             // Its conversation never changes, so it is taken even now.
@@ -7368,10 +7541,12 @@ impl Store {
         if clear_recheck {
             tx.delete(&marker)?;
         }
-        self.write_mail_with(&tx, account, &id, old.as_ref(), &msg, &mut ctx)?;
-        self.flush_batch_ctx(&tx, &mut ctx)?;
-        tx.put(rk, id.as_bytes())?;
-        self.commit(tx)
+            self.write_mail_with(&tx, account, &id, old.as_ref(), &msg, &mut ctx)?;
+            self.flush_batch_ctx(&tx, &mut ctx)?;
+            tx.put(&rk, id.as_bytes())?;
+            return self.commit(tx);
+        }
+        Err("Message remote ownership changed repeatedly during sync.".into())
     }
     pub fn prune(
         &self,

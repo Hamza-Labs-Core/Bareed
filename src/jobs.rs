@@ -4,7 +4,7 @@ use std::os::windows::{
     process::CommandExt,
 };
 use crate::{
-    store::{val, Store},
+    store::{val, AckOutcome, Store},
     Result,
 };
 use chrono::{DateTime, NaiveDate, Utc};
@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     io::{BufRead, BufReader, Write},
-    sync::{LazyLock, Mutex},
+    sync::{mpsc, LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 #[cfg(not(test))]
 use std::process::{Child, Command, Stdio};
@@ -52,6 +53,61 @@ impl Drop for AccountSync {
         ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
     }
 }
+/// Default per-reply deadline for provider IPC reads so a stalled worker
+/// cannot hold a queue drain or sync forever.
+const IPC_READ_TIMEOUT: Duration = Duration::from_secs(180);
+/// Longer IPC deadline for large uploads/downloads (`send`, full `attachments`).
+const IPC_TRANSFER_TIMEOUT: Duration = Duration::from_secs(960);
+/// IPC deadline for interactive OAuth browser sign-in (`connect`).
+const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(600);
+/// Short IPC deadline for reading-pane inline picture fetches.
+const IPC_INLINE_TIMEOUT: Duration = Duration::from_secs(30);
+
+enum IpcLine {
+    Line(Vec<u8>),
+    Eof,
+    Oversized,
+    Err(std::io::Error),
+}
+
+fn spawn_ipc_reader(mut reader: Box<dyn BufRead + Send>) -> mpsc::Receiver<IpcLine> {
+    let (tx, rx) = mpsc::sync_channel(16);
+    std::thread::spawn(move || {
+        use std::io::Read;
+        loop {
+            let mut buf = Vec::new();
+            let item = match (&mut reader)
+                .take((crate::provider::MAX_IPC_LINE + 1) as u64)
+                .read_until(b'\n', &mut buf)
+            {
+                Ok(0) => IpcLine::Eof,
+                Ok(_) if buf.len() > crate::provider::MAX_IPC_LINE => IpcLine::Oversized,
+                Ok(_) => IpcLine::Line(buf),
+                Err(e) => IpcLine::Err(e),
+            };
+            let done = !matches!(item, IpcLine::Line(_));
+            if tx.send(item).is_err() || done {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+fn ipc_read_timeout(config: &Value, request: &Value) -> Duration {
+    #[cfg(test)]
+    if let Some(ms) = config["testEnv"]["ipcTimeoutMs"].as_u64() {
+        return Duration::from_millis(ms.max(1));
+    }
+    let _ = config;
+    match val(request, "/op").as_str() {
+        "attachments" if request["inline"] == true => IPC_INLINE_TIMEOUT,
+        "send" | "attachments" => IPC_TRANSFER_TIMEOUT,
+        "connect" => IPC_CONNECT_TIMEOUT,
+        _ => IPC_READ_TIMEOUT,
+    }
+}
+
 /// A running provider job: `bareed-desktop --provider` speaking
 /// newline-delimited JSON. Unit tests run the same code on a thread.
 struct Transport<'a> {
@@ -61,7 +117,8 @@ struct Transport<'a> {
     /// over that same token, never over a newer reconnect.
     refresh: Option<String>,
     input: Box<dyn Write>,
-    reader: Box<dyn BufRead>,
+    lines: mpsc::Receiver<IpcLine>,
+    read_timeout: Duration,
     #[cfg(not(test))]
     child: std::sync::Arc<Mutex<Child>>,
     #[cfg(all(windows, not(test)))]
@@ -133,12 +190,14 @@ impl<'a> Transport<'a> {
         }
         let reader = BufReader::new(child.stdout.take().ok_or("Missing provider output")?);
         let input = child.stdin.take().ok_or("Missing provider input")?;
+        let read_timeout = ipc_read_timeout(config, &request);
         let mut io = Self {
             store,
             account: val(config, "/id"),
             refresh: None,
             input: Box::new(input),
-            reader: Box::new(reader),
+            lines: spawn_ipc_reader(Box::new(reader)),
+            read_timeout,
             child: std::sync::Arc::new(Mutex::new(child)),
             #[cfg(windows)]
             _job: job,
@@ -159,12 +218,14 @@ impl<'a> Transport<'a> {
                 let _ = io.emit(&crate::provider::provider_error(e.as_ref()));
             }
         });
+        let read_timeout = ipc_read_timeout(config, &request);
         let mut io = Self {
             store,
             account: val(config, "/id"),
             refresh: None,
             input: Box::new(to_worker),
-            reader: Box::new(BufReader::new(from_worker)),
+            lines: spawn_ipc_reader(Box::new(BufReader::new(from_worker))),
+            read_timeout,
         };
         io.start(config, request)?;
         Ok(io)
@@ -189,18 +250,25 @@ impl<'a> Transport<'a> {
         Ok(())
     }
     fn read(&mut self) -> Result<Value> {
-        use std::io::Read;
+        let deadline = Instant::now() + self.read_timeout;
         loop {
-            let mut buf = Vec::new();
-            let n = (&mut self.reader)
-                .take((crate::provider::MAX_IPC_LINE + 1) as u64)
-                .read_until(b'\n', &mut buf)?;
-            if n == 0 {
-                return Err("The mail provider process ended before confirming the operation.".into());
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("The mail provider took too long to respond.".into());
             }
-            if buf.len() > crate::provider::MAX_IPC_LINE {
-                return Err("The mail provider sent an oversized IPC response.".into());
-            }
+            let buf = match self.lines.recv_timeout(remaining) {
+                Ok(IpcLine::Line(buf)) => buf,
+                Ok(IpcLine::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("The mail provider process ended before confirming the operation.".into());
+                }
+                Ok(IpcLine::Oversized) => {
+                    return Err("The mail provider sent an oversized IPC response.".into());
+                }
+                Ok(IpcLine::Err(e)) => return Err(e.into()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err("The mail provider took too long to respond.".into());
+                }
+            };
             let event: Value = serde_json::from_slice(&buf)?;
             // Rotated sign-in tokens are saved before anything that depends on them.
             if let Some(patch) = event.get("credentials") {
@@ -292,6 +360,15 @@ pub(crate) fn reconcile_identity(m: &Value) -> Value {
 fn is_throttle_error(error: &str) -> bool {
     error.contains("HTTP 429") || error.contains("HTTP 503")
 }
+struct DeferredAck {
+    id: String,
+    key: Vec<u8>,
+    remote: String,
+    folder: Option<String>,
+    owner: String,
+    owner_folder: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_batch_ack(
     s: &Store,
@@ -300,7 +377,7 @@ fn apply_batch_ack(
     ack: &Value,
     failed: &mut HashSet<String>,
     unplaced: &mut HashSet<String>,
-    deferred_acks: &mut Vec<(String, Vec<u8>, String, Option<String>)>,
+    deferred_acks: &mut Vec<DeferredAck>,
     deferred_ids: &mut HashSet<String>,
     first_error: &mut Option<String>,
     classify_throttled: &mut bool,
@@ -341,9 +418,25 @@ fn apply_batch_ack(
                 match required(item, "/remote") {
                     Ok(remote) => {
                         let folder = item["folder"].as_str();
-                        if !s.ack_with_folder(account, &gid, &k, &remote, folder)? {
-                            deferred_ids.insert(gid.clone());
-                            deferred_acks.push((gid, k, remote, folder.map(str::to_owned)));
+                        match s.ack_with_folder_outcome(account, &gid, &k, &remote, folder, None)? {
+                            AckOutcome::Applied => {}
+                            AckOutcome::Deferred {
+                                owner,
+                                folder: owner_folder,
+                            } => {
+                                deferred_ids.insert(gid.clone());
+                                deferred_acks.push(DeferredAck {
+                                    id: gid,
+                                    key: k,
+                                    remote,
+                                    folder: folder.map(str::to_owned),
+                                    owner,
+                                    owner_folder,
+                                });
+                            }
+                            AckOutcome::Revalidate => {
+                                unplaced.insert(gid);
+                            }
                         }
                     }
                     Err(e) => {
@@ -396,25 +489,71 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
         }
         Ok(())
     }
+    fn read_reply(transport: &mut Option<Transport<'_>>) -> Value {
+        let res = match transport.as_mut() {
+            Some(t) => t.read(),
+            None => Err("The mail provider connection is closed.".into()),
+        };
+        match res {
+            Ok(v) => v,
+            Err(e) => {
+                // Drop and terminate a stalled or broken worker so the next
+                // attempt restarts a fresh provider process.
+                *transport = None;
+                json!({"error": e.to_string(), "disconnected": true})
+            }
+        }
+    }
+    fn send_and_read(transport: &mut Option<Transport<'_>>, msg: &Value) -> Value {
+        let write_res = match transport.as_mut() {
+            Some(t) => t.write(msg),
+            None => Err("The mail provider connection is closed.".into()),
+        };
+        if let Err(e) = write_res {
+            *transport = None;
+            return json!({"error": e.to_string(), "disconnected": true});
+        }
+        read_reply(transport)
+    }
     let is_outlook = config["provider"] == "outlook";
     let mut classify_throttled = false;
-    type DeferredAck = (String, Vec<u8>, String, Option<String>);
     let mut deferred_acks: Vec<DeferredAck> = vec![];
     let mut deferred_ids: HashSet<String> = HashSet::new();
     let retry_deferred = |deferred_acks: &mut Vec<DeferredAck>,
-                          deferred_ids: &mut HashSet<String>|
+                          deferred_ids: &mut HashSet<String>,
+                          unplaced: &mut HashSet<String>|
      -> Result<bool> {
         let mut any_resolved = false;
         loop {
             let mut resolved_round = false;
             let mut remaining = Vec::with_capacity(deferred_acks.len());
-            for (did, dk, dremote, dfolder) in std::mem::take(deferred_acks) {
-                if s.ack_with_folder(account, &did, &dk, &dremote, dfolder.as_deref())? {
-                    deferred_ids.remove(&did);
-                    resolved_round = true;
-                    any_resolved = true;
-                } else {
-                    remaining.push((did, dk, dremote, dfolder));
+            for d in std::mem::take(deferred_acks) {
+                match s.ack_with_folder_outcome(
+                    account,
+                    &d.id,
+                    &d.key,
+                    &d.remote,
+                    d.folder.as_deref(),
+                    Some((&d.owner, &d.owner_folder)),
+                )? {
+                    AckOutcome::Applied => {
+                        deferred_ids.remove(&d.id);
+                        resolved_round = true;
+                        any_resolved = true;
+                    }
+                    AckOutcome::Revalidate => {
+                        deferred_ids.remove(&d.id);
+                        unplaced.insert(d.id);
+                        resolved_round = true;
+                        any_resolved = true;
+                    }
+                    AckOutcome::Deferred { owner, folder } => {
+                        remaining.push(DeferredAck {
+                            owner,
+                            owner_folder: folder,
+                            ..d
+                        });
+                    }
                 }
             }
             *deferred_acks = remaining;
@@ -461,9 +600,25 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                         .mail_record(account, &id)?
                         .map(|m| val(&m, "/remote"))
                         .unwrap_or_default();
-                    if !s.ack_with_folder(account, &id, key, &remote, None)? {
-                        deferred_ids.insert(id.clone());
-                        deferred_acks.push((id, key.clone(), remote, None));
+                    match s.ack_with_folder_outcome(account, &id, key, &remote, None, None)? {
+                        AckOutcome::Applied => {}
+                        AckOutcome::Deferred {
+                            owner,
+                            folder: owner_folder,
+                        } => {
+                            deferred_ids.insert(id.clone());
+                            deferred_acks.push(DeferredAck {
+                                id,
+                                key: key.clone(),
+                                remote,
+                                folder: None,
+                                owner,
+                                owner_folder,
+                            });
+                        }
+                        AckOutcome::Revalidate => {
+                            unplaced.insert(id);
+                        }
                     }
                     i += 1;
                     continue;
@@ -532,11 +687,9 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                         continue;
                     }
                     open(s, config, &mut transport)?;
-                    let t = transport.as_mut().unwrap();
                     if group.len() == 1 {
                         let (k, gid, action, m) = group.into_iter().next().unwrap();
-                        t.write(&json!({"remote":m["remote"],"action":action}))?;
-                        let ack = t.read()?;
+                        let ack = send_and_read(&mut transport, &json!({"remote":m["remote"],"action":action}));
                         if let Some(raw) = ack["error"].as_str() {
                             let error = raw.trim().trim_end_matches('.');
                             if ack["throttled"] == true || is_throttle_error(raw) {
@@ -563,9 +716,25 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                         } else {
                             let remote = required(&ack, "/remote")?;
                             let folder = ack["folder"].as_str();
-                            if !s.ack_with_folder(account, &gid, &k, &remote, folder)? {
-                                deferred_ids.insert(gid.clone());
-                                deferred_acks.push((gid, k, remote, folder.map(str::to_owned)));
+                            match s.ack_with_folder_outcome(account, &gid, &k, &remote, folder, None)? {
+                                AckOutcome::Applied => {}
+                                AckOutcome::Deferred {
+                                    owner,
+                                    folder: owner_folder,
+                                } => {
+                                    deferred_ids.insert(gid.clone());
+                                    deferred_acks.push(DeferredAck {
+                                        id: gid,
+                                        key: k,
+                                        remote,
+                                        folder: folder.map(str::to_owned),
+                                        owner,
+                                        owner_folder,
+                                    });
+                                }
+                                AckOutcome::Revalidate => {
+                                    unplaced.insert(gid);
+                                }
                             }
                         }
                     } else {
@@ -573,8 +742,7 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                             .iter()
                             .map(|(_, _, action, m)| json!({"remote": m["remote"], "action": action}))
                             .collect();
-                        t.write(&json!({"batch": payload}))?;
-                        let ack = t.read()?;
+                        let ack = send_and_read(&mut transport, &json!({"batch": payload}));
                         apply_batch_ack(
                             s,
                             account,
@@ -587,6 +755,11 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                             &mut first_error,
                             &mut classify_throttled,
                         )?;
+                        if ack["disconnected"] == true {
+                            transport = None;
+                            stop_queue = true;
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -655,15 +828,13 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                         }
                     }
                 }
-                let t = transport.as_mut().unwrap();
                 // Send only the remote ID and action — never the full Mail record.
-                t.write(&json!({"remote":m["remote"],"action":action}))?;
-                let mut ack = t.read()?;
+                let mut ack = send_and_read(&mut transport, &json!({"remote":m["remote"],"action":action}));
                 let mut aborted_missing = false;
                 loop {
                     if let Some(folder) = ack["cursor"].as_str() {
                         s.set_cursor(account, folder, &ack["value"])?;
-                        ack = t.read()?;
+                        ack = read_reply(&mut transport);
                     } else if ack["prepared"] == true {
                         let proceed = if timed && is_move {
                             match s.mark_move_attempted(account, &id, &key) {
@@ -673,15 +844,16 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                                     false
                                 }
                                 Err(e) => {
-                                    let _ = t.write(&json!({"continue": false}));
+                                    if let Some(t) = transport.as_mut() {
+                                        let _ = t.write(&json!({"continue": false}));
+                                    }
                                     return Err(e);
                                 }
                             }
                         } else {
                             false
                         };
-                        t.write(&json!({"continue": proceed}))?;
-                        ack = t.read()?;
+                        ack = send_and_read(&mut transport, &json!({"continue": proceed}));
                     } else {
                         break;
                     }
@@ -700,12 +872,31 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 let Some(raw) = ack["error"].as_str() else {
                     let remote = required(&ack, "/remote")?;
                     let folder = ack["folder"].as_str();
-                    if !s.ack_with_folder(account, &id, &key, &remote, folder)? {
-                        deferred_ids.insert(id.clone());
-                        deferred_acks.push((id, key, remote, folder.map(str::to_owned)));
+                    match s.ack_with_folder_outcome(account, &id, &key, &remote, folder, None)? {
+                        AckOutcome::Applied => {}
+                        AckOutcome::Deferred {
+                            owner,
+                            folder: owner_folder,
+                        } => {
+                            deferred_ids.insert(id.clone());
+                            deferred_acks.push(DeferredAck {
+                                id,
+                                key,
+                                remote,
+                                folder: folder.map(str::to_owned),
+                                owner,
+                                owner_folder,
+                            });
+                        }
+                        AckOutcome::Revalidate => {
+                            unplaced.insert(id);
+                        }
                     }
                     continue;
                 };
+                if timed && is_move && ack["notExecuted"] == true && ack["disconnected"] != true {
+                    s.clear_move_attempted(account, &id, &key)?;
+                }
                 if ack["throttled"] == true || ack["disconnected"] == true {
                     failed.insert(id);
                     first_error.get_or_insert_with(|| raw.to_owned());
@@ -755,7 +946,7 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 break;
             }
         }
-        let mut resolved_deferred = retry_deferred(&mut deferred_acks, &mut deferred_ids)?;
+        let mut resolved_deferred = retry_deferred(&mut deferred_acks, &mut deferred_ids, &mut unplaced)?;
         if stop_queue {
             break;
         }
@@ -793,9 +984,10 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 .map(|a| a["value"].clone())
                 .or_else(|| Some(recheck_note["moved"].clone()).filter(|m| m.is_string()));
             open(s, config, &mut transport)?;
-            let t = transport.as_mut().unwrap();
-            t.write(&json!({"reconcile":true,"remote":m["remote"],"message":reconcile_identity(&m)}))?;
-            let place = t.read()?;
+            let place = send_and_read(
+                &mut transport,
+                &json!({"reconcile":true,"remote":m["remote"],"message":reconcile_identity(&m)}),
+            );
             if place["throttled"] == true {
                 if let Some(raw) = place["error"].as_str() {
                     first_error.get_or_insert_with(|| raw.to_owned());
@@ -886,7 +1078,7 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 lines.push(format!("{refused} It's in {folder}."));
             }
         }
-        if retry_deferred(&mut deferred_acks, &mut deferred_ids)? {
+        if retry_deferred(&mut deferred_acks, &mut deferred_ids, &mut unplaced)? {
             resolved_deferred = true;
         }
         if stop_queue || (!located && !resolved_deferred) {

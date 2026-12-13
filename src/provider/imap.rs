@@ -1637,21 +1637,35 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         if timed && action["attempted"] != true && action["checkpoint"] == true {
             emit(&json!({"prepared": true}))?;
         }
+        let wrap_not_executed = |e: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
+            if timed && (no_of(e.as_ref()).is_some() || e.downcast_ref::<super::Refused>().is_some()) {
+                Box::new(super::MoveNotExecuted(e))
+            } else {
+                e
+            }
+        };
         let moved = match c.move_to(uid, &value) {
             // Bareed's own Junk folder doesn't exist yet: create it, then
             // try once more. Any other folder missing was removed on
             // purpose, and is not brought back by a move.
             Err(e) if has_code(e.as_ref(), "TRYCREATE") && action["create"] == true => {
-                create_for_move(c, &value)?;
-                c.move_to(uid, &value).map_err(|e| match no_of(e.as_ref()) {
-                    Some(n) if n.code == "TRYCREATE" => Box::new(super::Refused(n.text.clone())),
-                    _ => e,
+                create_for_move(c, &value).map_err(wrap_not_executed)?;
+                c.move_to(uid, &value).map_err(|e| {
+                    let e = match no_of(e.as_ref()) {
+                        Some(n) if n.code == "TRYCREATE" => Box::new(super::Refused(n.text.clone())),
+                        _ => e,
+                    };
+                    wrap_not_executed(e)
                 })?
             }
             Err(e) if has_code(e.as_ref(), "TRYCREATE") => {
-                return Err(Box::new(super::Refused(no_of(e.as_ref()).map_or_else(|| e.to_string(), |n| n.text.clone()))));
+                let err: Box<dyn std::error::Error> = Box::new(super::Refused(
+                    no_of(e.as_ref()).map_or_else(|| e.to_string(), |n| n.text.clone()),
+                ));
+                return Err(wrap_not_executed(err));
             }
-            other => other?,
+            Err(e) => return Err(wrap_not_executed(e)),
+            Ok(moved) => moved,
         };
         let Some((v, new)) = moved else {
             return Err("Move was submitted without a destination UID. Check the destination folder.".into());
@@ -1675,8 +1689,10 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
             });
             let retained = match result {
                 Ok(Some(flags)) => flags.iter().any(|f| f.eq_ignore_ascii_case(flag)) == add,
-                Ok(None) => return Ok(false),
-                Err(e) if no_of(e.as_ref()).is_some_and(No::vanished) => return Ok(false),
+                Ok(None) => return Err(Box::new(super::Gone(SOURCE_GONE.into()))),
+                Err(e) if no_of(e.as_ref()).is_some_and(No::vanished) => {
+                    return Err(Box::new(super::Gone(SOURCE_GONE.into())));
+                }
                 Err(e) if no_of(e.as_ref()).is_some_and(No::keyword_denied) => false,
                 Err(e) => return Err(e),
             };

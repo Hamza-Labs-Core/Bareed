@@ -12044,3 +12044,690 @@ fn literal_snoozed_category_not_treated_as_timed_in_source_gone_and_coalesce_mov
         "source_gone must keep literal categorize @snoozed as a plain action"
     );
 }
+
+#[test]
+fn deferred_ack_revalidates_when_duplicate_moves_to_new_uid_before_retry() {
+    use crate::provider::fixtures::ImapState;
+    use std::sync::{Arc, Mutex};
+
+    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let wake_at = 1_800_000_100_i64;
+    let imap_server = Arc::new(Mutex::new(ImapState {
+        snoozed_folder: true,
+        seen: true,
+        relocate: true,
+        drop_after_move: true,
+        allow_keywords: true,
+        ..Default::default()
+    }));
+    let (_tmp, store, acct, inv_id) = fixture_account(&imap_server);
+    let cfg = store.config(&acct).unwrap();
+
+    // Populate 64 extra UIDs in Folders/Snoozed and disconnect on UID 999 so
+    // Sync 1 imports UID 12 (duplicate B) before end-of-folder prune runs.
+    {
+        let mut st = imap_server.lock().unwrap();
+        for n in 0..63u32 {
+            let body = format!(
+                "From: Extra <extra@example.test>\r\nSubject: Pad {n}\r\nMessage-ID: <pad-{n}@example.test>\r\n\r\nPad"
+            );
+            st.extra.push((
+                "Folders/Snoozed".into(),
+                100 + n,
+                body.into_bytes(),
+                crate::provider::fixtures::INVOICE_DATE.into(),
+            ));
+        }
+        st.extra.push((
+            "Folders/Snoozed".into(),
+            999,
+            b"From: Extra <extra@example.test>\r\nSubject: Trigger\r\nMessage-ID: <trigger@example.test>\r\n\r\nTrigger"
+                .to_vec(),
+            crate::provider::fixtures::INVOICE_DATE.into(),
+        ));
+        st.disconnect_on_fetch_uid = Some(999);
+    }
+
+    jobs::run_at(&store, &acct, json!({"op":"snooze","id":inv_id,"at":wake_at}), now).unwrap();
+    assert!(jobs::run_at(&store, &acct, json!({"op":"sync"}), now).is_err());
+    assert!(store.rechecks(&acct).unwrap().is_empty());
+
+    let snoozed_remote = r#"["Folders/Snoozed",99,12]"#;
+    let archive_remote = r#"["Archive",99,20]"#;
+    let dup_b = store.remote_id(&acct, snoozed_remote).unwrap().expect("duplicate B imported at UID 12");
+    assert_ne!(dup_b, inv_id);
+    let count_before = store.mail_ids(&acct).unwrap().len();
+
+    {
+        let mut st = imap_server.lock().unwrap();
+        st.disconnect_on_fetch_uid = None;
+        st.next_move_uid = Some(20);
+    }
+    // Move dirty duplicate B to Archive (UID 20) while survivor A only has the
+    // timed snooze move queued (which resolves to UID 12 and defers on dirty B).
+    store.mail_action(&acct, &dup_b, json!({"type":"move","value":"Archive"})).unwrap();
+
+    // Drain: A's timed move resolves to UID 12 (defers on dirty B), B moves to
+    // Archive UID 20 freeing UID 12; deferred retry must revalidate placement
+    // instead of binding stale UID 12, leaving a single record bound to Archive UID 20.
+    jobs::drain(&store, &acct, &cfg).unwrap();
+
+    assert!(store.pending(&acct).unwrap().is_empty());
+    assert!(store.rechecks(&acct).unwrap().is_empty());
+    assert_eq!(
+        store.mail_ids(&acct).unwrap().len(),
+        count_before - 1,
+        "only one record must survive after duplicate retirement"
+    );
+    assert!(store.record(&acct, "Mail", &dup_b).is_err(), "duplicate B must be retired");
+    assert_eq!(
+        store.remote_id(&acct, archive_remote).unwrap(),
+        Some(inv_id.clone()),
+        "survivor must be bound to Archive UID 20"
+    );
+    assert_eq!(
+        store.remote_id(&acct, snoozed_remote).unwrap(),
+        None,
+        "stale UID 12 must not remain bound"
+    );
+    let rec = store.record(&acct, "Mail", &inv_id).unwrap();
+    assert_eq!(val(&rec, "/folder"), "Archive");
+    assert_eq!(val(&rec, "/remote"), archive_remote);
+    assert!(rec.get("wakeAt").is_none());
+
+    // A later change on the surviving record targets Archive UID 20 directly.
+    store.mail_action(&acct, &inv_id, json!({"type":"mark unread"})).unwrap();
+    jobs::drain(&store, &acct, &cfg).unwrap();
+    assert!(!imap_server.lock().unwrap().seen, "later mark-unread must target Archive UID 20");
+}
+
+#[test]
+fn refused_uncategorize_followed_by_queued_categorize_reconciles_without_drift() {
+    use crate::store::Scope;
+    use std::sync::{Arc, Mutex};
+
+    let server_cats = Arc::new(Mutex::new(vec!["Work".to_owned()]));
+    let server_cats_http = server_cats.clone();
+    let (url, _) = graph_fixture(move |method, path, _, body, _| match (method, path) {
+        ("GET", "/v1.0/me/messages/m1") => {
+            let cats = server_cats_http.lock().unwrap().clone();
+            (
+                200,
+                json!({
+                    "id": "m1",
+                    "parentFolderId": "Inbox",
+                    "isRead": false,
+                    "flag": {"flagStatus": "notFlagged"},
+                    "categories": cats,
+                    "inferenceClassification": "focused"
+                }),
+            )
+        }
+        ("PATCH", "/v1.0/me/messages/m1") if body.get("categories").is_some() => {
+            let next = crate::categories::names_of(&body);
+            if !next.iter().any(|c| crate::categories::same_name(c, "Work")) {
+                return graph_error(403, "ErrorAccessDenied");
+            }
+            *server_cats_http.lock().unwrap() = next.clone();
+            (200, json!({"id": "m1", "categories": next}))
+        }
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = outlook_account(&s, &url);
+    let config = s.config(&a).unwrap();
+    s.merge_remote(&a, "m1", &json!({"folder":"Inbox","categories":["Work"],"subject":"Cats"}), &[])
+        .unwrap();
+    let mid = s.remote_id(&a, "m1").unwrap().unwrap();
+
+    // Queue uncategorize(Work) then categorize(Personal); Graph refuses removing Work (403).
+    s.mail_action(&a, &mid, json!({"type":"uncategorize","value":"Work"})).unwrap();
+    s.mail_action(&a, &mid, json!({"type":"categorize","value":"Personal"})).unwrap();
+
+    // Drain end to end with NO correcting delta sync.
+    let err = jobs::drain(&s, &a, &config).unwrap_err().to_string();
+    assert!(err.contains("refused"), "{err}");
+    assert!(s.pending(&a).unwrap().is_empty());
+    assert!(s.rechecks(&a).unwrap().is_empty());
+
+    assert_eq!(*server_cats.lock().unwrap(), vec!["Work".to_owned(), "Personal".to_owned()]);
+    assert_eq!(
+        s.record(&a, "Mail", &mid).unwrap()["categories"],
+        json!(["Work", "Personal"]),
+        "local categories must match server state without a correcting delta"
+    );
+    for label in ["Work", "Personal"] {
+        let hits: Vec<_> = s
+            .search_mail(&a, &Scope::Label(label.into()), &crate::search::parse("").unwrap(), 0, &|| false)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(hits, vec![mid.clone()], "label index must contain {label}");
+    }
+
+    // Local-only categories on IMAP are preserved when settle rebuilds from server + queued ops.
+    let long_cat = "VeryLongLocalOnlyCategoryNameExceedingImapKeywordLimit0123456789ABCDEF";
+    let imap_acct = s
+        .connect_account(json!({
+            "provider":"imap","email":"catlocal@example.test","host":"127.0.0.1","port":143,
+            "folders":[{"id":"INBOX","name":"INBOX","role":"inbox"}]
+        }))
+        .unwrap();
+    let mut m_local = mail("Local cat");
+    m_local["folder"] = json!("INBOX");
+    m_local["remote"] = json!("r-local");
+    m_local["categories"] = json!(["Work"]);
+    s.ingest(&imap_acct, "m-local", m_local, &[]).unwrap();
+    s.bind_remote(&imap_acct, "r-local", "m-local").unwrap();
+    s.mail_action(&imap_acct, "m-local", json!({"type":"categorize","value":long_cat})).unwrap();
+    s.mail_action(&imap_acct, "m-local", json!({"type":"categorize","value":"Personal"})).unwrap();
+    s.recheck(&imap_acct, "m-local").unwrap();
+    assert!(s
+        .settle(
+            &imap_acct,
+            "m-local",
+            &json!({"remote":"r-local","folder":"INBOX","isRead":false,"flagged":false,"categories":["Work"]}),
+        )
+        .unwrap());
+    let rebuilt = crate::categories::names_of(&s.record(&imap_acct, "Mail", "m-local").unwrap());
+    assert_eq!(rebuilt, vec!["Work", long_cat, "Personal"]);
+}
+
+#[test]
+fn definitively_refused_timed_move_clears_attempted_checkpoint_on_graph_and_imap() {
+    use crate::provider::fixtures::{http, ImapState};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let wake_at = 1_800_000_100_i64;
+
+    // --- Part A: Microsoft Graph 403 refusal on MOVE clears checkpoint; 503 keeps it ---
+    let folder = Arc::new(Mutex::new("inbox-id".to_owned()));
+    let folder_http = folder.clone();
+    let is_read = Arc::new(Mutex::new(true));
+    let read_http = is_read.clone();
+    // 0 = normal, 403 = refuse wake move without executing, 503 = move server-side then fail ambiguously
+    let move_mode = Arc::new(AtomicUsize::new(0));
+    let move_mode_http = move_mode.clone();
+    let patch_count = Arc::new(AtomicUsize::new(0));
+    let patch_http = patch_count.clone();
+    let (url, _) = http(move |r| {
+        let path_only = r.path.split('?').next().unwrap_or(&r.path);
+        match (r.method.as_str(), path_only) {
+            ("GET", "/v1.0/me/messages/m1") => (
+                200,
+                json!({
+                    "id": "m1",
+                    "parentFolderId": *folder_http.lock().unwrap(),
+                    "isRead": *read_http.lock().unwrap()
+                })
+                .to_string(),
+            ),
+            ("POST", "/v1.0/me/mailFolders/inbox-id/messages/m1/move") => {
+                *folder_http.lock().unwrap() = "snoozed-id".into();
+                (200, json!({"id":"m1","parentFolderId":"snoozed-id"}).to_string())
+            }
+            ("POST", "/v1.0/me/mailFolders/snoozed-id/messages/m1/move") => {
+                match move_mode_http.load(Ordering::SeqCst) {
+                    403 => (403, json!({"error":{"code":"ErrorAccessDenied"}}).to_string()),
+                    503 => {
+                        *folder_http.lock().unwrap() = "inbox-id".into();
+                        (503, json!({"error":{"code":"ServiceUnavailable"}}).to_string())
+                    }
+                    _ => {
+                        *folder_http.lock().unwrap() = "inbox-id".into();
+                        (200, json!({"id":"m1","parentFolderId":"inbox-id"}).to_string())
+                    }
+                }
+            }
+            ("PATCH", "/v1.0/me/mailFolders/inbox-id/messages/m1") => {
+                patch_http.fetch_add(1, Ordering::Relaxed);
+                *read_http.lock().unwrap() = false;
+                (200, json!({"id":"m1"}).to_string())
+            }
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let ms = s
+        .connect_account(json!({
+            "provider":"outlook","email":"refusemove@outlook.com","homeId":"u.t",
+            "oauth":{"accessToken":"live","expiresAt":chrono::Utc::now().timestamp() + 3600,"refreshToken":"r"},
+            "folders":[
+                {"id":"inbox-id","name":"Inbox","role":"inbox"},
+                {"id":"snoozed-id","name":"Snoozed","role":"custom"}
+            ],
+            "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}
+        }))
+        .unwrap();
+    let ms_cfg = s.config(&ms).unwrap();
+    s.merge_remote(&ms, "m1", &json!({"folder":"inbox-id","subject":"Wake","isRead":true}), &[])
+        .unwrap();
+    let mid = s.remote_id(&ms, "m1").unwrap().unwrap();
+
+    // Snooze cleanly.
+    jobs::run_at(&s, &ms, json!({"op":"snooze","id":mid,"at":wake_at}), now).unwrap();
+    jobs::flush_moves_at(&s, &ms, now.timestamp()).unwrap();
+    assert_eq!(*folder.lock().unwrap(), "snoozed-id");
+
+    // Wake: preflight passes -> checkpoint persists -> Graph refuses MOVE with 403 -> checkpoint MUST clear.
+    move_mode.store(403, Ordering::SeqCst);
+    s.mail_action(&ms, &mid, json!({"type":"wake","inbox":"inbox-id","at":wake_at,"now":wake_at + 1}))
+        .unwrap();
+    assert!(jobs::drain(&s, &ms, &ms_cfg).is_err(), "403 MOVE must fail");
+    let pending = s.pending(&ms).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_ne!(
+        pending[0].1["attempted"], true,
+        "definitive Graph 403 refusal on MOVE must clear attempted checkpoint"
+    );
+
+    // User manually returns the read message to Inbox -> retry must NOT treat as lost ack or mark unread.
+    *folder.lock().unwrap() = "inbox-id".into();
+    *is_read.lock().unwrap() = true;
+    move_mode.store(0, Ordering::SeqCst);
+    jobs::drain(&s, &ms, &ms_cfg).unwrap();
+    assert_eq!(patch_count.load(Ordering::Relaxed), 0, "must NOT mark unread after 403 MOVE + manual return");
+    assert!(*is_read.lock().unwrap());
+    assert!(s.pending(&ms).unwrap().is_empty());
+    let rec = s.record(&ms, "Mail", &mid).unwrap();
+    assert_eq!(val(&rec, "/folder"), "inbox-id");
+    assert_eq!(rec["isRead"], true);
+    assert!(rec.get("wokeAt").is_none());
+
+    // Ambiguous Graph 503 on MOVE must KEEP the checkpoint so lost-ack recovery still works.
+    jobs::run_at(&s, &ms, json!({"op":"snooze","id":mid,"at":wake_at + 500}), now + chrono::Duration::seconds(200))
+        .unwrap();
+    jobs::flush_moves_at(&s, &ms, now.timestamp() + 200).unwrap();
+    assert_eq!(*folder.lock().unwrap(), "snoozed-id");
+    move_mode.store(503, Ordering::SeqCst);
+    s.mail_action(&ms, &mid, json!({"type":"wake","inbox":"inbox-id","at":wake_at + 500,"now":wake_at + 501}))
+        .unwrap();
+    assert!(jobs::drain(&s, &ms, &ms_cfg).is_err(), "503 MOVE must fail");
+    let pending503 = s.pending(&ms).unwrap();
+    assert_eq!(pending503.len(), 2);
+    assert_eq!(
+        pending503[0].1["attempted"], true,
+        "ambiguous Graph 503 on MOVE must keep attempted checkpoint"
+    );
+    move_mode.store(0, Ordering::SeqCst);
+    jobs::drain(&s, &ms, &ms_cfg).unwrap();
+    assert_eq!(patch_count.load(Ordering::Relaxed), 1, "lost-ack recovery must run mark unread after ambiguous 503");
+    assert!(!*is_read.lock().unwrap());
+
+    // --- Part B: IMAP NO answer to UID MOVE clears checkpoint ---
+    let imap_server = Arc::new(Mutex::new(ImapState {
+        snoozed_folder: true,
+        seen: true,
+        relocate: true,
+        ..Default::default()
+    }));
+    let (_tmp2, store2, imap_acct, inv_id) = fixture_account(&imap_server);
+    let imap_cfg = store2.config(&imap_acct).unwrap();
+
+    jobs::run_at(&store2, &imap_acct, json!({"op":"snooze","id":inv_id,"at":wake_at}), now).unwrap();
+    jobs::flush_moves_at(&store2, &imap_acct, now.timestamp()).unwrap();
+    assert_eq!(imap_server.lock().unwrap().elsewhere.as_deref(), Some("Folders/Snoozed"));
+
+    // Preflight SELECT + FETCH pass -> checkpoint persists -> UID MOVE answers NO -> checkpoint MUST clear.
+    imap_server.lock().unwrap().move_replies.push_back("NO [NOPERM] Move refused".into());
+    store2
+        .mail_action(
+            &imap_acct,
+            &inv_id,
+            json!({"type":"wake","inbox":"INBOX","at":wake_at,"now":wake_at + 1}),
+        )
+        .unwrap();
+    assert!(jobs::drain(&store2, &imap_acct, &imap_cfg).is_err(), "IMAP NO to UID MOVE must fail");
+    let ipending = store2.pending(&imap_acct).unwrap();
+    assert_eq!(ipending.len(), 2);
+    assert_ne!(
+        ipending[0].1["attempted"], true,
+        "definitive IMAP NO on UID MOVE must clear attempted checkpoint"
+    );
+
+    // User manually returns read message to INBOX -> retry must NOT mark unread.
+    {
+        let mut st = imap_server.lock().unwrap();
+        st.elsewhere = None;
+        st.gone = true;
+        st.seen = true;
+    }
+    jobs::drain(&store2, &imap_acct, &imap_cfg).unwrap();
+    assert!(imap_server.lock().unwrap().seen, "IMAP wake must NOT mark unread after NO on UID MOVE + manual return");
+    assert!(store2.pending(&imap_acct).unwrap().is_empty());
+    let irec = store2.record(&imap_acct, "Mail", &inv_id).unwrap();
+    assert_eq!(val(&irec, "/folder"), "INBOX");
+    assert_eq!(irec["isRead"], true);
+    assert!(irec.get("wokeAt").is_none());
+}
+
+#[test]
+fn ack_with_folder_fences_local_category_transfer_against_active_rename() {
+    use crate::store::{CategoryRenameMigration, Scope};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = s
+        .connect_account(json!({
+            "provider":"imap","email":"ackrename@example.test","host":"127.0.0.1","port":143,
+            "folders":[
+                {"id":"INBOX","name":"INBOX","role":"inbox"},
+                {"id":"Archive","name":"Archive","role":"archive"}
+            ]
+        }))
+        .unwrap();
+    // Archive stores categories locally only (`keywords: false`) so retiring a
+    // duplicate in Archive transfers `"Old"` onto the survivor via ack_with_folder.
+    s.set_cursor(&acct, "Archive", &json!({"validity":99,"keywords":false})).unwrap();
+    let created = s.create_category(&acct, "Old", "preset0", None).unwrap();
+
+    // Anchor message (2026-12-10) will be migrated in batch 1, advancing the cursor
+    // past survivor's label-index position (2026-12-11 sorts BEFORE 2026-12-10).
+    let mut anchor = mail("Anchor");
+    anchor["folder"] = json!("INBOX");
+    anchor["remote"] = json!("r-anchor");
+    anchor["receivedDateTime"] = json!("2026-12-10T10:00:00Z");
+    anchor["categories"] = json!(["Old"]);
+    s.ingest(&acct, "m-anchor", anchor, &[]).unwrap();
+
+    // Clean duplicate in Archive (2026-12-09 sorts AFTER the batch-1 cursor) still has "Old".
+    let mut dup = mail("Dup behind rename");
+    dup["folder"] = json!("Archive");
+    dup["remote"] = json!("r-new");
+    dup["receivedDateTime"] = json!("2026-12-09T10:00:00Z");
+    dup["categories"] = json!(["Old"]);
+    s.ingest(&acct, "a-dup", dup, &[]).unwrap();
+    s.bind_remote(&acct, "r-new", "a-dup").unwrap();
+
+    // Survivor (2026-12-11 sorts BEFORE the batch-1 cursor) moves into Archive.
+    let mut surv = mail("Survivor");
+    surv["folder"] = json!("INBOX");
+    surv["remote"] = json!("r-old");
+    surv["receivedDateTime"] = json!("2026-12-11T10:00:00Z");
+    surv["categories"] = json!([]);
+    s.ingest(&acct, "z-surv", surv, &[]).unwrap();
+    s.bind_remote(&acct, "r-old", "z-surv").unwrap();
+    s.mail_action(&acct, "z-surv", json!({"type":"move","value":"Archive"})).unwrap();
+    let k = s.pending(&acct).unwrap().pop().unwrap().0;
+
+    // Start rename Old -> New and advance exactly 1 batch (migrates m-anchor only).
+    let mut migration = CategoryRenameMigration {
+        old_id: created.id,
+        old_name: "Old".into(),
+        new_name: "New".into(),
+        color: "preset0".into(),
+        new_id: None,
+        delete_attempted: false,
+        restoring: false,
+        remote_attempted: false,
+        remote_created: false,
+        remote_deleted: false,
+        master_updated: false,
+        messages_done: false,
+        events_done: false,
+        affected_messages: 0,
+        cursor: None,
+    };
+    s.apply_rename_master_step(&acct, &mut migration).unwrap();
+    assert!(!s.apply_rename_batches(&acct, &mut migration, 1, 1).unwrap());
+    assert!(migration.cursor.is_some(), "batch 1 must leave an active cursor");
+
+    // Retire a-dup via ack_with_folder while the rename is paused behind z-surv's sort key.
+    assert!(s.ack_with_folder(&acct, "z-surv", &k, "r-new", None).unwrap());
+    assert!(s.record(&acct, "Mail", "a-dup").is_err(), "duplicate must be retired");
+
+    // Finish the remaining rename batches.
+    assert!(s.apply_rename_batches(&acct, &mut migration, 1, usize::MAX).unwrap());
+
+    // Survivor must end with "New", zero stale "Old" label index entries, and
+    // dirty count must match the remaining queued ops (including rename ops).
+    assert_eq!(
+        s.record(&acct, "Mail", "z-surv").unwrap()["categories"],
+        json!(["New"]),
+        "survivor must end with the renamed category"
+    );
+    assert!(
+        s.search_mail(&acct, &Scope::Label("Old".into()), &crate::search::parse("").unwrap(), 0, &|| false)
+            .unwrap()
+            .is_empty(),
+        "no stale label index entry for Old may remain"
+    );
+    let new_hits: Vec<_> = s
+        .search_mail(&acct, &Scope::Label("New".into()), &crate::search::parse("").unwrap(), 0, &|| false)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert!(new_hits.contains(&"z-surv".to_owned()), "survivor must be indexed under New: {new_hits:?}");
+    let queued = s.queued_actions(&acct, "z-surv").unwrap();
+    assert_eq!(queued.len(), 2, "rename_synced_item must queue uncategorize(Old) + categorize(New): {queued:?}");
+    assert_eq!(
+        s.queue_count(&acct, "z-surv").unwrap(),
+        queued.len() as u64,
+        "dirty count must be recomputed after flush_batch_ctx"
+    );
+}
+
+#[test]
+fn stalled_provider_worker_hits_ipc_deadline_and_restarts_cleanly() {
+    use crate::provider::fixtures::http;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let stall = Arc::new(AtomicBool::new(true));
+    let stall_http = stall.clone();
+    let patch_calls = Arc::new(AtomicUsize::new(0));
+    let patch_http = patch_calls.clone();
+    let (url, _) = http(move |r| {
+        let path_only = r.path.split('?').next().unwrap_or(&r.path);
+        match (r.method.as_str(), path_only) {
+            ("PATCH", "/v1.0/me/messages/m1") => {
+                patch_http.fetch_add(1, Ordering::SeqCst);
+                if stall_http.load(Ordering::SeqCst) {
+                    // Stall longer than the test IPC deadline (150ms) so Transport::read times out.
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                }
+                (200, json!({"id":"m1"}).to_string())
+            }
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = s
+        .connect_account(json!({
+            "provider":"outlook","email":"stall@outlook.com","homeId":"u.t",
+            "oauth":{"accessToken":"live","expiresAt":chrono::Utc::now().timestamp() + 3600,"refreshToken":"r"},
+            "folders":[{"id":"inbox-id","name":"Inbox","role":"inbox"}],
+            "testEnv":{"graph":format!("{url}/v1.0"),"authority":url,"ipcTimeoutMs":150}
+        }))
+        .unwrap();
+    let cfg = s.config(&acct).unwrap();
+    s.merge_remote(&acct, "m1", &json!({"folder":"inbox-id","subject":"Stall","isRead":false}), &[])
+        .unwrap();
+    let mid = s.remote_id(&acct, "m1").unwrap().unwrap();
+    s.mail_action(&acct, &mid, json!({"type":"flag"})).unwrap();
+
+    // First drain: worker stalls -> IPC read hits deadline promptly, fails as
+    // retryable, keeps the change queued, and drops the stalled worker.
+    let started = std::time::Instant::now();
+    let err = jobs::drain(&s, &acct, &cfg).unwrap_err().to_string();
+    assert!(
+        err.contains("too long"),
+        "expected IPC deadline timeout error, got: {err}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "IPC deadline must return promptly without waiting for stalled worker: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(s.pending(&acct).unwrap().len(), 1, "stalled op must stay queued for retry");
+
+    // Second drain: server responds normally -> fresh worker starts and drains cleanly.
+    stall.store(false, Ordering::SeqCst);
+    jobs::drain(&s, &acct, &cfg).unwrap();
+    assert!(s.pending(&acct).unwrap().is_empty());
+    assert!(patch_calls.load(Ordering::SeqCst) >= 2, "restarted worker must replay the queued op");
+}
+
+#[test]
+fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadlock() {
+    use std::sync::{Arc, Barrier};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = s
+        .connect_account(json!({
+            "provider":"imap","email":"lockorder@example.test","host":"127.0.0.1","port":143,
+            "folders":[
+                {"id":"INBOX","name":"INBOX","role":"inbox"},
+                {"id":"Archive","name":"Archive","role":"archive"}
+            ]
+        }))
+        .unwrap();
+
+    // Seed messages that will concurrently undergo merge_remote, remove_remote,
+    // ack_with_folder (rebind), and settle on overlapping remote keys.
+    let mut ids = vec![];
+    for i in 0..16u32 {
+        let remote = format!("r-{i}");
+        s.merge_remote(
+            &acct,
+            &remote,
+            &json!({
+                "folder": "INBOX",
+                "subject": format!("Msg {i}"),
+                "isRead": false,
+                "from": {"emailAddress": {"address": "a@example.test"}},
+                "receivedDateTime": format!("2026-12-10T10:{i:02}:00Z"),
+            }),
+            &[],
+        )
+        .unwrap();
+        let id = s.remote_id(&acct, &remote).unwrap().unwrap();
+        ids.push((id, remote));
+    }
+
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = vec![];
+
+    // Thread 1: repeatedly merges updates onto the same remotes.
+    {
+        let s = s.clone();
+        let acct = acct.clone();
+        let barrier = barrier.clone();
+        let ids = ids.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for round in 0..8 {
+                for (i, (_, remote)) in ids.iter().enumerate() {
+                    let _ = s.merge_remote(
+                        &acct,
+                        remote,
+                        &json!({
+                            "folder": "INBOX",
+                            "subject": format!("Msg {i} r{round}"),
+                            "isRead": round % 2 == 0,
+                            "flagged": false,
+                            "categories": [],
+                        }),
+                        &[],
+                    );
+                }
+            }
+        }));
+    }
+
+    // Thread 2: repeatedly runs remove_remote on even remotes.
+    {
+        let s = s.clone();
+        let acct = acct.clone();
+        let barrier = barrier.clone();
+        let ids = ids.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for _ in 0..8 {
+                for (i, (_, remote)) in ids.iter().enumerate() {
+                    if i % 2 == 0 {
+                        let _ = s.remove_remote(&acct, "INBOX", remote);
+                    }
+                }
+            }
+        }));
+    }
+
+    // Thread 3: queues and acks remote rebinds via ack_with_folder.
+    {
+        let s = s.clone();
+        let acct = acct.clone();
+        let barrier = barrier.clone();
+        let ids = ids.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for round in 0..8 {
+                for (i, (id, remote)) in ids.iter().enumerate() {
+                    if s.mail_action(&acct, id, json!({"type":"flag"})).is_ok() {
+                        if let Ok(pending) = s.pending(&acct) {
+                            if let Some((k, _)) = pending.into_iter().find(|(_, j)| j["message"] == *id) {
+                                let next_remote = if round % 2 == 0 {
+                                    format!("r-rebound-{i}-{round}")
+                                } else {
+                                    remote.clone()
+                                };
+                                let _ = s.ack_with_folder(&acct, id, &k, &next_remote, None);
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    // Thread 4: marks recheck and settles messages onto the overlapping remotes.
+    {
+        let s = s.clone();
+        let acct = acct.clone();
+        let barrier = barrier.clone();
+        let ids = ids.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for round in 0..8 {
+                for (id, remote) in &ids {
+                    let _ = s.recheck(&acct, id);
+                    let _ = s.settle(
+                        &acct,
+                        id,
+                        &json!({
+                            "remote": remote,
+                            "folder": "INBOX",
+                            "isRead": round % 2 == 1,
+                            "flagged": false,
+                            "categories": [],
+                        }),
+                    );
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(
+        s.deadlocks.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "unified record(Mail) -> remote lock order must produce zero RocksDB deadlocks"
+    );
+}

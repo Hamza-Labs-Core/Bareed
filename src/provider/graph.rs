@@ -452,7 +452,8 @@ impl Graph {
                 return Ok(current);
             }
             let path = format!("/me/mailFolders/{}/messages/{}", quote(source), quote(remote));
-            let result = if action["type"] == "move" {
+            let is_move = action["type"] == "move";
+            let result = if is_move {
                 if !attempted && action["checkpoint"] == true {
                     before_move()?;
                 }
@@ -471,12 +472,22 @@ impl Graph {
                 Err(e) if status_of(e.as_ref()) == Some(404) => {
                     let latest = lookup()?;
                     if latest["folder"] == source {
-                        Err(e)
+                        if is_move {
+                            Err(Box::new(super::MoveNotExecuted(e)))
+                        } else {
+                            Err(e)
+                        }
                     } else if already_moved(&latest) {
                         Ok(json!({"remote": latest["remote"]}))
                     } else {
                         Ok(latest)
                     }
+                }
+                Err(e)
+                    if is_move
+                        && status_of(e.as_ref()).is_some_and(|s| (400..500).contains(&s) && s != 408) =>
+                {
+                    Err(Box::new(super::MoveNotExecuted(e)))
                 }
                 other => other,
             };

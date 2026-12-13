@@ -49,6 +49,26 @@ impl std::fmt::Display for Gone {
 }
 impl std::error::Error for Gone {}
 
+/// The server explicitly rejected a conditional timed MOVE without executing
+/// it (Graph 4xx or IMAP tagged NO/BAD) after source preflight confirmed the
+/// message was still in its source folder, so the queue may safely clear its
+/// `attempted` checkpoint.
+#[derive(Debug)]
+pub struct MoveNotExecuted(pub Box<dyn std::error::Error>);
+impl std::fmt::Display for MoveNotExecuted {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for MoveNotExecuted {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+fn unwrap_not_executed<'a>(e: &'a (dyn std::error::Error + 'static)) -> &'a (dyn std::error::Error + 'static) {
+    e.downcast_ref::<MoveNotExecuted>().map_or(e, |m| m.0.as_ref())
+}
+
 /// What a failed change means for the change queue.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Outcome {
@@ -67,6 +87,7 @@ pub enum Outcome {
 /// any other 404 is retried), 410 is gone unless it names a missing folder,
 /// and 429 and 5xx are worth retrying.
 pub fn outcome(e: &(dyn std::error::Error + 'static)) -> Outcome {
+    let e = unwrap_not_executed(e);
     if e.downcast_ref::<Refused>().is_some() {
         return Outcome::Refused;
     }
@@ -113,12 +134,16 @@ pub fn throttled(text: &str) -> bool {
 /// Whether an error signals rate limiting / throttling so the queue should
 /// back off for the rest of this round.
 fn is_throttled(e: &(dyn std::error::Error + 'static)) -> bool {
-    e.downcast_ref::<graph::Status>()
+    unwrap_not_executed(e)
+        .downcast_ref::<graph::Status>()
         .is_some_and(|s| s.0 == 429 || (matches!(s.0, 400 | 403) && throttled(&s.1)))
 }
 /// The queue's answer for a change that failed.
 fn failure(e: &(dyn std::error::Error + 'static)) -> Value {
     let mut answer = provider_error(e);
+    if e.downcast_ref::<MoveNotExecuted>().is_some() {
+        answer["notExecuted"] = json!(true);
+    }
     match outcome(e) {
         Outcome::Refused => answer["refused"] = json!(true),
         Outcome::Gone => answer["gone"] = json!(true),
@@ -220,6 +245,7 @@ fn watch_parent() {
 }
 
 pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
+    let e = unwrap_not_executed(e);
     json!({
         "error":e.to_string().chars().take(300).collect::<String>(),
         "uncertain":e.downcast_ref::<Uncertain>().is_some(),

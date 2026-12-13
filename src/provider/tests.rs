@@ -2223,8 +2223,21 @@ fn keyword_errors_only_downgrade_on_definitive_refusal() {
     for error in [Some("NO [NONEXISTENT]"), Some("NO [EXPUNGEISSUED]"), None] {
         state.lock().unwrap().store_error = error;
         state.lock().unwrap().vanish_after_store = error.is_none();
-        assert_eq!(imap::apply(&config, &mut c, &key, &action, |_| panic!("vanished")).unwrap()["remote"], key);
+        let err = imap::apply(&config, &mut c, &key, &action, |_| panic!("vanished")).unwrap_err();
+        assert_eq!(outcome(err.as_ref()), Outcome::Gone, "categorize {error:?}: {err}");
     }
+    // Also verify uncategorize vanishing between preflight FETCH and STORE returns Gone
+    // without emitting a false keyword_cursor downgrade.
+    state.lock().unwrap().keywords.insert(mime::category_flag_checked("Work").unwrap());
+    let uncat = json!({"type":"uncategorize","value":"Work"});
+    for error in [Some("NO [NONEXISTENT]"), Some("NO [EXPUNGEISSUED]"), None] {
+        state.lock().unwrap().store_error = error;
+        state.lock().unwrap().vanish_after_store = error.is_none();
+        let err = imap::apply(&config, &mut c, &key, &uncat, |_| panic!("vanished uncat")).unwrap_err();
+        assert_eq!(outcome(err.as_ref()), Outcome::Gone, "uncategorize {error:?}: {err}");
+    }
+    state.lock().unwrap().store_error = None;
+    state.lock().unwrap().vanish_after_store = false;
     state.lock().unwrap().select_error = Some("NO [UNAVAILABLE]");
     assert!(imap::apply(&config, &mut c, &key, &action, |_| panic!("transient SELECT")).is_err());
     let (mut io, _) = capture(&[]);

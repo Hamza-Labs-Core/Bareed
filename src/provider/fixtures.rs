@@ -153,8 +153,12 @@ pub struct ImapState {
     pub relocate: bool,
     /// After relocating on UID MOVE, drop the connection before sending OK (lost ack).
     pub drop_after_move: bool,
-    /// The invoice is in this folder (UID 12) instead of INBOX (UID 7).
+    /// The invoice is in this folder (UID 12, or `elsewhere_uid`) instead of INBOX (UID 7).
     pub elsewhere: Option<String>,
+    /// Optional UID override for `elsewhere` (defaults to 12).
+    pub elsewhere_uid: Option<u32>,
+    /// Optional UID assigned by the next non-INBOX UID MOVE (also updates `elsewhere_uid`).
+    pub next_move_uid: Option<u32>,
     /// The invoice was deleted.
     pub deleted: bool,
     /// More messages: (folder, UID, MIME, INTERNALDATE).
@@ -208,7 +212,7 @@ impl ImapState {
     fn invoice(&self) -> Option<(&str, u32)> {
         match (&self.elsewhere, self.deleted) {
             (_, true) => None,
-            (Some(f), _) => Some((f.as_str(), 12)),
+            (Some(f), _) => Some((f.as_str(), self.elsewhere_uid.unwrap_or(12))),
             (None, _) => Some(("INBOX", 7)),
         }
     }
@@ -485,21 +489,29 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         c.say(&format!("{tag} {reply}"));
                         continue;
                     }
+                    let src_uid = s.invoice().map_or(7, |i| i.1);
+                    let dst_uid = if target == "INBOX" {
+                        s.elsewhere_uid = None;
+                        7
+                    } else if let Some(next) = s.next_move_uid.take() {
+                        s.elsewhere_uid = Some(next);
+                        next
+                    } else {
+                        s.elsewhere_uid = Some(12);
+                        12
+                    };
                     if s.relocate {
                         s.elsewhere = Some(target.clone()).filter(|t| t != "INBOX");
                     }
-                    s.moved_to = Some(target);
+                    s.moved_to = Some(target.clone());
                     if s.drop_after_move {
                         s.drop_after_move = false;
                         drop(s);
                         c.drop_connection();
                         return;
                     }
-                    c.say(if selected == "Folders/Snoozed" {
-                        "* OK [COPYUID 42 12 7] moved"
-                    } else {
-                        "* OK [COPYUID 99 7 12] moved"
-                    });
+                    let dst_validity = if target == "INBOX" { 42 } else { 99 };
+                    c.say(&format!("* OK [COPYUID {dst_validity} {src_uid} {dst_uid}] moved"));
                     c.say("* 1 EXPUNGE");
                 }
                 ("LOGOUT", _) => {
