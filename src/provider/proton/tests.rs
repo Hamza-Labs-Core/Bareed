@@ -181,6 +181,15 @@ fn folders_and_incremental_events() {
     assert_eq!(msg["folder"], "work");
     assert_eq!(msg["categories"], json!(["Blue"]));
     assert_eq!(msg["flagged"], true);
+    for folder in ["5", "10"] {
+        assert_eq!(
+            store
+                .mail("a", folder, "secret", 0, false, false, &|| false)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
     let patch = json!({"body":{"content":"fresh"},"protonSignature":"Signature verified"});
     store.cache_proton_body("a", &id, "msg", &patch).unwrap();
     assert_eq!(
@@ -716,4 +725,64 @@ fn partial_events_reload_metadata_and_remove_missing_messages() {
         assert_eq!(m["protonSent"], true);
     }
     assert!(store.remote_id("a", "gone").unwrap().is_none());
+}
+
+#[test]
+fn refresh_rebuild_retries_stale_page_and_prunes_deleted_folder() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pages = AtomicUsize::new(0);
+    let (base, log) = fixtures::http(move |r| {
+        let mut v = match r.path.as_str() {
+            "/core/v4/users" => json!({}),
+            "/core/v4/events/before" => json!({"Refresh":1}),
+            "/core/v4/events/latest" => json!({"EventID":"now"}),
+            "/core/v4/events/now" => json!({"EventID":"after","Messages":[{"ID":"m2","Action":0}]}),
+            "/core/v4/labels?Type=3" | "/core/v4/labels?Type=1" => json!({"Labels":[]}),
+            "/mail/v4/messages" if r.body.contains("\"LabelID\":\"5\"") => {
+                let query: Value = serde_json::from_str(&r.body).unwrap();
+                assert!(query.get("Page").is_none());
+                match pages.fetch_add(1, Ordering::SeqCst) {
+                    0 => json!({"Stale":1}),
+                    1 => {
+                        json!({"Messages":(0..100).map(|i|json!({"ID":format!("m{i}"),"LabelIDs":["5","0"],"Time":123456})).collect::<Vec<_>>()})
+                    }
+                    _ => {
+                        assert_eq!(query["EndID"], "m99");
+                        // m2 disappeared after the first page. The boundary is inclusive.
+                        json!({"Messages":[{"ID":"m99","LabelIDs":["5","0"],"Time":123456},{"ID":"m100","LabelIDs":["5","0"],"Time":123456}]})
+                    }
+                }
+            }
+            "/mail/v4/messages" => json!({"Messages":[]}),
+            _ => return (404, "{}".into()),
+        };
+        v["Code"] = json!(1000);
+        (200, v.to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let mut c = config(&base);
+    c["folders"] = json!([{"id":"deleted","name":"Old"}]);
+    store.save_config("a", &c).unwrap();
+    store.set_cursor("a", "proton", &json!("before")).unwrap();
+    store
+        .merge_remote(
+            "a",
+            "old",
+            &json!({"folder":"deleted","remote":"old","protonBody":true}),
+            &[],
+        )
+        .unwrap();
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    assert!(store.remote_id("a", "old").unwrap().is_none());
+    assert!(store.remote_id("a", "m2").unwrap().is_none());
+    assert!(store.remote_id("a", "m100").unwrap().is_some());
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path.ends_with("Type=3"))
+            .count(),
+        2
+    );
 }

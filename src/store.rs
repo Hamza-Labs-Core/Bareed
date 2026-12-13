@@ -3175,6 +3175,9 @@ impl Store {
             }
         }
         let (mut out, mut skip) = (vec![], skip);
+        // A single Proton record can occur in several sorted folder runs.
+        // Identical (date, id) tails are adjacent in the merge.
+        let mut previous = None;
         while !cancelled() {
             let Some(Reverse((sort, i))) = heads.pop() else {
                 break;
@@ -3187,6 +3190,12 @@ impl Store {
             }
             if after.is_some_and(|c| sort.as_slice() <= c) {
                 continue;
+            }
+            if *scope == Scope::All {
+                if previous.as_ref() == Some(&sort) {
+                    continue;
+                }
+                previous = Some(sort.clone());
             }
             let Some(bytes) = snapshot.get(&ptr)? else {
                 continue;

@@ -1328,7 +1328,7 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
             proton_body(s, account, &mut original, None)?;
             if original["protonBody"] == true {
                 draft["protonParent"] = original["remote"].clone();
-                draft["protonAction"] = json!(if forward { 2 } else { 0 });
+                draft["protonAction"] = json!(if forward { 2 } else if draft["replyMethod"] == "replyAll" { 1 } else { 0 });
             }
             if forward && original["hasAttachments"] == true && !original["attachments"].is_array()
             {

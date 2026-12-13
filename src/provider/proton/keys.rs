@@ -465,4 +465,63 @@ mod tests {
             .push(sig.signature.clone());
         assert!(!detached(&[revoked], &parsed, b"attachment"));
     }
+
+    #[test]
+    fn expired_and_revoked_signing_subkeys_are_rejected() {
+        use pgp::{
+            composed::{KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder},
+            packet::{Subpacket, SubpacketData},
+            types::{ExpirationDuration, Timestamp},
+        };
+        let old = Timestamp::from_secs(Timestamp::now().as_secs() - 86400);
+        let sub = SubkeyParamsBuilder::default()
+            .key_type(KeyType::Ed25519Legacy)
+            .can_sign(true)
+            .created_at(old)
+            .build()
+            .unwrap();
+        let key = SecretKeyParamsBuilder::default()
+            .key_type(KeyType::Ed25519Legacy)
+            .created_at(old)
+            .can_certify(true)
+            .can_sign(true)
+            .primary_user_id("User".into())
+            .subkeys(vec![sub])
+            .build()
+            .unwrap()
+            .generate(OsRng)
+            .unwrap();
+        let mut public = key.to_public_key();
+        let sig = DetachedSignature::sign_binary_data(
+            OsRng,
+            &key.secret_subkeys[0].key,
+            &Password::empty(),
+            HashAlgorithm::Sha256,
+            &b"file"[..],
+        )
+        .unwrap();
+        assert!(detached(std::slice::from_ref(&public), &sig, b"file"));
+        let sub = &mut public.public_subkeys[0];
+        let mut config = sub.signatures[0].config().unwrap().clone();
+        config.hashed_subpackets.push(
+            Subpacket::regular(SubpacketData::KeyExpirationTime(
+                ExpirationDuration::Expiring {
+                    duration: 1.try_into().unwrap(),
+                },
+            ))
+            .unwrap(),
+        );
+        let binding = config
+            .sign_subkey_binding(
+                &key.primary_key,
+                &public.primary_key,
+                &Password::empty(),
+                &sub.key,
+            )
+            .unwrap();
+        let original = std::mem::replace(&mut sub.signatures[0], binding);
+        assert!(!detached(std::slice::from_ref(&public), &sig, b"file"));
+        public.public_subkeys[0].signatures = vec![original, sig.signature.clone()];
+        assert!(!detached(&[public], &sig, b"file"));
+    }
 }

@@ -1924,6 +1924,14 @@ impl Workspace {
                 };
                 if matches!(action, "Forward" | "Reply" | "Reply all") {
                     self.draft_base["quoteSource"] = json!(id);
+                    if self.current().provider == "proton-native" && v["remote"].is_string() {
+                        self.draft_base["protonParent"] = v["remote"].clone();
+                        self.draft_base["protonAction"] = json!(match action {
+                            "Reply all" => 1,
+                            "Forward" => 2,
+                            _ => 0,
+                        });
+                    }
                 }
                 let body = signed_body(action, &body, self.current());
                 self.editor = crate::compose::Editor::open(&body, &self.draft_base);

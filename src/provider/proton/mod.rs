@@ -132,7 +132,19 @@ impl Client {
             return Err("Unexpected Proton verification page.".into());
         }
         let methods = list(d, "HumanVerificationMethods")?;
-        for method in methods.iter().filter_map(Value::as_str) {
+        let choices = ["captcha", "email", "sms"]
+            .into_iter()
+            .filter(|m| (*m != "captcha" || !url.is_empty()) && methods.iter().any(|v| v == m))
+            .collect::<Vec<_>>();
+        let selected = if choices.len() > 1 {
+            Some(self.prompt("choose", &choices.join(","))?)
+        } else {
+            None
+        };
+        for method in choices {
+            if selected.as_ref().is_some_and(|s| s.as_str() != method) {
+                continue;
+            }
             match method {
                 "captcha" if !url.is_empty() => {
                     return Ok((method.into(), self.prompt(method, &url)?))
@@ -239,9 +251,10 @@ impl Client {
                 ))
                 .into())
             }
-            _ if status == 401 => {
-                Err("Proton sign-in expired or credentials were rejected.".into())
-            }
+            _ if status == 401 => Err(super::smtp::Permanent(
+                "Proton sign-in expired or credentials were rejected.".into(),
+            )
+            .into()),
             _ => Err(format!("Proton request failed (HTTP {status}, code {}).", v["Code"]).into()),
         }
     }
