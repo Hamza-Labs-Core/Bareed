@@ -175,10 +175,10 @@ pub fn zone(name: &str) -> Option<TimeZone> {
     DATABASE.get(iana).ok()
 }
 
-/// A wall-clock time in the named zone as an exact instant. In a daylight
-/// saving gap it is read with the offset from before the gap (02:30 on a
-/// spring-forward day is 03:30); in a repeated hour, it is the first of the two.
-pub fn instant(local: NaiveDateTime, name: &str) -> Option<DateTime<Utc>> {
+/// A wall-clock time in `tz` as an exact instant. In a daylight saving gap it
+/// is read with the offset from before the gap (02:30 on a spring-forward day
+/// is 03:30); in a repeated hour, it is the first of the two.
+pub fn instant_in(local: NaiveDateTime, tz: &TimeZone) -> Option<DateTime<Utc>> {
     let civil = jiff::civil::DateTime::new(
         local.year().try_into().ok()?,
         local.month() as i8,
@@ -189,8 +189,15 @@ pub fn instant(local: NaiveDateTime, name: &str) -> Option<DateTime<Utc>> {
         local.nanosecond().try_into().ok()?,
     )
     .ok()?;
-    let at = zone(name)?.to_ambiguous_timestamp(civil).compatible().ok()?;
+    let at = tz.to_ambiguous_timestamp(civil).compatible().ok()?;
     DateTime::from_timestamp(at.as_second(), at.subsec_nanosecond().try_into().ok()?)
+}
+
+/// A wall-clock time in the named zone as an exact instant. In a daylight
+/// saving gap it is read with the offset from before the gap (02:30 on a
+/// spring-forward day is 03:30); in a repeated hour, it is the first of the two.
+pub fn instant(local: NaiveDateTime, name: &str) -> Option<DateTime<Utc>> {
+    instant_in(local, &zone(name)?)
 }
 
 /// This computer's time zone, with its rules from the bundled database;
@@ -218,16 +225,21 @@ pub fn day_start(tz: &TimeZone, day: NaiveDate) -> Option<i64> {
     Some(at.as_microsecond())
 }
 
-/// An instant as wall-clock time in the named zone.
-pub fn wall_clock(at: DateTime<Utc>, name: &str) -> Option<NaiveDateTime> {
+/// An instant as wall-clock time in `tz`.
+pub fn wall_clock_in(at: DateTime<Utc>, tz: &TimeZone) -> Option<NaiveDateTime> {
     let stamp = jiff::Timestamp::new(at.timestamp(), at.timestamp_subsec_nanos().try_into().ok()?).ok()?;
-    let t = zone(name)?.to_datetime(stamp);
+    let t = tz.to_datetime(stamp);
     NaiveDate::from_ymd_opt(t.year().into(), t.month() as u32, t.day() as u32)?.and_hms_nano_opt(
         t.hour() as u32,
         t.minute() as u32,
         t.second() as u32,
         t.subsec_nanosecond() as u32,
     )
+}
+
+/// An instant as wall-clock time in the named zone.
+pub fn wall_clock(at: DateTime<Utc>, name: &str) -> Option<NaiveDateTime> {
+    wall_clock_in(at, &zone(name)?)
 }
 
 #[cfg(test)]

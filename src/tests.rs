@@ -964,6 +964,7 @@ fn outlook_calendar_round_trips_local_times_all_day_and_recurring_occurrences() 
             ("GET", "/v1.0/me/calendars") => (200, json!({"value":[{"id":"cal-1","name":"Calendar","color":"auto","hexColor":"","isDefaultCalendar":true,"canEdit":true}]})),
             ("GET", "/v1.0/me/calendars/cal-1/calendarView") => {
                 assert!(query.contains("$select=id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees"), "{query}");
+                assert!(query.contains(",type,originalStart"), "{query}");
                 assert!(query.contains("startDateTime=") && query.contains("endDateTime=") && query.contains("$top=200"), "{query}");
                 let value: Vec<Value> = events.values().cloned().collect();
                 (200, json!({"value":value,"@odata.nextLink":format!("{base}/v1.0/calendarView-page2")}))
@@ -5214,6 +5215,18 @@ fn print_jobs_generate_sanitized_message_and_calendar_files_without_launching_pr
         "start": {"dateTime": "2026-12-16T14:00:00Z", "timeZone": "UTC"},
         "end": {"dateTime": "2026-12-16T15:00:00Z", "timeZone": "UTC"}
     })).unwrap();
+    s.save_item(calendar::LOCAL, "calendar", json!({
+        "id": "ev-recurring",
+        "subject": "Weekly Standup",
+        "calendarId": "cal-work",
+        "calendarName": "Work",
+        "start": {"dateTime": "2026-12-14T15:00:00Z", "timeZone": "UTC"},
+        "end": {"dateTime": "2026-12-14T15:30:00Z", "timeZone": "UTC"},
+        "recurrence": {
+            "pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["monday", "wednesday", "friday"]},
+            "range": {"type": "noEnd", "startDate": "2026-12-14", "recurrenceTimeZone": "UTC"}
+        }
+    })).unwrap();
     s.show_calendar(calendar::LOCAL, "cal-private", false).unwrap();
 
     let day_ans = jobs::execute(&s, calendar::LOCAL, json!({
@@ -5222,6 +5235,7 @@ fn print_jobs_generate_sanitized_message_and_calendar_files_without_launching_pr
     })).unwrap();
     let day_html = std::fs::read_to_string(val(&day_ans, "/path")).unwrap();
     assert!(day_html.contains("Design &lt;Review&gt;"));
+    assert!(day_html.contains("Weekly Standup"), "day print includes expanded recurring occurrence");
     assert!(day_html.contains("Room 4"));
     assert!(!day_html.contains("Secret Event"), "hidden calendars stay out of printed schedule");
 
@@ -5232,6 +5246,7 @@ fn print_jobs_generate_sanitized_message_and_calendar_files_without_launching_pr
     let week_html = std::fs::read_to_string(val(&week_ans, "/path")).unwrap();
     assert!(week_html.contains("Week of December 14, 2026"));
     assert!(week_html.contains("Design &lt;Review&gt;"));
+    assert_eq!(week_html.matches("Weekly Standup").count(), 3, "week print includes Mon/Wed/Fri expanded occurrences");
     assert!(!week_html.contains("Secret Event"));
 }
 

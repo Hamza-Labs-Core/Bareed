@@ -41,9 +41,19 @@ pub enum Query {
         /// The conversation to list with the message; empty for none.
         thread: String,
     },
+    #[cfg_attr(not(test), allow(dead_code))]
     Month {
         account: String,
         anchor: chrono::NaiveDate,
+        query: String,
+    },
+    CalendarRange {
+        account: String,
+        view: crate::calendar::CalendarView,
+        anchor: chrono::NaiveDate,
+        start: chrono::NaiveDate,
+        end: chrono::NaiveDate,
+        mini_anchor: chrono::NaiveDate,
         query: String,
     },
 }
@@ -51,6 +61,14 @@ pub enum Data {
     List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64)),
     Detail(usize, Value),
     Month(String, crate::calendar::Month, Vec<Account>, Vec<crate::categories::Category>),
+    CalendarRange(
+        String,
+        crate::calendar::CalendarView,
+        chrono::NaiveDate,
+        crate::calendar::CalendarRange,
+        Vec<Account>,
+        Vec<crate::categories::Category>,
+    ),
 }
 /// Reads come in two lanes, each with its own generation and thread: lists
 /// (and the calendar's month) and details. A newer request in a lane
@@ -67,7 +85,7 @@ impl Query {
     pub fn lane(&self) -> Lane {
         match self {
             Query::Detail { .. } => Lane::Detail,
-            Query::List { .. } | Query::Month { .. } => Lane::List,
+            Query::List { .. } | Query::Month { .. } | Query::CalendarRange { .. } => Lane::List,
         }
     }
 }
@@ -213,7 +231,10 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
     let shown = match (lane, result) {
         (_, Ok(Data::List(entries, accounts, local, unread))) => w.present_list(generation, entries, accounts, local, unread, ui),
         (_, Ok(Data::Month(account, month, accounts, local))) => {
-            w.present_month(&account, month, accounts, local, ui).map(|()| w.list_arrived(generation, ui))
+            w.present_month(generation, &account, month, accounts, local, ui)
+        }
+        (_, Ok(Data::CalendarRange(account, view, anchor, range, accounts, local))) => {
+            w.present_calendar(generation, &account, view, anchor, range, accounts, local, ui)
         }
         (_, Ok(Data::Detail(i, value))) => w.detail_arrived(generation, i, value, ui),
         (Lane::List, Err(error)) => {
@@ -245,6 +266,22 @@ pub(crate) fn read(
         } => Ok(Data::Month(
             account.clone(),
             store.month(&account, anchor, &query, &cancelled)?,
+            store.accounts()?,
+            store.categories(crate::calendar::LOCAL)?,
+        )),
+        Query::CalendarRange {
+            account,
+            view,
+            anchor,
+            start,
+            end,
+            mini_anchor,
+            query,
+        } => Ok(Data::CalendarRange(
+            account.clone(),
+            view,
+            anchor,
+            store.calendar_range(&account, start, end, mini_anchor, &query, &cancelled)?,
             store.accounts()?,
             store.categories(crate::calendar::LOCAL)?,
         )),
@@ -455,7 +492,7 @@ fn resumed_local_rename_refreshes_both_readers_and_modal_state() {
     crate::jobs::execute(&store, LOCAL, serde_json::json!({"op":"continue-rename"})).unwrap();
     let month = Query::Month { account: LOCAL.into(), anchor: chrono::Local::now().date_naive(), query: String::new() };
     let Data::Month(id, month, accounts, local) = read(&store, month, 0, &mut None, || false).unwrap() else { panic!() };
-    w.present_month(&id, month, accounts, local, &ui).unwrap();
+    w.present_month(u64::MAX, &id, month, accounts, local, &ui).unwrap();
     assert_eq!(w.current().categories[0].name, "Work");
     let list = Query::List {
         account: LOCAL.into(), kind: "none".into(), tab: None, inbox_folder: None, all_folders: false, after: None, page: 0, label: false, conversations: false,

@@ -63,6 +63,7 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
         return None;
     }
     let mail = c.mode == "Mail";
+    let calendar = c.mode == "Calendar";
     let only_mail = |name| mail.then_some(name);
     if plain {
         let t = p.text;
@@ -73,6 +74,18 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
             _ if (is(t, Key::F5) || is(t, Key::F9)) && shiftless => Some("Refresh"),
             _ if is(t, Key::Insert) && shiftless => only_mail("Toggle star"),
             _ if (is(t, Key::Delete) || (c.mac && is(t, Key::Backspace))) && shiftless => delete(c.mode),
+            _ if calendar && shiftless && is(t, Key::LeftArrow) => Some("Previous day"),
+            _ if calendar && shiftless && is(t, Key::RightArrow) => Some("Next day"),
+            _ if calendar && shiftless && is(t, Key::UpArrow) => Some("Previous week"),
+            _ if calendar && shiftless && is(t, Key::DownArrow) => Some("Next week"),
+            _ if calendar && shiftless && is(t, Key::PageUp) => Some("Previous period"),
+            _ if calendar && shiftless && is(t, Key::PageDown) => Some("Next period"),
+            _ if calendar && shiftless && (is(t, Key::Home) || t.eq_ignore_ascii_case("t")) => Some("Today"),
+            _ if calendar && shiftless && t == "1" => Some("Calendar day"),
+            _ if calendar && shiftless && t == "2" => Some("Calendar work week"),
+            _ if calendar && shiftless && t == "3" => Some("Calendar week"),
+            _ if calendar && shiftless && t == "4" => Some("Calendar month"),
+            _ if calendar && shiftless && t == "5" => Some("Calendar agenda"),
             _ if !has_list(c.mode) || !shiftless => None,
             _ if is(t, Key::UpArrow) => Some("Previous item"),
             _ if is(t, Key::DownArrow) => Some("Next item"),
@@ -90,6 +103,17 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
     // Shift may turn a letter upper case; caps lock may too, without shift.
     let letter = p.text.to_lowercase();
     let (s, a) = (p.shift, p.alt);
+    if calendar && a && !s {
+        // Outlook's Ctrl+Alt+1..5 calendar views (Ctrl+1..4 stays section switching).
+        match letter.as_str() {
+            "1" => return Some("Calendar day"),
+            "2" => return Some("Calendar work week"),
+            "3" => return Some("Calendar week"),
+            "4" => return Some("Calendar month"),
+            "5" => return Some("Calendar agenda"),
+            _ => {}
+        }
+    }
     if c.mac {
         // Mac Outlook: ⌘J forwards, ⌘T / ⇧⌘T mark read / unread, ⇧⌘M moves,
         // ⌥⌘F searches, ⌘K syncs, ⌘⌫ deletes.
@@ -178,6 +202,8 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         ("↑ ↓ Home End PgUp PgDn".into(), "Move through the list"),
         ("Enter".into(), "Open the row; expands a conversation"),
         (k("Ctrl+1  2  3  4"), "Mail, Calendar, People, Tasks"),
+        (k("1..5 or Ctrl+Alt+1..5"), "Calendar views: Day, Work week, Week, Month, Agenda"),
+        ("← → ↑ ↓ PgUp PgDn T".into(), "Calendar: move day, week, period, or jump to Today"),
         (k("Ctrl+P"), "Print"),
         (if mac { k("Ctrl+E or Ctrl+Alt+F") } else { "Ctrl+E or F3".into() }, "Search"),
         (if mac { k("Ctrl+K") } else { "F5 or F9".into() }, "Sync now"),
@@ -273,10 +299,27 @@ mod tests {
             assert_eq!(command(press(&key(Key::Insert), false, false), &c), None);
             assert_eq!(command(press("2", true, false), &c), Some("Calendar"));
         }
-        // No list to move through in Calendar or Settings.
+        // Calendar moves dates with arrows / PageUp / PageDown and switches views with 1..5 or Ctrl+Alt+1..5.
         let c = Context { mode: "Calendar", ..Default::default() };
-        assert_eq!(command(press(&key(Key::DownArrow), false, false), &c), None);
+        assert_eq!(command(press(&key(Key::LeftArrow), false, false), &c), Some("Previous day"));
+        assert_eq!(command(press(&key(Key::RightArrow), false, false), &c), Some("Next day"));
+        assert_eq!(command(press(&key(Key::UpArrow), false, false), &c), Some("Previous week"));
+        assert_eq!(command(press(&key(Key::DownArrow), false, false), &c), Some("Next week"));
+        assert_eq!(command(press(&key(Key::PageUp), false, false), &c), Some("Previous period"));
+        assert_eq!(command(press(&key(Key::PageDown), false, false), &c), Some("Next period"));
+        assert_eq!(command(press("t", false, false), &c), Some("Today"));
+        assert_eq!(command(press("1", false, false), &c), Some("Calendar day"));
+        assert_eq!(command(press("2", false, false), &c), Some("Calendar work week"));
+        assert_eq!(command(press("3", false, false), &c), Some("Calendar week"));
+        assert_eq!(command(press("4", false, false), &c), Some("Calendar month"));
+        assert_eq!(command(press("5", false, false), &c), Some("Calendar agenda"));
+        assert_eq!(command(Press { text: "3", ctrl: true, shift: false, alt: true }, &c), Some("Calendar week"));
+        assert_eq!(command(Press { text: "5", ctrl: true, shift: false, alt: true }, &c), Some("Calendar agenda"));
         assert_eq!(command(press(&key(Key::Return), false, false), &c), None);
+        // No list to move through in Settings.
+        let s = Context { mode: "Settings", ..Default::default() };
+        assert_eq!(command(press(&key(Key::DownArrow), false, false), &s), None);
+        assert_eq!(command(press(&key(Key::Return), false, false), &s), None);
     }
 
     #[test]
@@ -338,6 +381,17 @@ mod tests {
         assert_eq!(command(press("1", true, false), &c), Some("Mail"));
         let help = help(true);
         assert!(help.iter().any(|(k, _)| k == "⌘J") && !help.iter().any(|(k, _)| k.contains("Ctrl")));
+
+        // In Calendar mode, Ctrl+Alt+1..5 switches calendar views, while other
+        // Ctrl+Alt combinations (including macOS ⌘⌥F search) still fall through.
+        let cal_mac = Context { mode: "Calendar", mac: true, ..Default::default() };
+        assert_eq!(command(alt("f"), &cal_mac), Some("Search"), "⌘⌥F searches in Calendar");
+        assert_eq!(command(alt("1"), &cal_mac), Some("Calendar day"));
+        assert_eq!(command(alt("2"), &cal_mac), Some("Calendar work week"));
+        assert_eq!(command(alt("3"), &cal_mac), Some("Calendar week"));
+        assert_eq!(command(alt("4"), &cal_mac), Some("Calendar month"));
+        assert_eq!(command(alt("5"), &cal_mac), Some("Calendar agenda"));
+        assert_eq!(command(alt("z"), &cal_mac), None);
     }
 
     #[test]
