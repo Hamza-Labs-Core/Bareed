@@ -296,6 +296,9 @@ fn test_setup(target: &str) -> Result {
             return Err(format!("Setup did not install {}", file.display()).into());
         }
     }
+    if target == "windows-x64" {
+        close_running_for_update(&setup, h, &app)?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -304,6 +307,55 @@ fn test_setup(target: &str) -> Result {
         }
     }
     println!("setup installed {version} twice");
+    Ok(())
+}
+
+/// Open the installed app on a throwaway profile, then update over it: setup
+/// must close the app itself and replace its folder while files were in use.
+fn close_running_for_update(setup: &Path, h: &Path, app: &Path) -> Result {
+    let profile = tempfile::tempdir()?;
+    let mut running = Command::new(app)
+        .arg("--data-dir")
+        .arg(profile.path())
+        .env("LOCALAPPDATA", h.join("Local"))
+        .env("APPDATA", h.join("Roaming"))
+        .spawn()?;
+    let current = profile.path().join("mail.rocks/CURRENT");
+    let start = Instant::now();
+    while fs::metadata(&current).map(|m| m.len() == 0).unwrap_or(true) {
+        if let Some(s) = running.try_wait()? {
+            return Err(format!("Installed Bareed exited early with {s}").into());
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            let _ = running.kill();
+            return Err("Installed Bareed did not open within 60 seconds".into());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    let mut c = Command::new(setup);
+    c.args(["--quiet", "--close"])
+        .env("LOCALAPPDATA", h.join("Local"))
+        .env("APPDATA", h.join("Roaming"));
+    let updated = status(c);
+    let start = Instant::now();
+    let exited = loop {
+        if running.try_wait()?.is_some() {
+            break true;
+        }
+        if start.elapsed() > Duration::from_secs(30) {
+            let _ = running.kill();
+            break false;
+        }
+        thread::sleep(Duration::from_millis(200));
+    };
+    updated?;
+    if !exited {
+        return Err("Setup did not close the running Bareed".into());
+    }
+    if fs::metadata(app).map(|m| m.len()).unwrap_or(0) == 0 {
+        return Err("Setup lost Bareed while updating over a running copy".into());
+    }
+    println!("setup closed a running Bareed and updated it");
     Ok(())
 }
 

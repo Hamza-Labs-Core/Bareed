@@ -139,6 +139,7 @@ export component Desktop inherits Window {
     in property <string> update-status;
     in property <string> available;
     in property <bool> update-busy;
+    in-out property <bool> update-confirm;
     in property <bool> has-account;
     in property <bool> show-folders: true;
     in property <string> cal-title; in property <string> cal-account;
@@ -598,11 +599,19 @@ export component Desktop inherits Window {
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
-                        Section { title:"Updates"; note: root.update-status=="" ? "Installed copies check for signed updates at startup." : root.update-status;
+                        Section { title:"Updates"; note: root.update-confirm ? "Bareed will close to finish the update. Save your work first." : root.update-status=="" ? "Installed copies check for signed updates at startup." : root.update-status;
                             Label{text:"Bareed " + root.release-version;color:Colors.body;height:22px;}
-                            HorizontalLayout{alignment:start;
-                                Action{text:root.update-busy ? "Please wait..." : root.available=="" ? "Check for updates" : "Install " + root.available;
-                                    primary:root.available!="";trigger=>{if (!root.update-busy){root.update(root.available!="");}}}
+                            HorizontalLayout{alignment:start;spacing:6px;
+                                Action{text:root.update-busy ? "Please wait..." : root.available=="" ? "Check for updates" : root.update-confirm ? "Close Bareed and update" : "Install " + root.available;
+                                    primary:root.available!="";trigger=>{
+                                        if (root.update-busy) { return; }
+                                        if (root.available=="") { root.update(false); return; }
+                                        // Updating closes Bareed: ask once before starting.
+                                        if (!root.update-confirm) { root.update-confirm = true; return; }
+                                        root.update-confirm = false;
+                                        root.update(true);
+                                    }}
+                                if root.update-confirm && !root.update-busy: Action{text:"Cancel";trigger=>{root.update-confirm = false;}}
                             }
                         }
                     }

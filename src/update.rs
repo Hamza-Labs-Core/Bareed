@@ -207,7 +207,7 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf) {
                     }
                     Ok(None) if install => {
                         ui.set_available("".into());
-                        "Setup is ready. Save your work and close Bareed to finish.".to_string()
+                        "Closing Bareed to finish the update...".to_string()
                     }
                     Ok(None) => {
                         ui.set_available("".into());

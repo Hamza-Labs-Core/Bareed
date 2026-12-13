@@ -707,6 +707,9 @@ fn start() -> Result<()> {
     ui.set_status("Opening mailbox...".into());
     let weak = ui.as_weak();
     let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if guard.is_some() {
+        watch_for_setup(&ui, closing.clone());
+    }
     let stop_indexing = closing.clone();
     // Native controls are already available while the background thread resolves
     // the profile path and unlocks storage.
@@ -1381,6 +1384,30 @@ fn start() -> Result<()> {
     }
     ran?;
     Ok(())
+}
+/// Setup asks the installed copy to close so it can replace it. Close as if
+/// the user had, unless an editor is open: then say why and keep asking.
+fn watch_for_setup(ui: &Desktop, closing: Arc<std::sync::atomic::AtomicBool>) {
+    let Ok(request) = install_paths::destination().map(|d| install_paths::quit_request(&d)) else {
+        return;
+    };
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        while !closing.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(500));
+            if !request.exists() {
+                continue;
+            }
+            let _ = weak.upgrade_in_event_loop(|ui| {
+                if ui.get_form().is_empty() || ui.get_busy() {
+                    let _ = slint::quit_event_loop();
+                } else {
+                    ui.set_status("Bareed Setup is waiting to update. Save or cancel the open editor.".into());
+                }
+            });
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    });
 }
 /// Queues background work for a mailbox: it reports only failures, and
 /// only while that mailbox is shown. False when the queue is full or Bareed
