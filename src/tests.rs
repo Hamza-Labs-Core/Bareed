@@ -7973,6 +7973,7 @@ fn folder_imap_move_reconnect_controls_and_partial_copyuid() {
         let a = "test";
         let mut config = json!({"id":a,"provider":"proton","email":"me@proton.me","username":"me","password":"pw",
             "imapHost":"127.0.0.1","imapPort":port,"imapTls":"STARTTLS","certificate":cert.pem,
+            "smtpHost":"127.0.0.1","smtpPort":1025,"smtpTls":"STARTTLS",
             "folders":[{"id":"INBOX","name":"Inbox","role":"inbox"},{"id":"Papierkorb","name":"Trash","role":"trash","verified":true}]});
         s.save_config(a, &config).unwrap();
         s.folder_coverage(a, "INBOX", &json!({"validity":42,"move":true}))
