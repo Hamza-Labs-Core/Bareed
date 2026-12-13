@@ -126,9 +126,57 @@ fn queue(io: &mut Io, mut apply: impl FnMut(&str, &Value) -> Result<String>) -> 
         if job.is_null() {
             break;
         }
+        if let Some(items) = job["batch"].as_array() {
+            let list: Vec<Value> = items
+                .iter()
+                .map(|j| match apply(&val(j, "/remote"), &j["action"]) {
+                    Ok(remote) => json!({"remote": remote}),
+                    Err(e) => json!({"error": e.to_string().chars().take(300).collect::<String>()}),
+                })
+                .collect();
+            io.emit(&json!({"results": list}))?;
+            continue;
+        }
         // Report each failure and keep going, so one bad message cannot
         // reorder or block later changes.
         match apply(&val(&job, "/remote"), &job["action"]) {
+            Ok(remote) => io.emit(&json!({"remote":remote}))?,
+            Err(e) => io.emit(&json!({"error":e.to_string().chars().take(300).collect::<String>()}))?,
+        }
+    }
+    io.emit(&json!({"ok":true}))
+}
+
+fn queue_graph(io: &mut Io, g: &graph::Graph) -> Result<()> {
+    io.emit(&json!({"ready":true}))?;
+    loop {
+        let job = io.receive()?;
+        if job.is_null() {
+            break;
+        }
+        if let Some(items) = job["batch"].as_array() {
+            let pairs: Vec<(String, Value)> = items
+                .iter()
+                .map(|j| (val(j, "/remote"), j["action"].clone()))
+                .collect();
+            match g.apply_batch(&pairs) {
+                Ok(outcomes) => {
+                    let list: Vec<Value> = outcomes
+                        .into_iter()
+                        .map(|r| match r {
+                            Ok(remote) => json!({"remote": remote}),
+                            Err(e) => json!({"error": e.chars().take(300).collect::<String>()}),
+                        })
+                        .collect();
+                    io.emit(&json!({"results": list}))?;
+                }
+                Err(e) => {
+                    io.emit(&json!({"error": e.to_string().chars().take(300).collect::<String>()}))?;
+                }
+            }
+            continue;
+        }
+        match g.apply(&val(&job, "/remote"), &job["action"]) {
             Ok(remote) => io.emit(&json!({"remote":remote}))?,
             Err(e) => io.emit(&json!({"error":e.to_string().chars().take(300).collect::<String>()}))?,
         }
@@ -176,7 +224,7 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"ok":true}))
                 }
                 "attachments" => io.emit(&g.attachments(&val(&data, "/remote"))?),
-                "queue" => queue(io, |remote, action| g.apply(remote, action)),
+                "queue" => queue_graph(io, &g),
                 "folder" => {
                     g.req("POST", "/me/mailFolders", &[], Some(&json!({"displayName":val(&data, "/name")})))?;
                     io.emit(&json!({"folders":g.folders()?}))

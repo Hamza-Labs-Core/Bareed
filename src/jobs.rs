@@ -30,6 +30,11 @@ fn lifecycle(account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
         .or_default()
         .clone()
 }
+/// Returns the per-profile, per-account lifecycle RwLock shared with
+/// `remove-account` so background indexers cannot race account deletion.
+pub fn account_lock(root: &std::path::Path, account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
+    lifecycle(&format!("{}\0{account}", root.display()))
+}
 struct AccountSync(String);
 impl AccountSync {
     /// Claims are per profile: two stores in one process never block each other.
@@ -247,15 +252,106 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
     let mut failed = HashSet::new();
     let mut first_error = None;
     let mut transport = None;
+    let is_outlook = config["provider"] == "outlook";
+    let mut classify_throttled = false;
     loop {
         let batch = s.pending_after(account, after.as_deref())?;
         if batch.is_empty() {
             break;
         }
-        for (key, job) in batch {
-            let id = required(&job, "/message")?;
+        let mut i = 0;
+        while i < batch.len() {
+            let (ref key, ref job) = batch[i];
+            let id = required(job, "/message")?;
             after = Some(key.clone());
             if failed.contains(&id) {
+                i += 1;
+                continue;
+            }
+            // Group consecutive Outlook `classify` actions (distinct messages,
+            // up to Graph's 20-item `$batch` limit) so bulk reclassifications
+            // travel in batched calls instead of thousands of single PATCHes.
+            if is_outlook && val(job, "/action/type") == "classify" {
+                if classify_throttled {
+                    i += 1;
+                    continue;
+                }
+                let mut group: Vec<(Vec<u8>, String, Value, Value)> = vec![];
+                let mut seen_ids = HashSet::new();
+                let mut j = i;
+                while j < batch.len() && group.len() < crate::provider::graph::BATCH_LIMIT {
+                    let (ref gk, ref gjob) = batch[j];
+                    let gid = required(gjob, "/message")?;
+                    if failed.contains(&gid) {
+                        after = Some(gk.clone());
+                        j += 1;
+                        continue;
+                    }
+                    if val(gjob, "/action/type") != "classify" || !seen_ids.insert(gid.clone()) {
+                        break;
+                    }
+                    let m = s.record(account, "Mail", &gid)?;
+                    group.push((gk.clone(), gid, gjob["action"].clone(), m));
+                    after = Some(gk.clone());
+                    j += 1;
+                }
+                i = j;
+                if group.is_empty() {
+                    continue;
+                }
+                if transport.is_none() {
+                    let mut t = Transport::open(s, config, json!({"op":"queue"}))?;
+                    checked(t.read()?)?;
+                    transport = Some(t);
+                }
+                let t = transport.as_mut().unwrap();
+                if group.len() == 1 {
+                    let (k, gid, action, m) = group.into_iter().next().unwrap();
+                    t.write(&json!({"remote":m["remote"],"action":action,"message":m}))?;
+                    let ack = t.read()?;
+                    if let Some(error) = ack["error"].as_str() {
+                        if error.contains("HTTP 429") {
+                            classify_throttled = true;
+                        }
+                        failed.insert(gid);
+                        first_error.get_or_insert_with(|| error.to_owned());
+                    } else {
+                        s.ack(account, &gid, &k, &required(&ack, "/remote")?)?;
+                    }
+                } else {
+                    let payload: Vec<Value> = group
+                        .iter()
+                        .map(|(_, _, action, m)| json!({"remote": m["remote"], "action": action}))
+                        .collect();
+                    t.write(&json!({"batch": payload}))?;
+                    let ack = t.read()?;
+                    if let Some(error) = ack["error"].as_str() {
+                        if error.contains("HTTP 429") {
+                            classify_throttled = true;
+                        }
+                        for (_, gid, _, _) in group {
+                            failed.insert(gid);
+                        }
+                        first_error.get_or_insert_with(|| error.to_owned());
+                    } else if let Some(results) = ack["results"].as_array() {
+                        for ((k, gid, _, _), item) in group.into_iter().zip(results.iter()) {
+                            if let Some(error) = item["error"].as_str() {
+                                if error.contains("HTTP 429") {
+                                    classify_throttled = true;
+                                }
+                                failed.insert(gid);
+                                first_error.get_or_insert_with(|| error.to_owned());
+                            } else {
+                                s.ack(account, &gid, &k, &required(item, "/remote")?)?;
+                            }
+                        }
+                    } else {
+                        for (_, gid, _, _) in group {
+                            failed.insert(gid);
+                        }
+                        first_error.get_or_insert_with(|| "Incomplete batch response from provider.".into());
+                    }
+                }
                 continue;
             }
             if transport.is_none() {
@@ -271,8 +367,9 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
                 failed.insert(id);
                 first_error.get_or_insert_with(|| error.to_owned());
             } else {
-                s.ack(account, &id, &key, &required(&ack, "/remote")?)?;
+                s.ack(account, &id, key, &required(&ack, "/remote")?)?;
             }
+            i += 1;
         }
     }
     if let Some(mut t) = transport {
@@ -291,6 +388,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
         return Ok(json!({}));
     }
     let queue_result = drain(s, account, &config);
+    let overrides_version = s.override_version(account);
     let rules = s.rules(account)?;
     let mut seen = HashSet::new();
     let mut fresh = vec![];
@@ -370,7 +468,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
         } else if event["backfillFinished"] == true {
             s.backfill_finished(account)?;
         } else if let Some(overrides) = event["classificationOverrides"].as_array() {
-            s.sync_sender_overrides(account, overrides)?;
+            s.sync_sender_overrides(account, overrides, Some(overrides_version))?;
         }
     }
     queue_result?;
@@ -685,6 +783,7 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                 .ok_or("Unknown inbox tab.")?;
             let config = s.config(account)?;
             let is_outlook = config["provider"] == "outlook";
+            s.begin_override_change(account);
             let mut remote_id = String::new();
             if is_outlook {
                 let ans = call(

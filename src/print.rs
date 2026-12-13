@@ -183,7 +183,7 @@ where
 fn wrap_document(title: &str, body_html: &str) -> String {
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
-<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline';\">\n\
+<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';\">\n\
 <title>{}</title>\n<style>{PRINT_CSS}</style>\n</head>\n<body>\n<div class=\"page\">\n\
 <div class=\"print-bar\"><span>Bareed Print View</span><span>Use Ctrl+P / ⌘P to print or save as PDF</span></div>\n\
 {body_html}\n</div>\n</body>\n</html>\n",
@@ -222,6 +222,11 @@ where
     } else {
         format_recipients(&msg["ccRecipients"])
     };
+    let bcc = if is_draft {
+        val(msg, "/bcc")
+    } else {
+        format_recipients(&msg["bccRecipients"])
+    };
 
     let mut out = String::new();
     out.push_str(&format!("<h1 class=\"doc-title\">{}</h1>\n", escape_html(display_subject)));
@@ -231,6 +236,7 @@ where
         ("Sent:", sent.as_str()),
         ("To:", to.as_str()),
         ("Cc:", cc.as_str()),
+        ("Bcc:", bcc.as_str()),
         ("Subject:", display_subject),
     ] {
         if !value.trim().is_empty() || label == "Subject:" {
@@ -275,8 +281,14 @@ where
         val(msg, "/body/content")
     };
     out.push_str("<div class=\"body-content\">\n");
-    if !raw_html.trim().is_empty() {
-        let cleaned = mime::safe_html(&raw_html);
+    let cleaned = if !raw_html.trim().is_empty() {
+        mime::safe_html(&raw_html)
+    } else {
+        String::new()
+    };
+    let has_html_text = !cleaned.trim().is_empty()
+        && (!crate::rich::plain(&cleaned).trim().is_empty() || plain.trim().is_empty());
+    if has_html_text {
         out.push_str(&cleaned);
     } else {
         out.push_str(&format!("<pre class=\"body-plain\">{}</pre>", escape_html(&plain)));
@@ -603,9 +615,9 @@ mod win_acl {
 pub fn print_folder(root: &Path) -> Result<PathBuf> {
     let base = root.join("Print");
     std::fs::create_dir_all(root)?;
-    match std::fs::symlink_metadata(&base) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => private_dir(&base)?,
+    match private_dir(&base) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
     let meta = std::fs::symlink_metadata(&base)?;
@@ -614,13 +626,11 @@ pub fn print_folder(root: &Path) -> Result<PathBuf> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.uid() != unsafe { libc::geteuid() } {
-            return Err("The print temp folder belongs to someone else.".into());
-        }
-        if meta.mode() & 0o077 != 0 {
-            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))?;
-        }
+        attachments::verify_and_tighten_unix_dir(
+            &base,
+            "The print temp folder isn't a plain folder.",
+            "The print temp folder belongs to someone else.",
+        )?;
     }
     #[cfg(windows)]
     {
@@ -743,61 +753,30 @@ pub fn sweep_root(root: &Path, age: std::time::Duration) {
     sweep(&base, age);
 }
 
-/// Writes `html` into a fresh private file in `root/Print`, sweeping old print files first.
+/// Writes `html` into a fresh private file in `root/Print`, marks it with the
+/// Mark of the Web / quarantine metadata, and sweeps old print files first.
 pub fn write_document(root: &Path, html: &str) -> Result<PathBuf> {
     let base = print_folder(root)?;
     sweep(&base, PRINT_LIFETIME);
     let name = format!("{PRINT_PREFIX}{}{PRINT_SUFFIX}", uuid::Uuid::new_v4().simple());
     let path = base.join(name);
     private_file(&path, html.as_bytes())?;
+    if let Err(e) = attachments::mark_downloaded(&path) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("Couldn't mark the printable document as untrusted: {e}").into());
+    }
     Ok(path)
 }
 
-/// Hands a generated print file to the OS printer or default viewer.
-/// Never call on the UI thread; never invoked in unit tests.
+/// Hands a generated print file to the default browser using "open" only
+/// (never the Windows "print" verb, which can invoke legacy mshtml.dll
+/// ignoring CSP). Never call on the UI thread; never invoked in unit tests.
 #[cfg(not(test))]
 pub fn launch(path: &Path) -> Result<&'static str> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-        let wide = |s: &std::ffi::OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
-        let target = wide(path.as_os_str());
-        // Try the "print" verb first; modern browsers only register "open" for .html,
-        // so fall back to "open" cleanly when "print" has no association.
-        let printed = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                wide("print".as_ref()).as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if printed as isize > 32 {
-            return Ok("Sent to printer.");
-        }
-        let opened = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                wide("open".as_ref()).as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if opened as isize <= 32 {
-            return Err("Couldn't open the printable document in a browser or printer.".into());
-        }
-        Ok("Opened print preview.")
-    }
-    #[cfg(unix)]
-    {
-        attachments::launch(path)?;
-        Ok("Opened print preview.")
-    }
+    attachments::launch(path).map_err(|_| {
+        "Couldn't open the printable document in a browser."
+    })?;
+    Ok("Opened print preview.")
 }
 
 #[cfg(test)]
@@ -829,6 +808,8 @@ mod tests {
         let html = render_message_in(&Utc, &msg, false);
         assert!(html.contains("Content-Security-Policy"));
         assert!(html.contains("default-src 'none'"));
+        assert!(html.contains("base-uri 'none'"));
+        assert!(html.contains("form-action 'none'"));
         assert!(html.contains("From:"));
         assert!(html.contains("Sent:"));
         assert!(html.contains("To:"));
@@ -985,5 +966,74 @@ mod tests {
         assert!(decoy.exists(), "sweep_root must never traverse a junction");
         // Clean up the junction itself (removes reparse point without deleting target contents).
         let _ = std::fs::remove_dir(&junction);
+    }
+
+    #[test]
+    fn message_print_falls_back_to_plain_text_when_sanitized_html_is_empty_and_prints_draft_bcc() {
+        let stripped = json!({
+            "subject": "Stripped HTML",
+            "receivedDateTime": "2026-12-10T09:00:00Z",
+            "from": {"emailAddress": {"name": "Ann", "address": "ann@example.test"}},
+            "toRecipients": [{"emailAddress": {"address": "me@example.test"}}],
+            "body": {"content": "Plain fallback <text> & details"},
+            "html": "<script>evil()</script><img src=\"https://track.test/p.gif\">"
+        });
+        let html = render_message_in(&Utc, &stripped, false);
+        assert!(html.contains("Plain fallback &lt;text&gt; &amp; details"));
+        assert!(!html.contains("<script>"));
+
+        let empty_divs = json!({
+            "subject": "Empty tags",
+            "receivedDateTime": "2026-12-10T09:00:00Z",
+            "from": {"emailAddress": {"address": "ann@example.test"}},
+            "body": {"content": "Visible plain body"},
+            "html": "<div>   <br>  </div>"
+        });
+        let html2 = render_message_in(&Utc, &empty_divs, false);
+        assert!(html2.contains("Visible plain body"));
+
+        let draft = json!({
+            "subject": "Draft memo",
+            "from": "me@example.test",
+            "to": "alice@example.test",
+            "cc": "bob@example.test",
+            "bcc": "secret <blind@example.test>",
+            "body": "Draft content",
+            "html": ""
+        });
+        let draft_html = render_message_in(&Utc, &draft, true);
+        assert!(draft_html.contains("<th>Bcc:</th><td>secret &lt;blind@example.test&gt;</td>"));
+    }
+
+    #[test]
+    fn concurrent_write_document_handles_print_folder_creation_race_and_marks_motw() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        let paths: Vec<PathBuf> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    let root = dir.path();
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        write_document(root, &format!("<html>doc {i}</html>")).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(paths.len(), 8);
+        for p in &paths {
+            assert!(p.is_file());
+            #[cfg(windows)]
+            {
+                let mut stream = p.as_os_str().to_owned();
+                stream.push(":Zone.Identifier");
+                assert!(
+                    std::fs::read_to_string(stream).unwrap().contains("ZoneId=3"),
+                    "print file must carry Mark of the Web"
+                );
+            }
+        }
     }
 }

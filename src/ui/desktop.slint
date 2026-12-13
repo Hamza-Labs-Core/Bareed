@@ -224,15 +224,17 @@ export component Desktop inherits Window {
             if root.list-view: Rectangle { width:324px;background:Colors.list;border-color:Colors.edge;border-width:1px;border-radius:6px;
                 VerticalLayout {
                     Rectangle { height:42px;background:Colors.toolbar;
-                        HorizontalLayout {padding-left:12px;padding-right:6px;spacing:4px;Label{text:root.heading;font-weight:700;font-size:15px;}
+                        HorizontalLayout {padding-left:10px;padding-right:6px;spacing:4px;
+                            Label{text:root.heading;font-weight:700;font-size:15px;horizontal-stretch:1;}
                             // View: Show as conversations, kept for next time.
-                            if root.mode=="Mail" && root.has-account: Action{text:root.conversations ? "Conversations" : "Messages";
+                            if root.mode=="Mail" && root.has-account: Action{text:root.conversations ? "Threads" : "List";
                                 hint:root.conversations ? "Showing conversations. Show individual messages" : "Showing individual messages. Show as conversations";
                                 trigger=>{root.show-conversations(!root.conversations);}}
-                            if root.is-inbox: Action{text:root.focused-enabled ? "Focused on" : "Focused off";
+                            if root.is-inbox: Action{text:root.focused-enabled ? "Focused" : "All mail";
+                                selected:root.focused-enabled;
                                 hint:root.focused-enabled ? "Focused Inbox is on. Turn off to show all mail together" : "Focused Inbox is off. Turn on Focused and Other tabs";
                                 trigger=>{root.toggle-focused(!root.focused-enabled);}}
-                            Action{text:"↻";hint:"Refresh";trigger=>{root.cmd("Refresh");}} }
+                            Action{text:"↻";width:30px;hint:"Refresh";trigger=>{root.cmd("Refresh");}} }
                     }
                     if root.is-inbox && root.focused-enabled: Rectangle { height:36px; background:Colors.toolbar;
                         HorizontalLayout { padding-left:8px; padding-right:8px; spacing:4px;

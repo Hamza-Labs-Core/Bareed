@@ -264,18 +264,16 @@ impl Workspace {
     fn active_tab(&self) -> Option<String> {
         (self.in_inbox() && self.focused_enabled).then(|| self.inbox_tab.clone())
     }
-    fn selected_tab(&self) -> &'static str {
-        if self.selected.is_object() {
-            crate::focused::classification_of(&self.selected)
-        } else {
-            crate::focused::normalize(&self.inbox_tab).unwrap_or(crate::focused::FOCUSED)
-        }
-    }
     /// View: Focused Inbox on or off.
     pub fn toggle_focused(&mut self, on: bool, ui: &Desktop) -> Result<()> {
         self.focused_enabled = on;
         self.expanded.clear();
         self.page = 0;
+        self.row_id.clear();
+        self.row_child = false;
+        self.selected = Value::Null;
+        self.selected_id.clear();
+        self.clear_thread(ui);
         ui.set_focused_enabled(on);
         if self.section == "Mail" {
             self.refresh(ui)?;
@@ -1053,6 +1051,9 @@ impl Workspace {
                 return Err("Print is available for messages and the calendar.".into());
             }
             "Move to Focused" | "Move to Other" => {
+                if !inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected) {
+                    return Err("Focused Inbox actions apply only to Inbox messages.".into());
+                }
                 let target = self.list_target().ok_or("Select an item first.")?;
                 let tab = if action == "Move to Focused" {
                     crate::focused::FOCUSED
@@ -1062,11 +1063,18 @@ impl Workspace {
                 return Ok(Some(target.job(&self.folder, json!({"type":"classify","value":tab}))));
             }
             "Always move to Focused" | "Always move to Other" => {
-                let address = val(&v, "/from/emailAddress/address");
-                if address.trim().is_empty() {
-                    return Err("This message has no sender address.".into());
+                if !inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected) {
+                    return Err("Focused Inbox actions apply only to Inbox messages.".into());
                 }
-                let name = val(&v, "/from/emailAddress/name");
+                let (address, name) = inbox_row_sender(
+                    &self.entries,
+                    &self.row_id,
+                    self.row_child,
+                    &self.folder,
+                    &self.selected_id,
+                    &self.selected,
+                )
+                .ok_or("This message has no sender address.")?;
                 let tab = if action == "Always move to Focused" {
                     crate::focused::FOCUSED
                 } else {
@@ -1159,8 +1167,9 @@ impl Workspace {
             }
             "More" => {
                 let mut actions = vec!["Toggle read", "Toggle star", "Move"];
-                if self.in_inbox() {
-                    if self.selected_tab() == crate::focused::OTHER {
+                if inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected) {
+                    let row = self.picked_row().and_then(|i| self.entries.get(i));
+                    if inbox_move_direction(self.focused_enabled, &self.inbox_tab, row) == crate::focused::OTHER {
                         actions.push("Move to Focused");
                         actions.push("Always move to Focused");
                     } else {
@@ -2487,6 +2496,58 @@ fn list_target(section: &str, entries: &[Entry], row_id: &str, child: bool, show
         flagged: if current { shown_flag } else { row.flagged },
     })
 }
+/// Focused Inbox actions are allowed only while viewing the Inbox and when the
+/// reading-pane card is not from another folder (e.g. a Sent reply picked via `thread_pick`).
+fn inbox_card_allowed(in_inbox: bool, inbox_folder: &str, selected: &Value) -> bool {
+    if !in_inbox {
+        return false;
+    }
+    if selected.is_object() {
+        let card_folder = val(selected, "/folder");
+        if !card_folder.is_empty() && card_folder != inbox_folder {
+            return false;
+        }
+    }
+    true
+}
+/// The effective tab of the current Inbox row for offering "Move to Other" vs
+/// "Move to Focused": uses the active Inbox tab when Focused Inbox tabs are on,
+/// or the picked Inbox row's own tab when tabs are off (never a reading-pane
+/// card from another tab or folder).
+fn inbox_move_direction(focused_enabled: bool, inbox_tab: &str, row: Option<&Entry>) -> &'static str {
+    if focused_enabled {
+        crate::focused::normalize(inbox_tab).unwrap_or(crate::focused::FOCUSED)
+    } else {
+        row.and_then(|r| crate::focused::normalize(&r.tab))
+            .unwrap_or(crate::focused::FOCUSED)
+    }
+}
+/// The sender `(address, display_name)` of the picked Inbox list row for
+/// "Always move to Focused/Other": reads from the picked row so clicking a Sent
+/// reply or other-tab card in the reading pane can never override the wrong sender.
+fn inbox_row_sender(
+    entries: &[Entry],
+    row_id: &str,
+    row_child: bool,
+    inbox_folder: &str,
+    selected_id: &str,
+    selected: &Value,
+) -> Option<(String, String)> {
+    let row = entries.iter().find(|e| e.id == row_id && e.child == row_child)?;
+    if !row.address.trim().is_empty() {
+        return Some((row.address.clone(), row.sender_name.clone()));
+    }
+    if selected.is_object()
+        && selected_id == row.id
+        && val(selected, "/folder") == inbox_folder
+    {
+        let address = val(selected, "/from/emailAddress/address");
+        if !address.trim().is_empty() {
+            return Some((address, val(selected, "/from/emailAddress/name")));
+        }
+    }
+    None
+}
 /// The request that asks Microsoft whether the message shown is a meeting
 /// invitation, once per message: the message's ID goes in the request and
 /// in `asked`.
@@ -2544,6 +2605,77 @@ mod list_target_tests {
         assert!(asked.contains("6") && !asked.contains("5"));
         assert_eq!(invitation_check(&mut asked, "6"), None, "asked once");
         assert_eq!(invitation_check(&mut asked, ""), None);
+    }
+
+    #[test]
+    fn inbox_focused_actions_follow_picked_inbox_row_and_disallow_non_inbox_cards() {
+        let entries = [
+            Entry {
+                id: "m1".into(),
+                conversation: "c1".into(),
+                count: 2,
+                child: false,
+                unread: true,
+                members: vec!["m1".into(), "m0".into()],
+                address: "alice@example.test".into(),
+                sender_name: "Alice".into(),
+                tab: "focused".into(),
+                ..Default::default()
+            },
+            Entry {
+                id: "m2".into(),
+                conversation: "c2".into(),
+                count: 1,
+                child: false,
+                unread: false,
+                members: vec!["m2".into()],
+                address: "deals@shop.test".into(),
+                sender_name: "Deals".into(),
+                tab: "other".into(),
+                ..Default::default()
+            },
+        ];
+        // After thread_pick of a Sent reply in the same conversation, Focused Inbox
+        // actions are disallowed so the user's own address can never be overridden.
+        let sent_card = json!({
+            "id": "sent-reply",
+            "folder": "Sent",
+            "inferenceClassification": "other",
+            "from": {"emailAddress": {"name": "Me", "address": "me@example.test"}}
+        });
+        assert!(!inbox_card_allowed(true, "Inbox", &sent_card));
+        assert!(!inbox_card_allowed(false, "Sent", &Value::Null));
+
+        // After thread_pick of an other-tab Inbox card in the same conversation:
+        // allowed because it is an Inbox card, direction follows the active Inbox tab
+        // ("focused"), and "Always move" uses the picked Inbox row's sender (Alice),
+        // NOT the other-tab card's sender (bot@example.test).
+        let other_tab_inbox_card = json!({
+            "id": "m-other",
+            "folder": "Inbox",
+            "inferenceClassification": "other",
+            "from": {"emailAddress": {"name": "Bot", "address": "bot@example.test"}}
+        });
+        assert!(inbox_card_allowed(true, "Inbox", &other_tab_inbox_card));
+        assert_eq!(
+            inbox_move_direction(true, "focused", entries.first()),
+            "focused",
+            "direction follows the active Inbox tab, not the other-tab reading-pane card"
+        );
+        assert_eq!(
+            inbox_move_direction(false, "focused", entries.get(1)),
+            "other",
+            "when Focused tabs are off, direction follows the picked Inbox row's tab"
+        );
+        assert_eq!(
+            inbox_row_sender(&entries, "m1", false, "Inbox", "m-other", &other_tab_inbox_card),
+            Some(("alice@example.test".into(), "Alice".into())),
+            "Always move must use the picked Inbox row's sender, not the reading-pane card's"
+        );
+        assert_eq!(
+            inbox_row_sender(&entries, "m1", false, "Inbox", "sent-reply", &sent_card),
+            Some(("alice@example.test".into(), "Alice".into()))
+        );
     }
 }
 #[cfg(test)]

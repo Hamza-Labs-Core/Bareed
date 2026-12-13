@@ -27,6 +27,41 @@ pub const NO_DEFAULT_CALENDAR: &str =
     "Microsoft didn't say which calendar is your default, so the event wasn't created. Try again in a moment.";
 const EVENT_FIELDS: &str = "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees,\
 responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn";
+/// Maximum sub-requests in one Microsoft Graph JSON `$batch` call.
+pub const BATCH_LIMIT: usize = 20;
+/// Maximum retries on HTTP 429 / 503 throttling responses.
+const MAX_THROTTLE_RETRIES: usize = 4;
+/// Upper bound on a single `Retry-After` sleep so one header never stalls a worker indefinitely.
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+/// Parses a `Retry-After` header value (delta seconds or RFC 2822 HTTP-date).
+pub(crate) fn parse_retry_after(raw: Option<&str>, attempt: usize) -> std::time::Duration {
+    if let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(secs) = text.parse::<u64>() {
+            return std::time::Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS));
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(text) {
+            let delta = (dt.to_utc() - chrono::Utc::now()).num_seconds().max(0) as u64;
+            return std::time::Duration::from_secs(delta.min(MAX_RETRY_AFTER_SECS));
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = attempt;
+        std::time::Duration::from_millis(5)
+    }
+    #[cfg(not(test))]
+    {
+        std::time::Duration::from_secs((1u64 << attempt.min(4)).min(MAX_RETRY_AFTER_SECS))
+    }
+}
+/// Finds a header value case-insensitively inside a Graph `$batch` sub-response `headers` object.
+fn batch_header(resp: &Value, name: &str) -> Option<String> {
+    resp["headers"].as_object()?.iter().find_map(|(k, v)| {
+        k.eq_ignore_ascii_case(name)
+            .then(|| v.as_str().map(str::to_owned))
+            .flatten()
+    })
+}
 /// Like Python's quote(id, safe=""): everything but unreserved characters.
 const ID: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 pub fn quote(id: &str) -> String {
@@ -184,7 +219,26 @@ impl Graph {
         Ok((Some(value), read))
     }
     pub fn req(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value> {
-        let value = Self::read(self.call(method, path, query, body)??)?;
+        let mut attempt = 0;
+        let value = loop {
+            let r = self.call(method, path, query, body)??;
+            let status = r.status().as_u16();
+            let retry_after = r
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            if (status == 429 || (status == 503 && retry_after.is_some())) && attempt < MAX_THROTTLE_RETRIES {
+                let wait = parse_retry_after(retry_after.as_deref(), attempt);
+                drop(r);
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+                attempt += 1;
+                continue;
+            }
+            break Self::read(r)?;
+        };
         // Every GET Bareed makes returns a JSON object. Without one, a change
         // built on it (such as adding a category) would erase what was there.
         if method == "GET" && !value.is_object() {
@@ -292,6 +346,87 @@ impl Graph {
         };
         self.req("PATCH", &path, &[], Some(&patch))?;
         Ok(remote.to_owned())
+    }
+    /// Replays up to `BATCH_LIMIT` (20) queued `classify` PATCHes in one
+    /// Microsoft Graph JSON `$batch` call, honoring `Retry-After` on both outer
+    /// and per-subrequest HTTP 429/503 responses.
+    pub fn apply_batch(&self, items: &[(String, Value)]) -> Result<Vec<std::result::Result<String, String>>> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut results: Vec<Option<std::result::Result<String, String>>> = vec![None; items.len()];
+        for (chunk_start, chunk) in items.chunks(BATCH_LIMIT).enumerate() {
+            let offset = chunk_start * BATCH_LIMIT;
+            let mut pending: Vec<(usize, String, &'static str)> = vec![];
+            for (local_i, (remote, action)) in chunk.iter().enumerate() {
+                let idx = offset + local_i;
+                if val(action, "/type") != "classify" {
+                    results[idx] = Some(self.apply(remote, action).map_err(|e| e.to_string()));
+                    continue;
+                }
+                let Some(tab) = crate::focused::normalize(&val(action, "/value")) else {
+                    results[idx] = Some(Err("Unknown inbox tab.".into()));
+                    continue;
+                };
+                pending.push((idx, remote.clone(), tab));
+            }
+            let mut attempt = 0;
+            while !pending.is_empty() {
+                let requests: Vec<Value> = pending
+                    .iter()
+                    .enumerate()
+                    .map(|(req_id, (_, remote, tab))| {
+                        json!({
+                            "id": req_id.to_string(),
+                            "method": "PATCH",
+                            "url": format!("/me/messages/{}", quote(remote)),
+                            "headers": {"Content-Type": "application/json"},
+                            "body": {"inferenceClassification": tab}
+                        })
+                    })
+                    .collect();
+                let answer = self.req("POST", "/$batch", &[], Some(&json!({"requests": requests})))?;
+                let responses = answer["responses"]
+                    .as_array()
+                    .ok_or("Microsoft returned an incomplete batch response.")?;
+                let mut by_id: std::collections::HashMap<usize, &Value> = Default::default();
+                for resp in responses {
+                    if let Some(id) = resp["id"].as_str().and_then(|s| s.parse::<usize>().ok()) {
+                        by_id.insert(id, resp);
+                    }
+                }
+                let mut throttled: Vec<(usize, String, &'static str)> = vec![];
+                let mut wait = std::time::Duration::ZERO;
+                for (req_id, (idx, remote, tab)) in pending.into_iter().enumerate() {
+                    let Some(resp) = by_id.get(&req_id).copied() else {
+                        results[idx] = Some(Err("Microsoft omitted a batch item response.".into()));
+                        continue;
+                    };
+                    let status = resp["status"].as_u64().unwrap_or(0) as u16;
+                    if (200..300).contains(&status) {
+                        results[idx] = Some(Ok(remote));
+                    } else if (status == 429 || status == 503) && attempt < MAX_THROTTLE_RETRIES {
+                        let header = batch_header(resp, "retry-after");
+                        wait = wait.max(parse_retry_after(header.as_deref(), attempt));
+                        throttled.push((idx, remote, tab));
+                    } else {
+                        let code = val(&resp["body"], "/error/code");
+                        results[idx] = Some(Err(Status(status, code).to_string()));
+                    }
+                }
+                if !throttled.is_empty() {
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                    attempt += 1;
+                }
+                pending = throttled;
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err("Missing batch result.".into())))
+            .collect())
     }
     /// Downloads the files of one message. Graph lists a message's
     /// attachments with their sizes first; each file within the size limits

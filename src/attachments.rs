@@ -377,14 +377,113 @@ pub fn mark_downloaded(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Resolves `path` to an absolute, canonicalized path (without Windows `\\?\`
+/// verbatim prefixes for ordinary drive/UNC paths so ShellExecuteW and browsers
+/// accept it). For paths whose leaf does not exist yet, canonicalizes the
+/// longest existing ancestor and appends the normalized remainder.
+pub fn canonical_path(path: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    let resolved = if abs.exists() {
+        std::fs::canonicalize(&abs)?
+    } else {
+        let mut tail = Vec::new();
+        let mut cur = abs.as_path();
+        while !cur.exists() {
+            if let Some(name) = cur.file_name() {
+                tail.push(name.to_owned());
+            }
+            match cur.parent() {
+                Some(p) if p != cur => cur = p,
+                _ => break,
+            }
+        }
+        let mut base = if cur.exists() {
+            std::fs::canonicalize(cur)?
+        } else {
+            cur.to_path_buf()
+        };
+        for comp in tail.into_iter().rev() {
+            base.push(comp);
+        }
+        base
+    };
+    let clean = strip_windows_verbatim(resolved);
+    if !clean.is_absolute() {
+        return Err("Expected an absolute file path.".into());
+    }
+    Ok(clean)
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            let unc = format!(r"\\{rest}");
+            if unc.len() < 260 {
+                return PathBuf::from(unc);
+            }
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+                && rest.len() < 260
+            {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// On Unix, opens `dir` with `O_NOFOLLOW | O_DIRECTORY`, verifies ownership via
+/// `fstat`, and tightens permissions with `fchmod` on the opened descriptor so
+/// a symlink swap between check and chmod can never affect another target.
+#[cfg(unix)]
+pub fn verify_and_tighten_unix_dir(dir: &Path, not_plain: &str, wrong_owner: &str) -> Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+            return Err(not_plain.into());
+        }
+        return Err(err.into());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(not_plain.into());
+    }
+    if st.st_uid != unsafe { libc::geteuid() } {
+        return Err(wrong_owner.into());
+    }
+    if (st.st_mode & 0o077) != 0 && unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
 /// The folder for opened copies under `root`: created private to this
 /// user (0700 on Unix), refused if it is a link or belongs to anyone else.
 pub fn opened_folder(root: &Path) -> Result<PathBuf> {
     let base = root.join("Opened attachments");
     std::fs::create_dir_all(root)?;
-    match std::fs::symlink_metadata(&base) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => private_dir(&base)?,
+    match private_dir(&base) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
     }
     let meta = std::fs::symlink_metadata(&base)?;
@@ -393,13 +492,11 @@ pub fn opened_folder(root: &Path) -> Result<PathBuf> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.uid() != unsafe { libc::geteuid() } {
-            return Err("The folder for opened attachments belongs to someone else. Use Save instead.".into());
-        }
-        if meta.mode() & 0o077 != 0 {
-            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))?;
-        }
+        verify_and_tighten_unix_dir(
+            &base,
+            "The folder for opened attachments isn't a plain folder. Use Save instead.",
+            "The folder for opened attachments belongs to someone else. Use Save instead.",
+        )?;
     }
     Ok(base)
 }
@@ -511,17 +608,42 @@ pub fn open(file: &Value, root: &Path) -> Result<PathBuf> {
 }
 
 /// Opens a file with the system's default app for its type.
+/// Always resolves `path` to an absolute path so leading `-` or URL-like
+/// relative names cannot be misread as flags or schemes by the OS opener.
 pub fn launch(path: &Path) -> Result<()> {
+    let abs = canonical_path(path)?;
     #[cfg(windows)]
     {
-        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
         use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        // ShellExecuteW can invoke COM shell extensions; initialize COM on this worker thread.
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+            }
+        }
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        // S_OK (0) or S_FALSE (1) must be paired with CoUninitialize; RPC_E_CHANGED_MODE must not.
+        let _com = ComGuard(hr == 0 || hr == 1);
         let wide = |s: &std::ffi::OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
         let result = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
                 wide("open".as_ref()).as_ptr(),
-                wide(path.as_os_str()).as_ptr(),
+                wide(abs.as_os_str()).as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
                 SW_SHOWNORMAL,
@@ -535,9 +657,18 @@ pub fn launch(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::process::{Command, Stdio};
-        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-        let mut child = Command::new(opener)
-            .arg(path)
+        let mut cmd = if cfg!(target_os = "macos") {
+            let mut c = Command::new("open");
+            c.arg("--");
+            c
+        } else {
+            // xdg-open does not accept `--` on all distros, so the guaranteed
+            // leading `/` of the canonicalized absolute path prevents option
+            // injection and URL-scheme confusion.
+            Command::new("xdg-open")
+        };
+        let mut child = cmd
+            .arg(&abs)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -972,6 +1103,19 @@ mod tests {
             let mut stream = path.as_os_str().to_owned();
             stream.push(":Zone.Identifier");
             assert!(std::fs::read_to_string(stream).unwrap().contains("ZoneId=3"));
+        }
+    }
+
+    #[test]
+    fn canonical_path_resolves_relative_dash_and_scheme_like_paths() {
+        for raw in ["-dash-dir", "http:scheme-like", "nested/new-profile"] {
+            let abs = canonical_path(Path::new(raw)).unwrap();
+            assert!(abs.is_absolute(), "{raw} -> {}", abs.display());
+            let s = abs.to_string_lossy();
+            assert!(!s.starts_with('-'), "must not start with dash: {s}");
+            assert!(!s.to_ascii_lowercase().starts_with("http:"), "must not look like URL scheme: {s}");
+            #[cfg(windows)]
+            assert!(!s.starts_with(r"\\?\"), "ordinary Windows drive path should strip verbatim prefix: {s}");
         }
     }
 }

@@ -146,10 +146,11 @@ struct WorkQueues {
     provider: mpsc::SyncSender<Work>,
 }
 impl WorkQueues {
-    fn submit(&self, work: Work, network_account: bool) -> bool {
+    fn submit(&self, work: Work, provider: &str) -> bool {
         let network = match work.request["op"].as_str() {
             Some("account" | "autoconfig" | "sync" | "refresh-organizer" | "check-invitation" | "auto-replies-read" | "auto-replies") => true,
-            Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp" | "classification-override") => network_account,
+            Some("classification-override") => provider == "outlook",
+            Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => provider != "local",
             _ => false,
         };
         (if network { &self.provider } else { &self.local })
@@ -173,7 +174,8 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 _files: if writes { w.held_files() } else { vec![] },
                 request,
             };
-            if !sender.submit(work, w.current().provider != "local") {
+            let provider = w.current().provider.clone();
+            if !sender.submit(work, &provider) {
                 ui.set_status("Background workers are busy. Try again shortly.".into());
             } else {
                 if writes {
@@ -525,6 +527,7 @@ fn start() -> Result<()> {
             return Err("Usage: bareed-desktop [--data-dir DIRECTORY]".into());
         }
     }
+    root = attachments::canonical_path(&root)?;
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
@@ -740,6 +743,9 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
+                if !ui.get_form().is_empty() {
+                    return;
+                }
                 ui.set_conversations(on);
                 with_state(|w| {
                     if let Err(e) = w.show_conversations(on, &ui) {
@@ -755,6 +761,9 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
+                if !ui.get_form().is_empty() {
+                    return;
+                }
                 ui.set_focused_enabled(on);
                 with_state(|w| {
                     if let Err(e) = w.toggle_focused(on, &ui) {
@@ -1042,7 +1051,7 @@ fn start() -> Result<()> {
                                     request: request.clone(),
                                     _files: vec![],
                                 },
-                                true,
+                                "outlook",
                             ) {
                                 break;
                             }
@@ -1107,7 +1116,7 @@ fn start() -> Result<()> {
 pub(crate) fn background(account: &str, request: Value) -> bool {
     QUEUES.with(|q| {
         q.borrow().as_ref().is_some_and(|q| {
-            q.submit(Work { account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, _files: vec![] }, true)
+            q.submit(Work { account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, _files: vec![] }, "outlook")
         })
     })
 }

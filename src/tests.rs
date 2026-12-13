@@ -3750,3 +3750,547 @@ fn print_files_are_swept_at_startup_without_later_print_and_purged_on_account_re
     assert!(!fresh.exists(), "removing an account must purge generated print files");
     assert!(bystander.exists(), "unrelated file untouched by account removal");
 }
+
+#[test]
+fn multi_message_transactions_do_not_deadlock_with_single_message_writers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = s.connect_account(json!({
+        "email":"me@outlook.com","provider":"outlook","homeId":"h-deadlock","folders":[]
+    })).unwrap();
+    // 20 messages from sender A (in one conversation for 0..10 and separate for 10..20).
+    for i in 0..20u32 {
+        let mut m = mail(&format!("Bulk {i}"));
+        m["from"] = json!({"emailAddress":{"name":"Vendor","address":"vendor@example.test"}});
+        m["conversationId"] = json!(if i < 10 { "conv-shared" } else { "conv-rest" });
+        m["inferenceClassification"] = json!(if i % 2 == 0 { "focused" } else { "other" });
+        s.ingest(&acct, &format!("msg-{i:02}"), m, &[]).unwrap();
+    }
+    let row = s.conversations(&acct, "Inbox", 0, "", &|| false).unwrap()
+        .into_iter()
+        .find(|r| r.count == 10)
+        .unwrap();
+    let gate = Barrier::new(4);
+    std::thread::scope(|scope| {
+        // Thread 1: multi-message reclassify batches flipping vendor@example.test between focused & other.
+        scope.spawn(|| {
+            gate.wait();
+            for round in 0..15u32 {
+                let target = if round % 2 == 0 { "other" } else { "focused" };
+                s.reclassify_sender_in_inbox_in(&acct, "Inbox", "vendor@example.test", target, true, 7).unwrap();
+            }
+        });
+        // Thread 2: multi-message conversation_action toggling read/classify.
+        scope.spawn(|| {
+            gate.wait();
+            for round in 0..20u32 {
+                let op = if round % 2 == 0 { "mark read" } else { "mark unread" };
+                s.conversation_action(&acct, "Inbox", &row.conversation, &row.members, &json!({"type":op})).unwrap();
+            }
+        });
+        // Thread 3 & 4: single-message writers locking records in reverse order while updating tabstat/sequence.
+        for worker in 0..2u32 {
+            let s = &s;
+            let acct = &acct;
+            let gate = &gate;
+            scope.spawn(move || {
+                gate.wait();
+                for round in 0..40u32 {
+                    let id = format!("msg-{:02}", 19 - ((round + worker * 5) % 20));
+                    let tab = if (round + worker) % 2 == 0 { "focused" } else { "other" };
+                    s.mail_action(acct, &id, json!({"type":"classify","value":tab})).unwrap();
+                    let read = if round % 3 == 0 { "mark read" } else { "mark unread" };
+                    s.mail_action(acct, &id, json!({"type":read})).unwrap();
+                }
+            });
+        }
+    });
+    let (mut want_f, mut want_o) = (0u64, 0u64);
+    for i in 0..20u32 {
+        let r = s.record(&acct, "Mail", &format!("msg-{i:02}")).unwrap();
+        if r["isRead"] != true {
+            if r["inferenceClassification"] == "other" { want_o += 1; } else { want_f += 1; }
+        }
+    }
+    assert_eq!(s.inbox_unread_counts(&acct, "Inbox").unwrap(), (want_f, want_o));
+}
+
+#[test]
+fn conversations_tab_paging_skips_without_decrypting_skipped_member_briefs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z").unwrap();
+    let mut batch = Vec::new();
+    // 60 Focused conversations and 60 Other conversations.
+    for i in 0..60u32 {
+        let ts = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+        let mut f = mail(&format!("F-{i:02}"));
+        f["conversationId"] = json!(format!("conv-f-{i:02}"));
+        f["inferenceClassification"] = json!("focused");
+        f["receivedDateTime"] = json!(ts);
+        batch.push((format!("f-{i:02}"), f));
+
+        let mut o = mail(&format!("O-{i:02}"));
+        o["conversationId"] = json!(format!("conv-o-{i:02}"));
+        o["inferenceClassification"] = json!("other");
+        o["receivedDateTime"] = json!(ts);
+        batch.push((format!("o-{i:02}"), o));
+    }
+    s.ingest_many("acct", batch).unwrap();
+    assert!(s.focused_index_ready().unwrap());
+    // Corrupt the briefs of the newest 50 Focused conversations (page 0: f-10..f-59).
+    for i in 10..60u32 {
+        s.corrupt_brief("acct", &format!("f-{i:02}")).unwrap();
+    }
+    // Page 1 must skip page 0 directly using tabthread without decrypting those corrupted briefs.
+    let page1 = s.conversations_tab("acct", "Inbox", 1, "", Some("focused"), &|| false).unwrap();
+    assert_eq!(page1.len(), 10);
+    assert_eq!(page1[0].id, "f-09");
+    assert_eq!(page1[9].id, "f-00");
+}
+
+#[test]
+fn sync_sender_overrides_version_guard_and_unchanged_revision_stability() {
+    use std::sync::mpsc;
+    let overrides_state = Arc::new(Mutex::new(vec![json!({
+        "id": "ov-1",
+        "classifyAs": "other",
+        "senderEmailAddress": {"name": "Promo", "address": "promo@shop.test"}
+    })]));
+    let (arrived_tx, arrived) = mpsc::channel::<()>();
+    let (release_tx, release) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some((arrived_tx, release))));
+    let ov_ref = overrides_state.clone();
+    let (url, _log) = graph_fixture(move |method, path, _query, body, base| match (method, path) {
+        ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id"})),
+        ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => {
+            graph_error(404, "ErrorFolderNotFound")
+        }
+        ("GET", "/v1.0/me/mailFolders") => (200, json!({"value":[{"id":"inbox-id","displayName":"Inbox","childFolderCount":0}]})),
+        ("GET", "/v1.0/me/mailFolders/inbox-id/messages/delta") => {
+            (200, json!({"value":[],"@odata.deltaLink":format!("{base}/v1.0/cursor/inbox")}))
+        }
+        ("GET", p) if p.starts_with("/v1.0/cursor/") => {
+            (200, json!({"value":[],"@odata.deltaLink":format!("{base}{p}")}))
+        }
+        ("GET", "/v1.0/me/inferenceClassification/overrides") => {
+            let snapshot = ov_ref.lock().unwrap().clone();
+            let taken = gate.lock().unwrap().take();
+            if let Some((arrived, release)) = taken {
+                arrived.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            (200, json!({"value": snapshot}))
+        }
+        ("POST", "/v1.0/me/inferenceClassification/overrides") => {
+            let mut created = body.clone();
+            created["id"] = json!("ov-new");
+            ov_ref.lock().unwrap().push(created.clone());
+            (201, created)
+        }
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let id = outlook_account(&s, &url);
+
+    // Start sync; it captures the initial overrides list (without deals@shop.test) and pauses.
+    let (s_bg, id_bg) = (s.clone(), id.clone());
+    let bg = std::thread::spawn(move || jobs::execute(&s_bg, &id_bg, json!({"op":"sync"})).unwrap());
+    arrived.recv().unwrap();
+
+    // While sync is in flight, the user sets a new override.
+    jobs::execute(&s, &id, json!({
+        "op": "classification-override",
+        "body": {"address":"deals@shop.test","name":"Deals","classifyAs":"focused","folder":"inbox-id"}
+    })).unwrap();
+    assert_eq!(s.sender_override(&id, "deals@shop.test").unwrap().as_deref(), Some("focused"));
+
+    // Release the stale sync: version guard must prevent it from wiping deals@shop.test!
+    release_tx.send(()).unwrap();
+    bg.join().unwrap();
+    assert_eq!(
+        s.sender_override(&id, "deals@shop.test").unwrap().as_deref(),
+        Some("focused"),
+        "stale sync must not wipe a just-set sender override"
+    );
+
+    // A fresh sync picks up both overrides; a second unchanged sync must NOT bump store.revision.
+    jobs::execute(&s, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!(s.sender_override(&id, "promo@shop.test").unwrap().as_deref(), Some("other"));
+    assert_eq!(s.sender_override(&id, "deals@shop.test").unwrap().as_deref(), Some("focused"));
+    let rev_before = s.revision.load(std::sync::atomic::Ordering::Acquire);
+    let snap = overrides_state.lock().unwrap().clone();
+    let changed = s.sync_sender_overrides(&id, &snap, Some(s.override_version(&id))).unwrap();
+    assert!(!changed, "identical override list must be a no-op");
+    assert_eq!(
+        s.revision.load(std::sync::atomic::Ordering::Acquire),
+        rev_before,
+        "unchanged sync_sender_overrides must not bump revision"
+    );
+    jobs::execute(&s, &id, json!({"op":"sync"})).unwrap();
+    let rev_after = s.revision.load(std::sync::atomic::Ordering::Acquire);
+    assert_eq!(rev_after, rev_before, "unchanged sync must not bump revision or force UI refresh");
+}
+
+#[test]
+fn graph_classify_queue_uses_json_batching_up_to_20_and_honors_429_retry_after() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let batch_calls = Arc::new(AtomicUsize::new(0));
+    let outer_429_done = Arc::new(AtomicUsize::new(0));
+    let inner_429_done = Arc::new(AtomicUsize::new(0));
+    let batch_sizes = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let patched_remotes = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+
+    let (bc, o429, i429, bs, pr) = (
+        batch_calls.clone(),
+        outer_429_done.clone(),
+        inner_429_done.clone(),
+        batch_sizes.clone(),
+        patched_remotes.clone(),
+    );
+    let (base_holder, log) = {
+        let holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let base_ref = holder.clone();
+        let (url, log) = crate::provider::fixtures::http_with_headers(move |req| {
+            let base = base_ref.lock().unwrap().clone();
+            let path = req.path.split('?').next().unwrap_or("");
+            let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+            let json_resp = |status: u16, headers: Vec<(String, String)>, v: Value| (status, headers, v.to_string());
+            match (req.method.as_str(), path) {
+                ("GET", "/v1.0/me/mailFolders/inbox") => json_resp(200, vec![], json!({"id":"inbox-id"})),
+                ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => {
+                    json_resp(404, vec![], json!({"error":{"code":"ErrorFolderNotFound"}}))
+                }
+                ("GET", "/v1.0/me/mailFolders") => json_resp(200, vec![], json!({"value":[{"id":"inbox-id","displayName":"Inbox","childFolderCount":0}]})),
+                ("GET", "/v1.0/me/mailFolders/inbox-id/messages/delta") => {
+                    json_resp(200, vec![], json!({"value":[],"@odata.deltaLink":format!("{base}/v1.0/cursor/inbox")}))
+                }
+                ("GET", p) if p.starts_with("/v1.0/cursor/") => {
+                    json_resp(200, vec![], json!({"value":[],"@odata.deltaLink":format!("{base}{p}")}))
+                }
+                ("GET", "/v1.0/me/inferenceClassification/overrides") => json_resp(200, vec![], json!({"value":[]})),
+                ("POST", "/v1.0/me/inferenceClassification/overrides") => {
+                    let mut created = body.clone();
+                    created["id"] = json!("ov-bulk");
+                    json_resp(201, vec![], created)
+                }
+                ("POST", "/v1.0/$batch") => {
+                    let reqs = body["requests"].as_array().cloned().unwrap_or_default();
+                    assert!(reqs.len() <= 20, "Graph $batch must never exceed 20 sub-requests");
+                    bc.fetch_add(1, Ordering::SeqCst);
+                    // First $batch attempt: simulate outer HTTP 429 with Retry-After: 0.
+                    if o429.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return json_resp(
+                            429,
+                            vec![("Retry-After".into(), "0".into())],
+                            json!({"error":{"code":"TooManyRequests"}}),
+                        );
+                    }
+                    bs.lock().unwrap().push(reqs.len());
+                    let mut responses = vec![];
+                    for r in &reqs {
+                        let req_id = val(r, "/id");
+                        let url_part = val(r, "/url");
+                        let remote = url_part.strip_prefix("/me/messages/").unwrap_or("").to_owned();
+                        // On first accepted 20-item batch, throttle sub-request id "3" with 429 Retry-After: 0.
+                        if req_id == "3" && i429.fetch_add(1, Ordering::SeqCst) == 0 {
+                            responses.push(json!({
+                                "id": req_id,
+                                "status": 429,
+                                "headers": {"Retry-After": "0"},
+                                "body": {"error": {"code": "TooManyRequests"}}
+                            }));
+                        } else {
+                            assert_eq!(r["body"]["inferenceClassification"], "other");
+                            pr.lock().unwrap().insert(remote);
+                            responses.push(json!({"id": req_id, "status": 200, "body": {}}));
+                        }
+                    }
+                    json_resp(200, vec![], json!({"responses": responses}))
+                }
+                _ => json_resp(404, vec![], json!({"error":{"code":"ErrorItemNotFound"}})),
+            }
+        });
+        *holder.lock().unwrap() = url.clone();
+        (url, log)
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = outlook_account(&s, &base_holder);
+    for i in 0..25u32 {
+        let remote = format!("rem-{i:02}");
+        s.merge_remote(&id, &remote, &json!({
+            "folder": "inbox-id",
+            "subject": format!("Newsletter {i}"),
+            "isRead": false,
+            "inferenceClassification": "focused",
+            "from": {"emailAddress": {"name": "Bulk", "address": "bulk@vendor.test"}},
+            "body": {"content": "Deals"},
+            "receivedDateTime": format!("2026-12-10T10:{i:02}:00Z")
+        }), &[]).unwrap();
+    }
+    let res = jobs::execute(&s, &id, json!({
+        "op": "classification-override",
+        "body": {"address":"bulk@vendor.test","name":"Bulk","classifyAs":"other","folder":"inbox-id"}
+    })).unwrap();
+    assert_eq!(res["moved"], 25);
+    assert_eq!(s.pending(&id).unwrap().len(), 25);
+
+    log.lock().unwrap().clear();
+    jobs::execute(&s, &id, json!({"op":"sync"})).unwrap();
+    assert!(s.pending(&id).unwrap().is_empty(), "all 25 queued classify PATCHes drained cleanly");
+    assert_eq!(patched_remotes.lock().unwrap().len(), 25, "every message patched on Graph");
+    // Sizes of accepted $batch calls: 20, 1 (retry of throttled sub-request), 5.
+    assert_eq!(*batch_sizes.lock().unwrap(), vec![20, 1, 5]);
+    assert!(
+        !log.lock().unwrap().iter().any(|r| r.method == "PATCH" && r.path.starts_with("/v1.0/me/messages/")),
+        "bulk classify must use POST /$batch, not individual PATCHes"
+    );
+}
+
+#[test]
+fn imap_first_sync_reads_sent_before_inbox_so_correspondents_land_in_focused() {
+    let cert = crate::provider::fixtures::cert();
+    let sent_msg = b"From: Me <me@example.test>\r\nTo: Partner <partner@example.test>\r\nSubject: Re: Contract\r\n\r\nThanks!";
+    let inbox_partner = b"From: Partner <partner@example.test>\r\nTo: Me <me@example.test>\r\nList-Unsubscribe: <mailto:unsub@example.test>\r\nSubject: Update\r\n\r\nDetails";
+    let inbox_promo = b"From: Promo <promo@shop.test>\r\nTo: Me <me@example.test>\r\nList-Unsubscribe: <mailto:unsub@shop.test>\r\nSubject: Sale\r\n\r\n50% off";
+
+    let port = crate::provider::fixtures::serve(cert.server.clone(), false, move |mut c| {
+        c.say("* OK imap");
+        let mut selected = String::new();
+        while let Some(data) = c.line() {
+            let parts: Vec<&str> = data.trim().splitn(3, ' ').collect();
+            let (tag, cmd, rest) = (
+                parts[0],
+                parts.get(1).copied().unwrap_or("").to_uppercase(),
+                parts.get(2).copied().unwrap_or(""),
+            );
+            let sub = rest.split(' ').next().unwrap_or("").to_uppercase();
+            match (cmd.as_str(), sub.as_str()) {
+                ("CAPABILITY", _) => c.say("* CAPABILITY IMAP4rev1 STARTTLS"),
+                ("STARTTLS", _) => {
+                    c.say(&format!("{tag} OK begin TLS"));
+                    c.secure();
+                    continue;
+                }
+                ("LIST", _) => {
+                    // Server lists INBOX before Sent, as most IMAP servers do.
+                    c.say(r#"* LIST (\HasNoChildren) "/" "INBOX""#);
+                    c.say(r#"* LIST (\HasNoChildren \Sent) "/" "Sent""#);
+                }
+                ("SELECT" | "EXAMINE", _) => {
+                    selected = rest.trim_matches('"').to_owned();
+                    let (n, v) = if selected == "INBOX" { (2, 10) } else { (1, 20) };
+                    c.say(&format!("* {n} EXISTS"));
+                    c.say(&format!("* OK [UIDVALIDITY {v}] valid"));
+                    c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged)] ok");
+                }
+                ("UID", "SEARCH") => {
+                    c.say(if selected == "INBOX" { "* SEARCH 1 2" } else { "* SEARCH 1" });
+                }
+                ("UID", "FETCH") => {
+                    let want_body = rest.to_uppercase().contains("BODY.PEEK[]");
+                    if selected == "Sent" {
+                        if want_body {
+                            c.say(&format!("* 1 FETCH (UID 1 FLAGS (\\Seen) INTERNALDATE \"09-Dec-2026 08:00:00 +0000\" BODY[] {{{}}}", sent_msg.len()));
+                            c.send(sent_msg);
+                            c.say(")");
+                        } else {
+                            c.say("* 1 FETCH (UID 1 FLAGS (\\Seen))");
+                        }
+                    } else if selected == "INBOX" {
+                        if want_body {
+                            c.say(&format!("* 1 FETCH (UID 1 FLAGS () INTERNALDATE \"10-Dec-2026 08:00:00 +0000\" BODY[] {{{}}}", inbox_partner.len()));
+                            c.send(inbox_partner);
+                            c.say(")");
+                            c.say(&format!("* 2 FETCH (UID 2 FLAGS () INTERNALDATE \"10-Dec-2026 09:00:00 +0000\" BODY[] {{{}}}", inbox_promo.len()));
+                            c.send(inbox_promo);
+                            c.say(")");
+                        } else {
+                            c.say("* 1 FETCH (UID 1 FLAGS ())");
+                            c.say("* 2 FETCH (UID 2 FLAGS ())");
+                        }
+                    }
+                }
+                ("LOGOUT", _) => {
+                    c.say("* BYE");
+                    c.say(&format!("{tag} OK bye"));
+                    return;
+                }
+                _ => {}
+            }
+            c.say(&format!("{tag} OK done"));
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    // Use provider "proton" with pinned test cert on localhost (uses same imap::sync path).
+    let acct = s.connect_account(json!({
+        "email": "me@example.test",
+        "provider": "proton",
+        "imapHost": "127.0.0.1",
+        "imapPort": port,
+        "imapTls": "STARTTLS",
+        "smtpHost": "127.0.0.1",
+        "smtpPort": 1025,
+        "smtpTls": "STARTTLS",
+        "username": "me@example.test",
+        "password": "secret",
+        "certificate": cert.pem,
+        "folders": []
+    })).unwrap();
+
+    jobs::execute(&s, &acct, json!({"op":"sync"})).unwrap();
+    assert!(s.is_correspondent(&acct, "partner@example.test").unwrap());
+    let focused_rows = s.mail_tab(&acct, "INBOX", "", 0, false, false, Some("focused"), &|| false).unwrap();
+    let other_rows = s.mail_tab(&acct, "INBOX", "", 0, false, false, Some("other"), &|| false).unwrap();
+    assert_eq!(focused_rows.len(), 1, "partner mail with List-Unsubscribe lands in Focused on first sync");
+    assert_eq!(focused_rows[0].address, "partner@example.test");
+    assert_eq!(other_rows.len(), 1, "bulk promo lands in Other");
+    assert_eq!(other_rows[0].address, "promo@shop.test");
+}
+
+#[test]
+fn classification_override_routes_to_local_queue_for_imap_and_proton_and_provider_for_outlook() {
+    let (local_tx, local_rx) = std::sync::mpsc::sync_channel(4);
+    let (prov_tx, prov_rx) = std::sync::mpsc::sync_channel(4);
+    let q = crate::WorkQueues { local: local_tx, provider: prov_tx };
+    let mk = || crate::Work {
+        account: "a".into(),
+        view: 1,
+        form: 1,
+        request: json!({"op":"classification-override","body":{"address":"x@y.test","classifyAs":"other"}}),
+        _files: vec![],
+    };
+    assert!(q.submit(mk(), "outlook"));
+    assert!(prov_rx.try_recv().is_ok(), "Outlook override goes to provider queue");
+    assert!(local_rx.try_recv().is_err());
+
+    for provider in ["imap", "proton", "sample", "local"] {
+        assert!(q.submit(mk(), provider));
+        assert!(local_rx.try_recv().is_ok(), "{provider} override must go to local queue");
+        assert!(prov_rx.try_recv().is_err(), "{provider} override must not block provider queue");
+    }
+}
+
+#[test]
+fn focused_hmac_domain_separation_and_legacy_key_migration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = s.connect_account(json!({
+        "email":"me@example.test","provider":"imap","imapHost":"i.x.test","smtpHost":"s.x.test",
+        "imapPort":993,"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"me","password":"p",
+        "folders":[{"id":"INBOX","name":"INBOX","role":"inbox"},{"id":"Sent","name":"Sent","role":"sent"}]
+    })).unwrap();
+    // Seed a Sent message to friend@example.test.
+    s.ingest(&acct, "sent-1", json!({
+        "folder":"Sent","subject":"Hi","isRead":true,
+        "from":{"emailAddress":{"address":"me@example.test"}},
+        "toRecipients":[{"emailAddress":{"address":"friend@example.test"}}],
+        "body":{"content":"Hi"},"receivedDateTime":"2026-12-10T09:00:00Z"
+    }), &[]).unwrap();
+    // Simulate legacy pre-domain-separation profile.
+    s.write_legacy_focused_domain_keys(&acct, "promo@shop.test", "other", "friend@example.test").unwrap();
+    assert!(s.has_domain_key("override", &acct, b"conversation", "promo@shop.test").unwrap());
+    assert!(s.has_domain_key("correspondent", &acct, b"conversation", "friend@example.test").unwrap());
+    drop(s);
+
+    // Reopen triggers one-shot migration to distinct override\0 and correspondent\0 domains.
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(!s.has_domain_key("override", &acct, b"conversation", "promo@shop.test").unwrap(), "legacy override key removed");
+    assert!(!s.has_domain_key("correspondent", &acct, b"conversation", "friend@example.test").unwrap(), "legacy correspondent key removed");
+    assert!(s.has_domain_key("override", &acct, b"override", "promo@shop.test").unwrap(), "migrated to override domain");
+    assert!(s.has_domain_key("correspondent", &acct, b"correspondent", "friend@example.test").unwrap(), "migrated to correspondent domain");
+    assert_eq!(s.sender_override(&acct, "promo@shop.test").unwrap().as_deref(), Some("other"));
+    assert!(s.is_correspondent(&acct, "friend@example.test").unwrap());
+}
+
+#[test]
+fn concurrent_note_correspondents_and_positive_outlook_classify_queueing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let gate = Barrier::new(4);
+    std::thread::scope(|scope| {
+        for w in 0..4u32 {
+            let s = &s;
+            let gate = &gate;
+            scope.spawn(move || {
+                let mut addrs: Vec<String> = (0..30).map(|i| format!("user{i}@example.test")).collect();
+                if w % 2 == 1 {
+                    addrs.reverse();
+                }
+                gate.wait();
+                for _ in 0..10 {
+                    s.note_correspondents("acct", &addrs).unwrap();
+                }
+            });
+        }
+    });
+    for i in 0..30 {
+        assert!(s.is_correspondent("acct", &format!("user{i}@example.test")).unwrap());
+    }
+
+    // Positive `== Some("outlook")` queueing check: only Outlook queues remote classify actions.
+    let outlook = s.connect_account(json!({"provider":"outlook","homeId":"h-pos","email":"o@x.test","folders":[]})).unwrap();
+    let imap = s.connect_account(json!({"provider":"imap","imapHost":"i.x","imapPort":993,"username":"u","email":"i@x.test","folders":[]})).unwrap();
+    let custom = s.connect_account(json!({"provider":"custom","imapHost":"c.x","imapPort":993,"username":"c","email":"c@x.test","folders":[]})).unwrap();
+    for acct in [&outlook, &imap, &custom] {
+        s.ingest(acct, "m1", mail("Hello"), &[]).unwrap();
+        s.mail_action(acct, "m1", json!({"type":"classify","value":"other"})).unwrap();
+    }
+    assert_eq!(s.pending(&outlook).unwrap().len(), 1, "Outlook queues classify");
+    assert!(s.pending(&imap).unwrap().is_empty(), "IMAP does not queue classify");
+    assert!(s.pending(&custom).unwrap().is_empty(), "non-Outlook providers do not queue classify");
+}
+
+#[test]
+fn account_removal_racing_focused_index_leaves_no_orphan_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = s.connect_account(json!({
+        "email":"race@example.test","provider":"imap","imapHost":"i.x.test","smtpHost":"s.x.test",
+        "imapPort":993,"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"race","password":"p",
+        "folders":[{"id":"INBOX","name":"INBOX","role":"inbox"},{"id":"Sent","name":"Sent","role":"sent"}]
+    })).unwrap();
+    for i in 0..60u32 {
+        let mut m = mail(&format!("Msg {i}"));
+        m["folder"] = json!(if i < 5 { "Sent" } else { "INBOX" });
+        if i < 5 {
+            m["toRecipients"] = json!([{"emailAddress":{"address":format!("friend{i}@example.test")}}]);
+        }
+        s.ingest(&acct, &format!("m{i:02}"), m, &[]).unwrap();
+    }
+    s.make_legacy_focused_profile().unwrap();
+    assert!(!s.focused_index_ready().unwrap());
+
+    let gate = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            gate.wait();
+            let _ = s.index_focused_in(6, usize::MAX);
+        });
+        scope.spawn(|| {
+            gate.wait();
+            // Retry remove-account if LIFECYCLE write lock is transiently held by a batch.
+            for _ in 0..50 {
+                match jobs::execute(&s, &acct, json!({"op":"remove-account"})) {
+                    Ok(_) => return,
+                    Err(e) if e.to_string().contains("Wait for this mailbox") => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("unexpected remove-account error: {e}"),
+                }
+            }
+            panic!("remove-account did not complete");
+        });
+    });
+    assert!(s.config(&acct).is_err(), "account must be removed");
+    assert_eq!(
+        s.focused_keys_for_account(&acct),
+        0,
+        "no orphan focused/correspondent/override keys may remain after account removal"
+    );
+}
