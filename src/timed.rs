@@ -1,0 +1,260 @@
+use crate::{
+    jobs,
+    reminders::Clock,
+    store::{val, Store},
+    Result,
+};
+use chrono::{DateTime, Datelike, Days, NaiveDateTime, Utc};
+use serde_json::{json, Value};
+
+pub fn folder(config: &Value, key: &str, name: &str) -> Option<String> {
+    config["folders"].as_array()?.iter().find(|f| {
+        f[key].as_str().is_some_and(|n| {
+            n.eq_ignore_ascii_case(name)
+                || (key == "name"
+                    && config["provider"] == "proton"
+                    && n.strip_prefix("Folders/")
+                        .is_some_and(|v| v.eq_ignore_ascii_case(name)))
+        })
+    })?["id"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+pub fn display(at: &Value) -> String {
+    at.as_i64()
+        .and_then(|t| jiff::Timestamp::new(t, 0).ok())
+        .and_then(|t| {
+            Some(
+                crate::zones::local()
+                    .to_datetime(t)
+                    .strftime("%Y-%m-%d %H:%M")
+                    .to_string(),
+            )
+        })
+        .unwrap_or_default()
+}
+pub fn future(at: &Value, now: DateTime<Utc>) -> Result<()> {
+    if at
+        .as_i64()
+        .and_then(|t| DateTime::from_timestamp(t, 0))
+        .is_none_or(|t| t <= now)
+    {
+        return Err("Choose a time in the future.".into());
+    }
+    Ok(())
+}
+pub const TOO_CLOSE: &str = "This message is too close to its send time to change. Check Sent in Outlook.";
+pub const PRESETS: &[&str] = &["Tomorrow 08:00", "Monday 08:00", "Custom"];
+pub fn when(
+    choice: &str,
+    custom: &str,
+    now: DateTime<Utc>,
+    zone: &jiff::tz::TimeZone,
+) -> Result<i64> {
+    let stamp = jiff::Timestamp::new(now.timestamp(), 0)?;
+    let today = zone
+        .to_datetime(stamp)
+        .date()
+        .to_string()
+        .parse::<chrono::NaiveDate>()?;
+    let local = if choice == "Custom" {
+        NaiveDateTime::parse_from_str(custom.trim(), "%Y-%m-%d %H:%M")
+            .map_err(|_| "Enter a local date and time as YYYY-MM-DD HH:MM.")?
+    } else {
+        let days = if choice == PRESETS[0] {
+            1
+        } else {
+            7 - u64::from(today.weekday().num_days_from_monday())
+        };
+        today
+            .checked_add_days(Days::new(days))
+            .and_then(|d| d.and_hms_opt(8, 0, 0))
+            .ok_or("Date out of range")?
+    };
+    let civil = local.to_string().parse::<jiff::civil::DateTime>()?;
+    let at = zone.to_ambiguous_timestamp(civil).compatible()?.as_second();
+    future(&json!(at), now)?;
+    Ok(at)
+}
+
+#[derive(Default)]
+pub(crate) struct Retries(std::sync::Mutex<std::collections::HashMap<(String, String), Failure>>);
+
+struct Failure {
+    next: i64,
+    delay: i64,
+    message: String,
+}
+
+impl Retries {
+    // The caller holds the account's move or timer claim. Never hold the
+    // shared map lock while contacting a provider.
+    pub(crate) fn run<T: Default>(
+        &self,
+        account: &str,
+        task: &str,
+        now: i64,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let key = (account.to_owned(), task.to_owned());
+        if self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|f| now < f.next) {
+            return Ok(T::default());
+        }
+        let started = std::time::Instant::now();
+        let result = work();
+        // Count the delay from when the attempt ended: a slow timeout must
+        // not leave the next try already due.
+        let ended = now.saturating_add(started.elapsed().as_secs() as i64);
+        let mut retries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = retries.remove(&key);
+        if let Err(e) = &result {
+            let message = e.to_string();
+            let delay = previous.as_ref().map_or(30, |f| (2 * f.delay).min(3600));
+            let repeated = previous.is_some_and(|f| f.message == message);
+            retries.insert(
+                key,
+                Failure {
+                    next: ended.saturating_add(delay),
+                    delay,
+                    message,
+                },
+            );
+            if repeated {
+                return Ok(T::default());
+            }
+        }
+        result
+    }
+
+    pub(crate) fn reset(&self, account: &str, task: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&(account.to_owned(), task.to_owned()));
+    }
+
+    /// Forget every retry of a removed account.
+    pub(crate) fn forget(&self, account: &str) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).retain(|(a, _), _| a != account);
+    }
+}
+
+pub(crate) fn checking(draft: &Value) -> bool {
+    draft["recovering"] == true || draft["cancelling"] == true
+}
+
+pub(crate) fn schedule_label(draft: &Value) -> String {
+    if checking(draft) {
+        "Checking delivery...".into()
+    } else {
+        display(&draft["sendAt"])
+    }
+}
+
+pub(crate) fn clear_schedule(draft: &mut Value) {
+    if let Some(fields) = draft.as_object_mut() {
+        for key in [
+            "serverSchedule",
+            "sendAt",
+            "cancelling",
+            "recovering",
+            "retryAt",
+            "attempt",
+            "deliveryNote",
+        ] {
+            fields.remove(key);
+        }
+    }
+}
+
+impl Clock {
+    /// The same explicit UTC tick drives startup catch-up and subsequent passes.
+    /// Only the small timer records are scanned. Each mutation checks its
+    /// original deadline or revision again under the message lock.
+    pub fn mail_due(s: &Store, account: &str, now: DateTime<Utc>) -> Result<Value> {
+        let mut notices = vec![];
+        let mut woke = false;
+        for item in s.due(account, "wake", now.timestamp())? {
+            let id = val(&item, "/id");
+            let action = json!({"type":"wake","at":item["at"],"inbox":item["inbox"],"now":now.timestamp_micros()});
+            match s.mail_action(account, &id, action) {
+                Ok(_) => woke = true,
+                Err(e) => notices.push(format!("Could not wake message. {e}")),
+            }
+        }
+        for item in s.due(account, "outbox", now.timestamp())? {
+            match deliver(s, account, &item, now) {
+                Ok(Some(line)) => notices.push(line),
+                Ok(None) => (),
+                Err(e) => notices.push(format!("Could not process scheduled delivery. {e}")),
+            }
+        }
+        if woke {
+            // A fresh wake is a new move: try it now, not after a backoff.
+            s.mail_retries.reset(account, "");
+        }
+        // A previous replay may have lost the account claim to sync, even
+        // when automatic sync is disabled and no new wakes are due.
+        if let Err(e) = jobs::flush_moves_at(s, account, now.timestamp()) {
+            notices.push(format!("Could not sync pending changes. {e}"));
+        }
+        Ok(if notices.is_empty() {
+            json!({})
+        } else {
+            json!({"notice":notices.join(" ")})
+        })
+    }
+}
+
+fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result<Option<String>> {
+    let id = val(item, "/id");
+    let Some(d) = s.timer_draft(account, &id, item)? else {
+        return Ok(None);
+    };
+    if d["serverSchedule"].is_string() {
+        return s.mail_retries.run(account, &id, now.timestamp(), || {
+            jobs::reconcile_schedule(s, account, d)
+        });
+    }
+    let at = d["sendAt"].as_i64().ok_or("Invalid scheduled time")?;
+    let result = jobs::run_at(s, account, json!({"op":"send","body":d,"due":true}), now)?;
+    let notice = if let Some(error) = result["error"].as_str() {
+        if result["permanent"] == true {
+            format!("Scheduled delivery rejected. Check Drafts. {error}")
+        } else if result["retry"] == true {
+            format!("Scheduled delivery delayed. Bareed will retry. {error}")
+        } else {
+            format!("Scheduled message may have been sent. Check Drafts and Sent. {error}")
+        }
+    } else if let Some(note) = result["notice"].as_str() {
+        note.to_owned()
+    } else if now.timestamp().saturating_sub(at) > 30 {
+        format!(
+            "Sent overdue message scheduled for {} when Bareed resumed.",
+            display(&json!(at))
+        )
+    } else {
+        "Scheduled message submitted.".into()
+    };
+    Ok(Some(notice))
+}
+
+#[test]
+fn retry_delay_caps_and_resets_after_success() {
+    let retries = Retries::default();
+    let mut now = 0;
+    for delay in [30, 60, 120, 240, 480, 960, 1920, 3600, 3600] {
+        let mut ran = false;
+        let result = retries.run::<()>("a", "draft", now, || {
+            ran = true;
+            Err("offline".into())
+        });
+        assert!(ran);
+        assert_eq!(result.is_err(), now == 0);
+        now += delay;
+        retries
+            .run::<()>("a", "draft", now - 1, || panic!("early retry"))
+            .unwrap();
+    }
+    retries.run("a", "draft", now, || Ok(())).unwrap();
+    assert!(retries.run::<()>("a", "draft", now, || Err("offline".into())).is_err());
+    assert!(retries.run("a", "draft", now + 30, || Ok(true)).unwrap());
+}
