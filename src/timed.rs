@@ -27,7 +27,6 @@ pub fn display(at: &Value) -> String {
         .and_then(|t| {
             Some(
                 crate::zones::local()
-                    .ok()?
                     .to_datetime(t)
                     .strftime("%Y-%m-%d %H:%M")
                     .to_string(),

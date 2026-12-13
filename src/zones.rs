@@ -175,11 +175,6 @@ pub fn zone(name: &str) -> Option<TimeZone> {
     DATABASE.get(iana).ok()
 }
 
-pub fn local() -> crate::Result<TimeZone> {
-    let system = TimeZone::try_system()?;
-    Ok(system.iana_name().and_then(zone).unwrap_or(system))
-}
-
 /// A wall-clock time in the named zone as an exact instant. In a daylight
 /// saving gap it is read with the offset from before the gap (02:30 on a
 /// spring-forward day is 03:30); in a repeated hour, it is the first of the two.

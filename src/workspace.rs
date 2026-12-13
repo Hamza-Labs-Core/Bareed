@@ -58,7 +58,7 @@ fn time_fields(at: &Value) -> Vec<Field> {
     ]
 }
 fn chosen_time(choice: &str, custom: &str) -> Result<i64> {
-    crate::timed::when(choice, custom, chrono::Utc::now(), &crate::zones::local()?)
+    crate::timed::when(choice, custom, chrono::Utc::now(), &crate::zones::local())
 }
 const INVITE: &str = "Invite people (email addresses, separated by commas)";
 const RESPOND: &str = "Respond to invitation";
@@ -1669,6 +1669,7 @@ impl Workspace {
         }
         let form = ui.get_form().to_string();
         let f = |i| self.form_value(i);
+        let id = self.selected_id.clone();
         let mut body = match form.as_str() {
             "Edit time" | "Snooze" => {
                 let at = chosen_time(&f(0), &f(1))?;
