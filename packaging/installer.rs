@@ -113,11 +113,11 @@ fn start() -> Result<()> {
         let weak=weak.clone();
         let cancel=cancel.clone();
         std::thread::spawn(move||{
-            let mut previous=String::new();
+            let mut previous=(String::new(),true);
             let result=install::run(&dir,PAYLOAD,&cancel,true,|message,can_cancel|{
-                if previous==message {return}
-                previous=message.to_owned();
-                let text=previous.clone();
+                if previous.0==message&&previous.1==can_cancel {return}
+                previous=(message.to_owned(),can_cancel);
+                let text=previous.0.clone();
                 let _=weak.upgrade_in_event_loop(move|ui|{
                     ui.set_message(text.into());
                     ui.set_can_cancel(can_cancel);

@@ -173,7 +173,7 @@ pub fn run(
             notify("Finishing installation...", false);
             return false;
         }
-        if tries == 1 || tries % 8 == 0 {
+        if tries == 1 {
             let message = format!(
                 "Waiting for Windows to release {}. Close any window or program using it.",
                 path.display()
