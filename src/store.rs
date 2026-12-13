@@ -1036,12 +1036,21 @@ impl Store {
     /// aliases merges left: a merge points the smaller conversation at the
     /// larger one and moves only its index entries, so no message record is
     /// written again. A chain walked is shortened to point at the end.
+    ///
+    /// Every alias key read is locked, the absent one that ends the chain
+    /// included, so the answer holds until the transaction ends: a merge
+    /// must lock that key to alias the conversation, so it waits for this
+    /// writer, or this writer waits for it and reads the alias it left. A
+    /// writer therefore never files or unlists a message under a
+    /// conversation merged away meanwhile, and a merge never joins a stale
+    /// root. Writers that resolve aliases run under `retrying`, as these
+    /// locks can meet in a deadlock the store detects.
     fn root(&self, tx: &Tx, account: &str, conversation: &str) -> Result<String> {
         let mut current = conversation.to_owned();
         let mut walked = vec![];
         for _ in 0..ALIAS_HOPS {
             let tag = self.tag(&current);
-            let Some(v) = tx.get(key(&["alias", account, &tag]))? else { break };
+            let Some(v) = tx.get_for_update(key(&["alias", account, &tag]), true)? else { break };
             let next = val(&self.unpack(&v)?, "/conversation");
             if next.is_empty() || next == current {
                 break;
@@ -1559,8 +1568,9 @@ impl Store {
         ids.dedup();
         self.retrying(|| {
             let tx = self.tx();
-            // The row's conversation may have been merged into another since.
-            let target = self.root_tag(|k| Ok(tx.get(k)?), account, tag)?;
+            // The row's conversation may have been merged into another since;
+            // locked, as `root` locks, so no merge moves it until this commits.
+            let target = self.root_tag(|k| Ok(tx.get_for_update(k, true)?), account, tag)?;
             let mut covered = 0;
             for id in &ids {
                 let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
@@ -1991,35 +2001,40 @@ impl Store {
         }
         Ok(())
     }
+    /// Applies one change to a message. A lock conflict is retried.
     pub fn mail_action(&self, account: &str, id: &str, action: Value) -> Result<()> {
-        let tx = self.tx();
-        let bytes = tx
-            .get_for_update(Self::record_key(account, "Mail", id), true)?
-            .ok_or("Message not found")?;
-        let old = self.unpack(&bytes)?;
-        let mut msg = old.clone();
-        self.apply(&tx, account, id, &mut msg, &action)?;
-        if old != msg {
-            self.write_mail(&tx, account, id, Some(&old), &msg)?;
-        }
-        self.commit(tx)
+        self.retrying(|| {
+            let tx = self.tx();
+            let bytes = tx
+                .get_for_update(Self::record_key(account, "Mail", id), true)?
+                .ok_or("Message not found")?;
+            let old = self.unpack(&bytes)?;
+            let mut msg = old.clone();
+            self.apply(&tx, account, id, &mut msg, &action)?;
+            if old != msg {
+                self.write_mail(&tx, account, id, Some(&old), &msg)?;
+            }
+            self.commit(tx)
+        })
     }
     /// Keeps the files downloaded for a message (and notes on any skipped),
     /// unless the message changed remote copy in the meantime.
     pub fn set_attachments(&self, account: &str, id: &str, remote: &str, files: Value, skipped: Value) -> Result<()> {
-        let tx = self.tx();
-        let bytes = tx
-            .get_for_update(Self::record_key(account, "Mail", id), true)?
-            .ok_or("This message is no longer available.")?;
-        let old = self.unpack(&bytes)?;
-        if val(&old, "/remote") != remote {
-            return Err("This message moved while its attachments downloaded. Try again.".into());
-        }
-        let mut msg = old.clone();
-        msg["attachments"] = files;
-        msg["attachmentsSkipped"] = skipped;
-        self.write_mail(&tx, account, id, Some(&old), &msg)?;
-        self.commit(tx)
+        self.retrying(|| {
+            let tx = self.tx();
+            let bytes = tx
+                .get_for_update(Self::record_key(account, "Mail", id), true)?
+                .ok_or("This message is no longer available.")?;
+            let old = self.unpack(&bytes)?;
+            if val(&old, "/remote") != remote {
+                return Err("This message moved while its attachments downloaded. Try again.".into());
+            }
+            let mut msg = old.clone();
+            msg["attachments"] = files.clone();
+            msg["attachmentsSkipped"] = skipped.clone();
+            self.write_mail(&tx, account, id, Some(&old), &msg)?;
+            self.commit(tx)
+        })
     }
     pub fn save_item(&self, account: &str, kind: &str, item: Value) -> Result<String> {
         Ok(val(&self.store_item(account, kind, item, false)?, "/id"))
@@ -2156,30 +2171,36 @@ impl Store {
                 continue;
             };
             let id = val(&self.unpack(&brief)?, "/id");
-            let tx = self.tx();
-            let Some(data) = tx.get_for_update(Self::record_key(account, "Mail", &id), true)?
-            else {
-                continue;
-            };
-            let old = self.unpack(&data)?;
-            if old["folder"] != folder {
-                continue;
-            }
-            let mut msg = old.clone();
-            let actions = crate::rules::actions(&rules, &msg);
-            if actions.is_empty() {
-                continue;
-            }
-            matched += 1;
-            for a in actions {
-                self.apply(&tx, account, &id, &mut msg, &a)?;
-            }
-            if old != msg {
-                self.write_mail(&tx, account, &id, Some(&old), &msg)?;
-                self.commit(tx)?;
+            if self.retrying(|| self.run_rules_on(account, folder, &rules, &id))? {
+                matched += 1;
             }
         }
         Ok(matched)
+    }
+    /// Runs the rules on one message still in `folder`; returns whether any
+    /// matched.
+    fn run_rules_on(&self, account: &str, folder: &str, rules: &[Value], id: &str) -> Result<bool> {
+        let tx = self.tx();
+        let Some(data) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+            return Ok(false);
+        };
+        let old = self.unpack(&data)?;
+        if old["folder"] != folder {
+            return Ok(false);
+        }
+        let mut msg = old.clone();
+        let actions = crate::rules::actions(rules, &msg);
+        if actions.is_empty() {
+            return Ok(false);
+        }
+        for a in actions {
+            self.apply(&tx, account, id, &mut msg, &a)?;
+        }
+        if old != msg {
+            self.write_mail(&tx, account, id, Some(&old), &msg)?;
+            self.commit(tx)?;
+        }
+        Ok(true)
     }
     #[cfg(test)]
     pub fn pending(&self, account: &str) -> Result<Vec<(Vec<u8>, Value)>> {
@@ -2229,7 +2250,11 @@ impl Store {
         )?;
         Ok(())
     }
+    /// Forgets a message the provider deleted. A lock conflict is retried.
     pub fn remove_remote(&self, account: &str, folder: &str, remote: &str) -> Result<()> {
+        self.retrying(|| self.remove_remote_once(account, folder, remote))
+    }
+    fn remove_remote_once(&self, account: &str, folder: &str, remote: &str) -> Result<()> {
         let tx = self.tx();
         let rk = key(&["remote", account, remote]);
         let Some(ptr) = tx.get_for_update(&rk, true)? else {
@@ -2353,38 +2378,40 @@ impl Store {
                 continue;
             };
             let id = val(&self.unpack(&bytes)?, "/id");
-            let tx = self.tx();
-            let mk = Self::record_key(account, "Mail", &id);
-            let Some(row) = tx.get_for_update(&mk, true)? else {
-                continue;
-            };
-            let msg = self.unpack(&row)?;
-            let remote = val(&msg, "/remote");
-            if remote.is_empty()
-                || seen.contains(&remote)
-                || msg["folder"] != folder
-                || tx.get(key(&["dirty", account, &id]))?.is_some()
-            {
-                continue;
-            }
-            self.unlist(&tx, account, &id, &msg)?;
-            for k in self.refby_keys(account, &id, &msg) {
-                tx.delete(k)?;
-            }
-            tx.delete(mk)?;
-            tx.delete(key(&["brief", account, &id]))?;
-            tx.delete(key(&["remote", account, &remote]))?;
-            self.commit(tx)?;
+            self.retrying(|| self.prune_one(account, folder, seen, &id))?;
         }
         Ok(())
     }
-    pub fn finish_send(
-        &self,
-        account: &str,
-        id: &str,
-        result: &str,
-        mut sent: Value,
-    ) -> Result<()> {
+    /// Forgets one message of `folder` the provider no longer lists.
+    fn prune_one(&self, account: &str, folder: &str, seen: &std::collections::HashSet<String>, id: &str) -> Result<()> {
+        let tx = self.tx();
+        let mk = Self::record_key(account, "Mail", id);
+        let Some(row) = tx.get_for_update(&mk, true)? else {
+            return Ok(());
+        };
+        let msg = self.unpack(&row)?;
+        let remote = val(&msg, "/remote");
+        if remote.is_empty()
+            || seen.contains(&remote)
+            || msg["folder"] != folder
+            || tx.get(key(&["dirty", account, id]))?.is_some()
+        {
+            return Ok(());
+        }
+        self.unlist(&tx, account, id, &msg)?;
+        for k in self.refby_keys(account, id, &msg) {
+            tx.delete(k)?;
+        }
+        tx.delete(mk)?;
+        tx.delete(key(&["brief", account, id]))?;
+        tx.delete(key(&["remote", account, &remote]))?;
+        self.commit(tx)
+    }
+    /// Settles a draft once its submission ends. A lock conflict is retried.
+    pub fn finish_send(&self, account: &str, id: &str, result: &str, sent: Value) -> Result<()> {
+        self.retrying(|| self.finish_send_once(account, id, result, sent.clone()))
+    }
+    fn finish_send_once(&self, account: &str, id: &str, result: &str, mut sent: Value) -> Result<()> {
         let tx = self.tx();
         let k = Self::record_key(account, "drafts", id);
         let Some(bytes) = tx.get_for_update(&k, true)? else {
@@ -2534,6 +2561,72 @@ mod conversation_write_tests {
         assert!(store.index_conversations().unwrap());
         assert!(store.db.get(key(&["reindex", "acct", "4"])).unwrap().is_none());
         assert_eq!(store.conversations("acct", "Inbox", 0, "", &|| false).unwrap()[0].count, 9);
+    }
+
+    /// Every index entry naming message `id`, as (family, folder, tag).
+    fn entries_of(store: &Store, account: &str, id: &str) -> Vec<(String, String, String)> {
+        let mut out = vec![];
+        for family in ["list", "thread", "conv", "members"] {
+            for row in store.rows(key(&[family, account])) {
+                let (k, _) = row.unwrap();
+                let p: Vec<String> = split_key(&k).iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+                let (folder, tag, named) = match family {
+                    "list" => (p[2].clone(), String::new(), p[4].clone()),
+                    "thread" => (p[2].clone(), p[4].clone(), p[5].clone()),
+                    "conv" => (p[2].clone(), p[3].clone(), p[5].clone()),
+                    _ => (p[5].clone(), p[2].clone(), p[4].clone()),
+                };
+                if named == id {
+                    out.push((family.to_owned(), folder, tag));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_move_racing_a_merge_of_its_conversation_lists_the_message_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for round in 0..150 {
+            let account = format!("acct{round}");
+            let account = account.as_str();
+            // Two messages under <root@x>'s conversation, and a reply to <p@x>
+            // filed under a conversation of its own until <p@x> arrives.
+            store.ingest(account, "s1", mail("<s1@x>", "<root@x>", 1), &[]).unwrap();
+            store.ingest(account, "s2", mail("<s2@x>", "<root@x>", 2), &[]).unwrap();
+            store.ingest(account, "r", mail("<r@x>", "<p@x>", 4), &[]).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    // Sync stores <p@x>, merging the reply's conversation into the larger one.
+                    store.merge_remote(account, "p", &mail("<p@x>", "<root@x>", 3), &[]).unwrap();
+                });
+                barrier.wait();
+                store.mail_action(account, "r", json!({"type":"move","value":"Archive"})).unwrap();
+            });
+            let joined = store.grouped_as(account, "r").unwrap();
+            let root = store.tag(&joined);
+            assert_eq!(root, store.tag("h:root@x"), "round {round}: the reply joined the larger conversation");
+            let expected: Vec<(String, String, String)> = [("conv", root.as_str()), ("list", ""), ("members", &root), ("thread", &root)]
+                .iter()
+                .map(|(f, t)| (f.to_string(), "Archive".to_owned(), t.to_string()))
+                .collect();
+            assert_eq!(entries_of(&store, account, "r"), expected, "round {round}: listed in exactly one folder");
+            let mut stats = std::collections::BTreeMap::new();
+            for row in store.rows(key(&["convstat", account])) {
+                let (k, v) = row.unwrap();
+                let p = split_key(&k);
+                stats.insert(
+                    (String::from_utf8_lossy(p[2]).into_owned(), String::from_utf8_lossy(p[3]).into_owned()),
+                    counts(Some(v.to_vec())),
+                );
+            }
+            let exact = std::collections::BTreeMap::from([(("Archive".to_owned(), root.clone()), (1, 1)), (("Inbox".to_owned(), root.clone()), (3, 3))]);
+            assert_eq!(stats, exact, "round {round}: exact counters, none left under the merged-away conversation");
+        }
     }
 
     impl Store {
