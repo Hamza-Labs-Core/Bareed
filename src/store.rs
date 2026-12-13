@@ -325,6 +325,7 @@ pub struct Store {
     /// Index entries conversation merges have moved, for tests that bound it.
     #[cfg(test)]
     pub moved: AtomicU64,
+    pub inline_cache: Mutex<crate::jobs::InlineCache>,
     /// Per account, bumped when a change to automatic replies starts and
     /// when it is stored; see `store_auto_replies`.
     auto_reply_versions: Mutex<std::collections::HashMap<String, u64>>,
@@ -414,6 +415,7 @@ impl Store {
             search_key,
             #[cfg(test)]
             moved: AtomicU64::new(0),
+            inline_cache: Default::default(),
             mail_retries: Default::default(),
             auto_reply_versions: Default::default(),
         };
@@ -541,11 +543,10 @@ impl Store {
             Ok(changed)
         })
     }
-    /// Bareed 0.5.2 and earlier synced Outlook mail as plain text. Forget each
-    /// Outlook account's sync checkpoints once, so the next sync fetches every
-    /// message again, with its formatting.
+    /// Older sanitized HTML has lost image sources. Refresh Graph bodies once
+    /// through normal background sync. IMAP uses its UID inventory instead.
     fn resync_outlook_for_html(&self) -> Result<()> {
-        let done = key(&["settings", "outlook-html-bodies"]);
+        let done = key(&["settings", "outlook-picture-bodies"]);
         if self.db.get(&done)?.is_some() {
             return Ok(());
         }
@@ -856,9 +857,9 @@ impl Store {
         let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
         tx.delete(&k)?;
         for family in [
-            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "cursor", "dirty", "label", "list",
+            "alias", "auto-replies", "backfill", "picture-sync", "brief", "calendars", "conv", "convstat", "cursor", "dirty", "label", "list",
             "members", "msgid", "organizer-version", "pending", "record", "refby", "reindex", "reminded", "remote", "search",
-            "sequence", "signature", "thread", "topic", "woke",
+            "sequence", "signature", "pictures", "thread", "topic", "woke",
         ] {
             for row in self.rows(key(&[family, account])) {
                 tx.delete(row?.0)?;
@@ -2316,6 +2317,47 @@ impl Store {
         }
         Ok(out)
     }
+    /// Accessed by the single picture worker. Keep sender addresses encrypted.
+    pub fn pictures_allowed(&self, account: &str, sender: &str, remember: bool) -> Result<bool> {
+        self.picture_permission(account, sender, remember.then_some(true))
+    }
+    pub fn picture_permission(
+        &self,
+        account: &str,
+        sender: &str,
+        change: Option<bool>,
+    ) -> Result<bool> {
+        let sender = sender.trim().to_lowercase();
+        if sender.is_empty() || sender.len() > 320 || sender.chars().any(char::is_control) {
+            return Ok(false);
+        }
+        let k = key(&["pictures", account]);
+        let unpack = |raw: Option<Vec<u8>>| -> Result<std::collections::BTreeSet<String>> {
+            match raw {
+                Some(raw) => Ok(serde_json::from_value(self.unpack(&raw)?)?),
+                None => Ok(Default::default()),
+            }
+        };
+        let Some(allow) = change else {
+            return Ok(unpack(self.db.get(&k)?)?.contains(&sender));
+        };
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Err("This mailbox is no longer available.".into());
+            }
+            let mut list = unpack(tx.get_for_update(&k, true)?)?;
+            if allow {
+                if list.len() >= 1024 { return Ok(list.contains(&sender)); }
+                list.insert(sender.clone());
+            } else {
+                list.remove(&sender);
+            }
+            tx.put(&k, self.pack(&json!(list)))?;
+            self.commit(tx)?;
+            Ok(allow)
+        })
+    }
     /// An account's signature, kept encrypted like its other settings.
     pub fn signature(&self, account: &str) -> Result<crate::signature::Signature> {
         match self.db.get(key(&["signature", account]))? {
@@ -2756,6 +2798,13 @@ impl Store {
             .map(String::from_utf8)
             .transpose()?)
     }
+    pub fn needs_picture_sync(&self, account: &str) -> Result<bool> {
+        Ok(self.db.get(key(&["picture-sync", account]))?.is_none())
+    }
+    pub fn pictures_synced(&self, account: &str) -> Result<()> {
+        self.db.put(key(&["picture-sync", account]), b"1")?;
+        Ok(())
+    }
     pub fn cursors(&self, account: &str) -> Result<Value> {
         let mut cursors = json!({});
         for row in self.rows(key(&["cursor", account])) {
@@ -3141,7 +3190,24 @@ mod outlook_html_tests {
     use super::*;
 
     #[test]
-    fn outlook_accounts_resync_once_for_formatted_mail() {
+    fn sender_limit_preserves_old_grants_and_allows_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        s.db.put(key(&["account","a"]),s.pack(&json!({}))).unwrap();
+        let list:Vec<_>=(0..1024).map(|i|format!("{i}@test")).collect();
+        s.db.put(key(&["pictures","a"]),s.pack(&json!(list))).unwrap();
+        assert!(!s.pictures_allowed("a","new@test",true).unwrap());
+        let held = s.db.transaction();
+        held.get_for_update(key(&["account","a"]), true).unwrap();
+        held.get_for_update(key(&["pictures","a"]), true).unwrap();
+        assert!(s.pictures_allowed("a"," 1@TEST ",false).unwrap());
+        drop(held);
+        assert!(s.picture_permission("missing","1@test",Some(true)).is_err());
+        assert!(!s.picture_permission("a"," 1@TEST ",Some(false)).unwrap());
+        assert!(s.pictures_allowed("a","new@test",true).unwrap());
+    }
+    #[test]
+    fn outlook_accounts_resync_once_for_picture_sources() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let outlook = store
@@ -3155,17 +3221,21 @@ mod outlook_html_tests {
         for account in [&outlook, &imap] {
             store.set_cursor(account, "inbox", &json!("https://cursor")).unwrap();
         }
-        // A profile from before formatted mail: the migration has not run yet.
-        store.db.delete(key(&["settings", "outlook-html-bodies"])).unwrap();
+        // The older formatted-mail migration already ran.
+        store.db.put(key(&["settings","outlook-html-bodies"]), b"1").unwrap();
+        store.db.delete(key(&["settings", "outlook-picture-bodies"])).unwrap();
         drop(store);
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(store.cursors(&outlook).unwrap(), json!({}), "Outlook mail is fetched again");
-        assert_eq!(store.cursors(&imap).unwrap(), json!({"inbox":"https://cursor"}), "IMAP already had formatting");
+        assert_eq!(store.cursors(&imap).unwrap(), json!({"inbox":"https://cursor"}));
+        assert!(store.needs_picture_sync(&imap).unwrap());
+        store.pictures_synced(&imap).unwrap();
         // Only once: later checkpoints survive reopening.
         store.set_cursor(&outlook, "inbox", &json!("https://next")).unwrap();
         drop(store);
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(store.cursors(&outlook).unwrap(), json!({"inbox":"https://next"}));
+        assert!(!store.needs_picture_sync(&imap).unwrap());
     }
 }
 

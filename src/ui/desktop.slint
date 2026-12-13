@@ -9,6 +9,7 @@ export struct CalDay { label: string, in-month: bool, today: bool, selected: boo
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
 export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
 export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool }
+export struct BodyBlock { text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
 export struct Attachment { name: string, size: string, risky: bool }
 // One line of the keyboard shortcuts list.
 export struct KeyHelp { keys: string, action: string }
@@ -57,7 +58,8 @@ component Action inherits Rectangle {
     if root.icon.width > 0: Image { width: 17px; height: 17px; source: root.icon;
         colorize: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.ink; }
     keys := FocusScope { key-pressed(e) => { if (e.text == Key.Return || e.text == " ") { root.trigger();return accept; } return reject; } }
-    hit := TouchArea { mouse-cursor: pointer; clicked => { keys.focus();root.trigger(); } }
+    in property <bool> preserve-focus;
+    hit := TouchArea { mouse-cursor: pointer; clicked => { if (!root.preserve-focus) { keys.focus(); } root.trigger(); } }
 }
 component ThreadCard inherits Rectangle {
     in property <ThreadItem> item;
@@ -93,6 +95,10 @@ export component Desktop inherits Window {
     in property <int> picked: -1;
     in property <bool> has-prev; in property <bool> has-next;
     in property <string> subject; in property <string> sender; in property <string> info; in property <string> body;
+    in property <[BodyBlock]> body-blocks;
+    in property <bool> blocked-pictures;
+    in property <bool> trusted-pictures;
+    in property <bool> known-sender;
     in property <styled-text> rich-body; in property <bool> rich; callback open-link(string);
     in property <bool> text-next; in property <bool> text-previous;
     in property <[Attachment]> attachments; in property <string> attachment-note; in property <bool> attachment-download;
@@ -115,6 +121,12 @@ export component Desktop inherits Window {
     in-out property <string> search;
     in property <string> form; in property <[Field]> fields; in property <bool> has-body;
     in property <string> form-title; in property <length> form-height: 560px;
+    callback format-text(string, int, int, string);
+    callback body-edited(string);
+    callback picture(bool, int);
+    callback selection(int, int);
+    in property <[BodyBlock]> preview-blocks;
+    in-out property <bool> has-quote;
     in-out property <string> editor-body; in property <[string]> form-actions;
     in property <string> release-version;
     in property <string> update-status;
@@ -475,8 +487,24 @@ export component Desktop inherits Window {
                                 }
                                 if root.attachment-note != "": Text {text:root.attachment-note;color:Colors.muted;font-size:12px;wrap:word-wrap;}
                             }
-                            if root.focus-open && !root.rich: Text{text:root.body;color:Colors.body;font-size:14px;wrap:word-wrap;}
-                            if root.focus-open && root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:Colors.accent;default-font-size:14px;selectable:true;
+                            if root.focus-open && root.trusted-pictures: Action {text:"Block pictures from this sender";trigger=>{root.cmd("Block pictures");}}
+                            if root.focus-open && root.blocked-pictures: VerticalLayout { spacing:2px;
+                                Label {text:"Remote pictures are blocked for your privacy.";wrap:word-wrap;color:Colors.muted;}
+                                Action {text:"Click here to download pictures";trigger=>{root.cmd("Download pictures");}}
+                                if root.known-sender: Action {text:"Always allow from this sender";trigger=>{root.cmd("Always allow pictures");}}
+                            }
+                            if root.focus-open && root.body-blocks.length > 0: VerticalLayout {spacing:6px;
+                                for block in root.body-blocks: VerticalLayout {spacing:4px;
+                                    if block.has-text: StyledText { text:block.text;default-color:Colors.body;link-color:Colors.accent;default-font-size:14px;selectable:true;
+                                        accessible-role:text;accessible-label:block.label;
+                                        link-clicked(url)=>{root.open-link(url);} }
+                                    if block.failed: Action {text:"Picture unavailable. Retry HTTPS pictures";trigger=>{root.cmd("Download pictures");}}
+                                    if block.picture.width > 0: Image {source:block.picture;image-fit:contain;
+                                        height:min(block.picture.height * 1px,self.width * block.picture.height / max(1,block.picture.width));}
+                                }
+                            }
+                            if root.focus-open && root.body-blocks.length == 0 && !root.rich: Text{text:root.body;color:Colors.body;font-size:14px;wrap:word-wrap;}
+                            if root.focus-open && root.body-blocks.length == 0 && root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:Colors.accent;default-font-size:14px;selectable:true;
                                 accessible-role:text;accessible-label:root.body;link-clicked(url)=>{root.open-link(url);}}
                             if root.needs-mailbox && !root.has-account: HorizontalLayout { alignment:start; spacing:8px;
                                 Action { text:"Add account"; primary:true; height:36px; trigger=>{root.cmd("Add account");} }
@@ -569,7 +597,47 @@ export component Desktop inherits Window {
                                 selected(s) => { root.change-field(i,s); }
                             }
                         }
-                        if root.has-body: TextEdit{preferred-height:170px;text<=>root.editor-body;wrap:word-wrap;accessible-label:"Message body";}
+                        if root.form-attach: VerticalLayout {spacing:5px;
+                            Label {text:"Select text to format it. Preview shows the formatted message.";color:Colors.muted;font-size:12px;height:18px;}
+                            HorizontalLayout {spacing:2px;alignment:start;height:32px;
+                                for style in ["Bold","Italic","Underline","Bullets","Numbers","Small","Large","Clear"]: Action {
+                                    preserve-focus:true; text:style; preferred-width:self.text == "Underline" ? 76px : 57px;
+                                    trigger=>{root.format-text(style,writer.anchor-position-byte-offset,writer.cursor-position-byte-offset,"");}
+                                }
+                            }
+                            HorizontalLayout {spacing:4px;height:32px;
+                                url := LineEdit { placeholder-text:"https://";accessible-label:"Link address";horizontal-stretch:1;}
+                                Action {preserve-focus:true;text:"Link";trigger=>{root.format-text("Link",writer.anchor-position-byte-offset,writer.cursor-position-byte-offset,url.text);}}
+                                Action {text:"Insert picture";trigger=>{root.picture(false,writer.cursor-position-byte-offset);}}
+                                Action {text:"Paste picture";trigger=>{root.picture(true,writer.cursor-position-byte-offset);}}
+                            }
+                            Rectangle {border-width:1px;border-color:writer.has-focus ? Colors.accent : Colors.edge;border-radius:5px;height:174px;
+                                edit-scroll := ScrollView {x:6px;y:6px;width:parent.width - 12px;height:parent.height - 12px;content-width:self.width;
+                                    writer := TextInput {width:parent.width; height:max(158px,self.preferred-height);single-line:false;wrap:word-wrap;
+                                        text<=>root.editor-body;color:Colors.ink;font-size:14px;accessible-label:"Message body";
+                                        accessible-role:text-input;
+                                        accessible-value:self.text;
+                                        accessible-action-set-selection-offsets(anchor, focus)=>{self.set-selection-offsets(anchor,focus);}
+                                        edited=>{root.body-edited(self.text);}
+                                        changed cursor-position-byte-offset => {root.selection(self.anchor-position-byte-offset,self.cursor-position-byte-offset);}
+                                        changed anchor-position-byte-offset => {root.selection(self.anchor-position-byte-offset,self.cursor-position-byte-offset);}
+                                        cursor-position-changed(pos)=>{
+                                            if (pos.y + edit-scroll.content-y < 0px) {edit-scroll.content-y = -pos.y;}
+                                            if (pos.y + edit-scroll.content-y > edit-scroll.height - 24px) {edit-scroll.content-y = edit-scroll.height - 24px - pos.y;}
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {alignment:start;spacing:5px;height:32px;
+                                Action {text:"Preview";trigger=>{root.format-text("Preview",0,0,"");}}
+                                if root.has-quote: Action {text:"Remove quoted message";trigger=>{root.has-quote=false;root.body-edited(root.editor-body);}}
+                            }
+                            for block in root.preview-blocks: VerticalLayout {spacing:4px;
+                                if block.has-text: StyledText {text:block.text;default-color:Colors.body;link-color:Colors.accent;default-font-size:block.font-px * 1px;}
+                                if block.picture.width > 0: Image {source:block.picture;image-fit:contain;height:min(180px,block.picture.height * 1px);}
+                            }
+                        }
+                        if root.has-body && !root.form-attach: TextEdit{preferred-height:170px;text<=>root.editor-body;wrap:word-wrap;accessible-label:"Message body";}
                         if root.form-attach: VerticalLayout{spacing:4px;
                             for f[i] in root.form-files: HorizontalLayout{height:30px;spacing:8px;
                                 Rectangle {width:18px; Image {width:15px;height:15px;source:@image-url("icons/attach.svg");colorize:Colors.muted;} }

@@ -275,7 +275,7 @@ pub fn summary(files: &Value) -> Value {
         .enumerate()
         .map(|(i, a)| {
             let name = val(a, "/name");
-            json!({"id":file_id(a, i),"name":safe_name(&name),"size":decoded_size(&val(a, "/contentBytes")),
+            json!({"id":file_id(a, i),"name":safe_name(&name),"inline":crate::pictures::inline_id(a).is_some(),"size":decoded_size(&val(a, "/contentBytes")),
                    "contentType":val(a, "/contentType"),"risky":!openable(&name)})
         })
         .collect::<Vec<_>>())

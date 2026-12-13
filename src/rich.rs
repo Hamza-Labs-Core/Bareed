@@ -434,7 +434,7 @@ impl Writer {
     }
 }
 
-fn attribute(attrs: &str, name: &str) -> Option<String> {
+pub(crate) fn attribute(attrs: &str, name: &str) -> Option<String> {
     let mut rest = attrs;
     while let Some(eq) = rest.find("=\"") {
         let key = rest[..eq].trim();
