@@ -521,7 +521,10 @@ impl Imap {
         }
     }
     pub fn search_all(&mut self) -> Result<Vec<u32>> {
-        let r = self.command(&[Arg::Raw("UID SEARCH ALL")])?;
+        self.search(&[Arg::Raw("UID SEARCH ALL")])
+    }
+    fn search(&mut self, args: &[Arg]) -> Result<Vec<u32>> {
+        let r = self.command(args)?;
         // RFC 3501 sends "* SEARCH" even for an empty mailbox. Without it, or
         // with a UID that doesn't parse, the answer is incomplete, and sync
         // would otherwise take it as "everything was deleted".
@@ -646,7 +649,7 @@ fn port(config: &Value, key: &str) -> Result<u16> {
 }
 /// TLS for this account: the pinned Bridge certificate for Proton, public roots otherwise.
 pub fn tls(config: &Value) -> Result<std::sync::Arc<rustls::ClientConfig>> {
-    if config["provider"] == "proton" {
+    if config["provider"] == "proton" || (cfg!(test) && config["testPinnedTls"] == true) {
         for k in ["imapHost", "smtpHost"] {
             if !matches!(val(config, &format!("/{k}")).as_str(), "localhost" | "127.0.0.1" | "::1") {
                 return Err("Proton Mail Bridge must be on this computer.".into());
@@ -860,9 +863,34 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
     }
     Ok(())
 }
+/// A moved message has a new folder and UID. Look for its Message-ID
+/// without issuing any STORE or MOVE against the new copy.
+fn locate(config: &Value, c: &mut Imap, action: &Value) -> Result<Value> {
+    let mid = val(action, "/messageId");
+    if !mid.is_empty() {
+        for f in folders(config, c)?.iter().filter(|f| f["role"] != "label") {
+            let name = val(f, "/id");
+            let meta = match c.select(&name, true) {
+                Err(e) if e.is::<Refused>() => continue,
+                result => result?,
+            };
+            let matches = match c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(mid.as_bytes())]) {
+                Err(e) if e.is::<Refused>() => continue,
+                result => result?,
+            };
+            for uid in matches {
+                if let Some(flags) = c.fetch(&[uid], "(FLAGS)")?.remove(&uid).and_then(|r| r.flags) {
+                    return Ok(json!({"gone":true,"folder":name,"isRead":mime::flags(&flags)["isRead"],
+                        "remote":remote_key(&name, meta.validity, uid.into())}));
+                }
+            }
+        }
+    }
+    Ok(json!({"gone":true}))
+}
 /// Replays one queued local change on the server; returns the message's
 /// remote key afterwards (a move gives it a new one).
-pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emit: impl FnMut(&Value) -> Result<()>) -> Result<String> {
+pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emit: impl FnMut(&Value) -> Result<()>) -> Result<Value> {
     let r: Value = serde_json::from_str(remote).map_err(|_| "Invalid remote message key.")?;
     let (folder, validity, uid) = (
         r[0].as_str().ok_or("Invalid remote message key.")?.to_owned(),
@@ -874,12 +902,24 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     // Proton Mail Bridge has no arbitrary IMAP keyword support and cannot
     // remove labels over IMAP: keep colour categories local-only and ack locally.
     if config["provider"] == "proton" && matches!(kind.as_str(), "categorize" | "uncategorize") {
-        return Ok(remote.to_owned());
+        return Ok(json!({"remote":remote}));
+    }
+    let timed = action["source"].is_string();
+    if timed && action["source"] != folder {
+        return locate(config, c, action);
     }
     let meta = if matches!(kind.as_str(), "categorize" | "uncategorize") {
         c.select_for_keywords(&folder)?
     } else {
-        c.select(&folder, false)?
+        match c.select(&folder, false) {
+            Err(e) if timed && e.is::<Refused>() => {
+                if c.list()?.iter().any(|(_, _, name)| name == &folder) {
+                    return Err(e);
+                }
+                return locate(config, c, action);
+            }
+            other => other?,
+        }
     };
     if config["provider"] == "imap" && (meta.readonly || !allows_arbitrary_keywords(&meta.permanent_flags)) {
         // A SELECT alone can downgrade access, never prove that STORE works.
@@ -891,8 +931,11 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         c.fetch(&[uid], "(UID FLAGS)")?
     };
     let Some(current) = fetched.get(&uid) else {
+        if timed {
+            return locate(config, c, action);
+        }
         if matches!(kind.as_str(), "categorize" | "uncategorize") {
-            return Ok(remote.to_owned());
+            return Ok(json!({"remote":remote}));
         }
         return Err("The source UID changed or disappeared. Check the server copy.".into());
     };
@@ -904,12 +947,12 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         let Some((v, new)) = c.move_to(uid, &value)? else {
             return Err("Move was submitted without a destination UID. Check the destination folder.".into());
         };
-        return Ok(remote_key(&value, v, new));
+        return Ok(json!({"remote":remote_key(&value, v, new)}));
     }
     if matches!(kind.as_str(), "categorize" | "uncategorize") {
         if meta.readonly || !allows_arbitrary_keywords(&meta.permanent_flags) {
             // Server does not advertise PERMANENTFLAGS \*: keep category locally only.
-            return Ok(remote.to_owned());
+            return Ok(json!({"remote":remote}));
         }
         let mut store_keyword = |add: bool, flag: &str| -> Result<bool> {
             // A vanished UID says nothing about the folder. Missing FLAGS on
@@ -948,17 +991,17 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
                     break;
                 }
             }
-            return Ok(remote.to_owned());
+            return Ok(json!({"remote":remote}));
         }
         let Some(mark) = mime::category_flag_checked(&value) else {
             // Encoded keyword exceeds server-safe length limit: keep locally only.
-            return Ok(remote.to_owned());
+            return Ok(json!({"remote":remote}));
         };
         if existing_flags.iter().any(|f| f.eq_ignore_ascii_case(&mark)) {
-            return Ok(remote.to_owned());
+            return Ok(json!({"remote":remote}));
         }
         store_keyword(true, &mark)?;
-        return Ok(remote.to_owned());
+        return Ok(json!({"remote":remote}));
     }
     let mark = match kind.as_str() {
         "mark read" | "mark unread" => "\\Seen",
@@ -978,7 +1021,36 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     if has != add {
         return Err("The server did not retain the requested flag.".into());
     }
-    Ok(remote.to_owned())
+    Ok(json!({"remote":remote}))
+}
+pub fn append_sent(config: &Value, data: &[u8]) -> Result<()> {
+    let host = val(config, "/smtpHost").to_ascii_lowercase();
+    if config["provider"] == "proton" || matches!(host.as_str(), "smtp.gmail.com" | "smtp.googlemail.com") {
+        return Ok(());
+    }
+    append_copy(config, open(config)?, data)
+}
+pub(super) fn append_copy(config: &Value, mut c: Imap, data: &[u8]) -> Result<()> {
+    let result = append_message(config, &mut c, data);
+    c.logout();
+    result
+}
+fn append_message(config: &Value, c: &mut Imap, data: &[u8]) -> Result<()> {
+    let sent = match crate::timed::folder(config, "role", "sent") {
+        Some(id) => id,
+        None => folders(config, c)?
+            .into_iter()
+            .find(|f| f["role"] == "sent")
+            .map(|f| val(&f, "/id"))
+            .ok_or("No Sent folder found.")?,
+    };
+    c.command(&[
+        Arg::Raw("APPEND"),
+        Arg::Str(utf7_encode(&sent).as_bytes()),
+        Arg::Raw(r"(\Seen)"),
+        Arg::Str(data),
+    ])?;
+    Ok(())
 }
 pub fn create_folder(config: &Value, c: &mut Imap, name: &str) -> Result<()> {
     if config["provider"] == "proton" {

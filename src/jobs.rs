@@ -35,7 +35,7 @@ impl AccountSync {
     /// Claims are per profile: two stores in one process never block each other.
     fn claim(s: &Store, account: &str) -> Result<Self> {
         let key = format!("{}\0{account}", s.root.display());
-        if ACTIVE.lock().unwrap().insert(key.clone()) {
+        if ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
             Ok(Self(key))
         } else {
             Err("This mailbox already has a sync in progress.".into())
@@ -44,7 +44,7 @@ impl AccountSync {
 }
 impl Drop for AccountSync {
     fn drop(&mut self) {
-        ACTIVE.lock().unwrap().remove(&self.0);
+        ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
     }
 }
 /// A running provider job: `bareed-desktop --provider` speaking
@@ -255,7 +255,7 @@ pub(crate) fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
         if batch.is_empty() {
             break;
         }
-        for (key, job) in batch {
+        for (key, mut job) in batch {
             let id = required(&job, "/message")?;
             after = Some(key.clone());
             if failed.contains(&id) {
@@ -276,6 +276,31 @@ pub(crate) fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
                 s.ack(account, &id, &key, &remote)?;
                 continue;
             }
+            let resolve = || -> Result<String> {
+                if let Some(folder) = crate::timed::folder(&s.config(account)?, "name", "Snoozed") {
+                    return Ok(folder);
+                }
+                let response = call(s, config, json!({"op":"folder","name":"Snoozed","ensure":true}))?;
+                s.change_folders(account, Some(&response["folders"]), None)?;
+                crate::timed::folder(&s.config(account)?, "name", "Snoozed")
+                    .ok_or_else(|| "Cannot find Snoozed folder".into())
+            };
+            if (action_type == "move" && job["action"]["value"] == "@snoozed") || job["action"]["source"] == "@snoozed" {
+                let target = match resolve() {
+                    Ok(target) => target,
+                    Err(e) => {
+                        failed.insert(id);
+                        first_error.get_or_insert_with(|| e.to_string());
+                        continue;
+                    }
+                };
+                if job["action"]["value"] == "@snoozed" {
+                    s.mail_action(account, &id, json!({"type":"resolve","value":target}))?;
+                    job["action"]["value"] = json!(target);
+                } else {
+                    job["action"]["source"] = json!(target);
+                }
+            }
             if transport.is_none() {
                 let mut t = Transport::open(s, config, json!({"op":"queue"}))?;
                 checked(t.read()?)?;
@@ -283,13 +308,19 @@ pub(crate) fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
             }
             let t = transport.as_mut().unwrap();
             let m = s.record(account, "Mail", &id)?;
-            t.write(&json!({"remote":m["remote"],"action":action,"message":m}))?;
+            if job["action"]["source"].is_string() {
+                job["action"]["messageId"] = m["internetMessageId"].clone();
+            }
+            t.write(&json!({"remote":m["remote"],"action":job["action"],"message":m}))?;
             let mut ack = t.read()?;
             while let Some(folder) = ack["cursor"].as_str() {
                 s.set_cursor(account, folder, &ack["value"])?;
                 ack = t.read()?;
             }
-            if let Some(error) = ack["error"].as_str() {
+            if ack["gone"] == true {
+                s.source_gone(account, &id, &key, &ack)?;
+                failed.insert(id);
+            } else if let Some(error) = ack["error"].as_str() {
                 if provider == "outlook" && matches!(action_type.as_str(), "categorize" | "uncategorize")
                     && matches!(ack["status"].as_u64(), Some(403 | 404))
                 {
@@ -562,6 +593,56 @@ fn label_folder_ids(folders: &Value) -> HashSet<String> {
         .filter(|id| !id.is_empty())
         .collect()
 }
+
+pub(crate) fn flush_moves(s: &Store, account: &str) -> Result<()> {
+    flush_moves_at(s, account, Utc::now().timestamp())
+}
+pub(crate) fn flush_moves_at(s: &Store, account: &str, now: i64) -> Result<()> {
+    if !s.has_pending_moves(account)? {
+        s.mail_retries.reset(account, "");
+        return Ok(());
+    }
+    let Ok(_guard) = AccountSync::claim(s, account) else {
+        return Ok(()); // The next due tick retries the durable queue.
+    };
+    s.mail_retries.run(account, "", now, || {
+        let config = s.config(account)?;
+        if config["provider"] != "sample" {
+            drain(s, account, &config)?;
+        }
+        Ok(())
+    })
+}
+pub(crate) fn reconcile_schedule(s: &Store, account: &str, mut d: Value) -> Result<Option<String>> {
+    let id = required(&d, "/id")?;
+    let state = call(
+        s,
+        &s.config(account)?,
+        json!({"op":"schedule-state","remote":d["serverSchedule"]}),
+    )?;
+    match state["state"].as_str() {
+        Some("sent") => {
+            s.expire_schedule(account, &id, &d["revision"])?;
+            return Ok(None);
+        }
+        // An interrupted Send now has no deferred time. Keep checking the
+        // Outbox until it leaves, without ever submitting the draft again.
+        Some("pending") if !d["sendAt"].is_number() || !crate::timed::checking(&d) => return Ok(None),
+        Some("pending") => (),
+        _ => {
+            for field in ["sendAt", "serverSchedule"] {
+                d.as_object_mut().ok_or("Invalid draft")?.remove(field);
+            }
+            d["deliveryNote"] = json!("Delivery unconfirmed. Check Outlook and Sent before resending.");
+        }
+    }
+    let note = d["deliveryNote"].as_str().map(str::to_owned);
+    for field in ["cancelling", "recovering"] {
+        d.as_object_mut().ok_or("Invalid draft")?.remove(field);
+    }
+    s.store_item(account, "drafts", d, false)?;
+    Ok(note)
+}
 fn sync(s: &Store, account: &str) -> Result<Value> {
     let _guard = AccountSync::claim(s, account)?;
     let config = s.config(account)?;
@@ -569,6 +650,9 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
         return Ok(json!({}));
     }
     let queue_result = drain(s, account, &config);
+    if queue_result.is_ok() {
+        s.mail_retries.reset(account, "");
+    }
     let mut rename_error = None;
     if config["provider"] == "outlook" && config["categoryConsentMissing"] != true && s.category_rename_migration(account)?.is_some() {
         if let Some(_edit) = s.try_begin_category_change(account) {
@@ -907,17 +991,33 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     }
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     if op == "remove-account" {
-        let _only = lock
-            .try_write()
-            .map_err(|_| "Wait for this mailbox to finish its current work, then try again.")?;
+        // The lock guards no data, so a panic that poisoned it leaves nothing to repair.
+        let _only = match lock.try_write() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                lock.clear_poison();
+                e.into_inner()
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err("Wait for this mailbox to finish its current work, then try again.".into());
+            }
+        };
         return run(s, account, req);
     }
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     // Queued work for a mailbox removed while it waited must not recreate its data.
-    s.config(account)?;
+    if s.try_config(account)?.is_none() {
+        if op == "due" {
+            return Ok(json!({}));
+        }
+        return Err("Account not found".into());
+    }
     run(s, account, req)
 }
 fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
+    run_at(s, account, req, Utc::now())
+}
+pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -> Result<Value> {
     let op = val(&req, "/op");
     let b = &req["body"];
     let id = val(&req, "/id");
@@ -1003,6 +1103,102 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             let (_, bytes) = crate::attachments::decode(file)?;
             crate::attachments::write(&path, &bytes)?;
             return Ok(json!({"message":format!("Saved {}.", path.display())}));
+        }
+        "due" => {
+            let Ok(_guard) = AccountSync::claim(s, &format!("timed/{account}")) else {
+                return Ok(json!({}));
+            };
+            return crate::reminders::Clock::mail_due(s, account, now);
+        }
+        "snooze" | "wake" => {
+            let config = s.config(account)?;
+            let inbox = crate::timed::folder(&config, "role", "inbox").ok_or("No Inbox for this account.")?;
+            let action = if op == "snooze" {
+                crate::timed::future(&req["at"], now)?;
+                if config["provider"] == "sample" && crate::timed::folder(&config, "name", "Snoozed").is_none() {
+                    s.change_folders(account, None, Some("Snoozed"))?;
+                }
+                let target =
+                    crate::timed::folder(&s.config(account)?, "name", "Snoozed").unwrap_or_else(|| "@snoozed".into());
+                json!({"type":"snooze","value":target,"at":req["at"],"inbox":inbox})
+            } else {
+                json!({"type":"wake","at":req["at"],"inbox":inbox,"now":now.timestamp_micros()})
+            };
+            if b["messages"].is_array() {
+                let mut body = b.clone();
+                body["action"] = action;
+                return run_at(s, account, json!({"op":"conversation","body":body}), now);
+            }
+            s.mail_action(account, &id, action)?;
+        }
+        "flush-moves" => {
+            // The user just asked for this move: skip any offline backoff.
+            s.mail_retries.reset(account, "");
+            flush_moves(s, account)?
+        }
+        "schedule-change" => {
+            // Only the provider worker waits. Re-read the revision and time
+            // after a concurrent timer pass has had a chance to finish.
+            let started = std::time::Instant::now();
+            let key = format!("timed/{account}");
+            let _guard = loop {
+                if let Ok(guard) = AccountSync::claim(s, &key) {
+                    break guard;
+                }
+                if started.elapsed() >= std::time::Duration::from_secs(3) {
+                    return Err("Scheduled mail is still being processed. Try the change again shortly.".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            };
+            let mut draft = s.record(account, "drafts", &id)?;
+            let now = now + started.elapsed();
+            if !draft["sendAt"].is_number() || draft["revision"] != req["revision"] {
+                return Err(crate::store::STALE_DRAFT.into());
+            }
+            if req["at"].is_number() {
+                crate::timed::future(&req["at"], now)?;
+            }
+            let mut missing = false;
+            if let Some(remote) = draft["serverSchedule"].as_str().map(str::to_owned) {
+                let at = draft["sendAt"].as_i64().ok_or("Invalid scheduled time")?;
+                let remaining = at.saturating_sub(now.timestamp());
+                if remaining <= 60 {
+                    return Err(crate::timed::TOO_CLOSE.into());
+                }
+                let deadline = Utc::now().timestamp().saturating_add(remaining - 60);
+                draft["cancelling"] = json!(true);
+                draft = s.store_item(account, "drafts", draft, false)?;
+                let result = call(s, &s.config(account)?, json!({"op":"cancel-schedule","remote":remote,"deadline":deadline}))?;
+                match result["state"].as_str() {
+                    Some("sent") => {
+                        s.expire_schedule(account, &id, &draft["revision"])?;
+                        return Ok(json!({"sent":true}));
+                    }
+                    Some("missing") => {
+                        missing = true;
+                    }
+                    Some("cancelled") => (),
+                    _ => return Err("Could not verify cancellation. Check Outlook.".into()),
+                }
+            }
+            crate::timed::clear_schedule(&mut draft);
+            if missing {
+                draft["deliveryNote"] = json!("Outlook schedule missing. Check Sent before resending.");
+            }
+            s.mail_retries.reset(account, &id);
+            if req["cancel"] == true || s.config(account)?["provider"] == "outlook" {
+                draft = s.store_item(account, "drafts", draft, false)?;
+            }
+            if missing {
+                return Ok(json!({"cancelled":true,"notice":draft["deliveryNote"],"id":id,"revision":draft["revision"]}));
+            }
+            if req["cancel"] == true {
+                return Ok(json!({"cancelled":true,"edit":req["edit"],"id":id,"revision":draft["revision"]}));
+            }
+            if req["at"].is_number() {
+                draft["sendAt"] = req["at"].clone();
+            }
+            return run_at(s, account, json!({"op":"send","body":draft,"replacement":true}), now);
         }
         "mail" => {
             s.mail_action(account, &id, b.clone())?;
@@ -1484,6 +1680,12 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             let mut draft = b.clone();
             if op == "send" {
                 let to = required(b, "/to")?;
+                for field in ["to", "cc", "bcc"] {
+                    let addresses = crate::provider::mime::recipients(b[field].as_str().unwrap_or(""))?;
+                    if field == "to" && addresses.is_empty() {
+                        return Err("Enter a recipient.".into());
+                    }
+                }
                 if !to.contains('@')
                     || ["to", "cc", "bcc", "subject"]
                         .iter()
@@ -1521,10 +1723,21 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             // A save of an existing draft names the revision its form started
             // from (none for drafts stored before revisions: 0). The store
             // checks it again inside the write.
+            let needs_edit = op == "send" && req["edited"] != true;
+            const CHECK_SENT: &str = "Check Sent, then explicitly edit the draft before sending again.";
+            if needs_edit && draft["deliveryNote"].is_string() {
+                return Err(CHECK_SENT.into());
+            }
             if draft["id"].is_string() {
                 let expected = draft["revision"].as_u64().unwrap_or(0);
                 draft["revision"] = json!(expected);
                 if let Some(saved) = draft["id"].as_str().and_then(|id| s.record(account, "drafts", id).ok()) {
+                    if needs_edit && saved["deliveryNote"].is_string() {
+                        return Err(CHECK_SENT.into());
+                    }
+                    if saved["serverSchedule"].is_string() {
+                        return Err("Check delivery in Scheduled before editing or resending.".into());
+                    }
                     if saved["revision"].as_u64().unwrap_or(0) != expected {
                         return Err(crate::store::STALE_DRAFT.into());
                     }
@@ -1544,42 +1757,87 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                 draft.as_object_mut().unwrap().remove(field);
             }
             let config = s.config(account)?;
-            draft = s.store_item(account, "drafts", draft, op == "send")?;
+            let due = req["due"] == true;
+            if let Some(source) = draft["replySource"].as_str().filter(|_| !due) {
+                if let Ok(m) = s.record(account, "Mail", source) {
+                    draft["replyRemote"] = m["remote"].clone();
+                    draft["inReplyTo"] = m["internetMessageId"].clone();
+                    let refs = format!("{} {}", val(&m, "/references"), val(&m, "/internetMessageId"));
+                    draft["references"] = json!(refs.trim());
+                }
+            }
+            if !due {
+                let at = draft["sendAt"].take();
+                crate::timed::clear_schedule(&mut draft);
+                if op == "send" && at.is_number() {
+                    draft["sendAt"] = at;
+                }
+            }
+            let scheduled = !due && op == "send" && draft["sendAt"].is_number();
+            if scheduled {
+                crate::timed::future(&draft["sendAt"], now)?;
+            }
+            let local_schedule = scheduled && config["provider"] != "outlook";
+            draft = s.store_item(account, "drafts", draft, op == "send" && !local_schedule)?;
+            if local_schedule {
+                return Ok(json!({"scheduled":true,"id":draft["id"],"revision":draft["revision"]}));
+            }
             let id = required(&draft, "/id")?;
             let revision = draft["revision"].clone();
             if op == "draft" {
                 return Ok(json!({"id":id,"revision":revision}));
             }
 
-            if let Some(source) = draft["replySource"].as_str() {
-                if let Ok(m) = s.record(account, "Mail", source) {
-                    draft["replyRemote"] = m["remote"].clone();
-                    draft["inReplyTo"] = m["internetMessageId"].clone();
-                    draft["references"] = m["internetMessageId"].clone();
-                }
-            }
             let local = config["provider"] == "sample";
             let result = if local {
                 json!({"ok":true})
             } else {
-                match Transport::open(s, &config, json!({"op":"send","body":draft})) {
+                match Transport::open(
+                    s,
+                    &config,
+                    json!({"op":"send","body":draft,"checkpoint":scheduled || req["replacement"] == true,"due":due,"replacement":req["replacement"] == true}),
+                ) {
                     Ok(mut t) => t
                         .read()
+                        .and_then(|event| {
+                            if let Some(remote) = event["prepared"].as_str() {
+                                s.checkpoint_send(account, &id, remote)?;
+                                t.write(&json!({"continue":true}))?;
+                                t.read()
+                            } else {
+                                Ok(event)
+                            }
+                        })
                         .unwrap_or_else(|e| json!({"error":e.to_string(),"uncertain":true})),
                     Err(e) => json!({"error":e.to_string()}),
                 }
             };
+            if scheduled && result["ok"] == true {
+                s.finish_send(account, &id, "scheduled", result)?;
+                return Ok(json!({"scheduled":true,"id":id,"revision":revision}));
+            }
             let status = if result["ok"] == true {
                 "ok"
             } else if result["uncertain"] == true {
                 "uncertain"
+            } else if due && result["permanent"] == true {
+                "permanent"
+            } else if due {
+                "retry"
             } else {
                 "failed"
             };
-            s.finish_send(account,&id,status,json!({"folder":"Sent","subject":draft["subject"],"body":{"content":draft["body"]},"isRead":true,"receivedDateTime":Utc::now().to_rfc3339(),"from":{"emailAddress":{"name":config["email"]}}}))?;
+            let settlement = if local {
+                json!({"folder":"Sent","subject":draft["subject"],"body":{"content":draft["body"]},
+                    "isRead":true,"receivedDateTime":now.to_rfc3339(),"from":{"emailAddress":{"name":config["email"]}}})
+            } else {
+                json!({"now":now.timestamp(),"error":result["error"]})
+            };
+            s.finish_send(account, &id, status, settlement)?;
             if status != "ok" {
-                return Ok(json!({"error":result["error"],"draftId":id,"revision":revision}));
+                return Ok(json!({"error":result["error"],"draftId":id,"revision":revision,"retry":status=="retry","permanent":status=="permanent","uncertain":status=="uncertain"}));
             }
+            return Ok(json!({"ok":true,"id":id,"revision":revision,"notice":result["notice"]}));
         }
         _ => return Err("Unknown operation.".into()),
     }
@@ -1611,4 +1869,22 @@ fn only_definitive_category_refusals_can_abandon_restore() {
     }
     assert!(!refused(&json!({"status":400,"error":crate::categories::NEEDS_CONSENT})));
     assert!(refused(&json!({"status":409,"error":"conflict"})));
+}
+
+#[test]
+fn schedule_change_waits_for_a_timer_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let d = s.store_item("sample", "drafts", json!({"sendAt":1800000100}), false).unwrap();
+    let guard = AccountSync::claim(&s, "timed/sample").unwrap();
+    std::thread::scope(|scope| {
+        let change = scope.spawn(|| {
+            let req = json!({"op":"schedule-change","id":d["id"],"revision":d["revision"],"cancel":true});
+            run_at(&s, "sample", req, DateTime::from_timestamp(1800000000, 0).unwrap()).unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(guard);
+        assert_eq!(change.join().unwrap()["cancelled"], true);
+    });
 }
