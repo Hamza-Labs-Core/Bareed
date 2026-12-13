@@ -131,6 +131,9 @@ pub struct ImapState {
     pub forget_flags: bool,
     /// When true, advertises PERMANENTFLAGS (\Seen \Flagged \*) and persists custom keywords.
     pub allow_keywords: bool,
+    pub readonly: bool,
+    pub refuse_select: bool,
+    pub selects: usize,
     /// Optional override for the SELECT PERMANENTFLAGS response:
     /// `None` uses `allow_keywords`; `Some(None)` omits PERMANENTFLAGS;
     /// `Some(Some(flags))` sends `* OK [PERMANENTFLAGS (<flags>)]`.
@@ -176,6 +179,13 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     c.say(r#"* LIST (\Noselect) "/" "Labels""#);
                 }
                 ("SELECT" | "EXAMINE", _) => {
+                    if cmd == "SELECT" {
+                        s.selects += 1;
+                        if s.refuse_select {
+                            c.say(&format!("{tag} NO insufficient rights"));
+                            continue;
+                        }
+                    }
                     selected = rest.trim_matches('"').to_owned();
                     let (n, v) = if selected == "INBOX" { (1, 42) } else { (0, 99) };
                     c.say(&format!("* {n} EXISTS"));
@@ -243,7 +253,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 }
                 _ => {}
             }
-            c.say(&format!("{tag} OK completed"));
+            if cmd == "SELECT" && s.readonly {
+                c.say(&format!("{tag} OK [READ-ONLY] selected"));
+            } else {
+                c.say(&format!("{tag} OK completed"));
+            }
         }
     })
 }

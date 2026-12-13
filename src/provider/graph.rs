@@ -780,14 +780,27 @@ impl Graph {
         })?;
         Ok(out)
     }
+    // Only failures that could hide a committed mutation are uncertain.
+    fn category_write(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+        let response = match self.call(method, path, &[], body)? {
+            Ok(r) => r,
+            Err(e) if net::never_sent(&e) => return Err(e.into()),
+            Err(e) => return Err(Box::new(Uncertain(e.to_string()))),
+        };
+        let status = response.status().as_u16();
+        if (400..500).contains(&status) && !matches!(status, 408 | 429) {
+            return Err(Box::new(Status(status, String::new())));
+        }
+        Self::read(response).map_err(|e| Box::new(Uncertain(e.to_string())) as _)
+    }
+
     /// Creates one category in the Outlook master list: POST /me/outlook/masterCategories.
     pub fn create_category(&self, name: &str, color: &str) -> Result<Value> {
         let name = crate::categories::clean_name(name)?;
         let color = crate::categories::normalize_color(color)?;
-        self.req(
+        self.category_write(
             "POST",
             "/me/outlook/masterCategories",
-            &[],
             Some(&json!({"displayName":name,"color":color})),
         )
     }
@@ -803,7 +816,7 @@ impl Graph {
     }
     /// Deletes an Outlook master category: DELETE /me/outlook/masterCategories/{id}.
     pub fn delete_category(&self, id: &str) -> Result<()> {
-        match self.req("DELETE", &format!("/me/outlook/masterCategories/{}", quote(id)), &[], None) {
+        match self.category_write("DELETE", &format!("/me/outlook/masterCategories/{}", quote(id)), None) {
             Ok(_) => Ok(()),
             Err(e) if status_of(e.as_ref()) == Some(404) => Ok(()),
             Err(e) => Err(e),

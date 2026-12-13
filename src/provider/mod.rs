@@ -154,7 +154,7 @@ fn with_settings<T>(
     needs_consent: &str,
     f: impl Fn(&graph::Graph) -> Result<T>,
 ) -> Result<T> {
-    match f(g) {
+    let result = (|| match f(g) {
         Ok(v) => Ok(v),
         Err(e) if matches!(graph::status_of(e.as_ref()), Some(401 | 403)) => {
             let (token, fresh) = oauth::settings_access(config, env, needs_consent)?;
@@ -170,7 +170,15 @@ fn with_settings<T>(
             })
         }
         Err(e) => Err(e),
+    })();
+    if needs_consent == crate::categories::NEEDS_CONSENT {
+        let missing = matches!(&result, Err(e) if e.to_string() == needs_consent);
+        if missing || (result.is_ok() && config["categoryConsentMissing"] == true) {
+            config["categoryConsentMissing"] = json!(missing);
+            io.emit(&json!({"credentials":{"categoryConsentMissing":missing}}))?;
+        }
     }
+    result
 }
 
 pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
@@ -265,9 +273,6 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                             Ok(json!(g.master_categories()?))
                         }) {
                             Ok(list) => io.emit(&json!({"masterCategories":list}))?,
-                            Err(e) if e.to_string() == crate::categories::NEEDS_CONSENT => {
-                                io.emit(&json!({"credentials":{"categoryConsentMissing":true}}))?;
-                            }
                             Err(_) => {}
                         }
                     }

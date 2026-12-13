@@ -208,6 +208,38 @@ pub(crate) fn apply_category_toggle(current: &[String], name: &str, add: bool) -
     assigned
 }
 
+#[derive(Default)]
+struct PendingCategories {
+    clicks: Vec<(String, bool, CategoryToggle)>,
+    confirmed: std::collections::HashMap<(String, bool, String), Vec<String>>,
+}
+
+impl PendingCategories {
+    fn track(&mut self, account: String, calendar: bool, toggle: CategoryToggle) {
+        self.confirmed.entry((account.clone(), calendar, toggle.item_id.clone()))
+            .or_insert_with(|| toggle.previous.clone());
+        self.clicks.push((account, calendar, toggle));
+    }
+
+    fn finish(&mut self, account: &str, calendar: bool, toggle: &CategoryToggle, result: Option<&Value>) -> Option<Vec<String>> {
+        let index = self.clicks.iter().position(|(a, cal, t)| a == account && *cal == calendar && t == toggle)?;
+        self.clicks.remove(index);
+        let key = (account.to_owned(), calendar, toggle.item_id.clone());
+        let mut base = self.confirmed.remove(&key)?;
+        if let Some(v) = result {
+            base = if v["categories"].is_array() {
+                categories::names_of(v)
+            } else {
+                apply_category_toggle(&base, &toggle.name, toggle.added)
+            };
+        }
+        if self.clicks.iter().any(|(a, cal, t)| a == account && *cal == calendar && t.item_id == toggle.item_id) {
+            self.confirmed.insert(key, base.clone());
+        }
+        Some(overlay_toggles(base, &self.clicks, account, calendar, &toggle.item_id))
+    }
+}
+
 fn overlay_toggles(mut cats: Vec<String>, pending: &[(String, bool, CategoryToggle)], account: &str, calendar: bool, item: &str) -> Vec<String> {
     for (a, cal, t) in pending {
         if a == account && *cal == calendar && t.item_id == item {
@@ -309,7 +341,7 @@ pub struct Workspace {
     auto_reply_due: std::cell::Cell<Option<chrono::DateTime<chrono::Utc>>>,
     /// Optimistic category toggle awaiting dispatch, for rollback on rejection/failure.
     last_category_toggle: Option<CategoryToggle>,
-    pending_toggles: Vec<(String, bool, CategoryToggle)>,
+    pending_toggles: PendingCategories,
 }
 impl Workspace {
     pub fn new(reader: crate::reader::Reader, accounts: Vec<Account>) -> Result<Self> {
@@ -361,7 +393,7 @@ impl Workspace {
             auto_reply_versions: Default::default(),
             auto_reply_due: Default::default(),
             last_category_toggle: None,
-            pending_toggles: vec![],
+            pending_toggles: PendingCategories::default(),
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
@@ -2087,28 +2119,21 @@ impl Workspace {
         self.sync_category_ui(ui);
     }
     pub fn track_category_toggle(&mut self, toggle: CategoryToggle) {
-        self.pending_toggles.push((self.current().id.clone(), self.section == "Calendar", toggle));
+        self.pending_toggles.track(self.current().id.clone(), self.section == "Calendar", toggle);
     }
     fn overlay_pending(&self, cats: Vec<String>) -> Vec<String> {
-        overlay_toggles(cats, &self.pending_toggles, &self.current().id, self.section == "Calendar", &self.selected_id)
+        overlay_toggles(cats, &self.pending_toggles.clicks, &self.current().id, self.section == "Calendar", &self.selected_id)
     }
     // Called before the form/version check. The user can open an unrelated
     // editor while the worker is still waiting for Graph.
-    pub fn finish_category_toggle(&mut self, account: &str, toggle: &CategoryToggle, result: Option<&Value>, ui: &Desktop) {
-        let Some(index) = self.pending_toggles.iter().position(|(a, _, t)| a == account && t == toggle) else { return };
-        let (_, calendar, _) = self.pending_toggles.remove(index);
+    pub fn finish_category_toggle(&mut self, account: &str, calendar: bool, toggle: &CategoryToggle, result: Option<&Value>, ui: &Desktop) {
+        let Some(shown) = self.pending_toggles.finish(account, calendar, toggle, result) else { return };
         if self.current().id != account || self.selected_id != toggle.item_id
             || calendar != (self.section == "Calendar") || !self.selected.is_object()
         {
             return;
         }
-        let current = categories::names_of(&self.selected);
-        let confirmed = match result {
-            None => revert_category_toggle_list(&current, toggle, false),
-            Some(v) if v["categories"].is_array() => categories::names_of(v),
-            Some(_) => apply_category_toggle(&current, &toggle.name, toggle.added),
-        };
-        self.selected["categories"] = json!(self.overlay_pending(confirmed));
+        self.selected["categories"] = json!(shown);
         self.sync_category_ui(ui);
     }
     /// Opens the Manage / New Category dialog behind the Categorize menu.
@@ -3149,6 +3174,20 @@ mod account_settings_tests {
         assert!(opts[0].checked && opts[0].has_color, "case-insensitive check for Bills");
         assert!(!opts[1].checked, "Work unchecked");
         assert!(opts[4].checked && !opts[4].has_color && opts[4].name == "Legacy", "non-master assigned category still uncheckable");
+    }
+
+    #[test]
+    fn failed_double_toggle_returns_to_confirmed_baseline_for_each_kind() {
+        let mut pending = PendingCategories::default();
+        let add = CategoryToggle { item_id: "1".into(), previous: vec![], name: "B".into(), added: true };
+        let remove = CategoryToggle { previous: vec!["B".into()], added: false, ..add.clone() };
+        pending.track("a".into(), false, add.clone());
+        pending.track("a".into(), true, add.clone());
+        pending.track("a".into(), true, remove.clone());
+        assert_eq!(pending.finish("a", true, &add, None), Some(vec![]));
+        assert_eq!(pending.finish("a", true, &remove, None), Some(vec![]));
+        assert_eq!(pending.finish("a", false, &add, Some(&json!({}))), Some(vec!["B".into()]));
+        assert!(pending.confirmed.is_empty());
     }
 
     #[test]

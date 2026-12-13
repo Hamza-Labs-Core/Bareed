@@ -211,21 +211,51 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
 }
 // One bounded job per account per turn. A restart picks up committed master
 // edits even for local calendars and accounts without automatic sync.
+fn rename_retry(error: &str, attempts: u32) -> Option<std::time::Duration> {
+    match error {
+        "Account not found" | "Category not found." | "Cannot authenticate cached record" => None,
+        _ => Some(std::time::Duration::from_millis(250 << attempts.min(7))),
+    }
+}
+
+#[test]
+fn rename_retry_is_bounded_and_stops_for_removed_accounts() {
+    assert!(rename_retry("busy", 0) < rename_retry("busy", 1));
+    assert_eq!(rename_retry("busy", 7), rename_retry("busy", u32::MAX));
+    assert!(rename_retry("Account not found", 0).is_none());
+}
+
 fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::Sender<String> {
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
-        let mut pending = std::collections::VecDeque::new();
+        use std::time::Instant;
+        let mut pending = std::collections::VecDeque::<(String, Instant, u32)>::new();
         loop {
-            if pending.is_empty() {
-                let Ok(account) = rx.recv() else { break };
-                pending.push_back(account);
-            }
             for account in rx.try_iter() {
-                if !pending.contains(&account) {
-                    pending.push_back(account);
+                if !pending.iter().any(|(a, _, _)| a == &account) {
+                    pending.push_back((account, Instant::now(), 0));
                 }
             }
-            let account = pending.pop_front().unwrap();
+            let now = Instant::now();
+            let Some(index) = pending.iter().position(|(_, at, _)| *at <= now) else {
+                let next = pending.iter().map(|(_, at, _)| *at).min();
+                let account = match next {
+                    Some(at) => match rx.recv_timeout(at.saturating_duration_since(now)) {
+                        Ok(a) => a,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(_) => break,
+                    },
+                    None => match rx.recv() {
+                        Ok(a) => a,
+                        Err(_) => break,
+                    },
+                };
+                if !pending.iter().any(|(a, _, _)| a == &account) {
+                    pending.push_back((account, Instant::now(), 0));
+                }
+                continue;
+            };
+            let (account, _, attempts) = pending.remove(index).unwrap();
             let result = jobs::execute(&store, &account, json!({"op":"continue-rename"}));
             let (status, done) = match result {
                 Ok(v) if v.is_null() => continue,
@@ -234,11 +264,17 @@ fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::
                     if v["done"] == true {
                         (format!("Category renamed. Updated {count} messages."), true)
                     } else {
-                        pending.push_back(account.clone());
+                        pending.push_back((account.clone(), Instant::now(), 0));
                         (format!("Renaming category... Updated {count} messages."), false)
                     }
                 }
-                Err(e) => (format!("Category rename paused. {e}"), true),
+                Err(e) => {
+                    let retry = rename_retry(&e.to_string(), attempts);
+                    if let Some(delay) = retry {
+                        pending.push_back((account.clone(), Instant::now() + delay, attempts.saturating_add(1)));
+                    }
+                    (format!("Category rename paused. {e}"), retry.is_none())
+                }
             };
             let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
                 if w.current().id == account && ui.get_form().is_empty() {
@@ -340,7 +376,7 @@ fn workers(
                     }
                     if let Some(toggle) = &category_toggle {
                         let confirmed = result.as_ref().ok().filter(|v| !v["error"].is_string());
-                        w.finish_category_toggle(&account, toggle, confirmed, &ui);
+                        w.finish_category_toggle(&account, op == "event-categories", toggle, confirmed, &ui);
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
                     let other_account = matches!(op.as_str(), "remove-account" | "signature" | "auto-replies" | "auto-replies-read");

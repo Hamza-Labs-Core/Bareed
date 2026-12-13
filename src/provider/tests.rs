@@ -1143,3 +1143,53 @@ fn imap_empty_omitted_specific_permanentflags_oversized_unicode_and_stored_spell
     );
     c.logout();
 }
+
+#[test]
+fn readonly_and_acl_mailboxes_sync_locally_and_cache_keyword_access_by_validity() {
+    for refuse in [false, true] {
+        let cert = cert();
+        let state = Arc::new(Mutex::new(ImapState {
+            allow_keywords: true, readonly: !refuse, refuse_select: refuse, ..Default::default()
+        }));
+        let port = imap(cert.server.clone(), state.clone());
+        let config = json!({"provider":"imap"});
+        let mut c = imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
+        c.login("user", "pw").unwrap();
+        let key = imap::remote_key("INBOX", 42, 7);
+        let mut cursors = json!({});
+        for expected in [1, 1, 2] {
+            if expected == 2 {
+                cursors["INBOX"]["validity"] = json!(41);
+            }
+            let (mut io, out) = capture(&[json!([key])]);
+            imap::sync(&mut io, &config, &mut c, &[json!({"id":"INBOX"})], &cursors).unwrap();
+            let rows = events(&out);
+            assert!(rows.iter().any(|e| e["heads"][0]["localCategories"] == true));
+            assert!(rows.iter().any(|e| e["message"]["localCategories"] == true));
+            for e in rows.iter().filter(|e| e["cursor"] == "INBOX") {
+                cursors["INBOX"] = e["value"].clone();
+            }
+            assert_eq!(state.lock().unwrap().selects, expected);
+        }
+        imap::apply(&config, &mut c, &key, &json!({"type":"categorize","value":"Work"})).unwrap();
+        assert!(state.lock().unwrap().stored.is_empty());
+    }
+}
+
+#[test]
+fn graph_category_mutations_distinguish_refusal_from_uncertain_delivery() {
+    for status in [0, 400, 408, 422, 429, 500, 503] {
+        let (url, _) = http(move |_| (status, "{}".into()));
+        let graph = graph::Graph::new("live", &test_env(&url));
+        for error in [graph.create_category("New", "preset0").unwrap_err(), graph.delete_category("old").unwrap_err()] {
+            let failure = provider_error(error.as_ref());
+            assert_eq!(failure["uncertain"], matches!(status, 0 | 408 | 429 | 500 | 503), "{status}");
+        }
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let graph = graph::Graph::new("live", &test_env(&url));
+    let error = graph.create_category("New", "preset0").unwrap_err();
+    assert_eq!(provider_error(error.as_ref())["uncertain"], false);
+}

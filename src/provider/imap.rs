@@ -255,6 +255,7 @@ pub struct Fetched {
     pub internal_date: Option<String>,
 }
 pub struct Mailbox {
+    pub readonly: bool,
     pub validity: u64,
     pub permanent_flags: Vec<String>,
 }
@@ -470,6 +471,7 @@ impl Imap {
             }
         }
         Ok(Mailbox {
+            readonly: readonly || r.text.split_whitespace().next().is_some_and(|v| v.eq_ignore_ascii_case("[READ-ONLY]")),
             validity: validity.ok_or("The mail server did not report UIDVALIDITY.")?,
             permanent_flags: permanent,
         })
@@ -731,9 +733,24 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
     }
     for folder in folders.iter().filter(|f| f["role"] != "label") {
         let fid = val(folder, "/id");
-        let meta = c.select(&fid, proton)?;
+        // EXAMINE preserves Recent. Probe write access only for a new
+        // mailbox generation, since EXAMINE itself reports read-only flags.
+        let mut meta = c.select(&fid, true)?;
+        let previous = &cursors[&fid];
+        let cached = previous["keywords"].as_bool()
+            .filter(|_| previous["validity"].as_u64() == Some(meta.validity));
+        let keywords = if proton {
+            false
+        } else if let Some(known) = cached {
+            known
+        } else {
+            meta = c.select(&fid, false).or_else(|_| c.select(&fid, true))?;
+            let allowed = !meta.readonly && allows_arbitrary_keywords(&meta.permanent_flags);
+            io.emit(&json!({"cursor":fid,"value":{"validity":meta.validity,"keywords":allowed}}))?;
+            allowed
+        };
         let validity = meta.validity;
-        let no_keywords = !allows_arbitrary_keywords(&meta.permanent_flags);
+        let no_keywords = !keywords;
         let ids = c.search_all()?;
         io.emit(&json!({"begin":fid}))?;
         for chunk in ids.chunks(64) {
@@ -805,7 +822,10 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
     if config["provider"] == "proton" && matches!(kind.as_str(), "categorize" | "uncategorize") {
         return Ok(remote.to_owned());
     }
-    let meta = c.select(&folder, false)?;
+    let meta = match c.select(&folder, false) {
+        Err(_) if matches!(kind.as_str(), "categorize" | "uncategorize") => c.select(&folder, true)?,
+        result => result?,
+    };
     let fetched = if meta.validity != validity {
         BTreeMap::new()
     } else {
@@ -825,7 +845,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
         return Ok(remote_key(&value, v, new));
     }
     if matches!(kind.as_str(), "categorize" | "uncategorize") {
-        if !allows_arbitrary_keywords(&meta.permanent_flags) {
+        if meta.readonly || !allows_arbitrary_keywords(&meta.permanent_flags) {
             // Server does not advertise PERMANENTFLAGS \*: keep category locally only.
             return Ok(remote.to_owned());
         }
