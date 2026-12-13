@@ -504,6 +504,7 @@ impl Store {
             release.send(()).unwrap();
         });
     }
+    #[cfg(test)]
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_profile(root, true)
     }
