@@ -127,6 +127,11 @@ pub struct ImapState {
     pub seen: bool,
     pub login_tls: Option<bool>,
     pub moved_to: Option<String>,
+    pub snoozed_folder: bool,
+    pub gone: bool,
+    pub appended: Vec<u8>,
+    pub logged_out: bool,
+    pub scan_failure: &'static str,
     /// The server acknowledges STORE but forgets the flag.
     pub forget_flags: bool,
     /// More LIST lines after the fixture's own, such as `(\Junk) "/" "Bulk"`.
@@ -226,7 +231,28 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         c.say(&format!("* LIST {line}"));
                     }
                 }
+                ("CREATE", _) if rest.contains("Denied") => {
+                    c.say(&format!("{tag} NO Cannot create mailbox"));
+                    continue;
+                }
+                ("CREATE", _) if rest.contains("Snoozed") => {
+                    if s.snoozed_folder {
+                        c.say(&format!("{tag} NO Cannot create mailbox"));
+                        continue;
+                    }
+                    s.snoozed_folder = true;
+                }
+                ("APPEND", _) => {
+                    assert!(rest.starts_with(r#""Sent Mail" (\Seen) "#));
+                    let n = rest.rsplit_once('{').unwrap().1.trim_end_matches('}').parse().unwrap();
+                    c.say("+ ready");
+                    s.appended = c.read_exact(n);
+                    c.line();
+                }
                 ("LIST", _) => {
+                    if s.snoozed_folder {
+                        c.say(r#"* LIST (\HasNoChildren) "/" "Folders/Snoozed""#);
+                    }
                     c.say(r#"* LIST (\HasNoChildren) "/" "INBOX""#);
                     c.say(r#"* LIST (\HasNoChildren \Archive) "/" "Archive""#);
                     c.say(r#"* LIST (\Noselect) "/" "Labels""#);
@@ -252,6 +278,22 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     c.say(&format!("{tag} {reply}"));
                     continue;
                 }
+                ("SELECT", _) if !s.scan_failure.is_empty() => {
+                    c.say(&format!("{tag} NO Cannot select"));
+                    continue;
+                }
+                ("EXAMINE", _) if rest.contains("Snoozed") && s.scan_failure == "examine" => {
+                    c.say(&format!("{tag} NO Not accessible"));
+                    continue;
+                }
+                ("EXAMINE", _) if s.scan_failure == "disconnect" => {
+                    c.drop_connection();
+                    return;
+                }
+                ("UID", "SEARCH") if selected == "Folders/Snoozed" && s.scan_failure == "search" => {
+                    c.say(&format!("{tag} BAD Search not supported"));
+                    continue;
+                }
                 ("SELECT" | "EXAMINE", _) => {
                     selected = rest.trim_matches('"').to_owned();
                     let n = s.messages().iter().filter(|m| m.0 == selected).count();
@@ -263,6 +305,9 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 ("UID", "SEARCH") if s.hang_up_on_lookup && rest.to_uppercase().contains("HEADER MESSAGE-ID") => return,
                 ("UID", "SEARCH") if s.odd_search && rest.to_uppercase().contains("HEADER MESSAGE-ID") => {
                     // Answers OK with no `* SEARCH` line (incomplete/odd search answer).
+                }
+                ("UID", "SEARCH") if s.snoozed_folder && s.extra.is_empty() => {
+                    c.say(if selected == "INBOX" { "* SEARCH 7" } else { "* SEARCH" });
                 }
                 ("UID", "SEARCH") => {
                     let all = rest.to_uppercase().contains("SEARCH ALL");
@@ -289,6 +334,10 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         .map(|m| m.1.to_string())
                         .collect();
                     c.say(&format!("* SEARCH {}", uids.join(" ")).trim_end());
+                }
+                ("UID", "FETCH") if s.gone && selected == "Folders/Snoozed" => (),
+                ("UID", "FETCH") if selected == "Folders/Snoozed" && s.messages().iter().all(|m| m.0 != "Folders/Snoozed") => {
+                    c.say("* 1 FETCH (UID 12 FLAGS ())");
                 }
                 ("UID", "FETCH") => {
                     let set: Vec<u32> = rest.split(' ').nth(1).unwrap_or("").split(',').filter_map(|u| u.parse().ok()).collect();
@@ -348,10 +397,15 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         s.elsewhere = Some(target.clone()).filter(|t| t != "INBOX");
                     }
                     s.moved_to = Some(target);
-                    c.say("* OK [COPYUID 99 7 12] moved");
+                    c.say(if selected == "Folders/Snoozed" {
+                        "* OK [COPYUID 42 12 7] moved"
+                    } else {
+                        "* OK [COPYUID 99 7 12] moved"
+                    });
                     c.say("* 1 EXPUNGE");
                 }
                 ("LOGOUT", _) => {
+                    s.logged_out = true;
                     c.say("* BYE closing");
                     c.say(&format!("{tag} OK logged out"));
                     return;
@@ -371,6 +425,7 @@ pub struct SmtpState {
     /// Hang up after the message data instead of answering.
     pub drop_after_data: bool,
     pub reject_data: bool,
+    pub defer_once: bool,
     /// Answer the message data with an unexpected positive code.
     pub odd_data_reply: bool,
 }
@@ -402,6 +457,10 @@ pub fn smtp(tls: Arc<ServerConfig>, state: Arc<Mutex<SmtpState>>) -> u16 {
                     c.say(if data.contains("refused") { "550 no such user" } else { "250 OK" });
                 }
                 "DATA" => {
+                    if std::mem::take(&mut state.lock().unwrap().defer_once) {
+                        c.say("451 temporarily unavailable");
+                        continue;
+                    }
                     c.say("354 send data");
                     let mut body = vec![];
                     while let Some(l) = c.line() {

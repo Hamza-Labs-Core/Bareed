@@ -1,6 +1,6 @@
 [package]
 name = "bareed-desktop"
-version = "0.6.3"
+version = "0.6.5"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -50,8 +50,10 @@ rfd = "0.18"
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "tls12", "logging"] }
 # Time zones from the IANA database bundled in the binary (jiff-tzdb), the
 # same data on every platform; jiff-tzdb is named so tests can check its version.
-jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always", "tz-system"] }
 jiff-tzdb = "1.0.0"
+# The system's IANA zone name (already used by chrono), read with jiff's rules.
+iana-time-zone = "0.1.65"
 
 [target.'cfg(unix)'.dependencies]
 notify-rust = { version = "4", default-features = false, features = ["d"] }

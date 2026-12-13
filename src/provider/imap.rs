@@ -806,7 +806,7 @@ fn port(config: &Value, key: &str) -> Result<u16> {
 }
 /// TLS for this account: the pinned Bridge certificate for Proton, public roots otherwise.
 pub fn tls(config: &Value) -> Result<std::sync::Arc<rustls::ClientConfig>> {
-    if config["provider"] == "proton" {
+    if config["provider"] == "proton" || (cfg!(test) && config["testPinnedTls"] == true) {
         for k in ["imapHost", "smtpHost"] {
             if !matches!(val(config, &format!("/{k}")).as_str(), "localhost" | "127.0.0.1" | "::1") {
                 return Err("Proton Mail Bridge must be on this computer.".into());
@@ -1292,9 +1292,34 @@ fn locate_checked(config: &Value, c: &mut Imap, remote: &str, message: &Value) -
         None => unsure("The server has more than one copy of it."),
     }
 }
-/// Replays one queued local change on the server; returns the message's
-/// remote key afterwards (a move gives it a new one).
-pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Result<String> {
+/// A moved snoozed message has a new folder and UID. Look for its Message-ID
+/// without issuing any STORE or MOVE against the new copy.
+fn locate_timed(config: &Value, c: &mut Imap, action: &Value) -> Result<Value> {
+    let mid = val(action, "/messageId");
+    if !mid.is_empty() {
+        for f in folders(config, c)?.iter().filter(|f| f["role"] != "label" && f["synthetic"] != true) {
+            let name = val(f, "/id");
+            let meta = match c.select(&name, true) {
+                Err(e) if no_of(e.as_ref()).is_some() => continue,
+                result => result?,
+            };
+            let matches = match c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(mid.as_bytes())]) {
+                Err(e) if no_of(e.as_ref()).is_some() => continue,
+                result => result?,
+            };
+            for uid in matches {
+                if let Some(flags) = c.fetch(&[uid], "(FLAGS)")?.remove(&uid).and_then(|r| r.flags) {
+                    return Ok(json!({"gone":true,"folder":name,"isRead":mime::flags(&flags)["isRead"],
+                        "remote":remote_key(&name, meta.validity, uid.into())}));
+                }
+            }
+        }
+    }
+    Ok(json!({"gone":true}))
+}
+/// Replays one queued local change on the server; returns `{"remote": ...}`
+/// (or `{"gone": true, ...}` for conditional timed actions whose source moved).
+pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Result<Value> {
     let r: Value = serde_json::from_str(remote).map_err(|_| "Invalid remote message key.")?;
     let (folder, validity, uid) = (
         r[0].as_str().ok_or("Invalid remote message key.")?.to_owned(),
@@ -1312,21 +1337,36 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
     // Check the source message first, before creating any synthetic destination
     // folder: if it is gone or moved, the queue reconciles it instead of
     // leaving an empty folder behind.
+    let timed = action["source"].is_string();
+    if timed && action["source"] != folder {
+        return locate_timed(config, c, action);
+    }
     let meta = match c.select(&folder, false) {
-        Err(e) if has_code(e.as_ref(), "NONEXISTENT") => return Err(Box::new(super::Gone(SOURCE_GONE.into()))),
+        Err(e) if timed && no_of(e.as_ref()).is_some() => {
+            if c.list()?.iter().any(|(_, _, name)| name == &folder) {
+                return Err(e);
+            }
+            return locate_timed(config, c, action);
+        }
+        Err(e) if !timed && has_code(e.as_ref(), "NONEXISTENT") => {
+            return Err(Box::new(super::Gone(SOURCE_GONE.into())));
+        }
         other => other?,
     };
     if meta.validity != validity || !has_uid(c, uid)? {
+        if timed {
+            return locate_timed(config, c, action);
+        }
         return Err(Box::new(super::Gone(SOURCE_GONE.into())));
     }
     if label {
         // Copy into the virtual label mailbox while keeping the physical source.
         c.copy(uid, &value)?;
-        return Ok(remote.to_owned());
+        return Ok(json!({"remote":remote}));
     }
     if kind == "move" {
         if folder == value {
-            return Ok(remote.to_owned());
+            return Ok(json!({"remote":remote}));
         }
         // A move to Junk on a server without a Junk folder creates it first
         // (Bareed shows a Junk folder for every account), in the personal
@@ -1340,7 +1380,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
                     value = format!("{prefix}{value}");
                 }
                 if folder == value {
-                    return Ok(remote.to_owned());
+                    return Ok(json!({"remote":remote}));
                 }
                 if !listed.iter().any(|(_, _, name)| *name == value) {
                     if !c.has("MOVE") || !c.has("UIDPLUS") {
@@ -1372,7 +1412,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
         let Some((v, new)) = moved else {
             return Err("Move was submitted without a destination UID. Check the destination folder.".into());
         };
-        return Ok(remote_key(&value, v, new));
+        return Ok(json!({"remote":remote_key(&value, v, new)}));
     }
     let mark = match kind.as_str() {
         "categorize" => {
@@ -1400,7 +1440,36 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
     if has != add {
         return Err("The server did not retain the requested flag.".into());
     }
-    Ok(remote.to_owned())
+    Ok(json!({"remote":remote}))
+}
+pub fn append_sent(config: &Value, data: &[u8]) -> Result<()> {
+    let host = val(config, "/smtpHost").to_ascii_lowercase();
+    if config["provider"] == "proton" || matches!(host.as_str(), "smtp.gmail.com" | "smtp.googlemail.com") {
+        return Ok(());
+    }
+    append_copy(config, open(config)?, data)
+}
+pub(super) fn append_copy(config: &Value, mut c: Imap, data: &[u8]) -> Result<()> {
+    let result = append_message(config, &mut c, data);
+    c.logout();
+    result
+}
+fn append_message(config: &Value, c: &mut Imap, data: &[u8]) -> Result<()> {
+    let sent = match crate::timed::folder(config, "role", "sent") {
+        Some(id) => id,
+        None => folders(config, c)?
+            .into_iter()
+            .find(|f| f["role"] == "sent")
+            .map(|f| val(&f, "/id"))
+            .ok_or("No Sent folder found.")?,
+    };
+    c.command(&[
+        Arg::Raw("APPEND"),
+        Arg::Str(utf7_encode(&sent).as_bytes()),
+        Arg::Raw(r"(\Seen)"),
+        Arg::Str(data),
+    ])?;
+    Ok(())
 }
 pub fn create_folder(config: &Value, c: &mut Imap, name: &str) -> Result<()> {
     if config["provider"] == "proton" {
