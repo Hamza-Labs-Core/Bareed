@@ -49,10 +49,10 @@ impl std::fmt::Display for Gone {
 }
 impl std::error::Error for Gone {}
 
-/// The server explicitly rejected a conditional timed MOVE without executing
-/// it (Graph 4xx or IMAP tagged NO/BAD) after source preflight confirmed the
-/// message was still in its source folder, so the queue may safely clear its
-/// `attempted` checkpoint.
+/// The server definitively rejected a conditional timed MOVE without executing
+/// it (Graph 4xx or IMAP BAD / definitive refusal NO with no COPYUID/EXPUNGE/
+/// VANISHED evidence) after source preflight confirmed the message was still in
+/// its source folder, so the queue may safely clear its `attempted` checkpoint.
 #[derive(Debug)]
 pub struct MoveNotExecuted(pub Box<dyn std::error::Error>);
 impl std::fmt::Display for MoveNotExecuted {

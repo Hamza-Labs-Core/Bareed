@@ -70,8 +70,12 @@ enum IpcLine {
     Err(std::io::Error),
 }
 
+/// Small bound on buffered IPC lines so huge messages (up to `MAX_IPC_LINE`)
+/// cannot accumulate in memory while the consumer processes one line.
+const IPC_READER_BUFFER: usize = 2;
+
 fn spawn_ipc_reader(mut reader: Box<dyn BufRead + Send>) -> mpsc::Receiver<IpcLine> {
-    let (tx, rx) = mpsc::sync_channel(16);
+    let (tx, rx) = mpsc::sync_channel(IPC_READER_BUFFER);
     std::thread::spawn(move || {
         use std::io::Read;
         loop {

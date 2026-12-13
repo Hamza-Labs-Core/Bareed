@@ -525,6 +525,10 @@ pub struct Store {
     /// 0-based retry attempt number.
     #[cfg(test)]
     pub ack_hook: Mutex<Option<Box<dyn Fn(usize) + Send>>>,
+    /// One-shot hook run inside `merge_remote_once` / `remove_remote_once` right
+    /// after locking the hinted `record(Mail, id)` and before locking `remote`.
+    #[cfg(test)]
+    pub remote_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// RocksDB deadlock errors seen during retries, for lock-order regression tests.
     #[cfg(test)]
     pub deadlocks: AtomicU64,
@@ -678,6 +682,8 @@ impl Store {
             #[cfg(test)]
             ack_hook: Mutex::new(None),
             #[cfg(test)]
+            remote_hook: Mutex::new(None),
+            #[cfg(test)]
             deadlocks: AtomicU64::new(0),
             inline_cache: Default::default(),
             mail_retries: Default::default(),
@@ -723,6 +729,8 @@ impl Store {
                 #[cfg(test)]
                 ack_hook,
                 #[cfg(test)]
+                remote_hook,
+                #[cfg(test)]
                 deadlocks,
                 inline_cache,
                 mail_retries,
@@ -757,6 +765,8 @@ impl Store {
                 settle_hook,
                 #[cfg(test)]
                 ack_hook,
+                #[cfg(test)]
+                remote_hook,
                 #[cfg(test)]
                 deadlocks,
                 inline_cache,
@@ -6172,6 +6182,13 @@ impl Store {
             } else {
                 None
             };
+            #[cfg(test)]
+            if hinted.is_some() {
+                let hook = self.remote_hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             let Some(ptr) = tx.get_for_update(&rk, true)? else {
                 return Ok(());
             };
@@ -6419,21 +6436,31 @@ impl Store {
                 let migration = self.active_rename(&tx, account)?;
                 let mk = Self::record_key(account, "Mail", id);
                 let rk = key(&["remote", account, remote]);
-                let prelocked = if !remote.is_empty() {
+                // Pre-lock both `id` and any hinted owner of `remote` in sorted
+                // Mail-ID order BEFORE locking `rk`, so `ack` never takes
+                // `A -> remote -> B` against `merge_remote`/`remove_remote`'s `B -> remote`.
+                let hinted_other = if !remote.is_empty() {
                     let target = match hint_other.take() {
                         Some(o) => Some(o),
                         None => self.db.get(&rk)?.map(String::from_utf8).transpose()?,
                     };
-                    if let Some(other) = target.filter(|o| o.as_str() < id) {
-                        tx.get_for_update(Self::record_key(account, "Mail", &other), true)?;
-                        Some(other)
-                    } else {
-                        None
-                    }
+                    target.filter(|o| o != id)
                 } else {
                     None
                 };
-                let record = tx.get_for_update(&mk, true)?;
+                let (record, prelocked) = match hinted_other {
+                    Some(other) if other.as_str() < id => {
+                        let theirs = tx.get_for_update(Self::record_key(account, "Mail", &other), true)?;
+                        let ours = tx.get_for_update(&mk, true)?;
+                        (ours, Some((other, theirs)))
+                    }
+                    Some(other) => {
+                        let ours = tx.get_for_update(&mk, true)?;
+                        let theirs = tx.get_for_update(Self::record_key(account, "Mail", &other), true)?;
+                        (ours, Some((other, theirs)))
+                    }
+                    None => (tx.get_for_update(&mk, true)?, None),
+                };
                 #[cfg(test)]
                 if let Some(hook) = self.ack_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     hook(_attempt);
@@ -6453,15 +6480,17 @@ impl Store {
                         }
                         match tx.get_for_update(&rk, true)?.map(String::from_utf8).transpose()? {
                             Some(other) if other == exp_owner && other != id => {
-                                if other.as_str() < id && prelocked.as_deref() != Some(other.as_str()) {
-                                    hint_other = Some(other);
-                                    continue;
-                                }
-                                let ok = Self::record_key(account, "Mail", &other);
-                                let Some(theirs_bytes) = tx.get_for_update(&ok, true)? else {
+                                let theirs_bytes = match &prelocked {
+                                    Some((locked_id, bytes)) if locked_id == &other => bytes.as_deref(),
+                                    _ => {
+                                        hint_other = Some(other);
+                                        continue;
+                                    }
+                                };
+                                let Some(theirs_bytes) = theirs_bytes else {
                                     return self.revalidate_deferred_ack(tx, account, id, k);
                                 };
-                                let theirs = self.unpack(&theirs_bytes)?;
+                                let theirs = self.unpack(theirs_bytes)?;
                                 if val(&theirs, "/folder") != exp_folder {
                                     return self.revalidate_deferred_ack(tx, account, id, k);
                                 }
@@ -6476,8 +6505,8 @@ impl Store {
                                 }
                                 retired_local_cats =
                                     self.local_only_categories_of(&tx, account, &config, &theirs)?;
-                                self.forget_with(&tx, account, &other, &theirs, &mut ctx)?;
                                 self.rebind(&tx, account, id, &old, &rk)?;
+                                self.forget_with(&tx, account, &other, &theirs, &mut ctx)?;
                                 msg["remote"] = json!(remote);
                             }
                             _ => return self.revalidate_deferred_ack(tx, account, id, k),
@@ -6486,30 +6515,31 @@ impl Store {
                         if !remote.is_empty() {
                             match tx.get_for_update(&rk, true)?.map(String::from_utf8).transpose()? {
                                 Some(other) if other != id => {
-                                    if other.as_str() < id && prelocked.as_deref() != Some(other.as_str()) {
-                                        hint_other = Some(other);
-                                        continue;
-                                    }
-                                    let ok = Self::record_key(account, "Mail", &other);
-                                    match tx.get_for_update(&ok, true)? {
-                                        Some(theirs_bytes) => {
-                                            let theirs = self.unpack(&theirs_bytes)?;
-                                            // Holding `record(Mail, other)` exclusively prevents any
-                                            // concurrent writer from changing `dirty/<account>/<other>`,
-                                            // so `tx.get` avoids acquiring `dirty` before tabstat/convstat.
-                                            if tx.get(key(&["dirty", account, &other]))?.is_some() {
-                                                return Ok(AckOutcome::Deferred {
-                                                    owner: other,
-                                                    folder: val(&theirs, "/folder"),
-                                                });
-                                            }
-                                            retired_local_cats =
-                                                self.local_only_categories_of(&tx, account, &config, &theirs)?;
-                                            self.forget_with(&tx, account, &other, &theirs, &mut ctx)?;
+                                    let theirs_bytes = match &prelocked {
+                                        Some((locked_id, bytes)) if locked_id == &other => bytes.as_deref(),
+                                        _ => {
+                                            hint_other = Some(other);
+                                            continue;
                                         }
-                                        None => {}
+                                    };
+                                    if let Some(theirs_bytes) = theirs_bytes {
+                                        let theirs = self.unpack(theirs_bytes)?;
+                                        // Holding `record(Mail, other)` exclusively prevents any
+                                        // concurrent writer from changing `dirty/<account>/<other>`,
+                                        // so `tx.get` avoids acquiring `dirty` before tabstat/convstat.
+                                        if tx.get(key(&["dirty", account, &other]))?.is_some() {
+                                            return Ok(AckOutcome::Deferred {
+                                                owner: other,
+                                                folder: val(&theirs, "/folder"),
+                                            });
+                                        }
+                                        retired_local_cats =
+                                            self.local_only_categories_of(&tx, account, &config, &theirs)?;
+                                        self.rebind(&tx, account, id, &old, &rk)?;
+                                        self.forget_with(&tx, account, &other, &theirs, &mut ctx)?;
+                                    } else {
+                                        self.rebind(&tx, account, id, &old, &rk)?;
                                     }
-                                    self.rebind(&tx, account, id, &old, &rk)?;
                                 }
                                 Some(_) => self.rebind(&tx, account, id, &old, &rk)?,
                                 None => self.rebind(&tx, account, id, &old, &rk)?,
@@ -7129,23 +7159,32 @@ impl Store {
                 let marker = key(&["recheck", account, id]);
                 let mk = Self::record_key(account, "Mail", id);
                 let rk = key(&["remote", account, &remote]);
-                // If another local record already owns `remote` and sorts before `id`,
-                // lock its Mail record first so multi-record locks follow sorted order.
-                let prelocked = if !gone {
+                // Pre-lock both `id` and any hinted owner of `remote` in sorted
+                // Mail-ID order BEFORE locking `rk`, so `settle` never takes
+                // `A -> remote -> B` against `merge_remote`/`remove_remote`'s `B -> remote`.
+                let hinted_other = if !gone {
                     let target = match hint_other.take() {
                         Some(o) => Some(o),
                         None => self.db.get(&rk)?.map(String::from_utf8).transpose()?,
                     };
-                    if let Some(other) = target.filter(|o| o.as_str() < id) {
-                        tx.get_for_update(Self::record_key(account, "Mail", &other), true)?;
-                        Some(other)
-                    } else {
-                        None
-                    }
+                    target.filter(|o| o != id)
                 } else {
                     None
                 };
-                let Some(bytes) = tx.get_for_update(&mk, true)? else {
+                let (record, prelocked) = match hinted_other {
+                    Some(other) if other.as_str() < id => {
+                        let theirs = tx.get_for_update(Self::record_key(account, "Mail", &other), true)?;
+                        let ours = tx.get_for_update(&mk, true)?;
+                        (ours, Some((other, theirs)))
+                    }
+                    Some(other) => {
+                        let ours = tx.get_for_update(&mk, true)?;
+                        let theirs = tx.get_for_update(Self::record_key(account, "Mail", &other), true)?;
+                        (ours, Some((other, theirs)))
+                    }
+                    None => (tx.get_for_update(&mk, true)?, None),
+                };
+                let Some(bytes) = record else {
                     tx.delete(marker)?;
                     self.commit(tx)?;
                     return Ok(true);
@@ -7191,27 +7230,29 @@ impl Store {
                 let mut retired_local_cats = vec![];
                 match tx.get_for_update(&rk, true)?.map(String::from_utf8).transpose()? {
                     Some(other) if other != id => {
-                        if other.as_str() < id && prelocked.as_deref() != Some(other.as_str()) {
-                            // Ownership changed to a smaller Mail id after our unlocked hint;
-                            // retry with `other` pre-locked first rather than locking out of order.
-                            hint_other = Some(other);
-                            continue;
-                        }
-                        let ok = Self::record_key(account, "Mail", &other);
-                        match tx.get_for_update(&ok, true)? {
+                        let theirs_bytes = match &prelocked {
+                            Some((locked_id, bytes)) if locked_id == &other => bytes.as_deref(),
+                            _ => {
+                                // Ownership changed after our unlocked hint; retry with both
+                                // Mail records pre-locked in sorted order before `rk`.
+                                hint_other = Some(other);
+                                continue;
+                            }
+                        };
+                        match theirs_bytes {
                             // Holding `record(Mail, other)` exclusively prevents any concurrent
                             // writer from changing `dirty/<account>/<other>`, so reading via
                             // `tx.get` avoids acquiring `dirty` before conversation/tabstat locks.
                             Some(_) if tx.get(key(&["dirty", account, &other]))?.is_some() => return Ok(false),
                             Some(theirs) => {
-                                let theirs = self.unpack(&theirs)?;
+                                let theirs = self.unpack(theirs)?;
                                 retired_local_cats =
                                     self.local_only_categories_of(&tx, account, &config, &theirs)?;
+                                self.rebind(&tx, account, id, &old, &rk)?;
                                 self.forget_with(&tx, account, &other, &theirs, &mut ctx)?;
                             }
-                            None => {}
+                            None => self.rebind(&tx, account, id, &old, &rk)?,
                         }
-                        self.rebind(&tx, account, id, &old, &rk)?;
                     }
                     Some(_) => self.rebind(&tx, account, id, &old, &rk)?,
                     None => self.rebind(&tx, account, id, &old, &rk)?,
@@ -7375,6 +7416,13 @@ impl Store {
             } else {
                 None
             };
+            #[cfg(test)]
+            if hinted.is_some() {
+                let hook = self.remote_hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
             let existing = tx.get_for_update(&rk, true)?.map(String::from_utf8).transpose()?;
             let (id, old) = match (hinted, existing) {
                 (Some(hid), Some(cur)) if hid == cur => {
@@ -7580,6 +7628,10 @@ impl Store {
         if self.held_for_queue(&tx, account, id, &remote)? {
             return self.commit(tx);
         }
+        let rk = key(&["remote", account, &remote]);
+        if tx.get_for_update(&rk, true)?.as_deref() == Some(id.as_bytes()) {
+            tx.delete(rk)?;
+        }
         self.unlist(&tx, account, id, &msg)?;
         for k in self.refby_keys(account, id, &msg) {
             tx.delete(k)?;
@@ -7588,7 +7640,6 @@ impl Store {
         tx.delete(Self::record_key(account, "wake", id))?;
         tx.delete(key(&["brief", account, id]))?;
         tx.delete(key(&["focused-reindex", account, id]))?;
-        tx.delete(key(&["remote", account, &remote]))?;
         self.commit(tx)
     }
     pub fn checkpoint_send(&self, account: &str, id: &str, remote: &str) -> Result<()> {

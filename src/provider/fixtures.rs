@@ -147,6 +147,11 @@ pub struct ImapState {
     /// Tagged answers to successive UID MOVE commands instead of OK, such
     /// as `NO [INUSE] Mailbox busy`; each is used once.
     pub move_replies: std::collections::VecDeque<String>,
+    /// Optional partial-success actions paired with the next `move_replies`
+    /// entry: `(relocate_server_side, untagged_lines)`. When `relocate_server_side`
+    /// is true, moves the invoice to the destination before sending `untagged_lines`
+    /// and the tagged error (simulating RFC 6851 §3.3 COPYUID/EXPUNGE/VANISHED then NO).
+    pub move_partial: std::collections::VecDeque<(bool, Vec<String>)>,
     /// Every UID MOVE received, as its destination.
     pub moves: Vec<String>,
     /// A MOVE that goes through takes the invoice to its destination.
@@ -486,6 +491,41 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     let target = rest.rsplit(' ').next().unwrap_or("").trim_matches('"').to_owned();
                     s.moves.push(target.clone());
                     if let Some(reply) = s.move_replies.pop_front() {
+                        if let Some((relocate_first, untagged)) = s.move_partial.pop_front() {
+                            let src_uid = s.invoice().map_or(7, |i| i.1);
+                            let dst_uid = if relocate_first {
+                                let dst_uid = if target == "INBOX" {
+                                    s.elsewhere_uid = None;
+                                    7
+                                } else if let Some(next) = s.next_move_uid.take() {
+                                    s.elsewhere_uid = Some(next);
+                                    next
+                                } else {
+                                    s.elsewhere_uid = Some(12);
+                                    12
+                                };
+                                if s.relocate {
+                                    s.elsewhere = Some(target.clone()).filter(|t| t != "INBOX");
+                                    if target == "INBOX" {
+                                        s.gone = true;
+                                    }
+                                }
+                                s.moved_to = Some(target.clone());
+                                dst_uid
+                            } else if target == "INBOX" {
+                                7
+                            } else {
+                                12
+                            };
+                            if untagged.is_empty() && relocate_first {
+                                let dst_validity = if target == "INBOX" { 42 } else { 99 };
+                                c.say(&format!("* OK [COPYUID {dst_validity} {src_uid} {dst_uid}] moved"));
+                            } else {
+                                for line in untagged {
+                                    c.say(&line);
+                                }
+                            }
+                        }
                         c.say(&format!("{tag} {reply}"));
                         continue;
                     }
@@ -536,6 +576,11 @@ pub struct SmtpState {
     pub login_tls: Option<bool>,
     pub envelope: Vec<String>,
     pub message: Vec<u8>,
+    /// Number of DATA payloads accepted by the SMTP server.
+    pub submissions: usize,
+    /// Optional delay after receiving the DATA payload before sending the reply
+    /// (to simulate a stalled acknowledgement past the IPC deadline).
+    pub stall_after_data: Option<std::time::Duration>,
     /// Hang up after the message data instead of answering.
     pub drop_after_data: bool,
     pub reject_data: bool,
@@ -583,13 +628,21 @@ pub fn smtp(tls: Arc<ServerConfig>, state: Arc<Mutex<SmtpState>>) -> u16 {
                         }
                         body.extend_from_slice(l.as_bytes());
                     }
-                    let mut s = state.lock().unwrap();
-                    s.message = body;
-                    if s.drop_after_data {
-                        drop(s);
-                        c.drop_connection();
-                        return;
+                    let stall = {
+                        let mut s = state.lock().unwrap();
+                        s.submissions += 1;
+                        s.message = body;
+                        if s.drop_after_data {
+                            drop(s);
+                            c.drop_connection();
+                            return;
+                        }
+                        s.stall_after_data
+                    };
+                    if let Some(d) = stall {
+                        std::thread::sleep(d);
                     }
+                    let s = state.lock().unwrap();
                     c.say(if s.reject_data {
                         "554 rejected"
                     } else if s.odd_data_reply {

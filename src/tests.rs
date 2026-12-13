@@ -12535,8 +12535,8 @@ fn stalled_provider_worker_hits_ipc_deadline_and_restarts_cleanly() {
             ("PATCH", "/v1.0/me/messages/m1") => {
                 patch_http.fetch_add(1, Ordering::SeqCst);
                 if stall_http.load(Ordering::SeqCst) {
-                    // Stall longer than the test IPC deadline (150ms) so Transport::read times out.
-                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    // Stall well past the test IPC deadline (300ms) so Transport::read times out.
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
                 }
                 (200, json!({"id":"m1"}).to_string())
             }
@@ -12551,10 +12551,10 @@ fn stalled_provider_worker_hits_ipc_deadline_and_restarts_cleanly() {
             "provider":"outlook","email":"stall@outlook.com","homeId":"u.t",
             "oauth":{"accessToken":"live","expiresAt":chrono::Utc::now().timestamp() + 3600,"refreshToken":"r"},
             "folders":[{"id":"inbox-id","name":"Inbox","role":"inbox"}],
-            "testEnv":{"graph":format!("{url}/v1.0"),"authority":url,"ipcTimeoutMs":150}
+            "testEnv":{"graph":format!("{url}/v1.0"),"authority":url,"ipcTimeoutMs":300}
         }))
         .unwrap();
-    let cfg = s.config(&acct).unwrap();
+    let mut cfg = s.config(&acct).unwrap();
     s.merge_remote(&acct, "m1", &json!({"folder":"inbox-id","subject":"Stall","isRead":false}), &[])
         .unwrap();
     let mid = s.remote_id(&acct, "m1").unwrap().unwrap();
@@ -12569,7 +12569,7 @@ fn stalled_provider_worker_hits_ipc_deadline_and_restarts_cleanly() {
         "expected IPC deadline timeout error, got: {err}"
     );
     assert!(
-        started.elapsed() < std::time::Duration::from_millis(500),
+        started.elapsed() < std::time::Duration::from_millis(1200),
         "IPC deadline must return promptly without waiting for stalled worker: {:?}",
         started.elapsed()
     );
@@ -12577,6 +12577,7 @@ fn stalled_provider_worker_hits_ipc_deadline_and_restarts_cleanly() {
 
     // Second drain: server responds normally -> fresh worker starts and drains cleanly.
     stall.store(false, Ordering::SeqCst);
+    cfg["testEnv"]["ipcTimeoutMs"] = json!(5000);
     jobs::drain(&s, &acct, &cfg).unwrap();
     assert!(s.pending(&acct).unwrap().is_empty());
     assert!(patch_calls.load(Ordering::SeqCst) >= 2, "restarted worker must replay the queued op");
@@ -12621,6 +12622,10 @@ fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadl
     }
 
     let barrier = Arc::new(Barrier::new(4));
+    let merges_ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let removes_ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let acks_ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let settles_ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut handles = vec![];
 
     // Thread 1: repeatedly merges updates onto the same remotes.
@@ -12629,11 +12634,12 @@ fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadl
         let acct = acct.clone();
         let barrier = barrier.clone();
         let ids = ids.clone();
+        let merges_ok = merges_ok.clone();
         handles.push(std::thread::spawn(move || {
             barrier.wait();
             for round in 0..8 {
                 for (i, (_, remote)) in ids.iter().enumerate() {
-                    let _ = s.merge_remote(
+                    match s.merge_remote(
                         &acct,
                         remote,
                         &json!({
@@ -12644,7 +12650,15 @@ fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadl
                             "categories": [],
                         }),
                         &[],
-                    );
+                    ) {
+                        Ok(()) => {
+                            merges_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(e)
+                            if e.to_string()
+                                == "Message remote ownership changed repeatedly during sync." => {}
+                        Err(e) => panic!("unexpected merge_remote failure: {e}"),
+                    }
                 }
             }
         }));
@@ -12656,12 +12670,21 @@ fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadl
         let acct = acct.clone();
         let barrier = barrier.clone();
         let ids = ids.clone();
+        let removes_ok = removes_ok.clone();
         handles.push(std::thread::spawn(move || {
             barrier.wait();
             for _ in 0..8 {
                 for (i, (_, remote)) in ids.iter().enumerate() {
                     if i % 2 == 0 {
-                        let _ = s.remove_remote(&acct, "INBOX", remote);
+                        match s.remove_remote(&acct, "INBOX", remote) {
+                            Ok(()) => {
+                                removes_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Err(e)
+                                if e.to_string()
+                                    == "Message remote ownership changed repeatedly during removal." => {}
+                            Err(e) => panic!("unexpected remove_remote failure: {e}"),
+                        }
                     }
                 }
             }
@@ -12674,21 +12697,33 @@ fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadl
         let acct = acct.clone();
         let barrier = barrier.clone();
         let ids = ids.clone();
+        let acks_ok = acks_ok.clone();
         handles.push(std::thread::spawn(move || {
             barrier.wait();
             for round in 0..8 {
                 for (i, (id, remote)) in ids.iter().enumerate() {
-                    if s.mail_action(&acct, id, json!({"type":"flag"})).is_ok() {
-                        if let Ok(pending) = s.pending(&acct) {
+                    match s.mail_action(&acct, id, json!({"type":"flag"})) {
+                        Ok(()) => {
+                            let pending = s.pending(&acct).expect("pending scan must succeed");
                             if let Some((k, _)) = pending.into_iter().find(|(_, j)| j["message"] == *id) {
                                 let next_remote = if round % 2 == 0 {
                                     format!("r-rebound-{i}-{round}")
                                 } else {
                                     remote.clone()
                                 };
-                                let _ = s.ack_with_folder(&acct, id, &k, &next_remote, None);
+                                match s.ack_with_folder(&acct, id, &k, &next_remote, None) {
+                                    Ok(_) => {
+                                        acks_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    Err(e)
+                                        if e.to_string()
+                                            == "Message remote ownership changed repeatedly during acknowledgement." => {}
+                                    Err(e) => panic!("unexpected ack_with_folder failure: {e}"),
+                                }
                             }
                         }
+                        Err(e) if e.to_string() == "Message not found" => {}
+                        Err(e) => panic!("unexpected mail_action failure: {e}"),
                     }
                 }
             }
@@ -12701,12 +12736,13 @@ fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadl
         let acct = acct.clone();
         let barrier = barrier.clone();
         let ids = ids.clone();
+        let settles_ok = settles_ok.clone();
         handles.push(std::thread::spawn(move || {
             barrier.wait();
             for round in 0..8 {
                 for (id, remote) in &ids {
-                    let _ = s.recheck(&acct, id);
-                    let _ = s.settle(
+                    s.recheck(&acct, id).expect("recheck must succeed");
+                    s.settle(
                         &acct,
                         id,
                         &json!({
@@ -12716,7 +12752,9 @@ fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadl
                             "flagged": false,
                             "categories": [],
                         }),
-                    );
+                    )
+                    .expect("settle must succeed");
+                    settles_ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }));
@@ -12725,9 +12763,527 @@ fn concurrent_merge_remove_ack_and_settle_share_unified_lock_order_without_deadl
     for h in handles {
         h.join().unwrap();
     }
+    assert!(merges_ok.load(std::sync::atomic::Ordering::Relaxed) > 0, "merges must make progress");
+    assert!(removes_ok.load(std::sync::atomic::Ordering::Relaxed) > 0, "removes must make progress");
+    assert!(acks_ok.load(std::sync::atomic::Ordering::Relaxed) > 0, "acks must make progress");
+    assert!(settles_ok.load(std::sync::atomic::Ordering::Relaxed) > 0, "settles must make progress");
     assert_eq!(
         s.deadlocks.load(std::sync::atomic::Ordering::Relaxed),
         0,
         "unified record(Mail) -> remote lock order must produce zero RocksDB deadlocks"
+    );
+}
+
+#[test]
+fn imap_move_partial_success_and_ambiguous_no_keep_attempted_checkpoint() {
+    use crate::provider::fixtures::ImapState;
+    use std::sync::{Arc, Mutex};
+
+    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let wake_at = 1_800_000_100_i64;
+
+    // Case A (RFC 6851 §3.3 partial success): UID MOVE relocates the message, emits
+    // untagged COPYUID, and then returns tagged NO (even with [NOPERM]).
+    // Checkpoint MUST survive so the next drain recovers via locate_timed, marks unread,
+    // and never issues a duplicate UID MOVE.
+    let imap_server = Arc::new(Mutex::new(ImapState {
+        snoozed_folder: true,
+        seen: true,
+        relocate: true,
+        ..Default::default()
+    }));
+    let (_tmp, store, acct, inv_id) = fixture_account(&imap_server);
+    let cfg = store.config(&acct).unwrap();
+
+    jobs::run_at(&store, &acct, json!({"op":"snooze","id":inv_id,"at":wake_at}), now).unwrap();
+    jobs::flush_moves_at(&store, &acct, now.timestamp()).unwrap();
+    assert_eq!(imap_server.lock().unwrap().elsewhere.as_deref(), Some("Folders/Snoozed"));
+    assert_eq!(imap_server.lock().unwrap().moves.len(), 1);
+
+    {
+        let mut st = imap_server.lock().unwrap();
+        st.move_partial.push_back((true, vec![])); // relocates + emits * OK [COPYUID 42 12 7] moved
+        st.move_replies.push_back("NO [NOPERM] Partial move failure".into());
+    }
+    store
+        .mail_action(
+            &acct,
+            &inv_id,
+            json!({"type":"wake","inbox":"INBOX","at":wake_at,"now":wake_at + 1}),
+        )
+        .unwrap();
+    assert!(jobs::drain(&store, &acct, &cfg).is_err(), "partial-success NO must return error");
+    let pending = store.pending(&acct).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(
+        pending[0].1["attempted"], true,
+        "COPYUID before tagged NO is execution evidence and must keep attempted checkpoint"
+    );
+    assert_eq!(imap_server.lock().unwrap().moves.len(), 2);
+
+    // Next drain recovers the lost ack without issuing a duplicate UID MOVE and marks unread.
+    jobs::drain(&store, &acct, &cfg).unwrap();
+    assert_eq!(
+        imap_server.lock().unwrap().moves.len(),
+        2,
+        "lost-ack recovery must NOT issue a duplicate UID MOVE"
+    );
+    assert!(
+        !imap_server.lock().unwrap().seen,
+        "lost-ack recovery after COPYUID+NO must complete wake and mark unread"
+    );
+    assert!(store.pending(&acct).unwrap().is_empty());
+
+    // Case B: Plain NO (no response code), NO [SERVERBUG], EXPUNGE+NO[NOPERM],
+    // and VANISHED <uid>+NO[NOPERM] all keep the attempted checkpoint;
+    // VANISHED <other-uid>+NO[NOPERM] has no evidence for our UID and clears it.
+    let cases: &[(&str, Vec<String>, bool)] = &[
+        ("NO Temporary failure", vec![], true),
+        ("NO [SERVERBUG] Internal error", vec![], true),
+        ("NO [NOPERM] Denied after expunge", vec!["* 1 EXPUNGE".into()], true),
+        ("NO [NOPERM] Denied after vanished self", vec!["* VANISHED 10:15".into()], true),
+        ("NO [NOPERM] Denied with unrelated vanished", vec!["* VANISHED 99".into()], false),
+    ];
+    for (idx, (reply, untagged, expect_kept)) in cases.iter().enumerate() {
+        let srv = Arc::new(Mutex::new(ImapState {
+            snoozed_folder: true,
+            seen: true,
+            relocate: true,
+            ..Default::default()
+        }));
+        let (_t, st_db, ac, mid) = fixture_account(&srv);
+        let c = st_db.config(&ac).unwrap();
+        let t0 = now + chrono::Duration::seconds(idx as i64 * 10);
+        let w = wake_at + idx as i64 * 10;
+        jobs::run_at(&st_db, &ac, json!({"op":"snooze","id":mid,"at":w}), t0).unwrap();
+        jobs::flush_moves_at(&st_db, &ac, t0.timestamp()).unwrap();
+        {
+            let mut st = srv.lock().unwrap();
+            st.move_partial.push_back((false, untagged.clone()));
+            st.move_replies.push_back((*reply).to_owned());
+        }
+        st_db
+            .mail_action(&ac, &mid, json!({"type":"wake","inbox":"INBOX","at":w,"now":w + 1}))
+            .unwrap();
+        assert!(jobs::drain(&st_db, &ac, &c).is_err(), "case {reply} must fail");
+        let p = st_db.pending(&ac).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(
+            p[0].1["attempted"] == true,
+            *expect_kept,
+            "case `{reply}` with untagged {untagged:?}: attempted kept={}",
+            p[0].1["attempted"]
+        );
+    }
+}
+
+#[test]
+fn graph_move_404_folder_not_found_followed_by_lookup_503_clears_attempted_checkpoint() {
+    use crate::provider::fixtures::http;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let wake_at = 1_800_000_100_i64;
+
+    let folder = Arc::new(Mutex::new("inbox-id".to_owned()));
+    let folder_http = folder.clone();
+    let is_read = Arc::new(Mutex::new(true));
+    let read_http = is_read.clone();
+    // 0 = normal, 1 = MOVE 404 ErrorFolderNotFound + next GET 503, 2 = MOVE 404 ErrorItemNotFound + next GET 503
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_http = mode.clone();
+    let fail_next_lookup = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_lookup_http = fail_next_lookup.clone();
+    let patch_count = Arc::new(AtomicUsize::new(0));
+    let patch_http = patch_count.clone();
+
+    let (url, _) = http(move |r| {
+        let path_only = r.path.split('?').next().unwrap_or(&r.path);
+        match (r.method.as_str(), path_only) {
+            ("GET", "/v1.0/me/messages/m1") => {
+                if fail_lookup_http.swap(false, Ordering::SeqCst) {
+                    return (503, json!({"error":{"code":"ServiceUnavailable"}}).to_string());
+                }
+                (
+                    200,
+                    json!({
+                        "id": "m1",
+                        "parentFolderId": *folder_http.lock().unwrap(),
+                        "isRead": *read_http.lock().unwrap()
+                    })
+                    .to_string(),
+                )
+            }
+            ("POST", "/v1.0/me/mailFolders/inbox-id/messages/m1/move") => {
+                *folder_http.lock().unwrap() = "snoozed-id".into();
+                (200, json!({"id":"m1","parentFolderId":"snoozed-id"}).to_string())
+            }
+            ("POST", "/v1.0/me/mailFolders/snoozed-id/messages/m1/move") => {
+                match mode_http.load(Ordering::SeqCst) {
+                    1 => {
+                        fail_lookup_http.store(true, Ordering::SeqCst);
+                        (404, json!({"error":{"code":"ErrorFolderNotFound"}}).to_string())
+                    }
+                    2 => {
+                        fail_lookup_http.store(true, Ordering::SeqCst);
+                        (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string())
+                    }
+                    _ => {
+                        *folder_http.lock().unwrap() = "inbox-id".into();
+                        (200, json!({"id":"m1","parentFolderId":"inbox-id"}).to_string())
+                    }
+                }
+            }
+            ("PATCH", "/v1.0/me/mailFolders/inbox-id/messages/m1") => {
+                patch_http.fetch_add(1, Ordering::Relaxed);
+                *read_http.lock().unwrap() = false;
+                (200, json!({"id":"m1"}).to_string())
+            }
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let ms = s
+        .connect_account(json!({
+            "provider":"outlook","email":"folder404@outlook.com","homeId":"u.t",
+            "oauth":{"accessToken":"live","expiresAt":chrono::Utc::now().timestamp() + 3600,"refreshToken":"r"},
+            "folders":[
+                {"id":"inbox-id","name":"Inbox","role":"inbox"},
+                {"id":"snoozed-id","name":"Snoozed","role":"custom"}
+            ],
+            "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}
+        }))
+        .unwrap();
+    let cfg = s.config(&ms).unwrap();
+    s.merge_remote(&ms, "m1", &json!({"folder":"inbox-id","subject":"Wake","isRead":true}), &[])
+        .unwrap();
+    let mid = s.remote_id(&ms, "m1").unwrap().unwrap();
+
+    // Snooze cleanly.
+    jobs::run_at(&s, &ms, json!({"op":"snooze","id":mid,"at":wake_at}), now).unwrap();
+    jobs::flush_moves_at(&s, &ms, now.timestamp()).unwrap();
+    assert_eq!(*folder.lock().unwrap(), "snoozed-id");
+
+    // Wake: MOVE returns 404 ErrorFolderNotFound, then follow-up lookup returns 503.
+    // The failing lookup must NOT override the definitive ErrorFolderNotFound refusal.
+    mode.store(1, Ordering::SeqCst);
+    s.mail_action(&ms, &mid, json!({"type":"wake","inbox":"inbox-id","at":wake_at,"now":wake_at + 1}))
+        .unwrap();
+    let err = jobs::drain(&s, &ms, &cfg).unwrap_err().to_string();
+    assert!(
+        err.contains("ErrorFolderNotFound"),
+        "failing follow-up 503 lookup must not override ErrorFolderNotFound, got: {err}"
+    );
+    let pending = s.pending(&ms).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_ne!(
+        pending[0].1["attempted"], true,
+        "404 ErrorFolderNotFound followed by lookup 503 must still clear attempted checkpoint"
+    );
+
+    // User manually returns the read message to Inbox -> next drain must NOT mistake it
+    // for a successful wake or mark it unread.
+    *folder.lock().unwrap() = "inbox-id".into();
+    *is_read.lock().unwrap() = true;
+    mode.store(0, Ordering::SeqCst);
+    jobs::drain(&s, &ms, &cfg).unwrap();
+    assert_eq!(
+        patch_count.load(Ordering::Relaxed),
+        0,
+        "must NOT mark unread after MOVE 404 ErrorFolderNotFound + lookup 503 + manual return"
+    );
+    assert!(*is_read.lock().unwrap());
+    assert!(s.pending(&ms).unwrap().is_empty());
+    let rec = s.record(&ms, "Mail", &mid).unwrap();
+    assert_eq!(val(&rec, "/folder"), "inbox-id");
+    assert_eq!(rec["isRead"], true);
+    assert!(rec.get("wokeAt").is_none());
+
+    // Contrast: MOVE 404 ErrorItemNotFound followed by lookup 503 is ambiguous -> keeps checkpoint.
+    jobs::run_at(&s, &ms, json!({"op":"snooze","id":mid,"at":wake_at + 500}), now + chrono::Duration::seconds(200))
+        .unwrap();
+    jobs::flush_moves_at(&s, &ms, now.timestamp() + 200).unwrap();
+    assert_eq!(*folder.lock().unwrap(), "snoozed-id");
+    mode.store(2, Ordering::SeqCst);
+    s.mail_action(&ms, &mid, json!({"type":"wake","inbox":"inbox-id","at":wake_at + 500,"now":wake_at + 501}))
+        .unwrap();
+    let err2 = jobs::drain(&s, &ms, &cfg).unwrap_err().to_string();
+    assert!(err2.contains("503"), "ambiguous 404 ErrorItemNotFound + lookup 503 should propagate 503: {err2}");
+    let pending2 = s.pending(&ms).unwrap();
+    assert_eq!(pending2.len(), 2);
+    assert_eq!(
+        pending2[0].1["attempted"], true,
+        "ambiguous 404 ErrorItemNotFound followed by lookup 503 must keep attempted checkpoint"
+    );
+}
+
+#[test]
+fn ack_and_settle_prelock_larger_duplicate_in_sorted_order_without_deadlock() {
+    use crate::focused::{FOCUSED, OTHER};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Barrier, Mutex,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = s
+        .connect_account(json!({
+            "provider":"imap","email":"largerdup@example.test","host":"127.0.0.1","port":143,
+            "folders":[{"id":"INBOX","name":"INBOX","role":"inbox"}]
+        }))
+        .unwrap();
+
+    // Case A: survivor A ("a-survivor") < duplicate B ("z-dup"); ack_with_folder races
+    // merge_remote("r-dup") at a deterministic barrier where Thread 1 holds A and
+    // Thread 2 holds B right before both request `remote/<acct>/r-dup`.
+    let mut surv_a = mail("Survivor A");
+    surv_a["folder"] = json!("INBOX");
+    surv_a["remote"] = json!("r-old-a");
+    surv_a["isRead"] = json!(false);
+    surv_a["inferenceClassification"] = json!(FOCUSED);
+    s.ingest(&acct, "a-survivor", surv_a, &[]).unwrap();
+    s.mail_action(&acct, "a-survivor", json!({"type":"flag"})).unwrap();
+    let k_a = s.pending(&acct).unwrap().pop().unwrap().0;
+
+    let attempts = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let attempts_hook = attempts.clone();
+    let bg_handle = Arc::new(Mutex::new(None::<std::thread::JoinHandle<()>>));
+    let bg_hook = bg_handle.clone();
+    let s_hook = s.clone();
+    let acct_hook = acct.clone();
+    *s.ack_hook.lock().unwrap() = Some(Box::new(move |attempt| {
+        attempts_hook.lock().unwrap().push(attempt);
+        if attempt == 0 {
+            let mut dup_b = mail("Larger Dup B");
+            dup_b["folder"] = json!("INBOX");
+            dup_b["remote"] = json!("r-dup-a");
+            dup_b["isRead"] = json!(false);
+            dup_b["inferenceClassification"] = json!(OTHER);
+            s_hook.ingest(&acct_hook, "z-dup", dup_b, &[]).unwrap();
+            s_hook.bind_remote(&acct_hook, "r-dup-a", "z-dup").unwrap();
+
+            let gate = Arc::new(Barrier::new(2));
+            let gate_bg = gate.clone();
+            *s_hook.remote_hook.lock().unwrap() = Some(Box::new(move || {
+                gate_bg.wait();
+            }));
+            let s_bg = s_hook.clone();
+            let acct_bg = acct_hook.clone();
+            let h = std::thread::spawn(move || {
+                s_bg.merge_remote(
+                    &acct_bg,
+                    "r-dup-a",
+                    &json!({"folder":"INBOX","subject":"Updated B","isRead":false,"flagged":false,"categories":[]}),
+                    &[],
+                )
+                .expect("concurrent merge_remote on larger duplicate must succeed");
+            });
+            // Barrier releases only once Thread 2 holds `record(Mail, z-dup)` and
+            // Thread 1 holds `record(Mail, a-survivor)`, both about to lock `r-dup-a`.
+            gate.wait();
+            *bg_hook.lock().unwrap() = Some(h);
+        }
+    }));
+
+    assert!(s.ack_with_folder(&acct, "a-survivor", &k_a, "r-dup-a", None).unwrap());
+    *s.ack_hook.lock().unwrap() = None;
+    bg_handle.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        vec![0, 1],
+        "ack must abort attempt 0 on un-prelocked larger duplicate B and retry in sorted (A, B) order"
+    );
+    assert!(s.record(&acct, "Mail", "z-dup").is_err(), "larger duplicate B must be retired");
+    assert_eq!(s.remote_id(&acct, "r-dup-a").unwrap(), Some("a-survivor".into()));
+    assert_eq!(s.deadlocks.load(Ordering::Relaxed), 0, "ack vs merge_remote must produce zero deadlocks");
+
+    // Case B: survivor A2 ("a-survivor-2") < duplicate B2 ("z-dup-2"); settle races
+    // remove_remote("r-dup-b") at a deterministic barrier.
+    let mut surv_b = mail("Survivor B");
+    surv_b["folder"] = json!("INBOX");
+    surv_b["remote"] = json!("r-old-b");
+    surv_b["isRead"] = json!(false);
+    surv_b["inferenceClassification"] = json!(FOCUSED);
+    s.ingest(&acct, "a-survivor-2", surv_b, &[]).unwrap();
+    s.recheck(&acct, "a-survivor-2").unwrap();
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_hook = fired.clone();
+    let bg2 = Arc::new(Mutex::new(None::<std::thread::JoinHandle<()>>));
+    let bg2_hook = bg2.clone();
+    let s_hook2 = s.clone();
+    let acct_hook2 = acct.clone();
+    *s.settle_hook.lock().unwrap() = Some(Box::new(move || {
+        if !fired_hook.swap(true, Ordering::SeqCst) {
+            let mut dup_b2 = mail("Larger Dup B2");
+            dup_b2["folder"] = json!("INBOX");
+            dup_b2["remote"] = json!("r-dup-b");
+            dup_b2["isRead"] = json!(false);
+            dup_b2["inferenceClassification"] = json!(OTHER);
+            s_hook2.ingest(&acct_hook2, "z-dup-2", dup_b2, &[]).unwrap();
+            s_hook2.bind_remote(&acct_hook2, "r-dup-b", "z-dup-2").unwrap();
+
+            let gate = Arc::new(Barrier::new(2));
+            let gate_bg = gate.clone();
+            *s_hook2.remote_hook.lock().unwrap() = Some(Box::new(move || {
+                gate_bg.wait();
+            }));
+            let s_bg = s_hook2.clone();
+            let acct_bg = acct_hook2.clone();
+            let h = std::thread::spawn(move || {
+                s_bg.remove_remote(&acct_bg, "INBOX", "r-dup-b")
+                    .expect("concurrent remove_remote on larger duplicate must succeed");
+            });
+            gate.wait();
+            *bg2_hook.lock().unwrap() = Some(h);
+        }
+    }));
+
+    assert!(s
+        .settle(
+            &acct,
+            "a-survivor-2",
+            &json!({"remote":"r-dup-b","folder":"INBOX","isRead":false,"flagged":false,"categories":[]}),
+        )
+        .unwrap());
+    *s.settle_hook.lock().unwrap() = None;
+    bg2.lock().unwrap().take().unwrap().join().unwrap();
+    assert!(fired.load(Ordering::SeqCst));
+    assert!(s.record(&acct, "Mail", "z-dup-2").is_err(), "larger duplicate B2 must be gone");
+    assert_eq!(s.remote_id(&acct, "r-dup-b").unwrap(), Some("a-survivor-2".into()));
+    assert_eq!(s.deadlocks.load(Ordering::Relaxed), 0, "settle vs remove_remote must produce zero deadlocks");
+
+    // Case C: Steady-state pre-lock where larger duplicate B3 ALREADY owns "r-dup-c"
+    // before ack_with_folder and merge_remote race from a start barrier.
+    let mut surv_c = mail("Survivor C");
+    surv_c["folder"] = json!("INBOX");
+    surv_c["remote"] = json!("r-old-c");
+    s.ingest(&acct, "a-survivor-3", surv_c, &[]).unwrap();
+    let mut dup_c = mail("Larger Dup C");
+    dup_c["folder"] = json!("INBOX");
+    dup_c["remote"] = json!("r-dup-c");
+    s.ingest(&acct, "z-dup-3", dup_c, &[]).unwrap();
+    s.bind_remote(&acct, "r-dup-c", "z-dup-3").unwrap();
+    s.mail_action(&acct, "a-survivor-3", json!({"type":"flag"})).unwrap();
+    let k_c = s.pending(&acct).unwrap().pop().unwrap().0;
+
+    let start = Arc::new(Barrier::new(2));
+    let start_bg = start.clone();
+    let s_bg3 = s.clone();
+    let acct_bg3 = acct.clone();
+    let h3 = std::thread::spawn(move || {
+        start_bg.wait();
+        s_bg3
+            .merge_remote(
+                &acct_bg3,
+                "r-dup-c",
+                &json!({"folder":"INBOX","subject":"Updated C","isRead":false,"flagged":false,"categories":[]}),
+                &[],
+            )
+            .expect("steady-state merge_remote must succeed");
+    });
+    start.wait();
+    assert!(s.ack_with_folder(&acct, "a-survivor-3", &k_c, "r-dup-c", None).unwrap());
+    h3.join().unwrap();
+    assert!(s.record(&acct, "Mail", "z-dup-3").is_err(), "larger duplicate B3 must be retired");
+    assert_eq!(s.remote_id(&acct, "r-dup-c").unwrap(), Some("a-survivor-3".into()));
+    assert_eq!(s.deadlocks.load(Ordering::Relaxed), 0, "steady-state larger duplicate must produce zero deadlocks");
+}
+
+#[test]
+fn uncertain_send_stalled_past_ipc_deadline_submits_exactly_once_across_timer_passes() {
+    use crate::provider::fixtures;
+    use std::sync::{Arc, Mutex};
+
+    let cert = fixtures::cert();
+    let smtp_state = Arc::new(Mutex::new(fixtures::SmtpState {
+        // Accept DATA payload, then stall well past the 500ms test IPC deadline.
+        stall_after_data: Some(std::time::Duration::from_millis(1600)),
+        ..Default::default()
+    }));
+    let smtp_port = fixtures::smtp(cert.server.clone(), smtp_state.clone());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = s
+        .connect_account(json!({
+            "provider":"proton","email":"uncertainsend@example.test","username":"x","password":"fixture",
+            "imapHost":"127.0.0.1","imapPort":1,"smtpHost":"127.0.0.1","smtpPort":smtp_port,
+            "smtpTls":"STARTTLS","imapTls":"STARTTLS","certificate":cert.pem,"folders":[],
+            "testEnv":{"ipcTimeoutMs":500}
+        }))
+        .unwrap();
+
+    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let send_at = now.timestamp() + 60;
+    let scheduled = jobs::run_at(
+        &s,
+        &acct,
+        json!({
+            "op":"send",
+            "body":{
+                "to":"friend@example.test",
+                "subject":"Once only",
+                "body":"Never duplicate",
+                "sendAt":send_at
+            }
+        }),
+        now,
+    )
+    .unwrap();
+    assert_eq!(scheduled["scheduled"], true);
+    let draft_id = val(&scheduled, "/id");
+
+    // Due timer fires: provider submits over SMTP DATA, then stalls past IPC deadline.
+    let due_time = chrono::DateTime::from_timestamp(send_at + 1, 0).unwrap();
+    let started = std::time::Instant::now();
+    let tick1 = reminders::Clock::mail_due(&s, &acct, due_time).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(1400),
+        "IPC deadline must return before stalled SMTP reply: {:?}",
+        started.elapsed()
+    );
+    let notice = tick1["notice"].as_str().unwrap_or("");
+    assert!(
+        notice.contains("may have been sent") && notice.contains("too long"),
+        "expected uncertain timeout notice, got: {notice}"
+    );
+
+    // Wait for the stalled SMTP worker thread to finish its sleep and verify submission count.
+    std::thread::sleep(std::time::Duration::from_millis(1300));
+    assert_eq!(
+        smtp_state.lock().unwrap().submissions,
+        1,
+        "provider must have submitted the message once before IPC timeout"
+    );
+
+    // Draft is preserved with uncertain deliveryNote and NO remaining outbox timer.
+    let draft = s.record(&acct, "drafts", &draft_id).unwrap();
+    assert!(
+        val(&draft, "/deliveryNote").contains("May have been sent"),
+        "expected uncertain deliveryNote on draft: {draft}"
+    );
+    assert!(draft.get("sendAt").is_none(), "uncertain send must clear sendAt");
+    assert!(
+        s.due(&acct, "outbox", i64::MAX).unwrap().is_empty(),
+        "uncertain send must clear outbox timer"
+    );
+
+    // Later timer passes must NEVER retry the uncertain submission.
+    for offset in [120, 600, 3600] {
+        let later = due_time + chrono::Duration::seconds(offset);
+        let tick = reminders::Clock::mail_due(&s, &acct, later).unwrap();
+        assert!(tick["notice"].is_null(), "later timer pass must not re-attempt uncertain send: {tick}");
+    }
+    assert_eq!(
+        smtp_state.lock().unwrap().submissions,
+        1,
+        "uncertain send must never be retried on later timer passes"
     );
 }

@@ -171,7 +171,30 @@ fn code(text: &str, name: &str) -> Option<String> {
     Some(text[start..end].trim().to_owned())
 }
 
-/// A tagged NO or BAD answer.
+/// Whether an IMAP UID set (comma-separated UIDs or `a:b` ranges) contains `uid`.
+/// Returns `None` if the set is empty or contains syntax we cannot parse cleanly.
+fn uid_set_contains(set: &str, uid: u32) -> Option<bool> {
+    if set.is_empty() {
+        return None;
+    }
+    let mut matched = false;
+    for part in set.split(',') {
+        if let Some((a, b)) = part.split_once(':') {
+            let lo = uid_number(a)?;
+            let hi = uid_number(b)?;
+            let (min, max) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+            if (min..=max).contains(&uid) {
+                matched = true;
+            }
+        } else if uid_number(part)? == uid {
+            matched = true;
+        }
+    }
+    Some(matched)
+}
+
+/// A tagged NO or BAD answer, preserving any untagged responses received
+/// before the tagged status line (e.g., RFC 6851 §3.3 partial MOVE evidence).
 #[derive(Debug)]
 pub struct No {
     /// BAD: the server couldn't take the command at all.
@@ -180,6 +203,8 @@ pub struct No {
     /// without one.
     pub code: String,
     pub text: String,
+    /// Untagged responses collected before the tagged NO/BAD arrived.
+    pub untagged: Vec<Vec<u8>>,
 }
 impl std::fmt::Display for No {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -188,14 +213,19 @@ impl std::fmt::Display for No {
 }
 impl std::error::Error for No {}
 impl No {
-    fn parse(status: &str, detail: &str) -> Self {
+    fn parse(status: &str, detail: &str, untagged: Vec<Vec<u8>>) -> Self {
         let text = detail.trim().to_owned();
         let code = text
             .strip_prefix('[')
             .and_then(|t| t.split([']', ' ']).next())
             .unwrap_or("")
             .to_ascii_uppercase();
-        No { bad: status.eq_ignore_ascii_case("BAD"), code, text }
+        No {
+            bad: status.eq_ignore_ascii_case("BAD"),
+            code,
+            text,
+            untagged,
+        }
     }
     /// Whether retrying can't help (RFC 5530): BAD, or NO naming a mailbox
     /// that doesn't exist, missing permission, or an operation the server
@@ -203,6 +233,59 @@ impl No {
     /// and a plain NO can pass.
     pub fn is_final(&self) -> bool {
         self.bad || matches!(self.code.as_str(), "NONEXISTENT" | "NOPERM" | "CANNOT")
+    }
+    /// Whether the tagged answer or preceding untagged lines carry execution
+    /// evidence for `UID MOVE <uid>` (RFC 6851 §3.3): COPYUID, EXPUNGE, or
+    /// VANISHED referencing `uid` (or unparseable VANISHED, conservatively).
+    pub fn has_move_evidence(&self, uid: u32) -> bool {
+        if code(&self.text, "COPYUID").is_some() {
+            return true;
+        }
+        self.untagged.iter().any(|line| {
+            let text = String::from_utf8_lossy(line);
+            if code(&text, "COPYUID").is_some() {
+                return true;
+            }
+            let mut parts = text.split_whitespace();
+            let Some(first) = parts.next() else {
+                return false;
+            };
+            let Some(second) = parts.next() else {
+                return false;
+            };
+            if second.eq_ignore_ascii_case("EXPUNGE") && uid_number(first).is_some() {
+                return true;
+            }
+            if first.eq_ignore_ascii_case("VANISHED") {
+                let set = if second.starts_with('(') {
+                    let rest = text.trim_start();
+                    let after_kw = rest[first.len()..].trim_start();
+                    match after_kw.find(')') {
+                        Some(end) => after_kw[end + 1..].split_whitespace().next(),
+                        None => return true,
+                    }
+                } else {
+                    Some(second)
+                };
+                return set.is_none_or(|s| uid_set_contains(s, uid).unwrap_or(true));
+            }
+            false
+        })
+    }
+    /// Whether this tagged answer definitively proves `UID MOVE <uid>` did not
+    /// execute: no execution evidence (COPYUID/EXPUNGE/VANISHED) and either a
+    /// BAD rejection or a conservative pre-execution refusal code. Plain NO,
+    /// SERVERBUG, UNAVAILABLE, INUSE, etc. remain ambiguous so the attempted
+    /// checkpoint survives for lost-ack recovery.
+    pub fn move_definitely_not_executed(&self, uid: u32) -> bool {
+        if self.has_move_evidence(uid) {
+            return false;
+        }
+        self.bad
+            || matches!(
+                self.code.as_str(),
+                "NOPERM" | "TRYCREATE" | "NONEXISTENT" | "CANNOT" | "OVERQUOTA" | "READ-ONLY" | "TOOBIG" | "CLIENTBUG"
+            )
     }
     fn permission_denied(&self) -> bool {
         matches!(self.code.as_str(), "NOPERM" | "READ-ONLY")
@@ -524,7 +607,7 @@ impl Imap {
                 let text = String::from_utf8_lossy(rest).into_owned();
                 let (status, detail) = text.split_once(' ').unwrap_or((&text, ""));
                 if status.eq_ignore_ascii_case("NO") || status.eq_ignore_ascii_case("BAD") {
-                    return Err(Box::new(No::parse(status, detail)));
+                    return Err(Box::new(No::parse(status, detail, std::mem::take(untagged))));
                 }
             }
             self.poisoned = true;
@@ -572,7 +655,7 @@ impl Imap {
                     });
                 }
                 if status.eq_ignore_ascii_case("NO") || status.eq_ignore_ascii_case("BAD") {
-                    return Err(Box::new(No::parse(status, detail)));
+                    return Err(Box::new(No::parse(status, detail, untagged)));
                 }
                 self.poisoned = true;
                 return Err(format!("The mail server sent an unexpected response: {}", String::from_utf8_lossy(&line)).into());
@@ -1637,34 +1720,57 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         if timed && action["attempted"] != true && action["checkpoint"] == true {
             emit(&json!({"prepared": true}))?;
         }
-        let wrap_not_executed = |e: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
-            if timed && (no_of(e.as_ref()).is_some() || e.downcast_ref::<super::Refused>().is_some()) {
+        let wrap_move_err = |e: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
+            let definitive = no_of(e.as_ref()).is_some_and(|n| n.move_definitely_not_executed(uid));
+            if timed && definitive {
                 Box::new(super::MoveNotExecuted(e))
             } else {
                 e
             }
         };
+        let trycreate_without_evidence = |e: &(dyn std::error::Error + 'static)| {
+            has_code(e, "TRYCREATE") && no_of(e).is_some_and(|n| !n.has_move_evidence(uid))
+        };
         let moved = match c.move_to(uid, &value) {
             // Bareed's own Junk folder doesn't exist yet: create it, then
             // try once more. Any other folder missing was removed on
             // purpose, and is not brought back by a move.
-            Err(e) if has_code(e.as_ref(), "TRYCREATE") && action["create"] == true => {
-                create_for_move(c, &value).map_err(wrap_not_executed)?;
+            Err(e) if trycreate_without_evidence(e.as_ref()) && action["create"] == true => {
+                // First MOVE returned [TRYCREATE] without execution evidence,
+                // so if CREATE itself fails, MOVE has still not executed.
+                create_for_move(c, &value).map_err(|e| {
+                    if timed && (no_of(e.as_ref()).is_some() || e.downcast_ref::<super::Refused>().is_some()) {
+                        Box::new(super::MoveNotExecuted(e))
+                    } else {
+                        e
+                    }
+                })?;
                 c.move_to(uid, &value).map_err(|e| {
+                    let definitive = no_of(e.as_ref()).is_some_and(|n| n.move_definitely_not_executed(uid));
                     let e = match no_of(e.as_ref()) {
-                        Some(n) if n.code == "TRYCREATE" => Box::new(super::Refused(n.text.clone())),
+                        Some(n) if !n.bad && n.code == "TRYCREATE" && !n.has_move_evidence(uid) => {
+                            Box::new(super::Refused(n.text.clone())) as Box<dyn std::error::Error>
+                        }
                         _ => e,
                     };
-                    wrap_not_executed(e)
+                    if timed && definitive {
+                        Box::new(super::MoveNotExecuted(e))
+                    } else {
+                        e
+                    }
                 })?
             }
-            Err(e) if has_code(e.as_ref(), "TRYCREATE") => {
+            Err(e) if trycreate_without_evidence(e.as_ref()) => {
                 let err: Box<dyn std::error::Error> = Box::new(super::Refused(
                     no_of(e.as_ref()).map_or_else(|| e.to_string(), |n| n.text.clone()),
                 ));
-                return Err(wrap_not_executed(err));
+                return Err(if timed {
+                    Box::new(super::MoveNotExecuted(err))
+                } else {
+                    err
+                });
             }
-            Err(e) => return Err(wrap_not_executed(e)),
+            Err(e) => return Err(wrap_move_err(e)),
             Ok(moved) => moved,
         };
         let Some((v, new)) = moved else {

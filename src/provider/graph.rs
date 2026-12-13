@@ -468,19 +468,34 @@ impl Graph {
                 self.req("PATCH", &path, &[], Some(&json!({"isRead":false})))
                     .map(|_| json!({"remote":remote}))
             };
+            // Destination-not-found on a timed MOVE is a definitive refusal from
+            // the MOVE response itself: a failing follow-up lookup (e.g. 503)
+            // must never override it and leave `attempted` stuck set.
+            let definitive_move_refusal = |e: &(dyn std::error::Error + 'static)| {
+                is_move
+                    && e.downcast_ref::<Status>().is_some_and(|s| {
+                        s.0 == 404 && s.1.eq_ignore_ascii_case("ErrorFolderNotFound")
+                    })
+            };
             return match result {
                 Err(e) if status_of(e.as_ref()) == Some(404) => {
-                    let latest = lookup()?;
-                    if latest["folder"] == source {
-                        if is_move {
-                            Err(Box::new(super::MoveNotExecuted(e)))
-                        } else {
-                            Err(e)
+                    let definitive = definitive_move_refusal(e.as_ref());
+                    match lookup() {
+                        Ok(latest) => {
+                            if latest["folder"] == source {
+                                if is_move {
+                                    Err(Box::new(super::MoveNotExecuted(e)))
+                                } else {
+                                    Err(e)
+                                }
+                            } else if !definitive && already_moved(&latest) {
+                                Ok(json!({"remote": latest["remote"]}))
+                            } else {
+                                Ok(latest)
+                            }
                         }
-                    } else if already_moved(&latest) {
-                        Ok(json!({"remote": latest["remote"]}))
-                    } else {
-                        Ok(latest)
+                        Err(_) if definitive => Err(Box::new(super::MoveNotExecuted(e))),
+                        Err(lookup_err) => Err(lookup_err),
                     }
                 }
                 Err(e)
