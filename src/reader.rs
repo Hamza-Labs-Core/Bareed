@@ -28,7 +28,7 @@ pub enum Query {
         id: String,
         index: usize,
         part: usize,
-        consent: Option<(String, String, bool)>,
+        consent: Option<(String, String, crate::pictures::Consent)>,
         /// The conversation to list with the message; empty for none.
         thread: String,
     },
@@ -161,8 +161,7 @@ fn read(store: &Store, q: Query, generation: u64, job: &mut Option<crate::pictur
                                 let permission = consent.filter(|(message, from, _)| message == &id && from == &sender);
                                 *job = Some(crate::pictures::Request {
                                     account, id, sender, html, generation, files: files.unwrap_or_default(),
-                                    always: permission.as_ref().is_some_and(|p| p.2),
-                                    once: permission.is_some_and(|p| !p.2),
+                                    consent: permission.map(|p|p.2),
                                 });
                             }
                         }

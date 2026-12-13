@@ -242,6 +242,7 @@ pub struct Store {
     /// Index entries conversation merges have moved, for tests that bound it.
     #[cfg(test)]
     pub moved: AtomicU64,
+    pub inline_cache: Mutex<crate::jobs::InlineCache>,
     /// Per account, bumped when a change to automatic replies starts and
     /// when it is stored; see `store_auto_replies`.
     auto_reply_versions: Mutex<std::collections::HashMap<String, u64>>,
@@ -330,6 +331,7 @@ impl Store {
             search_key,
             #[cfg(test)]
             moved: AtomicU64::new(0),
+            inline_cache: Default::default(),
             auto_reply_versions: Default::default(),
         };
         // Retire only the built-in account. Keep any user-created drafts and
@@ -1879,17 +1881,39 @@ impl Store {
     }
     /// Accessed by the single picture worker. Keep sender addresses encrypted.
     pub fn pictures_allowed(&self, account: &str, sender: &str, remember: bool) -> Result<bool> {
-        if sender.is_empty() { return Ok(false); }
-        let mut list: std::collections::BTreeSet<String> = match self.db.get(key(&["pictures", account]))? {
+        self.picture_permission(account, sender, remember.then_some(true))
+    }
+    pub fn picture_permission(
+        &self,
+        account: &str,
+        sender: &str,
+        change: Option<bool>,
+    ) -> Result<bool> {
+        if sender.is_empty() {
+            return Ok(false);
+        }
+        let tx = self.db.transaction();
+        if tx
+            .get_for_update(key(&["account", account]), true)?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        let k = key(&["pictures", account]);
+        let mut list: std::collections::BTreeSet<String> = match tx.get_for_update(&k, true)? {
             Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
             None => Default::default(),
         };
-        if list.contains(sender) { return Ok(true); }
-        if remember {
-            list.insert(sender.to_owned());
-            self.put_account_setting("pictures", account, &json!(list))?;
+        if let Some(allow) = change {
+            if allow {
+                list.insert(sender.into());
+            } else {
+                list.remove(sender);
+            }
+            tx.put(k, self.pack(&json!(list)))?;
+            self.commit(tx)?;
         }
-        Ok(remember)
+        Ok(list.contains(sender))
     }
     /// An account's signature, kept encrypted like its other settings.
     pub fn signature(&self, account: &str) -> Result<crate::signature::Signature> {

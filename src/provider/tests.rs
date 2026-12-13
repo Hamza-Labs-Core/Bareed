@@ -609,7 +609,21 @@ fn graph_large_attachments_upload_into_a_draft_before_sending() {
     let mut reply = draft.clone();
     reply["replyRemote"] = json!("orig");
     reply["replyMethod"] = json!("replyAll");
+    reply["html"]=json!("<img src=\"cid:small\"><img src=\"cid:large\">");
+    for (index,id) in ["small","large"].into_iter().enumerate(){
+        reply["attachments"][index]["isInline"]=json!(true);
+        reply["attachments"][index]["contentId"]=json!(id);
+    }
     g.send(&reply).unwrap();
+    {
+        let requests=log.lock().unwrap();
+        let small:Value=serde_json::from_str(&requests[1].body).unwrap();
+        let large:Value=serde_json::from_str(&requests[2].body).unwrap();
+        assert_eq!(small["isInline"],true);
+        assert_eq!(small["contentId"],"small");
+        assert_eq!(large["AttachmentItem"]["isInline"],true);
+        assert_eq!(large["AttachmentItem"]["contentId"],"large");
+    }
     assert_eq!(log.lock().unwrap()[0].path, "/v1.0/me/messages/orig/createReplyAll");
 
     let calls = || -> Vec<(String, String)> { log.lock().unwrap().iter().map(|r| (r.method.clone(), r.path.clone())).collect() };

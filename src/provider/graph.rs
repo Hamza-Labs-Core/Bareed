@@ -410,17 +410,18 @@ impl Graph {
     /// request in an upload session.
     pub fn send(&self, draft: &Value) -> Result<()> {
         let files = draft["attachments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
         if Self::inline_size(draft, files)? >= INLINE_LIMIT {
-            return self.send_large(draft, files);
+            return self.send_large(draft, files, &ids);
         }
-        self.send_inline(draft)
+        self.send_inline(draft, &ids)
     }
     /// The size of the one-request form of a message, as sent: counted
     /// without copying the files.
     fn inline_size(draft: &Value, files: &[Value]) -> Result<u64> {
         let mut size = json_size(&json!({"message":Self::message(draft)?}));
         for a in files {
-            let shell = Self::file_shell(a);
+            let shell = Self::file_shell(a, None);
             size += json_size(&shell) + json_size(&a["contentBytes"]) + 2;
         }
         // Room for the attachments array itself.
@@ -452,7 +453,7 @@ impl Graph {
     /// Large files: save a draft on the server, upload each file into it,
     /// then send it. Until the final send nothing has been delivered, so
     /// earlier failures are plain errors and the server draft is removed.
-    fn send_large(&self, draft: &Value, files: &[Value]) -> Result<()> {
+    fn send_large(&self, draft: &Value, files: &[Value], ids: &std::collections::HashSet<String>) -> Result<()> {
         let msg = Self::message(draft)?;
         let created = match Self::reply_method(draft)? {
             Some((source, method)) => {
@@ -468,7 +469,7 @@ impl Graph {
         let path = format!("/me/messages/{}", quote(&id));
         let upload = || -> Result<()> {
             for file in files {
-                self.upload(&path, file)?;
+                self.upload(&path, file, ids)?;
             }
             Ok(())
         };
@@ -505,28 +506,38 @@ impl Graph {
             )))),
         }
     }
-    fn with_cid(mut object: Value, file: &Value) -> Value {
-        if let Some(cid) = crate::pictures::inline_id(file) {
+    fn with_cid(
+        mut object: Value,
+        file: &Value,
+        ids: Option<&std::collections::HashSet<String>>,
+    ) -> Value {
+        if let Some(cid) = crate::pictures::inline_id(file)
+            .filter(|id| ids.is_none_or(|set| set.contains(&id.to_ascii_lowercase())))
+        {
             object["isInline"] = json!(true);
             object["contentId"] = json!(cid);
         }
         object
     }
-    fn file_shell(file: &Value) -> Value {
-        Self::with_cid(json!({"@odata.type":"#microsoft.graph.fileAttachment","name":file["name"],
-            "contentType":file["contentType"].as_str().unwrap_or("application/octet-stream"),
-            "contentBytes":""}), file)
+    fn file_shell(file: &Value, ids: Option<&std::collections::HashSet<String>>) -> Value {
+        Self::with_cid(
+            json!({"@odata.type":"#microsoft.graph.fileAttachment","name":file["name"],
+                "contentType":file["contentType"].as_str().unwrap_or("application/octet-stream"),
+                "contentBytes":""}),
+            file,
+            ids,
+        )
     }
     /// Adds one file to a server draft the way Microsoft documents it: a file
     /// under 3 MB in one POST (its base64 request stays under Graph's 4 MB
     /// limit), 3 MB or more through an upload session in chunks.
-    fn upload(&self, message: &str, file: &Value) -> Result<()> {
+    fn upload(&self, message: &str, file: &Value, ids: &std::collections::HashSet<String>) -> Result<()> {
         let name = val(file, "/name");
         let kind = crate::attachments::content_type_or(&val(file, "/contentType"), &name).to_owned();
         let b64 = file["contentBytes"].as_str().unwrap_or("");
         let shell = json!({"@odata.type":"#microsoft.graph.fileAttachment","name":name,"contentType":kind,"contentBytes":""});
         if crate::attachments::decoded_size(b64) < INLINE_LIMIT {
-            let mut request = Self::with_cid(shell, file);
+            let mut request = Self::with_cid(shell, file, Some(ids));
             request["contentBytes"] = json!(b64);
             let r = self.call("POST", &format!("{message}/attachments"), &[], Some(&request))??;
             let status = r.status().as_u16();
@@ -540,7 +551,7 @@ impl Graph {
         let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
             .map_err(|_| "An attachment is damaged.")?;
         let session = self.req("POST", &format!("{message}/attachments/createUploadSession"), &[],
-            Some(&json!({"AttachmentItem":Self::with_cid(json!({"attachmentType":"file","name":name,"size":bytes.len(),"contentType":kind}), file)})))?;
+            Some(&json!({"AttachmentItem":Self::with_cid(json!({"attachmentType":"file","name":name,"size":bytes.len(),"contentType":kind}), file, Some(ids))})))?;
         let url = val(&session, "/uploadUrl");
         if url.is_empty() {
             return Err("Microsoft didn't start the upload. Try again.".into());
@@ -583,14 +594,14 @@ impl Graph {
         }
         Ok(())
     }
-    fn send_inline(&self, draft: &Value) -> Result<()> {
+    fn send_inline(&self, draft: &Value, ids: &std::collections::HashSet<String>) -> Result<()> {
         let mut msg = Self::message(draft)?;
         msg["attachments"] = json!(draft["attachments"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|a| {
-                let mut file = Self::file_shell(a);
+                let mut file = Self::file_shell(a, Some(ids));
                 file["contentBytes"] = a["contentBytes"].clone();
                 file
             })

@@ -2925,6 +2925,9 @@ fn remote_picture_consent_is_local_and_per_mailbox() {
     assert!(!s.pictures_allowed("other", "a@example.test", false).unwrap());
     assert!(!s.pictures_allowed(&account, "b@example.test", false).unwrap());
     assert!(!s.pictures_allowed(&account, "", true).unwrap());
+    assert!(!s.picture_permission(&account,"a@example.test",Some(false)).unwrap());
+    assert!(!s.pictures_allowed(&account,"a@example.test",false).unwrap());
+    assert!(s.pictures_allowed(&account,"a@example.test",true).unwrap());
     s.remove_account(&account).unwrap();
     assert!(!s.pictures_allowed(&account, "a@example.test", false).unwrap());
 }
@@ -2960,4 +2963,128 @@ fn rich_draft_reopens_with_inline_file_and_sanitized_quote() {
     let reopened = s.record(&account, "drafts", &id).unwrap();
     assert_eq!(reopened["html"], before);
     assert_eq!(reopened["body"], "Answer[Picture]\n\nFixture mail");
+}
+
+#[test]
+fn toolbar_callbacks_format_saved_selection_and_navigation_resets_pictures() {
+    use slint::Model;
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Desktop::new().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let reader = reader::Reader::new(store, ui.as_weak());
+    let mut w = Workspace::new(reader, vec![]).unwrap();
+    w.editor = compose::Editor::open("Hello world", &Value::Null);
+    STATE.with(|s| *s.borrow_mut() = Some(w));
+    wire_formatting(&ui, || None);
+    ui.set_form("New message".into());
+    ui.set_form_attach(true);
+    ui.set_editor_body("Hello world".into());
+    ui.show().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(1120., 850.));
+    // Drive the production Desktop callbacks at the workspace boundary.
+    // On FocusOut Slint reports a collapsed selection before the button
+    // triggers. The toolbar must use the prior range, including after the
+    // address field takes focus. A subsequent edit invalidates that range.
+    ui.invoke_selection(0, 5);
+    ui.invoke_selection(5, 5);
+    ui.invoke_format_text("Bold".into(), 5, 5, "".into());
+    ui.invoke_selection(11, 6);
+    ui.invoke_selection(6, 6);
+    ui.invoke_format_text("Link".into(), 6, 6, "https://example.test".into());
+    let mut w = STATE.with(|s| s.borrow_mut().take().unwrap());
+    let d = w.preview_draft(&ui);
+    assert_eq!(d["formats"][0]["style"], "Bold", "{d} {}", ui.get_status());
+    assert_eq!(d["formats"][0]["end"], 5);
+    assert_eq!(d["formats"][1]["style"], "Link");
+    assert_eq!(d["formats"][1]["start"], 6);
+    assert_eq!(d["formats"][1]["end"], 11);
+    assert_eq!(w.attaching, 0);
+    w.editor.edited("changed");
+    assert!(w.editor.format("Bold", 0, 0, "").is_err());
+    ui.set_body_blocks(workspace::model(vec![BodyBlock::default()]));
+    ui.set_blocked_pictures(true);
+    w.navigate("Settings", &ui).unwrap();
+    assert_eq!(ui.get_body_blocks().row_count(), 0);
+    assert!(!ui.get_blocked_pictures());
+    ui.hide().unwrap();
+}
+
+#[test]
+fn graph_inline_only_forward_preview_cache_remove_quote_and_retry() {
+    let (url, log) = graph_fixture(|method, path, _, _, _| match (method, path) {
+        ("GET", "/v1.0/me/messages/msg/attachments") => (
+            200,
+            json!({"value":[
+            {"@odata.type":"#microsoft.graph.fileAttachment","id":"p","name":"pic.gif","size":34,"isInline":true}]}),
+        ),
+        ("GET", "/v1.0/me/messages/msg/attachments/p") => (
+            200,
+            json!({"name":"pic.gif","contentType":"image/gif","isInline":true,
+            "contentId":"hero","contentBytes":"R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="}),
+        ),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let a = outlook_account(&s, &url);
+    let mut m = mail("inline");
+    m["remote"] = json!("msg");
+    m["hasAttachments"] = json!(false);
+    m["pictureHtml"] = json!("<b>Look</b><img src=\"cid:hero\">");
+    s.ingest(&a, "orig", m, &[]).unwrap();
+    let mut d = json!({"editorText":"Here","quoted":true,"quoteSource":"orig","forwardSource":"orig","attachmentPlan":[]});
+    let blocks = compose::preview(&s, &a, d.clone(), vec![]).unwrap();
+    assert!(blocks.iter().any(pictures::Block::has_picture));
+    let saved = jobs::execute(&s, &a, json!({"op":"draft","body":d})).unwrap();
+    let mut stored = s.record(&a, "drafts", &val(&saved, "/id")).unwrap();
+    assert_eq!(stored["attachments"][0]["contentId"], "hero");
+    assert_eq!(log.lock().unwrap().len(), 2);
+    d["quoted"] = json!(false);
+    let clean = jobs::execute(&s, &a, json!({"op":"draft","body":d})).unwrap();
+    assert_eq!(
+        s.record(&a, "drafts", &val(&clean, "/id")).unwrap()["attachments"],
+        json!([])
+    );
+    s.remove(&a, "Mail", "orig").unwrap();
+    stored.as_object_mut().unwrap().remove("quoteHtml");
+    assert!(compose::preview(&s, &a, stored.clone(), vec![])
+        .unwrap()
+        .iter()
+        .any(pictures::Block::has_picture));
+    let mut retry = json!({"id":saved["id"],"revision":saved["revision"],"retrySaved":true,
+        "editorText":"retry","quoted":true,"attachmentPlan":[]});
+    let retry_saved = jobs::execute(&s, &a, json!({"op":"draft","body":retry})).unwrap();
+    retry = s.record(&a, "drafts", &val(&retry_saved, "/id")).unwrap();
+    assert_eq!(retry["attachments"][0]["contentId"], "hero");
+    assert!(val(&retry, "/html").contains("cid:hero"));
+    stored["quoted"] = json!(false);
+    compose::finish(&mut stored).unwrap();
+    assert_eq!(stored["attachments"], json!([]));
+}
+
+#[test]
+fn untouched_legacy_html_survives_a_subject_edit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let a = outlook_account(&s, "http://127.0.0.1:1");
+    let saved = jobs::execute(
+        &s,
+        &a,
+        json!({"op":"draft","body":{"html":"<b>Hi</b>","body":"Hi"}}),
+    )
+    .unwrap();
+    let mut d =
+        json!({"id":saved["id"],"revision":saved["revision"],"subject":"Edited","body":"Hi"});
+    let mut e = compose::Editor::open("Hi", &d);
+    e.save(&mut d);
+    jobs::execute(&s, &a, json!({"op":"draft","body":d})).unwrap();
+    assert_eq!(
+        s.record(&a, "drafts", &val(&saved, "/id")).unwrap()["html"],
+        "<b>Hi</b>"
+    );
+    e.edited("New");
+    e.save(&mut d);
+    compose::finish(&mut d).unwrap();
+    assert_eq!(d["html"], "New");
 }

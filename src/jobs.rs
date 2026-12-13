@@ -551,13 +551,112 @@ fn worth_notifying(stored: &Value, synced: &Value, now: chrono::DateTime<chrono:
 fn first_text(v: &Value, pointers: &[&str]) -> String {
     pointers.iter().map(|p| val(v, p)).find(|t| !t.trim().is_empty()).unwrap_or_default()
 }
-/// Fetch only related parts. Do not flag the regular attachments as downloaded.
+// Cache a bounded set of message-local CID collections. Never mark ordinary
+// attachments downloaded when Graph only returned related parts.
+#[derive(Default)]
+pub struct InlineCache(std::collections::VecDeque<((String, String, String), Value)>);
 pub fn inline_pictures(s: &Store, account: &str, id: &str) -> Result<Value> {
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    inline_locked(s, account, id)
+}
+fn inline_locked(s: &Store, account: &str, id: &str) -> Result<Value> {
     let config = s.config(account)?;
-    if config["provider"] != "outlook" { return Ok(Value::Null); }
+    if config["provider"] != "outlook" {
+        return Ok(Value::Null);
+    }
     let remote = required(&s.record(account, "Mail", id)?, "/remote")?;
-    let mut found = call(s, &config, json!({"op":"attachments","remote":remote,"inline":true}))?;
-    Ok(found["attachments"].take())
+    let key = (account.to_owned(), id.to_owned(), remote.clone());
+    if let Some((_, files)) = s
+        .inline_cache
+        .lock()
+        .unwrap()
+        .0
+        .iter()
+        .find(|(k, _)| k == &key)
+    {
+        return Ok(files.clone());
+    }
+    let mut found = call(
+        s,
+        &config,
+        json!({"op":"attachments","remote":remote,"inline":true}),
+    )?;
+    let files = found["attachments"].take();
+    let mut cache = s.inline_cache.lock().unwrap();
+    cache.0.retain(|(k, _)| k != &key);
+    cache.0.push_back((key, files.clone()));
+    while cache.0.len() > 16
+        || cache
+            .0
+            .iter()
+            .map(|(_, f)| {
+                crate::attachments::total(f.as_array().map(Vec::as_slice).unwrap_or_default())
+            })
+            .sum::<u64>()
+            > 32 << 20
+    {
+        cache.0.pop_front();
+    }
+    Ok(files)
+}
+
+// Execute already holds the lifecycle lock. Preview acquires it independently.
+pub fn preview_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Value>> {
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    prepare_source(s, account, draft)
+}
+fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Value>> {
+    let forward = draft["forwardSource"].is_string();
+    let quoted = draft["quoted"] == true;
+    let mut fetched = vec![];
+    if forward || quoted && !draft["quoteHtml"].is_string() {
+        if let Some(source) = draft["forwardSource"]
+            .as_str()
+            .or_else(|| draft["quoteSource"].as_str())
+        {
+            let mut original = s.record(account, "Mail", source)?;
+            if forward && original["hasAttachments"] == true && !original["attachments"].is_array()
+            {
+                return Err(NOT_DOWNLOADED.into());
+            }
+            if forward
+                && quoted
+                && !original["attachments"].is_array()
+                && !crate::pictures::references(original["pictureHtml"].as_str().unwrap_or(""))
+                    .is_empty()
+            {
+                original["attachments"] = inline_locked(s, account, source)?;
+                if let Some(files) = original["attachments"].as_array_mut() {
+                    crate::attachments::ensure_ids(files);
+                    for f in files.iter_mut() {
+                        f["fetchedInline"] = json!(true);
+                    }
+                    fetched.extend(files.iter().map(|f| json!({"keep":f["fileId"]})));
+                }
+            }
+            if quoted {
+                crate::compose::quote(draft, &original);
+            }
+            if forward {
+                if draft["includeOriginal"] == true {
+                    draft["body"] = json!(format!(
+                        "{}\n\n{}",
+                        val(draft, "/body"),
+                        val(&original, "/body/content")
+                    ));
+                }
+                if let Some(plan) = draft.get_mut("attachmentPlan").and_then(Value::as_array_mut) {
+                    plan.extend(fetched);
+                }
+                if let Value::Array(files) = original["attachments"].take() {
+                    return Ok(files);
+                }
+            }
+        }
+    }
+    Ok(vec![])
 }
 
 const NOT_DOWNLOADED: &str = "Download this message's attachments before forwarding it.";
@@ -606,6 +705,7 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
         let _only = lock
             .try_write()
             .map_err(|_| "Wait for this mailbox to finish its current work, then try again.")?;
+        s.inline_cache.lock().unwrap().0.retain(|(k,_)|k.0!=account);
         return run(s, account, req);
     }
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
@@ -923,36 +1023,16 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                     return Err("Check the recipients and subject.".into());
                 }
             }
-            if draft["quoted"] == true {
-                if let Some(source) = draft["quoteSource"].as_str() {
-                    let original = s.record(account, "Mail", source)?;
-                    crate::compose::quote(&mut draft, &original);
-                }
+            let forward = draft["forwardSource"].is_string();
+            let mut base = prepare_source(s, account, &mut draft)?;
+            let fields = draft.as_object_mut().ok_or("Malformed draft.")?;
+            for key in ["quoteSource", "forwardSource", "includeOriginal"] {
+                fields.remove(key);
             }
-            draft.as_object_mut().unwrap().remove("quoteSource");
-            let plan = draft.as_object_mut().and_then(|d| d.remove("attachmentPlan"));
-            // Files the compose form keeps come from this draft as last saved,
-            // or else from the forwarded message.
-            let mut base = vec![];
-            if let Some(source) = draft["forwardSource"].as_str() {
-                let original = s.record(account, "Mail", source)?;
-                // Sync keeps only hasAttachments; forwarding without the files would drop them.
-                if original["hasAttachments"] == true && !original["attachments"].is_array() {
-                    return Err(NOT_DOWNLOADED.into());
-                }
-                if draft["includeOriginal"] == true {
-                    draft["body"] = json!(format!(
-                        "{}\n\n{}",
-                        val(&draft, "/body"),
-                        val(&original, "/body/content")
-                    ));
-                }
-                base = original["attachments"].as_array().cloned().unwrap_or_default();
-                if plan.is_none() {
-                    draft["attachments"] = json!(base);
-                }
-                draft.as_object_mut().unwrap().remove("forwardSource");
-                draft.as_object_mut().unwrap().remove("includeOriginal");
+            let retry = fields.remove("retrySaved") == Some(Value::Bool(true));
+            let mut plan = fields.remove("attachmentPlan");
+            if forward && plan.is_none() {
+                draft["attachments"] = Value::Array(std::mem::take(&mut base));
             }
             // A draft saved before (or a send that failed and kept it) holds the
             // files in the order the form lists them.
@@ -966,11 +1046,34 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
                     if saved["revision"].as_u64().unwrap_or(0) != expected {
                         return Err(crate::store::STALE_DRAFT.into());
                     }
+                    if !draft["editorText"].is_string()
+                        && !saved["editorText"].is_string()
+                        && draft["body"] == saved["body"]
+                        && saved["html"].is_string()
+                    {
+                        draft["html"] = saved["html"].clone();
+                    }
                     if draft["quoted"] == true && !draft["quoteHtml"].is_string() {
                         draft["quoteHtml"] = saved["quoteHtml"].clone();
                         draft["quoteText"] = saved["quoteText"].clone();
                     }
                     base = saved["attachments"].as_array().cloned().unwrap_or_default();
+                    // Graph-only related files were fetched after the form was opened.
+                    // Restore those hidden parts on retry, even if the source is gone.
+                    if retry && draft["quoted"] == true {
+                        let ids = crate::pictures::references(draft["quoteHtml"].as_str().unwrap_or(""));
+                        if let Some(entries) = plan.as_mut().and_then(Value::as_array_mut) {
+                            for file in &base {
+                                if file["fetchedInline"] == true
+                                    && crate::pictures::inline_id(file)
+                                        .is_some_and(|id| ids.contains(&id.to_ascii_lowercase()))
+                                    && !entries.iter().any(|e| e["keep"] == file["fileId"])
+                                {
+                                    entries.push(json!({"keep":file["fileId"]}));
+                                }
+                            }
+                        }
+                    }
                 }
             } else if let Some(fields) = draft.as_object_mut() {
                 fields.remove("revision");

@@ -20,6 +20,7 @@ use ureq::unversioned::{
 };
 
 pub const BYTES: usize = 8 << 20;
+pub const HTML_LIMIT: usize = 512 * 1024;
 const PIXELS: u64 = 12_000_000;
 const COUNT: usize = 16;
 type Pixels = SharedPixelBuffer<Rgba8Pixel>;
@@ -80,16 +81,20 @@ fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
 }
 
 pub fn insert(path: Option<std::path::PathBuf>) -> Result<Arc<crate::attachments::Picked>> {
-    let bytes = if let Some(path) = path {
+    let (bytes, format) = if let Some(path) = path {
         use std::io::Read;
         let mut bytes = vec![];
         std::fs::File::open(path)?
             .take(BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
-        bytes
+        let (_, format) = decode(&bytes)?;
+        (bytes, format)
     } else {
         let img = arboard::Clipboard::new()?.get_image()?;
         dimensions(img.width.try_into()?, img.height.try_into()?)?;
+        if img.bytes.len() > BYTES {
+            return Err("Clipboard picture exceeds 8 MB.".into());
+        }
         let mut png = Cursor::new(Vec::new());
         image::write_buffer_with_format(
             &mut png,
@@ -99,9 +104,11 @@ pub fn insert(path: Option<std::path::PathBuf>) -> Result<Arc<crate::attachments
             image::ExtendedColorType::Rgba8,
             ImageFormat::Png,
         )?;
-        png.into_inner()
+        if png.get_ref().len() > BYTES {
+            return Err("Encoded picture exceeds 8 MB.".into());
+        }
+        (png.into_inner(), ImageFormat::Png)
     };
-    let (_, format) = decode(&bytes)?;
     Ok(crate::attachments::stage(
         &format!("picture.{}", format.extensions_str()[0]),
         bytes,
@@ -152,13 +159,19 @@ fn remote(src: &str) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let config = ureq::Agent::config_builder()
+    let config = remote_config();
+    let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), PublicOnly);
+    fetch(&agent, url.as_str())
+}
+fn remote_config() -> ureq::config::Config {
+    ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(6)))
-        .build();
-    let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), PublicOnly);
-    let mut response = agent.get(url.as_str()).call().ok()?;
+        .build()
+}
+fn fetch(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
+    let mut response = agent.get(url).call().ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -188,6 +201,16 @@ fn cid<'a>(files: &'a Value, src: &str) -> Option<&'a str> {
 struct Cache(VecDeque<(String, Pixels)>);
 impl Cache {
     fn load(&mut self, files: &Value, src: &str, allowed: bool, scope: &str) -> Option<Pixels> {
+        self.load_with(files, src, allowed, scope, || remote(src))
+    }
+    fn load_with(
+        &mut self,
+        files: &Value,
+        src: &str,
+        allowed: bool,
+        scope: &str,
+        download: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Pixels> {
         use sha2::{Digest, Sha256};
         let embedded = src.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cid:"));
         let (key, data) = if embedded {
@@ -205,7 +228,7 @@ impl Cache {
             Some(data) => base64::engine::general_purpose::STANDARD
                 .decode(data)
                 .ok()?,
-            None => remote(src)?,
+            None => download()?,
         };
         let (pixels, _) = decode(&bytes).ok()?;
         if self.0.len() >= COUNT {
@@ -218,13 +241,17 @@ impl Cache {
 
 pub struct Block {
     text: String,
+    is_markdown: bool,
     src: String,
     pixels: Option<Pixels>,
 }
 impl Block {
     pub fn display(self) -> crate::BodyBlock {
-        let text = slint::StyledText::from_markdown(&self.text)
-            .unwrap_or_else(|_| slint::StyledText::from_plain_text(&self.text));
+        let text = self
+            .is_markdown
+            .then(|| slint::StyledText::from_markdown(&self.text).ok())
+            .flatten()
+            .unwrap_or_else(|| slint::StyledText::from_plain_text(&self.text));
         crate::BodyBlock {
             text,
             picture: self
@@ -234,41 +261,142 @@ impl Block {
             has_text: !self.text.is_empty(),
         }
     }
+    pub fn plain(text: String) -> Self {
+        Self {
+            text,
+            is_markdown: false,
+            src: String::new(),
+            pixels: None,
+        }
+    }
+    #[cfg(test)]
+    pub fn has_picture(&self) -> bool {
+        self.pixels.is_some()
+    }
 }
-pub fn layout(html: &str) -> Option<Vec<Block>> {
-    if !html.contains("<img ") || html.len() > crate::rich::MAX_LEN {
+
+use html5ever::tokenizer::{BufferQueue, StartTag, Token, TokenSink, TokenSinkResult, Tokenizer};
+fn tokens(html: &str, visit: impl FnMut(Token)) {
+    struct Sink<F>(std::cell::RefCell<F>);
+    impl<F: FnMut(Token)> TokenSink for Sink<F> {
+        type Handle = ();
+        fn process_token(&self, t: Token, _: u64) -> TokenSinkResult<()> {
+            (self.0.borrow_mut())(t);
+            TokenSinkResult::Continue
+        }
+    }
+    let input = BufferQueue::default();
+    input.push_back(html.into());
+    let parser = Tokenizer::new(Sink(std::cell::RefCell::new(visit)), Default::default());
+    let _ = parser.feed(&input);
+    parser.end();
+}
+fn source(tag: &html5ever::tokenizer::Tag) -> Option<&str> {
+    if tag.kind != StartTag || &*tag.name != "img" {
         return None;
     }
+    tag.attrs
+        .iter()
+        .find(|a| &*a.name.local == "src")
+        .map(|a| a.value.as_ref())
+        .filter(|s| !s.is_empty())
+}
+pub fn references(html: &str) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    tokens(html, |token| {
+        if let Token::TagToken(tag) = token {
+            if let Some(src) =
+                source(&tag).filter(|s| s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cid:")))
+            {
+                if let Ok(id) = percent_encoding::percent_decode_str(&src[4..]).decode_utf8() {
+                    ids.insert(id.trim_matches(['<', '>']).to_ascii_lowercase());
+                }
+            }
+        }
+    });
+    ids
+}
+
+// The sanitizer has already balanced the tree. Close and reopen its ancestors
+// at image boundaries so both halves retain their links and quote levels.
+pub fn layout(html: &str) -> Option<Vec<Block>> {
+    if html.len() > HTML_LIMIT {
+        return None;
+    }
+    let mut stack: Vec<(String, String)> = vec![];
+    let mut part = String::new();
+    let mut parts = vec![];
+    let mut deep = false;
+    tokens(html, |token| {
+        if deep {
+            return;
+        }
+        match token {
+            Token::CharacterTokens(t) => {
+                part.push_str(&t.replace('&', "&amp;").replace('<', "&lt;"))
+            }
+            Token::TagToken(tag) => {
+                let name = &*tag.name;
+                if name == "img" {
+                    if let Some(src) = source(&tag).filter(|_| parts.len() < COUNT) {
+                        for (n, _) in stack.iter().rev() {
+                            part.push_str(&format!("</{n}>"));
+                        }
+                        parts.push((std::mem::take(&mut part), src.to_owned()));
+                        for (_, open) in &stack {
+                            part.push_str(open);
+                        }
+                    }
+                } else if tag.kind == StartTag {
+                    let mut open = format!("<{name}");
+                    if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "href") {
+                        open.push_str(&format!(
+                            " href=\"{}\"",
+                            a.value
+                                .replace('&', "&amp;")
+                                .replace('"', "&quot;")
+                                .replace('>', "&gt;")
+                        ));
+                    }
+                    open.push('>');
+                    part.push_str(&open);
+                    if !matches!(name, "br" | "hr") {
+                        stack.push((name.to_owned(), open));
+                        deep = stack.len() > 128;
+                    }
+                } else {
+                    part.push_str(&format!("</{name}>"));
+                    stack.pop();
+                }
+            }
+            _ => {}
+        }
+    });
+    if deep || parts.is_empty() {
+        return None;
+    }
+    parts.push((part, String::new()));
+    let (mut bytes, mut lines) = (0, 0);
     let mut blocks = vec![];
-    let mut rest = html;
-    let mut total = 0;
-    loop {
-        let (before, src) = if let Some((prefix, tail)) =
-            rest.split_once("<img ").filter(|_| blocks.len() < COUNT)
-        {
-            let (attrs, after) = tail.split_once('>')?;
-            rest = after;
-            (
-                prefix,
-                crate::rich::attribute(attrs, "src").unwrap_or_default(),
-            )
+    for (fragment, src) in parts {
+        let markdown = crate::rich::markdown(&fragment);
+        let is_markdown = markdown.is_some();
+        let text = markdown.unwrap_or_else(|| crate::rich::plain(&fragment));
+        bytes += text.len();
+        lines += if text.is_empty() {
+            0
         } else {
-            (rest, String::new())
+            1 + text.matches('\n').count()
         };
-        let text = crate::rich::markdown(before).unwrap_or_else(|| crate::rich::plain(before));
-        total += text.len();
-        if total > crate::rich::MAX_LEN || text.matches('\n').count() > crate::rich::MAX_LINES {
+        if bytes > crate::rich::MAX_LEN || lines > crate::rich::MAX_LINES {
             return None;
         }
-        let done = src.is_empty();
         blocks.push(Block {
             text,
+            is_markdown,
             src,
             pixels: None,
         });
-        if done {
-            break;
-        }
     }
     Some(blocks)
 }
@@ -277,6 +405,7 @@ pub fn layout(html: &str) -> Option<Vec<Block>> {
 pub fn preview(html: &str, files: &Value) -> Vec<Block> {
     let mut blocks = layout(html).unwrap_or_else(|| {
         vec![Block {
+            is_markdown: true,
             text: crate::rich::markdown(html).unwrap_or_else(|| "Preview too long.".into()),
             src: String::new(),
             pixels: None,
@@ -291,15 +420,59 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
     blocks
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Consent {
+    Once,
+    Always,
+    Revoke,
+}
 pub struct Request {
     pub account: String,
     pub id: String,
     pub sender: String,
-    pub always: bool,
-    pub once: bool,
+    pub consent: Option<Consent>,
     pub html: String,
     pub files: Value,
     pub generation: u64,
+}
+// A synchronous provider or HTTP call may outlive its reader generation.
+// Bound abandoned calls and release the dispatcher promptly on navigation.
+fn network<T: Send + 'static>(
+    stale: impl Fn() -> bool,
+    work: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    if stale()
+        || ACTIVE
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < 4).then_some(n + 1)
+            })
+            .is_err()
+    {
+        return None;
+    }
+    let slot = Slot;
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _slot = slot;
+            let _ = tx.send(work());
+        })
+        .ok()?;
+    while !stale() {
+        match rx.recv_timeout(Duration::from_millis(30)) {
+            Ok(answer) => return answer,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    None
 }
 pub struct Worker {
     pending: Arc<Mutex<Option<Request>>>,
@@ -307,6 +480,15 @@ pub struct Worker {
 }
 impl Worker {
     pub fn new(store: Arc<Store>, ui: slint::Weak<Desktop>, epoch: Arc<AtomicU64>) -> Self {
+        Self::start(store, ui, epoch, remote, |_| {})
+    }
+    fn start(
+        store: Arc<Store>,
+        ui: slint::Weak<Desktop>,
+        epoch: Arc<AtomicU64>,
+        download: fn(&str) -> Option<Vec<u8>>,
+        completed: impl Fn(bool) + Send + 'static,
+    ) -> Self {
         let pending = Arc::new(Mutex::new(None::<Request>));
         let next = pending.clone();
         let (wake, rx) = mpsc::sync_channel(1);
@@ -327,16 +509,27 @@ impl Worker {
                     continue;
                 };
                 let scope = (job.account.clone(), job.id.clone(), job.sender.clone());
-                if job.once && !grants.contains(&scope) {
+                if job.consent == Some(Consent::Revoke) {
+                    grants.retain(|(a, _, s)| a != &job.account || s != &job.sender);
+                }
+                if job.consent == Some(Consent::Once) && !grants.contains(&scope) {
                     if grants.len() >= 128 {
                         grants.pop_front();
                     }
                     grants.push_back(scope.clone());
                 }
-                let allowed = (!job.always && grants.contains(&scope))
-                    || store
-                        .pictures_allowed(&job.account, &job.sender, job.always)
-                        .unwrap_or(false);
+                let trusted = match job.consent {
+                    Some(Consent::Revoke) => {
+                        store.picture_permission(&job.account, &job.sender, Some(false))
+                    }
+                    other => store.pictures_allowed(
+                        &job.account,
+                        &job.sender,
+                        other == Some(Consent::Always),
+                    ),
+                }
+                .unwrap_or(false);
+                let allowed = trusted || grants.contains(&scope);
                 let blocked = !allowed
                     && blocks
                         .iter()
@@ -347,7 +540,10 @@ impl Worker {
                         .any(|b| b.src.to_ascii_lowercase().starts_with("cid:"))
                     && !stale()
                 {
-                    if let Ok(files) = crate::jobs::inline_pictures(&store, &job.account, &job.id) {
+                    let (store, account, id) = (store.clone(), job.account.clone(), job.id.clone());
+                    if let Some(files) = network(stale, move || {
+                        crate::jobs::inline_pictures(&store, &account, &id).ok()
+                    }) {
                         job.files = files
                     }
                 }
@@ -357,12 +553,17 @@ impl Worker {
                         break;
                     }
                     if !block.src.is_empty() {
-                        block.pixels = cache.load(&job.files, &block.src, allowed, &job.account);
+                        block.pixels =
+                            cache.load_with(&job.files, &block.src, allowed, &job.account, || {
+                                let src = block.src.clone();
+                                network(stale, move || download(&src))
+                            });
                     }
                 }
                 if stale() {
                     continue;
                 }
+                completed(blocked);
                 let current = epoch.clone();
                 let _ = ui.upgrade_in_event_loop(move |ui| {
                     if current.load(Ordering::Acquire) != generation {
@@ -376,6 +577,7 @@ impl Worker {
                             return;
                         }
                         ui.set_blocked_pictures(blocked);
+                        ui.set_trusted_pictures(trusted);
                         ui.set_known_sender(!job.sender.is_empty());
                         if blocks.iter().any(|b| b.pixels.is_some()) {
                             ui.set_body_blocks(crate::workspace::model(
@@ -442,6 +644,11 @@ mod tests {
         assert!(cache.load(&Value::Null, url, false, "a").is_none());
         assert!(cache.load(&Value::Null, url, true, "a").is_some());
         for bad in [
+            "http://169.254.169.254/",
+            "http://10.0.0.1/",
+            "http://100.64.0.1/",
+            "http://[::ffff:127.0.0.1]/",
+            "https://example.test:8080/",
             "file:///local",
             "http://127.0.0.1/image",
             "http://[::1]/image",
@@ -463,5 +670,136 @@ mod tests {
             .unwrap();
         tiny[6..10].copy_from_slice(&[255; 4]);
         assert!(decode(&tiny).is_err());
+    }
+
+    #[test]
+    fn network_abandons_stale_generation() {
+        let epoch = Arc::new(AtomicU64::new(0));
+        let e = epoch.clone();
+        let (tx, rx) = mpsc::channel();
+        assert!(network(
+            || epoch.load(Ordering::Acquire) != 0,
+            move || {
+                e.store(1, Ordering::Release);
+                rx.recv_timeout(Duration::from_secs(3)).ok()
+            }
+        )
+        .is_none());
+        tx.send(()).unwrap();
+    }
+    #[test]
+    fn worker_requires_consent_before_http() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::start(
+            store,
+            Default::default(),
+            Arc::new(AtomicU64::new(0)),
+            |_| {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                None
+            },
+            move |blocked| tx.send(blocked).unwrap(),
+        );
+        for (consent, calls) in [
+            (None, 0),
+            (Some(Consent::Once), 1),
+            (Some(Consent::Revoke), 1),
+        ] {
+            worker.request(Request {
+                account: "a".into(),
+                id: "m".into(),
+                sender: "a@test".into(),
+                consent,
+                html: "<img src=\"https://example.test/beacon\">".into(),
+                files: Value::Null,
+                generation: 0,
+            });
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                consent != Some(Consent::Once)
+            );
+            assert_eq!(CALLS.load(Ordering::Relaxed), calls);
+        }
+    }
+    #[test]
+    fn redirects_are_not_followed() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]).unwrap();
+            stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            drop(stream);
+            listener
+        });
+        let agent = ureq::Agent::new_with_config(remote_config());
+        assert!(fetch(&agent, &url).is_none());
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
+    }
+    #[test]
+    fn newsletter_preserves_inline_context_and_aggregate_budget() {
+        let html=format!("<blockquote><a href=\"https://example.test\"><b>Before<img src=\"cid:a\">After</b></a></blockquote>{}","<span></span>".repeat(6000));
+        let parts = layout(&html).unwrap();
+        for b in parts {
+            assert!(
+                b.is_markdown && b.text.contains("https://example.test") && b.text.contains("**"),
+                "{}",
+                b.text
+            );
+        }
+        let lines = "line<br>".repeat(1100);
+        assert!(layout(&format!("{lines}<img src=\"cid:x\">{lines}")).is_none());
+        let literal = format!(
+            "[click](https://example.test){}<img src='cid:a'>",
+            "*".repeat(34000)
+        );
+        let plain = layout(&literal).unwrap();
+        assert!(!plain[0].is_markdown);
+        assert!(plain[0].text.starts_with("[click]"));
+    }
+    #[test]
+    fn compressed_headers_cannot_request_huge_canvases() {
+        for format in [ImageFormat::Png, ImageFormat::WebP, ImageFormat::Jpeg] {
+            let mut out = Cursor::new(vec![]);
+            image::write_buffer_with_format(
+                &mut out,
+                &[1, 2, 3],
+                1,
+                1,
+                image::ExtendedColorType::Rgb8,
+                format,
+            )
+            .unwrap();
+            let mut bytes = out.into_inner();
+            assert!(decode(&bytes).is_ok());
+            match format {
+                ImageFormat::Png => {
+                    bytes[16..24].copy_from_slice(&[0, 0, 32, 0, 0, 0, 32, 0]);
+                    let mut crc = !0u32;
+                    for &b in &bytes[12..29] {
+                        crc ^= b as u32;
+                        for _ in 0..8 {
+                            crc = (crc >> 1) ^ (0xedb88320 & (0u32.wrapping_sub(crc & 1)));
+                        }
+                    }
+                    bytes[29..33].copy_from_slice(&(!crc).to_be_bytes());
+                }
+                ImageFormat::WebP => {
+                    assert_eq!(&bytes[12..16], b"VP8L");
+                    bytes[21..25].copy_from_slice(&[255, 255, 255, 15]);
+                }
+                _ => {
+                    let i = bytes.windows(2).position(|p| p == [255, 192]).unwrap();
+                    bytes[i + 5..i + 9].fill(255);
+                }
+            }
+            assert!(decode(&bytes).is_err(), "{format:?}");
+        }
     }
 }

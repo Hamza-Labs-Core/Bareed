@@ -504,6 +504,70 @@ fn new_mail_text(fresh: &[Value], mailbox: &str) -> (String, String) {
     (title, text)
 }
 
+fn wire_formatting(ui: &Desktop, database: impl Fn() -> Option<Arc<store::Store>> + 'static) {
+    ui.on_selection(|a, b| with_state(|w| w.editor.selected(a, b)));
+    ui.on_body_edited({
+        let weak = ui.as_weak();
+        move |text| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    w.edit_body(&text, &ui);
+                    w.preview_version += 1;
+                    ui.set_preview_blocks(workspace::model(vec![]));
+                });
+            }
+        }
+    });
+    ui.on_format_text({
+        let preview = compose::PreviewWorker::new();
+        let weak = ui.as_weak();
+        move |style, a, b, value| {
+            let Some(ui) = weak.upgrade() else { return };
+            with_state(|w| {
+                if ui.get_busy() {
+                    return;
+                }
+                w.preview_version += 1;
+                w.edit_body(ui.get_editor_body().as_str(), &ui);
+                ui.set_preview_blocks(workspace::model(vec![]));
+                if style != "Preview" {
+                    if let Err(e) = w.editor.format(&style, a, b, &value) {
+                        ui.set_status(e.to_string().into());
+                        return;
+                    }
+                }
+                let Some(store) = database() else { return };
+                let (form, version) = (w.form_version, w.preview_version);
+                let draft = w.preview_draft(&ui);
+                let files = w.held_files();
+                let account = w.current().id.clone();
+                let weak = ui.as_weak();
+                preview.request(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        compose::preview(&store, &account, draft, files).map_err(|e| e.to_string())
+                    }))
+                    .unwrap_or_else(|_| Err("Could not prepare preview.".into()));
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        with_state(|w| {
+                            if w.form_version != form || w.preview_version != version {
+                                return;
+                            }
+                            match result {
+                                Ok(blocks) => ui.set_preview_blocks(workspace::model(
+                                    blocks.into_iter().map(pictures::Block::display).collect(),
+                                )),
+                                Err(e) => ui.set_preview_blocks(workspace::model(vec![
+                                    pictures::Block::plain(e).display(),
+                                ])),
+                            }
+                        })
+                    });
+                });
+            });
+        }
+    });
+}
+
 fn start() -> Result<()> {
     #[cfg(unix)]
     let mut root = unix::profile()?;
@@ -788,55 +852,7 @@ fn start() -> Result<()> {
             })
         }
     });
-    ui.on_body_edited({
-        let weak = ui.as_weak();
-        move |text| if let Some(ui) = weak.upgrade() {
-            with_state(|w| {
-                w.editor.edited(&text);
-                w.preview_version += 1;
-                ui.set_preview_blocks(workspace::model(vec![]));
-            });
-        }
-    });
-    ui.on_format_text({
-        let weak = ui.as_weak();
-        move |style, a, b, value| {
-            let Some(ui) = weak.upgrade() else { return };
-            with_state(|w| {
-                if ui.get_busy() || w.attaching > 0 { return; }
-                w.preview_version += 1;
-                w.editor.edited(ui.get_editor_body().as_str());
-                ui.set_preview_blocks(workspace::model(vec![]));
-                if style != "Preview" {
-                    if let Err(e) = w.editor.format(&style, a, b, value.trim()) {
-                        ui.set_status(e.to_string().into());
-                        return;
-                    }
-                }
-                let Some(store) = DB.with(|db| db.borrow().clone()) else {return};
-                let (form, version) = (w.form_version, w.preview_version);
-                let draft = w.preview_draft(&ui);
-                let files = w.held_files();
-                let account = w.current().id.clone();
-                let weak = ui.as_weak();
-                w.attaching += 1;
-                ui.set_status("Preparing preview...".into());
-                std::thread::spawn(move || {
-                    let result = compose::preview(&store, &account, draft, files).map_err(|e| e.to_string());
-                    let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
-                        if w.form_version != form {return}
-                        w.attaching = w.attaching.saturating_sub(1);
-                        ui.set_status("".into());
-                        if w.preview_version != version {return}
-                        match result {
-                            Ok(blocks) => ui.set_preview_blocks(workspace::model(blocks.into_iter().map(pictures::Block::display).collect())),
-                            Err(e) => ui.set_status(e.into()),
-                        }
-                    }));
-                });
-            });
-        }
-    });
+    wire_formatting(&ui,||DB.with(|db| db.borrow().clone()));
     ui.on_picture({
         let weak = ui.as_weak();
         move |paste, at| {

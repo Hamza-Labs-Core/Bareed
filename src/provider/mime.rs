@@ -24,7 +24,7 @@ pub fn outgoing(html: &str) -> String {
 
 /// The reading pane treats sources as data. Never give this copy to an HTML viewer.
 pub fn picture_html(html: &str) -> String {
-    if html.len() > 512 * 1024 || !html.to_ascii_lowercase().contains("<img") {
+    if html.len() > crate::pictures::HTML_LIMIT || !html.to_ascii_lowercase().contains("<img") {
         return String::new();
     }
     clean(html, true, true)
@@ -292,7 +292,7 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
                 .unwrap_or_else(|| "application/octet-stream".into());
             let mut file = json!({"name":p.attachment_name().unwrap_or("attachment"),"contentType":kind.to_lowercase(),
                    "contentBytes":B64.encode(data)});
-            if let Some(id) = p.content_id() {
+            if let Some(id) = p.content_id().filter(|_| !p.content_disposition().is_some_and(|d|d.ctype().eq_ignore_ascii_case("attachment"))) {
                 file["contentId"] = json!(id);
                 file["isInline"] = json!(true);
             }
@@ -410,6 +410,8 @@ pub fn build(from: &str, draft: &Value) -> Result<Vec<u8>> {
     }
     use mail_builder::mime::MimePart;
     let html = outgoing(&field("html"));
+    use mail_builder::headers::content_type::ContentType;
+    let ids=crate::pictures::references(&html);
     let mut related = vec![];
     let mut regular = vec![];
     if !html.is_empty() {
@@ -422,15 +424,15 @@ pub fn build(from: &str, draft: &Value) -> Result<Vec<u8>> {
         let name = crate::attachments::safe_name(a["name"].as_str().unwrap_or("attachment"));
         let kind = crate::attachments::content_type_or(a["contentType"].as_str().unwrap_or(""), &name).to_owned();
         let part = MimePart::new(kind, data);
-        if let Some(cid) = crate::pictures::inline_id(a).filter(|_| !related.is_empty()) {
-            related.push(part.inline().cid(cid.to_owned()));
+        if let Some(cid) = crate::pictures::inline_id(a).filter(|id|ids.contains(&id.to_ascii_lowercase())) {
+            related.push(part.header("Content-Disposition",ContentType::new("inline").attribute("filename",name)).cid(cid.to_owned()));
         } else {
             regular.push(part.attachment(name));
         }
     }
     let mut body = MimePart::new("text/plain", field("body"));
     if !related.is_empty() {
-        let rich = if related.len() == 1 { related.remove(0) } else { MimePart::new("multipart/related", related) };
+        let rich = if related.len() == 1 { related.remove(0) } else { MimePart::new(ContentType::new("multipart/related").attribute("type","text/html"), related) };
         body = MimePart::new("multipart/alternative", vec![body, rich]);
     }
     if !regular.is_empty() {
@@ -589,27 +591,84 @@ mod picture_tests {
         let raw=build("me@example.test",&json!({"to":"a@example.test","body":"Plain","html":"<b>Rich</b><img src=\"cid:logo@bareed\">",
             "attachments":[{"name":"logo.png","contentType":"image/png","contentBytes":"AQID","isInline":true,"contentId":"logo@bareed"},
             {"name":"bill.pdf","contentType":"application/pdf","contentBytes":"BAUG"}]})).unwrap();
-        let msg=MessageParser::default().parse(&raw).unwrap();
-        let types:Vec<_>=msg.parts.iter().map(|p|p.content_type().unwrap().subtype().unwrap()).collect();
-        assert_eq!(types,["mixed","alternative","plain","related","html","png","pdf"]);
-        assert_eq!(msg.parts[5].content_id(),Some("logo@bareed"));
+        let msg = MessageParser::default().parse(&raw).unwrap();
+        let types: Vec<_> = msg
+            .parts
+            .iter()
+            .map(|p| p.content_type().unwrap().subtype().unwrap())
+            .collect();
+        assert_eq!(
+            types,
+            [
+                "mixed",
+                "alternative",
+                "plain",
+                "related",
+                "html",
+                "png",
+                "pdf"
+            ]
+        );
+        assert_eq!(
+            msg.parts[3].content_type().unwrap().attribute("type"),
+            Some("text/html")
+        );
+        assert_eq!(msg.parts[5].attachment_name(), Some("logo.png"));
+        assert_eq!(msg.parts[5].content_id(), Some("logo@bareed"));
         assert!(msg.body_html(0).unwrap().contains("cid:logo@bareed"));
-        assert_eq!(msg.body_text(0).unwrap().trim(),"Plain");
-        let back=read(&raw,Utc::now().fixed_offset());
-        assert_eq!(back["attachments"][0]["contentId"],"logo@bareed");
-        assert_eq!(back["attachments"][0]["isInline"],true);
-        assert!(back["pictureHtml"].as_str().unwrap().contains("cid:logo@bareed"));
+        assert_eq!(msg.body_text(0).unwrap().trim(), "Plain");
+        let back = read(&raw, Utc::now().fixed_offset());
+        assert_eq!(back["attachments"][0]["contentId"], "logo@bareed");
+        assert_eq!(back["attachments"][0]["isInline"], true);
+        assert!(back["pictureHtml"]
+            .as_str()
+            .unwrap()
+            .contains("cid:logo@bareed"));
     }
     #[test]
-    fn only_inert_reader_copy_preserves_remote_sources(){
-        let html=r#"<style>url(evil)</style><script>alert(1)</script><img src="https://host.test/a?b=1&amp;c=2" onerror="alert(2)" srcset="evil"><img src="cid:abc"><img src="data:image/svg+xml,evil"><img src="//evil"><a href="javascript:evil">X</a><font size="5" style="url(evil)">big</font>"#;
-        for rendered in [picture_html(html),safe_html(html),outgoing(html)]{
-            for bad in ["evil","alert","script","onerror","srcset","style","data:"] {assert!(!rendered.contains(bad),"{rendered}")}
+    fn only_inert_reader_copy_preserves_remote_sources() {
+        let html = r#"<style>url(evil)</style><script>alert(1)</script><img src="https://host.test/a?b=1&amp;c=2" onerror="alert(2)" srcset="evil"><img src="cid:abc"><img src="data:image/svg+xml,evil"><img src="//evil"><a href="javascript:evil">X</a><font size="5" style="url(evil)">big</font>"#;
+        for rendered in [picture_html(html), safe_html(html), outgoing(html)] {
+            for bad in [
+                "evil", "alert", "script", "onerror", "srcset", "style", "data:",
+            ] {
+                assert!(!rendered.contains(bad), "{rendered}")
+            }
         }
         assert!(picture_html(html).contains("https://host.test"));
         assert!(!outgoing(html).contains("host.test"));
         assert!(outgoing(html).contains("cid:abc"));
         assert!(outgoing(html).contains("size=\"5\""));
         assert!(!safe_html(html).contains("<img"));
+    }
+
+    #[test]
+    fn disposition_attachment_wins_over_content_id() {
+        let raw=b"From: a@test\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nHello\r\n--x\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=pic.png\r\nContent-ID: <pic>\r\n\r\n123\r\n--x--\r\n";
+        let mut d = read(raw, Utc::now().fixed_offset());
+        assert_eq!(d["attachments"][0]["name"], "pic.png");
+        assert_ne!(d["attachments"][0]["isInline"], true);
+        d["to"] = json!("a@test.example");
+        d["body"] = json!("forward");
+        d["html"] = json!("<img src=\"cid:pic\">");
+        let sent = build("b@test.example", &d).unwrap();
+        assert!(String::from_utf8_lossy(&sent).contains("Content-Disposition: attachment"));
+        d["attachments"][0]["isInline"] = json!(true);
+        d["attachments"][0]["contentId"] = json!("other");
+        assert!(
+            String::from_utf8_lossy(&build("b@test.example", &d).unwrap())
+                .contains("Content-Disposition: attachment")
+        );
+    }
+    #[test]
+    fn active_and_non_image_sources_are_removed() {
+        let html = r#"<svg><image href="https://evil"/></svg><meta http-equiv="refresh" content="0;url=evil">
+            <table background="evil"></table><link rel="stylesheet" href="https://evil">
+            <style>@import 'evil';</style><picture><source srcset="https://evil"><img src="dAt&#x61;:evil"></picture>
+            <a href="CiD:evil">text</a><a href="JaVa&#x53;cript:evil">text</a><img src="c&#x49;D:good">"#;
+        for text in [safe_html(html), picture_html(html), outgoing(html)] {
+            assert!(!text.contains("evil"), "{text}");
+        }
+        assert!(outgoing(html).to_lowercase().contains("cid:good"));
     }
 }

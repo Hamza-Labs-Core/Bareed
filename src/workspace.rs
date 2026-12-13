@@ -118,7 +118,7 @@ pub struct Workspace {
     pub selected: Value,
     selected_id: String,
     text_part: usize,
-    consent: Option<(String, String, bool)>,
+    consent: Option<(String, String, crate::pictures::Consent)>,
     pub fields: Vec<Field>,
     editing: String,
     draft_base: Value,
@@ -278,6 +278,9 @@ impl Workspace {
         ui.set_rows(model(vec![]));
         ui.set_body("".into());
         ui.set_rich(false);
+        ui.set_body_blocks(model(vec![]));
+        ui.set_blocked_pictures(false);
+        ui.set_trusted_pictures(false);
         ui.set_subject("".into());
         ui.set_sender("".into());
         ui.set_info("".into());
@@ -699,6 +702,7 @@ impl Workspace {
         self.selected_id.clear();
         ui.set_body_blocks(model(vec![]));
         ui.set_blocked_pictures(false);
+        ui.set_trusted_pictures(false);
         ui.set_text_previous(false);
         ui.set_text_next(false);
         ui.set_picked(-1);
@@ -938,10 +942,15 @@ impl Workspace {
                     return Ok(Some(json!({"op":"refresh-organizer","kind":self.kind()})));
                 }
             }
-            "Download pictures" | "Always allow pictures" if self.section == "Mail" => {
+            "Download pictures" | "Always allow pictures" | "Block pictures" if self.section == "Mail" => {
                 if let Some(i) = self.picked_row() {
                     let sender = val(&v, "/from/emailAddress/address").trim().to_lowercase();
-                    self.consent = Some((id, sender, action == "Always allow pictures"));
+                    use crate::pictures::Consent;
+                    self.consent = Some((id, sender, match action {
+                        "Always allow pictures"=>Consent::Always,
+                        "Block pictures"=>Consent::Revoke,
+                        _=>Consent::Once,
+                    }));
                     self.open_row(i, ui)?;
                     self.consent = None;
                 }
@@ -1178,11 +1187,14 @@ impl Workspace {
                 );
                 // Forwarded files and a draft's own files start out attached.
                 if matches!(action, "Forward" | "Edit") {
+                    let pictures=self.editor.pictures();
                     self.compose_files = v["attachmentList"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .map(|a| ComposeFile {
+                            quoted_picture: a["inline"]==true && !pictures.contains(&val(a,"/id"))
+                                && (action=="Forward" || self.draft_base["quoted"]==true),
                             id: val(a, "/id"),
                             name: val(a, "/name"),
                             size: a["size"].as_u64().unwrap_or(0),
@@ -1864,6 +1876,11 @@ impl Workspace {
     }
     pub fn failed_draft(&mut self, id: &str, revision: Option<u64>) {
         self.editing = id.into();
+        self.draft_base["retrySaved"] = json!(true);
+        if let Some(fields) = self.draft_base.as_object_mut() {
+            fields.remove("quoteSource");
+            fields.remove("forwardSource");
+        }
         // The next save continues from the copy this send stored.
         if let Some(revision) = revision {
             self.draft_base["revision"] = json!(revision);
@@ -2062,13 +2079,27 @@ impl Workspace {
                 continue;
             }
             self.compose_bytes += size;
-            self.compose_files.push(ComposeFile { id: f.id.clone(), name: f.name.clone(), size, picked: Some(f) });
+            self.compose_files.push(ComposeFile { quoted_picture:false, id: f.id.clone(), name: f.name.clone(), size, picked: Some(f) });
         }
         if refused > 0 {
             problems.push(format!("{} {refused} not attached.", crate::attachments::too_many()));
         }
         self.show_compose_files(ui);
         ui.set_status(problems.join(" ").into());
+    }
+    pub fn edit_body(&mut self, text: &str, ui: &Desktop) {
+        let previous = self.editor.pictures();
+        self.editor.edited(text);
+        let current = self.editor.pictures();
+        let old = self.compose_files.len();
+        self.compose_files.retain(|f| {
+            (!f.quoted_picture || ui.get_has_quote())
+                && (!previous.contains(&f.id) || current.contains(&f.id))
+        });
+        if old != self.compose_files.len() {
+            self.compose_bytes = self.compose_files.iter().map(|f| f.size).sum();
+            self.show_compose_files(ui);
+        }
     }
     pub fn preview_draft(&self, ui: &Desktop) -> Value {
         let mut d = self.draft_base.clone();
@@ -2124,6 +2155,7 @@ impl Workspace {
 /// A file listed in the compose form: one the message already has (kept by
 /// its stored id), or one the user picked, whose bytes `picked` holds.
 struct ComposeFile {
+    quoted_picture: bool,
     id: String,
     name: String,
     size: u64,

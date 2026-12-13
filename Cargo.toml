@@ -41,6 +41,7 @@ sha2 = "0.10"
 hmac = "0.12"
 mail-parser = "0.11.9"
 mail-builder = "2.0.1"
+html5ever = "0.40.1"
 ammonia = "4.2.6"
 roxmltree = "0.21.3"
 data-encoding = "2.11.1"
@@ -79,4 +80,5 @@ strip = true
 embed-resource = "3.0"
 
 [dev-dependencies]
+i-slint-backend-testing = "=1.19.1"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
