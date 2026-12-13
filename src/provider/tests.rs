@@ -2688,9 +2688,33 @@ fn large_sync_imap_starts_at_newest_and_resumes_below_checkpoint() {
     assert_eq!(heads[0]["remote"],imap::remote_key("INBOX",42,150000));
     assert!(heads.len()<=128);
     let checkpoint = first.iter().find(|v|v["scan"]=="INBOX").unwrap();
-    let (second,_) = run_with(json!({"op":"sync","config":config,"cursors":{"INBOX":{"scan":checkpoint["value"]}}}), &[]);
-    let next = second.iter().find_map(|v|v["heads"].as_array()).unwrap();
-    assert_eq!(next[0]["remote"],imap::remote_key("INBOX",42,150000-heads.len() as u64));
+    let req = json!({"op":"sync","config":config,"cursors":{"INBOX":{"scan":checkpoint["value"]}}});
+    // Simulate cached bodies and consume the entire remaining flag stream
+    // without collecting 150k messages in the test harness.
+    let (read, write) = std::io::pipe().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut io = Io::new(std::io::Cursor::new("[]\n".repeat(2400)), std::io::BufWriter::new(write));
+        let env = Env::for_tests(&req);
+        run(&mut io,req,&env).map_err(|e|e.to_string())
+    });
+    let mut remaining = 150000 - heads.len() as u64;
+    let mut ended = false;
+    for line in BufReader::new(read).lines() {
+        let line = line.unwrap();
+        assert!(line.len() < 32768);
+        let row: Value = serde_json::from_str(&line).unwrap();
+        if let Some(page) = row["heads"].as_array() {
+            assert!(page.len() <= 64);
+            for head in page {
+                assert_eq!(head["remote"],imap::remote_key("INBOX",42,remaining));
+                remaining -= 1;
+            }
+        }
+        if row["scan"] == "INBOX" { assert_eq!(row["value"]["count"],150000-remaining); }
+        if row["end"] == "INBOX" { ended = true; }
+    }
+    worker.join().unwrap().unwrap();
+    assert!(ended && remaining == 0);
     assert!(!state.lock().unwrap().commands.iter().any(|cmd|cmd=="UID SEARCH ALL"));
 }
 

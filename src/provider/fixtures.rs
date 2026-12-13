@@ -309,12 +309,16 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     let (lo,hi) = rest.split_whitespace().nth(1).unwrap().split_once(':').unwrap_or(("1","1"));
                     let ids = (lo.parse::<u32>().unwrap()..=hi.parse::<u32>().unwrap()).map(|n|n.to_string()).collect::<Vec<_>>();
                     assert!(ids.len()<=1024);
-                    c.say(&format!("* SEARCH {}",ids.join(" ")));
+                    c.say(&format!("* SEARCH {}\r\n{tag} OK completed",ids.join(" ")));
+                    continue;
                 }
                 ("UID", "FETCH") if selected=="INBOX" && s.large_inbox>0 => {
+                    let mut response = String::new();
                     for uid in rest.split_whitespace().nth(1).unwrap().split(',') {
-                        c.say(&format!("* {uid} FETCH (UID {uid} FLAGS ())"));
+                        response.push_str(&format!("* {uid} FETCH (UID {uid} FLAGS ())\r\n"));
                     }
+                    c.say(&format!("{response}{tag} OK completed"));
+                    continue;
                 }
                 ("UID", "SEARCH") if selected == "Papierkorb" => {
                     c.say(if s.expunged { "* SEARCH" } else { "* SEARCH 7" })

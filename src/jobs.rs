@@ -1020,9 +1020,9 @@ struct Snapshot<'a> {
     pending: Vec<String>,
 }
 impl Snapshot<'_> {
-    fn mark(&mut self, remote: &str) -> Result<()> {
+    fn mark(&mut self, id: String) -> Result<()> {
         if self.full {
-            self.pending.push(remote.to_owned());
+            self.pending.push(id);
             if self.pending.len() >= 128 { self.flush()?; }
         }
         Ok(())
@@ -1084,6 +1084,7 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
     }
     let mut begun = HashSet::new();
     let bridge = config["provider"] == "proton";
+    let mut meta = s.sync_meta(account);
     let mut proton_folders: HashSet<String> = config["folders"]
         .as_array()
         .into_iter()
@@ -1113,6 +1114,7 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
             );
             bridge_label_folders = label_folder_ids(&event["folders"]);
             s.change_folders(account, Some(&event["folders"]), None)?;
+            meta = s.sync_meta(account);
         } else if let Some(list) = event["masterCategories"].as_array() {
             let cats: Vec<crate::categories::Category> = list
                 .iter()
@@ -1205,8 +1207,8 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
                             patch["categories"] = s.bridge_categories(account, &bridge_label_folders, key)?;
                         }
                     }
-                    s.merge_remote_labels(account, &remote, &patch, &[], &bridge_label_folders)?;
-                    snapshot.mark(&remote)?;
+                    let id = s.merge_synced(account, &remote, &patch, &[], &bridge_label_folders, &meta)?;
+                    snapshot.mark(id)?;
                 } else {
                     need.push(remote);
                 }
@@ -1221,7 +1223,7 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
             // Avoid rereading and decrypting every body on the first import.
             let incoming = fresh.len() < 100 && inbox
                 && worth_notifying(msg, msg, Utc::now()) && s.remote_id(account, &remote)?.is_none();
-            s.merge_remote_labels(
+            let id = s.merge_synced(
                 account,
                 &remote,
                 msg,
@@ -1231,8 +1233,9 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
                     &[]
                 },
                 &bridge_label_folders,
+                &meta,
             )?;
-            snapshot.mark(&remote)?;
+            snapshot.mark(id)?;
             snapshot.progress(snapshot.count + 1);
             if incoming {
                 if let Some(id) = s.remote_id(account, &remote)? {

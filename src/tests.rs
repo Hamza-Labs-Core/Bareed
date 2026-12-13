@@ -8326,6 +8326,8 @@ fn large_sync_reopened_graph_snapshot_prunes_only_unseen_mail() {
     let starts = Arc::new(AtomicUsize::new(0));
     let calls = starts.clone();
     let attempts = AtomicUsize::new(0);
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(gate);
     let (url, _) = graph_fixture(move |method, path, _, _, base| match (method, path) {
         ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox"})),
         ("GET", "/v1.0/me/mailFolders") => (200,
@@ -8335,8 +8337,10 @@ fn large_sync_reopened_graph_snapshot_prunes_only_unseen_mail() {
             (200, json!({"value":[{"id":"newest","subject":"Newest"}],
                 "@odata.nextLink":format!("{base}/v1.0/older")}))
         }
-        ("GET", "/v1.0/older") if attempts.fetch_add(1, Ordering::Relaxed)==0 =>
-            graph_error(403,"ErrorAccessDenied"),
+        ("GET", "/v1.0/older") if attempts.fetch_add(1, Ordering::Relaxed)==0 => {
+            gate.lock().unwrap().recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+            graph_error(403,"ErrorAccessDenied")
+        }
         ("GET", "/v1.0/older") => (200, json!({"value":[{"id":"oldest","subject":"Oldest"}],
             "@odata.deltaLink":format!("{base}/v1.0/complete")})),
         ("GET", "/v1.0/me/outlook/masterCategories") => (200, json!({"value":[]})),
@@ -8346,7 +8350,18 @@ fn large_sync_reopened_graph_snapshot_prunes_only_unseen_mail() {
     let s = Store::open(dir.path()).unwrap();
     let a = outlook_account(&s, &url);
     s.merge_remote(&a,"stale",&json!({"folder":"inbox","subject":"Stale"}),&[]).unwrap();
-    assert!(jobs::execute(&s,&a,json!({"op":"sync"})).is_err());
+    std::thread::scope(|scope| {
+        let sync = scope.spawn(|| jobs::execute(&s,&a,json!({"op":"sync"})).is_err());
+        let start = Instant::now();
+        while s.sync_progress.lock().unwrap().get(&a) != Some(&("inbox".to_owned(),1)) {
+            assert!(start.elapsed().as_secs() < 15 && !sync.is_finished());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(s.remote_id(&a,"newest").unwrap().is_some());
+        release.send(()).unwrap();
+        assert!(sync.join().unwrap());
+    });
+    assert!(!s.sync_progress.lock().unwrap().contains_key(&a));
     assert!(s.remote_id(&a,"newest").unwrap().is_some());
     assert!(s.remote_id(&a,"stale").unwrap().is_some());
     drop(s);

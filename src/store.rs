@@ -505,7 +505,7 @@ pub struct Store {
 /// `tabstat` counter deltas, and sorted correspondent keys to write once at
 /// the end of the transaction after all record locks are held.
 #[derive(Clone, Default)]
-struct AccountMeta {
+pub(crate) struct AccountMeta {
     provider: Option<String>,
     sent_folders: BTreeSet<String>,
 }
@@ -5682,11 +5682,22 @@ impl Store {
     pub fn merge_remote(&self, account: &str, remote: &str, patch: &Value, rules: &[Value]) -> Result<()> {
         self.merge_remote_labels(account, remote, patch, rules, &Default::default())
     }
+    #[cfg(test)]
     pub fn merge_remote_labels(&self, account: &str, remote: &str, patch: &Value, rules: &[Value],
         bridge_label_folders: &std::collections::HashSet<String>) -> Result<()> {
-        self.retrying(|| self.merge_remote_once(account, remote, patch, rules, bridge_label_folders))
+        self.merge_synced(account, remote, patch, rules, bridge_label_folders, &self.sync_meta(account)).map(drop)
     }
-    fn merge_remote_once(&self, account: &str, remote: &str, patch: &Value, rules: &[Value], bridge_label_folders: &std::collections::HashSet<String>) -> Result<()> {
+    // Folder discovery fixes provider and Sent roles for the round. Cache
+    // only those fields, not credentials or any transactional message state.
+    pub(crate) fn sync_meta(&self, account: &str) -> AccountMeta {
+        self.account_meta(&mut WriteBatchCtx::default(), account).clone()
+    }
+    pub(crate) fn merge_synced(&self, account: &str, remote: &str, patch: &Value, rules: &[Value],
+        bridge_label_folders: &std::collections::HashSet<String>, meta: &AccountMeta) -> Result<String> {
+        self.retrying(|| self.merge_remote_once(account, remote, patch, rules, bridge_label_folders, meta))
+    }
+    fn merge_remote_once(&self, account: &str, remote: &str, patch: &Value, rules: &[Value],
+        bridge_label_folders: &std::collections::HashSet<String>, meta: &AccountMeta) -> Result<String> {
         let tx = self.tx();
         let migration = self.active_rename(&tx, account)?;
         // Hold a shared readiness lock through commit so the seeder cannot
@@ -5717,9 +5728,9 @@ impl Store {
                 let mut msg = previous.clone();
                 msg["conversationId"] = conversation.clone();
                 self.write_mail(&tx, account, &id, Some(previous), &msg)?;
-                return self.commit(tx);
+                self.commit(tx)?;
             }
-            return Ok(());
+            return Ok(id);
         }
         let mut msg = old.clone().unwrap_or_else(|| json!({}));
         let patch_obj = patch.as_object().ok_or("Malformed provider message")?;
@@ -5739,9 +5750,9 @@ impl Store {
         if patch_obj.contains_key("categories") && msg["categories"].is_array() {
             let mut merged = crate::categories::names_of(&msg);
             if let Some(previous) = &old {
-                let provider = self.provider_of_tx(&tx, account)?;
+                let provider = meta.provider.as_deref().unwrap_or_default();
                 for local in crate::categories::names_of(previous) {
-                    let preserve = match provider.as_str() {
+                    let preserve = match provider {
                         "proton" => !bridge_label_folders.iter().any(|id| crate::categories::same_name(id, &local)),
                         "imap" => patch["localCategories"] == true
                             || crate::provider::mime::category_flag_checked(&local).is_none(),
@@ -5762,6 +5773,7 @@ impl Store {
             msg.as_object_mut().unwrap().remove("wokeAt");
         }
         let mut ctx = WriteBatchCtx::default();
+        ctx.accounts.insert(account.to_owned(), meta.clone());
         if old.is_none() {
             if msg["inferenceClassification"].is_null()
                 && matches!(
@@ -5784,12 +5796,13 @@ impl Store {
         }
         let renamed = self.rename_synced_item(&tx, account, &id, &mut msg, migration.as_ref(), Some(&mut ctx))?;
         if !renamed && old.as_ref() == Some(&msg) {
-            return Ok(());
+            return Ok(id);
         }
         self.write_mail_with(&tx, account, &id, old.as_ref(), &msg, &mut ctx)?;
         self.flush_batch_ctx(&tx, &mut ctx)?;
         tx.put(rk, id.as_bytes())?;
-        self.commit(tx)
+        self.commit(tx)?;
+        Ok(id)
     }
     pub fn bridge_keys(&self, account: &str, folder: &str, validity: &Value, ids: &[Value]) -> Result<Value> {
         let mut keys = json!({});
@@ -5829,14 +5842,12 @@ impl Store {
     // Snapshot membership is keyed by the same brief pointer as the list
     // index. A hit avoids decrypting both brief and body during pruning.
     // Flush a bounded batch before advancing any provider continuation.
-    pub fn mark_seen(&self, account: &str, scope: &str, remotes: &[String]) -> Result<()> {
-        if remotes.is_empty() { return Ok(()); }
+    pub fn mark_seen(&self, account: &str, scope: &str, ids: &[String]) -> Result<()> {
+        if ids.is_empty() { return Ok(()); }
         let prefix = key(&["sync-seen", account, scope]);
         let tx = self.tx();
-        for remote in remotes {
-            if let Some(id) = self.remote_id(account, remote)? {
-                tx.put([prefix.as_slice(), &key(&["brief", account, &id])].concat(), b"")?;
-            }
+        for id in ids {
+            tx.put([prefix.as_slice(), &key(&["brief", account, id])].concat(), b"")?;
         }
         tx.commit()?;
         Ok(())
