@@ -14,7 +14,7 @@ use std::{
 };
 
 /// Signed in CI with packaging/release.pub's key. Bareed 0.5.2 and earlier read
-/// update.json instead, which stays at the 0.5.3 bridge release.
+/// update.json instead, which points them at a release whose setup upgrades them.
 const FEED: &str = "https://bareed.hamzalabs.dev/release.json";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 #[cfg(all(windows, target_arch = "x86_64"))]
