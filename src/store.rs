@@ -1520,6 +1520,13 @@ impl Store {
             if config["oauth"]["refreshToken"].as_str() != previous {
                 return Ok(false);
             }
+            if let Some(next) = patch.get("oauth") {
+                if next["refreshToken"].as_str() == previous
+                    && next["expiresAt"].as_i64() < config["oauth"]["expiresAt"].as_i64()
+                {
+                    return Ok(false);
+                }
+            }
             for (name, value) in patch.as_object().ok_or("Invalid credentials")? {
                 if name != "oauth" && !(name == "categoryConsentMissing" && value.is_boolean()) {
                     return Err("Unexpected credential field".into());

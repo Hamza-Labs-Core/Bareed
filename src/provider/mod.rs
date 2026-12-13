@@ -4,6 +4,7 @@
 //! opens the mailbox database; the desktop process owns all storage.
 pub mod autoconfig;
 pub mod graph;
+pub mod google;
 pub mod imap;
 pub mod mime;
 pub mod net;
@@ -161,14 +162,41 @@ pub const MAX_IPC_LINE: usize = 256 * 1024 * 1024;
 
 /// Newline-delimited JSON to and from the desktop process.
 pub struct Io {
+    coordinate_refresh: bool,
     input: Box<dyn BufRead + Send>,
     output: Box<dyn Write + Send>,
 }
 impl Io {
     pub fn new(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static) -> Self {
         Self {
+            coordinate_refresh: false,
             input: Box::new(input),
             output: Box::new(output),
+        }
+    }
+    /// Ask the desktop to serialize exchanges for this mailbox. A sibling
+    /// may already have replaced the rejected or expired token while we waited.
+    fn refresh(&mut self, config: &mut Value, settings: bool, issue: impl FnOnce(&Value) -> Result<Value>) -> Result<()> {
+        if self.coordinate_refresh {
+            self.emit(&json!({"beginRefresh":true}))?;
+            let latest = self.receive()?;
+            let replaced = latest != config["oauth"];
+            config["oauth"] = latest;
+            if !settings && replaced && oauth::usable(&config["oauth"]) {
+                return self.emit(&json!({"endRefresh":true}));
+            }
+        }
+        match issue(config) {
+            Ok(fresh) => {
+                config["oauth"] = fresh;
+                self.emit(&json!({"credentials":{"oauth":config["oauth"]}}))
+            }
+            Err(e) => {
+                if self.coordinate_refresh {
+                    self.emit(&json!({"endRefresh":true}))?;
+                }
+                Err(e)
+            }
         }
     }
     pub fn emit(&mut self, v: &Value) -> Result<()> {
@@ -343,10 +371,8 @@ fn with_settings<T>(
     let result = (|| match f(g) {
         Ok(v) => Ok(v),
         Err(e) if matches!(graph::status_of(e.as_ref()), Some(401 | 403)) => {
-            let (token, fresh) = oauth::settings_access(config, env, needs_consent)?;
-            config["oauth"] = fresh.clone();
-            io.emit(&json!({"credentials":{"oauth":fresh}}))?;
-            *g = graph::Graph::new(&token, env);
+            io.refresh(config, true, |c| oauth::settings_access(c, env, needs_consent))?;
+            *g = graph::Graph::new(&val(config, "/oauth/accessToken"), env);
             f(g).map_err(|err| {
                 if graph::status_of(err.as_ref()) == Some(403) {
                     needs_consent.to_owned().into()
@@ -411,6 +437,7 @@ fn queue_graph(io: &mut Io, g: &graph::Graph) -> Result<()> {
 }
 
 pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
+    io.coordinate_refresh = data["coordinateRefresh"] == true;
     let op = val(&data, "/op");
     if op == "autoconfig" {
         return io.emit(&autoconfig::lookup(&val(&data, "/email"))?);
@@ -423,23 +450,15 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             }
             // Automatic replies need a token that may manage mailbox settings.
             if matches!(op.as_str(), "auto-replies" | "set-auto-replies") {
-                let (token, fresh) = oauth::settings_access(&config, env, crate::autoreply::NEEDS_CONSENT)?;
-                config["oauth"] = fresh.clone();
-                io.emit(&json!({"credentials":{"oauth":fresh}}))?;
-                let g = graph::Graph::new(&token, env);
+                io.refresh(&mut config, true, |c| oauth::settings_access(c, env, crate::autoreply::NEEDS_CONSENT))?;
+                let g = graph::Graph::new(&val(&config, "/oauth/accessToken"), env);
                 let setting = if op == "auto-replies" { g.auto_replies()? } else { g.set_auto_replies(&data["setting"])? };
                 return io.emit(&json!({"autoReplies":setting}));
             }
-            let (token, fresh) = oauth::access(&config, env)?;
-            if let Some(fresh) = fresh {
-                // Keep config in sync with rotated tokens so a later settings
-                // upgrade in this same job uses the latest refresh token.
-                config["oauth"] = fresh.clone();
-                if op != "connect" {
-                    // The desktop process saves rotated tokens before anything else.
-                    io.emit(&json!({"credentials":{"oauth":fresh}}))?;
-                }
+            if op != "connect" && !oauth::usable(&config["oauth"]) {
+                io.refresh(&mut config, false, |c| oauth::access(c, env))?;
             }
+            let token = val(&config, "/oauth/accessToken");
             // Sending and downloading files may move tens of megabytes.
             let mut g = if op == "attachments" && data["inline"] == true {
                 // One background picture worker serves the whole reading pane.
@@ -556,9 +575,12 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             }
         }
         "imap" | "proton" => {
+            if op == "connect" && config["google"] == true {
+                config = google::sign_in(&config, env)?;
+            }
             imap::check(&mut config)?;
             if op == "send" {
-                let bytes = smtp::send(&config, &data["body"])?;
+                let bytes = google::with_auth(io, &mut config, env, |c| smtp::send(c, &data["body"]))?;
                 if data["due"] == true || data["replacement"] == true {
                     if let Err(e) = imap::append_sent(&config, &bytes) {
                         return io.emit(
@@ -580,7 +602,12 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             if matches!(op.as_str(), "list-organizer" | "organizer") {
                 return Err("Calendar, contacts and tasks sync with Microsoft accounts only.".into());
             }
-            let mut c = imap::open(&config)?;
+            let mut c = if op == "connect" {
+                // The authorization code just minted this token.
+                imap::open(&config)?
+            } else {
+                google::with_auth(io, &mut config, env, imap::open)?
+            };
             let result = match op.as_str() {
                 "queue" => queue(io, |io, job| {
                     let remote = val(job, "/remote");

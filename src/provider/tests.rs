@@ -274,6 +274,8 @@ fn graph_send_separates_failures_from_uncertain_delivery() {
     assert!(e.downcast_ref::<Uncertain>().is_none(), "{e}");
 }
 
+mod google;
+
 fn jwt(claims: Value) -> String {
     let e = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
     format!("{}.{}.sig", e(b"{}"), e(claims.to_string().as_bytes()))

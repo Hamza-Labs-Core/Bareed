@@ -926,7 +926,7 @@ export component Desktop inherits Window {
                     }
                 }
                 if root.status!="": Label{text:root.status;color:Colors.muted;wrap:word-wrap;}
-                HorizontalLayout{alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:action;primary:i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel"){root.submit(action);}}}}
+                HorizontalLayout{alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:action;primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel"){root.submit(action);}}}}
             }
         }
     } }

@@ -243,7 +243,8 @@ impl<'a> Transport<'a> {
                 config["oauth"] = current["oauth"].clone();
             }
         }
-        self.refresh = config["oauth"]["refreshToken"].as_str().map(str::to_owned);
+        self.refresh = config["oauth"]["refreshToken"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+        request["coordinateRefresh"] = json!(!self.account.is_empty() && self.refresh.is_some());
         request["config"] = config;
         self.write(&request)
     }
@@ -255,6 +256,10 @@ impl<'a> Transport<'a> {
     }
     fn read(&mut self) -> Result<Value> {
         let deadline = Instant::now() + self.read_timeout;
+        // Separate from the lifecycle lock: only the token exchange and its
+        // commit are exclusive. Mail I/O can continue on other workers.
+        let lock = lifecycle(&format!("{}\0{}\0oauth", self.store.root.display(), self.account));
+        let mut refresh_guard = None;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -274,6 +279,20 @@ impl<'a> Transport<'a> {
                 }
             };
             let event: Value = serde_json::from_slice(&buf)?;
+            if event["beginRefresh"] == true {
+                if refresh_guard.is_some() || self.account.is_empty() {
+                    return Err("Unexpected token refresh request.".into());
+                }
+                refresh_guard = Some(lock.write().unwrap_or_else(|e| e.into_inner()));
+                let current = self.store.config(&self.account)?;
+                self.refresh = current["oauth"]["refreshToken"].as_str().map(str::to_owned);
+                self.write(&current["oauth"])?;
+                continue;
+            }
+            if event["endRefresh"] == true {
+                refresh_guard = None;
+                continue;
+            }
             // Rotated sign-in tokens are saved before anything that depends on them.
             if let Some(patch) = event.get("credentials") {
                 if !self.account.is_empty()
@@ -283,6 +302,7 @@ impl<'a> Transport<'a> {
                         self.refresh = Some(next.to_owned());
                     }
                 }
+                refresh_guard = None;
                 continue;
             }
             return Ok(event);
@@ -2125,7 +2145,12 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 .map(|k| AccountSync::claim(s, &format!("{account}{k}")))
                 .collect::<Result<Vec<_>>>()
                 .map_err(|_| "Wait for this mailbox to finish syncing, then try again.")?;
+            let config = s.config(account)?;
             s.remove_account(account)?;
+            // Revocation is best effort and must not delay the removal response.
+            if config["google"] == true {
+                let _ = std::thread::Builder::new().name("google-revoke".into()).spawn(move || crate::provider::google::revoke(&config));
+            }
         }
         "autoconfig" => {
             let email = required(b, "/email")?;
