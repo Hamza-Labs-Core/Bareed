@@ -175,6 +175,7 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf) {
         if ui.get_update_busy() || !ui.get_form().is_empty() {
             return;
         }
+        ui.set_update_confirm(false);
         let expected = ui.get_available().to_string();
         let weak = weak.clone();
         let cache = cache.clone();
@@ -207,7 +208,7 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf) {
                     }
                     Ok(None) if install => {
                         ui.set_available("".into());
-                        "Setup is ready. Save your work and close Bareed to finish.".to_string()
+                        "Closing Bareed to finish the update...".to_string()
                     }
                     Ok(None) => {
                         ui.set_available("".into());

@@ -23,7 +23,13 @@ fn start() -> Result<()> {
     let mode = env::args_os().nth(1).unwrap_or_default();
     let cancel = Arc::new(AtomicBool::new(false));
     if mode == "--quiet" {
-        return install::run(&dir, PAYLOAD, &cancel, false, |_, _| {});
+        // `--quiet --close` closes a running Bareed instead of refusing.
+        let close = env::args_os().nth(2).is_some_and(|a| a == "--close");
+        let notice = install::run(&dir, PAYLOAD, &cancel, close, |_, _| {})?;
+        if let Some(notice) = notice {
+            eprintln!("Bareed installed. {notice}");
+        }
+        return Ok(());
     }
     slint::BackendSelector::new()
         .backend_name("winit".into())
@@ -87,14 +93,22 @@ fn start() -> Result<()> {
     ui.on_go(move||{
         let Some(ui)=weak.upgrade() else{return};
         if ui.get_busy(){return}
+        if !ui.get_finished() && !ui.get_confirm() && running(&dir){
+            ui.set_failed(false);
+            ui.set_confirm(true);
+            ui.set_message("Bareed is open. Setup will close it to finish, so save your work in Bareed first.".into());
+            return
+        }
         if ui.get_finished(){
             match Command::new(paths::executable(&dir)).spawn(){
                 Ok(_)=>{let _=slint::quit_event_loop();},
-                Err(e)=>ui.set_message(format!("Unable to launch Bareed. {e}").into())
+                Err(e)=>{ui.set_failed(true);ui.set_message(format!("Unable to launch Bareed. {e}").into())}
             }
             return
         }
         ui.set_busy(true);
+        ui.set_failed(false);
+        ui.set_noted(false);
         let dir=dir.clone();
         let weak=weak.clone();
         let cancel=cancel.clone();
@@ -112,21 +126,48 @@ fn start() -> Result<()> {
             let _=weak.upgrade_in_event_loop(move|ui|{
                 ui.set_busy(false);ui.set_can_cancel(true);
                 match result{
-                    Ok(())=>{
+                    Ok(notice)=>{
                         ui.set_finished(true);
-                        ui.set_message("Installed for this user. Your existing mail and settings were left untouched.".into());
+                        ui.set_confirm(false);
+                        ui.set_noted(notice.is_some());
+                        let mut text="Installed for this user. Your existing mail and settings were left untouched.".to_string();
+                        if let Some(notice)=notice{
+                            text=format!("{text} {notice} Open Bareed from its folder: {}",paths::executable(&dir).display());
+                        }
+                        ui.set_message(text.into());
                     },
                     Err(_) if cancel.load(Ordering::Acquire)=>{let _=slint::quit_event_loop();},
-                    Err(e)=>ui.set_message(format!("Setup failed. {e}").into())
+                    Err(e)=>{
+                        ui.set_confirm(false);
+                        ui.set_failed(true);
+                        ui.set_message(format!("Setup failed. {e}{}",advice(&e)).into())
+                    }
                 }
             });
         });
     });
     if mode == "--update" {
+        // Bareed already asked before it started this update.
+        ui.set_confirm(true);
         ui.invoke_go();
     }
     ui.run()?;
     Ok(())
+}
+/// Plain next steps for the errors a user can fix themselves.
+fn advice(error: &str) -> &'static str {
+    if error.contains("(os error 5)") {
+        " Windows refused access to that folder. It may belong to another account, if setup was once run as administrator, or Controlled Folder Access may be blocking setup. Allow BareedSetup in Windows Security, or give the folder back to your account, then try again."
+    } else if error.contains("(os error 32)") || error.contains("(os error 33)") {
+        " A file in that folder is still in use. Close Bareed, wait a moment and try again."
+    } else {
+        ""
+    }
+}
+/// Whether a copy of Bareed installed here is open: it holds the install lock.
+fn running(dir: &std::path::Path) -> bool {
+    dir.parent().is_some_and(|p| p.is_dir())
+        && paths::lock(dir).is_ok_and(|f| f.try_lock().is_err())
 }
 fn main() {
     if let Err(e) = start() {

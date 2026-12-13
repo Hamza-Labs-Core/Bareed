@@ -22,12 +22,33 @@ fn version(dir: &Path) -> Result<semver::Version> {
         .map_err(|_| "Existing folder is not managed by Bareed Setup")?;
     Ok(value.trim().parse()?)
 }
+/// Windows keeps a folder busy for a moment after Bareed, its helper
+/// processes or a virus scan let go of a file in it. Retry sharing and
+/// access errors for a while before giving up.
+fn settle(path: &Path, mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match step() {
+            Err(e) if tries < 120 && busy(&e) => {
+                tries += 1;
+                thread::sleep(Duration::from_millis(250));
+            }
+            // Name the folder, so a copied error says what was in the way.
+            Err(e) => return Err(std::io::Error::new(e.kind(), format!("{e} ({})", path.display()))),
+            ok => return ok,
+        }
+    }
+}
+fn busy(e: &std::io::Error) -> bool {
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
 fn switch(current: &Path, next: &Path, register: impl FnOnce() -> Result<()>) -> Result<()> {
     let previous = current.parent().unwrap().join(".bareed-previous");
     if previous.try_exists()? || previous.is_symlink() {
         version(&previous)?;
         if !current.try_exists()? {
-            fs::rename(&previous, current)?;
+            settle(&previous, || fs::rename(&previous, current))?;
         }
     }
     let desired = version(next)?;
@@ -40,20 +61,20 @@ fn switch(current: &Path, next: &Path, register: impl FnOnce() -> Result<()>) ->
             return Err("A newer version is already installed.".into());
         }
         if previous.try_exists()? {
-            fs::remove_dir_all(&previous)?;
+            settle(&previous, || fs::remove_dir_all(&previous))?;
         }
-        fs::rename(current, &previous)?;
+        settle(current, || fs::rename(current, &previous))?;
     }
-    if let Err(e) = fs::rename(next, current) {
+    if let Err(e) = settle(current, || fs::rename(next, current)) {
         if upgrade {
-            fs::rename(&previous, current)?
+            settle(&previous, || fs::rename(&previous, current))?
         }
         return Err(e.into());
     }
     if let Err(e) = register() {
-        fs::rename(current, next)?;
+        settle(current, || fs::rename(current, next))?;
         if upgrade {
-            fs::rename(&previous, current)?
+            settle(&previous, || fs::rename(&previous, current))?
         }
         return Err(e);
     }
@@ -65,10 +86,17 @@ pub fn run(
     cancel: &AtomicBool,
     wait: bool,
     mut notify: impl FnMut(&str, bool),
-) -> Result<()> {
+) -> Result<Option<String>> {
     let base = dir.parent().unwrap();
     fs::create_dir_all(base)?;
     let lock = lock(dir)?;
+    // While waiting, hold an exclusive lock on the request file: Bareed
+    // closes only while some setup holds it, and the system drops it when
+    // setup exits in any way, so a crashed or cancelled setup leaves no
+    // request. Bareed probes with a shared lock, which never contends with
+    // another probe. A second setup takes the request over if the first goes.
+    let cancelled = || cancel.load(Ordering::Acquire);
+    let mut asking = None;
     while let Err(e) = lock.try_lock() {
         if let fs::TryLockError::Error(err) = e {
             return Err(err.into());
@@ -76,11 +104,34 @@ pub fn run(
         if !wait {
             return Err("Close Bareed before installing.".into());
         }
-        notify("Save your work and close Bareed to continue.", true);
-        if cancel.load(Ordering::Acquire) {
+        if cancelled() {
             return Err("Installation cancelled".into());
         }
-        thread::sleep(Duration::from_millis(350));
+        if asking.is_none() {
+            let request = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(quit_request(dir))?;
+            match request.try_lock() {
+                Ok(()) => asking = Some(request),
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+            }
+        }
+        notify("Closing Bareed. If an editor is open in Bareed, save or cancel it.", true);
+        // Short steps, so Cancel lets go of the request at once.
+        for _ in 0..14 {
+            if cancelled() {
+                return Err("Installation cancelled".into());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    drop(asking);
+    if cancelled() {
+        return Err("Installation cancelled".into());
     }
     notify("Preparing application files...", true);
     let stage = tempfile::Builder::new()
@@ -92,36 +143,88 @@ pub fn run(
         return Err("Installation cancelled".into());
     }
     notify("Finishing installation...", false);
-    switch(dir, &next, || register(dir))
+    switch(dir, &next, || Ok(()))?;
+    // Bareed is installed and runs without the menu entry; only report it.
+    Ok(register(dir).err().map(|e| e.to_string()))
 }
 #[cfg(windows)]
 fn register(dir: &Path) -> Result<()> {
-    use std::os::windows::process::CommandExt;
     let folder = base("APPDATA")?.join("Microsoft/Windows/Start Menu/Programs");
     fs::create_dir_all(&folder)?;
-    let status = std::process::Command::new(
-        base("SystemRoot")?.join("System32/WindowsPowerShell/v1.0/powershell.exe"),
-    )
-    .creation_flags(0x08000000)
-    .env("BAREED_TARGET", executable(dir))
-    .env("BAREED_LINK", folder.join("Bareed.lnk"))
-    .args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        r#"
-            $ErrorActionPreference='Stop'
-            $link=(New-Object -ComObject WScript.Shell).CreateShortcut($env:BAREED_LINK)
-            $link.TargetPath=$env:BAREED_TARGET
-            $link.Arguments=''
-            $link.WorkingDirectory=Split-Path -LiteralPath $env:BAREED_TARGET
-            $link.Save()"#,
-    ])
-    .status()?;
-    if !status.success() {
-        return Err("Unable to create the Start menu shortcut.".into());
+    let (target, link) = (executable(dir), folder.join("Bareed.lnk"));
+    // COM wants a thread whose apartment it can own for the call.
+    thread::spawn(move || shortcut::create(&target, &link))
+        .join()
+        .map_err(|_| "Unable to create the Start menu shortcut.")?
+        .map_err(|e| format!("Unable to create the Start menu shortcut. {e}").into())
+}
+/// Writes a .lnk through the Windows shell (IShellLinkW + IPersistFile),
+/// without a script host or PowerShell that policies may block.
+#[cfg(windows)]
+mod shortcut {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path, ptr};
+    use windows_sys::{
+        core::{GUID, HRESULT},
+        Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        },
+    };
+    const CLSID_SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
+    const IID_SHELL_LINK_W: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
+    const IID_PERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
+    type Call = unsafe extern "system" fn(*mut c_void) -> u32;
+    type SetText = unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT;
+    type Query = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+    type Save = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> HRESULT;
+    fn wide(p: &Path) -> Vec<u16> {
+        // Windows paths for the shell: no forward slashes from joined parts.
+        let slash = u16::from(b'/');
+        p.as_os_str().encode_wide().map(|c| if c == slash { u16::from(b'\\') } else { c }).chain([0]).collect()
     }
-    Ok(())
+    /// The method at `index` in a COM object's vtable.
+    unsafe fn method<T: Copy>(object: *mut c_void, index: usize) -> T {
+        let table = *(object as *const *const usize);
+        std::mem::transmute_copy(&*table.add(index))
+    }
+    fn check(hr: HRESULT, what: &str) -> Result<(), String> {
+        if hr < 0 {
+            return Err(format!("{what} failed (0x{:08X}).", hr as u32));
+        }
+        Ok(())
+    }
+    pub fn create(target: &Path, link: &Path) -> Result<(), String> {
+        unsafe {
+            let init = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            check(init, "Starting the Windows shell")?;
+            let result = (|| {
+                let mut shell: *mut c_void = ptr::null_mut();
+                check(
+                    CoCreateInstance(&CLSID_SHELL_LINK, ptr::null_mut(), CLSCTX_INPROC_SERVER, &IID_SHELL_LINK_W, &mut shell),
+                    "Opening the shortcut writer",
+                )?;
+                let release = |o: *mut c_void| {
+                    method::<Call>(o, 2)(o);
+                };
+                let folder = target.parent().unwrap_or(target);
+                let steps = (|| {
+                    // IShellLinkW: SetWorkingDirectory = 9, SetPath = 20.
+                    check(method::<SetText>(shell, 20)(shell, wide(target).as_ptr()), "Setting the shortcut target")?;
+                    check(method::<SetText>(shell, 9)(shell, wide(folder).as_ptr()), "Setting the shortcut folder")?;
+                    let mut file: *mut c_void = ptr::null_mut();
+                    check(method::<Query>(shell, 0)(shell, &IID_PERSIST_FILE, &mut file), "Preparing the shortcut file")?;
+                    // IPersistFile::Save = 6.
+                    let saved = check(method::<Save>(file, 6)(file, wide(link).as_ptr(), 1), "Saving the shortcut");
+                    release(file);
+                    saved
+                })();
+                release(shell);
+                steps
+            })();
+            CoUninitialize();
+            result
+        }
+    }
 }
 #[cfg(target_os = "linux")]
 fn register(dir: &Path) -> Result<()> {
@@ -151,6 +254,47 @@ mod tests {
         fs::create_dir_all(executable(d).parent().unwrap()).unwrap();
         fs::write(executable(d), v).unwrap();
         fs::write(marker(d), v).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn writes_a_start_menu_shortcut_without_powershell() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("app/Bareed.exe");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"x").unwrap();
+        let link = tmp.path().join("Bareed.lnk");
+        thread::spawn({
+            let (target, link) = (target.clone(), link.clone());
+            move || shortcut::create(&target, &link)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        let bytes = fs::read(&link).unwrap();
+        // A shell link starts with its header size and carries the target path.
+        assert_eq!(&bytes[..4], &[0x4c, 0, 0, 0]);
+        let text: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let wanted: Vec<u16> = "Bareed.exe".encode_utf16().collect();
+        assert!(text.windows(wanted.len()).any(|w| w == wanted.as_slice()) || bytes.windows(10).any(|w| w == b"Bareed.exe"));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn upgrade_waits_for_a_file_still_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("current");
+        let next = tmp.path().join("new");
+        fixture(&dir, "0.2.1");
+        fixture(&next, VERSION);
+        // Like a Bareed helper that has not exited yet: no sharing at all.
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(executable(&dir)).unwrap();
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(900));
+            drop(held);
+        });
+        switch(&dir, &next, || Ok(())).unwrap();
+        release.join().unwrap();
+        assert_eq!(version(&dir).unwrap().to_string(), VERSION);
     }
     #[test]
     fn install_upgrade_restore_and_refuse_downgrade() {
