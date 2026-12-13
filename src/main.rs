@@ -15,6 +15,7 @@ mod reminders;
 mod rich;
 mod rules;
 mod search;
+mod security;
 mod shortcuts;
 mod signature;
 mod store;
@@ -798,7 +799,7 @@ fn new_mail_text(fresh: &[Value], mailbox: &str) -> (String, String) {
 /// canonical path, returning both so callers (such as `update::bind`) receive
 /// the resolved path without touching the filesystem before the window appears.
 fn open_profile(raw_root: &std::path::Path) -> Result<(PathBuf, Arc<store::Store>)> {
-    let resolved = attachments::canonical_path(raw_root)?;
+    let resolved = security::checked(raw_root)?;
     let store = Arc::new(store::Store::open(&resolved)?);
     Ok((resolved, store))
 }
@@ -1780,18 +1781,63 @@ thread_local! {
     static DB:RefCell<Option<Arc<store::Store>>>=const{RefCell::new(None)};
     static CLOCK: RefCell<Option<reminders::Running>> = const { RefCell::new(None) };
 }
+fn install_diagnostics() {
+    std::panic::set_hook(Box::new(|_| {
+        eprintln!("Bareed E_PANIC: Unexpected application failure.")
+    }));
+}
+
+fn fatal(_error: &dyn std::error::Error) {
+    eprintln!("Bareed E_START: Unable to start the application.");
+}
+
+#[test]
+fn diagnostics_omit_sensitive_payloads() {
+    const SECRET: &str = "subject body user@example.com https://example.com/?token=secret";
+    if env::var_os("BAREED_DIAGNOSTIC_CHILD").is_some() {
+        install_diagnostics();
+        fatal(&std::io::Error::other(SECRET));
+        let _ = std::panic::catch_unwind(|| panic!("{SECRET}"));
+        return;
+    }
+    let output = std::process::Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "diagnostics_omit_sensitive_payloads",
+            "--nocapture",
+        ])
+        .env("BAREED_DIAGNOSTIC_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        stderr.lines().collect::<Vec<_>>(),
+        [
+            "Bareed E_START: Unable to start the application.",
+            "Bareed E_PANIC: Unexpected application failure."
+        ]
+    );
+}
+
 fn main() {
+    install_diagnostics();
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o077);
+    }
     if env::args().nth(1).as_deref() == Some("--provider") {
         provider::main();
     }
-    if let Err(error) = start() {
-        #[cfg(unix)]
-        eprintln!("Bareed: {error}");
+    let result = start();
+    let _ = std::thread::spawn(security::handoff::shutdown).join();
+    if let Err(error) = result {
+        fatal(error.as_ref());
         #[cfg(windows)]
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),
-                wide(&error.to_string()).as_ptr(),
+                wide("Unable to start Bareed (E_START).").as_ptr(),
                 wide("Bareed").as_ptr(),
                 MB_ICONERROR | MB_OK,
             );

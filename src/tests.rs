@@ -5181,10 +5181,10 @@ fn print_jobs_generate_sanitized_message_and_calendar_files_without_launching_pr
     });
     s.ingest("sample", "print-msg-1", msg, &[]).unwrap();
 
-    // Print message job generates sanitized HTML inside tempdir/Print without launching OS printer.
+    // Print message job generates sanitized HTML outside the profile without launching OS printer.
     let ans = jobs::execute(&s, "sample", json!({"op":"print-message","kind":"Mail","id":"print-msg-1"})).unwrap();
     let path = std::path::PathBuf::from(val(&ans, "/path"));
-    assert!(path.starts_with(tmp.path().join("Print")));
+    assert!(!path.starts_with(tmp.path()));
     let html = std::fs::read_to_string(&path).unwrap();
     assert!(html.contains("Content-Security-Policy"));
     assert!(html.contains("Tax &lt;2026&gt; &amp; Notes"));
@@ -5694,7 +5694,7 @@ fn print_files_are_swept_at_startup_without_later_print_and_purged_on_account_re
     // Generate two print files and backdate one past PRINT_LIFETIME.
     let expired = crate::print::write_document(tmp.path(), "<html>expired</html>").unwrap();
     let fresh = crate::print::write_document(tmp.path(), "<html>fresh</html>").unwrap();
-    let bystander = crate::print::print_folder(tmp.path()).unwrap().join("notes.txt");
+    let bystander = fresh.parent().unwrap().join("notes.txt");
     std::fs::write(&bystander, b"keep").unwrap();
     let past = std::time::SystemTime::now() - crate::print::PRINT_LIFETIME - std::time::Duration::from_secs(120);
     std::fs::OpenOptions::new().write(true).open(&expired).unwrap().set_modified(past).unwrap();

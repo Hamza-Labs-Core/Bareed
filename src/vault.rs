@@ -15,10 +15,20 @@ use zeroize::Zeroizing;
 use crate::Result;
 
 #[cfg(windows)]
-fn dpapi(bytes: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
+fn dpapi(bytes: &[u8], protect: bool, context: bool) -> Result<Zeroizing<Vec<u8>>> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: bytes.len().try_into()?,
         pbData: bytes.as_ptr().cast_mut(),
+    };
+    const CONTEXT: &[u8] = b"dev.hamzalabs.bareed/vault/dpapi/v1";
+    let entropy = CRYPT_INTEGER_BLOB {
+        cbData: CONTEXT.len() as u32,
+        pbData: CONTEXT.as_ptr().cast_mut(),
+    };
+    let optional = if context {
+        &entropy as *const _
+    } else {
+        ptr::null()
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
     // The input is borrowed for this call. DPAPI allocates the output with LocalAlloc.
@@ -27,7 +37,7 @@ fn dpapi(bytes: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
             CryptProtectData(
                 &input,
                 ptr::null(),
-                ptr::null(),
+                optional,
                 ptr::null(),
                 ptr::null(),
                 CRYPTPROTECT_UI_FORBIDDEN,
@@ -37,7 +47,7 @@ fn dpapi(bytes: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
             CryptUnprotectData(
                 &input,
                 ptr::null_mut(),
-                ptr::null(),
+                optional,
                 ptr::null(),
                 ptr::null(),
                 CRYPTPROTECT_UI_FORBIDDEN,
@@ -59,52 +69,86 @@ fn dpapi(bytes: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
 /// cache the Python provider of Bareed 0.4 and earlier left behind.
 #[cfg(windows)]
 pub fn unprotect(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    dpapi(bytes, false)
+    dpapi(bytes, false, false)
 }
 #[cfg(windows)]
 pub fn protect(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-    dpapi(bytes, true)
+    dpapi(bytes, true, false)
+}
+
+fn lock(root: &Path) -> Result<fs::File> {
+    let path = root.join("vault.lock");
+    crate::security::existing_file(&path)?;
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock = options
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn fresh(root: &Path) -> Result<bool> {
+    let missing = !crate::security::existing_file(&root.join("vault"))?;
+    if crate::security::plain(&root.join("mail.rocks"), true)? && missing {
+        return Err("Missing mailbox encryption key".into());
+    }
+    Ok(missing)
+}
+
+#[cfg(windows)]
+fn publish(root: &Path, key: &[u8], replace: bool) -> Result<()> {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+    tmp.write_all(&dpapi(key, true, true)?)?;
+    tmp.as_file().sync_all()?;
+    if dpapi(&fs::read(tmp.path())?, false, true)?.as_slice() != key {
+        return Err("Cannot verify mailbox key".into());
+    }
+    let path = root.join("vault");
+    if replace {
+        tmp.persist(path)?;
+    } else {
+        tmp.persist_noclobber(path)?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
 pub fn open(root: &Path) -> Result<Fernet> {
-    let path = root.join("vault");
-    if !path.exists() {
-        use std::io::Write;
-        if root.join("mail.rocks").exists() {
-            return Err("The mailbox encryption key is missing. Restore the profile key to open this mailbox.".into());
-        }
-        let key = Zeroizing::new(Fernet::generate_key());
-        let mut temporary = tempfile::NamedTempFile::new_in(root)?;
-        temporary.write_all(&dpapi(key.as_bytes(), true)?)?;
-        temporary.as_file().sync_all()?;
-        if let Err(error) = temporary.persist_noclobber(&path) {
-            if error.error.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(error.error.into());
-            }
-        }
+    let _lock = lock(root)?;
+    if fresh(root)? {
+        publish(
+            root,
+            Zeroizing::new(Fernet::generate_key()).as_bytes(),
+            false,
+        )?;
     }
-    let key = dpapi(&fs::read(path)?, false)?;
-    Fernet::new(std::str::from_utf8(&key)?).ok_or_else(|| "Invalid mailbox encryption key.".into())
+    let blob = fs::read(root.join("vault"))?;
+    let (key, legacy) = match dpapi(&blob, false, true) {
+        Ok(key) => (key, false),
+        Err(_) => (unprotect(&blob)?, true),
+    };
+    let cipher = Fernet::new(std::str::from_utf8(&key)?).ok_or("Invalid mailbox key")?;
+    if legacy {
+        publish(root, &key, true)?;
+    }
+    Ok(cipher)
 }
 
 #[cfg(unix)]
 pub fn open(root: &Path) -> Result<Fernet> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(root.join("vault.lock"))?;
-    lock.lock()?;
+    let _lock = lock(root)?;
     let path = root.join("vault");
-    let fresh = !path.try_exists()?;
-    if fresh && root.join("mail.rocks").exists() {
-        return Err("Missing mailbox key identifier".into());
-    }
+    let fresh = fresh(root)?;
     let identifier = if fresh {
         uuid::Uuid::new_v4()
     } else {
@@ -128,4 +172,40 @@ pub fn open(root: &Path) -> Result<Fernet> {
     }
     let secret = Zeroizing::new(entry.get_password()?);
     Fernet::new(&secret).ok_or_else(|| "Invalid mailbox key".into())
+}
+
+#[test]
+fn missing_vault_never_rekeys_existing_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("mail.rocks")).unwrap();
+    assert!(open(dir.path()).is_err());
+    assert!(!dir.path().join("vault").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn legacy_vault_is_rewrapped_once_without_changing_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    let key = Fernet::generate_key();
+    let message = Fernet::new(&key).unwrap().encrypt(b"existing mail");
+    fs::write(&path, protect(key.as_bytes()).unwrap().as_slice()).unwrap();
+    assert_eq!(
+        open(dir.path()).unwrap().decrypt(&message).unwrap(),
+        b"existing mail"
+    );
+    let blob = fs::read(&path).unwrap();
+    assert!(unprotect(&blob).is_err());
+    assert_eq!(
+        dpapi(&blob, false, true).unwrap().as_slice(),
+        key.as_bytes()
+    );
+    assert_eq!(
+        open(dir.path()).unwrap().decrypt(&message).unwrap(),
+        b"existing mail"
+    );
+    assert_eq!(fs::read(&path).unwrap(), blob);
+    fs::write(&path, b"bad key").unwrap();
+    assert!(open(dir.path()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"bad key");
 }

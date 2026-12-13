@@ -1,4 +1,6 @@
 use crate::{vault, Result};
+#[cfg(windows)]
+use std::fs;
 use chrono::{DateTime, Utc};
 use fernet::Fernet;
 use rocksdb::{
@@ -9,7 +11,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     sync::{Condvar, Mutex},
@@ -503,8 +504,9 @@ impl Store {
         });
     }
     pub fn open(root: &Path) -> Result<Self> {
-        fs::create_dir_all(root)?;
+        crate::security::profile(root)?;
         let cipher = vault::open(root)?;
+        crate::security::database(&root.join("mail.rocks"))?;
         let mut opts = Options::default();
         opts.create_if_missing(true);
         opts.set_write_buffer_size(2 << 20);

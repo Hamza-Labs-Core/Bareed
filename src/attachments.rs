@@ -18,15 +18,6 @@ pub const MAX_FILES: usize = 100;
 pub const DOWNLOAD_LIMIT: u64 = 50 << 20;
 /// The most Bareed downloads for one message, counting every file.
 pub const MESSAGE_DOWNLOAD_LIMIT: u64 = 100 << 20;
-/// Opened copies older than this are removed before the next file opens.
-const OPENED_LIFETIME: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-/// At most this many old opened copies are looked at per open.
-const SWEEP_BATCH: usize = 256;
-/// The longest one sweep spends removing old opened copies.
-const SWEEP_TIME: std::time::Duration = std::time::Duration::from_millis(250);
-/// The start of the name of every folder Bareed makes for an opened copy;
-/// 32 lowercase hex digits follow. Nothing else in the folder is touched.
-const OPENED_PREFIX: &str = "bareed-open-";
 /// The longest file name Bareed writes, in UTF-8 bytes (file systems count bytes).
 const NAME_BYTES: usize = 200;
 
@@ -438,143 +429,7 @@ fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
     path
 }
 
-/// On Unix, opens `dir` with `O_NOFOLLOW | O_DIRECTORY`, verifies ownership via
-/// `fstat`, and tightens permissions with `fchmod` on the opened descriptor so
-/// a symlink swap between check and chmod can never affect another target.
-#[cfg(unix)]
-pub fn verify_and_tighten_unix_dir(dir: &Path, not_plain: &str, wrong_owner: &str) -> Result<()> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
-    if raw < 0 {
-        let err = std::io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
-            return Err(not_plain.into());
-        }
-        return Err(err.into());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-        return Err(not_plain.into());
-    }
-    if st.st_uid != unsafe { libc::geteuid() } {
-        return Err(wrong_owner.into());
-    }
-    if (st.st_mode & 0o077) != 0 && unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-/// The folder for opened copies under `root`: created private to this
-/// user (0700 on Unix), refused if it is a link or belongs to anyone else.
-pub fn opened_folder(root: &Path) -> Result<PathBuf> {
-    let base = root.join("Opened attachments");
-    std::fs::create_dir_all(root)?;
-    match private_dir(&base) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
-    }
-    let meta = std::fs::symlink_metadata(&base)?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err("The folder for opened attachments isn't a plain folder. Use Save instead.".into());
-    }
-    #[cfg(unix)]
-    {
-        verify_and_tighten_unix_dir(
-            &base,
-            "The folder for opened attachments isn't a plain folder. Use Save instead.",
-            "The folder for opened attachments belongs to someone else. Use Save instead.",
-        )?;
-    }
-    Ok(base)
-}
-
-fn private_dir(path: &Path) -> std::io::Result<()> {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)
-}
-
-fn private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-/// A new name for the folder of one opened copy.
-fn opened_name() -> String {
-    format!("{OPENED_PREFIX}{}", new_id())
-}
-
-/// True only for names [`opened_name`] makes.
-fn is_opened_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str()
-        .and_then(|n| n.strip_prefix(OPENED_PREFIX))
-        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-}
-
-/// Removes opened copies older than `age`: only real folders (never links)
-/// whose names Bareed made, so nothing else that ends up in the folder is
-/// touched. Each sweep starts at a random place among them and stops after
-/// `SWEEP_BATCH` folders or `SWEEP_TIME`, so an open never waits long and
-/// later sweeps reach the folders an earlier one did not.
-pub fn sweep(base: &Path, age: std::time::Duration) {
-    let Ok(entries) = std::fs::read_dir(base) else { return };
-    let started = std::time::Instant::now();
-    // Always list the first opened folder, so a slow disk never stops a
-    // sweep from making progress.
-    let mut names = vec![];
-    for name in entries.flatten().map(|e| e.file_name()) {
-        if !names.is_empty() && started.elapsed() >= SWEEP_TIME {
-            break;
-        }
-        if is_opened_name(&name) {
-            names.push(name);
-        }
-    }
-    if names.is_empty() {
-        return;
-    }
-    let start = (uuid::Uuid::new_v4().as_u128() % names.len() as u128) as usize;
-    let now = std::time::SystemTime::now();
-    // Deleting has its own time, and always removes at least one folder, so
-    // a slow listing never stops later sweeps from making progress.
-    let deleting = std::time::Instant::now();
-    for k in 0..names.len().min(SWEEP_BATCH) {
-        if k > 0 && deleting.elapsed() >= SWEEP_TIME {
-            break;
-        }
-        let path = base.join(&names[(start + k) % names.len()]);
-        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            continue;
-        }
-        let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|d| d >= age);
-        if old {
-            // Links inside are removed themselves; what they point to is not followed.
-            let _ = std::fs::remove_dir_all(&path);
-        }
-    }
-}
-
-/// Saves a file into a new private folder under `root` and opens it with
-/// the default app. Only documents, pictures and media are opened, and
-/// only once marked as downloaded; anything else can be saved instead.
+/// Writes a marked, randomly named copy outside the profile for the default viewer.
 pub fn open(file: &Value, root: &Path) -> Result<PathBuf> {
     let name = safe_name(&val(file, "/name"));
     if risky(&name) {
@@ -590,20 +445,7 @@ pub fn open(file: &Value, root: &Path) -> Result<PathBuf> {
         .into());
     }
     let (_, bytes) = decode(file)?;
-    let base = opened_folder(root)?;
-    sweep(&base, OPENED_LIFETIME);
-    // A new folder per open: two files with one name never overwrite each other.
-    let folder = base.join(opened_name());
-    private_dir(&folder)?;
-    let path = folder.join(&name);
-    private_file(&path, &bytes)?;
-    if mark_downloaded(&path).is_err() {
-        let _ = std::fs::remove_dir_all(&folder);
-        return Err(format!(
-            "Bareed couldn't mark {name} as downloaded from the internet, so it won't open it. Use Save instead."
-        )
-        .into());
-    }
+    let path = crate::security::handoff::write(root, &extension(&name), &bytes)?;
     launch(&path)?;
     Ok(path)
 }
@@ -1009,88 +851,6 @@ mod tests {
         assert!(err.to_string().contains("Use Save"), "{err}");
         assert!(open(&json!({"name":"x.txt","contentBytes":"%%"}), root.path()).unwrap_err().to_string().contains("damaged"));
         assert!(!root.path().join("Opened attachments").exists(), "nothing written");
-    }
-
-    #[test]
-    fn opened_copies_live_in_a_private_folder_that_is_swept() {
-        let root = tempfile::tempdir().unwrap();
-        let base = opened_folder(root.path()).unwrap();
-        assert_eq!(base, root.path().join("Opened attachments"));
-        assert_eq!(opened_folder(root.path()).unwrap(), base, "an existing folder is reused");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&base).unwrap().permissions().mode() & 0o777, 0o700);
-            // A folder someone loosened is made private again.
-            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
-            opened_folder(root.path()).unwrap();
-            assert_eq!(std::fs::metadata(&base).unwrap().permissions().mode() & 0o777, 0o700);
-            let folder = base.join("f");
-            private_dir(&folder).unwrap();
-            private_file(&folder.join("a.txt"), b"x").unwrap();
-            assert_eq!(std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777, 0o700);
-            assert_eq!(std::fs::metadata(folder.join("a.txt")).unwrap().permissions().mode() & 0o777, 0o600);
-            // A link planted where the folder goes is refused.
-            let other = tempfile::tempdir().unwrap();
-            let planted = tempfile::tempdir().unwrap();
-            std::os::unix::fs::symlink(other.path(), planted.path().join("Opened attachments")).unwrap();
-            assert!(opened_folder(planted.path()).is_err());
-        }
-        // A file where the folder goes is refused too.
-        let blocked = tempfile::tempdir().unwrap();
-        std::fs::write(blocked.path().join("Opened attachments"), b"x").unwrap();
-        assert!(opened_folder(blocked.path()).is_err());
-        // Copies opened more than a day ago go; recent ones stay.
-        let old = base.join(opened_name());
-        private_dir(&old).unwrap();
-        std::fs::write(old.join("a.pdf"), b"x").unwrap();
-        let recent = base.join(opened_name());
-        private_dir(&recent).unwrap();
-        // Anything Bareed did not make there is never touched.
-        let foreign = [base.join("notes"), base.join(format!("{OPENED_PREFIX}xyz")),
-            base.join(format!("{OPENED_PREFIX}{}", "A".repeat(32)))];
-        for f in &foreign {
-            private_dir(f).unwrap();
-        }
-        let file = base.join(opened_name());
-        std::fs::write(&file, b"x").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        sweep(&base, std::time::Duration::from_secs(3600));
-        assert!(old.exists() && recent.exists());
-        sweep(&base, std::time::Duration::from_millis(10));
-        assert!(!old.exists() && !recent.exists());
-        assert!(base.exists());
-        assert!(foreign.iter().all(|f| f.exists()) && file.exists());
-        #[cfg(unix)]
-        {
-            // A link with a name Bareed makes is not followed or removed.
-            let target = tempfile::tempdir().unwrap();
-            std::fs::write(target.path().join("keep.txt"), b"x").unwrap();
-            let link = base.join(opened_name());
-            std::os::unix::fs::symlink(target.path(), &link).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            sweep(&base, std::time::Duration::from_millis(10));
-            assert!(link.symlink_metadata().is_ok() && target.path().join("keep.txt").exists());
-        }
-    }
-
-    #[test]
-    fn later_sweeps_reach_past_the_first_batch() {
-        let root = tempfile::tempdir().unwrap();
-        let base = opened_folder(root.path()).unwrap();
-        let count = SWEEP_BATCH + 60;
-        for _ in 0..count {
-            private_dir(&base.join(opened_name())).unwrap();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        let left = || std::fs::read_dir(&base).unwrap().count();
-        sweep(&base, std::time::Duration::from_millis(10));
-        let after_one = left();
-        assert!(after_one < count && after_one >= count - SWEEP_BATCH, "{after_one}");
-        for _ in 0..5 {
-            sweep(&base, std::time::Duration::from_millis(10));
-        }
-        assert_eq!(left(), 0);
     }
 
     #[test]
