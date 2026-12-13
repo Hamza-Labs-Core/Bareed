@@ -786,3 +786,104 @@ fn graph_downloads_trust_no_listed_size() {
         assert!(!requested.iter().any(|p| p.ends_with(never)), "{never} in {requested:?}");
     }
 }
+
+#[test]
+fn imap_junk_folder_is_the_special_use_one_else_one_named_junk_or_spam() {
+    let cert = cert();
+    let connect = |listed: &[&str]| {
+        let state = Arc::new(Mutex::new(ImapState { listed: listed.iter().map(|l| l.to_string()).collect(), ..Default::default() }));
+        let port = imap(cert.server.clone(), state);
+        let (events, result) = run_with(json!({"op":"connect","config":proton(&cert, port, 1)}), &[]);
+        result.unwrap();
+        events[0]["account"]["folders"].as_array().unwrap().iter().map(|f| (val(f, "/id"), val(f, "/role"))).collect::<Vec<_>>()
+    };
+    let role = |folders: &[(String, String)], id: &str| folders.iter().find(|f| f.0 == id).map(|f| f.1.clone()).unwrap();
+    // \Junk wins over a folder only named like one.
+    let flagged = connect(&[r#"(\HasNoChildren) "/" "Spam""#, r#"(\HasNoChildren \Junk) "/" "Bulk""#]);
+    assert_eq!((role(&flagged, "Spam"), role(&flagged, "Bulk")), ("".to_owned(), "junk".to_owned()));
+    // Without one, the first folder named Junk or Spam, at any level.
+    let named = connect(&[r#"(\HasNoChildren) "/" "INBOX/Spam""#, r#"(\HasNoChildren) "/" "Junk""#]);
+    assert_eq!((role(&named, "INBOX/Spam"), role(&named, "Junk")), ("junk".to_owned(), "".to_owned()));
+    // None at all: the provider lists none; the store maps a local one (see junk::ensure_folder).
+    assert!(!connect(&[]).iter().any(|f| f.1 == "junk"));
+}
+
+#[test]
+fn imap_junk_moves_create_the_junk_folder_only_when_it_is_missing() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState::default()));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = proton(&cert, port, 1);
+    let key = imap::remote_key("INBOX", 42, 7);
+    let junk = json!({"remote":key,"action":crate::junk::move_to("Junk", Some("junk"))});
+    let (events, result) = run_with(json!({"op":"queue","config":config}), &[junk.clone(), Value::Null]);
+    result.unwrap();
+    assert_eq!(events[1], json!({"remote":r#"["Junk",99,12]"#}));
+    assert_eq!(state.lock().unwrap().created, ["Junk"]);
+    assert_eq!(state.lock().unwrap().moved_to.as_deref(), Some("Junk"));
+    // Now that it exists, the next move goes straight there.
+    let (events, _) = run_with(json!({"op":"queue","config":config}), &[junk, Value::Null]);
+    assert_eq!(events[1], json!({"remote":r#"["Junk",99,12]"#}));
+    assert_eq!(state.lock().unwrap().created, ["Junk"]);
+    // An ordinary move to a missing folder never creates it.
+    state.lock().unwrap().moved_to = None;
+    let (events, _) = run_with(
+        json!({"op":"queue","config":config}),
+        &[json!({"remote":key,"action":{"type":"move","value":"Elsewhere"}}), Value::Null],
+    );
+    assert_eq!(events[1], json!({"remote":r#"["Elsewhere",99,12]"#}));
+    assert_eq!(state.lock().unwrap().created, ["Junk"]);
+}
+
+#[test]
+fn graph_maps_junkemail_and_junk_actions_move_then_report() {
+    let (url, log) = http(|r| {
+        let (method, path, query, _) = parts(r);
+        let folder = |id: &str, name: &str| json!({"id":id,"displayName":name,"childFolderCount":0});
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id"}).to_string()),
+            ("GET", "/v1.0/me/mailFolders/junkemail") => (200, json!({"id":"junk-id"}).to_string()),
+            ("GET", "/v1.0/me/mailFolders") => {
+                (200, json!({"value":[folder("inbox-id", "Inbox"), folder("junk-id", "Junk Email")]}).to_string())
+            }
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") => (404, json!({"error":{"code":"ErrorFolderNotFound"}}).to_string()),
+            ("GET", "/v1.0/me/messages/m1") if query == "$select=parentFolderId" => (200, json!({"parentFolderId":"inbox-id"}).to_string()),
+            ("GET", "/v1.0/me/messages/m2") if query == "$select=parentFolderId" => (200, json!({"parentFolderId":"junk-id"}).to_string()),
+            ("POST", "/v1.0/me/messages/m1/move") => (201, json!({"id":"m1","parentFolderId":"junk-id"}).to_string()),
+            ("POST", "/v1.0/me/messages/m2/move") => (201, json!({"id":"m2","parentFolderId":"inbox-id"}).to_string()),
+            // Some mailboxes refuse reports: the move still stands.
+            ("POST", "/v1.0/me/messages/m2/reportMessage") => (403, json!({"error":{"code":"ErrorAccessDenied"}}).to_string()),
+            ("POST", p) if p.ends_with("/reportMessage") => (200, json!({"id":"m1"}).to_string()),
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+    let g = graph::Graph::new("live", &test_env(&url));
+    let folders = g.folders().unwrap();
+    assert_eq!(folders[1], json!({"id":"junk-id","name":"Junk Email","role":"junk"}));
+    log.lock().unwrap().clear();
+    let (events, result) = run_with(
+        json!({"op":"queue","config":outlook(&url, &url)}),
+        &[
+            json!({"remote":"m1","action":crate::junk::move_to("junk-id", Some("junk"))}),
+            json!({"remote":"m2","action":{"type":"move","value":"inbox-id","report":"notJunk"}}),
+            // Blocked senders' mail moves without a report.
+            json!({"remote":"m1","action":crate::junk::move_to("junk-id", None)}),
+            Value::Null,
+        ],
+    );
+    result.unwrap();
+    assert_eq!(&events[1..], [json!({"remote":"m1"}), json!({"remote":"m2"}), json!({"remote":"m1"}), json!({"ok":true})]);
+    let sent: Vec<(String, String, Value)> =
+        log.lock().unwrap().iter().map(parts).filter(|p| p.0 == "POST").map(|p| (p.0, p.1, p.3)).collect();
+    let post = |path: &str, body: Value| ("POST".to_owned(), path.to_owned(), body);
+    assert_eq!(
+        sent,
+        [
+            post("/v1.0/me/messages/m1/move", json!({"destinationId":"junk-id"})),
+            post("/v1.0/me/messages/m1/reportMessage", json!({"IsMessageMoveRequested":false,"ReportAction":"junk"})),
+            post("/v1.0/me/messages/m2/move", json!({"destinationId":"inbox-id"})),
+            post("/v1.0/me/messages/m2/reportMessage", json!({"IsMessageMoveRequested":false,"ReportAction":"notJunk"})),
+            post("/v1.0/me/messages/m1/move", json!({"destinationId":"junk-id"})),
+        ]
+    );
+}

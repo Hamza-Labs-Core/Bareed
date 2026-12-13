@@ -4,6 +4,7 @@ mod autoreply;
 mod calendar;
 mod install_paths;
 mod jobs;
+mod junk;
 mod provider;
 mod reader;
 mod reminders;
@@ -268,7 +269,7 @@ fn workers(
                         return;
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
-                    let other_account = matches!(op.as_str(), "remove-account" | "signature" | "auto-replies" | "auto-replies-read");
+                    let other_account = matches!(op.as_str(), "remove-account" | "signature" | "auto-replies" | "auto-replies-read" | "junk-senders");
                     if (w.current().id != account && !other_account)
                         || w.view_version != view
                         || w.form_version != form
@@ -321,6 +322,7 @@ fn workers(
                                 },
                                 "calendar-visibility" => String::new(),
                                 "signature" => "Signature saved.".into(),
+                                "junk-senders" | "sender" => store::val(&v, "/status"),
                                 "auto-replies" => match v["autoReplies"]["status"].as_str() {
                                     Some("disabled") => "Automatic replies are off.".into(),
                                     _ => "Automatic replies saved.".into(),

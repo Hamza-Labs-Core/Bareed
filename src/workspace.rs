@@ -30,6 +30,8 @@ fn choose_value(label: &str, options: &[&str], current: String) -> Field {
 }
 const INVITE: &str = "Invite people (email addresses, separated by commas)";
 const RESPOND: &str = "Respond to invitation";
+const JUNK_BLOCKED: &str = "Blocked senders: mail from them goes to Junk (separate with commas)";
+const JUNK_SAFE: &str = "Safe senders: never moved to Junk (separate with commas)";
 /// A message Microsoft confirmed is a meeting request the user can answer.
 /// Only these show the answer buttons; the confirmation is kept on the
 /// message by the "check-invitation" job.
@@ -240,6 +242,39 @@ impl Workspace {
             .iter()
             .find(|f| f.2 == role)
             .map(|f| f.0.clone())
+    }
+    /// Whether the folder shown is the account's Junk folder.
+    fn in_junk(&self) -> bool {
+        self.section == "Mail" && !self.folder.is_empty() && self.role(crate::junk::ROLE).as_deref() == Some(self.folder.as_str())
+    }
+    /// Junk, Not junk, Block sender and Never block sender on the picked
+    /// list row; the sender is the one of the message the reading pane shows.
+    fn junk_command(&self, action: &str) -> Result<Option<Value>> {
+        let target = self.list_target().ok_or("Select an item first.")?;
+        Ok(Some(match action {
+            "Junk" => {
+                let junk = self.role(crate::junk::ROLE).ok_or("This mailbox has no Junk folder.")?;
+                if self.in_junk() {
+                    return Err("This message is already in Junk.".into());
+                }
+                target.job(&self.folder, crate::junk::move_to(&junk, Some("junk")))
+            }
+            "Not junk" => {
+                if !self.in_junk() {
+                    return Err("Not junk moves mail out of the Junk folder. Open Junk first.".into());
+                }
+                let inbox = self.role("inbox").ok_or("This mailbox has no inbox.")?;
+                target.job(&self.folder, json!({"type":"move","value":inbox,"report":"notJunk"}))
+            }
+            _ => {
+                let address = crate::junk::sender(&self.selected);
+                if address.is_empty() {
+                    return Err(crate::junk::NO_ADDRESS.into());
+                }
+                json!({"op":"sender","body":{"address":address,"list":if action == "Block sender" {"blocked"} else {"safe"},
+                    "folder":self.folder,"messages":target.messages}})
+            }
+        }))
     }
     fn kind(&self) -> &str {
         match self.section.as_str() {
@@ -847,9 +882,10 @@ impl Workspace {
         ui.set_tools(strings(match (self.section.as_str(), has) {
             // Fewer mail actions for an invitation, so the answers fit the toolbar.
             ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Trash", "More"],
+            ("Mail", true) if self.in_junk() => &["Reply", "Reply all", "Forward", "Not junk", "Trash", "More"],
             ("Mail", true) => &["Reply", "Reply all", "Forward", "Archive", "Trash", "More"],
             ("Mail", false) => &["Compose", "New folder"],
-            ("Accounts", true) => &["Add account", "Signature", "Automatic replies", "Remove account"],
+            ("Accounts", true) => &["Add account", "Signature", "Automatic replies", "Junk email", "Remove account"],
             ("Accounts", false) => &["Add account"],
             ("Rules", true) => &["New", "Edit", "Toggle", "Run on folder", "Delete"],
             ("Rules", false) => &["New"],
@@ -991,7 +1027,7 @@ impl Workspace {
                     ui.set_form_title(format!("Respond to {subject}").into());
                 }
             }
-            "Signature" | "Automatic replies" => {
+            "Signature" | "Automatic replies" | "Junk email" => {
                 // The Accounts page acts on the account picked there; elsewhere on the one shown.
                 let target = if self.section == "Accounts" { self.picked_account.clone() } else { self.current().id.clone() };
                 return self.open_account_setting(action, &target, ui);
@@ -1037,6 +1073,7 @@ impl Workspace {
                 };
                 return Ok(Some(target.job(&self.folder, change)));
             }
+            "Junk" | "Not junk" | "Block sender" | "Never block sender" => return self.junk_command(action),
             "More" => self.dialog(
                 ui,
                 "Message actions",
@@ -1046,6 +1083,9 @@ impl Workspace {
                         "Toggle read",
                         "Toggle star",
                         "Move",
+                        if self.in_junk() { "Not junk" } else { "Junk" },
+                        "Block sender",
+                        "Never block sender",
                         "New folder",
                         "Run on folder",
                     ],
@@ -1436,6 +1476,9 @@ impl Workspace {
                 return Ok(Some(json!({"op":"signature","account":self.settings_account,
                     "body":{"text":text,"newMessages":f(0) != "No","replies":f(1) != "No"}})));
             }
+            "Junk email" => {
+                return Ok(Some(json!({"op":"junk-senders","account":self.settings_account,"body":{"blocked":f(0),"safe":f(1)}})));
+            }
             "Automatic replies" => {
                 let change = auto_reply_change(&self.fields, ui.get_editor_body().as_str(), &self.draft_base)?;
                 return Ok(Some(json!({"op":"auto-replies","account":self.settings_account,"body":change})));
@@ -1724,6 +1767,20 @@ impl Workspace {
             ui.set_status(format!("Reading automatic replies for {}...", acc.email).into());
             return Ok(Some(json!({"op":"auto-replies-read","account":acc.id})));
         }
+        if action == "Junk email" {
+            self.dialog(
+                ui,
+                "Junk email",
+                vec![field(JUNK_BLOCKED, acc.junk.blocked.join(", ")), field(JUNK_SAFE, acc.junk.safe.join(", "))],
+                None,
+                &["Cancel", "Save"],
+            );
+            self.settings_account = acc.id.clone();
+            ui.set_form_title(format!("Junk email for {}", acc.email).into());
+            let note = if acc.provider == "outlook" { crate::junk::MICROSOFT_NOTE } else { crate::junk::NOTE };
+            ui.set_status(note.into());
+            return Ok(None);
+        }
         let yes_no = |on: bool| if on { ["Yes", "No"] } else { ["No", "Yes"] };
         let sig = &acc.signature;
         self.dialog(
@@ -1804,6 +1861,12 @@ impl Workspace {
                 Ok(sig) => acc.signature = sig,
                 Err(_) => return,
             },
+            "junk-senders" | "sender" => {
+                if let Ok(junk) = serde_json::from_value(v["junk"].clone()) {
+                    acc.junk = junk;
+                }
+                return;
+            }
             "auto-replies" | "auto-replies-read" if v["autoReplies"].is_object() => {
                 if !newest_auto_replies(&mut self.auto_reply_versions, account, v) {
                     return;

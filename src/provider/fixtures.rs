@@ -129,6 +129,10 @@ pub struct ImapState {
     pub moved_to: Option<String>,
     /// The server acknowledges STORE but forgets the flag.
     pub forget_flags: bool,
+    /// More LIST lines after the fixture's own, such as `(\Junk) "/" "Bulk"`.
+    pub listed: Vec<String>,
+    /// Mailboxes CREATEd, in order; each is listed from then on.
+    pub created: Vec<String>,
 }
 pub const INVOICE: &[u8] = b"From: Bills <bills@example.test>\r\nSubject: Invoice-07.pdf\r\n\r\nAmount due";
 /// One INBOX message (UID 7, UIDVALIDITY 42) and an empty Archive.
@@ -154,7 +158,14 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     c.say(r#"* LIST (\HasNoChildren) "/" "INBOX""#);
                     c.say(r#"* LIST (\HasNoChildren \Archive) "/" "Archive""#);
                     c.say(r#"* LIST (\Noselect) "/" "Labels""#);
+                    for line in &s.listed {
+                        c.say(&format!("* LIST {line}"));
+                    }
+                    for name in &s.created {
+                        c.say(&format!(r#"* LIST (\HasNoChildren) "/" "{name}""#));
+                    }
                 }
+                ("CREATE", _) => s.created.push(rest.trim().trim_matches('"').to_owned()),
                 ("SELECT" | "EXAMINE", _) => {
                     selected = rest.trim_matches('"').to_owned();
                     let (n, v) = if selected == "INBOX" { (1, 42) } else { (0, 99) };

@@ -149,6 +149,8 @@ pub struct Account {
     /// The automatic replies setting last read from or saved to Microsoft
     /// (see `autoreply`); null when never read.
     pub auto_replies: Value,
+    /// Blocked and safe senders (see `junk`).
+    pub junk: crate::junk::Senders,
 }
 pub fn val(v: &Value, path: &str) -> String {
     v.pointer(path)
@@ -661,11 +663,14 @@ impl Store {
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let mut out = vec![];
         for row in self.rows(key(&["account"])) {
-            let v = self.unpack(&row?.1)?;
+            let mut v = self.unpack(&row?.1)?;
             let id = val(&v, "/id");
+            // Every account shows a Junk folder, even before its next sync.
+            crate::junk::ensure_folder(&val(&v, "/provider"), &mut v["folders"]);
             out.push(Account {
                 signature: self.signature(&id)?,
                 auto_replies: self.auto_replies(&id)?,
+                junk: self.junk_senders(&id)?,
                 id,
                 email: val(&v, "/email"),
                 provider: val(&v, "/provider"),
@@ -744,6 +749,7 @@ impl Store {
             .transpose()?
             .unwrap_or_else(uid);
         config["id"] = json!(id);
+        crate::junk::ensure_folder(&provider, &mut config["folders"]);
         tx.put(lookup, id.as_bytes())?;
         tx.put(key(&["account", &id]), self.pack(&config))?;
         self.commit(tx)?;
@@ -757,7 +763,7 @@ impl Store {
         let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
         tx.delete(&k)?;
         for family in [
-            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "cursor", "dirty", "label", "list",
+            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "cursor", "dirty", "junk-senders", "label", "list",
             "members", "msgid", "organizer-version", "pending", "record", "refby", "reindex", "reminded", "remote", "search",
             "sequence", "signature", "thread", "topic",
         ] {
@@ -789,6 +795,7 @@ impl Store {
         let mut config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account missing")?)?;
         if let Some(rows) = replace {
             config["folders"] = rows.clone();
+            crate::junk::ensure_folder(&val(&config, "/provider"), &mut config["folders"]);
         }
         if let Some(name) = new_name {
             let folders = config["folders"].as_array_mut().ok_or("Invalid folders")?;
@@ -1926,6 +1933,88 @@ impl Store {
         }
         Ok((true, *v))
     }
+    /// An account's blocked and safe senders, kept encrypted like its other settings.
+    pub fn junk_senders(&self, account: &str) -> Result<crate::junk::Senders> {
+        match self.db.get(key(&["junk-senders", account]))? {
+            Some(raw) => Ok(serde_json::from_value(self.unpack(&raw)?)?),
+            None => Ok(Default::default()),
+        }
+    }
+    /// The ID of an account's Junk folder (see `junk::ensure_folder`).
+    pub fn junk_folder(&self, account: &str) -> Result<Option<String>> {
+        let mut config = self.config(account)?;
+        Ok(Self::folder_with_role(&mut config, crate::junk::ROLE))
+    }
+    /// The ID of the folder with `role` in an account record, a Junk folder
+    /// always there.
+    pub fn folder_with_role(config: &mut Value, role: &str) -> Option<String> {
+        crate::junk::ensure_folder(&val(config, "/provider"), &mut config["folders"]);
+        config["folders"].as_array()?.iter().find(|f| f["role"] == role).map(|f| val(f, "/id"))
+    }
+    pub fn set_junk_senders(&self, account: &str, senders: &crate::junk::Senders) -> Result<()> {
+        self.put_account_setting("junk-senders", account, &serde_json::to_value(senders)?)
+    }
+    /// Changes an account's sender lists in one transaction, so two changes
+    /// made at once both stay; returns the lists as stored.
+    pub fn change_junk_senders(
+        &self,
+        account: &str,
+        change: impl Fn(&mut crate::junk::Senders) -> std::result::Result<(), &'static str>,
+    ) -> Result<crate::junk::Senders> {
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Err("Account not found".into());
+            }
+            let k = key(&["junk-senders", account]);
+            let mut senders: crate::junk::Senders = match tx.get_for_update(&k, true)? {
+                Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                None => Default::default(),
+            };
+            change(&mut senders)?;
+            tx.put(&k, self.pack(&serde_json::to_value(&senders)?))?;
+            self.commit(tx)?;
+            Ok(senders)
+        })
+    }
+    /// Moves the messages from `address` in `folders` to the Junk folder
+    /// `junk`, each through the change queue; returns how many moved.
+    pub fn junk_sender_mail(&self, account: &str, address: &str, folders: &[String], junk: &str) -> Result<usize> {
+        let address = address.trim().to_lowercase();
+        if address.is_empty() || junk.is_empty() {
+            return Ok(0);
+        }
+        let mut moved = 0;
+        for folder in folders.iter().filter(|f| *f != junk) {
+            let mut ids = vec![];
+            for row in self.rows(key(&["list", account, folder])) {
+                let Some(brief) = self.db.get(row?.1)? else { continue };
+                let brief = self.unpack(&brief)?;
+                if val(&brief, "/address").trim().eq_ignore_ascii_case(&address) {
+                    ids.push(val(&brief, "/id"));
+                }
+            }
+            for id in ids {
+                let done = self.retrying(|| {
+                    let tx = self.tx();
+                    let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", &id), true)? else {
+                        return Ok(false);
+                    };
+                    let old = self.unpack(&bytes)?;
+                    if old["folder"] != json!(folder) || crate::junk::sender(&old) != address {
+                        return Ok(false);
+                    }
+                    let mut msg = old.clone();
+                    self.apply(&tx, account, &id, &mut msg, &crate::junk::move_to(junk, None))?;
+                    self.write_mail(&tx, account, &id, Some(&old), &msg)?;
+                    self.commit(tx)?;
+                    Ok(true)
+                })?;
+                moved += usize::from(done);
+            }
+        }
+        Ok(moved)
+    }
     /// Writes one encrypted per-account setting, only while the account exists.
     fn put_account_setting(&self, family: &str, account: &str, v: &Value) -> Result<()> {
         let tx = self.db.transaction();
@@ -2164,6 +2253,8 @@ impl Store {
     }
     pub fn run_rules(&self, account: &str, folder: &str) -> Result<usize> {
         let rules = self.rules(account)?;
+        // Rules never move a safe sender's mail to Junk either.
+        let safe = (self.junk_senders(account)?, self.junk_folder(account)?.unwrap_or_default());
         let mut matched = 0;
         for row in self.rows(key(&["list", account, folder])) {
             let ptr = row?.1;
@@ -2171,7 +2262,7 @@ impl Store {
                 continue;
             };
             let id = val(&self.unpack(&brief)?, "/id");
-            if self.retrying(|| self.run_rules_on(account, folder, &rules, &id))? {
+            if self.retrying(|| self.run_rules_on(account, folder, &rules, &safe, &id))? {
                 matched += 1;
             }
         }
@@ -2179,7 +2270,14 @@ impl Store {
     }
     /// Runs the rules on one message still in `folder`; returns whether any
     /// matched.
-    fn run_rules_on(&self, account: &str, folder: &str, rules: &[Value], id: &str) -> Result<bool> {
+    fn run_rules_on(
+        &self,
+        account: &str,
+        folder: &str,
+        rules: &[Value],
+        (senders, junk): &(crate::junk::Senders, String),
+        id: &str,
+    ) -> Result<bool> {
         let tx = self.tx();
         let Some(data) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
             return Ok(false);
@@ -2189,10 +2287,11 @@ impl Store {
             return Ok(false);
         }
         let mut msg = old.clone();
-        let actions = crate::rules::actions(rules, &msg);
+        let mut actions = crate::rules::actions(rules, &msg);
         if actions.is_empty() {
             return Ok(false);
         }
+        crate::junk::spare_safe(&mut actions, &msg, senders, junk);
         for a in actions {
             self.apply(&tx, account, id, &mut msg, &a)?;
         }
@@ -2314,9 +2413,30 @@ impl Store {
     /// Stores a message as the provider has it, unless it has local changes
     /// still waiting for the server. A lock conflict is retried.
     pub fn merge_remote(&self, account: &str, remote: &str, patch: &Value, rules: &[Value]) -> Result<()> {
-        self.retrying(|| self.merge_remote_once(account, remote, patch, rules))
+        self.retrying(|| self.merge_remote_once(account, remote, patch, rules, None))
     }
-    fn merge_remote_once(&self, account: &str, remote: &str, patch: &Value, rules: &[Value]) -> Result<()> {
+    /// [`Self::merge_remote`] for mail arriving in the inbox: a new message
+    /// gets the rules, then the sender lists with Junk folder `junk` (see
+    /// `junk::filter`).
+    pub fn merge_incoming(
+        &self,
+        account: &str,
+        remote: &str,
+        patch: &Value,
+        rules: &[Value],
+        senders: &crate::junk::Senders,
+        junk: Option<&str>,
+    ) -> Result<()> {
+        self.retrying(|| self.merge_remote_once(account, remote, patch, rules, Some((senders, junk))))
+    }
+    fn merge_remote_once(
+        &self,
+        account: &str,
+        remote: &str,
+        patch: &Value,
+        rules: &[Value],
+        junk: Option<(&crate::junk::Senders, Option<&str>)>,
+    ) -> Result<()> {
         let tx = self.tx();
         let rk = key(&["remote", account, remote]);
         let id = tx
@@ -2359,7 +2479,11 @@ impl Store {
             return Ok(());
         }
         if old.is_none() {
-            for action in crate::rules::actions(rules, &msg) {
+            let mut actions = crate::rules::actions(rules, &msg);
+            if let Some((senders, folder)) = junk {
+                actions = crate::junk::filter(actions, &msg, senders, folder);
+            }
+            for action in actions {
                 self.apply(&tx, account, &id, &mut msg, &action)?;
             }
         }

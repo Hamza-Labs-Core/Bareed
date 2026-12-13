@@ -292,6 +292,9 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
     }
     let queue_result = drain(s, account, &config);
     let rules = s.rules(account)?;
+    // Blocked senders' new inbox mail goes to Junk; safe senders' never does.
+    let senders = s.junk_senders(account)?;
+    let mut junk = Store::folder_with_role(&mut config.clone(), crate::junk::ROLE);
     let mut seen = HashSet::new();
     let mut fresh = vec![];
     let mut labels = Value::Null;
@@ -307,6 +310,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
         }
         if event["folders"].is_array() {
             s.change_folders(account, Some(&event["folders"]), None)?;
+            junk = s.junk_folder(account)?;
         } else if let Some(fid) = event["cursor"].as_str() {
             s.set_cursor(account, fid, &event["value"])?;
         } else if let Some(remote) = event["removed"].as_str() {
@@ -340,16 +344,11 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
             let remote = required(msg, "/remote")?;
             seen.insert(remote.clone());
             let incoming = event["incoming"] == true && s.remote_id(account, &remote)?.is_none();
-            s.merge_remote(
-                account,
-                &remote,
-                msg,
-                if event["incoming"] == true {
-                    &rules
-                } else {
-                    &[]
-                },
-            )?;
+            if event["incoming"] == true {
+                s.merge_incoming(account, &remote, msg, &rules, &senders, junk.as_deref())?;
+            } else {
+                s.merge_remote(account, &remote, msg, &[])?;
+            }
             if incoming {
                 if let Some(id) = s.remote_id(account, &remote)? {
                     let stored = s.record(account, "Mail", &id)?;
@@ -373,6 +372,52 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
     }
     queue_result?;
     Ok(json!({"newMail": fresh}))
+}
+
+/// Block sender or Never block sender, from a message: the address joins
+/// one list and leaves the other. Blocking moves the sender's mail in the
+/// inbox and in the folder shown (`folder`) to Junk; trusting moves the
+/// `messages` acted on out of Junk to the inbox. Each move goes to the
+/// server through the change queue.
+fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
+    let address = val(b, "/address");
+    let block = match val(b, "/list").as_str() {
+        "blocked" => true,
+        "safe" => false,
+        _ => return Err("Unknown sender list.".into()),
+    };
+    let senders = s.change_junk_senders(account, |list| if block { list.block(&address) } else { list.trust(&address) })?;
+    let mut config = s.config(account)?;
+    let junk = Store::folder_with_role(&mut config, crate::junk::ROLE).unwrap_or_default();
+    let inbox = Store::folder_with_role(&mut config, "inbox").unwrap_or_default();
+    let address = address.trim().to_lowercase();
+    let status = if block {
+        let mut folders = vec![inbox];
+        folders.push(val(b, "/folder"));
+        folders.retain(|f| !f.is_empty());
+        folders.dedup();
+        let moved = s.junk_sender_mail(account, &address, &folders, &junk)?;
+        match moved {
+            0 => format!("Blocked {address}."),
+            1 => format!("Blocked {address} and moved 1 message to Junk."),
+            n => format!("Blocked {address} and moved {n} messages to Junk."),
+        }
+    } else {
+        let mut moved = 0;
+        for id in b["messages"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let Ok(msg) = s.record(account, "Mail", id) else { continue };
+            if !junk.is_empty() && !inbox.is_empty() && val(&msg, "/folder") == junk {
+                s.mail_action(account, id, json!({"type":"move","value":inbox}))?;
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            format!("Bareed won't move mail from {address} to Junk. Moved back to the inbox.")
+        } else {
+            format!("Bareed won't move mail from {address} to Junk.")
+        }
+    };
+    Ok(json!({"ok":true,"junk":senders,"status":status}))
 }
 
 /// The calendar a new event goes to when none was picked: the default one,
@@ -731,6 +776,13 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             s.set_signature(account, &signature)?;
             return Ok(json!({"ok":true,"signature":signature}));
         }
+        // The blocked and safe senders lists, from the account's settings.
+        "junk-senders" => {
+            let senders = crate::junk::Senders::from_text(&val(b, "/blocked"), &val(b, "/safe"));
+            s.set_junk_senders(account, &senders)?;
+            return Ok(json!({"ok":true,"junk":senders,"status":"Junk email settings saved."}));
+        }
+        "sender" => return junk_sender(s, account, b),
         // Automatic replies: read or changed on the server first; the local
         // copy (for the banner) changes only once Microsoft confirms. Reads
         // and changes may run at once on different workers: a read that a

@@ -210,6 +210,7 @@ impl Graph {
             ("sentitems", "sent"),
             ("archive", "archive"),
             ("drafts", "drafts"),
+            ("junkemail", crate::junk::ROLE),
         ] {
             match self.req("GET", &format!("/me/mailFolders/{name}"), &[("$select", "id")], None) {
                 Ok(r) => {
@@ -257,11 +258,16 @@ impl Graph {
         let patch = match val(action, "/type").as_str() {
             "move" => {
                 let current = self.req("GET", &path, &[("$select", "parentFolderId")], None)?;
+                let mut id = remote.to_owned();
                 if val(&current, "/parentFolderId") != value {
                     let moved = self.req("POST", &format!("{path}/move"), &[], Some(&json!({"destinationId":value})))?;
-                    return Ok(val(&moved, "/id"));
+                    id = val(&moved, "/id");
                 }
-                return Ok(remote.to_owned());
+                // The user's own Junk or Not junk is also reported to Microsoft.
+                if let Some(report) = action["report"].as_str() {
+                    self.report(&id, report);
+                }
+                return Ok(id);
             }
             "categorize" => {
                 let current = self.req("GET", &path, &[("$select", "categories")], None)?;
@@ -282,6 +288,19 @@ impl Graph {
         };
         self.req("PATCH", &path, &[], Some(&patch))?;
         Ok(remote.to_owned())
+    }
+    /// Reports a message Bareed already moved as junk or not junk, with
+    /// Graph's documented v1.0 `POST /me/messages/{id}/reportMessage`,
+    /// asking Microsoft not to move it again. The report only helps
+    /// Microsoft's filtering: the message is where the user put it either
+    /// way, so a report Microsoft refuses (some mailboxes don't take them)
+    /// fails nothing.
+    fn report(&self, id: &str, action: &str) {
+        if id.is_empty() || !matches!(action, "junk" | "notJunk") {
+            return;
+        }
+        let body = json!({"IsMessageMoveRequested":false,"ReportAction":action});
+        let _ = self.req("POST", &format!("/me/messages/{}/reportMessage", quote(id)), &[], Some(&body));
     }
     /// Downloads the files of one message. Graph lists a message's
     /// attachments with their sizes first; each file within the size limits

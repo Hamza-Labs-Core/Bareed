@@ -657,6 +657,8 @@ pub fn remote_key(folder: &str, validity: u64, uid: u64) -> String {
 pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
     let proton = config["provider"] == "proton";
     let mut out = vec![];
+    // Folders named like a junk folder, for a server that marks none \Junk.
+    let mut junk_named = vec![];
     for (flags, delim, name) in c.list()? {
         let tags: HashSet<String> = flags
             .iter()
@@ -671,13 +673,22 @@ pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
             .unwrap_or("")
             .to_owned();
         let lower = name.to_lowercase();
-        if role.is_empty() && ["inbox", "archive", "trash", "drafts", "sent", "spam"].contains(&lower.as_str()) {
+        if role.is_empty() && ["inbox", "archive", "trash", "drafts", "sent"].contains(&lower.as_str()) {
             role = lower.clone();
         }
         if proton && !delim.is_empty() && lower.starts_with(&format!("labels{}", delim.to_lowercase())) {
             role = "label".into();
         }
+        if role.is_empty() && crate::junk::junk_name(&name, &delim) {
+            junk_named.push(out.len());
+        }
         out.push(json!({"id":name,"name":name,"role":role}));
+    }
+    // The special-use \Junk folder wins; otherwise the first one named like it.
+    if !out.iter().any(|f| f["role"] == crate::junk::ROLE) {
+        if let Some(&i) = junk_named.first() {
+            out[i]["role"] = json!(crate::junk::ROLE);
+        }
     }
     Ok(out)
 }
@@ -792,6 +803,14 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
     // before the change, with no other SELECT in between.
     if label && !folders(config, c)?.iter().any(|f| f["role"] == "label" && f["id"] == json!(value)) {
         return Err("Choose a label exposed by Proton Mail Bridge.".into());
+    }
+    // A move to Junk on a server without a Junk folder creates it first
+    // (Bareed shows a Junk folder for every account).
+    if kind == "move" && action["create"] == true && !c.list()?.iter().any(|(_, _, name)| *name == value) {
+        if !c.has("MOVE") || !c.has("UIDPLUS") {
+            return Err("This server lacks MOVE or UIDPLUS. Move the message in webmail.".into());
+        }
+        c.create(&value)?;
     }
     let meta = c.select(&folder, false)?;
     if meta.validity != validity || c.fetch(&[uid], "(UID)")?.is_empty() {
