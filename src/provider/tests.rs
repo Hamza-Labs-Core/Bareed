@@ -1304,7 +1304,7 @@ fn graph_maps_junkemail_and_junk_actions_move_then_report() {
     });
     let g = graph::Graph::new("live", &test_env(&url));
     let folders = g.folders().unwrap();
-    assert_eq!(folders[1], json!({"id":"junk-id","name":"Junk Email","role":"junk"}));
+    assert_eq!(folders[1], json!({"id":"junk-id","name":"Junk Email","role":"junk","verified":true}));
     log.lock().unwrap().clear();
     let (events, result) = run_with(
         json!({"op":"queue","config":outlook(&url, &url)}),
@@ -3294,7 +3294,6 @@ fn graph_inline_rejects_decoded_bytes_over_picture_limit() {
     assert_eq!(files["attachments"],json!([]));
     assert!(files["skipped"][0].as_str().unwrap().contains("larger"));
 }
-
 #[test]
 fn graph_locate_normalizes_null_classification_and_rejects_malformed() {
     let (url, _) = http(|r| {
@@ -3469,4 +3468,432 @@ fn imap_locate_timed_rejects_missing_last_or_dest_folder_in_list() {
     let err2 = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &action2, |_| Ok(()))
         .expect_err("omitting move destination from LIST must retry, never answer gone");
     assert_eq!(super::outcome(err2.as_ref()), super::Outcome::Retry, "{err2}");
+}
+
+#[test]
+fn folder_graph_scoped_shuffled_partial_and_throttled() {
+    let (url, log) = http(move |r| {
+        let req: Value = serde_json::from_str(&r.body).unwrap();
+        let mut responses = vec![];
+        for i in req["requests"].as_array().unwrap() {
+            let seq = val(i, "/id");
+            match seq.as_str() {
+                "1" => continue,
+                "2" => responses.push(json!({"id":seq,"status":429,"headers":{"Retry-After":"17"}})),
+                "3" => responses.push(json!({"id":seq,"status":503})),
+                "4" => {
+                    for _ in 0..2 {
+                        responses.push(json!({"id":seq,"status":200,"body":{"isRead":true,"id":seq}}))
+                    }
+                }
+                _ => responses.push(json!({"id":seq,"status":200,"body":{"isRead":true,"id":seq}})),
+            }
+        }
+        responses.reverse();
+        (200, json!({"responses":responses}).to_string())
+    });
+    let g = graph::Graph::new("token", &test_env(&url));
+    let items=(1..=21).map(|seq|json!({"sequence":seq,"remote":seq.to_string(),"action":{"type":"mark read","source":"in/box"}})).collect::<Vec<_>>();
+    let result = g.folder_batch(&items).unwrap();
+    assert_eq!(result.iter().filter(|r| r["ok"] == true).count(), 17);
+    assert!(!result.iter().any(|r| r["sequence"] == 1 || r["sequence"] == 4));
+    assert_eq!(
+        result.iter().find(|r| r["sequence"] == 2).unwrap()["retryAfter"],
+        17
+    );
+    let log = log.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(log.len(), 2);
+    for (r, len) in log.iter().zip([20, 1]) {
+        assert_eq!(r.path, "/v1.0/$batch");
+        let body: Value = serde_json::from_str(&r.body).unwrap();
+        let req = body["requests"].as_array().unwrap();
+        assert_eq!(req.len(), len);
+        for i in req {
+            assert_eq!(i["headers"]["Prefer"], r#"IdType="ImmutableId""#);
+            assert!(val(i, "/url").starts_with("/me/mailFolders/in%2Fbox/messages/"));
+            assert_eq!(i["method"], "PATCH");
+        }
+    }
+}
+#[test]
+fn folder_graph_verifies_lost_move_and_scopes_purge() {
+    let (url, log) = http(move |r| {
+        let path = r.path.split('?').next().unwrap();
+        let v = match path {
+            "/v1.0/me/messages/m" => json!({"id":"m","parentFolderId":"trash","isRead":true}),
+            "/v1.0/me/messages/other" => json!({"id":"other","parentFolderId":"elsewhere","isRead":false}),
+            "/v1.0/me/mailFolders/deleteditems" => json!({"id":"trash"}),
+            "/v1.0/me" => json!({"id":"user"}),
+            "/v1.0/$batch" => json!({"responses":[{"id":"3","status":204}]}),
+            _ => return (404, "{}".into()),
+        };
+        (200, v.to_string())
+    });
+    let g = graph::Graph::new("token", &test_env(&url));
+    let mut items = vec![];
+    for (seq, id) in [(1, "m"), (2, "other")] {
+        items.push(json!({"sequence":seq,"remote":id,"verify":true,"action":{"source":"in","value":"trash","type":"move"}}))
+    }
+    let v = g.folder_batch(&items).unwrap();
+    assert_eq!(v[0]["ok"], true);
+    assert_eq!(v[1]["refused"], true);
+    let purge = json!({"sequence":3,"remote":"m","action":{"source":"trash","role":"trash","type":"purge"}});
+    assert_eq!(g.folder_batch(&[purge]).unwrap()[0]["gone"], true);
+    let log = log.lock().unwrap_or_else(|e| e.into_inner());
+    let writes = log.iter().filter(|r| r.method != "GET").collect::<Vec<_>>();
+    assert_eq!(writes.len(), 1);
+    let body: Value = serde_json::from_str(&writes[0].body).unwrap();
+    let req = &body["requests"][0];
+    assert_eq!(req["method"], "POST");
+    assert_eq!(
+        req["url"],
+        "/users/user/mailFolders/trash/messages/m/permanentDelete"
+    );
+    assert!(req.get("body").is_none());
+    assert!(req["headers"].get("Content-Type").is_none());
+}
+#[test]
+fn folder_imap_uidplus_and_flag_evidence() {
+    for case in [
+        "read",
+        "ignored",
+        "readonly",
+        "stale",
+        "no-move",
+        "no-plus",
+        "move",
+        "purge",
+        "interrupted",
+        "label",
+        "junk",
+    ] {
+        let cert = cert();
+        let state = Arc::new(Mutex::new(ImapState {
+            bulk_trash: true,
+            readonly: case == "readonly",
+            forget_flags: case == "ignored",
+            no_uidplus: case == "no-plus",
+            no_move: case == "no-move",
+            allow_keywords: true,
+            interrupt_expunge: case == "interrupted",
+            permanent_flags_override: Some(Some(r"\Seen \Deleted".into())),
+            ..Default::default()
+        }));
+        let port = imap(cert.server.clone(), state.clone());
+        let (source, role, validity, kind) = match case {
+            "purge" | "no-plus" | "interrupted" => ("Papierkorb", "trash", 99, "purge"),
+            "junk" => ("Junk", "junk", 99, "purge"),
+            "label" => ("Labels/Work", "label", 99, "mark read"),
+            "move" | "no-move" => ("INBOX", "inbox", 42, "move"),
+            _ => (
+                "INBOX",
+                "inbox",
+                if case == "stale" { 41 } else { 42 },
+                "mark read",
+            ),
+        };
+        let item = json!({"sequence":15,"remote":imap::remote_key(source,validity,7),"action":{"type":kind,"source":source,"role":role,"validity":validity,"value":"Papierkorb","destinationValidity":99}});
+        let (events, result) = run_with(
+            json!({"op":"queue","config":proton(&cert,port,1)}),
+            &[json!({"bulk":[item]}), Value::Null],
+        );
+        if case == "interrupted" {
+            assert!(result.is_err());
+            continue;
+        }
+        result.unwrap();
+        let r = &events[1]["results"][0];
+        assert_eq!(r["sequence"], 15, "{case} {events:?}");
+        assert_eq!(
+            r["ok"] == true,
+            matches!(case, "read" | "move" | "purge"),
+            "{case} {events:?}"
+        );
+        if case == "move" {
+            assert_eq!(r["remote"], imap::remote_key("Papierkorb", 99, 12));
+        }
+        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if case == "purge" {
+            assert!(state.expunged);
+            assert!(state.commands.iter().any(|c| c == "UID EXPUNGE 7"));
+        }
+        if matches!(
+            case,
+            "readonly" | "stale" | "no-plus" | "no-move" | "label" | "junk"
+        ) {
+            assert!(state.stored.is_empty());
+            assert!(state.moved_to.is_none());
+        }
+        assert!(!state.commands.iter().any(|c| c.starts_with("EXPUNGE")
+            || c.starts_with("CLOSE")
+            || c.contains("1:*")
+            || c.contains("SUBSCRIBE")
+            || c.contains("METADATA")));
+    }
+}
+#[test]
+fn folder_graph_lost_purge_needs_complete_evidence_and_move_rechecks_trash() {
+    let (url, log) = http(move |r| {
+        let path = r.path.split('?').next().unwrap();
+        let response = match path {
+            "/v1.0/me/messages/lost" => return (404, "{}".into()),
+            "/v1.0/me/mailFolders/bin/messages" => json!({"value":[{"id":"unrelated"}]}),
+            "/v1.0/me/mailFolders/deleteditems" => json!({"id":"bin"}),
+            "/v1.0/$batch" => {
+                json!({"responses":[{"id":"2","status":201,"body":{"id":"moved","parentFolderId":"bin"}}]})
+            }
+            _ => return (403, "{}".into()),
+        };
+        (200, response.to_string())
+    });
+    let g = graph::Graph::new("token", &test_env(&url));
+    let lost = json!({"verify":true,"sequence":1,"remote":"lost","action":{"source":"bin","role":"trash","type":"purge"}});
+    let proof = g.folder_batch(&[lost]).unwrap();
+    assert_eq!(proof[0]["evidence"], "absent");
+    let mut m =
+        json!({"sequence":2,"remote":"src/id","action":{"source":"Inbox","type":"move","value":"old"}});
+    assert!(g.folder_batch(&[m.clone()]).is_err());
+    m["action"]["value"] = json!("bin");
+    assert_eq!(g.folder_batch(&[m]).unwrap()[0]["remote"], "moved");
+    let log = log.lock().unwrap_or_else(|e| e.into_inner());
+    let writes = log.iter().filter(|r| r.method != "GET").collect::<Vec<_>>();
+    assert_eq!(writes.len(), 1);
+    let v: Value = serde_json::from_str(&writes[0].body).unwrap();
+    assert_eq!(
+        v["requests"][0]["url"],
+        "/me/mailFolders/Inbox/messages/src%2Fid/move"
+    );
+    assert_eq!(
+        v["requests"][0]["body"],
+        json!({"destinationId":"deleteditems"})
+    );
+}
+
+#[test]
+fn folder_imap_sparse_purge_and_changed_validity_discard() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        bulk_trash: true,
+        deleted_uids: [8].into(),
+        permanent_flags_override: Some(Some(r"\Seen \Deleted".into())),
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), state.clone());
+    let items = |validity: u64, keep: bool| {
+        [7,19].map(|id|json!({"sequence":id,"remote":imap::remote_key("Papierkorb",validity,id),"keepServer":keep,"action":{"type":"purge","source":"Papierkorb","role":"trash","validity":validity}}))
+    };
+    let (events, result) = run_with(
+        json!({"op":"queue","config":proton(&cert,port,1)}),
+        &[
+            json!({"bulk":items(98,true)}),
+            json!({"bulk":items(99,false)}),
+            Value::Null,
+        ],
+    );
+    result.unwrap();
+    for n in 0..2 {
+        assert_eq!(events[1]["results"][n]["discardMissing"], true);
+        assert_eq!(events[2]["results"][n]["gone"], true);
+    }
+    let state = state.lock().unwrap();
+    assert_eq!(state.deleted_uids, [8].into());
+    assert_eq!(state.stored.len(), 1);
+    assert!(state.commands.iter().any(|c| c == "UID EXPUNGE 7,19"));
+}
+#[test]
+fn folder_keyword_cache_upgrades_rights_and_preserves_select_evidence() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        allow_keywords: true,
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), state.clone());
+    let mut c = imap::Imap::connect(
+        "127.0.0.1",
+        port,
+        "STARTTLS",
+        net::pinned_tls(&cert.pem).unwrap(),
+    )
+    .unwrap();
+    c.login("user", "pw").unwrap();
+    let mut cursors =
+        json!({"INBOX":{"validity":42,"keywords":true,"checkedAt":chrono::Utc::now().timestamp()}});
+    for expected in [1, 1, 2] {
+        if expected == 2 {
+            cursors["INBOX"]["rights"]["validity"] = json!(41);
+        }
+        let (mut io, out) = capture(&[json!([])]);
+        imap::sync(
+            &mut io,
+            &json!({"provider":"imap"}),
+            &mut c,
+            &[json!({"id":"INBOX"})],
+            &cursors,
+        )
+        .unwrap();
+        let rows = events(&out);
+        for e in &rows {
+            if e["cursor"] == "INBOX" {
+                cursors["INBOX"] = e["value"].clone();
+            }
+        }
+        assert_eq!(cursors["INBOX"]["rights"]["writable"], true);
+        assert!(rows.iter().any(|e| e["coverage"]["writable"] == true));
+        assert_eq!(state.lock().unwrap().selects, expected);
+    }
+}
+#[test]
+fn folder_graph_refreshes_evidence_once_and_discards_deleted_source() {
+    let (url, log) = http(|r| {
+        if r.path.ends_with("/token") {
+            return (
+                200,
+                json!({"access_token":"fresh","refresh_token":"r2","expires_in":3600}).to_string(),
+            );
+        }
+        if !r.headers.contains("Bearer fresh") {
+            return (401, "{}".into());
+        }
+        (404, "{}".into())
+    });
+    let items=["a","b"].map(|id|json!({"sequence":if id=="a"{1}else{2},"remote":id,"keepServer":true,"verify":true,"action":{"source":"gone","type":"move","value":"trash"}}));
+    let (events, result) = run_with(
+        json!({"op":"queue","config":outlook(&url,&url)}),
+        &[json!({"bulk":items}), Value::Null],
+    );
+    result.unwrap();
+    let rows = events.iter().find_map(|e| e["results"].as_array()).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter().all(|r| r["discardMissing"] == true),
+        "{events:?}"
+    );
+    let log = log.lock().unwrap();
+    assert_eq!(log.iter().filter(|r| r.path.ends_with("/token")).count(), 1);
+    assert_eq!(
+        log.iter()
+            .filter(|r| r.path.contains("/gone/messages"))
+            .count(),
+        1
+    );
+    assert!(!log.iter().any(|r| r.path.contains("$batch")));
+}
+
+#[test]
+fn folder_graph_refresh_after_scoped_conflict_verifies_before_retry() {
+    let (url, log) = http(|r| {
+        if r.path.ends_with("/token") {
+            return (
+                200,
+                json!({"access_token":"fresh","refresh_token":"r2","expires_in":3600}).to_string(),
+            );
+        }
+        if r.path.contains("$batch") {
+            return (
+                200,
+                json!({"responses":[{"id":"1","status":409}]}).to_string(),
+            );
+        }
+        if r.path.contains("/me/messages/a") {
+            if !r.headers.contains("Bearer fresh") {
+                return (401, "{}".into());
+            }
+            return (
+                200,
+                json!({"id":"a","parentFolderId":"Inbox","isRead":true}).to_string(),
+            );
+        }
+        (404, "{}".into())
+    });
+    let item = json!({"sequence":1,"remote":"a","action":{"source":"Inbox","type":"mark read"}});
+    let (events, result) = run_with(
+        json!({"op":"queue","config":outlook(&url,&url)}),
+        &[json!({"bulk":[item]}), Value::Null],
+    );
+    result.unwrap();
+    let rows = events.iter().find_map(|e| e["results"].as_array()).unwrap();
+    assert_eq!(rows[0]["evidence"], "verified", "{events:?}");
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path.contains("$batch"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn imap_folder_batch_move_uses_shared_definitive_refusal_allowlist_and_move_evidence() {
+    let cert = fixtures::cert();
+    let cases: &[(&str, &[&str], bool)] = &[
+        // Definitive non-execution allowlist without evidence -> verified refusal.
+        ("NO [NOPERM] Access denied", &[], true),
+        ("BAD Syntax error", &[], true),
+        ("NO [CANNOT] Move forbidden", &[], true),
+        ("NO [TRYCREATE] No such mailbox", &[], true),
+        ("NO [NONEXISTENT] Missing destination", &[], true),
+        // Same definitive codes WITH COPYUID / EXPUNGE / VANISHED evidence -> review, never refused.
+        ("NO [NOPERM] Partial move", &["* OK [COPYUID 99 7 41] Copied"], false),
+        ("NO [CANNOT] Partial move", &["* 1 EXPUNGE"], false),
+        ("NO [TRYCREATE] Partial move", &["* VANISHED 7"], false),
+        // Ambiguous / non-allowlisted codes -> review, never refused.
+        ("NO [OVERQUOTA] Mailbox full", &[], false),
+        ("NO [READ-ONLY] Became read-only", &[], false),
+        ("NO [SERVERBUG] Internal failure", &[], false),
+        ("NO [CLIENTBUG] Client error", &[], false),
+        ("NO Failed", &[], false),
+    ];
+    for (reply, untagged, expect_refused) in cases {
+        let state = Arc::new(Mutex::new(fixtures::ImapState {
+            bulk_trash: true,
+            move_replies: std::collections::VecDeque::from([(*reply).to_owned()]),
+            move_partial: std::collections::VecDeque::from([(
+                false,
+                untagged.iter().map(|s| (*s).to_owned()).collect(),
+            )]),
+            ..Default::default()
+        }));
+        let port = fixtures::imap(cert.server.clone(), state);
+        let config = json!({
+            "provider": "imap",
+            "imapHost": "127.0.0.1",
+            "imapPort": port,
+            "imapTls": "STARTTLS",
+            "smtpHost": "127.0.0.1",
+            "smtpPort": 25,
+            "smtpTls": "STARTTLS",
+            "username": "u",
+            "password": "p",
+            "certificate": cert.pem,
+            "testPinnedTls": true,
+        });
+        let item = json!({
+            "sequence": 1,
+            "remote": imap::remote_key("INBOX", 42, 7),
+            "action": {
+                "type": "move",
+                "source": "INBOX",
+                "value": "Papierkorb",
+                "validity": 42,
+                "destinationValidity": 99,
+                "role": "inbox"
+            }
+        });
+        let (events, result) = run_with(
+            json!({"op": "queue", "config": config}),
+            &[json!({"bulk": [item]}), Value::Null],
+        );
+        result.unwrap();
+        let rows = events.iter().find_map(|e| e["results"].as_array()).unwrap();
+        assert_eq!(rows.len(), 1, "case `{reply}` untagged={untagged:?}: {events:?}");
+        if *expect_refused {
+            assert_eq!(rows[0]["refused"], true, "case `{reply}`: {rows:?}");
+            assert_eq!(rows[0]["folder"], "INBOX", "case `{reply}`: {rows:?}");
+            assert_eq!(rows[0]["isRead"], false, "case `{reply}`: {rows:?}");
+        } else {
+            assert_ne!(rows[0]["refused"], true, "case `{reply}` untagged={untagged:?}: {rows:?}");
+            assert_eq!(rows[0]["review"], true, "case `{reply}` untagged={untagged:?}: {rows:?}");
+        }
+    }
 }

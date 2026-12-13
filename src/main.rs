@@ -16,6 +16,7 @@ mod reminders;
 mod rich;
 mod rules;
 mod search;
+mod security;
 mod shortcuts;
 mod signature;
 mod store;
@@ -49,7 +50,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda, CalSource, Attachment, ThreadItem, BodyBlock, CategoryChip, CategoryOption, ColorPreset, KeyHelp} from "src/ui/desktop.slint"; }
+slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, CalCol, CalAllDay, CalBlock, AgendaRow, MiniDay, Agenda, CalSource, Attachment, ThreadItem, BodyBlock, CategoryChip, CategoryOption, ColorPreset, KeyHelp} from "src/ui/desktop.slint"; }
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -609,7 +610,10 @@ fn workers(
                                     "sync" => workspace::sync_status(&v),
                                     "refresh-organizer" => "Sync complete.".into(),
                                     "account" => "Account connected.".into(),
-                                    "remove-account" => "Account removed from this computer.".into(),
+                                    "remove-account" => {
+                                        let note = security::handoff::notice(v["kept"] == true);
+                                        format!("Account removed from this computer. {note}").trim_end().to_owned()
+                                    }
                                     "run" => format!("{} messages matched.", v["matched"]),
                                     "conversation" | "event-categories" => String::new(),
                                     "categories-create" => "Category created.".into(),
@@ -824,9 +828,13 @@ fn new_mail_text(fresh: &[Value], mailbox: &str) -> (String, String) {
 /// Resolves the profile directory off the UI thread and opens the store at the
 /// canonical path, returning both so callers (such as `update::bind`) receive
 /// the resolved path without touching the filesystem before the window appears.
-fn open_profile(raw_root: &std::path::Path) -> Result<(PathBuf, Arc<store::Store>)> {
-    let resolved = attachments::canonical_path(raw_root)?;
-    let store = Arc::new(store::Store::open(&resolved)?);
+fn open_profile(raw_root: &std::path::Path, custom: bool) -> Result<(PathBuf, Arc<store::Store>)> {
+    // The default profile has two managed components below the OS base.
+    if !custom {
+        security::checked(raw_root.parent().ok_or("Missing profile directory")?)?;
+    }
+    let resolved = attachments::canonical_path(&security::checked(raw_root)?)?;
+    let store = Arc::new(store::Store::open_profile(&resolved, custom)?);
     Ok((resolved, store))
 }
 
@@ -902,8 +910,10 @@ fn start() -> Result<()> {
     let mut root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing Windows profile")?)
         .join("Bareed")
         .join("Desktop");
+    let mut custom = false;
     while let Some(arg) = args.next() {
         if arg == "--data-dir" {
+            custom = true;
             root = PathBuf::from(args.next().ok_or("Missing profile directory")?);
         } else {
             return Err("Usage: bareed-desktop [--data-dir DIRECTORY]".into());
@@ -912,10 +922,10 @@ fn start() -> Result<()> {
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
-        .select()?;
+        .select().map_err(|_| "Cannot initialize display")?;
     let guard = install_paths::installed_lock()?;
     let installed = guard.is_some() && env::args_os().len() == 1;
-    let ui = Desktop::new()?;
+    let ui = Desktop::new().map_err(|_| "Cannot initialize display")?;
     ui.set_color_presets(workspace::color_presets());
     ui.set_reminders(slint::ModelRc::new(slint::VecModel::<slint::SharedString>::default()));
     ui.on_dismiss_reminder({
@@ -951,28 +961,30 @@ fn start() -> Result<()> {
     // the profile path and unlocks storage.
     std::thread::spawn(move || {
         let open = (|| -> Result<_> {
-            let (resolved_root, store) = open_profile(&root)?;
+            let (resolved_root, store) = open_profile(&root, custom)?;
             let accounts = store.accounts()?;
             let local_categories = store.categories(calendar::LOCAL)?;
             let theme = store.theme()?;
             let sync = store.sync_minutes()?;
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
+            let cal_view = store.calendar_view()?;
             #[cfg(windows)]
             let dark = windows_dark();
             #[cfg(unix)]
             let dark = false;
-            Ok((resolved_root, store, accounts, local_categories, theme, dark, (sync, conversations, focused)))
+            Ok((resolved_root, store, accounts, local_categories, theme, dark, (sync, conversations, focused, cal_view)))
         })()
-        .map_err(|e| e.to_string());
+        .map_err(|e| startup_message(e.as_ref()));
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => ui.set_status(e.into()),
-            Ok((resolved_root, store, accounts, local_categories, theme, system_dark, (sync, conversations, focused))) => {
+            Ok((resolved_root, store, accounts, local_categories, theme, system_dark, (sync, conversations, focused, cal_view))) => {
                 update::bind(&ui, installed, resolved_root);
                 SYSTEM_DARK.with(|c| c.set(system_dark));
                 ui.set_sync_minutes(sync);
                 ui.set_conversations(conversations);
                 ui.set_focused_enabled(focused);
+                ui.set_cal_view(cal_view.as_str().into());
                 // Mail stored before conversations were kept joins the index
                 // once, off the UI thread; lists group as soon as it is done.
                 let indexer = store.clone();
@@ -1042,13 +1054,15 @@ fn start() -> Result<()> {
                                     mode.strip_prefix("sync:"),
                                     mode.strip_prefix("conversations:"),
                                     mode.strip_prefix("focused:"),
+                                    mode.strip_prefix("cal-view:"),
                                 ) {
-                                    (Some(n), _, _) => n
+                                    (Some(n), _, _, _) => n
                                         .parse()
                                         .map_err(|_| "Unsupported sync interval".into())
                                         .and_then(|n| settings_store.set_sync_minutes(n)),
-                                    (_, Some(on), _) => settings_store.set_conversations_view(on == "1"),
-                                    (_, _, Some(on)) => settings_store.set_focused_inbox(on == "1"),
+                                    (_, Some(on), _, _) => settings_store.set_conversations_view(on == "1"),
+                                    (_, _, Some(on), _) => settings_store.set_focused_inbox(on == "1"),
+                                    (_, _, _, Some(v)) => settings_store.set_calendar_view(calendar::CalendarView::parse(v)),
                                     _ => settings_store.set_theme(&mode),
                                 };
                                 if let Err(error) = saved {
@@ -1062,7 +1076,11 @@ fn start() -> Result<()> {
                             Err(mpsc::RecvTimeoutError::Timeout) => {
                                 if last_print_sweep.elapsed() >= print_sweep_interval {
                                     last_print_sweep = std::time::Instant::now();
-                                    print::sweep_root(&settings_store.root, print::PRINT_LIFETIME);
+                                    let kept = print::sweep_root(&settings_store.root, print::PRINT_LIFETIME);
+                                    let note = security::handoff::notice(kept);
+                                    if !note.is_empty() {
+                                        let _ = settings_ui.upgrade_in_event_loop(move |ui| ui.set_status(note.into()));
+                                    }
                                 }
                                 #[cfg(windows)]
                                 let dark = windows_dark();
@@ -1118,8 +1136,9 @@ fn start() -> Result<()> {
                         w.set_local_categories(local_categories);
                         w.conversations = conversations;
                         w.focused_enabled = focused;
+                        w.cal_view = cal_view;
                         apply_theme(&ui, &theme);
-                        ui.set_status("".into());
+                        ui.set_status(security::handoff::notice(store.kept_at_startup).into());
                         let _ = w.refresh(&ui);
                         STATE.with(|s| *s.borrow_mut() = Some(w));
                         DB.with(|s| *s.borrow_mut() = Some(store));
@@ -1201,6 +1220,7 @@ fn start() -> Result<()> {
     });
     ui.on_theme({
         let weak = ui.as_weak();
+        let theme_tx = theme_tx.clone();
         move |s| {
             if let Some(ui) = weak.upgrade() {
                 if !workspace_available(&ui) { return; }
@@ -1439,6 +1459,156 @@ fn start() -> Result<()> {
             }
         }
     });
+    ui.on_set_calendar_view({
+        let weak = ui.as_weak();
+        let theme_tx = theme_tx.clone();
+        move |view_str| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) {
+                    return;
+                }
+                let view = calendar::CalendarView::parse(&view_str);
+                with_state(|w| {
+                    if let Err(e) = w.set_calendar_view(view, &ui) {
+                        ui.set_status(e.to_string().into());
+                    }
+                });
+                let _ = theme_tx.send(format!("cal-view:{}", view.as_str()));
+            }
+        }
+    });
+    ui.on_pick_calendar_event({
+        let weak = ui.as_weak();
+        move |id, date| {
+            if let Some(ui) = weak.upgrade() {
+                if workspace_available(&ui) {
+                    with_state(|w| {
+                        if let Err(e) = w.pick_calendar_event(&id, &date, &ui) {
+                            ui.set_status(e.to_string().into());
+                        }
+                    });
+                }
+            }
+        }
+    });
+    ui.on_create_event_at({
+        let weak = ui.as_weak();
+        move |col, hour| {
+            if let Some(ui) = weak.upgrade() {
+                if workspace_available(&ui) {
+                    with_state(|w| {
+                        if let Err(e) = w.create_event_at(col.max(0) as usize, hour.max(0) as u32, &ui) {
+                            ui.set_status(e.to_string().into());
+                        }
+                    });
+                }
+            }
+        }
+    });
+    ui.on_pick_grid_day({
+        let weak = ui.as_weak();
+        move |col| {
+            if let Some(ui) = weak.upgrade() {
+                if workspace_available(&ui) {
+                    with_state(|w| {
+                        if let Err(e) = w.pick_grid_day(col.max(0) as usize, &ui) {
+                            ui.set_status(e.to_string().into());
+                        }
+                    });
+                }
+            }
+        }
+    });
+    ui.on_load_more_agenda({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                if workspace_available(&ui) {
+                    with_state(|w| {
+                        if let Err(e) = w.load_more_agenda(&ui) {
+                            ui.set_status(e.to_string().into());
+                        }
+                    });
+                }
+            }
+        }
+    });
+    ui.on_mini_shift_month({
+        let weak = ui.as_weak();
+        move |delta| {
+            if let Some(ui) = weak.upgrade() {
+                if workspace_available(&ui) {
+                    with_state(|w| {
+                        if let Err(e) = w.mini_shift_month(delta, &ui) {
+                            ui.set_status(e.to_string().into());
+                        }
+                    });
+                }
+            }
+        }
+    });
+    ui.on_mini_pick_day({
+        let weak = ui.as_weak();
+        move |i| {
+            if let Some(ui) = weak.upgrade() {
+                if workspace_available(&ui) {
+                    with_state(|w| {
+                        if let Err(e) = w.mini_pick_day(i.max(0) as usize, &ui) {
+                            ui.set_status(e.to_string().into());
+                        }
+                    });
+                }
+            }
+        }
+    });
+    ui.on_mini_toggle_picker({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                if workspace_available(&ui) {
+                    with_state(|w| w.mini_toggle_picker(&ui));
+                }
+            }
+        }
+    });
+    ui.on_mini_shift_year({
+        let weak = ui.as_weak();
+        move |delta| {
+            if let Some(ui) = weak.upgrade() {
+                if workspace_available(&ui) {
+                    with_state(|w| w.mini_shift_year(delta, &ui));
+                }
+            }
+        }
+    });
+    ui.on_mini_jump_year({
+        let weak = ui.as_weak();
+        move |year| {
+            if let Some(ui) = weak.upgrade() {
+                if workspace_available(&ui) {
+                    with_state(|w| {
+                        if let Err(e) = w.mini_jump_year(&year, &ui) {
+                            ui.set_status(e.to_string().into());
+                        }
+                    });
+                }
+            }
+        }
+    });
+    ui.on_mini_pick_month({
+        let weak = ui.as_weak();
+        move |month| {
+            if let Some(ui) = weak.upgrade() {
+                if workspace_available(&ui) {
+                    with_state(|w| {
+                        if let Err(e) = w.mini_pick_month(month.max(1) as u32, &ui) {
+                            ui.set_status(e.to_string().into());
+                        }
+                    });
+                }
+            }
+        }
+    });
     ui.on_toggle_category({
         let weak = ui.as_weak();
         let send = send.clone();
@@ -1570,6 +1740,7 @@ fn start() -> Result<()> {
     ui.on_shortcut({
         let weak = ui.as_weak();
         let send = send.clone();
+        let theme_tx = theme_tx.clone();
         move |text, ctrl, shift, alt, typing| {
             let Some(ui) = weak.upgrade() else { return "".into() };
             let (mode, form, search) = (ui.get_mode(), ui.get_form(), ui.get_search());
@@ -1595,10 +1766,18 @@ fn start() -> Result<()> {
                     let result = w.submit(command, &ui);
                     dispatch(&send, w, &ui, result);
                 }),
-                _ => with_state(|w| {
-                    let result = w.shortcut(command, &ui);
-                    dispatch(&send, w, &ui, result);
-                }),
+                _ => {
+                    with_state(|w| {
+                        let result = w.shortcut(command, &ui);
+                        dispatch(&send, w, &ui, result);
+                    });
+                    if matches!(
+                        command,
+                        "Calendar day" | "Calendar work week" | "Calendar week" | "Calendar month" | "Calendar agenda"
+                    ) {
+                        let _ = theme_tx.send(format!("cal-view:{}", ui.get_cal_view()));
+                    }
+                }
             }
             command.into()
         }
@@ -1643,6 +1822,9 @@ fn start() -> Result<()> {
                             let _ = w.refresh(&ui);
                         }
                         w.auto_reply_tick(&ui);
+                        if clock % 15 == 0 {
+                            w.update_now_line(&ui);
+                        }
                         let mut queue = scheduled.borrow_mut();
                         // The timer ticks every 2 s; 0 minutes means sync only on Refresh.
                         let every = ui.get_sync_minutes().max(0) as u32 * 30;
@@ -1812,18 +1994,142 @@ thread_local! {
     static DB:RefCell<Option<Arc<store::Store>>>=const{RefCell::new(None)};
     static CLOCK: RefCell<Option<reminders::Running>> = const { RefCell::new(None) };
 }
+fn install_diagnostics() {
+    std::panic::set_hook(Box::new(|_| {
+        eprintln!("Bareed E_PANIC: Unexpected application failure.")
+    }));
+}
+
+fn startup_message(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    match error.to_string().as_str() {
+        "Usage: bareed-desktop [--data-dir DIRECTORY]" => {
+            "Bareed E_USAGE: Usage: bareed-desktop [--data-dir DIRECTORY]"
+        }
+        "Missing profile directory"
+        | "Missing Windows profile"
+        | "Missing home directory"
+        | "Missing HOME directory"
+        | "Missing LOCALAPPDATA directory" => "Bareed E_PROFILE: Missing profile directory.",
+        "Bareed Setup is updating the app. Try again when it finishes." => {
+            "Bareed E_UPDATE: Bareed Setup is updating the app. Try again when it finishes."
+        }
+        "Missing mailbox encryption key" => "Bareed E_KEY: Missing mailbox encryption key.",
+        "Invalid mailbox key" | "Cannot verify mailbox key" | "Cannot open search key" => {
+            "Bareed E_KEY: Cannot unlock the mailbox key."
+        }
+        #[cfg(unix)]
+        _ if error.is::<keyring::Error>() => "Bareed E_KEY: Cannot access the system keyring.",
+        "Foreign storage owner" | "Unverified storage owner or file" => {
+            "Bareed E_OWNER: Foreign storage owner."
+        }
+        "Private permissions unavailable"
+        | "Cannot verify private permissions"
+        | "Unverified private object"
+        | "Cannot clear storage ACL" => {
+            "Bareed E_PRIVATE: Private permissions unavailable. Check storage permissions and ACLs."
+        }
+        "Choose a dedicated empty profile directory" => {
+            "Bareed E_DIRECTORY: Choose a dedicated empty profile directory."
+        }
+        "Cannot initialize display" => "Bareed E_DISPLAY: Cannot initialize display.",
+        "Unsafe storage object"
+        | "Unsafe storage path"
+        | "Unverifiable storage file"
+        | "Invalid storage root"
+        | "Invalid storage path" => "Bareed E_PATH: Unsafe storage path.",
+        _ if error.is::<rocksdb::Error>() => "Bareed E_DATABASE: Cannot open the mailbox database.",
+        _ if error.is::<std::io::Error>() || error.is::<tempfile::PersistError>() => "Bareed E_IO: Cannot access local storage.",
+        _ => "Bareed E_START: Unable to start the application.",
+    }
+}
+fn fatal(error: &(dyn std::error::Error + 'static)) {
+    eprintln!("{}", startup_message(error));
+}
+
+#[test]
+fn startup_classes_are_specific_and_path_free() {
+    for (input, code) in [
+        ("Usage: bareed-desktop [--data-dir DIRECTORY]", "E_USAGE"),
+        ("Missing profile directory", "E_PROFILE"),
+        (
+            "Bareed Setup is updating the app. Try again when it finishes.",
+            "E_UPDATE",
+        ),
+        ("Missing mailbox encryption key", "E_KEY"),
+        ("Invalid mailbox key", "E_KEY"),
+        ("Cannot verify mailbox key", "E_KEY"),
+        ("Cannot open search key", "E_KEY"),
+        ("Foreign storage owner", "E_OWNER"),
+        ("Private permissions unavailable", "E_PRIVATE"),
+        ("Choose a dedicated empty profile directory", "E_DIRECTORY"),
+        ("Cannot initialize display", "E_DISPLAY"),
+        ("secret/path", "E_START"),
+    ] {
+        let e: Box<dyn std::error::Error> = input.into();
+        let msg = startup_message(e.as_ref());
+        assert!(msg.contains(code) && !msg.contains("secret"));
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let error = rocksdb::DB::open_for_read_only(
+        &rocksdb::Options::default(),
+        tmp.path().join("secret"),
+        false,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        startup_message(&error),
+        "Bareed E_DATABASE: Cannot open the mailbox database."
+    );
+}
+
+#[test]
+fn diagnostics_omit_sensitive_payloads() {
+    const SECRET: &str = "subject body user@example.com https://example.com/?token=secret";
+    if env::var_os("BAREED_DIAGNOSTIC_CHILD").is_some() {
+        install_diagnostics();
+        fatal(&std::io::Error::other(SECRET));
+        let _ = std::panic::catch_unwind(|| panic!("{SECRET}"));
+        return;
+    }
+    let output = std::process::Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "diagnostics_omit_sensitive_payloads",
+            "--nocapture",
+        ])
+        .env("BAREED_DIAGNOSTIC_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        stderr.lines().collect::<Vec<_>>(),
+        [
+            "Bareed E_IO: Cannot access local storage.",
+            "Bareed E_PANIC: Unexpected application failure."
+        ]
+    );
+}
+
 fn main() {
+    install_diagnostics();
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(0o077);
+    }
     if env::args().nth(1).as_deref() == Some("--provider") {
         provider::main();
     }
-    if let Err(error) = start() {
-        #[cfg(unix)]
-        eprintln!("Bareed: {error}");
+    let result = start();
+    let _ = std::thread::spawn(security::handoff::shutdown).join();
+    if let Err(error) = result {
+        fatal(error.as_ref());
         #[cfg(windows)]
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),
-                wide(&error.to_string()).as_ptr(),
+                wide(startup_message(error.as_ref())).as_ptr(),
                 wide("Bareed").as_ptr(),
                 MB_ICONERROR | MB_OK,
             );

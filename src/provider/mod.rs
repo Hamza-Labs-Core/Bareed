@@ -294,19 +294,87 @@ pub fn main() -> ! {
     std::process::exit(0)
 }
 
-/// Runs the change queue. Each job is a change to replay (`remote`,
-/// `action`), answered with the message's remote key afterwards, or a
-/// request to locate a message (`reconcile`), answered with where the server
-/// has it (`remote`, `folder`) or `gone`. When the underlying connection is
-/// poisoned (`stop == true`), marks the failure `"disconnected": true` and
-/// ends the queue so the caller stops immediately without burning attempts on
-/// remaining items.
-fn queue(io: &mut Io, mut each: impl FnMut(&mut Io, &Value) -> (Result<Value>, bool)) -> Result<()> {
+#[derive(serde::Deserialize, serde::Serialize)]
+struct BulkItem {
+    sequence: u64,
+    remote: String,
+    action: Value,
+    #[serde(default)]
+    verify: bool,
+    #[serde(default, rename="keepServer")]
+    keep_server: bool,
+}
+fn bulk_items(job: &Value) -> Result<Vec<Value>> {
+    let items: Vec<BulkItem> = serde_json::from_value(job["bulk"].clone())?;
+    let mut sequences = std::collections::HashSet::new();
+    let mut remotes = std::collections::HashSet::new();
+    if items.is_empty()
+        || items.len() > 64
+        || items.iter().any(|i| {
+            i.remote.is_empty()
+                || !sequences.insert(i.sequence)
+                || !remotes.insert(&i.remote)
+                || i.keep_server != items[0].keep_server
+                || i.action["source"] != items[0].action["source"]
+                || i.action["type"] != items[0].action["type"]
+                || i.action["value"] != items[0].action["value"]
+                || i.action["role"] != items[0].action["role"]
+        })
+    {
+        return Err("Invalid bulk envelope".into());
+    }
+    Ok(items.iter().map(|i| json!(i)).collect())
+}
+fn bulk_error(items: &[Value], e: &(dyn std::error::Error + 'static)) -> Vec<Value> {
+    let message = e.to_string();
+    let review = message.starts_with("Review")
+        || matches!(
+            message.as_str(),
+            "Unverified purge role" | "Missing signed-in user"
+        );
+    items.iter().map(|item| json!({
+        "sequence": item["sequence"], "error": message, "review": review, "status": graph::status_of(e)
+    })).collect()
+}
+/// Runs the IMAP change queue. Each job is a bulk folder batch (`bulk`), a
+/// regular batch (`batch`), a change to replay (`remote`, `action`), or a
+/// request to locate a message (`reconcile`). When the underlying connection
+/// is poisoned, marks the failure `"disconnected": true` and ends the queue so
+/// the caller stops immediately without burning attempts on remaining items.
+fn queue(io: &mut Io, config: &Value, c: &mut imap::Imap) -> Result<()> {
+    let each = |io: &mut Io, c: &mut imap::Imap, job: &Value| -> (Result<Value>, bool) {
+        let remote = val(job, "/remote");
+        let res = if job["reconcile"] == true {
+            imap::locate(config, c, &remote, &job["message"])
+        } else {
+            imap::apply(config, c, &remote, &job["action"], |event| {
+                io.emit(event)?;
+                if event["prepared"] == true && io.receive()?["continue"] != true {
+                    return Err("Timed move interrupted.".into());
+                }
+                Ok(())
+            })
+        };
+        (res, c.is_poisoned())
+    };
     io.emit(&json!({"ready":true}))?;
     loop {
         let job = io.receive()?;
         if job.is_null() {
             break;
+        }
+        if job.get("bulk").is_some() {
+            let items = bulk_items(&job)?;
+            let results = match imap::folder_batch(config, c, &items) {
+                Ok(results) => results,
+                Err(e) if e.to_string().starts_with("Review") => bulk_error(&items, e.as_ref()),
+                Err(e) => return Err(e),
+            };
+            io.emit(&json!({"results":results}))?;
+            if c.is_poisoned() {
+                break;
+            }
+            continue;
         }
         if let Some(items) = job["batch"].as_array() {
             let mut list = Vec::with_capacity(items.len());
@@ -316,7 +384,7 @@ fn queue(io: &mut Io, mut each: impl FnMut(&mut Io, &Value) -> (Result<Value>, b
                     list.push(json!({"error":"The mail server closed the connection.","disconnected":true}));
                     continue;
                 }
-                let (result, stop) = each(io, item);
+                let (result, stop) = each(io, c, item);
                 match result {
                     Ok(reply) => list.push(reply),
                     Err(e) => {
@@ -339,7 +407,7 @@ fn queue(io: &mut Io, mut each: impl FnMut(&mut Io, &Value) -> (Result<Value>, b
         }
         // Report each failure and keep going, so one bad message cannot
         // reorder or block later changes, unless the connection itself failed.
-        let (result, stop) = each(io, &job);
+        let (result, stop) = each(io, c, &job);
         match result {
             Ok(answer) => io.emit(&answer)?,
             Err(e) => {
@@ -393,12 +461,47 @@ fn with_settings<T>(
     result
 }
 
-fn queue_graph(io: &mut Io, g: &graph::Graph) -> Result<()> {
+fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env) -> Result<()> {
+    let mut refreshed = false;
     io.emit(&json!({"ready":true}))?;
     loop {
         let job = io.receive()?;
         if job.is_null() {
             break;
+        }
+        if job.get("bulk").is_some() {
+            let items = bulk_items(&job)?;
+            let mut results = g.folder_batch(&items).unwrap_or_else(|e| bulk_error(&items, e.as_ref()));
+            if !refreshed && results.iter().any(|r| r["status"] == 401) {
+                refreshed = true;
+                // Refresh through the shared per-account handshake so another
+                // worker's newer sign-in is reused rather than rotated again.
+                if io.refresh(config, false, |c| oauth::access(c, env)).is_ok() {
+                    *g = graph::Graph::new(&val(config, "/oauth/accessToken"), env);
+                    let retry: Vec<_> = items
+                        .into_iter()
+                        .filter_map(|mut i| {
+                            let r = results
+                                .iter()
+                                .find(|r| r["sequence"] == i["sequence"] && r["status"] == 401)?;
+                            if r["verify"] == true {
+                                i["verify"] = json!(true);
+                            }
+                            Some(i)
+                        })
+                        .collect();
+                    results.retain(|r| r["status"] != 401);
+                    results.extend(g.folder_batch(&retry).unwrap_or_else(|e| bulk_error(&retry, e.as_ref())));
+                }
+            }
+            for r in &mut results {
+                if r["status"] == 401 {
+                    r["review"] = json!(true);
+                    r["error"] = json!("Sign in again to finish these changes.");
+                }
+            }
+            io.emit(&json!({"results":results}))?;
+            continue;
         }
         if let Some(items) = job["batch"].as_array() {
             let pairs: Vec<(String, Value)> = items
@@ -492,7 +595,7 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"state":g.cancel_schedule(&val(&data, "/remote"), deadline)?}))
                 }
                 "attachments" => io.emit(&g.attachments(&val(&data, "/remote"))?),
-                "queue" => queue_graph(io, &g),
+                "queue" => queue_graph(io, &mut g, &mut config, env),
                 "folder" => {
                     if let Err(e) = g.req(
                         "POST",
@@ -609,21 +712,7 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 google::with_auth(io, &mut config, env, imap::open)?
             };
             let result = match op.as_str() {
-                "queue" => queue(io, |io, job| {
-                    let remote = val(job, "/remote");
-                    let res = if job["reconcile"] == true {
-                        imap::locate(&config, &mut c, &remote, &job["message"])
-                    } else {
-                        imap::apply(&config, &mut c, &remote, &job["action"], |event| {
-                            io.emit(event)?;
-                            if event["prepared"] == true && io.receive()?["continue"] != true {
-                                return Err("Timed move interrupted.".into());
-                            }
-                            Ok(())
-                        })
-                    };
-                    (res, c.is_poisoned())
-                }),
+                "queue" => queue(io, &config, &mut c),
                 "folder" => {
                     let name = val(&data, "/name");
                     let created = imap::create_folder(&config, &mut c, &name);

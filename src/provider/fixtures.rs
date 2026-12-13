@@ -214,6 +214,13 @@ pub struct ImapState {
     pub exact_remove_case: bool,
     pub keywords: std::collections::BTreeSet<String>,
     pub stored: Vec<String>,
+    pub commands: Vec<String>,
+    pub bulk_trash: bool,
+    pub no_uidplus: bool,
+    pub no_move: bool,
+    pub expunged: bool,
+    pub interrupt_expunge: bool,
+    pub deleted_uids: std::collections::BTreeSet<u32>,
 }
 impl ImapState {
     /// Where the invoice is and its UID there.
@@ -226,7 +233,11 @@ impl ImapState {
     }
     /// Every message the server has: (folder, UID, MIME, INTERNALDATE).
     pub fn messages(&self) -> Vec<(String, u32, Vec<u8>, String)> {
-        let mut out: Vec<_> = self.invoice().map(|(f, uid)| (f.to_owned(), uid, INVOICE.to_vec(), INVOICE_DATE.to_owned())).into_iter().collect();
+        let mut out: Vec<_> = self
+            .invoice()
+            .map(|(f, uid)| (f.to_owned(), uid, INVOICE.to_vec(), INVOICE_DATE.to_owned()))
+            .into_iter()
+            .collect();
         out.extend(self.extra.iter().cloned());
         out
     }
@@ -243,6 +254,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
             let (tag, cmd, rest) = (parts[0], parts.get(1).copied().unwrap_or("").to_uppercase(), parts.get(2).copied().unwrap_or(""));
             let sub = rest.split(' ').next().unwrap_or("").to_uppercase();
             let mut s = state.lock().unwrap();
+            s.commands.push(format!("{cmd} {rest}"));
             let current_flags = |s: &ImapState| -> String {
                 let mut list: Vec<String> = vec![];
                 if s.seen {
@@ -255,7 +267,17 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
             };
             match (cmd.as_str(), sub.as_str()) {
                 ("CAPABILITY", _) => {
-                    c.say(if s.namespace.is_some() { "* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE NAMESPACE" } else { "* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE" })
+                    let mut caps = vec!["IMAP4rev1", "STARTTLS"];
+                    if !s.no_uidplus {
+                        caps.push("UIDPLUS");
+                    }
+                    if !s.no_move {
+                        caps.push("MOVE");
+                    }
+                    if s.namespace.is_some() {
+                        caps.push("NAMESPACE");
+                    }
+                    c.say(&format!("* CAPABILITY {}", caps.join(" ")));
                 }
                 ("NAMESPACE", _) => {
                     if let Some((prefix, delim)) = &s.namespace {
@@ -310,6 +332,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 ("LIST", _) => {
                     if s.snoozed_folder {
                         c.say(r#"* LIST (\HasNoChildren) "/" "Folders/Snoozed""#);
+                    }
+                    if s.bulk_trash {
+                        c.say(r#"* LIST (\Trash) "/" "Papierkorb""#);
+                        c.say(r#"* LIST () "/" "Junk""#);
+                        c.say(r#"* LIST () "/" "Labels/Work""#);
                     }
                     c.say(r#"* LIST (\HasNoChildren) "/" "INBOX""#);
                     c.say(r#"* LIST (\HasNoChildren \Archive) "/" "Archive""#);
@@ -381,12 +408,50 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         }
                     }
                 }
+                ("UID", "EXPUNGE") if selected == "Papierkorb" => {
+                    if s.interrupt_expunge {
+                        c.drop_connection();
+                        return;
+                    }
+                    if !s.deleted_uids.is_empty() {
+                        for uid in rest.trim_start_matches("EXPUNGE ").split(',') {
+                            s.deleted_uids.remove(&uid.parse::<u32>().unwrap());
+                        }
+                    }
+                    s.expunged = true;
+                }
                 ("UID", "SEARCH") if s.hang_up_on_lookup && rest.to_uppercase().contains("HEADER MESSAGE-ID") => return,
                 ("UID", "SEARCH") if s.odd_search && rest.to_uppercase().contains("HEADER MESSAGE-ID") => {
                     // Answers OK with no `* SEARCH` line (incomplete/odd search answer).
                 }
+                ("UID", "SEARCH") if selected == "Papierkorb" => {
+                    if !s.deleted_uids.is_empty() {
+                        let uids: Vec<String> = s.deleted_uids.iter().map(u32::to_string).collect();
+                        c.say(&format!("* SEARCH {}", uids.join(" ")).trim_end());
+                    } else {
+                        c.say(if s.expunged { "* SEARCH" } else { "* SEARCH 7" });
+                    }
+                }
                 ("UID", "SEARCH") => {
-                    let all = rest.to_uppercase().contains("SEARCH ALL");
+                    let upper = rest.to_uppercase();
+                    let all = upper.contains("SEARCH ALL");
+                    let uid_filter: Option<Vec<u32>> = upper.find("SEARCH UID ").map(|pos| {
+                        rest[pos + "SEARCH UID ".len()..]
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .split(',')
+                            .flat_map(|part| {
+                                if let Some((a, b)) = part.split_once(':') {
+                                    let a = a.parse::<u32>().unwrap_or(0);
+                                    let b = b.parse::<u32>().unwrap_or(0);
+                                    (a..=b).collect::<Vec<_>>()
+                                } else {
+                                    part.parse::<u32>().into_iter().collect::<Vec<_>>()
+                                }
+                            })
+                            .collect()
+                    });
                     let wanted = rest
                         .split_once('"')
                         .and_then(|(_, t)| t.rsplit_once('"'))
@@ -397,6 +462,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         .filter(|m| {
                             m.0 == selected
                                 && (all
+                                    || uid_filter.as_ref().is_some_and(|set| set.contains(&m.1))
                                     || wanted.as_ref().is_some_and(|w| {
                                         let text = String::from_utf8_lossy(&m.2);
                                         text.lines().any(|line| {
@@ -411,12 +477,25 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         .collect();
                     c.say(&format!("* SEARCH {}", uids.join(" ")).trim_end());
                 }
+                ("UID", "FETCH") if selected == "Papierkorb" && !s.deleted_uids.is_empty() => {
+                    for (n, uid) in s.deleted_uids.iter().enumerate() {
+                        if rest
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap()
+                            .split(',')
+                            .any(|x| x == uid.to_string())
+                        {
+                            c.say(&format!(r"* {} FETCH (UID {uid} FLAGS (\Deleted))", n + 1));
+                        }
+                    }
+                }
                 ("UID", "FETCH") if s.gone && selected == "Folders/Snoozed" => (),
                 ("UID", "FETCH") if selected == "Folders/Snoozed" && s.messages().iter().all(|m| m.0 != "Folders/Snoozed") => {
                     c.say("* 1 FETCH (UID 12 FLAGS ())");
                 }
                 ("UID", "FETCH") => {
-                    if s.vanish_after_store && selected == "INBOX" && rest.ends_with("(FLAGS)") {
+                    if s.vanish_after_store && (selected == "INBOX" || selected == "Papierkorb") && rest.ends_with("(FLAGS)") {
                         c.say(&format!("{tag} OK gone"));
                         continue;
                     }
@@ -434,7 +513,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             hook();
                         }
                     }
-                    for (i, (_, uid, raw, date)) in s.messages().into_iter().filter(|m| m.0 == selected && set.contains(&m.1)).enumerate() {
+                    let mut msgs = s.messages();
+                    if selected == "Papierkorb" && !s.expunged && msgs.iter().all(|m| m.0 != "Papierkorb") {
+                        msgs.push(("Papierkorb".into(), 7, INVOICE.to_vec(), INVOICE_DATE.into()));
+                    }
+                    for (i, (_, uid, raw, date)) in msgs.into_iter().filter(|m| m.0 == selected && set.contains(&m.1)).enumerate() {
                         let flags = if raw == INVOICE { current_flags(&s) } else { String::new() };
                         let n = i + 1;
                         if upper.contains("BODY.PEEK[HEADER]") && s.undated.contains(&uid) {
@@ -468,6 +551,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     if let Some(reply) = s.store_reply.clone() {
                         c.say(&format!("{tag} {reply}"));
                         continue;
+                    }
+                    if selected == "Papierkorb" && !s.deleted_uids.is_empty() {
+                        for uid in rest.split_whitespace().nth(1).unwrap().split(',') {
+                            s.deleted_uids.insert(uid.parse().unwrap());
+                        }
                     }
                     if let Some(error) = s.store_error {
                         c.say(&format!("{tag} {error}"));
