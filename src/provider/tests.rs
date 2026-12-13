@@ -2344,6 +2344,7 @@ fn folder_graph_verifies_lost_move_and_scopes_purge() {
         "/users/user/mailFolders/trash/messages/m/permanentDelete"
     );
     assert!(req.get("body").is_none());
+    assert!(req["headers"].get("Content-Type").is_none());
 }
 #[test]
 fn folder_imap_uidplus_and_flag_evidence() {
@@ -2390,6 +2391,10 @@ fn folder_imap_uidplus_and_flag_evidence() {
             json!({"op":"queue","config":proton(&cert,port,1)}),
             &[json!({"bulk":[item]}), Value::Null],
         );
+        if case == "interrupted" {
+            assert!(result.is_err());
+            continue;
+        }
         result.unwrap();
         let r = &events[1]["results"][0];
         assert_eq!(r["sequence"], 15, "{case} {events:?}");
@@ -2452,5 +2457,118 @@ fn folder_graph_lost_purge_needs_complete_evidence_and_move_rechecks_trash() {
         v["requests"][0]["url"],
         "/me/mailFolders/Inbox/messages/src%2Fid/move"
     );
-    assert_eq!(v["requests"][0]["body"], json!({"destinationId":"deleteditems"}));
+    assert_eq!(
+        v["requests"][0]["body"],
+        json!({"destinationId":"deleteditems"})
+    );
+}
+
+#[test]
+fn folder_imap_sparse_purge_and_changed_validity_discard() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        bulk_trash: true,
+        deleted_uids: [8].into(),
+        permanent_flags_override: Some(Some(r"\Seen \Deleted".into())),
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), state.clone());
+    let items = |validity: u64, keep: bool| {
+        [7,19].map(|id|json!({"sequence":id,"remote":imap::remote_key("Papierkorb",validity,id),"keepServer":keep,"action":{"type":"purge","source":"Papierkorb","role":"trash","validity":validity}}))
+    };
+    let (events, result) = run_with(
+        json!({"op":"queue","config":proton(&cert,port,1)}),
+        &[
+            json!({"bulk":items(98,true)}),
+            json!({"bulk":items(99,false)}),
+            Value::Null,
+        ],
+    );
+    result.unwrap();
+    for n in 0..2 {
+        assert_eq!(events[1]["results"][n]["discardMissing"], true);
+        assert_eq!(events[2]["results"][n]["gone"], true);
+    }
+    let state = state.lock().unwrap();
+    assert_eq!(state.deleted_uids, [8].into());
+    assert_eq!(state.stored.len(), 1);
+    assert!(state.commands.iter().any(|c| c == "UID EXPUNGE 7,19"));
+}
+#[test]
+fn folder_keyword_cache_upgrades_rights_and_preserves_select_evidence() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        allow_keywords: true,
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), state.clone());
+    let mut c = imap::Imap::connect(
+        "127.0.0.1",
+        port,
+        "STARTTLS",
+        net::pinned_tls(&cert.pem).unwrap(),
+    )
+    .unwrap();
+    c.login("user", "pw").unwrap();
+    let mut cursors =
+        json!({"INBOX":{"validity":42,"keywords":true,"checkedAt":chrono::Utc::now().timestamp()}});
+    for expected in [1, 1, 2] {
+        if expected == 2 {
+            cursors["INBOX"]["rights"]["validity"] = json!(41);
+        }
+        let (mut io, out) = capture(&[json!([])]);
+        imap::sync(
+            &mut io,
+            &json!({"provider":"imap"}),
+            &mut c,
+            &[json!({"id":"INBOX"})],
+            &cursors,
+        )
+        .unwrap();
+        let rows = events(&out);
+        for e in &rows {
+            if e["cursor"] == "INBOX" {
+                cursors["INBOX"] = e["value"].clone();
+            }
+        }
+        assert_eq!(cursors["INBOX"]["rights"]["writable"], true);
+        assert!(rows.iter().any(|e| e["coverage"]["writable"] == true));
+        assert_eq!(state.lock().unwrap().selects, expected);
+    }
+}
+#[test]
+fn folder_graph_refreshes_evidence_once_and_discards_deleted_source() {
+    let (url, log) = http(|r| {
+        if r.path.ends_with("/token") {
+            return (
+                200,
+                json!({"access_token":"fresh","refresh_token":"r2","expires_in":3600}).to_string(),
+            );
+        }
+        if !r.headers.contains("Bearer fresh") {
+            return (401, "{}".into());
+        }
+        (404, "{}".into())
+    });
+    let items=["a","b"].map(|id|json!({"sequence":if id=="a"{1}else{2},"remote":id,"keepServer":true,"verify":true,"action":{"source":"gone","type":"move","value":"trash"}}));
+    let (events, result) = run_with(
+        json!({"op":"queue","config":outlook(&url,&url)}),
+        &[json!({"bulk":items}), Value::Null],
+    );
+    result.unwrap();
+    let rows = events.iter().find_map(|e| e["results"].as_array()).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter().all(|r| r["discardMissing"] == true),
+        "{events:?}"
+    );
+    let log = log.lock().unwrap();
+    assert_eq!(log.iter().filter(|r| r.path.ends_with("/token")).count(), 1);
+    assert_eq!(
+        log.iter()
+            .filter(|r| r.path.contains("/gone/messages"))
+            .count(),
+        1
+    );
+    assert!(!log.iter().any(|r| r.path.contains("$batch")));
 }

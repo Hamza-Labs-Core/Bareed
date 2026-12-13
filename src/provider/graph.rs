@@ -1479,7 +1479,12 @@ mod html_body_tests {
     }
 }
 impl Graph {
-    fn folder_evidence(&self, item: &Value, refusal: bool) -> Result<Option<Value>> {
+    fn folder_evidence(
+        &self,
+        item: &Value,
+        refusal: bool,
+        listed: &mut Option<std::collections::HashSet<String>>,
+    ) -> Result<Option<Value>> {
         let a = &item["action"];
         let id = val(item, "/remote");
         let m = match self.req(
@@ -1492,16 +1497,34 @@ impl Graph {
             Err(e) if missing_item(e.as_ref()) && (a["type"] == "purge" || item["keepServer"] == true) => {
                 // A scoped 404 alone cannot prove deletion. Finish an independent
                 // source enumeration without changing the normal delta cursor.
-                let path = format!("/me/mailFolders/{}/messages", quote(&val(a,"/source")));
-                let mut present = false;
-                self.pages(&path, &[("$select", "id")], |row| {
-                    let listed = row["id"].as_str().filter(|s| !s.is_empty()).ok_or("Incomplete folder evidence")?;
-                    present |= listed == id;
-                    Ok(())
-                })?;
-                if present { return Err("Contradictory deletion evidence".into()); }
-                return Ok(Some(json!({"sequence":item["sequence"],"ok":true,"gone":true,"evidence":"absent",
-                    "discardMissing":item["keepServer"]==true})));
+                let path = format!("/me/mailFolders/{}/messages", quote(&val(a, "/source")));
+                if listed.is_none() {
+                    let mut ids = std::collections::HashSet::new();
+                    let result = self.pages(&path, &[("$select", "id")], |row| {
+                        ids.insert(
+                            row["id"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .ok_or("Incomplete folder evidence")?
+                                .to_owned(),
+                        );
+                        Ok(())
+                    });
+                    if let Err(e) = result {
+                        if item["keepServer"] != true || status_of(e.as_ref()) != Some(404) {
+                            return Err(e);
+                        }
+                        ids.clear();
+                    }
+                    *listed = Some(ids);
+                }
+                if listed.as_ref().is_some_and(|ids| ids.contains(&id)) {
+                    return Err("Contradictory deletion evidence".into());
+                }
+                return Ok(Some(
+                    json!({"sequence":item["sequence"],"ok":true,"gone":true,"evidence":"absent",
+                    "discardMissing":item["keepServer"]==true}),
+                ));
             }
             Err(e) => return Err(e),
         };
@@ -1526,10 +1549,16 @@ impl Graph {
     pub(super) fn folder_batch(&self, items: &[Value]) -> Result<Vec<Value>> {
         let mut results = vec![];
         for group in items.chunks(BATCH_LIMIT) {
+            if results.iter().any(|r: &Value| r["status"] == 403)
+                && group[0]["action"]["type"] != "mark read"
+            {
+                break;
+            }
             let mut requests = vec![];
             let mut pending = vec![];
             let mut user = None;
             let mut trash = None;
+            let mut listed = None;
             for item in group {
                 let a = &item["action"];
                 let id = val(item, "/remote");
@@ -1539,21 +1568,26 @@ impl Graph {
                     return Err("Missing folder identity".into());
                 }
                 if item["verify"] == true || item["keepServer"] == true {
-                    match self.folder_evidence(item, item["keepServer"] == true) {
+                    match self.folder_evidence(item, item["keepServer"] == true, &mut listed) {
                         Ok(Some(v)) => {
                             results.push(v);
                             continue;
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            results.push(json!({"sequence":seq,"review":missing_item(e.as_ref()),"error":"Unable to verify previous delivery"}));
+                            if status_of(e.as_ref()) == Some(403) && a["type"] != "mark read" {
+                                return Err(e);
+                            }
+                            results.push(json!({"sequence":seq,"status":status_of(e.as_ref()),"review":missing_item(e.as_ref()),"error":"Unable to verify previous delivery"}));
                             continue;
                         }
                     }
                 }
-                if item["keepServer"] == true { return Err("Review incomplete server evidence".into()); }
+                if item["keepServer"] == true {
+                    return Err("Review incomplete server evidence".into());
+                }
                 let path = format!("mailFolders/{}/messages/{}", quote(&source), quote(&id));
-                let mut req = json!({"id":seq.to_string(),"headers":{"Prefer":r#"IdType="ImmutableId""#,"Content-Type":"application/json"},"method":"POST"});
+                let mut req = json!({"id":seq.to_string(),"headers":{"Prefer":r#"IdType="ImmutableId""#},"method":"POST"});
                 match val(a, "/type").as_str() {
                     "mark read" => {
                         req["method"] = json!("PATCH");
@@ -1602,6 +1636,9 @@ impl Graph {
                         ));
                     }
                     _ => return Err("Unknown folder action".into()),
+                }
+                if req.get("body").is_some() {
+                    req["headers"]["Content-Type"] = json!("application/json");
                 }
                 requests.push(req);
                 pending.push(item);
@@ -1652,12 +1689,21 @@ impl Graph {
                     v["ok"] = json!(true);
                     v["remote"] = body["id"].clone();
                     v["gone"] = json!(status == 204);
+                } else if status == 403 && item["action"]["type"] != "mark read" {
+                    v["review"] = json!(true);
+                    v["error"] = json!("Folder operation forbidden");
                 } else if matches!(status, 403 | 404 | 409 | 412) {
-                    if let Ok(Some(e)) = self.folder_evidence(item, true) {
-                        v = e
-                    } else {
-                        v["review"] = json!(true);
-                        v["error"] = json!("Cannot verify the server copy");
+                    match self.folder_evidence(item, true, &mut listed) {
+                        Ok(Some(e)) => v = e,
+                        other => {
+                            if let Err(e) = other {
+                                if let Some(code) = status_of(e.as_ref()) {
+                                    v["status"] = json!(code);
+                                }
+                            }
+                            v["review"] = json!(v["status"] != 401);
+                            v["error"] = json!("Cannot verify the server copy");
+                        }
                     }
                 } else {
                     let delay = r["headers"]

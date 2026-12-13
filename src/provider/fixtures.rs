@@ -157,8 +157,10 @@ pub struct ImapState {
     pub no_move: bool,
     pub expunged: bool,
     pub interrupt_expunge: bool,
+    pub deleted_uids: std::collections::BTreeSet<u32>,
 }
-pub const INVOICE: &[u8] = b"From: Bills <bills@example.test>\r\nSubject: Invoice-07.pdf\r\n\r\nAmount due";
+pub const INVOICE: &[u8] =
+    b"From: Bills <bills@example.test>\r\nSubject: Invoice-07.pdf\r\n\r\nAmount due";
 /// One INBOX message (UID 7, UIDVALIDITY 42) and an empty Archive.
 pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
     serve(tls, false, move |mut c| {
@@ -267,13 +269,42 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     }
                 }
                 ("UID", "EXPUNGE") if selected == "Papierkorb" => {
-                    if s.interrupt_expunge { c.drop_connection(); return; }
-                    s.expunged=true;
+                    if s.interrupt_expunge {
+                        c.drop_connection();
+                        return;
+                    }
+                    if !s.deleted_uids.is_empty() {
+                        for uid in rest.trim_start_matches("EXPUNGE ").split(',') {
+                            s.deleted_uids.remove(&uid.parse::<u32>().unwrap());
+                        }
+                    }
+                    s.expunged = true;
                 }
-                ("UID", "SEARCH") if selected == "Papierkorb" => c.say(if s.expunged { "* SEARCH" } else { "* SEARCH 7" }),
-                ("UID", "SEARCH") => c.say(if selected == "INBOX" { "* SEARCH 7" } else { "* SEARCH" }),
+                ("UID", "SEARCH") if selected == "Papierkorb" => {
+                    c.say(if s.expunged { "* SEARCH" } else { "* SEARCH 7" })
+                }
+                ("UID", "SEARCH") => c.say(if selected == "INBOX" {
+                    "* SEARCH 7"
+                } else {
+                    "* SEARCH"
+                }),
+                ("UID", "FETCH") if selected == "Papierkorb" && !s.deleted_uids.is_empty() => {
+                    for (n, uid) in s.deleted_uids.iter().enumerate() {
+                        if rest
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap()
+                            .split(',')
+                            .any(|x| x == uid.to_string())
+                        {
+                            c.say(&format!(r"* {} FETCH (UID {uid} FLAGS (\Deleted))", n + 1));
+                        }
+                    }
+                }
                 ("UID", "FETCH") if s.gone && selected == "Folders/Snoozed" => (),
-                ("UID", "FETCH") if selected == "Folders/Snoozed" => c.say("* 1 FETCH (UID 12 FLAGS ())"),
+                ("UID", "FETCH") if selected == "Folders/Snoozed" => {
+                    c.say("* 1 FETCH (UID 12 FLAGS ())")
+                }
                 ("UID", "FETCH") if selected == "INBOX" || selected == "Papierkorb" => {
                     let flags = current_flags(&s);
                     if s.vanish_after_store && rest.ends_with("(FLAGS)") {
@@ -293,6 +324,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 }
                 ("UID", "STORE") => {
                     s.stored.push(rest.to_owned());
+                    if selected == "Papierkorb" && !s.deleted_uids.is_empty() {
+                        for uid in rest.split_whitespace().nth(1).unwrap().split(',') {
+                            s.deleted_uids.insert(uid.parse().unwrap());
+                        }
+                    }
                     if let Some(error) = s.store_error {
                         c.say(&format!("{tag} {error}"));
                         continue;

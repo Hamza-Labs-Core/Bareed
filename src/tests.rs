@@ -7298,11 +7298,30 @@ fn folder_layout_roundtrip_and_revision_isolation() {
     edit("Inbox", "folders", "down");
     assert!(edit("Inbox", "folders", "reset")["folderOrder"].is_null());
     assert!(jobs::execute(&s, "a", json!({"op":"folder-layout","body":stale})).is_err());
-    assert_eq!(s.folder_snapshot("b").unwrap()["layout"]["favorites"], json!([]));
+    assert_eq!(
+        s.folder_snapshot("b").unwrap()["layout"]["favorites"],
+        json!([])
+    );
     let config = s.config("a").unwrap();
+    edit("Trash", "folders", "pin");
+    s.change_folders(
+        "a",
+        Some(&json!([{"id":"Inbox/Sub"},{"id":"Trash","role":"trash"}])),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        edit("Inbox/Sub", "favorites", "down")["favoriteOrder"],
+        json!(["provider:Trash", "provider:Inbox/Sub"])
+    );
+    assert!(edit("Inbox/Sub", "favorites", "up")["favoriteOrder"].is_null());
     s.change_folders("a", Some(&json!([])), None).unwrap();
-    assert_eq!(s.folder_snapshot("a").unwrap()["layout"]["favorites"], json!([]));
-    s.change_folders("a", Some(&config["folders"]), None).unwrap();
+    assert_eq!(
+        s.folder_snapshot("a").unwrap()["layout"]["favorites"],
+        json!([])
+    );
+    s.change_folders("a", Some(&config["folders"]), None)
+        .unwrap();
     assert_eq!(
         s.folder_snapshot("a").unwrap()["layout"]["favorites"][1],
         "provider:Inbox"
@@ -7619,9 +7638,250 @@ fn folder_keep_server_requires_confirmation_and_never_resends() {
     j["action"] = json!("keep-server");
     assert!(s.folder_command(&a, &j, "folder-control").is_err());
     j["confirmed"] = json!(true);
-    folder_op(&s, &a, "folder-control", &j);
+    let settled = folder_op(&s, &a, "folder-control", &j);
+    assert_eq!(settled["queued"], 0);
+    assert_eq!(settled["failed"], 1);
     assert!(s.pending(&a).unwrap().is_empty());
     assert!(writes(&log).is_empty());
     let id = s.remote_id(&a, "m").unwrap().unwrap();
     assert_eq!(s.record(&a, "Mail", &id).unwrap()["isRead"], false);
+}
+
+fn queued_reads(s: &Store, a: &str, n: u64) -> Value {
+    folder_fixture(s, a);
+    folder_rights_fixture(s, a);
+    for i in 1..=n {
+        s.merge_remote(
+            a,
+            &crate::provider::imap::remote_key("Inbox", 42, i),
+            &mail("thread"),
+            &[],
+        )
+        .unwrap();
+    }
+    let j = folder_op(s, a, "folder-mark-read", &folder_body(s, a, "Inbox"));
+    folder_op(s, a, "folder-step", &j)
+}
+#[test]
+fn folder_online_check_establishes_coverage_before_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = "test";
+    folder_fixture(&s, a);
+    s.merge_remote(
+        a,
+        &crate::provider::imap::remote_key("Inbox", 42, 7),
+        &mail("one"),
+        &[],
+    )
+    .unwrap();
+    let mut b = folder_body(&s, a, "Inbox");
+    b["offline"] = json!(false);
+    let j = s
+        .start_folder(a, &b, false, || {
+            folder_rights_fixture(&s, a);
+            false
+        })
+        .unwrap();
+    assert_eq!(j["phase"], "confirm");
+    assert_eq!(j["validity"], 42);
+    assert_eq!(j["destinationValidity"], 42);
+}
+#[test]
+fn folder_discard_rejects_stale_envelope_and_removes_all_dependent_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = "test";
+    let mut j = queued_reads(&s, a, 2);
+    let pending = s.pending(a).unwrap();
+    let refs: Vec<_> = pending.iter().map(|(_, p)| p).collect();
+    let (revision, items) = s.begin_envelope(a, &refs, 100).unwrap();
+    assert_eq!(items.len(), 2);
+    let id = val(refs[0], "/message");
+    s.mail_action(a, &id, json!({"type":"mark unread"}))
+        .unwrap();
+    s.mail_action(a, &id, json!({"type":"flag"})).unwrap();
+    j["action"] = json!("pause");
+    j = s.folder_command(a, &j, "folder-control").unwrap();
+    j["action"] = json!("keep-server");
+    j["confirmed"] = json!(true);
+    s.folder_command(a, &j, "folder-control").unwrap();
+    assert!(!s
+        .dispatch_folder(a, revision, &items, || panic!("stale dispatch"))
+        .unwrap());
+    let (_, items) = s.begin_envelope(a, &refs, 101).unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items
+        .iter()
+        .all(|i| i["keepServer"] == true && i["verify"] == true));
+    for (k, p) in &pending {
+        s.settle_folder(
+            a,
+            k,
+            p,
+            &json!({"discardMissing":true,"gone":true,"ok":true}),
+        )
+        .unwrap();
+    }
+    assert!(s.record_if_present(a, "Mail", &id).unwrap().is_none());
+    for family in [
+        "pending",
+        "pending-message",
+        "dirty",
+        "folder-job",
+        "folder-target",
+    ] {
+        assert!(!s.has_keys(family, a), "{family}");
+    }
+    assert!(!s.has_pending_moves(a).unwrap());
+}
+#[test]
+fn folder_cancel_changed_identity_and_dismiss_deleted_folder() {
+    for action in ["cancel", "dismiss"] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let a = "test";
+        let mut j = queued_reads(&s, a, 2);
+        j["action"] = json!(action);
+        assert!(s.folder_command(a, &j, "folder-control").is_err());
+        if action == "cancel" {
+            s.folder_coverage(a, "Inbox", &json!({"validity":43,"read":true}))
+                .unwrap();
+        } else {
+            s.change_folders(a, Some(&json!([{"id":"Trash","role":"trash"}])), None)
+                .unwrap();
+        }
+        let event = s.folder_command(a, &j, "folder-control").unwrap();
+        assert_eq!(event["queued"], 0);
+        assert!(!s.has_pending_moves(a).unwrap());
+        assert!(!s.has_keys("folder-job", a));
+    }
+}
+#[test]
+fn folder_controls_survive_concurrent_apply_and_settle() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = "test";
+    let mut j = queued_reads(&s, a, 130);
+    j["action"] = json!("stop");
+    std::thread::scope(|scope| {
+        let step = scope.spawn(|| s.folder_command(a, &j, "folder-step").unwrap());
+        let stopped = s.folder_command(a, &j, "folder-control").unwrap();
+        assert_eq!(stopped["stopped"], true);
+        step.join().unwrap();
+    });
+    let pending = s.pending(a).unwrap();
+    j["action"] = json!("pause");
+    std::thread::scope(|scope| {
+        let settle = scope.spawn(|| {
+            s.settle_folder(
+                a,
+                &pending[0].0,
+                &pending[0].1,
+                &json!({"remote":pending[0].1["action"]["remote"]}),
+            )
+            .unwrap()
+        });
+        s.folder_command(a, &j, "folder-control").unwrap();
+        settle.join().unwrap();
+    });
+    let j = &s.folder_snapshot(a).unwrap()["activities"][0];
+    assert_eq!(j["paused"], true);
+    assert_eq!(j["acknowledged"], 1);
+    assert_eq!(j["stopped"], true);
+}
+#[test]
+fn folder_graph_forbidden_halts_following_purge_batches() {
+    let (url, log) = graph_fixture(|method, path, _, body, _| match (method, path) {
+        ("GET", "/v1.0/me/mailFolders/deleteditems") => (200, json!({"id":"bin"})),
+        ("GET", "/v1.0/me") => (200, json!({"id":"me"})),
+        ("POST", "/v1.0/$batch") => {
+            let rows: Vec<_> = body["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| json!({"id":r["id"],"status":403}))
+                .collect();
+            (200, json!({"responses":rows}))
+        }
+        _ => graph_error(500, "unexpected"),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = outlook_account(&s, &url);
+    s.change_folders(
+        &a,
+        Some(&json!([{"id":"bin","name":"Trash","role":"trash","verified":true}])),
+        None,
+    )
+    .unwrap();
+    s.folder_coverage(&a, "bin", &json!({"purge":true}))
+        .unwrap();
+    for i in 0..25 {
+        let mut m = mail("one");
+        m["folder"] = json!("bin");
+        s.merge_remote(&a, &i.to_string(), &m, &[]).unwrap();
+    }
+    let j = folder_op(&s, &a, "folder-check", &folder_body(&s, &a, "bin"));
+    let j = folder_op(&s, &a, "folder-confirm", &j);
+    let j = folder_op(&s, &a, "folder-step", &j);
+    assert_eq!(j["queued"], 25);
+    assert!(writes(&log).is_empty());
+    assert!(jobs::drain_at(&s, &a, &s.config(&a).unwrap(), 100).is_err());
+    assert_eq!(writes(&log).len(), 1);
+    assert_eq!(
+        s.folder_snapshot(&a).unwrap()["activities"][0]["paused"],
+        true
+    );
+    assert_eq!(s.pending(&a).unwrap().len(), 25);
+}
+#[test]
+fn folder_move_and_purge_clear_wakes_and_update_conversation_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = "sample";
+    folder_fixture(&s, a);
+    for id in ["x", "y", "z"] {
+        let mut m = mail("Trip");
+        m["conversationId"] = json!("trip");
+        s.ingest(a, id, m, &[]).unwrap();
+        s.mail_action(a,id,json!({"type":"snooze","inbox":"Inbox","value":if id=="z"{"Trash"}else{"Inbox/Sub"},"at":1234})).unwrap();
+        assert!(s.record_if_present(a, "wake", id).unwrap().is_some());
+    }
+    for folder in ["Inbox/Sub", "Trash"] {
+        let j = folder_op(&s, a, "folder-check", &folder_body(&s, a, folder));
+        let j = folder_op(&s, a, "folder-confirm", &j);
+        let j = folder_op(&s, a, "folder-step", &j);
+        assert_eq!(j["phase"], "complete");
+        assert!(rows_of(&s, a, folder).is_empty());
+        if folder == "Inbox/Sub" {
+            assert_eq!(
+                rows_of(&s, a, "Trash").iter().map(|r| r.1).sum::<usize>(),
+                3
+            );
+            assert!(s.record_if_present(a, "wake", "x").unwrap().is_none());
+        }
+    }
+    assert!(s.record_if_present(a, "wake", "z").unwrap().is_none());
+}
+
+#[test]
+fn folder_retry_clears_target_delay_without_resending_settled_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = "test";
+    let mut j = queued_reads(&s, a, 2);
+    let pending = s.pending(a).unwrap();
+    let (k, first) = &pending[0];
+    let second = &pending[1].1;
+    s.settle_folder(a, k, first, &json!({"remote":first["action"]["remote"]}))
+        .unwrap();
+    s.delay_folder(a, second, 100, &json!({"status":429,"retryAfter":3600}))
+        .unwrap();
+    assert!(s.begin_delivery(a, second, 101).unwrap().is_none());
+    j["action"] = json!("retry");
+    s.folder_command(a, &j, "folder-control").unwrap();
+    let (_, items) = s.begin_envelope(a, &[first, second], 101).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["sequence"], second["sequence"]);
 }

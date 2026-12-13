@@ -160,7 +160,14 @@ fn bulk_items(job: &Value) -> Result<Vec<Value>> {
 }
 fn bulk_error(items: &[Value], e: &(dyn std::error::Error + 'static)) -> Vec<Value> {
     let message = e.to_string();
-    items.iter().map(|item|json!({"sequence":item["sequence"],"error":message,"review":message.starts_with("Review"),"status":graph::status_of(e)})).collect()
+    let review = message.starts_with("Review")
+        || matches!(
+            message.as_str(),
+            "Unverified purge role" | "Missing signed-in user"
+        );
+    items.iter().map(|item| json!({
+        "sequence": item["sequence"], "error": message, "review": review, "status": graph::status_of(e)
+    })).collect()
 }
 fn queue(io: &mut Io, config: &Value, c: &mut imap::Imap) -> Result<()> {
     io.emit(&json!({"ready":true}))?;
@@ -171,7 +178,11 @@ fn queue(io: &mut Io, config: &Value, c: &mut imap::Imap) -> Result<()> {
         }
         if job.get("bulk").is_some() {
             let items = bulk_items(&job)?;
-            let results = imap::folder_batch(config, c, &items).unwrap_or_else(|e| bulk_error(&items, e.as_ref()));
+            let results = match imap::folder_batch(config, c, &items) {
+                Ok(results) => results,
+                Err(e) if e.to_string().starts_with("Review") => bulk_error(&items, e.as_ref()),
+                Err(e) => return Err(e),
+            };
             io.emit(&json!({"results":results}))?;
             continue;
         }

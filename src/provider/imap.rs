@@ -709,7 +709,7 @@ pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
         if tags.contains("noselect") {
             continue;
         }
-        let mut role = ["trash", "archive", "sent", "drafts", "junk"]
+        let mut role = ["trash", "junk", "spam", "archive", "sent", "drafts"]
             .into_iter()
             .find(|r| tags.contains(*r))
             .unwrap_or("")
@@ -721,14 +721,17 @@ pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
         if proton && !delim.is_empty() && lower.starts_with(&format!("labels{}", delim.to_lowercase())) {
             role = "label".into();
         }
-        let mut row=json!({"id":name,"name":name,"role":role});
+        let mut row = json!({"id":name,"name":name,"role":role});
         if tags.contains("trash") || tags.contains("junk") || tags.contains("spam") {
-            if tags.contains("spam") && role.is_empty() { row["role"]=json!("spam"); }
-            row["verified"]=json!(true);
+            row["verified"] = json!(true);
         }
-        if tags.contains("all") || tags.contains("flagged") || tags.contains("important")
-            || matches!(lower.as_str(),"all mail"|"[gmail]/all mail"|"starred") || role=="label" {
-            row["virtual"]=json!(true);
+        if tags.contains("all")
+            || tags.contains("flagged")
+            || tags.contains("important")
+            || matches!(lower.as_str(), "all mail" | "[gmail]/all mail" | "starred")
+            || role == "label"
+        {
+            row["virtual"] = json!(true);
         }
         out.push(row);
     }
@@ -740,9 +743,9 @@ fn received(f: &Fetched) -> DateTime<chrono::FixedOffset> {
         .and_then(|d| DateTime::parse_from_str(d.trim(), "%d-%b-%Y %H:%M:%S %z").ok())
         .unwrap_or_else(|| chrono::Utc::now().fixed_offset())
 }
-fn keyword_cursor(folder: &str, meta: &Mailbox, refused: bool) -> Value {
+fn keyword_cursor(c: &Imap, folder: &str, meta: &Mailbox, refused: bool) -> Value {
     let allowed = !refused && !meta.readonly && allows_arbitrary_keywords(&meta.permanent_flags);
-    json!({"cursor":folder,"value":{"validity":meta.validity,"keywords":allowed,"storeRefused":refused,
+    json!({"cursor":folder,"value":{"validity":meta.validity,"rights":folder_rights(c, meta),"keywords":allowed,"storeRefused":refused,
         "checkedAt":chrono::Utc::now().timestamp()}})
 }
 
@@ -808,9 +811,18 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         let mut meta = c.select(&fid, true)?;
         let previous = &cursors[&fid];
         let now = chrono::Utc::now().timestamp();
-        let cached = previous["keywords"].as_bool()
+        let cached = previous["keywords"]
+            .as_bool()
+            .filter(|_| {
+                previous["rights"]["validity"] == meta.validity
+                    && previous["rights"]["writable"].is_boolean()
+            })
             .filter(|_| previous["validity"].as_u64() == Some(meta.validity))
-            .filter(|_| previous["checkedAt"].as_i64().is_some_and(|at| (0..86400).contains(&now.saturating_sub(at))));
+            .filter(|_| {
+                previous["checkedAt"]
+                    .as_i64()
+                    .is_some_and(|at| (0..86400).contains(&now.saturating_sub(at)))
+            });
         let keywords = if proton {
             false
         } else if let Some(known) = cached {
@@ -819,8 +831,7 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
             meta = c.select_for_keywords(&fid)?;
             // A refreshed ACL cannot disprove a failed STORE for this mailbox.
             let refused = previous["validity"] == meta.validity && previous["storeRefused"] == true;
-            let mut cursor = keyword_cursor(&fid, &meta, refused);
-            cursor["value"]["rights"] = folder_rights(c,&meta);
+            let cursor = keyword_cursor(c, &fid, &meta, refused);
             io.emit(&cursor)?;
             cursor["value"]["keywords"] == true
         };
@@ -951,9 +962,11 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
             other => other?,
         }
     };
-    if config["provider"] == "imap" && (meta.readonly || !allows_arbitrary_keywords(&meta.permanent_flags)) {
+    if config["provider"] == "imap"
+        && (meta.readonly || !allows_arbitrary_keywords(&meta.permanent_flags))
+    {
         // A SELECT alone can downgrade access, never prove that STORE works.
-        emit(&keyword_cursor(&folder, &meta, false))?;
+        emit(&keyword_cursor(c, &folder, &meta, false))?;
     }
     let fetched = if meta.validity != validity {
         BTreeMap::new()
@@ -1001,7 +1014,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
                 Err(e) if e.downcast_ref::<Refused>().is_some_and(Refused::keyword_denied) => false,
                 Err(e) => return Err(e),
             };
-            emit(&keyword_cursor(&folder, &meta, !retained))?;
+            emit(&keyword_cursor(c, &folder, &meta, !retained))?;
             Ok(retained)
         };
         if kind == "uncategorize" {
@@ -1180,8 +1193,29 @@ fn copy_map(code: &str, validity: u64, ids: &[u32]) -> Option<BTreeMap<u32, u32>
     }
     Some(src.into_iter().zip(dst).collect())
 }
+fn copy_maps(codes: &[String], validity: u64, ids: &[u32]) -> Option<BTreeMap<u32, u32>> {
+    let mut map = BTreeMap::new();
+    let mut destinations = HashSet::new();
+    for code in codes {
+        for (src, dst) in copy_map(code, validity, ids)? {
+            if let Some(old) = map.insert(src, dst) {
+                if old != dst {
+                    return None;
+                }
+            } else if !destinations.insert(dst) {
+                return None;
+            }
+        }
+    }
+    Some(map)
+}
 fn folder_rights(c: &Imap, m: &Mailbox) -> Value {
-    let allows = |flag: &str| !m.readonly && m.permanent_flags.iter().any(|f| f.eq_ignore_ascii_case(flag));
+    let allows = |flag: &str| {
+        !m.readonly
+            && m.permanent_flags
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(flag))
+    };
     json!({"validity":m.validity,"writable":!m.readonly,"read":allows(r"\Seen"),"move":!m.readonly&&c.has("MOVE")&&c.has("UIDPLUS"),"purge":allows(r"\Deleted")&&c.has("UIDPLUS")})
 }
 pub(super) fn folder_batch(config: &Value, c: &mut Imap, items: &[Value]) -> Result<Vec<Value>> {
@@ -1218,9 +1252,21 @@ pub(super) fn folder_batch(config: &Value, c: &mut Imap, items: &[Value]) -> Res
         }
     }
     if items.iter().any(|i| i["keepServer"] == true) {
-        let meta = c.select(&source, true)?;
-        if a["validity"] != meta.validity || !items.iter().all(|i| i["keepServer"] == true) {
-            return Err("Review changed folder identity".into());
+        if !items.iter().all(|i| i["keepServer"] == true) {
+            return Err("Review mixed discard request".into());
+        }
+        let missing = match c.select(&source, true) {
+            Ok(meta) if meta.validity == 0 => return Err("Review missing UIDVALIDITY".into()),
+            Ok(meta) => a["validity"] != meta.validity,
+            Err(e)
+                if e.is::<Refused>() && !c.list()?.iter().any(|(_, _, name)| name == &source) =>
+            {
+                true
+            }
+            Err(e) => return Err(e),
+        };
+        if missing {
+            return Ok(items.iter().map(|i| json!({"sequence":i["sequence"],"discardMissing":true,"gone":true,"ok":true})).collect());
         }
         let ids: Vec<_> = by_uid.keys().copied().collect();
         let present = c.search(&[Arg::Raw(&format!("UID SEARCH UID {}", uid_ranges(&ids)))])?;
@@ -1310,11 +1356,7 @@ pub(super) fn folder_batch(config: &Value, c: &mut Imap, items: &[Value]) -> Res
             .chain(r.untagged.iter().map(|l| String::from_utf8_lossy(l).into_owned()))
             .filter_map(|text| code(&text, "COPYUID"))
             .collect::<Vec<_>>();
-        let map = if codes.len() == 1 {
-            copy_map(&codes[0], dv, &ids)
-        } else {
-            None
-        };
+        let map = copy_maps(&codes, dv, &ids);
         for id in ids {
             let seq = &by_uid[&id]["sequence"];
             out.push(match map.as_ref().and_then(|m| m.get(&id)) {
@@ -1365,9 +1407,14 @@ pub(super) fn folder_batch(config: &Value, c: &mut Imap, items: &[Value]) -> Res
         }
         Ok(verified)
     })();
+    let checked = match checked {
+        Ok(ids) => ids,
+        Err(e) if e.is::<Refused>() => vec![],
+        Err(e) => return Err(e),
+    };
     for id in ids {
         let item = by_uid[&id];
-        out.push(if checked.as_ref().is_ok_and(|v| v.contains(&id)) {
+        out.push(if checked.contains(&id) {
             json!({"sequence":item["sequence"],"ok":true,"remote":item["remote"],"gone":purge})
         } else {
             json!({"sequence":item["sequence"],"review":purge,
@@ -1378,8 +1425,19 @@ pub(super) fn folder_batch(config: &Value, c: &mut Imap, items: &[Value]) -> Res
 }
 #[test]
 fn folder_sparse_uid_sets_and_copy_cardinality() {
+    let codes = ["8 3 9".into(), "8 5 11".into()];
+    assert_eq!(
+        copy_maps(&codes, 8, &[3, 4, 5]).unwrap(),
+        BTreeMap::from([(3, 9), (5, 11)])
+    );
+    for conflict in ["8 3 11", "8 5 9", "9 5 11"] {
+        assert!(copy_maps(&[codes[0].clone(), conflict.into()], 8, &[3, 4, 5]).is_none());
+    }
     assert_eq!(uid_ranges(&[3, 4, 5, 9, 14, 15]), "3:5,9,14:15");
-    assert_eq!(copy_map("8 3:4,9 6:7,11", 8, &[3, 4, 5, 9]).unwrap()[&9], 11);
+    assert_eq!(
+        copy_map("8 3:4,9 6:7,11", 8, &[3, 4, 5, 9]).unwrap()[&9],
+        11
+    );
     for code in [
         "8 3:5 7",
         "8 3 1:*",

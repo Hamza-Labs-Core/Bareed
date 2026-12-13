@@ -333,12 +333,14 @@ pub(crate) fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Re
             if action["job"].is_string() {
                 let start = i;
                 let mut ids = HashSet::new();
-                let mut items = vec![];
-                let mut sent = vec![];
+                let mut candidates = vec![];
                 while i < batch.len() && i - start < if is_outlook { 20 } else { 64 } {
                     let (k, p) = &batch[i];
                     let gid = required(p, "/message")?;
-                    if p["action"]["job"] != action["job"] || !ids.insert(gid.clone()) {
+                    if p["action"]["job"] != action["job"]
+                        || p["action"]["chunk"] != action["chunk"]
+                        || !ids.insert(gid.clone())
+                    {
                         break;
                     }
                     i += 1;
@@ -347,9 +349,14 @@ pub(crate) fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Re
                         failed.insert(gid);
                         continue;
                     }
-                    if let Some(item) = s.begin_delivery(account, p, now)? {
-                        items.push(item);
-                        sent.push((k, p, gid))
+                    candidates.push((k, p, gid));
+                }
+                let pending: Vec<_> = candidates.iter().map(|(_, p, _)| *p).collect();
+                let (revision, items) = s.begin_envelope(account, &pending, now)?;
+                let mut sent = vec![];
+                for (k, p, gid) in candidates {
+                    if items.iter().any(|v| v["sequence"] == p["sequence"]) {
+                        sent.push((k, p, gid));
                     } else {
                         failed.insert(gid);
                     }
@@ -365,10 +372,20 @@ pub(crate) fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Re
                         transport = Some(t);
                     }
                     let t = transport.as_mut().ok_or("Provider unavailable")?;
-                    t.write(&json!({"bulk":items}))?;
+                    if !s.dispatch_folder(account, revision, &items, || {
+                        t.write(&json!({"bulk":items}))
+                    })? {
+                        return Ok(Value::Null);
+                    }
                     checked(t.read()?)
                 })();
                 let reply = match reply {
+                    Ok(Value::Null) => {
+                        for (_, _, gid) in sent {
+                            failed.insert(gid);
+                        }
+                        continue;
+                    }
                     Ok(v) => v,
                     Err(e) => {
                         for (_, p, _) in &sent {
@@ -399,6 +416,9 @@ pub(crate) fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Re
                         || success || r["refused"] == true && r["folder"].is_string() && r["isRead"].is_boolean()
                     {
                         s.settle_folder(account, k, p, r)?;
+                        if r["discardMissing"] == true {
+                            failed.insert(gid);
+                        }
                     } else {
                         s.delay_folder(account, p, now, r)?;
                         failed.insert(gid);
@@ -865,6 +885,9 @@ pub(crate) fn reconcile_schedule(s: &Store, account: &str, mut d: Value) -> Resu
     Ok(note)
 }
 fn sync(s: &Store, account: &str) -> Result<Value> {
+    sync_mail(s, account, false)
+}
+fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
     let _guard = AccountSync::claim(s, account)?;
     let config = s.config(account)?;
     if config["provider"] == "sample" {
@@ -891,7 +914,17 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
     let rules = s.rules(account)?;
     let mut seen = HashSet::new();
     let mut fresh = vec![];
-    let cursors = s.cursors(account)?;
+    let mut cursors = s.cursors(account)?;
+    if refresh_rights && config["provider"] == "imap" {
+        for cursor in cursors
+            .as_object_mut()
+            .into_iter()
+            .flat_map(|m| m.values_mut())
+            .filter(|v| v.is_object())
+        {
+            cursor["checkedAt"] = json!(0);
+        }
+    }
     let mut begun = HashSet::new();
     let mut labels = Value::Null;
     let mut bridge_label_folders = label_folder_ids(&config["folders"]);
@@ -1460,15 +1493,21 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         "folder-check" | "folder-mark-read" => {
             let sample = s.config(account)?["provider"] == "sample";
             return s.start_folder(account, b, op == "folder-mark-read", || {
-                !sample && (b["offline"] == true || sync(s, account).is_err())
+                !sample && (b["offline"] == true || sync_mail(s, account, true).is_err())
             });
         }
         "folder-confirm" | "folder-control" | "folder-step" => {
             let event = s.folder_command(account, b, &op)?;
-            if event["phase"] == "queued" || matches!(val(b, "/action").as_str(), "retry" | "resume" | "keep-server") {
+            if op != "folder-step"
+                && (event["phase"] == "queued"
+                    || matches!(
+                        val(b, "/action").as_str(),
+                        "retry" | "resume" | "keep-server"
+                    ))
+            {
                 let _ = flush_moves_at(s, account, now.timestamp());
             }
-            return Ok(event);
+            return s.latest_folder(&event);
         }
         "continue-rename" => {
             let _edit = s.begin_category_change(account);
