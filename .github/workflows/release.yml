@@ -16,6 +16,9 @@ concurrency:
 jobs:
   build:
     uses: ./.github/workflows/desktop.yml
+    secrets:
+      BAREED_GOOGLE_CLIENT_ID: ${{ secrets.BAREED_GOOGLE_CLIENT_ID }}
+      BAREED_GOOGLE_CLIENT_SECRET: ${{ secrets.BAREED_GOOGLE_CLIENT_SECRET }}
 
   publish:
     needs: build

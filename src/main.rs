@@ -215,6 +215,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             };
             let category_account = work.request["op"].as_str().is_some_and(|op| op.starts_with("categories-"))
                 .then(|| work.account.clone());
+            let (sync_account, syncs) = (work.account.clone(), work.request["op"] == "sync");
             if !sender.submit(work, &w.current().provider) {
                 if let Some(toggle) = &category_toggle {
                     w.revert_category_toggle(toggle, true, ui);
@@ -226,6 +227,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 }
                 if writes {
                     w.writes_pending += 1;
+                }
+                if syncs {
+                    w.sync_started(&sync_account, ui);
                 }
                 if let Some(account) = category_account {
                     w.category_ops.push(account);
@@ -417,6 +421,12 @@ fn workers(
                     due_finished(&account);
                 }
                 with_state(|w| {
+                    if op == "sync" {
+                        let busy = result.as_ref().is_err_and(|e| e.to_string().contains("already has a sync in progress"))
+                            || result.as_ref().is_ok_and(|v| v["error"].as_str().is_some_and(|e| e.contains("already has a sync in progress")));
+                        let ok = result.as_ref().is_ok_and(|v| !v["error"].is_string());
+                        w.sync_finished(&account, (!busy).then_some(ok), &ui);
+                    }
                     if op == "check-invitation" {
                         // Quiet either way; a failed check is tried again next time
                         // the message is opened.
@@ -1628,6 +1638,12 @@ fn start() -> Result<()> {
                             queue.extend(autoreply::checks(&accounts, clock, &mut last_auto_reply.borrow_mut()));
                         }
                         while let Some((account, request)) = queue.front() {
+                            let syncs = request["op"] == "sync";
+                            if syncs && w.is_syncing(account) {
+                                // The last sync of this mailbox is still running.
+                                queue.pop_front();
+                                continue;
+                            }
                             if !send.submit(
                                 Work {
                                     account: account.clone(),
@@ -1640,6 +1656,9 @@ fn start() -> Result<()> {
                                 "outlook",
                             ) {
                                 break;
+                            }
+                            if syncs {
+                                w.sync_started(account, &ui);
                             }
                             queue.pop_front();
                         }

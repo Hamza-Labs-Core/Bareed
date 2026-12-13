@@ -2,6 +2,11 @@ name: Desktop
 on:
   workflow_dispatch:
   workflow_call:
+    secrets:
+      BAREED_GOOGLE_CLIENT_ID:
+        required: false
+      BAREED_GOOGLE_CLIENT_SECRET:
+        required: false
   pull_request:
   push:
     paths: ['src/**', 'Cargo.*', 'build.rs', 'packaging/**', 'assets/**', 'xtask/**', '.cargo/**', 'website/logo*', 'website/bareed.ico', '.github/workflows/desktop.yml']
@@ -27,6 +32,10 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      # Only tagged releases build Sign in with Google in. Branch and pull
+      # request builds leave it out, so they show the app password route.
+      BAREED_GOOGLE_CLIENT_ID: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.BAREED_GOOGLE_CLIENT_ID || '' }}
+      BAREED_GOOGLE_CLIENT_SECRET: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.BAREED_GOOGLE_CLIENT_SECRET || '' }}
     defaults:
       run:
         shell: bash
