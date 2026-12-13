@@ -1,4 +1,4 @@
-//! Microsoft sign-in for Bareed's public client: authorization code with
+//! Browser sign-in for Bareed's public client: authorization code with
 //! PKCE in the system browser, a loopback redirect, and token refresh.
 use super::{net, Env};
 use crate::{store::val, Result};
@@ -31,7 +31,7 @@ fn random(n: usize) -> Result<Vec<u8>> {
     getrandom::fill(&mut b).map_err(|e| e.to_string())?;
     Ok(b)
 }
-fn enc(s: &str) -> String {
+pub(super) fn enc(s: &str) -> String {
     utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
 }
 /// PKCE verifier and its S256 challenge.
@@ -41,7 +41,7 @@ pub fn pkce() -> Result<(String, String)> {
     Ok((verifier, challenge))
 }
 /// Decodes the claims of a JWT or the client_info blob without verifying a
-/// signature: the token came straight from Microsoft's token endpoint over TLS.
+/// signature: the token came straight from the provider's token endpoint over TLS.
 pub fn claims(part: &str) -> Value {
     let part = part.trim_end_matches('=');
     URL64
@@ -50,7 +50,7 @@ pub fn claims(part: &str) -> Value {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(Value::Null)
 }
-fn query(q: &str) -> Vec<(String, String)> {
+pub(super) fn query(q: &str) -> Vec<(String, String)> {
     q.split('&')
         .filter_map(|p| {
             let (k, v) = p.split_once('=').unwrap_or((p, ""));
@@ -59,7 +59,7 @@ fn query(q: &str) -> Vec<(String, String)> {
         })
         .collect()
 }
-/// What the browser tab shows when Microsoft sends it back to Bareed.
+/// What the browser tab shows when the provider sends it back to Bareed.
 #[derive(Clone, Copy)]
 enum Outcome {
     SignedIn,
@@ -68,7 +68,7 @@ enum Outcome {
 }
 /// A small self-contained page: no scripts, no outside requests, light and
 /// dark, in Bareed's colours.
-fn sign_in_page(outcome: Outcome, reason: &str) -> String {
+fn sign_in_page(provider: &str, outcome: Outcome, reason: &str) -> String {
     let escape = |t: &str| {
         t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
     };
@@ -85,7 +85,7 @@ fn sign_in_page(outcome: Outcome, reason: &str) -> String {
                 "Nothing was changed. Close this tab, go back to Bareed and try again.".to_owned()
             } else {
                 format!(
-                    "Microsoft said: <q>{}</q><br>Nothing was changed. Close this tab, go back to Bareed and try again.",
+                    "{provider} said: <q>{}</q><br>Nothing was changed. Close this tab, go back to Bareed and try again.",
                     escape(reason)
                 )
             },
@@ -120,11 +120,11 @@ background:color-mix(in srgb,var(--{tone}) 14%,transparent);border:2px solid var
 q{{font-style:italic}}small{{display:block;margin-top:22px;color:var(--body);font-size:13px}}\
 </style><main role=main><div class=brand aria-hidden=true>{logo}<span>Bareed</span></div>\
 <div class=mark aria-hidden=true><svg viewBox='0 0 24 24'>{mark}</svg></div>\
-<h1>{title}</h1><p>{text}</p><small>Bareed never sees your Microsoft password.</small></main></html>"
+<h1>{title}</h1><p>{text}</p><small>Bareed never sees your {provider} password.</small></main></html>"
     )
 }
-fn page(stream: &mut TcpStream, status: &str, outcome: Outcome, reason: &str) {
-    let body = sign_in_page(outcome, reason);
+fn page(provider: &str, stream: &mut TcpStream, status: &str, outcome: Outcome, reason: &str) {
+    let body = sign_in_page(provider, outcome, reason);
     let _ = write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
@@ -134,10 +134,10 @@ Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}
     );
 }
 /// Waits for the browser's redirect carrying `code` and the expected `state`.
-fn wait_for_code(listeners: &[TcpListener], state: &str, deadline: Instant) -> Result<String> {
+fn wait_for_code(provider: &str, listeners: &[TcpListener], state: &str, deadline: Instant) -> Result<String> {
     loop {
         if Instant::now() > deadline {
-            return Err("Microsoft sign-in did not complete in time. Try again.".into());
+            return Err(format!("{provider} sign-in did not complete in time. Try again.").into());
         }
         let mut got = None;
         for l in listeners {
@@ -171,47 +171,55 @@ fn wait_for_code(listeners: &[TcpListener], state: &str, deadline: Instant) -> R
         let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         if get("state").as_deref() != Some(state) {
             // Not our redirect (a favicon request, a stale tab): keep waiting.
-            page(&mut stream, "404 Not Found", Outcome::Unknown, "");
+            page(provider, &mut stream, "404 Not Found", Outcome::Unknown, "");
             continue;
         }
         if let Some(code) = get("code") {
-            page(&mut stream, "200 OK", Outcome::SignedIn, "");
+            page(provider, &mut stream, "200 OK", Outcome::SignedIn, "");
             return Ok(code);
         }
         let reason = get("error_description")
-            .or(get("error"))
-            .unwrap_or_else(|| "Sign-in was cancelled.".into());
-        page(&mut stream, "200 OK", Outcome::Stopped, reason.lines().next().unwrap_or(""));
-        return Err(format!("Microsoft sign-in did not complete: {}", reason.lines().next().unwrap_or("")).into());
+            .filter(|r| !r.trim().is_empty())
+            .or(get("error").filter(|r| !r.trim().is_empty()))
+            .unwrap_or_default();
+        let reason = reason.lines().next().unwrap_or("");
+        page(provider, &mut stream, "200 OK", Outcome::Stopped, reason);
+        let reason = if reason.is_empty() { "Sign-in was cancelled." } else { reason };
+        return Err(format!("{provider} sign-in did not complete: {reason}").into());
     }
 }
 fn token_request(env: &Env, form: &[(&str, &str)]) -> Result<Value> {
+    exchange(env, &format!("{}/token", env.authority), "Microsoft", EXPIRED, form)
+}
+pub(super) fn exchange(env: &Env, endpoint: &str, provider: &str, expired: &str, form: &[(&str, &str)]) -> Result<Value> {
     let agent = net::http(30, env.https_only);
     let mut response = agent
-        .post(&format!("{}/token", env.authority))
+        .post(endpoint)
         .send_form(form.iter().copied())?;
     let status = response.status().as_u16();
     let body: Value = serde_json::from_slice(
         &response.body_mut().with_config().limit(1 << 20).read_to_vec()?,
     )
     .unwrap_or(Value::Null);
-    if status != 200 || !body["access_token"].is_string() {
+    if status != 200 || body["access_token"].as_str().is_none_or(str::is_empty) {
         if body["error"] == "invalid_grant" || body["error"] == "interaction_required" {
-            return Err(EXPIRED.into());
+            return Err(expired.into());
         }
         let detail = val(&body, "/error_description");
         let detail = detail.lines().next().unwrap_or("");
-        return Err(format!("Microsoft sign-in failed (HTTP {status}). {detail}").trim().to_owned().into());
+        return Err(format!("{provider} sign-in failed (HTTP {status}). {detail}").trim().to_owned().into());
     }
     Ok(body)
 }
-fn credentials(token: &Value, previous_refresh: Option<&str>) -> Result<Value> {
+pub(super) fn credentials(token: &Value, previous_refresh: Option<&str>) -> Result<Value> {
+    let access = token["access_token"].as_str().filter(|t| !t.is_empty()).ok_or("The provider returned no access token.")?;
     let refresh = token["refresh_token"]
         .as_str()
-        .or(previous_refresh)
-        .ok_or("Microsoft did not allow Bareed to stay signed in.")?;
+        .filter(|t| !t.is_empty())
+        .or(previous_refresh.filter(|t| !t.is_empty()))
+        .ok_or("The provider did not allow Bareed to stay signed in.")?;
     let expires = token["expires_in"].as_i64().unwrap_or(3600);
-    Ok(json!({"refreshToken":refresh,"accessToken":token["access_token"],
+    Ok(json!({"refreshToken":refresh,"accessToken":access,
               "expiresAt":chrono::Utc::now().timestamp() + expires}))
 }
 fn client_id(config: &Value) -> Result<String> {
@@ -219,39 +227,43 @@ fn client_id(config: &Value) -> Result<String> {
     uuid::Uuid::parse_str(&id).map_err(|_| "Microsoft sign-in isn't available in this build of Bareed yet.")?;
     Ok(id)
 }
-/// Runs the browser sign-in and returns the account config with the
-/// address, a stable identity and the tokens filled in.
-pub fn sign_in(config: &Value, env: &Env) -> Result<Value> {
-    let client = client_id(config)?;
+pub(super) fn authorize(env: &Env, provider: &str, endpoint: &str, client: &str, scopes: &str,
+    options: &str, hint: &str) -> Result<(String, String, String)> {
     let (verifier, challenge) = pkce()?;
     let state = URL64.encode(random(16)?);
     let v4 = TcpListener::bind(("127.0.0.1", 0))?;
     let port = v4.local_addr()?.port();
     let mut listeners = vec![v4];
-    // Browsers may resolve "localhost" to ::1 first.
-    if let Ok(v6) = TcpListener::bind(("::1", port)) {
-        listeners.push(v6);
-    }
+    let host = if provider == "Microsoft" {
+        // Browsers may resolve localhost to ::1 first.
+        if let Ok(v6) = TcpListener::bind(("::1", port)) {
+            listeners.push(v6);
+        }
+        "localhost"
+    } else {
+        "127.0.0.1"
+    };
     for l in &listeners {
         l.set_nonblocking(true)?;
     }
-    let redirect = format!("http://localhost:{port}");
+    let redirect = format!("http://{host}:{port}");
     let mut url = format!(
-        "{}/authorize?client_id={}&response_type=code&redirect_uri={}&response_mode=query&scope={}\
-&state={}&code_challenge={}&code_challenge_method=S256&prompt=select_account",
-        env.authority,
-        enc(&client),
-        enc(&redirect),
-        enc(SIGN_IN_SCOPES),
-        enc(&state),
-        enc(&challenge)
+        "{endpoint}?client_id={}&response_type=code&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256&{options}",
+        enc(client), enc(&redirect), enc(scopes), enc(&state), enc(&challenge)
     );
-    let hint = val(config, "/loginHint");
     if !hint.trim().is_empty() {
         url.push_str(&format!("&login_hint={}", enc(hint.trim())));
     }
     (env.browser)(&url)?;
-    let code = wait_for_code(&listeners, &state, Instant::now() + SIGN_IN_WAIT)?;
+    let code = wait_for_code(provider, &listeners, &state, Instant::now() + SIGN_IN_WAIT)?;
+    Ok((code, redirect, verifier))
+}
+/// Runs the browser sign-in and returns the account config with the
+/// address, a stable identity and the tokens filled in.
+pub fn sign_in(config: &Value, env: &Env) -> Result<Value> {
+    let client = client_id(config)?;
+    let (code, redirect, verifier) = authorize(env, "Microsoft", &format!("{}/authorize", env.authority),
+        &client, SIGN_IN_SCOPES, "response_mode=query&prompt=select_account", &val(config, "/loginHint"))?;
     let token = token_request(
         env,
         &[
@@ -294,16 +306,13 @@ pub fn sign_in(config: &Value, env: &Env) -> Result<Value> {
     o.insert("oauth".into(), credentials(&token, None)?);
     Ok(out)
 }
-/// A usable access token, refreshing it when it expires within two minutes.
-/// Returns the new credentials to store when they changed.
-pub fn access(config: &Value, env: &Env) -> Result<(String, Option<Value>)> {
+pub(super) fn usable(oauth: &Value) -> bool {
+    oauth["accessToken"].as_str().is_some_and(|t| !t.is_empty())
+        && oauth["expiresAt"].as_i64().unwrap_or(0) > chrono::Utc::now().timestamp() + 120
+}
+
+pub fn access(config: &Value, env: &Env) -> Result<Value> {
     let oauth = &config["oauth"];
-    let now = chrono::Utc::now().timestamp();
-    if let (Some(token), Some(expires)) = (oauth["accessToken"].as_str(), oauth["expiresAt"].as_i64()) {
-        if expires > now + 120 {
-            return Ok((token.to_owned(), None));
-        }
-    }
     let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
     let client = client_id(config)?;
     let token = token_request(
@@ -315,8 +324,7 @@ pub fn access(config: &Value, env: &Env) -> Result<(String, Option<Value>)> {
             ("scope", SCOPES),
         ],
     )?;
-    let fresh = credentials(&token, Some(refresh))?;
-    Ok((val(&fresh, "/accessToken"), Some(fresh)))
+    credentials(&token, Some(refresh))
 }
 
 /// A fresh access token that may also manage mailbox settings (automatic
@@ -324,7 +332,7 @@ pub fn access(config: &Value, env: &Env) -> Result<(String, Option<Value>)> {
 /// refreshed: a cached token may predate the permission. A mailbox signed in
 /// before Bareed asked for that permission is told to reconnect with
 /// `needs_consent`; its other work is unaffected.
-pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result<(String, Value)> {
+pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result<Value> {
     let refresh = config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
     let client = client_id(config)?;
     let token = token_request(
@@ -337,8 +345,7 @@ pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result
         ],
     )
     .map_err(|e| if e.to_string() == EXPIRED { needs_consent.into() } else { e })?;
-    let fresh = credentials(&token, Some(refresh))?;
-    Ok((val(&fresh, "/accessToken"), fresh))
+    credentials(&token, Some(refresh))
 }
 
 #[cfg(test)]
@@ -368,6 +375,13 @@ pub mod tests {
         assert_ne!(a, b);
     }
     #[test]
+    fn empty_tokens_are_absent() {
+        assert!(credentials(&json!({"access_token":"","refresh_token":"r"}), None).is_err());
+        let reply = json!({"access_token":"a","refresh_token":""});
+        assert!(credentials(&reply, None).is_err());
+        assert_eq!(credentials(&reply, Some("previous")).unwrap()["refreshToken"], "previous");
+    }
+    #[test]
     fn reads_claims_and_queries() {
         let part = URL64.encode(br#"{"oid":"o","tid":"t","preferred_username":"me@outlook.com"}"#);
         assert_eq!(claims(&part)["preferred_username"], "me@outlook.com");
@@ -385,14 +399,14 @@ mod page_tests {
 
     #[test]
     fn sign_in_pages_say_what_happened_and_escape_microsofts_reason() {
-        let ok = sign_in_page(Outcome::SignedIn, "");
+        let ok = sign_in_page("Microsoft", Outcome::SignedIn, "");
         assert!(ok.contains("You're signed in") && ok.contains("go back to Bareed"));
         assert!(!ok.contains("<script"), "no scripts on the page");
-        let bad = sign_in_page(Outcome::Stopped, "AADSTS65004: User declined <consent> & \"left\"");
+        let bad = sign_in_page("Microsoft", Outcome::Stopped, "AADSTS65004: User declined <consent> & \"left\"");
         assert!(bad.contains("Sign-in didn't finish"));
         assert!(bad.contains("&lt;consent&gt; &amp; &quot;left&quot;"));
         assert!(!bad.contains("<consent>"));
-        assert!(sign_in_page(Outcome::Stopped, "").contains("Nothing was changed"));
-        assert!(sign_in_page(Outcome::Unknown, "").contains("isn't part of the current sign-in"));
+        assert!(sign_in_page("Microsoft", Outcome::Stopped, "").contains("Nothing was changed"));
+        assert!(sign_in_page("Microsoft", Outcome::Unknown, "").contains("isn't part of the current sign-in"));
     }
 }
