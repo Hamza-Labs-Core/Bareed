@@ -858,7 +858,7 @@ impl Store {
         for family in [
             "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "cursor", "dirty", "label", "list",
             "members", "msgid", "organizer-version", "pending", "record", "refby", "reindex", "reminded", "remote", "search",
-            "sequence", "signature", "thread", "topic",
+            "sequence", "signature", "thread", "topic", "woke",
         ] {
             for row in self.rows(key(&[family, account])) {
                 tx.delete(row?.0)?;
@@ -1114,6 +1114,11 @@ impl Store {
             tx.put(k, bytes)?;
         }
         Ok(())
+    }
+    /// Whether any key of `family` remains for `account`.
+    #[cfg(test)]
+    pub fn has_keys(&self, family: &str, account: &str) -> bool {
+        self.rows(key(&[family, account])).next().is_some()
     }
     /// The conversation a stored message groups under, aliases followed.
     #[cfg(test)]

@@ -2912,9 +2912,13 @@ fn merged_conversations_list_and_act_through_their_aliases() {
     s.mail_action("a", "5", json!({"type":"move","value":"Archive"})).unwrap();
     assert_eq!(rows_of(&s, "a", "Archive"), vec![("Re: Plan".to_owned(), 2)]);
     assert_eq!(s.conversation_counts("a", "Archive", &after[0].conversation).unwrap(), (2, 2));
-    // Removing the account leaves no alias behind.
+    // Removing the account leaves no alias, nor a woken message's key, behind.
+    s.mail_action("a", "3", json!({"type":"snooze","value":"Snoozed","at":1800000000,"inbox":"Inbox"})).unwrap();
+    s.mail_action("a", "3", json!({"type":"wake","inbox":"Inbox","now":1800000000000000_i64})).unwrap();
+    assert!(s.has_keys("woke", "a"));
     s.remove_account("a").unwrap();
     assert!(s.thread("a", &root.conversation).unwrap().is_empty());
+    assert!(!s.has_keys("woke", "a"));
 }
 
 #[test]
