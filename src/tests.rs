@@ -3069,6 +3069,14 @@ fn graph_inline_only_forward_preview_cache_remove_quote_and_retry() {
     assert_eq!(files[0]["fileId"],"doc");
     assert_eq!(files[1]["fileId"],"legacy");
     assert_eq!(pictures::inline_id(&files[1]),Some("hero"));
+    assert!(files[1]["fetchedInline"].is_null(), "the form chose to keep it, not the fetch");
+    // A retry after the user removed the picture keeps it removed.
+    let removed = jobs::execute(&s, &a, json!({"op":"draft","body":{"id":saved_legacy["id"],
+        "revision":saved_legacy["revision"],"retrySaved":true,"editorText":"Hi","quoted":true,
+        "forwardSource":"legacy","attachmentPlan":[{"keep":"doc"}]}})).unwrap();
+    let removed = s.record(&a,"drafts",&val(&removed,"/id")).unwrap();
+    let names: Vec<_> = removed["attachments"].as_array().unwrap().iter().map(|f| val(f, "/fileId")).collect();
+    assert_eq!(names, ["doc"]);
     d["quoted"] = json!(false);
     let clean = jobs::execute(&s, &a, json!({"op":"draft","body":d})).unwrap();
     assert_eq!(

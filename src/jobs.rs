@@ -711,7 +711,6 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
                                 // or remove it stands.
                                 old["contentId"] = image["contentId"].take();
                                 old["isInline"] = json!(true);
-                                old["fetchedInline"] = json!(true);
                             } else {
                                 image["fileId"] = json!(crate::attachments::file_id(&image, files.len()));
                                 image["fetchedInline"] = json!(true);

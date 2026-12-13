@@ -86,12 +86,54 @@ fn simple_webp(bytes: &[u8]) -> Result<()> {
     }
 }
 
+// A GIF's screen can be 1x1 while its first frame, the one decoded, is far
+// larger: only frames that fit inside a screen within limits are accepted.
+fn gif_frame(bytes: &[u8]) -> Result<()> {
+    const BAD: &str = "Invalid GIF.";
+    let u16_at = |i: usize| -> Result<u32> {
+        Ok(u32::from(u16::from_le_bytes(bytes.get(i..i + 2).ok_or(BAD)?.try_into()?)))
+    };
+    let (w, h) = (u16_at(6)?, u16_at(8)?);
+    dimensions(w, h)?;
+    let packed = *bytes.get(10).ok_or(BAD)?;
+    let mut i = 13;
+    if packed & 0x80 != 0 {
+        i += 3 << ((packed & 7) + 1);
+    }
+    loop {
+        match *bytes.get(i).ok_or(BAD)? {
+            0x21 => {
+                // Extension: label, then sub-blocks until an empty one.
+                i += 2;
+                loop {
+                    let n = usize::from(*bytes.get(i).ok_or(BAD)?);
+                    i += 1 + n;
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+            0x2c => {
+                let (left, top, fw, fh) = (u16_at(i + 1)?, u16_at(i + 3)?, u16_at(i + 5)?, u16_at(i + 7)?);
+                if fw == 0 || fh == 0 || left + fw > w || top + fh > h {
+                    return Err("GIF frame lies outside its picture.".into());
+                }
+                return Ok(());
+            }
+            _ => return Err(BAD.into()),
+        }
+    }
+}
+
 fn read_image(bytes: &[u8], format: ImageFormat) -> Result<image::DynamicImage> {
     if bytes.len() > BYTES {
         return Err("Picture exceeds 8 MB.".into());
     }
     if format == ImageFormat::WebP {
         simple_webp(bytes)?;
+    }
+    if format == ImageFormat::Gif {
+        gif_frame(bytes)?;
     }
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
@@ -837,6 +879,21 @@ mod tests {
         )
         .unwrap();
         output.into_inner()
+    }
+    #[test]
+    fn a_gif_frame_must_fit_its_screen() {
+        // The classic 1x1 GIF: 2-colour table, a graphic control extension, one frame.
+        let mut gif = vec![
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0x21, 0xf9, 4, 1, 0,
+            0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3b,
+        ];
+        assert!(decode(&gif).is_ok());
+        // The same 1x1 screen hiding a 4000x3000 frame.
+        gif[32..36].copy_from_slice(&[0xa0, 0x0f, 0xb8, 0x0b]);
+        assert!(gif_frame(&gif).is_err());
+        assert!(decode(&gif).is_err());
+        // Truncated before any frame.
+        assert!(gif_frame(&gif[..20]).is_err());
     }
     #[test]
     fn data_images_must_be_real_base64() {
