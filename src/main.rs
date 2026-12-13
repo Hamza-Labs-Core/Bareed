@@ -11,6 +11,8 @@ mod reader;
 mod reminders;
 mod rich;
 mod rules;
+mod search;
+mod shortcuts;
 mod signature;
 mod store;
 #[cfg(test)]
@@ -42,7 +44,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda, CalSource, Attachment, BodyBlock} from "src/ui/desktop.slint"; }
+slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, Agenda, CalSource, Attachment, BodyBlock, KeyHelp} from "src/ui/desktop.slint"; }
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -1019,22 +1021,85 @@ fn start() -> Result<()> {
     ui.on_search_now({
         let weak = ui.as_weak();
         move |_| {
+            // The rows shown stop being actionable at once; the search
+            // itself waits for a pause in typing, and for a dialog open
+            // then to close (see `Workspace::search_due`).
+            with_state(|w| w.search_edited());
             let weak = weak.clone();
             search_timer.start(
                 TimerMode::SingleShot,
                 Duration::from_millis(160),
                 move || {
                     if let Some(ui) = weak.upgrade() {
-                        if ui.get_form().is_empty() {
-                            with_state(|w| {
-                                if let Err(e) = w.search(&ui) {
-                                    ui.set_status(e.to_string().into());
-                                }
-                            })
-                        }
+                        with_state(|w| {
+                            if let Err(e) = w.search_due(&ui) {
+                                ui.set_status(e.to_string().into());
+                            }
+                        })
                     }
                 },
             );
+        }
+    });
+    // Keyboard shortcuts like Outlook's (see shortcuts.rs) and the filter row.
+    ui.set_shortcut_help(slint::ModelRc::new(slint::VecModel::from(
+        shortcuts::help(cfg!(target_os = "macos"))
+            .into_iter()
+            .map(|(keys, action)| KeyHelp { keys: keys.into(), action: action.into() })
+            .collect::<Vec<_>>(),
+    )));
+    ui.on_shortcut({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |text, ctrl, shift, alt, typing| {
+            let Some(ui) = weak.upgrade() else { return "".into() };
+            let (mode, form, search) = (ui.get_mode(), ui.get_form(), ui.get_search());
+            let context = shortcuts::Context {
+                mode: &mode,
+                form: &form,
+                typing,
+                searching: !search.is_empty(),
+                help: ui.get_help_open(),
+                mac: cfg!(target_os = "macos"),
+            };
+            let Some(command) = shortcuts::command(shortcuts::Press { text: &text, ctrl, shift, alt }, &context) else {
+                return "".into();
+            };
+            match command {
+                "Help" => ui.set_help_open(true),
+                "Close help" => ui.set_help_open(false),
+                // The window moves the focus to the search box.
+                "Search" => {}
+                // A dialog busy with its last action ignores the keys, as its buttons do.
+                "Cancel" | "Send" if ui.get_busy() => {}
+                "Cancel" | "Send" => with_state(|w| {
+                    let result = w.submit(command, &ui);
+                    dispatch(&send, w, &ui, result);
+                }),
+                _ => with_state(|w| {
+                    let result = w.shortcut(command, &ui);
+                    dispatch(&send, w, &ui, result);
+                }),
+            }
+            command.into()
+        }
+    });
+    ui.on_search_filter({
+        let weak = ui.as_weak();
+        move |choice| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_form().is_empty() {
+                return;
+            }
+            match choice.as_str() {
+                "This folder" | "All folders" => ui.set_search_scope(choice),
+                c => ui.set_search(search::apply(&ui.get_search(), c, chrono::Local::now().date_naive()).into()),
+            }
+            with_state(|w| {
+                if let Err(e) = w.search(&ui) {
+                    ui.set_status(e.to_string().into());
+                }
+            });
         }
     });
     let version = Cell::new(u64::MAX);

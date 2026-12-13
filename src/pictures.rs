@@ -675,7 +675,11 @@ pub struct Worker {
     wake: mpsc::SyncSender<()>,
 }
 impl Worker {
-    pub fn new(store: Arc<Store>, ui: slint::Weak<Desktop>, epoch: Arc<AtomicU64>) -> Self {
+    pub fn new(
+        store: Arc<Store>,
+        ui: slint::Weak<Desktop>,
+        epoch: Arc<AtomicU64>,
+    ) -> (Self, std::thread::JoinHandle<()>) {
         Self::start(store, ui, epoch, remote, |_, _| {})
     }
     fn start(
@@ -684,12 +688,12 @@ impl Worker {
         epoch: Arc<AtomicU64>,
         download: fn(&str) -> Option<Vec<u8>>,
         completed: impl Fn(bool, bool) + Send + 'static,
-    ) -> Self {
+    ) -> (Self, std::thread::JoinHandle<()>) {
         let pending = Arc::new(Mutex::new(None::<Request>));
         let next = pending.clone();
         let (changes, permissions) = mpsc::channel::<(String, String, bool)>();
         let (wake, rx) = mpsc::sync_channel(1);
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             let mut cache = Cache::default();
             // Remember a message grant for this session only. Bind it to the
             // sender and mailbox as well as the local message identifier.
@@ -808,6 +812,7 @@ impl Worker {
                             if w.current().id != job.account
                                 || w.selected_id() != job.id
                                 || w.section != "Mail"
+                                || w.detail_pending()
                             {
                                 return;
                             }
@@ -831,11 +836,14 @@ impl Worker {
                 }
             }
         });
-        Self {
-            pending,
-            wake,
-            changes,
-        }
+        (
+            Self {
+                pending,
+                wake,
+                changes,
+            },
+            thread,
+        )
     }
     pub fn permission(&self, account: String, sender: String, allow: bool) -> Result<()> {
         self.changes
@@ -1033,7 +1041,7 @@ mod tests {
             .unwrap();
         let (tx, rx) = mpsc::channel();
         let first = std::sync::atomic::AtomicBool::new(true);
-        let worker = Worker::start(
+        let (worker, _thread) = Worker::start(
             store.clone(),
             Default::default(),
             Arc::new(AtomicU64::new(1)),
@@ -1082,7 +1090,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::open(tmp.path()).unwrap());
         let (tx, rx) = mpsc::channel();
-        let worker = Worker::start(
+        let (worker, _thread) = Worker::start(
             store,
             Default::default(),
             Arc::new(AtomicU64::new(0)),
@@ -1289,5 +1297,57 @@ mod tests {
             }
             assert!(decode(&bytes).is_err(), "{format:?}");
         }
+    }
+
+    #[test]
+    fn detail_and_list_lane_advances_suppress_stale_pictures() {
+        use crate::reader::{Generations, Lane};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let generations = Arc::new(Generations::default());
+        let (tx, rx) = mpsc::channel();
+        let (worker, thread) = Worker::start(
+            store,
+            Default::default(),
+            generations.detail_epoch(),
+            |_| None,
+            move |blocked, failed| {
+                let _ = tx.send((blocked, failed));
+            },
+        );
+        let req = |generation, id: &str| Request {
+            account: "a".into(),
+            id: id.into(),
+            sender: "a@test".into(),
+            once: false,
+            html: r#"<img src="https://example.test/beacon.png">"#.into(),
+            files: Value::Null,
+            generation,
+        };
+        // A newer Detail generation supersedes the earlier picture request.
+        let g1 = generations.next(Lane::Detail);
+        let g2 = generations.next(Lane::Detail);
+        worker.request(req(g1, "old"));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "stale detail picture must be suppressed"
+        );
+        // The current Detail generation completes normally.
+        worker.request(req(g2, "current"));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (true, false));
+        // A List lane advance (folder switch, search, paging) supersedes Detail
+        // and suppresses any picture from the prior Detail generation.
+        let _list = generations.next(Lane::List);
+        worker.request(req(g2, "after-list"));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "list advance must suppress prior detail's pictures"
+        );
+        // A fresh Detail generation after the List read works again.
+        let g3 = generations.next(Lane::Detail);
+        worker.request(req(g3, "fresh"));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (true, false));
+        drop(worker);
+        thread.join().unwrap();
     }
 }
