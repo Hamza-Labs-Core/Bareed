@@ -1311,11 +1311,18 @@ fn locate_checked(config: &Value, c: &mut Imap, remote: &str, message: &Value) -
 ///   matching this message, return a retryable error (uncertain), never found
 ///   or gone.
 /// - When the single matching copy is already in a timed move's destination
-///   folder (e.g. a lost snooze acknowledgement), return `{"remote": ...}` so
+///   folder AND the move was actually attempted before (`action["attempted"] == true`,
+///   e.g. a lost snooze or wake acknowledgement), return `{"remote": ...}` so
 ///   the move is acknowledged and the wake is kept.
 /// - When the message has no Message-ID at all, return `{"gone": true}` without
 ///   a `remote` so `source_gone` never binds a queued change to another message.
-fn locate_timed(config: &Value, c: &mut Imap, action: &Value) -> Result<Value> {
+fn locate_timed(
+    config: &Value,
+    c: &mut Imap,
+    action: &Value,
+    last: Option<&str>,
+    last_nonexistent: bool,
+) -> Result<Value> {
     let identity = &action["identity"];
     let raw_mid = {
         let from_id = val(identity, "/internetMessageId");
@@ -1358,6 +1365,15 @@ fn locate_timed(config: &Value, c: &mut Imap, action: &Value) -> Result<Value> {
     };
     if !is_listed("INBOX") {
         return Err("The server's folder list has no INBOX.".into());
+    }
+    if let Some(last) = last {
+        if !is_listed(last) && !last_nonexistent {
+            return Err("The folder Bareed last saw it in isn't on the server's folder list.".into());
+        }
+    }
+    let dest = val(action, "/value");
+    if val(action, "/type") == "move" && !dest.is_empty() && !is_listed(&dest) {
+        return Err(format!("{dest}, the move destination, isn't on the server's folder list.").into());
     }
     if let Some(missing) = known_folders(config).into_iter().find(|f| !is_listed(f)) {
         return Err(format!("{missing}, listed before, isn't on the server's folder list now.").into());
@@ -1460,7 +1476,8 @@ fn locate_timed(config: &Value, c: &mut Imap, action: &Value) -> Result<Value> {
         return Err("The server has more than one copy of it.".into());
     };
     let dest = val(action, "/value");
-    if val(action, "/type") == "move"
+    if action["attempted"] == true
+        && val(action, "/type") == "move"
         && !dest.is_empty()
         && (folder == dest || (folder.eq_ignore_ascii_case("INBOX") && dest.eq_ignore_ascii_case("INBOX")))
     {
@@ -1493,14 +1510,14 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
     // leaving an empty folder behind.
     let timed = action["source"].is_string();
     if timed && action["source"] != folder {
-        return locate_timed(config, c, action);
+        return locate_timed(config, c, action, Some(&folder), false);
     }
     let meta = match c.select(&folder, false) {
+        Err(e) if timed && has_code(e.as_ref(), "NONEXISTENT") => {
+            return locate_timed(config, c, action, Some(&folder), true);
+        }
         Err(e) if timed && no_of(e.as_ref()).is_some() => {
-            if c.list()?.iter().any(|(_, _, name)| name == &folder) {
-                return Err(e);
-            }
-            return locate_timed(config, c, action);
+            return Err(e);
         }
         Err(e) if !timed && has_code(e.as_ref(), "NONEXISTENT") => {
             return Err(Box::new(super::Gone(SOURCE_GONE.into())));
@@ -1509,7 +1526,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
     };
     if meta.validity != validity || !has_uid(c, uid)? {
         if timed {
-            return locate_timed(config, c, action);
+            return locate_timed(config, c, action, Some(&folder), false);
         }
         return Err(Box::new(super::Gone(SOURCE_GONE.into())));
     }

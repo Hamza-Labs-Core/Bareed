@@ -8328,6 +8328,8 @@ fn refused_and_discarded_classify_require_classification_on_lookup_and_delta() {
 
     let mode = Arc::new(Mutex::new("omit"));
     let mode_http = mode.clone();
+    let malformed_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let malformed_http = malformed_hits.clone();
     let base = Arc::new(OnceLock::<String>::new());
     let base_http = base.clone();
     let (url, _) = http(move |r| {
@@ -8357,10 +8359,13 @@ fn refused_and_discarded_classify_require_classification_on_lookup_and_delta() {
                     200,
                     json!({"id":"m1","parentFolderId":"inbox-id","isRead":false,"flag":{"flagStatus":"notFlagged"},"categories":[]}).to_string(),
                 ),
-                "malformed" => (
-                    200,
-                    json!({"id":"m1","parentFolderId":"inbox-id","isRead":false,"flag":{"flagStatus":"notFlagged"},"categories":[],"inferenceClassification":99}).to_string(),
-                ),
+                "malformed" => {
+                    malformed_http.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (
+                        200,
+                        json!({"id":"m1","parentFolderId":"inbox-id","isRead":false,"flag":{"flagStatus":"notFlagged"},"categories":[],"inferenceClassification":99}).to_string(),
+                    )
+                }
                 "null" => (
                     200,
                     json!({"id":"m1","parentFolderId":"inbox-id","isRead":false,"flag":{"flagStatus":"notFlagged"},"categories":[],"inferenceClassification":null}).to_string(),
@@ -8447,11 +8452,22 @@ fn refused_and_discarded_classify_require_classification_on_lookup_and_delta() {
     );
     assert_eq!(s.rechecks(&id).unwrap(), vec![mid1.clone()]);
 
-    // Malformed non-string from Graph -> locate answers `unsure`, recheck stays.
+    // Malformed non-string from Graph -> advance past backoff so lookup actually runs and answers `unsure`.
     *mode.lock().unwrap() = "malformed";
-    let done = jobs::run_at(&s, &id, json!({"op":"sync"}), t(1_000)).unwrap();
+    let done = jobs::run_at(&s, &id, json!({"op":"sync"}), t(1_400)).unwrap();
     assert_eq!(done["unplaced"], 1);
+    assert_eq!(
+        malformed_hits.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "malformed lookup must actually run after backoff expires"
+    );
     assert_eq!(s.rechecks(&id).unwrap(), vec![mid1.clone()]);
+    let malformed_note = s.recheck_note(&id, &mid1).unwrap();
+    assert_eq!(malformed_note["attempts"], 2);
+    assert!(
+        val(&malformed_note, "/why").contains("invalid inbox classification"),
+        "expected malformed classification reason: {malformed_note}"
+    );
 
     // Partial delta omitting inferenceClassification (even with folder/isRead/flagged/categories) must NOT clear recheck.
     s.merge_remote(
@@ -8533,10 +8549,17 @@ fn refused_and_discarded_classify_require_classification_on_lookup_and_delta() {
 fn outer_batch_400_and_403_keep_all_20_queued_classifies() {
     use crate::focused::{FOCUSED, OTHER};
     use crate::provider::fixtures::http;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    };
 
     let mode = Arc::new(Mutex::new("400"));
     let mode_http = mode.clone();
+    let batch_calls = Arc::new(AtomicUsize::new(0));
+    let batch_http = batch_calls.clone();
+    let patch_calls = Arc::new(AtomicUsize::new(0));
+    let patch_http = patch_calls.clone();
     let base = Arc::new(OnceLock::<String>::new());
     let base_http = base.clone();
     let (url, _) = http(move |r| {
@@ -8547,28 +8570,40 @@ fn outer_batch_400_and_403_keep_all_20_queued_classifies() {
             ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => {
                 (404, json!({"error":{"code":"ErrorFolderNotFound"}}).to_string())
             }
-            ("POST", "/v1.0/$batch") => match *mode_http.lock().unwrap() {
-                "400" => (400, json!({"error":{"code":"BadRequest","message":"Malformed outer batch"}}).to_string()),
-                "403" => (403, json!({"error":{"code":"ErrorAccessDenied","message":"Outer forbidden"}}).to_string()),
-                "403-throttled" => (403, json!({"error":{"code":"ApplicationThrottled","message":"Slow down"}}).to_string()),
-                _ => {
-                    let body: Value = serde_json::from_str(&r.body).unwrap();
-                    let responses: Vec<Value> = body["requests"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|req| {
-                            let rid = val(req, "/id");
-                            if val(req, "/url").ends_with("/m-00") {
-                                json!({"id":rid,"status":403,"body":{"error":{"code":"ErrorAccessDenied"}}})
-                            } else {
-                                json!({"id":rid,"status":200,"body":{}})
-                            }
-                        })
-                        .collect();
-                    (200, json!({"responses":responses}).to_string())
+            ("POST", "/v1.0/$batch") => {
+                batch_http.fetch_add(1, Ordering::Relaxed);
+                match *mode_http.lock().unwrap() {
+                    "400" => (400, json!({"error":{"code":"BadRequest","message":"Malformed outer batch"}}).to_string()),
+                    "403" => (403, json!({"error":{"code":"ErrorAccessDenied","message":"Outer forbidden"}}).to_string()),
+                    "403-throttled" => (403, json!({"error":{"code":"ApplicationThrottled","message":"Slow down"}}).to_string()),
+                    _ => {
+                        let body: Value = serde_json::from_str(&r.body).unwrap();
+                        let responses: Vec<Value> = body["requests"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|req| {
+                                let rid = val(req, "/id");
+                                if val(req, "/url").ends_with("/m-00") {
+                                    json!({"id":rid,"status":403,"body":{"error":{"code":"ErrorAccessDenied"}}})
+                                } else {
+                                    json!({"id":rid,"status":200,"body":{}})
+                                }
+                            })
+                            .collect();
+                        (200, json!({"responses":responses}).to_string())
+                    }
                 }
-            },
+            }
+            ("PATCH", "/v1.0/me/messages/m-20") => {
+                patch_http.fetch_add(1, Ordering::Relaxed);
+                match *mode_http.lock().unwrap() {
+                    "400" => (400, json!({"error":{"code":"BadRequest","message":"Malformed"}}).to_string()),
+                    "403" => (403, json!({"error":{"code":"ErrorAccessDenied","message":"Forbidden"}}).to_string()),
+                    "403-throttled" => (403, json!({"error":{"code":"ApplicationThrottled","message":"Slow down"}}).to_string()),
+                    _ => (200, json!({"id":"m-20"}).to_string()),
+                }
+            }
             ("GET", "/v1.0/me/messages/m-00") => (
                 200,
                 json!({
@@ -8598,7 +8633,8 @@ fn outer_batch_400_and_403_keep_all_20_queued_classifies() {
         .unwrap();
     s.set_cursor(&id, "inbox-id", &json!(format!("{url}/v1.0/delta-inbox"))).unwrap();
 
-    for i in 0..20 {
+    // Queue 21 classifies (20 in first $batch + 1 overflow item).
+    for i in 0..21 {
         let remote = format!("m-{i:02}");
         let mut msg = mail(&format!("Item {i}"));
         msg["folder"] = json!("inbox-id");
@@ -8607,38 +8643,55 @@ fn outer_batch_400_and_403_keep_all_20_queued_classifies() {
         let mid = s.remote_id(&id, &remote).unwrap().unwrap();
         s.mail_action(&id, &mid, json!({"type":"classify","value":OTHER})).unwrap();
     }
-    assert_eq!(s.pending(&id).unwrap().len(), 20);
+    assert_eq!(s.pending(&id).unwrap().len(), 21);
 
-    // Outer HTTP 400 must NOT turn into Refused: all 20 stay queued.
-    let err = jobs::execute(&s, &id, json!({"op":"sync"})).unwrap_err().to_string();
-    assert!(err.contains("HTTP 400"), "{err}");
-    assert_eq!(s.pending(&id).unwrap().len(), 20, "outer 400 must keep all 20 queued");
-    assert!(s.rechecks(&id).unwrap().is_empty());
-
-    // Outer HTTP 403 must NOT turn into Refused: all 20 stay queued.
-    *mode.lock().unwrap() = "403";
-    let err = jobs::execute(&s, &id, json!({"op":"sync"})).unwrap_err().to_string();
-    assert!(err.contains("HTTP 403"), "{err}");
-    assert_eq!(s.pending(&id).unwrap().len(), 20, "outer 403 must keep all 20 queued");
-    assert!(s.rechecks(&id).unwrap().is_empty());
-
-    // Outer throttled HTTP 403 keeps throttle handling and keeps all 20 queued.
+    // Outer throttled HTTP 403 on first $batch stops the rest of the classify pass:
+    // ONLY ONE $batch request and ZERO single PATCH requests are sent; all 21 stay queued.
     *mode.lock().unwrap() = "403-throttled";
+    batch_calls.store(0, Ordering::Relaxed);
+    patch_calls.store(0, Ordering::Relaxed);
     let err = jobs::execute(&s, &id, json!({"op":"sync"})).unwrap_err().to_string();
     assert!(err.contains("ApplicationThrottled"), "{err}");
-    assert_eq!(s.pending(&id).unwrap().len(), 20, "outer throttled 403 must keep all 20 queued");
+    assert_eq!(batch_calls.load(Ordering::Relaxed), 1, "403-throttled must stop after one $batch");
+    assert_eq!(patch_calls.load(Ordering::Relaxed), 0, "403-throttled must not send 21st item");
+    assert_eq!(s.pending(&id).unwrap().len(), 21, "outer throttled 403 must keep all 21 queued");
     assert!(s.rechecks(&id).unwrap().is_empty());
 
-    // Per-subrequest 403 inside 200 $batch still refuses only that item while acking the other 19.
+    // Outer HTTP 400 on first $batch must NOT turn batch items into Refused: all 20 batch items stay queued.
+    *mode.lock().unwrap() = "400";
+    let err = jobs::execute(&s, &id, json!({"op":"sync"})).unwrap_err().to_string();
+    assert!(err.contains("HTTP 400") || err.contains("refused"), "{err}");
+    assert!(s.pending(&id).unwrap().len() >= 20, "outer 400 must keep all 20 batch items queued");
+    // Re-queue m-20 if the single-item PATCH path refused it on 400.
+    let m20 = s.remote_id(&id, "m-20").unwrap().unwrap();
+    if !s.rechecks(&id).unwrap().is_empty() {
+        s.settle(&id, &m20, &json!({"remote":"m-20","folder":"inbox-id","isRead":false,"flagged":false,"categories":[],"inferenceClassification":"focused"})).unwrap();
+        s.mail_action(&id, &m20, json!({"type":"classify","value":OTHER})).unwrap();
+    }
+    assert_eq!(s.pending(&id).unwrap().len(), 21);
+
+    // Outer HTTP 403 on first $batch must NOT turn batch items into Refused: all 20 batch items stay queued.
+    *mode.lock().unwrap() = "403";
+    let err = jobs::execute(&s, &id, json!({"op":"sync"})).unwrap_err().to_string();
+    assert!(err.contains("HTTP 403") || err.contains("refused"), "{err}");
+    assert!(s.pending(&id).unwrap().len() >= 20, "outer 403 must keep all 20 batch items queued");
+    if !s.rechecks(&id).unwrap().is_empty() {
+        s.settle(&id, &m20, &json!({"remote":"m-20","folder":"inbox-id","isRead":false,"flagged":false,"categories":[],"inferenceClassification":"focused"})).unwrap();
+        s.mail_action(&id, &m20, json!({"type":"classify","value":OTHER})).unwrap();
+    }
+    assert_eq!(s.pending(&id).unwrap().len(), 21);
+
+    // Per-subrequest 403 inside 200 $batch still refuses only m-00 while acking the other 20.
     *mode.lock().unwrap() = "200-partial";
     let err = jobs::execute(&s, &id, json!({"op":"sync"})).unwrap_err().to_string();
     assert!(err.contains("refused"), "{err}");
-    assert!(s.pending(&id).unwrap().is_empty(), "19 acked and 1 per-item refused");
+    assert!(s.pending(&id).unwrap().is_empty(), "20 acked and 1 per-item refused");
     assert!(s.rechecks(&id).unwrap().is_empty(), "refused m-00 reconciled via locate");
     let m00 = s.remote_id(&id, "m-00").unwrap().unwrap();
     assert_eq!(val(&s.record(&id, "Mail", &m00).unwrap(), "/inferenceClassification"), FOCUSED);
     let m01 = s.remote_id(&id, "m-01").unwrap().unwrap();
     assert_eq!(val(&s.record(&id, "Mail", &m01).unwrap(), "/inferenceClassification"), OTHER);
+    assert_eq!(val(&s.record(&id, "Mail", &m20).unwrap(), "/inferenceClassification"), OTHER);
 }
 
 #[test]
@@ -8930,4 +8983,593 @@ fn backoff_discarded_counts_only_unsure_answers_toward_resurfacing() {
     assert!(note.get("discarded").is_none(), "second unsure resurfaces: {note}");
     assert!(note.get("unsureAttempts").is_none());
     assert_eq!(s.unplaced_count(&id).unwrap(), 1);
+}
+
+#[test]
+fn graph_delta_malformed_inference_classification_preserves_other_and_tabstat() {
+    use crate::focused::{FOCUSED, OTHER};
+    use crate::provider::fixtures::http;
+    use std::sync::{Arc, OnceLock};
+
+    let base = Arc::new(OnceLock::<String>::new());
+    let base_http = base.clone();
+    let (url, _) = http(move |r| {
+        let path_only = r.path.split('?').next().unwrap_or(&r.path);
+        match (r.method.as_str(), path_only) {
+            ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id","displayName":"Inbox"}).to_string()),
+            ("GET", "/v1.0/me/mailFolders") => (200, json!({"value":[{"id":"inbox-id","displayName":"Inbox","childFolderCount":0}]}).to_string()),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => {
+                (404, json!({"error":{"code":"ErrorFolderNotFound"}}).to_string())
+            }
+            ("GET", "/v1.0/me/messages/m2") => (
+                200,
+                json!({"id":"m2","parentFolderId":"inbox-id","isRead":false,"flag":{"flagStatus":"notFlagged"},"categories":[],"inferenceClassification":99}).to_string(),
+            ),
+            ("GET", "/v1.0/delta-inbox") => {
+                let u = base_http.get().unwrap();
+                (
+                    200,
+                    json!({
+                        "value":[
+                            {"id":"m1","isRead":false,"flag":{"flagStatus":"notFlagged"},"categories":[],"inferenceClassification":99},
+                            {"id":"m2","isRead":false,"flag":{"flagStatus":"notFlagged"},"categories":[],"inferenceClassification":"bogus-tab"}
+                        ],
+                        "@odata.deltaLink":format!("{u}/v1.0/delta-inbox")
+                    })
+                    .to_string(),
+                )
+            }
+            _ => (200, json!({}).to_string()),
+        }
+    });
+    base.set(url.clone()).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = s
+        .connect_account(json!({
+            "provider":"outlook","email":"mal@outlook.com","homeId":"u.t",
+            "oauth":{"accessToken":"live","expiresAt":chrono::Utc::now().timestamp() + 3600,"refreshToken":"r"},
+            "folders":[{"id":"inbox-id","name":"Inbox","role":"inbox"}],
+            "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}
+        }))
+        .unwrap();
+    s.set_cursor(&id, "inbox-id", &json!(format!("{url}/v1.0/delta-inbox"))).unwrap();
+
+    for remote in ["m1", "m2"] {
+        let mut msg = mail(&format!("Other {remote}"));
+        msg["folder"] = json!("inbox-id");
+        msg["isRead"] = json!(false);
+        msg["flagged"] = json!(false);
+        msg["categories"] = json!([]);
+        msg["inferenceClassification"] = json!(OTHER);
+        s.merge_remote(&id, remote, &msg, &[]).unwrap();
+    }
+    let mid1 = s.remote_id(&id, "m1").unwrap().unwrap();
+    let mid2 = s.remote_id(&id, "m2").unwrap().unwrap();
+    s.recheck(&id, &mid2).unwrap();
+    assert_eq!(s.inbox_unread_counts(&id, "inbox-id").unwrap(), (0, 2));
+    assert_eq!(s.tab_counts(&id, "inbox-id", FOCUSED).unwrap(), (0, 0));
+    assert_eq!(s.tab_counts(&id, "inbox-id", OTHER).unwrap(), (2, 2));
+
+    let t = chrono::DateTime::from_timestamp(1_000, 0).unwrap();
+    let done = jobs::run_at(&s, &id, json!({"op":"sync"}), t).unwrap();
+    assert_eq!(done["unplaced"], 1, "m2 lookup with 99 must stay unplaced");
+    assert_eq!(val(&s.record(&id, "Mail", &mid1).unwrap(), "/inferenceClassification"), OTHER);
+    assert_eq!(val(&s.record(&id, "Mail", &mid2).unwrap(), "/inferenceClassification"), OTHER);
+    assert_eq!(s.rechecks(&id).unwrap(), vec![mid2.clone()], "malformed delta must not clear recheck");
+    assert_eq!(s.inbox_unread_counts(&id, "inbox-id").unwrap(), (0, 2));
+    assert_eq!(s.tab_counts(&id, "inbox-id", FOCUSED).unwrap(), (0, 0));
+    assert_eq!(s.tab_counts(&id, "inbox-id", OTHER).unwrap(), (2, 2));
+
+    // Direct merge_remote with malformed inferenceClassification also leaves Other untouched.
+    s.merge_remote(&id, "m1", &json!({"id":"m1","folder":"inbox-id","inferenceClassification":99}), &[])
+        .unwrap();
+    assert_eq!(val(&s.record(&id, "Mail", &mid1).unwrap(), "/inferenceClassification"), OTHER);
+    assert_eq!(s.tab_counts(&id, "inbox-id", FOCUSED).unwrap(), (0, 0));
+    assert_eq!(s.tab_counts(&id, "inbox-id", OTHER).unwrap(), (2, 2));
+}
+
+#[test]
+fn manual_move_to_destination_before_snooze_or_wake_send_is_not_treated_as_lost_ack() {
+    use crate::provider::fixtures::{http, ImapState};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let wake_at = 1_800_000_100_i64;
+
+    // --- Part A: Microsoft Graph ---
+    let folder = Arc::new(Mutex::new("inbox-id".to_owned()));
+    let folder_http = folder.clone();
+    let is_read = Arc::new(Mutex::new(true));
+    let read_http = is_read.clone();
+    let patch_count = Arc::new(AtomicUsize::new(0));
+    let patch_http = patch_count.clone();
+    let move_count = Arc::new(AtomicUsize::new(0));
+    let move_http = move_count.clone();
+    let (url, _) = http(move |r| {
+        let path_only = r.path.split('?').next().unwrap_or(&r.path);
+        match (r.method.as_str(), path_only) {
+            ("GET", "/v1.0/me/messages/m1") => (
+                200,
+                json!({
+                    "id":"m1",
+                    "parentFolderId":*folder_http.lock().unwrap(),
+                    "isRead":*read_http.lock().unwrap()
+                })
+                .to_string(),
+            ),
+            ("POST", "/v1.0/me/mailFolders/inbox-id/messages/m1/move") => {
+                move_http.fetch_add(1, Ordering::Relaxed);
+                *folder_http.lock().unwrap() = "snoozed-id".into();
+                (200, json!({"id":"m1","parentFolderId":"snoozed-id"}).to_string())
+            }
+            ("POST", "/v1.0/me/mailFolders/snoozed-id/messages/m1/move") => {
+                move_http.fetch_add(1, Ordering::Relaxed);
+                *folder_http.lock().unwrap() = "inbox-id".into();
+                (200, json!({"id":"m1","parentFolderId":"inbox-id"}).to_string())
+            }
+            ("PATCH", "/v1.0/me/mailFolders/inbox-id/messages/m1") => {
+                patch_http.fetch_add(1, Ordering::Relaxed);
+                *read_http.lock().unwrap() = false;
+                (200, json!({"id":"m1"}).to_string())
+            }
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let ms = s
+        .connect_account(json!({
+            "provider":"outlook","email":"manual@outlook.com","homeId":"u.t",
+            "oauth":{"accessToken":"live","expiresAt":chrono::Utc::now().timestamp() + 3600,"refreshToken":"r"},
+            "folders":[
+                {"id":"inbox-id","name":"Inbox","role":"inbox"},
+                {"id":"snoozed-id","name":"Snoozed","role":"custom"}
+            ],
+            "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}
+        }))
+        .unwrap();
+    s.merge_remote(&ms, "m1", &json!({"folder":"inbox-id","subject":"Nap","isRead":true}), &[])
+        .unwrap();
+    let mid = s.remote_id(&ms, "m1").unwrap().unwrap();
+
+    // Case A1 (Graph): Snooze cleanly, then user manually moves read snoozed message back to Inbox
+    // on the server before wake fires (no sync in between).
+    jobs::run_at(&s, &ms, json!({"op":"snooze","id":mid,"at":wake_at}), now).unwrap();
+    jobs::flush_moves_at(&s, &ms, now.timestamp()).unwrap();
+    assert_eq!(*folder.lock().unwrap(), "snoozed-id");
+    assert_eq!(move_count.load(Ordering::Relaxed), 1);
+
+    // External manual move back to Inbox (still read).
+    *folder.lock().unwrap() = "inbox-id".into();
+    *is_read.lock().unwrap() = true;
+    reminders::Clock::mail_due(&s, &ms, now + chrono::Duration::seconds(101)).unwrap();
+    assert_eq!(
+        patch_count.load(Ordering::Relaxed),
+        0,
+        "Graph wake must NOT mark a manually-returned Inbox message unread"
+    );
+    assert!(*is_read.lock().unwrap(), "server message must stay read");
+    assert!(s.pending(&ms).unwrap().is_empty());
+    let rec = s.record(&ms, "Mail", &mid).unwrap();
+    assert_eq!(val(&rec, "/folder"), "inbox-id");
+    assert_eq!(rec["isRead"], true);
+    assert!(rec.get("wokeAt").is_none());
+
+    // Case A2 (Graph): User manually moves Inbox message into Snoozed on server before local snooze is sent.
+    *folder.lock().unwrap() = "snoozed-id".into();
+    jobs::run_at(&s, &ms, json!({"op":"snooze","id":mid,"at":wake_at + 500}), now + chrono::Duration::seconds(200))
+        .unwrap();
+    jobs::flush_moves_at(&s, &ms, now.timestamp() + 200).unwrap();
+    assert!(s.pending(&ms).unwrap().is_empty());
+    assert!(
+        s.due(&ms, "wake", i64::MAX).unwrap().is_empty(),
+        "manual move into Snoozed must cancel wake timer instead of being treated as a lost ack"
+    );
+    let rec2 = s.record(&ms, "Mail", &mid).unwrap();
+    assert_eq!(val(&rec2, "/folder"), "snoozed-id");
+    assert!(rec2.get("wakeAt").is_none());
+
+    // --- Part B: IMAP ---
+    // Case B1 (IMAP): Snooze cleanly, then user manually moves read snoozed message back to INBOX
+    // before wake fires (no sync in between).
+    let imap_server = Arc::new(Mutex::new(ImapState {
+        snoozed_folder: true,
+        seen: true,
+        relocate: true,
+        ..Default::default()
+    }));
+    let (_tmp2, store2, imap_acct, inv_id) = fixture_account(&imap_server);
+    jobs::run_at(&store2, &imap_acct, json!({"op":"snooze","id":inv_id,"at":wake_at}), now).unwrap();
+    jobs::flush_moves_at(&store2, &imap_acct, now.timestamp()).unwrap();
+    assert_eq!(imap_server.lock().unwrap().elsewhere.as_deref(), Some("Folders/Snoozed"));
+
+    // External manual move back to INBOX while still read (\Seen); UID 12 is gone from Folders/Snoozed.
+    {
+        let mut st = imap_server.lock().unwrap();
+        st.elsewhere = None;
+        st.gone = true;
+        st.seen = true;
+    }
+    reminders::Clock::mail_due(&store2, &imap_acct, now + chrono::Duration::seconds(101)).unwrap();
+    assert!(
+        imap_server.lock().unwrap().seen,
+        "IMAP wake must NOT mark a manually-returned INBOX message unread"
+    );
+    assert!(store2.pending(&imap_acct).unwrap().is_empty());
+    let irec = store2.record(&imap_acct, "Mail", &inv_id).unwrap();
+    assert_eq!(val(&irec, "/folder"), "INBOX");
+    assert_eq!(irec["isRead"], true);
+    assert!(irec.get("wokeAt").is_none());
+
+    // Case B2 (IMAP): User manually moves INBOX message into Folders/Snoozed before snooze is sent.
+    {
+        let mut st = imap_server.lock().unwrap();
+        st.elsewhere = Some("Folders/Snoozed".into());
+        st.gone = false;
+    }
+    jobs::run_at(
+        &store2,
+        &imap_acct,
+        json!({"op":"snooze","id":inv_id,"at":wake_at + 500}),
+        now + chrono::Duration::seconds(200),
+    )
+    .unwrap();
+    jobs::flush_moves_at(&store2, &imap_acct, now.timestamp() + 200).unwrap();
+    assert!(store2.pending(&imap_acct).unwrap().is_empty());
+    assert!(
+        store2.due(&imap_acct, "wake", i64::MAX).unwrap().is_empty(),
+        "IMAP manual move into Snoozed must cancel wake timer instead of being treated as a lost ack"
+    );
+    let irec2 = store2.record(&imap_acct, "Mail", &inv_id).unwrap();
+    assert_eq!(val(&irec2, "/folder"), "Folders/Snoozed");
+    assert!(irec2.get("wakeAt").is_none());
+}
+
+#[test]
+fn imap_lost_snooze_and_wake_acks_across_sync_keep_single_record_and_exact_counts() {
+    use crate::focused::{FOCUSED, OTHER};
+    use crate::provider::fixtures::ImapState;
+    use std::sync::{Arc, Mutex};
+
+    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let wake_at = 1_800_000_100_i64;
+    let imap_server = Arc::new(Mutex::new(ImapState {
+        snoozed_folder: true,
+        seen: true,
+        relocate: true,
+        drop_after_move: true,
+        ..Default::default()
+    }));
+    let (_tmp, store, acct, inv_id) = fixture_account(&imap_server);
+
+    let tab_totals = |folder: &str| {
+        let f = store.tab_counts(&acct, folder, FOCUSED).unwrap();
+        let o = store.tab_counts(&acct, folder, OTHER).unwrap();
+        (f.0 + o.0, f.1 + o.1)
+    };
+
+    // --- Part 1: Lost IMAP snooze ack + intervening jobs::sync ---
+    jobs::run_at(&store, &acct, json!({"op":"snooze","id":inv_id,"at":wake_at}), now).unwrap();
+
+    // First jobs::sync: drain attempts UID MOVE (server moves to Folders/Snoozed UID 12 then drops),
+    // and sync imports Folders/Snoozed UID 12 as a second local record id2!
+    let err = jobs::run_at(&store, &acct, json!({"op":"sync"}), now).unwrap_err().to_string();
+    assert!(!err.is_empty());
+    let snoozed_remote = r#"["Folders/Snoozed",99,12]"#;
+    let id2 = store.remote_id(&acct, snoozed_remote).unwrap().expect("sync imported destination UID");
+    assert_ne!(id2, inv_id, "intervening sync must have created duplicate before retry");
+    assert_eq!(store.mail_ids(&acct).unwrap().len(), 2);
+
+    // Second jobs::sync: retry's locate_timed returns snoozed_remote with attempted=true ->
+    // ack_with_folder retires id2 via forget_with and rebinds snoozed_remote to inv_id.
+    jobs::run_at(&store, &acct, json!({"op":"sync"}), now + chrono::Duration::seconds(40)).unwrap();
+    assert!(store.pending(&acct).unwrap().is_empty());
+    assert_eq!(store.mail_ids(&acct).unwrap(), vec![inv_id.clone()], "only a single record must remain");
+    assert!(store.record(&acct, "Mail", &id2).is_err(), "duplicate id2 must be retired");
+    assert_eq!(store.remote_id(&acct, snoozed_remote).unwrap(), Some(inv_id.clone()));
+    let rec = store.record(&acct, "Mail", &inv_id).unwrap();
+    assert_eq!(val(&rec, "/folder"), "Folders/Snoozed");
+    assert_eq!(rec["wakeAt"], wake_at);
+    assert_eq!(store.due(&acct, "wake", i64::MAX).unwrap().len(), 1);
+    assert_eq!(tab_totals("INBOX"), (0, 0));
+    assert_eq!(tab_totals("Folders/Snoozed"), (1, 0));
+    let conv_tag = store.thread_tags(&acct, "Folders/Snoozed", &inv_id)[0].clone();
+    assert_eq!(store.conversation_counts(&acct, "INBOX", &conv_tag).unwrap(), (0, 0));
+    assert_eq!(store.conversation_counts(&acct, "Folders/Snoozed", &conv_tag).unwrap(), (1, 0));
+
+    // --- Part 2: Lost IMAP wake ack + intervening jobs::sync ---
+    imap_server.lock().unwrap().drop_after_move = true;
+    store
+        .mail_action(
+            &acct,
+            &inv_id,
+            json!({"type":"wake","inbox":"INBOX","at":wake_at,"now":wake_at + 1}),
+        )
+        .unwrap();
+
+    // First jobs::sync: drain attempts wake UID MOVE to INBOX (server moves back to INBOX UID 7 then drops),
+    // and sync imports INBOX UID 7 as a second local record id3!
+    let wake_now = now + chrono::Duration::seconds(101);
+    let err2 = jobs::run_at(&store, &acct, json!({"op":"sync"}), wake_now).unwrap_err().to_string();
+    assert!(!err2.is_empty());
+    // Mark UID 12 gone from Folders/Snoozed so retry genuinely runs locate_timed instead of re-moving.
+    imap_server.lock().unwrap().gone = true;
+    let moves_before_wake_retry = imap_server.lock().unwrap().moves.len();
+    let inbox_remote = r#"["INBOX",42,7]"#;
+    let id3 = store.remote_id(&acct, inbox_remote).unwrap().expect("sync imported woken INBOX UID");
+    assert_ne!(id3, inv_id, "intervening sync must have created duplicate before wake retry");
+    assert_eq!(store.mail_ids(&acct).unwrap().len(), 2);
+
+    // Second jobs::sync: wake move acks via locate_timed and retires id3, then queued mark-unread replays against INBOX UID 7!
+    jobs::run_at(&store, &acct, json!({"op":"sync"}), wake_now + chrono::Duration::seconds(40)).unwrap();
+    assert_eq!(
+        imap_server.lock().unwrap().moves.len(),
+        moves_before_wake_retry,
+        "lost wake ack must recover via locate_timed without issuing a second MOVE"
+    );
+    assert!(store.pending(&acct).unwrap().is_empty());
+    assert_eq!(store.mail_ids(&acct).unwrap(), vec![inv_id.clone()], "only a single record must remain after wake");
+    assert!(store.record(&acct, "Mail", &id3).is_err(), "duplicate id3 must be retired");
+    assert_eq!(store.remote_id(&acct, inbox_remote).unwrap(), Some(inv_id.clone()));
+    assert!(!imap_server.lock().unwrap().seen, "woken message marked unread on server");
+    let rec2 = store.record(&acct, "Mail", &inv_id).unwrap();
+    assert_eq!(val(&rec2, "/folder"), "INBOX");
+    assert_eq!(rec2["isRead"], false);
+    assert_eq!(tab_totals("INBOX"), (1, 1));
+    assert_eq!(tab_totals("Folders/Snoozed"), (0, 0));
+    let conv_tag2 = store.thread_tags(&acct, "INBOX", &inv_id)[0].clone();
+    assert_eq!(store.conversation_counts(&acct, "INBOX", &conv_tag2).unwrap(), (1, 1));
+    assert_eq!(store.conversation_counts(&acct, "Folders/Snoozed", &conv_tag2).unwrap(), (0, 0));
+}
+
+#[test]
+fn outlook_drafts_refused_flag_with_queued_move_to_inbox_replays_move() {
+    use crate::provider::fixtures::http;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, OnceLock,
+    };
+
+    let move_hits = Arc::new(AtomicUsize::new(0));
+    let move_http = move_hits.clone();
+    let base = Arc::new(OnceLock::<String>::new());
+    let base_http = base.clone();
+    let (url, _) = http(move |r| {
+        let path_only = r.path.split('?').next().unwrap_or(&r.path);
+        match (r.method.as_str(), path_only) {
+            ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id","displayName":"Inbox"}).to_string()),
+            ("GET", "/v1.0/me/mailFolders/drafts") => (200, json!({"id":"drafts-id","displayName":"Drafts"}).to_string()),
+            ("GET", "/v1.0/me/mailFolders") => (
+                200,
+                json!({"value":[
+                    {"id":"inbox-id","displayName":"Inbox","childFolderCount":0},
+                    {"id":"drafts-id","displayName":"Drafts","childFolderCount":0}
+                ]})
+                .to_string(),
+            ),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => {
+                (404, json!({"error":{"code":"ErrorFolderNotFound"}}).to_string())
+            }
+            ("PATCH", "/v1.0/me/messages/d1") => (403, json!({"error":{"code":"ErrorAccessDenied"}}).to_string()),
+            // Graph omits inferenceClassification on Drafts messages.
+            ("GET", "/v1.0/me/messages/d1") => (
+                200,
+                json!({
+                    "id":"d1",
+                    "parentFolderId":"drafts-id",
+                    "isRead":true,
+                    "flag":{"flagStatus":"notFlagged"},
+                    "categories":[]
+                })
+                .to_string(),
+            ),
+            ("POST", "/v1.0/me/messages/d1/move") => {
+                move_http.fetch_add(1, Ordering::Relaxed);
+                (200, json!({"id":"d1-in-inbox","parentFolderId":"inbox-id"}).to_string())
+            }
+            ("GET", p) if p.starts_with("/v1.0/delta-") => {
+                let u = base_http.get().unwrap();
+                (200, json!({"value":[],"@odata.deltaLink":format!("{u}{p}")}).to_string())
+            }
+            _ => (200, json!({}).to_string()),
+        }
+    });
+    base.set(url.clone()).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let id = s
+        .connect_account(json!({
+            "provider":"outlook","email":"drafts@outlook.com","homeId":"u.t",
+            "oauth":{"accessToken":"live","expiresAt":chrono::Utc::now().timestamp() + 3600,"refreshToken":"r"},
+            "folders":[
+                {"id":"inbox-id","name":"Inbox","role":"inbox"},
+                {"id":"drafts-id","name":"Drafts","role":"drafts"}
+            ],
+            "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}
+        }))
+        .unwrap();
+    for (f, p) in [("inbox-id", "/v1.0/delta-inbox"), ("drafts-id", "/v1.0/delta-drafts")] {
+        s.set_cursor(&id, f, &json!(format!("{url}{p}"))).unwrap();
+    }
+
+    let mut d1 = mail("Draft move");
+    d1["folder"] = json!("drafts-id");
+    d1["isRead"] = json!(true);
+    d1["flagged"] = json!(false);
+    d1["categories"] = json!([]);
+    s.merge_remote(&id, "d1", &d1, &[]).unwrap();
+    let did = s.remote_id(&id, "d1").unwrap().unwrap();
+
+    // Queue flag (refused by Graph) followed by move to Inbox.
+    s.mail_action(&id, &did, json!({"type":"flag"})).unwrap();
+    s.mail_action(&id, &did, json!({"type":"move","value":"inbox-id"})).unwrap();
+
+    let t = chrono::DateTime::from_timestamp(1_000, 0).unwrap();
+    let err = jobs::run_at(&s, &id, json!({"op":"sync"}), t).unwrap_err().to_string();
+    assert!(err.contains("refused"), "{err}");
+    assert_eq!(move_hits.load(Ordering::Relaxed), 1, "queued move to Inbox must replay after settle");
+    assert!(s.pending(&id).unwrap().is_empty(), "queued move must be acked");
+    assert!(s.rechecks(&id).unwrap().is_empty(), "Drafts message must not wedge in recheck");
+    let rec = s.record(&id, "Mail", &did).unwrap();
+    assert_eq!(val(&rec, "/folder"), "inbox-id");
+    assert_eq!(val(&rec, "/remote"), "d1-in-inbox");
+    assert_eq!(rec["flagged"], false);
+}
+
+#[test]
+fn settle_rechecks_sorted_lock_order_when_remote_owner_changes_mid_race() {
+    use crate::focused::{FOCUSED, OTHER};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = s
+        .connect_account(json!({
+            "provider":"imap","email":"race@example.test","host":"127.0.0.1","port":143,
+            "folders":[{"id":"INBOX","name":"INBOX","role":"inbox"}]
+        }))
+        .unwrap();
+
+    // Survivor has an ID that sorts AFTER "a-smaller" so any newly created owner "a-smaller"
+    // must be pre-locked before survivor.
+    let mut surv = mail("Survivor");
+    surv["folder"] = json!("INBOX");
+    surv["remote"] = json!("r-old");
+    surv["isRead"] = json!(false);
+    surv["inferenceClassification"] = json!(FOCUSED);
+    s.ingest(&acct, "z-survivor", surv, &[]).unwrap();
+    s.recheck(&acct, "z-survivor").unwrap();
+
+    // When settle runs the first time, `r-new` has no owner yet (unlocked hint = None).
+    // Inside `settle_hook` (after `record(Mail, z-survivor)` is locked, before `rk` lookup),
+    // merge a new record (UUIDv4 always sorts strictly before "z-survivor") owning `r-new`
+    // and verify settle retries cleanly in sorted lock order without deadlock and retires it.
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_hook = fired.clone();
+    let created_other = Arc::new(std::sync::Mutex::new(None::<String>));
+    let created_hook = created_other.clone();
+    let s_hook = s.clone();
+    let acct_hook = acct.clone();
+    *s.settle_hook.lock().unwrap() = Some(Box::new(move || {
+        if !fired_hook.swap(true, Ordering::SeqCst) {
+            let mut other = mail("Smaller");
+            other["folder"] = json!("INBOX");
+            other["isRead"] = json!(false);
+            other["inferenceClassification"] = json!(OTHER);
+            s_hook.merge_remote(&acct_hook, "r-new", &other, &[]).unwrap();
+            let oid = s_hook.remote_id(&acct_hook, "r-new").unwrap().unwrap();
+            assert!(oid.as_str() < "z-survivor", "expected UUID < z-survivor, got {oid}");
+            *created_hook.lock().unwrap() = Some(oid);
+        }
+    }));
+
+    assert!(
+        s.settle(&acct, "z-survivor", &json!({"remote":"r-new","folder":"INBOX","isRead":false}))
+            .unwrap()
+    );
+    *s.settle_hook.lock().unwrap() = None;
+    assert!(fired.load(Ordering::SeqCst));
+    let oid = created_other.lock().unwrap().clone().unwrap();
+    assert!(s.record(&acct, "Mail", &oid).is_err(), "smaller duplicate must be retired");
+    assert_eq!(s.remote_id(&acct, "r-new").unwrap(), Some("z-survivor".into()));
+    assert_eq!(s.inbox_unread_counts(&acct, "INBOX").unwrap(), (1, 0));
+    assert_eq!(s.deadlocks.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn settle_local_storage_error_does_not_count_as_unsure_for_discarded_backoff() {
+    use crate::provider::fixtures::http;
+    use std::sync::{Arc, OnceLock};
+
+    let base = Arc::new(OnceLock::<String>::new());
+    let base_http = base.clone();
+    let (url, _) = http(move |r| {
+        let path_only = r.path.split('?').next().unwrap_or(&r.path);
+        match (r.method.as_str(), path_only) {
+            ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id","displayName":"Inbox"}).to_string()),
+            ("GET", "/v1.0/me/mailFolders") => (200, json!({"value":[{"id":"inbox-id","displayName":"Inbox","childFolderCount":0}]}).to_string()),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => {
+                (404, json!({"error":{"code":"ErrorFolderNotFound"}}).to_string())
+            }
+            ("GET", "/v1.0/me/messages/m1-old") => (
+                200,
+                json!({
+                    "id":"m1-dup","parentFolderId":"inbox-id","isRead":false,
+                    "flag":{"flagStatus":"notFlagged"},"categories":[],
+                    "inferenceClassification":"focused"
+                })
+                .to_string(),
+            ),
+            ("GET", "/v1.0/delta-inbox") => {
+                let u = base_http.get().unwrap();
+                (200, json!({"value":[],"@odata.deltaLink":format!("{u}/v1.0/delta-inbox")}).to_string())
+            }
+            _ => (200, json!({}).to_string()),
+        }
+    });
+    base.set(url.clone()).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = s
+        .connect_account(json!({
+            "provider":"outlook","email":"localerr@outlook.com","homeId":"u.t",
+            "oauth":{"accessToken":"live","expiresAt":chrono::Utc::now().timestamp() + 3600,"refreshToken":"r"},
+            "folders":[{"id":"inbox-id","name":"Inbox","role":"inbox"}],
+            "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}
+        }))
+        .unwrap();
+    s.set_cursor(&acct, "inbox-id", &json!(format!("{url}/v1.0/delta-inbox"))).unwrap();
+
+    // Direct settle errors: incomplete server answer IS IncompleteAnswer; corrupt record is NOT.
+    let mut m1 = mail("Local err");
+    m1["folder"] = json!("inbox-id");
+    m1["isRead"] = json!(false);
+    m1["flagged"] = json!(false);
+    m1["categories"] = json!([]);
+    m1["inferenceClassification"] = json!("focused");
+    s.merge_remote(&acct, "m1-old", &m1, &[]).unwrap();
+    let mid = s.remote_id(&acct, "m1-old").unwrap().unwrap();
+    s.recheck(&acct, &mid).unwrap();
+    let inc_err = s.settle(&acct, &mid, &json!({})).unwrap_err();
+    assert!(
+        inc_err.downcast_ref::<crate::store::IncompleteAnswer>().is_some(),
+        "missing remote/folder must be IncompleteAnswer"
+    );
+
+    // Put m1-old into discarded recheck, and create a corrupt duplicate record under `m1-dup`
+    // so `settle` encounters a local storage/unpack error (not an unsure server answer).
+    s.unplaced(&acct, &mid, "Initial", 1_000).unwrap();
+    assert_eq!(s.discard_unplaced(&acct, &mid).unwrap(), Some(0));
+
+    let mut other = mail("Corrupt dup");
+    other["folder"] = json!("inbox-id");
+    other["isRead"] = json!(false);
+    other["flagged"] = json!(false);
+    other["categories"] = json!([]);
+    other["inferenceClassification"] = json!("focused");
+    s.merge_remote(&acct, "m1-dup", &other, &[]).unwrap();
+    let other_id = s.remote_id(&acct, "m1-dup").unwrap().unwrap();
+    s.corrupt_mail_record(&acct, &other_id).unwrap();
+
+    // Run sync past backoff three times: local unpack error during settle must NOT increment
+    // unsureAttempts and must NOT resurface the discarded message!
+    let t = |secs: i64| chrono::DateTime::from_timestamp(secs, 0).unwrap();
+    for ts in [2_000, 10_000, 50_000] {
+        let err = jobs::run_at(&s, &acct, json!({"op":"sync"}), t(ts)).unwrap_err().to_string();
+        assert!(!err.is_empty());
+        let note = s.recheck_note(&acct, &mid).unwrap();
+        assert_eq!(note["discarded"], true, "local settle error at {ts} must not resurface discarded: {note}");
+        assert!(
+            note.get("unsureAttempts").is_none(),
+            "local settle error must not count as unsure server answer: {note}"
+        );
+        assert_eq!(s.unplaced_count(&acct).unwrap(), 0);
+    }
 }

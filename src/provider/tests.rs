@@ -2504,7 +2504,11 @@ fn imap_timed_move_refuses_unchecked_scan_folders_and_keeps_transport_errors() {
     for failure in ["examine", "search", "disconnect"] {
         let cert = cert();
         let state = Arc::new(Mutex::new(ImapState {
-            scan_failure: failure, snoozed_folder: true, ..Default::default()
+            scan_failure: failure,
+            snoozed_folder: true,
+            refuse_open: vec!["Vanished".into()],
+            refuse_open_reply: Some("NO [NONEXISTENT] Mailbox does not exist".into()),
+            ..Default::default()
         }));
         let port = imap(cert.server.clone(), state);
         let config = proton(&cert, port, 1);
@@ -2524,7 +2528,12 @@ fn imap_timed_move_refuses_unchecked_scan_folders_and_keeps_transport_errors() {
     }
     // When every folder is readable and searchable, locate_timed uniquely locates the matching copy.
     let cert = cert();
-    let state = Arc::new(Mutex::new(ImapState { snoozed_folder: true, ..Default::default() }));
+    let state = Arc::new(Mutex::new(ImapState {
+        snoozed_folder: true,
+        refuse_open: vec!["Vanished".into()],
+        refuse_open_reply: Some("NO [NONEXISTENT] Mailbox does not exist".into()),
+        ..Default::default()
+    }));
     let port = imap(cert.server.clone(), state);
     let config = proton(&cert, port, 1);
     let mut c = imap::open(&config).unwrap();
@@ -2608,6 +2617,8 @@ fn imap_locate_timed_treats_unchecked_no_folders_as_uncertain_not_gone() {
             scan_failure: failure,
             snoozed_folder: true,
             deleted: true,
+            refuse_open: vec!["Vanished".into()],
+            refuse_open_reply: Some("NO [NONEXISTENT] Mailbox does not exist".into()),
             ..Default::default()
         }));
         let port = imap(cert.server.clone(), state);
@@ -2839,7 +2850,9 @@ fn imap_locate_timed_checks_identity_uniqueness_and_destination_ack() {
         .expect_err("non-matching Message-ID hit must retry, never bind");
     assert_eq!(super::outcome(err.as_ref()), super::Outcome::Retry, "{err}");
 
-    // 3. Unique matching copy already in destination folder (lost snooze ack) -> ack without `gone`.
+    // 3. Unique matching copy already in destination folder:
+    //    - without `attempted: true`, treated as external manual move (`gone: true`)
+    //    - with `attempted: true`, treated as lost snooze ack (acked without `gone`)
     let moved_state = Arc::new(Mutex::new(ImapState {
         elsewhere: Some("Folders/Snoozed".into()),
         snoozed_folder: true,
@@ -2848,7 +2861,68 @@ fn imap_locate_timed_checks_identity_uniqueness_and_destination_ack() {
     let port = imap(cert.server.clone(), moved_state);
     let config = proton(&cert, port, 1);
     let mut c = imap::open(&config).unwrap();
-    let ack = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &snooze).unwrap();
-    assert!(ack.get("gone").is_none(), "already at destination must ack, not gone: {ack}");
+    let manual = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &snooze).unwrap();
+    assert_eq!(manual["gone"], true, "unattempted move at destination must be gone: {manual}");
+    assert_eq!(manual["folder"], "Folders/Snoozed");
+    assert_eq!(manual["remote"], imap::remote_key("Folders/Snoozed", 99, 12));
+
+    let mut attempted_snooze = snooze.clone();
+    attempted_snooze["attempted"] = json!(true);
+    let ack = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &attempted_snooze).unwrap();
+    assert!(ack.get("gone").is_none(), "attempted move already at destination must ack, not gone: {ack}");
     assert_eq!(ack["remote"], imap::remote_key("Folders/Snoozed", 99, 12));
+}
+
+#[test]
+fn imap_locate_timed_rejects_missing_last_or_dest_folder_in_list() {
+    let cert = cert();
+    let identity = invoice_record();
+
+    // 1. Last-confirmed folder (`Archive`) exists (SELECT ok, UID missing) but LIST omits it -> retry, never gone.
+    let omit_last = Arc::new(Mutex::new(ImapState {
+        deleted: true,
+        list_only: Some(vec![
+            r#"(\HasNoChildren) "/" "INBOX""#.into(),
+            r#"(\HasNoChildren) "/" "Folders/Snoozed""#.into(),
+        ]),
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), omit_last);
+    let config = proton(&cert, port, 1);
+    let mut c = imap::open(&config).unwrap();
+    let action = json!({
+        "type":"move",
+        "source":"Archive",
+        "value":"Folders/Snoozed",
+        "messageId":"<invoice-07@example.test>",
+        "identity":identity,
+        "attempted":true,
+    });
+    let err = imap::apply(&config, &mut c, &imap::remote_key("Archive", 99, 7), &action)
+        .expect_err("omitting last-confirmed folder from LIST must retry, never answer gone");
+    assert_eq!(super::outcome(err.as_ref()), super::Outcome::Retry, "{err}");
+
+    // 2. Destination folder (`Folders/Snoozed`) omitted from LIST -> retry, never gone.
+    let omit_dest = Arc::new(Mutex::new(ImapState {
+        deleted: true,
+        list_only: Some(vec![
+            r#"(\HasNoChildren) "/" "INBOX""#.into(),
+            r#"(\HasNoChildren \Archive) "/" "Archive""#.into(),
+        ]),
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), omit_dest);
+    let config = proton(&cert, port, 1);
+    let mut c = imap::open(&config).unwrap();
+    let action2 = json!({
+        "type":"move",
+        "source":"INBOX",
+        "value":"Folders/Snoozed",
+        "messageId":"<invoice-07@example.test>",
+        "identity":identity,
+        "attempted":true,
+    });
+    let err2 = imap::apply(&config, &mut c, &imap::remote_key("INBOX", 42, 7), &action2)
+        .expect_err("omitting move destination from LIST must retry, never answer gone");
+    assert_eq!(super::outcome(err2.as_ref()), super::Outcome::Retry, "{err2}");
 }

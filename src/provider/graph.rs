@@ -426,9 +426,12 @@ impl Graph {
             let dest = (action["type"] == "move")
                 .then(|| val(action, "/value"))
                 .filter(|d| !d.is_empty());
+            let attempted = action["attempted"] == true;
             let already_moved = |found: &Value| {
-                dest.as_deref()
-                    .is_some_and(|d| found["folder"].as_str() == Some(d))
+                attempted
+                    && dest
+                        .as_deref()
+                        .is_some_and(|d| found["folder"].as_str() == Some(d))
             };
             let current = lookup()?;
             if current["folder"] != source {
@@ -1483,15 +1486,22 @@ pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Resul
                     m["flagged"] = json!(flagged);
                 }
                 match m.get("inferenceClassification") {
+                    None => {}
                     Some(Value::Null) => {
                         m["inferenceClassification"] = json!(crate::focused::FOCUSED);
                     }
                     Some(Value::String(raw)) => {
                         if let Some(tab) = crate::focused::normalize(raw) {
                             m["inferenceClassification"] = json!(tab);
+                        } else if let Some(fields) = m.as_object_mut() {
+                            fields.remove("inferenceClassification");
                         }
                     }
-                    _ => {}
+                    Some(_) => {
+                        if let Some(fields) = m.as_object_mut() {
+                            fields.remove("inferenceClassification");
+                        }
+                    }
                 }
                 io.emit(&json!({"message":m,"incoming":folder["role"] == "inbox"}))?;
             }

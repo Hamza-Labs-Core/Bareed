@@ -333,7 +333,11 @@ fn apply_batch_ack(
                 }
             } else {
                 match required(item, "/remote") {
-                    Ok(remote) => s.ack_with_folder(account, &gid, &k, &remote, item["folder"].as_str())?,
+                    Ok(remote) => {
+                        if !s.ack_with_folder(account, &gid, &k, &remote, item["folder"].as_str())? {
+                            failed.insert(gid);
+                        }
+                    }
                     Err(e) => {
                         failed.insert(gid);
                         first_error.get_or_insert_with(|| e.to_string());
@@ -497,7 +501,9 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                                 first_error.get_or_insert_with(|| raw.to_owned());
                             }
                         } else {
-                            s.ack_with_folder(account, &gid, &k, &required(&ack, "/remote")?, ack["folder"].as_str())?;
+                            if !s.ack_with_folder(account, &gid, &k, &required(&ack, "/remote")?, ack["folder"].as_str())? {
+                                failed.insert(gid);
+                            }
                         }
                     } else {
                         let payload: Vec<Value> = group
@@ -571,13 +577,21 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                     }
                 };
                 open(s, config, &mut transport)?;
-                let t = transport.as_mut().unwrap();
                 let mut action = for_server(&job["action"], synthetic_junk.as_deref());
                 let timed = action["source"].is_string();
                 if timed {
                     action["messageId"] = m["internetMessageId"].clone();
                     action["identity"] = reconcile_identity(&m);
+                    if is_move {
+                        let Some(was_attempted) = s.mark_move_attempted(account, &id, &key)? else {
+                            continue;
+                        };
+                        if was_attempted {
+                            action["attempted"] = json!(true);
+                        }
+                    }
                 }
+                let t = transport.as_mut().unwrap();
                 // Send only the remote ID and action — never the full Mail record.
                 t.write(&json!({"remote":m["remote"],"action":action}))?;
                 let ack = t.read()?;
@@ -590,7 +604,9 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                     continue;
                 }
                 let Some(raw) = ack["error"].as_str() else {
-                    s.ack_with_folder(account, &id, &key, &required(&ack, "/remote")?, ack["folder"].as_str())?;
+                    if !s.ack_with_folder(account, &id, &key, &required(&ack, "/remote")?, ack["folder"].as_str())? {
+                        failed.insert(id);
+                    }
                     continue;
                 };
                 if ack["throttled"] == true || ack["disconnected"] == true {
@@ -733,9 +749,10 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 }
                 Err(e) => {
                     let why = e.to_string();
+                    let unsure_server = e.downcast_ref::<crate::store::IncompleteAnswer>().is_some();
                     looked.insert(id.clone());
                     if discarded {
-                        let _ = s.backoff_discarded(account, &id, &why, now, true);
+                        let _ = s.backoff_discarded(account, &id, &why, now, unsure_server);
                     } else {
                         let _ = s.unplaced(account, &id, &why, now);
                     }
