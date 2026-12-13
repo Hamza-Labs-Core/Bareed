@@ -159,9 +159,14 @@ impl Reader {
                     let job = requests.lock().unwrap_or_else(|e| e.into_inner()).take();
                     let Some((generation, request)) = job else { continue };
                     let mut picture_job = None;
-                    let result = read(&store, request, generation, &mut picture_job, || {
-                        !current.current(lane, generation)
-                    })
+                    let result = read_selected(
+                        &store,
+                        request,
+                        generation,
+                        &mut picture_job,
+                        Some(&current.detail),
+                        || !current.current(lane, generation),
+                    )
                     .map_err(|e| e.to_string());
                     if !current.current(lane, generation) {
                         continue;
@@ -251,11 +256,22 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         ui.set_status(e.to_string().into());
     }
 }
+#[cfg(test)]
 pub(crate) fn read(
     store: &Store,
     q: Query,
     generation: u64,
     job: &mut Option<crate::pictures::Request>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Data> {
+    read_selected(store, q, generation, job, None, cancelled)
+}
+fn read_selected(
+    store: &Store,
+    q: Query,
+    generation: u64,
+    job: &mut Option<crate::pictures::Request>,
+    epoch: Option<&Arc<AtomicU64>>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Data> {
     match q {
@@ -295,8 +311,39 @@ pub(crate) fn read(
             thread,
         } => {
             let mut record = store.record(&account, &kind, &id)?;
+            if kind == "Mail" {
+                crate::jobs::proton_body(
+                    store,
+                    &account,
+                    &mut record,
+                    epoch.map(|e| (e, generation)),
+                )?;
+            }
             if kind == "Mail" && !thread.is_empty() {
-                record["thread"] = Value::Array(store.thread(&account, &thread)?);
+                let mut cards = store.thread(&account, &thread)?;
+                if record["protonBody"] == true {
+                    for card in &mut cards {
+                        if cancelled() {
+                            return Err("Selection changed.".into());
+                        }
+                        if card["text"] == "" {
+                            let mut member =
+                                store.record(&account, "Mail", &crate::store::val(card, "/id"))?;
+                            crate::jobs::proton_body(
+                                store,
+                                &account,
+                                &mut member,
+                                epoch.map(|e| (e, generation)),
+                            )?;
+                            card["text"] =
+                                serde_json::json!(crate::store::val(&member, "/body/content")
+                                    .chars()
+                                    .take(4000)
+                                    .collect::<String>());
+                        }
+                    }
+                }
+                record["thread"] = Value::Array(cards);
             }
             if kind == "Mail" || kind == "drafts" {
                 if let Some(fields) = record.as_object_mut() {
