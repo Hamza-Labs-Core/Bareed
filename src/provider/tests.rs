@@ -609,7 +609,21 @@ fn graph_large_attachments_upload_into_a_draft_before_sending() {
     let mut reply = draft.clone();
     reply["replyRemote"] = json!("orig");
     reply["replyMethod"] = json!("replyAll");
+    reply["html"]=json!("<img src=\"cid:small\"><img src=\"cid:large\">");
+    for (index,id) in ["small","large"].into_iter().enumerate(){
+        reply["attachments"][index]["isInline"]=json!(true);
+        reply["attachments"][index]["contentId"]=json!(id);
+    }
     g.send(&reply).unwrap();
+    {
+        let requests=log.lock().unwrap();
+        let small:Value=serde_json::from_str(&requests[1].body).unwrap();
+        let large:Value=serde_json::from_str(&requests[2].body).unwrap();
+        assert_eq!(small["isInline"],true);
+        assert_eq!(small["contentId"],"small");
+        assert_eq!(large["AttachmentItem"]["isInline"],true);
+        assert_eq!(large["AttachmentItem"]["contentId"],"large");
+    }
     assert_eq!(log.lock().unwrap()[0].path, "/v1.0/me/messages/orig/createReplyAll");
 
     let calls = || -> Vec<(String, String)> { log.lock().unwrap().iter().map(|r| (r.method.clone(), r.path.clone())).collect() };
@@ -1308,6 +1322,158 @@ fn keyword_errors_only_downgrade_on_definitive_refusal() {
 }
 
 #[test]
+fn graph_inference_classification_sync_patch_and_overrides() {
+    let base = Arc::new(Mutex::new(String::new()));
+    let b2 = base.clone();
+    let (url, log) = http(move |r| {
+        let base = b2.lock().unwrap().clone();
+        let (method, path, _query, body) = parts(r);
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/v1.0/me/mailFolders/inbox/messages/delta") => (
+                200,
+                json!({
+                    "value": [
+                        {"id":"m1","subject":"Important","inferenceClassification":"focused","isRead":false,"flag":{"flagStatus":"notFlagged"},"body":{"contentType":"text","content":"Hi"}},
+                        {"id":"m2","subject":"Newsletter","inferenceClassification":"Other","isRead":false,"flag":{"flagStatus":"notFlagged"},"body":{"contentType":"text","content":"Sale"}}
+                    ],
+                    "@odata.deltaLink": format!("{base}/v1.0/cursor/inbox")
+                })
+                .to_string(),
+            ),
+            ("PATCH", "/v1.0/me/messages/m%2F1") => (200, json!({"id":"m/1","inferenceClassification":body["inferenceClassification"]}).to_string()),
+            ("GET", "/v1.0/me/inferenceClassification/overrides") => {
+                if r.path.contains("page=2") {
+                    (
+                        200,
+                        json!({"value":[{"id":"ov-2","classifyAs":"other","senderEmailAddress":{"name":"Promo","address":"promo@shop.test"}}]}).to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({
+                            "value":[{"id":"ov-1","classifyAs":"focused","senderEmailAddress":{"name":"Alice","address":"alice@example.test"}}],
+                            "@odata.nextLink": format!("{base}/v1.0/me/inferenceClassification/overrides?page=2")
+                        })
+                        .to_string(),
+                    )
+                }
+            }
+            ("POST", "/v1.0/me/inferenceClassification/overrides") => {
+                let mut created = body;
+                created["id"] = json!("ov-new");
+                (201, created.to_string())
+            }
+            ("PATCH", "/v1.0/me/inferenceClassification/overrides/ov-1") => {
+                (200, json!({"id":"ov-1","classifyAs":body["classifyAs"],"senderEmailAddress":{"name":"Alice","address":"alice@example.test"}}).to_string())
+            }
+            _ => (404, r#"{"error":{"code":"ErrorItemNotFound"}}"#.into()),
+        }
+    });
+    *base.lock().unwrap() = url.clone();
+    let g = graph::Graph::new("live", &test_env(&url));
+
+    // 1. Delta sync requests inferenceClassification and normalizes casing.
+    let (mut io, out) = capture(&[]);
+    graph::sync(&mut io, &g, &[json!({"id":"inbox","role":"inbox"})], &json!({})).unwrap();
+    let sync_events = events(&out);
+    let delta_req = log.lock().unwrap().iter().find(|r| r.path.contains("/messages/delta")).cloned().unwrap();
+    assert!(delta_req.path.contains("inferenceClassification"), "{}", delta_req.path);
+    assert_eq!(sync_events[1]["message"]["inferenceClassification"], "focused");
+    assert_eq!(sync_events[2]["message"]["inferenceClassification"], "other");
+
+    // 2. Offline queue replays classify as PATCH /me/messages/{id}.
+    log.lock().unwrap().clear();
+    let (queue_events, res) = run_with(
+        json!({"op":"queue","config":outlook(&url, &url)}),
+        &[
+            json!({"remote":"m/1","action":{"type":"classify","value":"other"}}),
+            json!({"remote":"m/1","action":{"type":"classify","value":"focused"}}),
+            json!({"remote":"m/1","action":{"type":"classify","value":"bogus"}}),
+            Value::Null,
+        ],
+    );
+    res.unwrap();
+    assert_eq!(queue_events[1], json!({"remote":"m/1"}));
+    assert_eq!(queue_events[2], json!({"remote":"m/1"}));
+    assert!(val(&queue_events[3], "/error").contains("Unknown inbox tab"));
+    let patches: Vec<(String, String, Value)> = log.lock().unwrap().iter().map(|r| {
+        let (m, p, _, b) = parts(r);
+        (m, p, b)
+    }).collect();
+    assert_eq!(
+        patches,
+        [
+            ("PATCH".into(), "/v1.0/me/messages/m%2F1".into(), json!({"inferenceClassification":"other"})),
+            ("PATCH".into(), "/v1.0/me/messages/m%2F1".into(), json!({"inferenceClassification":"focused"})),
+        ]
+    );
+
+    // 3. Listing overrides follows @odata.nextLink pagination.
+    let listed = g.classification_overrides().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0]["id"], "ov-1");
+    assert_eq!(listed[1]["id"], "ov-2");
+
+    // 4. Setting an override for a new sender POSTs exact Graph payload.
+    log.lock().unwrap().clear();
+    let (ov_events, res) = run_with(
+        json!({"op":"classification-override","config":outlook(&url, &url),"address":"news@daily.test","name":"Daily News","classifyAs":"other"}),
+        &[],
+    );
+    res.unwrap();
+    assert_eq!(ov_events[0]["override"]["id"], "ov-new");
+    let post = log.lock().unwrap().iter().find(|r| r.method == "POST").cloned().unwrap();
+    assert_eq!(post.path, "/v1.0/me/inferenceClassification/overrides");
+    assert_eq!(
+        serde_json::from_str::<Value>(&post.body).unwrap(),
+        json!({"classifyAs":"other","senderEmailAddress":{"name":"Daily News","address":"news@daily.test"}})
+    );
+
+    // 5. Updating an existing sender (case-insensitive) PATCHes /overrides/{id}.
+    log.lock().unwrap().clear();
+    let (ov_events, res) = run_with(
+        json!({"op":"classification-override","config":outlook(&url, &url),"address":"ALICE@example.test","name":"Alice","classifyAs":"other"}),
+        &[],
+    );
+    res.unwrap();
+    assert_eq!(ov_events[0]["override"]["id"], "ov-1");
+    assert_eq!(ov_events[0]["override"]["classifyAs"], "other");
+    let patch = log.lock().unwrap().iter().find(|r| r.method == "PATCH").cloned().unwrap();
+    assert_eq!(patch.path, "/v1.0/me/inferenceClassification/overrides/ov-1");
+    assert_eq!(serde_json::from_str::<Value>(&patch.body).unwrap(), json!({"classifyAs":"other"}));
+}
+
+#[test]
+fn imap_mime_extracts_bulk_classification_headers() {
+    let when = chrono::DateTime::parse_from_rfc3339("2026-12-10T08:00:00+00:00").unwrap();
+    let newsletter = mime::read(
+        b"From: Weekly <news@site.test>\r\nTo: me@example.test\r\nSubject: Digest\r\n\
+List-Unsubscribe: <mailto:unsub@site.test>\r\nPrecedence: bulk\r\n\r\nTop stories",
+        when,
+    );
+    assert_eq!(newsletter["listUnsubscribe"], true);
+    assert_eq!(newsletter["precedence"], "bulk");
+    assert_eq!(crate::focused::classify_imap(&newsletter, None, false), crate::focused::OTHER);
+
+    let list_mail = mime::read(
+        b"From: Dev <dev@project.test>\r\nTo: me@example.test\r\nSubject: Patch\r\n\
+List-Id: <dev.project.test>\r\nAuto-Submitted: auto-generated\r\n\r\nAutomated notice",
+        when,
+    );
+    assert_eq!(list_mail["listId"], true);
+    assert_eq!(list_mail["autoSubmitted"], "auto-generated");
+    assert_eq!(crate::focused::classify_imap(&list_mail, None, false), crate::focused::OTHER);
+
+    let personal = mime::read(
+        b"From: Friend <friend@example.test>\r\nTo: me@example.test\r\nSubject: Coffee?\r\n\r\nTomorrow at 10?",
+        when,
+    );
+    assert!(personal.get("listUnsubscribe").is_none());
+    assert!(personal.get("precedence").is_none());
+    assert_eq!(crate::focused::classify_imap(&personal, None, false), crate::focused::FOCUSED);
+}
+
+#[test]
 fn graph_defers_delivery_and_never_resubmits_at_the_deadline() {
     use crate::{jobs, store::Store};
     let folder = Arc::new(Mutex::new("outbox"));
@@ -1989,4 +2155,112 @@ fn imap_send_now_appends_and_uncertain_normal_send_requires_edit() {
     assert!(outgoing.lock().unwrap().message.is_empty());
     saved["body"] = json!("Reviewed");
     assert_eq!(run(json!({"op":"send","body":saved,"edited":true})).unwrap()["ok"], true);
+}
+
+#[test]
+fn scheduled_graph_send_keeps_inline_cids() {
+    let (url, log) = http(|r| match r.method.as_str() {
+        "POST" if r.path.ends_with("/send") => (202, String::new()),
+        "POST" => (201, json!({"id":"d1"}).to_string()),
+        _ => (404, String::new()),
+    });
+    let draft = json!({"to":"a@example.test","subject":"Later","body":"pic","sendAt":1800000100,
+        "html":"<p>Hi &amp; bye</p><img src=\"cid:pic@bareed\">",
+        "attachments":[{"name":"pic.png","contentType":"image/png","contentBytes":"AQID","isInline":true,"contentId":"pic@bareed"},
+                       {"name":"doc.txt","contentType":"text/plain","contentBytes":"aGk="}]});
+    let (events, result) = run_with(json!({"op":"send","config":outlook(&url,&url),"body":draft,"checkpoint":true}),
+        &[json!({"continue":true})]);
+    result.unwrap();
+    assert_eq!(events[0], json!({"prepared":"d1"}));
+    assert_eq!(events[1], json!({"ok":true,"remote":"d1"}));
+    let log = log.lock().unwrap();
+    let paths: Vec<String> = log.iter().map(|r| r.path.split('?').next().unwrap().to_owned()).collect();
+    assert_eq!(paths, ["/v1.0/me/messages", "/v1.0/me/messages/d1/attachments", "/v1.0/me/messages/d1/attachments", "/v1.0/me/messages/d1/send"]);
+    let created: Value = serde_json::from_str(&log[0].body).unwrap();
+    assert_eq!(created["singleValueExtendedProperties"][0]["id"], "SystemTime 0x3FEF");
+    assert!(created["body"]["content"].as_str().unwrap().contains("cid:pic@bareed"));
+    let pic: Value = serde_json::from_str(&log[1].body).unwrap();
+    assert_eq!(pic["isInline"], true);
+    assert_eq!(pic["contentId"], "pic@bareed");
+    assert_eq!(pic["contentBytes"], "AQID");
+    let doc: Value = serde_json::from_str(&log[2].body).unwrap();
+    assert!(doc.get("contentId").is_none(), "{doc}");
+    assert!(doc.get("isInline").is_none(), "{doc}");
+}
+
+#[test]
+fn scheduled_imap_send_carries_inline_parts() {
+    use crate::{jobs, reminders::Clock, store::Store};
+    let cert = cert();
+    let state = Arc::new(Mutex::new(SmtpState::default()));
+    let smtp_port = smtp(cert.server.clone(), state.clone());
+    let imap_state = Arc::new(Mutex::new(ImapState::default()));
+    let imap_port = imap(cert.server.clone(), imap_state.clone());
+    let mut config = proton(&cert, imap_port, smtp_port);
+    config["id"] = json!("local");
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
+    config["folders"] = json!([{"id":"Sent Mail","role":"sent","name":"Sent Mail"}]);
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("local", &config).unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    jobs::run_at(&s, "local", json!({"op":"send","body":{"sendAt":1800000100,"to":"a@example.test","subject":"Deferred",
+        "editorText":"Hi[Picture]","formats":[{"start":2,"end":11,"style":"Picture","value":"p1"}],
+        "attachments":[{"fileId":"p1","name":"pic.png","contentType":"image/png","contentBytes":"AQID"}]}}), now).unwrap();
+    Clock::mail_due(&s, "local", now).unwrap();
+    assert!(state.lock().unwrap().message.is_empty(), "nothing before the time");
+    Clock::mail_due(&s, "local", now + chrono::Duration::seconds(150)).unwrap();
+    let text = String::from_utf8_lossy(&state.lock().unwrap().message).to_string();
+    assert!(text.contains("Subject: Deferred"), "{text}");
+    assert!(text.contains("Content-ID: <p1@bareed>"), "{text}");
+    assert!(text.contains("Content-Disposition: inline"), "{text}");
+    assert!(text.contains("cid:p1@bareed"), "{text}");
+    assert!(text.contains("multipart/related"), "{text}");
+    let appended = String::from_utf8_lossy(&imap_state.lock().unwrap().appended).to_string();
+    assert!(appended.contains("Content-ID: <p1@bareed>"), "{appended}");
+    assert!(s.due("local", "outbox", i64::MAX).unwrap().is_empty());
+}
+
+#[test]
+fn graph_inline_download_and_send_preserve_the_same_cid() {
+    let (url, log) = http(|r| match (r.method.as_str(), r.path.split('?').next().unwrap()) {
+        ("GET", "/v1.0/me/messages/m/attachments") => (200, json!({"value":[
+            {"@odata.type":"#microsoft.graph.fileAttachment","id":"photo","isInline":true,"size":(crate::pictures::BYTES.div_ceil(3)*4),"name":"photo.png"},
+            {"@odata.type":"#microsoft.graph.fileAttachment","id":"document","size":3,"name":"memo.pdf"}]}).to_string()),
+        ("GET", "/v1.0/me/messages/m/attachments/photo") => (200, json!({"contentId":"photo@bareed",
+            "isInline":true,"name":"photo.png","contentBytes":"AQID","contentType":"image/png"}).to_string()),
+        ("POST", "/v1.0/me/sendMail") => (202, String::new()),
+        _ => (404, String::new()),
+    });
+    let graph = graph::Graph::new("live", &test_env(&url));
+    let files = graph.inline_pictures("m").unwrap();
+    graph.send(&json!({"to":"a@example.test","body":"photo","html":"<img src=\"cid:photo@bareed\">",
+        "attachments":files["attachments"]})).unwrap();
+    let reqs = log.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    let sent: Value = serde_json::from_str(&reqs[2].body).unwrap();
+    assert_eq!(sent["message"]["body"]["contentType"],"HTML");
+    assert_eq!(sent["message"]["body"]["content"],"<img src=\"cid:photo@bareed\">");
+    assert_eq!(sent["message"]["attachments"][0]["isInline"],true);
+    assert_eq!(sent["message"]["attachments"][0]["contentId"],"photo@bareed");
+}
+
+#[test]
+fn graph_inline_rejects_decoded_bytes_over_picture_limit() {
+    let (url, _) = http(|r| match r.path.split('?').next().unwrap() {
+        "/v1.0/me/messages/m/attachments" => (200, json!({"value":[
+            {"@odata.type":"#microsoft.graph.fileAttachment","id":"photo","isInline":true,
+             "size":crate::pictures::BYTES,"name":"photo.png"}]}).to_string()),
+        "/v1.0/me/messages/m/attachments/photo" => (200, format!(
+            r#"{{"contentId":"x","contentBytes":"{}"}}"#,
+            "A".repeat(crate::pictures::BYTES.div_ceil(3)*4))),
+        _ => (404, String::new()),
+    });
+    // The same encoded length as an 8 MiB image, but missing one padding
+    // character and thus one byte over the decoded cap.
+    let graph = graph::Graph::new("live", &test_env(&url));
+    let files = graph.inline_pictures("m").unwrap();
+    assert_eq!(files["attachments"],json!([]));
+    assert!(files["skipped"][0].as_str().unwrap().contains("larger"));
 }

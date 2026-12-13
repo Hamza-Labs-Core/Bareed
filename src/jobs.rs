@@ -30,6 +30,11 @@ fn lifecycle(account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
         .or_default()
         .clone()
 }
+/// Returns the per-profile, per-account lifecycle RwLock shared with
+/// `remove-account` so background indexers cannot race account deletion.
+pub fn account_lock(root: &std::path::Path, account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
+    lifecycle(&format!("{}\0{account}", root.display()))
+}
 struct AccountSync(String);
 impl AccountSync {
     /// Claims are per profile: two stores in one process never block each other.
@@ -58,7 +63,7 @@ struct Transport<'a> {
     input: Box<dyn Write>,
     reader: Box<dyn BufRead>,
     #[cfg(not(test))]
-    child: Child,
+    child: std::sync::Arc<Mutex<Child>>,
     #[cfg(all(windows, not(test)))]
     _job: OwnedHandle,
 }
@@ -91,8 +96,9 @@ impl Drop for Transport<'_> {
         self.input = Box::new(std::io::sink());
         #[cfg(not(test))]
         {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -133,7 +139,7 @@ impl<'a> Transport<'a> {
             refresh: None,
             input: Box::new(input),
             reader: Box::new(reader),
-            child,
+            child: std::sync::Arc::new(Mutex::new(child)),
             #[cfg(windows)]
             _job: job,
         };
@@ -245,20 +251,76 @@ fn required(v: &Value, path: &str) -> Result<String> {
     }
     Ok(s)
 }
+fn is_throttle_error(error: &str) -> bool {
+    error.contains("HTTP 429") || error.contains("HTTP 503")
+}
+fn apply_batch_ack(
+    s: &Store,
+    account: &str,
+    group: Vec<(Vec<u8>, String, Value, Value)>,
+    ack: &Value,
+    failed: &mut HashSet<String>,
+    first_error: &mut Option<String>,
+    classify_throttled: &mut bool,
+) -> Result<()> {
+    if let Some(error) = ack["error"].as_str() {
+        if is_throttle_error(error) {
+            *classify_throttled = true;
+        }
+        for (_, gid, _, _) in group {
+            failed.insert(gid);
+        }
+        first_error.get_or_insert_with(|| error.to_owned());
+    } else if let Some(results) = ack["results"].as_array() {
+        for (idx, (k, gid, _, _)) in group.into_iter().enumerate() {
+            let Some(item) = results.get(idx) else {
+                failed.insert(gid);
+                first_error.get_or_insert_with(|| "Incomplete batch response from provider.".into());
+                continue;
+            };
+            if let Some(error) = item["error"].as_str() {
+                if is_throttle_error(error) {
+                    *classify_throttled = true;
+                }
+                failed.insert(gid);
+                first_error.get_or_insert_with(|| error.to_owned());
+            } else {
+                match required(item, "/remote") {
+                    Ok(remote) => s.ack(account, &gid, &k, &remote)?,
+                    Err(e) => {
+                        failed.insert(gid);
+                        first_error.get_or_insert_with(|| e.to_string());
+                    }
+                }
+            }
+        }
+    } else {
+        for (_, gid, _, _) in group {
+            failed.insert(gid);
+        }
+        first_error.get_or_insert_with(|| "Incomplete batch response from provider.".into());
+    }
+    Ok(())
+}
 pub(crate) fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
     let mut after: Option<Vec<u8>> = None;
     let mut failed = HashSet::new();
     let mut first_error = None;
     let mut transport = None;
+    let is_outlook = config["provider"] == "outlook";
+    let mut classify_throttled = false;
     loop {
         let batch = s.pending_after(account, after.as_deref())?;
         if batch.is_empty() {
             break;
         }
-        for (key, mut job) in batch {
-            let id = required(&job, "/message")?;
+        let mut i = 0;
+        while i < batch.len() {
+            let (ref key, ref job) = batch[i];
+            let id = required(job, "/message")?;
             after = Some(key.clone());
             if failed.contains(&id) {
+                i += 1;
                 continue;
             }
             let action = &job["action"];
@@ -274,8 +336,81 @@ pub(crate) fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
                     .map(|m| val(&m, "/remote"))
                     .unwrap_or_default();
                 s.ack(account, &id, &key, &remote)?;
+                i += 1;
                 continue;
             }
+            // Group consecutive Outlook `classify` actions (distinct messages,
+            // up to Graph's 20-item `$batch` limit) so bulk reclassifications
+            // travel in batched calls instead of thousands of single PATCHes.
+            if is_outlook && val(job, "/action/type") == "classify" {
+                if classify_throttled {
+                    failed.insert(id);
+                    i += 1;
+                    continue;
+                }
+                let mut group: Vec<(Vec<u8>, String, Value, Value)> = vec![];
+                let mut seen_ids = HashSet::new();
+                let mut j = i;
+                while j < batch.len() && group.len() < crate::provider::graph::BATCH_LIMIT {
+                    let (ref gk, ref gjob) = batch[j];
+                    let gid = required(gjob, "/message")?;
+                    if failed.contains(&gid) {
+                        after = Some(gk.clone());
+                        j += 1;
+                        continue;
+                    }
+                    if val(gjob, "/action/type") != "classify" || !seen_ids.insert(gid.clone()) {
+                        break;
+                    }
+                    let m = s.record(account, "Mail", &gid)?;
+                    group.push((gk.clone(), gid, gjob["action"].clone(), m));
+                    after = Some(gk.clone());
+                    j += 1;
+                }
+                i = j;
+                if group.is_empty() {
+                    continue;
+                }
+                if transport.is_none() {
+                    let mut t = Transport::open(s, config, json!({"op":"queue"}))?;
+                    checked(t.read()?)?;
+                    transport = Some(t);
+                }
+                let t = transport.as_mut().unwrap();
+                if group.len() == 1 {
+                    let (k, gid, action, m) = group.into_iter().next().unwrap();
+                    t.write(&json!({"remote":m["remote"],"action":action,"message":m}))?;
+                    let ack = t.read()?;
+                    if let Some(error) = ack["error"].as_str() {
+                        if is_throttle_error(error) {
+                            classify_throttled = true;
+                        }
+                        failed.insert(gid);
+                        first_error.get_or_insert_with(|| error.to_owned());
+                    } else {
+                        s.ack(account, &gid, &k, &required(&ack, "/remote")?)?;
+                    }
+                } else {
+                    let payload: Vec<Value> = group
+                        .iter()
+                        .map(|(_, _, action, m)| json!({"remote": m["remote"], "action": action}))
+                        .collect();
+                    t.write(&json!({"batch": payload}))?;
+                    let ack = t.read()?;
+                    apply_batch_ack(
+                        s,
+                        account,
+                        group,
+                        &ack,
+                        &mut failed,
+                        &mut first_error,
+                        &mut classify_throttled,
+                    )?;
+                }
+                continue;
+            }
+            i += 1;
+            let mut job = job.clone();
             let resolve = || -> Result<String> {
                 if let Some(folder) = crate::timed::folder(&s.config(account)?, "name", "Snoozed") {
                     return Ok(folder);
@@ -318,7 +453,7 @@ pub(crate) fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
                 ack = t.read()?;
             }
             if ack["gone"] == true {
-                s.source_gone(account, &id, &key, &ack)?;
+                s.source_gone(account, &id, key, &ack)?;
                 failed.insert(id);
             } else if let Some(error) = ack["error"].as_str() {
                 if provider == "outlook" && matches!(action_type.as_str(), "categorize" | "uncategorize")
@@ -330,7 +465,7 @@ pub(crate) fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
                 failed.insert(id);
                 first_error.get_or_insert_with(|| error.to_owned());
             } else {
-                s.ack(account, &id, &key, &required(&ack, "/remote")?)?;
+                s.ack(account, &id, key, &required(&ack, "/remote")?)?;
             }
         }
     }
@@ -650,6 +785,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
         return Ok(json!({}));
     }
     let queue_result = drain(s, account, &config);
+    let overrides_version = s.override_version(account);
     if queue_result.is_ok() {
         s.mail_retries.reset(account, "");
     }
@@ -671,6 +807,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
     let mut fresh = vec![];
     let mut labels = Value::Null;
     let mut bridge_label_folders = label_folder_ids(&config["folders"]);
+    let recover_images = config["provider"] != "outlook" && s.needs_picture_sync(account)?;
     let mut t = Transport::open(
         s,
         &config,
@@ -703,13 +840,20 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
                 seen.insert(remote.clone());
                 if let Some(id) = s.remote_id(account, &remote)? {
                     let mut patch = h.clone();
-                    if labels.is_object() {
+                    if labels.is_object() || recover_images {
                         let old = s.record(account, "Mail", &id)?;
-                        let Some(key) = old["bridgeKey"].as_str() else {
+                        if recover_images && !old["pictureHtml"].is_string() {
+                            // Legacy HTML and MIME parts lost both src and Content-ID.
                             need.push(remote);
                             continue;
-                        };
-                        patch["categories"] = labels.get(key).cloned().unwrap_or_else(|| json!([]));
+                        }
+                        if labels.is_object() {
+                            let Some(key) = old["bridgeKey"].as_str() else {
+                                need.push(remote);
+                                continue;
+                            };
+                            patch["categories"] = labels.get(key).cloned().unwrap_or_else(|| json!([]));
+                        }
                     }
                     s.merge_remote_labels(account, &remote, &patch, &[], &bridge_label_folders)?;
                 } else {
@@ -751,9 +895,12 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
             s.backfilled_folder(account, fid)?;
         } else if event["backfillFinished"] == true {
             s.backfill_finished(account)?;
+        } else if let Some(overrides) = event["classificationOverrides"].as_array() {
+            s.sync_sender_overrides(account, overrides, Some(overrides_version))?;
         }
     }
     queue_result?;
+    if recover_images { s.pictures_synced(account)?; }
     cal_queue_result?;
     if let Some(error) = rename_error {
         return Err(error);
@@ -948,6 +1095,194 @@ fn worth_notifying(stored: &Value, synced: &Value, now: chrono::DateTime<chrono:
 fn first_text(v: &Value, pointers: &[&str]) -> String {
     pointers.iter().map(|p| val(v, p)).find(|t| !t.trim().is_empty()).unwrap_or_default()
 }
+// Cache a bounded set of message-local CID collections. Never mark ordinary
+// attachments downloaded when Graph only returned related parts.
+#[derive(Default)]
+pub struct InlineCache(std::collections::VecDeque<((String, String, String), Value)>);
+type Selection<'a> = (&'a std::sync::Arc<std::sync::atomic::AtomicU64>, u64);
+fn outdated(selection: Option<Selection<'_>>) -> bool {
+    selection.is_some_and(|(epoch, generation)| {
+        epoch.load(std::sync::atomic::Ordering::Acquire) != generation
+    })
+}
+
+// The pipe reader can be blocked in read_line. Stop only this job's child
+// on navigation. Dropping the sender disarms the watcher on normal return.
+fn watch_selection(
+    (epoch, generation): Selection<'_>,
+    cancel: impl FnOnce() + Send + 'static,
+) -> Result<std::sync::mpsc::Sender<()>> {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel();
+    let epoch = epoch.clone();
+    std::thread::Builder::new().spawn(move || {
+        while let Err(mpsc::RecvTimeoutError::Timeout) =
+            rx.recv_timeout(std::time::Duration::from_millis(30))
+        {
+            if outdated(Some((&epoch, generation))) {
+                cancel();
+                break;
+            }
+        }
+    })?;
+    Ok(tx)
+}
+
+#[cfg(test)]
+#[test]
+fn selection_cancels_only_its_own_pending_download() {
+    use std::sync::{atomic::{AtomicU64, Ordering}, mpsc, Arc};
+    let epoch = Arc::new(AtomicU64::new(1));
+    let (tx, rx) = mpsc::channel();
+    let _watch = watch_selection((&epoch, 1), move || tx.send(()).unwrap()).unwrap();
+    let (done, other) = mpsc::channel();
+    drop(watch_selection((&epoch, 1), move || done.send(()).unwrap()).unwrap());
+    epoch.store(2, Ordering::Release);
+    rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+    assert_eq!(other.recv_timeout(std::time::Duration::from_secs(3)), Err(mpsc::RecvTimeoutError::Disconnected));
+}
+pub fn inline_pictures(s: &Store, account: &str, id: &str, selection: Selection<'_>) -> Result<Value> {
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    inline_locked(s, account, id, Some(selection))
+}
+fn inline_locked(s: &Store, account: &str, id: &str, selection: Option<Selection<'_>>) -> Result<Value> {
+    let config = s.config(account)?;
+    if config["provider"] != "outlook" {
+        return Ok(Value::Null);
+    }
+    let remote = required(&s.record(account, "Mail", id)?, "/remote")?;
+    let key = (account.to_owned(), id.to_owned(), remote.clone());
+    if let Some((_, files)) = s
+        .inline_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .0
+        .iter()
+        .find(|(k, _)| k == &key)
+    {
+        return Ok(files.clone());
+    }
+    if outdated(selection) { return Err("Selection changed.".into()); }
+    let mut transport = Transport::open(
+        s,
+        &config,
+        json!({"op":"attachments","remote":remote,"inline":true}),
+    )?;
+    #[cfg(not(test))]
+    let _stop = selection.map(|current| {
+        let child = transport.child.clone();
+        watch_selection(current, move || {
+            let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+        })
+    }).transpose()?;
+    let mut found = checked(transport.read()?)?;
+    if outdated(selection) { return Err("Selection changed.".into()); }
+    let files = found["attachments"].take();
+    let mut cache = s.inline_cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache.0.retain(|(k, _)| k != &key);
+    cache.0.push_back((key, files.clone()));
+    while cache.0.len() > 16
+        || cache
+            .0
+            .iter()
+            .map(|(_, f)| {
+                crate::attachments::total(f.as_array().map(Vec::as_slice).unwrap_or_default())
+            })
+            .sum::<u64>()
+            > 32 << 20
+    {
+        cache.0.pop_front();
+    }
+    Ok(files)
+}
+
+// Execute already holds the lifecycle lock. Preview acquires it independently.
+pub fn preview_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Value>> {
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    prepare_source(s, account, draft)
+}
+fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Value>> {
+    let forward = draft["forwardSource"].is_string();
+    let quoted = draft["quoted"] == true;
+    let mut fetched = vec![];
+    if forward || quoted && !draft["quoteHtml"].is_string() {
+        if let Some(source) = draft["forwardSource"]
+            .as_str()
+            .or_else(|| draft["quoteSource"].as_str())
+        {
+            let mut original = s.record(account, "Mail", source)?;
+            if forward && original["hasAttachments"] == true && !original["attachments"].is_array()
+            {
+                return Err(NOT_DOWNLOADED.into());
+            }
+            if forward && quoted {
+                let mut missing = crate::pictures::references(original["pictureHtml"].as_str().unwrap_or(""));
+                if let Some(files) = original["attachments"].as_array() {
+                    for cid in files.iter().filter_map(crate::pictures::inline_id) {
+                        missing.remove(&cid.to_ascii_lowercase());
+                    }
+                }
+                if !missing.is_empty() {
+                    if let Value::Array(recovered) = inline_locked(s, account, source, None)? {
+                        let mut files = match original["attachments"].take() {
+                            Value::Array(files) => files,
+                            _ => vec![],
+                        };
+                        crate::attachments::ensure_ids(&mut files);
+                        for mut image in recovered {
+                            let Some(cid) = crate::pictures::inline_id(&image) else { continue };
+                            if !missing.remove(&cid.to_ascii_lowercase()) { continue; }
+                            // Legacy Graph records have no remote attachment ID. Match
+                            // the payload as well as the name to preserve the form's ID.
+                            if let Some(old) = files.iter_mut().find(|f| {
+                                crate::pictures::inline_id(f).is_none()
+                                    && f["name"] == image["name"]
+                                    && f["contentBytes"] == image["contentBytes"]
+                            }) {
+                                // Already in the form's plan: the user's choice to keep
+                                // or remove it stands.
+                                old["contentId"] = image["contentId"].take();
+                                old["isInline"] = json!(true);
+                            } else {
+                                image["fileId"] = json!(crate::attachments::file_id(&image, files.len()));
+                                image["fetchedInline"] = json!(true);
+                                fetched.push(json!({"keep":image["fileId"]}));
+                                files.push(image);
+                            }
+                        }
+                        original["attachments"] = Value::Array(files);
+                    }
+                }
+            }
+            if quoted {
+                crate::compose::quote(draft, &original);
+            }
+            if forward {
+                if draft["includeOriginal"] == true {
+                    draft["body"] = json!(format!(
+                        "{}\n\n{}",
+                        val(draft, "/body"),
+                        val(&original, "/body/content")
+                    ));
+                }
+                if let Some(plan) = draft.get_mut("attachmentPlan").and_then(Value::as_array_mut) {
+                    for entry in fetched {
+                        if !plan.iter().any(|item| item["keep"] == entry["keep"]) {
+                            plan.push(entry);
+                        }
+                    }
+                }
+                if let Value::Array(files) = original["attachments"].take() {
+                    return Ok(files);
+                }
+            }
+        }
+    }
+    Ok(vec![])
+}
+
 const NOT_DOWNLOADED: &str = "Download this message's attachments before forwarding it.";
 
 /// Fetches the files of a Microsoft Graph message on demand. IMAP mail
@@ -1002,6 +1337,7 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
                 return Err("Wait for this mailbox to finish its current work, then try again.".into());
             }
         };
+        s.inline_cache.lock().unwrap_or_else(|e| e.into_inner()).0.retain(|(k, _)| k.0 != account);
         return run(s, account, req);
     }
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
@@ -1213,6 +1549,104 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     }));
                 }
             }
+        }
+        "classification-override" => {
+            let address = required(b, "/address")?;
+            let name = val(b, "/name");
+            let tab = crate::focused::normalize(&val(b, "/classifyAs"))
+                .ok_or("Unknown inbox tab.")?;
+            let config = s.config(account)?;
+            let is_outlook = config["provider"] == "outlook";
+            s.begin_override_change(account);
+            let mut remote_id = String::new();
+            if is_outlook {
+                let ans = call(
+                    s,
+                    &config,
+                    json!({"op":"classification-override","address":address,"name":name,"classifyAs":tab}),
+                )?;
+                remote_id = val(&ans, "/override/id");
+            }
+            s.set_sender_override(
+                account,
+                &address,
+                &name,
+                tab,
+                (!remote_id.is_empty()).then_some(remote_id.as_str()),
+            )?;
+            let inbox = {
+                let explicit = val(b, "/folder");
+                if !explicit.is_empty() {
+                    explicit
+                } else {
+                    config["folders"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|f| val(f, "/role") == "inbox")
+                        .map(|f| val(f, "/id"))
+                        .unwrap_or_else(|| "Inbox".into())
+                }
+            };
+            let moved = s.reclassify_sender_in_inbox(account, &inbox, &address, tab, is_outlook)?;
+            return Ok(json!({"ok":true,"address":address,"classifyAs":tab,"moved":moved}));
+        }
+        "print-message" => {
+            if !matches!(kind.as_str(), "Mail" | "drafts") {
+                return Err("Only messages can be printed here.".into());
+            }
+            let record = s.record(account, &kind, &id)?;
+            let html = crate::print::render_message(&record, kind == "drafts");
+            let path = crate::print::write_document(&s.root, &html)?;
+            let note = crate::print::launch(&path)?;
+            return Ok(json!({"message":note,"path":path.to_string_lossy()}));
+        }
+        "print-conversation" => {
+            let ids = req["messages"].as_array()
+                .or_else(|| b["messages"].as_array())
+                .ok_or("Missing the conversation's messages.")?;
+            if ids.len() > crate::print::MAX_CONVERSATION_MESSAGES {
+                return Err("Conversation too large to print. Select at most 500 messages.".into());
+            }
+            let mut seen = HashSet::new();
+            let mut members = Vec::new();
+            for item in ids {
+                let mid = item.as_str().ok_or("Invalid conversation message ID.")?;
+                if seen.insert(mid) {
+                    members.push(mid);
+                }
+            }
+            let count = members.len();
+            let html = crate::print::render_conversation_in(
+                &chrono::Local,
+                members.into_iter().map(|mid| s.record(account, "Mail", mid)),
+                crate::print::MAX_CONVERSATION_BYTES,
+            )?;
+            let path = crate::print::write_document(&s.root, &html)?;
+            let note = crate::print::launch(&path)?;
+            return Ok(json!({"message":note,"path":path.to_string_lossy(),"count":count}));
+        }
+        "print-calendar" => {
+            let day = NaiveDate::parse_from_str(&required(b, "/day")?, "%Y-%m-%d")?;
+            let week = b["week"] == true;
+            let hidden = s.hidden_calendars(account)?;
+            let events: Vec<crate::calendar::Event> = s
+                .events(account)?
+                .into_iter()
+                .filter(|v| !hidden.contains(&val(v, "/calendarId")))
+                .filter_map(|v| crate::calendar::event_in(&chrono::Local, v))
+                .collect();
+            let label = if account == crate::calendar::LOCAL {
+                "On this computer".to_owned()
+            } else {
+                s.config(account)
+                    .map(|c| val(&c, "/email"))
+                    .unwrap_or_default()
+            };
+            let html = crate::print::render_calendar(day, week, &label, &events);
+            let path = crate::print::write_document(&s.root, &html)?;
+            let note = crate::print::launch(&path)?;
+            return Ok(json!({"ok":true,"status":note,"path":path.to_string_lossy()}));
         }
         // One change to the messages of a conversation the user saw in one folder.
         "conversation" => {
@@ -1694,29 +2128,16 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     return Err("Check the recipients and subject.".into());
                 }
             }
-            let plan = draft.as_object_mut().and_then(|d| d.remove("attachmentPlan"));
-            // Files the compose form keeps come from this draft as last saved,
-            // or else from the forwarded message.
-            let mut base = vec![];
-            if let Some(source) = draft["forwardSource"].as_str() {
-                let original = s.record(account, "Mail", source)?;
-                // Sync keeps only hasAttachments; forwarding without the files would drop them.
-                if original["hasAttachments"] == true && !original["attachments"].is_array() {
-                    return Err(NOT_DOWNLOADED.into());
-                }
-                if draft["includeOriginal"] == true {
-                    draft["body"] = json!(format!(
-                        "{}\n\n{}",
-                        val(&draft, "/body"),
-                        val(&original, "/body/content")
-                    ));
-                }
-                base = original["attachments"].as_array().cloned().unwrap_or_default();
-                if plan.is_none() {
-                    draft["attachments"] = json!(base);
-                }
-                draft.as_object_mut().unwrap().remove("forwardSource");
-                draft.as_object_mut().unwrap().remove("includeOriginal");
+            let forward = draft["forwardSource"].is_string();
+            let mut base = prepare_source(s, account, &mut draft)?;
+            let fields = draft.as_object_mut().ok_or("Malformed draft.")?;
+            for key in ["quoteSource", "forwardSource", "includeOriginal"] {
+                fields.remove(key);
+            }
+            let retry = fields.remove("retrySaved") == Some(Value::Bool(true));
+            let mut plan = fields.remove("attachmentPlan");
+            if forward && plan.is_none() {
+                draft["attachments"] = Value::Array(std::mem::take(&mut base));
             }
             // A draft saved before (or a send that failed and kept it) holds the
             // files in the order the form lists them.
@@ -1741,7 +2162,34 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     if saved["revision"].as_u64().unwrap_or(0) != expected {
                         return Err(crate::store::STALE_DRAFT.into());
                     }
+                    if !draft["editorText"].is_string()
+                        && !saved["editorText"].is_string()
+                        && draft["body"] == saved["body"]
+                        && saved["html"].is_string()
+                    {
+                        draft["html"] = saved["html"].clone();
+                    }
+                    if draft["quoted"] == true && !draft["quoteHtml"].is_string() {
+                        draft["quoteHtml"] = saved["quoteHtml"].clone();
+                        draft["quoteText"] = saved["quoteText"].clone();
+                    }
                     base = saved["attachments"].as_array().cloned().unwrap_or_default();
+                    // Graph-only related files were fetched after the form was opened.
+                    // Restore those hidden parts on retry, even if the source is gone.
+                    if retry && draft["quoted"] == true {
+                        let ids = crate::pictures::references(draft["quoteHtml"].as_str().unwrap_or(""));
+                        if let Some(entries) = plan.as_mut().and_then(Value::as_array_mut) {
+                            for file in &base {
+                                if file["fetchedInline"] == true
+                                    && crate::pictures::inline_id(file)
+                                        .is_some_and(|id| ids.contains(&id.to_ascii_lowercase()))
+                                    && !entries.iter().any(|e| e["keep"] == file["fileId"])
+                                {
+                                    entries.push(json!({"keep":file["fileId"]}));
+                                }
+                            }
+                        }
+                    }
                 }
             } else if let Some(fields) = draft.as_object_mut() {
                 fields.remove("revision");
@@ -1753,6 +2201,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 crate::attachments::check_send_size(files)?;
                 crate::attachments::ensure_ids(files);
             }
+            crate::compose::finish(&mut draft)?;
             for field in ["moreText", "textPart", "attachmentsCached", "attachmentList"] {
                 draft.as_object_mut().unwrap().remove(field);
             }
@@ -1829,11 +2278,21 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             };
             let settlement = if local {
                 json!({"folder":"Sent","subject":draft["subject"],"body":{"content":draft["body"]},
+                    "html":draft["html"],"pictureHtml":draft["html"],"attachments":draft["attachments"],
                     "isRead":true,"receivedDateTime":now.to_rfc3339(),"from":{"emailAddress":{"name":config["email"]}}})
             } else {
                 json!({"now":now.timestamp(),"error":result["error"]})
             };
             s.finish_send(account, &id, status, settlement)?;
+            if status == "ok" {
+                let mut sent_to = vec![];
+                for field in ["to", "cc", "bcc"] {
+                    if let Ok(list) = crate::provider::mime::recipients(&val(&draft, &format!("/{field}"))) {
+                        sent_to.extend(list.into_iter().map(|(_, addr)| addr));
+                    }
+                }
+                let _ = s.note_correspondents(account, &sent_to);
+            }
             if status != "ok" {
                 return Ok(json!({"error":result["error"],"draftId":id,"revision":revision,"retry":status=="retry","permanent":status=="permanent","uncertain":status=="uncertain"}));
             }
@@ -1859,6 +2318,59 @@ mod notify_tests {
         assert!(!worth_notifying(&mail("archive", false, "2026-12-12T11:30:00Z"), &synced, now), "a rule moved it");
         assert!(!worth_notifying(&mail("inbox", false, "2026-12-12T09:00:00Z"), &synced, now), "old mail from a first sync");
         assert!(!worth_notifying(&mail("inbox", false, "not a date"), &synced, now));
+    }
+
+    #[test]
+    fn short_batch_ack_marks_missing_items_failed_and_sets_first_error_and_trips_503_throttle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::store::Store::open(tmp.path()).unwrap();
+        let acct = s
+            .connect_account(json!({"provider":"outlook","homeId":"h-short","email":"o@x.test","folders":[]}))
+            .unwrap();
+        let mut group = vec![];
+        for i in 0..3u32 {
+            let id = format!("m{i}");
+            let remote = format!("rem-{i}");
+            s.merge_remote(
+                &acct,
+                &remote,
+                &json!({
+                    "folder": "Inbox",
+                    "subject": format!("S{i}"),
+                    "isRead": false,
+                    "inferenceClassification": "focused",
+                    "from": {"emailAddress": {"address": "a@x.test"}},
+                    "body": {"content": "Hi"},
+                    "receivedDateTime": "2026-12-10T10:00:00Z"
+                }),
+                &[],
+            )
+            .unwrap();
+            let mid = s.remote_id(&acct, &remote).unwrap().unwrap();
+            s.mail_action(&acct, &mid, json!({"type":"classify","value":"other"})).unwrap();
+            let pending = s.pending(&acct).unwrap();
+            let (k, job) = pending.into_iter().find(|(_, j)| j["message"] == mid).unwrap();
+            let m = s.record(&acct, "Mail", &mid).unwrap();
+            group.push((k, mid, job["action"].clone(), m));
+            let _ = id;
+        }
+        let ids: Vec<String> = group.iter().map(|(_, gid, _, _)| gid.clone()).collect();
+        let mut failed = std::collections::HashSet::new();
+        let mut first_error = None;
+        let mut throttled = false;
+        // Short results array: only 1 of 3 items returned (item 0 succeeds, items 1 & 2 missing).
+        let ack = json!({"results": [{"remote": "rem-0"}]});
+        super::apply_batch_ack(&s, &acct, group, &ack, &mut failed, &mut first_error, &mut throttled).unwrap();
+        assert!(!failed.contains(&ids[0]), "item 0 succeeded and was acked");
+        assert!(failed.contains(&ids[1]), "missing item 1 must be marked failed");
+        assert!(failed.contains(&ids[2]), "missing item 2 must be marked failed");
+        assert_eq!(first_error.as_deref(), Some("Incomplete batch response from provider."));
+        assert_eq!(s.pending(&acct).unwrap().len(), 2, "only item 0 was acked");
+
+        // HTTP 503 trips classify_throttled just like HTTP 429.
+        assert!(super::is_throttle_error("Microsoft Graph returned HTTP 429. TooManyRequests"));
+        assert!(super::is_throttle_error("Microsoft Graph returned HTTP 503. ServiceUnavailable"));
+        assert!(!super::is_throttle_error("Microsoft Graph returned HTTP 400. BadRequest"));
     }
 }
 

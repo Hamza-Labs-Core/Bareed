@@ -197,7 +197,7 @@ fn pages_continue_after_the_last_row_while_mail_arrives() {
     // The plain folder list pages the same way.
     let inbox = s.mail("a", "Inbox", "", 0, false, false, &|| false).unwrap();
     let next = s
-        .mail_from("a", "Inbox", "", crate::store::Start::After(inbox[PAGE - 1].cursor.as_ref().unwrap()), false, false, &|| false)
+        .mail_from("a", "Inbox", "", crate::store::Start::After(inbox[PAGE - 1].cursor.as_ref().unwrap()), false, false, None, &|| false)
         .unwrap();
     assert_eq!(next[0].id, inbox[PAGE].id);
 }
@@ -255,4 +255,54 @@ fn a_woken_message_is_found_by_its_date_not_its_wake() {
     s.mail_action("a", "5", json!({"type":"move","value":"Archive"})).unwrap();
     assert_eq!(ids(&s, &inbox, "before:2026-02-01"), Vec::<String>::new());
     assert_eq!(ids(&s, &all, "before:2026-02-01"), ["5"]);
+}
+
+#[test]
+fn snoozing_and_waking_preserve_tab_and_promote_both_list_views() {
+    for tab in ["focused", "other"] {
+        let (_tmp, s) = mailbox();
+        for id in ["1", "5"] {
+            s.mail_action("a", id, json!({"type":"classify","value":tab})).unwrap();
+        }
+        let rows = |t| s.mail_tab("a", "Inbox", "", 0, false, false, Some(t), &|| false).unwrap();
+        let threads = |t| s.conversations_tab("a", "Inbox", 0, "", Some(t), &|| false).unwrap();
+        s.mail_action("a", "5", json!({"type":"snooze","value":"Snoozed","at":1800000000,"inbox":"Inbox"})).unwrap();
+        for t in ["focused", "other"] {
+            assert!(rows(t).iter().all(|r| r.id != "5"));
+            assert!(threads(t).iter().all(|r| r.id != "5"));
+        }
+        s.mail_action("a", "5", json!({"type":"wake","inbox":"Inbox","now":1800000000000000_i64})).unwrap();
+        assert_eq!(rows(tab)[0].id, "5");
+        assert_eq!(threads(tab)[0].id, "5");
+        s.forget_focused_index().unwrap();
+        s.index_focused().unwrap();
+        assert_eq!(rows(tab)[0].id, "5");
+        assert_eq!(threads(tab)[0].id, "5");
+    }
+}
+
+#[test]
+fn legacy_search_backfill_resumes_and_repairs_words_sender_and_subject() {
+    let (tmp, s) = mailbox();
+    s.forget_search_index().unwrap();
+    s.make_legacy_focused_profile().unwrap();
+    assert!(!s.index_conversations().unwrap());
+    for query in ["quarterly", "from:ann", "subject:report"] {
+        assert!(ids(&s, &Scope::All, query).is_empty());
+    }
+    let stop = std::cell::Cell::new(false);
+    assert!(s.index_search_in(2, &|| stop.replace(true)).unwrap());
+    assert_eq!(ids(&s, &Scope::All, "quarterly"), ["1"]);
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    // One more batch must reach message 3, even after reopening.
+    stop.set(false);
+    assert!(s.index_search_in(2, &|| stop.replace(true)).unwrap());
+    assert_eq!(ids(&s, &Scope::All, "quarterly"), ["1", "3"]);
+    assert!(s.index_search(&|| false).unwrap());
+    s.index_focused().unwrap();
+    for query in ["quarterly", "from:ann", "subject:report"] {
+        assert_eq!(ids(&s, &Scope::All, query), ["1", "3"]);
+    }
+    assert!(!s.index_search(&|| false).unwrap());
 }

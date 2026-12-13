@@ -784,7 +784,15 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         // Send only label metadata; already cached messages keep their downloaded body.
         io.emit(&json!({"labels":labels}))?;
     }
-    for folder in folders.iter().filter(|f| f["role"] != "label") {
+    // Sync Sent folders before Inbox so correspondents from Sent mail are
+    // recorded before Inbox messages are classified into Focused/Other on first sync.
+    let mut mail_folders: Vec<&Value> = folders.iter().filter(|f| f["role"] != "label").collect();
+    mail_folders.sort_by_key(|f| match val(f, "/role").as_str() {
+        "sent" => 0u8,
+        "inbox" => 2u8,
+        _ => 1u8,
+    });
+    for folder in mail_folders {
         let fid = val(folder, "/id");
         // EXAMINE preserves Recent but cannot establish write access.
         // ACLs and PERMANENTFLAGS can change without a new UIDVALIDITY.
@@ -899,6 +907,9 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     );
     let kind = val(action, "/type");
     let value = val(action, "/value");
+    if kind == "classify" {
+        return Ok(json!({"remote":remote}));
+    }
     // Proton Mail Bridge has no arbitrary IMAP keyword support and cannot
     // remove labels over IMAP: keep colour categories local-only and ack locally.
     if config["provider"] == "proton" && matches!(kind.as_str(), "categorize" | "uncategorize") {

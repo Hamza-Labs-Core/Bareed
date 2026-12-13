@@ -134,6 +134,17 @@ fn queue(io: &mut Io, mut apply: impl FnMut(&mut Io, &str, &Value) -> Result<Val
         if job.is_null() {
             break;
         }
+        if let Some(items) = job["batch"].as_array() {
+            let list: Vec<Value> = items
+                .iter()
+                .map(|j| match apply(io, &val(j, "/remote"), &j["action"]) {
+                    Ok(reply) => reply,
+                    Err(e) => provider_error(e.as_ref()),
+                })
+                .collect();
+            io.emit(&json!({"results": list}))?;
+            continue;
+        }
         // Report each failure and keep going, so one bad message cannot
         // reorder or block later changes.
         match apply(io, &val(&job, "/remote"), &job["action"]) {
@@ -182,6 +193,37 @@ fn with_settings<T>(
     result
 }
 
+fn queue_graph(io: &mut Io, g: &graph::Graph) -> Result<()> {
+    io.emit(&json!({"ready":true}))?;
+    loop {
+        let job = io.receive()?;
+        if job.is_null() {
+            break;
+        }
+        if let Some(items) = job["batch"].as_array() {
+            let pairs: Vec<(String, Value)> = items
+                .iter()
+                .map(|j| (val(j, "/remote"), j["action"].clone()))
+                .collect();
+            let list: Vec<Value> = g
+                .apply_batch(&pairs)
+                .into_iter()
+                .map(|r| match r {
+                    Ok(remote) => json!({"remote": remote}),
+                    Err(e) => json!({"error": e.chars().take(300).collect::<String>()}),
+                })
+                .collect();
+            io.emit(&json!({"results": list}))?;
+            continue;
+        }
+        match g.apply(&val(&job, "/remote"), &job["action"]) {
+            Ok(response) => io.emit(&response)?,
+            Err(e) => io.emit(&provider_error(e.as_ref()))?,
+        }
+    }
+    io.emit(&json!({"ok":true}))
+}
+
 pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
     let op = val(&data, "/op");
     if op == "autoconfig" {
@@ -213,7 +255,10 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 }
             }
             // Sending and downloading files may move tens of megabytes.
-            let mut g = if matches!(op.as_str(), "send" | "attachments") {
+            let mut g = if op == "attachments" && data["inline"] == true {
+                // One background picture worker serves the whole reading pane.
+                graph::Graph::with_timeout(&token, env, 10)
+            } else if matches!(op.as_str(), "send" | "attachments") {
                 graph::Graph::with_timeout(&token, env, 900)
             } else {
                 graph::Graph::new(&token, env)
@@ -235,13 +280,14 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     g.send(&data["body"])?;
                     io.emit(&json!({"ok":true}))
                 }
+                "attachments" if data["inline"] == true => io.emit(&g.inline_pictures(&val(&data, "/remote"))?),
                 "schedule-state" => io.emit(&json!({"state":g.schedule_state(&val(&data,"/remote"))?})),
                 "cancel-schedule" => {
                     let deadline = data["deadline"].as_i64().ok_or("Missing cancellation deadline")?;
                     io.emit(&json!({"state":g.cancel_schedule(&val(&data, "/remote"), deadline)?}))
                 }
                 "attachments" => io.emit(&g.attachments(&val(&data, "/remote"))?),
-                "queue" => queue(io, |_, remote, action| g.apply(remote, action)),
+                "queue" => queue_graph(io, &g),
                 "folder" => {
                     if let Err(e) = g.req(
                         "POST",
@@ -288,6 +334,14 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 "organizer" => io.emit(&g.organizer(&data)?),
                 "rsvp" => io.emit(&g.respond(&data)?),
                 "meeting" => io.emit(&g.meeting(&val(&data, "/message"))?),
+                "classification-override" => {
+                    let item = g.set_classification_override(
+                        &val(&data, "/address"),
+                        &val(&data, "/name"),
+                        &val(&data, "/classifyAs"),
+                    )?;
+                    io.emit(&json!({"override":item}))
+                }
                 "connect" => {
                     config["folders"] = json!(g.folders()?);
                     io.emit(&json!({"account":config}))
@@ -304,6 +358,9 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                         }
                     }
                     graph::sync(io, &g, &folders, &data["cursors"])?;
+                    if let Ok(overrides) = g.classification_overrides() {
+                        io.emit(&json!({"classificationOverrides":overrides}))?;
+                    }
                     if let Some(done) = data["backfill"].as_array() {
                         graph::backfill_conversations(io, &g, &folders, done)?;
                     }

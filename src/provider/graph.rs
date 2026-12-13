@@ -7,7 +7,11 @@ use serde_json::{json, Value};
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.
 const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,replyTo,body,receivedDateTime,\
-isRead,flag,categories,importance,hasAttachments,internetMessageId,conversationId";
+isRead,flag,categories,importance,hasAttachments,internetMessageId,conversationId,inferenceClassification";
+/// Version of `SYNC_FIELDS`. Bump whenever fields are added to `SYNC_FIELDS`
+/// so saved Graph delta URLs (which encode the old `$select` server-side) are
+/// dropped and the next sync re-selects the new fields.
+pub const SYNC_SCHEMA_VERSION: u32 = 2;
 /// A message whose request, files in base64 included, stays under this
 /// travels in one Graph request (Graph refuses bodies over about 4 MB);
 /// larger ones go through a draft.
@@ -23,6 +27,65 @@ pub const NO_DEFAULT_CALENDAR: &str =
     "Microsoft didn't say which calendar is your default, so the event wasn't created. Try again in a moment.";
 const EVENT_FIELDS: &str = "id,subject,start,end,isAllDay,location,recurrence,seriesMasterId,organizer,attendees,\
 responseStatus,isOrganizer,responseRequested,isCancelled,reminderMinutesBeforeStart,isReminderOn,categories";
+/// Maximum sub-requests in one Microsoft Graph JSON `$batch` call.
+pub const BATCH_LIMIT: usize = 20;
+/// Maximum retries on HTTP 429 / 503 throttling responses.
+const MAX_THROTTLE_RETRIES: usize = 4;
+/// Upper bound on a single `Retry-After` sleep so one header never stalls a worker indefinitely.
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+/// Upper bound on total `Retry-After` sleep across one `apply_batch` call so
+/// sustained throttling returns remaining items as errors instead of blocking
+/// a background worker for tens of minutes.
+pub(crate) const MAX_BATCH_RETRY_BUDGET_SECS: u64 = 90;
+/// Only replay-safe requests may be retried automatically on HTTP 429/503:
+/// GET, PATCH, DELETE, and `/$batch` calls containing only idempotent PATCH
+/// sub-requests. Non-idempotent POSTs (event creation, meeting responses,
+/// moves, sends, folder/override creation) are never auto-retried.
+pub(crate) fn is_replay_safe(method: &str, path: &str, body: Option<&Value>) -> bool {
+    match method {
+        "GET" | "PATCH" | "DELETE" => true,
+        "POST" if path == "/$batch" => body
+            .and_then(|b| b["requests"].as_array())
+            .is_some_and(|reqs| {
+                !reqs.is_empty()
+                    && reqs.iter().all(|r| {
+                        r["method"]
+                            .as_str()
+                            .is_some_and(|m| m.eq_ignore_ascii_case("PATCH"))
+                    })
+            }),
+        _ => false,
+    }
+}
+/// Parses a `Retry-After` header value (delta seconds or RFC 2822 HTTP-date).
+pub(crate) fn parse_retry_after(raw: Option<&str>, attempt: usize) -> std::time::Duration {
+    if let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(secs) = text.parse::<u64>() {
+            return std::time::Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS));
+        }
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(text) {
+            let delta = (dt.to_utc() - chrono::Utc::now()).num_seconds().max(0) as u64;
+            return std::time::Duration::from_secs(delta.min(MAX_RETRY_AFTER_SECS));
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = attempt;
+        std::time::Duration::from_millis(5)
+    }
+    #[cfg(not(test))]
+    {
+        std::time::Duration::from_secs((1u64 << attempt.min(4)).min(MAX_RETRY_AFTER_SECS))
+    }
+}
+/// Finds a header value case-insensitively inside a Graph `$batch` sub-response `headers` object.
+fn batch_header(resp: &Value, name: &str) -> Option<String> {
+    resp["headers"].as_object()?.iter().find_map(|(k, v)| {
+        k.eq_ignore_ascii_case(name)
+            .then(|| v.as_str().map(str::to_owned))
+            .flatten()
+    })
+}
 /// Like Python's quote(id, safe=""): everything but unreserved characters.
 const ID: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 pub fn quote(id: &str) -> String {
@@ -184,7 +247,53 @@ impl Graph {
         Ok((Some(value), read))
     }
     pub fn req(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value> {
-        let value = Self::read(self.call(method, path, query, body)??)?;
+        self.req_with_budget(method, path, query, body, None)
+    }
+    fn req_with_budget(
+        &self,
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+        mut sleep_budget: Option<&mut std::time::Duration>,
+    ) -> Result<Value> {
+        let replay_safe = is_replay_safe(method, path, body);
+        let mut attempt = 0;
+        let value = loop {
+            let r = self.call(method, path, query, body)??;
+            let status = r.status().as_u16();
+            let retry_after = r
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            if replay_safe
+                && (status == 429 || (status == 503 && retry_after.is_some()))
+                && attempt < MAX_THROTTLE_RETRIES
+            {
+                let wait = parse_retry_after(retry_after.as_deref(), attempt);
+                let allowed = match sleep_budget.as_deref_mut() {
+                    Some(remaining) => {
+                        if wait > *remaining {
+                            false
+                        } else {
+                            *remaining -= wait;
+                            true
+                        }
+                    }
+                    None => true,
+                };
+                if allowed {
+                    drop(r);
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                    attempt += 1;
+                    continue;
+                }
+            }
+            break Self::read(r)?;
+        };
         // Every GET Bareed makes returns a JSON object. Without one, a change
         // built on it (such as adding a category) would erase what was there.
         if method == "GET" && !value.is_object() {
@@ -304,6 +413,14 @@ impl Graph {
         self.apply_regular(remote, action).map(|id| json!({"remote":id}))
     }
     fn apply_regular(&self, remote: &str, action: &Value) -> Result<String> {
+        self.apply_with_budget(remote, action, std::time::Duration::from_secs(MAX_BATCH_RETRY_BUDGET_SECS))
+    }
+    pub(crate) fn apply_with_budget(
+        &self,
+        remote: &str,
+        action: &Value,
+        mut classify_budget: std::time::Duration,
+    ) -> Result<String> {
         let path = format!("/me/messages/{}", quote(remote));
         let value = val(action, "/value");
         let patch = match val(action, "/type").as_str() {
@@ -339,10 +456,148 @@ impl Graph {
             "unflag" => json!({"flag":{"flagStatus":"notFlagged"}}),
             "mark read" => json!({"isRead":true}),
             "mark unread" => json!({"isRead":false}),
+            "classify" => {
+                let Some(tab) = crate::focused::normalize(&value) else {
+                    return Err("Unknown inbox tab.".into());
+                };
+                self.req_with_budget(
+                    "PATCH", &path, &[], Some(&json!({"inferenceClassification":tab})),
+                    Some(&mut classify_budget),
+                )?;
+                return Ok(remote.to_owned());
+            }
             _ => return Err("Unknown change.".into()),
         };
         self.req("PATCH", &path, &[], Some(&patch))?;
         Ok(remote.to_owned())
+    }
+    /// Replays up to `BATCH_LIMIT` (20) queued `classify` PATCHes in one
+    /// Microsoft Graph JSON `$batch` call, honoring `Retry-After` on both outer
+    /// and per-subrequest HTTP 429/503 responses within a total sleep budget
+    /// (`MAX_BATCH_RETRY_BUDGET_SECS`). Always returns per-item outcomes so
+    /// already-finalized successes are never discarded if a later retry or
+    /// chunk fails.
+    pub fn apply_batch(&self, items: &[(String, Value)]) -> Vec<std::result::Result<String, String>> {
+        self.apply_batch_with_budget(
+            items,
+            std::time::Duration::from_secs(MAX_BATCH_RETRY_BUDGET_SECS),
+        )
+    }
+    pub(crate) fn apply_batch_with_budget(
+        &self,
+        items: &[(String, Value)],
+        max_sleep: std::time::Duration,
+    ) -> Vec<std::result::Result<String, String>> {
+        if items.is_empty() {
+            return vec![];
+        }
+        let mut results: Vec<Option<std::result::Result<String, String>>> = vec![None; items.len()];
+        let mut sleep_budget = max_sleep;
+        for (chunk_start, chunk) in items.chunks(BATCH_LIMIT).enumerate() {
+            let offset = chunk_start * BATCH_LIMIT;
+            let mut pending: Vec<(usize, String, &'static str)> = vec![];
+            for (local_i, (remote, action)) in chunk.iter().enumerate() {
+                let idx = offset + local_i;
+                if val(action, "/type") != "classify" {
+                    results[idx] = Some(self.apply_regular(remote, action).map_err(|e| e.to_string()));
+                    continue;
+                }
+                let Some(tab) = crate::focused::normalize(&val(action, "/value")) else {
+                    results[idx] = Some(Err("Unknown inbox tab.".into()));
+                    continue;
+                };
+                pending.push((idx, remote.clone(), tab));
+            }
+            let mut attempt = 0;
+            while !pending.is_empty() {
+                let requests: Vec<Value> = pending
+                    .iter()
+                    .enumerate()
+                    .map(|(req_id, (_, remote, tab))| {
+                        json!({
+                            "id": req_id.to_string(),
+                            "method": "PATCH",
+                            "url": format!("/me/messages/{}", quote(remote)),
+                            "headers": {"Content-Type": "application/json"},
+                            "body": {"inferenceClassification": tab}
+                        })
+                    })
+                    .collect();
+                let answer = match self.req_with_budget(
+                    "POST",
+                    "/$batch",
+                    &[],
+                    Some(&json!({"requests": requests})),
+                    Some(&mut sleep_budget),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        for (idx, _, _) in pending {
+                            results[idx] = Some(Err(msg.clone()));
+                        }
+                        break;
+                    }
+                };
+                let Some(responses) = answer["responses"].as_array() else {
+                    let msg = "Microsoft returned an incomplete batch response.".to_owned();
+                    for (idx, _, _) in pending {
+                        results[idx] = Some(Err(msg.clone()));
+                    }
+                    break;
+                };
+                let mut by_id: std::collections::HashMap<usize, &Value> = Default::default();
+                for resp in responses {
+                    if let Some(id) = resp["id"].as_str().and_then(|s| s.parse::<usize>().ok()) {
+                        by_id.insert(id, resp);
+                    }
+                }
+                let mut throttled: Vec<(usize, String, &'static str, u16, String)> = vec![];
+                let mut wait = std::time::Duration::ZERO;
+                for (req_id, (idx, remote, tab)) in pending.into_iter().enumerate() {
+                    let Some(resp) = by_id.get(&req_id).copied() else {
+                        results[idx] = Some(Err("Microsoft omitted a batch item response.".into()));
+                        continue;
+                    };
+                    let status = resp["status"].as_u64().unwrap_or(0) as u16;
+                    if (200..300).contains(&status) {
+                        results[idx] = Some(Ok(remote));
+                    } else if (status == 429 || status == 503) && attempt < MAX_THROTTLE_RETRIES {
+                        let header = batch_header(resp, "retry-after");
+                        wait = wait.max(parse_retry_after(header.as_deref(), attempt));
+                        let code = val(&resp["body"], "/error/code");
+                        throttled.push((idx, remote, tab, status, code));
+                    } else {
+                        let code = val(&resp["body"], "/error/code");
+                        results[idx] = Some(Err(Status(status, code).to_string()));
+                    }
+                }
+                if !throttled.is_empty() {
+                    if wait <= sleep_budget {
+                        sleep_budget -= wait;
+                        if !wait.is_zero() {
+                            std::thread::sleep(wait);
+                        }
+                        attempt += 1;
+                        pending = throttled
+                            .into_iter()
+                            .map(|(idx, remote, tab, _, _)| (idx, remote, tab))
+                            .collect();
+                    } else {
+                        for (idx, _, _, status, code) in throttled {
+                            results[idx] = Some(Err(Status(status, code).to_string()));
+                        }
+                        pending = vec![];
+                    }
+                } else {
+                    pending = vec![];
+                }
+            }
+        }
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err("Missing batch result.".into())))
+            .collect()
     }
     /// Downloads the files of one message. Graph lists a message's
     /// attachments with their sizes first; each file within the size limits
@@ -358,8 +613,16 @@ impl Graph {
     /// [`Self::attachments`] with the per-message limit and the JSON room
     /// for each file given, so tests can reach them with small files.
     pub(super) fn attachments_within(&self, remote: &str, per_message: u64, allowance: u64) -> Result<Value> {
+        self.download_files(remote, per_message, allowance, false)
+    }
+    pub fn inline_pictures(&self, remote: &str) -> Result<Value> {
+        self.download_files(remote, 24 << 20, JSON_ALLOWANCE, true)
+    }
+    fn download_files(&self, remote: &str, per_message: u64, allowance: u64, inline: bool) -> Result<Value> {
         use crate::attachments::{decoded_size, size_label, DOWNLOAD_LIMIT};
         let encoded = |size: u64| size.div_ceil(3) * 4;
+        let limit = if inline { crate::pictures::BYTES as u64 } else { DOWNLOAD_LIMIT };
+        let listed_limit = if inline { encoded(limit) + allowance } else { limit };
         // What all of one message's answers may add up to on the wire.
         let budget = encoded(per_message) + 16 * allowance;
         let mut spent = 0u64;
@@ -372,7 +635,14 @@ impl Graph {
         let mut files = vec![];
         let mut skipped = vec![];
         let mut total = 0u64;
+        let started = std::time::Instant::now();
         for a in listed {
+            if inline {
+                if files.len() >= 16 || started.elapsed().as_secs() >= 15 { break; }
+                if a["isInline"] != true {
+                    continue;
+                }
+            }
             // Shown in messages only; files on disk get crate::attachments::safe_name.
             let name: String = val(&a, "/name").chars().filter(|c| !c.is_control()).take(120).collect();
             let size = a["size"].as_u64();
@@ -395,15 +665,15 @@ impl Graph {
                 skipped.push(format!("{name} didn't come with its size, so Bareed didn't download it."));
                 continue;
             };
-            if size > DOWNLOAD_LIMIT {
+            if size > listed_limit {
                 skipped.push(format!(
                     "{name} ({}) is larger than the {} Bareed downloads.",
                     size_label(size),
-                    size_label(DOWNLOAD_LIMIT)
+                    size_label(limit)
                 ));
                 continue;
             }
-            if total + size > per_message {
+            if !inline && total + size > per_message {
                 skipped.push(format!(
                     "{name} ({}) would take this message past the {} Bareed downloads per message.",
                     size_label(size),
@@ -415,7 +685,7 @@ impl Graph {
                 format!("{name} would take this message past the {} Bareed downloads per message.", size_label(per_message))
             };
             let left = budget.saturating_sub(spent);
-            let cap = encoded(size) + allowance;
+            let cap = encoded(size.min(limit)) + allowance;
             if cap > left {
                 skipped.push(past_message());
                 continue;
@@ -431,19 +701,25 @@ impl Graph {
                 return Err(format!("Microsoft didn't return the contents of {name}. Try again.").into());
             };
             // The listed size counts the whole attachment record; check the file itself too.
-            let actual = decoded_size(&bytes);
-            if actual > DOWNLOAD_LIMIT {
-                skipped.push(format!("{name} is larger than the {} Bareed downloads.", size_label(DOWNLOAD_LIMIT)));
+            let actual = decoded_size(bytes.trim());
+            if actual > limit {
+                skipped.push(format!("{name} is larger than the {} Bareed downloads.", size_label(limit)));
                 continue;
             }
-            if total + actual.max(size) > per_message {
+            // Graph may count the base64 and metadata in its listing.
+            let charge = if inline { actual } else { actual.max(size) };
+            if total + charge > per_message {
                 skipped.push(past_message());
                 continue;
             }
-            total += actual.max(size);
-            files.push(json!({"name":val(&file, "/name"),
+            total += charge;
+            let mut entry = json!({"name":val(&file, "/name"),
                 "contentType":crate::attachments::content_type_or(&val(&file, "/contentType"), &name),
-                "contentBytes":bytes,"isInline":file["isInline"] == true}));
+                "contentBytes":bytes,"isInline":file["isInline"] == true || a["isInline"] == true});
+            if file["contentId"].is_string() {
+                entry["contentId"] = file["contentId"].take();
+            }
+            files.push(entry);
         }
         Ok(json!({"attachments":files,"skipped":skipped}))
     }
@@ -454,18 +730,18 @@ impl Graph {
     /// request in an upload session.
     pub fn send(&self, draft: &Value) -> Result<()> {
         let files = draft["attachments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
         if Self::inline_size(draft, files)? >= INLINE_LIMIT {
             return self.send_large(draft, files, |_| Ok(())).map(drop);
         }
-        self.send_inline(draft)
+        self.send_inline(draft, &ids)
     }
     /// The size of the one-request form of a message, as sent: counted
     /// without copying the files.
     fn inline_size(draft: &Value, files: &[Value]) -> Result<u64> {
         let mut size = json_size(&json!({"message":Self::message(draft)?}));
         for a in files {
-            let shell = json!({"@odata.type":"#microsoft.graph.fileAttachment","name":a["name"],
-                "contentType":a["contentType"],"contentBytes":""});
+            let shell = Self::file_shell(a, None);
             size += json_size(&shell) + json_size(&a["contentBytes"]) + 2;
         }
         // Room for the attachments array itself.
@@ -474,7 +750,7 @@ impl Graph {
     fn message(draft: &Value) -> Result<Value> {
         let mut msg = json!({"subject":val(draft, "/subject"),"body":{"contentType":"Text","content":val(draft, "/body")}});
         if !val(draft, "/html").is_empty() {
-            msg["body"] = json!({"contentType":"HTML","content":val(draft, "/html")});
+            msg["body"] = json!({"contentType":"HTML","content":mime::outgoing(&val(draft, "/html"))});
         }
         for field in ["to", "cc", "bcc"] {
             msg[format!("{field}Recipients")] = mime::graph_recipients(&val(draft, &format!("/{field}")))?;
@@ -580,6 +856,8 @@ impl Graph {
     /// earlier failures are plain errors and the server draft is removed.
     fn send_large(&self, draft: &Value, files: &[Value], prepared: impl FnOnce(&str) -> Result<()>) -> Result<String> {
         let msg = Self::message(draft)?;
+        let ids = crate::pictures::references(&mime::outgoing(draft["html"].as_str().unwrap_or("")));
+        let ids = &ids;
         let reply = Self::reply_method(draft)?;
         let patch_reply = reply.is_some() && draft["sendAt"].is_number();
         let created = match reply {
@@ -605,7 +883,7 @@ impl Graph {
                 self.req("PATCH", &path, &[], Some(&msg))?;
             }
             for file in files {
-                self.upload(&path, file)?;
+                self.upload(&path, file, ids)?;
             }
             prepared(&id)
         };
@@ -641,16 +919,38 @@ impl Graph {
             )))),
         }
     }
+    fn with_cid(
+        mut object: Value,
+        file: &Value,
+        ids: Option<&std::collections::HashSet<String>>,
+    ) -> Value {
+        if let Some(cid) = crate::pictures::inline_id(file)
+            .filter(|id| ids.is_none_or(|set| set.contains(&id.to_ascii_lowercase())))
+        {
+            object["isInline"] = json!(true);
+            object["contentId"] = json!(cid);
+        }
+        object
+    }
+    fn file_shell(file: &Value, ids: Option<&std::collections::HashSet<String>>) -> Value {
+        Self::with_cid(
+            json!({"@odata.type":"#microsoft.graph.fileAttachment","name":file["name"],
+                "contentType":file["contentType"].as_str().unwrap_or("application/octet-stream"),
+                "contentBytes":""}),
+            file,
+            ids,
+        )
+    }
     /// Adds one file to a server draft the way Microsoft documents it: a file
     /// under 3 MB in one POST (its base64 request stays under Graph's 4 MB
     /// limit), 3 MB or more through an upload session in chunks.
-    fn upload(&self, message: &str, file: &Value) -> Result<()> {
+    fn upload(&self, message: &str, file: &Value, ids: &std::collections::HashSet<String>) -> Result<()> {
         let name = val(file, "/name");
         let kind = crate::attachments::content_type_or(&val(file, "/contentType"), &name).to_owned();
         let b64 = file["contentBytes"].as_str().unwrap_or("");
         let shell = json!({"@odata.type":"#microsoft.graph.fileAttachment","name":name,"contentType":kind,"contentBytes":""});
         if crate::attachments::decoded_size(b64) < INLINE_LIMIT {
-            let mut request = shell;
+            let mut request = Self::with_cid(shell, file, Some(ids));
             request["contentBytes"] = json!(b64);
             let r = self.call("POST", &format!("{message}/attachments"), &[], Some(&request))??;
             let status = r.status().as_u16();
@@ -664,7 +964,7 @@ impl Graph {
         let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim())
             .map_err(|_| "An attachment is damaged.")?;
         let session = self.req("POST", &format!("{message}/attachments/createUploadSession"), &[],
-            Some(&json!({"AttachmentItem":{"attachmentType":"file","name":name,"size":bytes.len(),"contentType":kind}})))?;
+            Some(&json!({"AttachmentItem":Self::with_cid(json!({"attachmentType":"file","name":name,"size":bytes.len(),"contentType":kind}), file, Some(ids))})))?;
         let url = val(&session, "/uploadUrl");
         if url.is_empty() {
             return Err("Microsoft didn't start the upload. Try again.".into());
@@ -707,15 +1007,17 @@ impl Graph {
         }
         Ok(())
     }
-    fn send_inline(&self, draft: &Value) -> Result<()> {
+    fn send_inline(&self, draft: &Value, ids: &std::collections::HashSet<String>) -> Result<()> {
         let mut msg = Self::message(draft)?;
         msg["attachments"] = json!(draft["attachments"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|a| json!({"@odata.type":"#microsoft.graph.fileAttachment","name":a["name"],
-                "contentType":a["contentType"].as_str().unwrap_or("application/octet-stream"),
-                "contentBytes":a["contentBytes"]}))
+            .map(|a| {
+                let mut file = Self::file_shell(a, Some(ids));
+                file["contentBytes"] = a["contentBytes"].clone();
+                file
+            })
             .collect::<Vec<_>>());
         let path = match Self::reply_method(draft)? {
             Some((source, method)) => format!("/me/messages/{}/{method}", quote(&source)),
@@ -898,6 +1200,51 @@ impl Graph {
         }
         Ok(result)
     }
+    /// Lists the user's Focused Inbox sender overrides from Microsoft Graph.
+    pub fn classification_overrides(&self) -> Result<Vec<Value>> {
+        let mut out = vec![];
+        self.pages("/me/inferenceClassification/overrides", &[], |item| {
+            out.push(item);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+    /// Creates or updates a Focused Inbox override ("Always move to Focused/Other")
+    /// for a sender via `/me/inferenceClassification/overrides`.
+    pub fn set_classification_override(&self, address: &str, name: &str, classify_as: &str) -> Result<Value> {
+        let address = address.trim();
+        if address.is_empty() {
+            return Err("Missing sender address.".into());
+        }
+        let Some(classify_as) = crate::focused::normalize(classify_as) else {
+            return Err("Unknown inbox tab.".into());
+        };
+        let existing = self.classification_overrides()?.into_iter().find(|o| {
+            val(o, "/senderEmailAddress/address").eq_ignore_ascii_case(address)
+                && !val(o, "/id").is_empty()
+        });
+        if let Some(found) = existing {
+            let id = val(&found, "/id");
+            let answer = self.req(
+                "PATCH",
+                &format!("/me/inferenceClassification/overrides/{}", quote(&id)),
+                &[],
+                Some(&json!({"classifyAs":classify_as})),
+            )?;
+            if answer.is_object() && !val(&answer, "/id").is_empty() {
+                return Ok(answer);
+            }
+            let mut updated = found;
+            updated["classifyAs"] = json!(classify_as);
+            return Ok(updated);
+        }
+        let sender_name = if name.trim().is_empty() { address } else { name.trim() };
+        let body = json!({
+            "classifyAs": classify_as,
+            "senderEmailAddress": {"name": sender_name, "address": address}
+        });
+        self.req("POST", "/me/inferenceClassification/overrides", &[], Some(&body))
+    }
     /// The automatic replies setting: GET /me/mailboxSettings, in Bareed's
     /// shape (see `autoreply`).
     pub fn auto_replies(&self) -> Result<Value> {
@@ -1012,6 +1359,11 @@ pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Resul
                 if m.get("flag").is_some() {
                     m["flagged"] = json!(m["flag"]["flagStatus"] == "flagged");
                 }
+                if let Some(raw) = m["inferenceClassification"].as_str() {
+                    if let Some(tab) = crate::focused::normalize(raw) {
+                        m["inferenceClassification"] = json!(tab);
+                    }
+                }
                 io.emit(&json!({"message":m,"incoming":folder["role"] == "inbox"}))?;
             }
             match page["@odata.nextLink"].as_str() {
@@ -1088,10 +1440,13 @@ fn html_body(m: &mut Value) {
         return;
     };
     if val(m, "/body/contentType").eq_ignore_ascii_case("html") {
+        let pictures = mime::picture_html(content);
         let html = mime::safe_html(content);
+        m["pictureHtml"] = json!(pictures);
         m["body"] = json!({"contentType":"text","content":crate::rich::plain(&html)});
         m["html"] = json!(html);
     } else {
+        m["pictureHtml"] = json!("");
         m["html"] = json!("");
     }
 }
