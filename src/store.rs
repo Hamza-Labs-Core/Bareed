@@ -4208,10 +4208,10 @@ impl Store {
     #[cfg(test)]
     pub fn all_keys_for_account(&self, account: &str) -> usize {
         [
-            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat",
+            "alias", "auto-replies", "backfill", "picture-sync", "brief", "calendars", "conv", "convstat",
             "correspondent", "cursor", "dirty", "focused-reindex", "label", "list",
             "members", "msgid", "organizer-version", "override", "pending", "record",
-            "refby", "reindex", "reminded", "remote", "search", "sequence", "signature",
+            "refby", "reindex", "reminded", "remote", "search", "sequence", "signature", "pictures",
             "tablist", "tabstat", "tabthread", "thread", "topic", "woke",
         ]
         .into_iter()
