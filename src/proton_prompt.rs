@@ -187,7 +187,9 @@ fn captcha(url: &str, profile: &str) -> Result<()> {
             }
             const webview = window.chrome?.webview;
             const send = webview ? webview.postMessage.bind(webview) : window.ipc.postMessage.bind(window.ipc);
-            const forward = (origin, data) => send(JSON.stringify({nonce: 'NONCE', origin, data}));
+            const forward = (origin, data) => {
+                try { send(JSON.stringify({nonce: 'NONCE', origin, data})); } catch {}
+            };
             window.addEventListener('message', e => {
                 if (e.origin === location.origin || e.origin === 'https://verify-api.proton.me')
                     forward(e.origin, e.data);
@@ -239,28 +241,68 @@ fn captcha(url: &str, profile: &str) -> Result<()> {
     };
     #[cfg(not(target_os = "linux"))]
     let view = builder.build(&window)?;
+    // Proton posts the same solution more than once (pm_captcha, then
+    // HUMAN_VERIFICATION_SUCCESS), and tao keeps delivering queued events
+    // after Exit. Only the first completion or cancellation counts.
+    let mut view = Some(view);
+    let mut done = Once::default();
     events.run(move |event, _, flow| {
-        let _keep_alive = (&window, &view);
+        let _keep_alive = &window;
+        if done.finished() {
+            *flow = ControlFlow::Exit;
+            return;
+        }
         *flow = ControlFlow::Wait;
-        match event {
+        let finished = match event {
             Event::UserEvent(token) => {
-                let _ = std::io::stdout().lock().write_all(token.as_bytes());
-                let _ = std::io::stdout().flush();
-                *flow = ControlFlow::Exit;
+                if done.take() {
+                    let _ = std::io::stdout().lock().write_all(token.as_bytes());
+                    let _ = std::io::stdout().flush();
+                }
+                true
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => *flow = ControlFlow::Exit,
-            _ => {}
+            } => {
+                done.take();
+                true
+            }
+            _ => false,
+        };
+        if finished {
+            // Close the WebView2 controller before exit so its profile folder can be removed.
+            drop(view.take());
+            *flow = ControlFlow::Exit;
         }
     })
+}
+
+/// A completion that can be claimed once.
+#[derive(Default)]
+struct Once(bool);
+impl Once {
+    fn take(&mut self) -> bool {
+        !std::mem::replace(&mut self.0, true)
+    }
+    fn finished(&self) -> bool {
+        self.0
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_the_first_completion_is_written() {
+        let mut done = Once::default();
+        assert!(!done.finished());
+        assert!(done.take());
+        assert!(done.finished());
+        assert!(!done.take(), "a second pm_captcha or HUMAN_VERIFICATION_SUCCESS is ignored");
+    }
 
     #[test]
     fn frame_origins() {

@@ -389,8 +389,9 @@ impl Client {
 fn attachment_signature(file: &Value, addresses: &[SignedSecretKey]) -> Result<DetachedSignature> {
     let encrypted = val(file, "/EncSignature");
     if !encrypted.is_empty() {
+        let encrypted = encrypted.trim();
         let mut signed = if encrypted.starts_with("-----BEGIN") {
-            decrypt(Message::from_string(&encrypted)?.0, addresses)?
+            decrypt(Message::from_string(encrypted)?.0, addresses)?
         } else {
             decrypt(
                 Message::from_bytes(std::io::Cursor::new(B64.decode(encrypted)?))?,
@@ -398,15 +399,18 @@ fn attachment_signature(file: &Value, addresses: &[SignedSecretKey]) -> Result<D
             )?
         };
         let clear = read(&mut signed)?;
-        return if clear.starts_with(b"-----BEGIN") {
-            Ok(DetachedSignature::from_string(std::str::from_utf8(&clear)?)?.0)
+        // Binary signatures start with a packet tag (high bit set), so only armour can have leading space.
+        let armored = clear.trim_ascii();
+        return if armored.starts_with(b"-----BEGIN") {
+            Ok(DetachedSignature::from_string(std::str::from_utf8(armored)?)?.0)
         } else {
             Ok(DetachedSignature::from_bytes(&clear[..])?)
         };
     }
     let sig = required(file, "/Signature")?;
+    let sig = sig.trim();
     if sig.starts_with("-----BEGIN") {
-        Ok(DetachedSignature::from_string(&sig)?.0)
+        Ok(DetachedSignature::from_string(sig)?.0)
     } else {
         Ok(DetachedSignature::from_bytes(&B64.decode(sig)?[..])?)
     }
