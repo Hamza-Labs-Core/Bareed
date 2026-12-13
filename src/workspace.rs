@@ -40,7 +40,7 @@ fn time_fields(at: &Value) -> Vec<Field> {
     ]
 }
 fn chosen_time(choice: &str, custom: &str) -> Result<i64> {
-    crate::timed::when(choice, custom, chrono::Utc::now(), &jiff::tz::TimeZone::try_system()?)
+    crate::timed::when(choice, custom, chrono::Utc::now(), &crate::zones::local()?)
 }
 const INVITE: &str = "Invite people (email addresses, separated by commas)";
 const RESPOND: &str = "Respond to invitation";
@@ -768,6 +768,9 @@ impl Workspace {
                                     .to_string())
                                 .unwrap_or_default()
                         );
+                        if v["wakeAt"].is_number() {
+                            info.push_str(&format!(" - Wakes {}", crate::timed::display(&v["wakeAt"])));
+                        }
                         if confirmed_invitation(&v) {
                             info.push_str("   ·   Meeting invitation");
                         } else if v["meeting"].is_null()
@@ -803,6 +806,9 @@ impl Workspace {
                         }
                         body = val(&v, "/body");
                         self.show_attachments(&v, ui);
+                        if let Some(note) = v["deliveryNote"].as_str() {
+                            info.push_str(&format!(" - {note}"));
+                        }
                         if v["delivery"].is_string() {
                             info.push_str(" · Check Sent before resending");
                         }
@@ -880,7 +886,9 @@ impl Workspace {
             ("Accounts", false) => &["Add account"],
             ("Rules", true) => &["New", "Edit", "Toggle", "Run on folder", "Delete"],
             ("Rules", false) => &["New"],
-            ("Drafts", true) if self.folder == "@scheduled" => &["Edit time", "Send now", "Cancel send"],
+            ("Drafts", true) if self.folder == "@scheduled" => {
+                &["Edit time", "Cancel & edit", "Send now", "Cancel send"]
+            }
             ("Drafts", true) => &["Compose", "Edit", "Delete"],
             ("Drafts", false) => &["Compose"],
             ("Settings", _) => &[],
@@ -1066,29 +1074,35 @@ impl Workspace {
                 return Ok(Some(target.job(&self.folder, change)));
             }
             "Edit time" | "Snooze" => self.dialog(ui, action, time_fields(&v["sendAt"]), None, &["Cancel", "Confirm"]),
-            "Send now" | "Cancel send" => {
+            "Send now" | "Cancel send" | "Cancel & edit" => {
                 return Ok(Some(
-                    json!({"op":"schedule-change","id":id,"revision":v["revision"],"cancel":action=="Cancel send"}),
+                    json!({"op":"schedule-change","id":id,"revision":v["revision"],"cancel":action!="Send now","edit":action=="Cancel & edit"}),
                 ))
             }
-            "Unsnooze" => return Ok(Some(json!({"op":"wake","id":id,"at":v["wakeAt"]}))),
-            "More" => self.dialog(
-                ui,
-                "Message actions",
-                vec![choose(
-                    "Action",
-                    &[
-                        "Toggle read",
-                        "Toggle star",
-                        if v["wakeAt"].is_number() { "Unsnooze" } else { "Snooze" },
-                        "Move",
-                        "New folder",
-                        "Run on folder",
-                    ],
-                )],
-                None,
-                &["Cancel", "Continue"],
-            ),
+            "Unsnooze" => return Ok(Some(self.timed_job("wake", Value::Null)?)),
+            "More" => {
+                let mut actions = vec!["Toggle read", "Toggle star"];
+                if self.role("inbox").as_deref() == Some(&self.folder) {
+                    actions.push("Snooze");
+                } else if self.folder == "@snoozed"
+                    || self.current().folders.iter().any(|(id, name, _)| {
+                        id == &self.folder
+                            && (name.eq_ignore_ascii_case("Snoozed")
+                                || (self.current().provider == "proton"
+                                    && name.eq_ignore_ascii_case("Folders/Snoozed")))
+                    })
+                {
+                    actions.push("Unsnooze");
+                }
+                actions.extend(["Move", "New folder", "Run on folder"]);
+                self.dialog(
+                    ui,
+                    "Message actions",
+                    vec![choose("Action", &actions)],
+                    None,
+                    &["Cancel", "Continue"],
+                );
+            }
             "Move" | "Run on folder" => {
                 let fs: Vec<_> = self
                     .current()
@@ -1126,7 +1140,7 @@ impl Workspace {
                 if action == "Edit" && (self.writes_pending > 0 || self.stale_draft(&id, &v)) {
                     return Err("Wait for the draft to finish saving.".into());
                 }
-                if action == "Edit" && (v["delivery"].is_string() || v["scheduledAt"].is_string()) {
+                if action == "Edit" && (v["delivery"].is_string() || v["sendAt"].is_number()) {
                     return Err("This draft is locked by its delivery status.".into());
                 }
                 let long = v["moreText"] == true || v["textPart"].as_u64().unwrap_or(0) > 0;
@@ -1408,8 +1422,11 @@ impl Workspace {
         let mut body = match form.as_str() {
             "Edit time" | "Snooze" => {
                 let at = chosen_time(&f(0), &f(1))?;
+                if form == "Snooze" {
+                    return Ok(Some(self.timed_job("snooze", json!(at))?));
+                }
                 return Ok(Some(
-                    json!({"op":if form=="Snooze"{"snooze"}else{"schedule-change"},"id":id,"revision":self.selected["revision"],"at":at}),
+                    json!({"op":"schedule-change","id":id,"revision":self.selected["revision"],"at":at}),
                 ));
             }
             "Message actions" => {
@@ -1963,6 +1980,13 @@ impl Workspace {
     }
     /// What the toolbar's folder actions act on: the picked list row, not
     /// the message the reading pane shows.
+    fn timed_job(&self, op: &str, at: Value) -> Result<Value> {
+        let target = self.list_target().ok_or("Select an item first.")?;
+        let mut request = target.job(&self.folder, Value::Null);
+        request["op"] = json!(op);
+        request["at"] = at;
+        Ok(request)
+    }
     fn list_target(&self) -> Option<ListTarget> {
         list_target(&self.section, &self.entries, &self.row_id, self.row_child, &self.selected_id, &self.selected)
     }

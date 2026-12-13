@@ -63,10 +63,14 @@ fn split_key(mut bytes: &[u8]) -> Vec<&[u8]> {
     }
     out
 }
-fn received_micros(msg: &Value) -> i64 {
-    if let Some(woke) = msg["wokeAt"].as_i64() {
-        return woke;
+fn mail_preview(v: &Value) -> String {
+    if v["wakeAt"].is_number() {
+        format!("Wakes {} - {}", crate::timed::display(&v["wakeAt"]), val(v, "/preview"))
+    } else {
+        val(v, "/preview")
     }
+}
+fn received_micros(msg: &Value) -> i64 {
     DateTime::parse_from_rfc3339(&val(msg, "/receivedDateTime"))
         .map(|d| d.timestamp_micros())
         .unwrap_or(0)
@@ -352,6 +356,21 @@ impl Store {
         let indexed = key(&["settings", "conversation-index"]);
         if store.db.get(&indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
             store.db.put(indexed, b"1")?;
+        }
+        // Open runs on the storage worker before any provider job can claim a draft.
+        for account in store.accounts()? {
+            for row in store.rows(key(&["record", &account.id, "drafts"])) {
+                let Ok(d) = store.unpack(&row?.1) else { continue };
+                if d["delivery"] == "sending" {
+                    let id = val(&d, "/id");
+                    let result = if d["serverSchedule"].is_string() {
+                        "recover"
+                    } else {
+                        "uncertain"
+                    };
+                    store.finish_send(&account.id, &id, result, Value::Null)?;
+                }
+            }
         }
         Ok(store)
     }
@@ -930,7 +949,7 @@ impl Store {
     fn listing(&self, account: &str, id: &str, msg: &Value, group: &str) -> (Vec<Vec<u8>>, Value) {
         let folder = val(msg, "/folder");
         let date = val(msg, "/receivedDateTime");
-        let stamp = received_micros(msg);
+        let stamp = msg["wokeAt"].as_i64().unwrap_or_else(|| received_micros(msg));
         let sort = format!("{:016x}", !(stamp.max(0) as u64));
         let mut sender = val(msg, "/from/emailAddress/name");
         let address = val(msg, "/from/emailAddress/address");
@@ -946,7 +965,7 @@ impl Store {
             .take(120)
             .map(|c| if c.is_whitespace() { ' ' } else { c })
             .collect();
-        let brief = json!({"id":id,"title":title,"sender":sender,"address":address,"date":date,"read":msg["isRead"],"flagged":msg["flagged"] == true,"preview":preview});
+        let brief = json!({"id":id,"title":title,"wakeAt":msg["wakeAt"],"sender":sender,"address":address,"date":date,"read":msg["isRead"],"flagged":msg["flagged"] == true,"preview":preview});
         let mut keys = vec![key(&["list", account, &folder, &sort, id])];
         if msg["flagged"] == true {
             keys.push(key(&["list", account, "@star", &sort, id]));
@@ -975,8 +994,16 @@ impl Store {
     fn thread_keys(&self, account: &str, id: &str, msg: &Value, group: &str) -> Vec<Vec<u8>> {
         let folder = val(msg, "/folder");
         let sort = format!("{:016x}", !(received_micros(msg).max(0) as u64));
+        let list_sort = msg["wokeAt"].as_i64().map(|t| format!("{:016x}", !(t.max(0) as u64)));
         vec![
-            key(&["thread", account, &folder, &sort, group, id]),
+            key(&[
+                "thread",
+                account,
+                &folder,
+                list_sort.as_ref().unwrap_or(&sort),
+                group,
+                id,
+            ]),
             self.member_key(account, id, msg, group),
             key(&["members", account, group, &sort, id, &folder]),
         ]
@@ -1491,7 +1518,7 @@ impl Store {
                     meta: val(&v, "/date").chars().take(10).collect(),
                     unread: v["read"] != true,
                     flagged: v["flagged"] == true,
-                    preview: val(&v, "/preview"),
+                    preview: mail_preview(&v),
                     conversation: tag.clone(),
                     count: 1,
                     child: true,
@@ -1560,8 +1587,18 @@ impl Store {
     /// arrived or moved since is left alone. Records are locked in key
     /// order, and a lock conflict is retried. Returns how many messages it
     /// covered.
-    pub fn conversation_action(&self, account: &str, folder: &str, tag: &str, ids: &[String], action: &Value) -> Result<usize> {
-        if !matches!(val(action, "/type").as_str(), "mark read" | "mark unread" | "flag" | "unflag" | "move") {
+    pub fn conversation_action(
+        &self,
+        account: &str,
+        folder: &str,
+        tag: &str,
+        ids: &[String],
+        action: &Value,
+    ) -> Result<usize> {
+        if !matches!(
+            val(action, "/type").as_str(),
+            "mark read" | "mark unread" | "flag" | "unflag" | "move" | "snooze" | "wake"
+        ) {
             return Err("Unknown conversation action".into());
         }
         let mut ids = ids.to_vec();
@@ -1702,7 +1739,7 @@ impl Store {
                 meta: val(&v, "/date").chars().take(10).collect(),
                 unread: v["read"] != true,
                 flagged: v["flagged"] == true,
-                preview: val(&v, "/preview"),
+                preview: mail_preview(&v),
                 ..Default::default()
             });
             if out.len() > PAGE {
@@ -1986,6 +2023,46 @@ impl Store {
         action: &Value,
     ) -> Result<()> {
         let (field, value) = match val(action, "/type").as_str() {
+            "snooze" => {
+                if msg["folder"] != action["inbox"] {
+                    return Err("Select a message in Inbox.".into());
+                }
+                self.apply(
+                    tx,
+                    account,
+                    id,
+                    msg,
+                    &json!({"type":"move","value":action["value"],"source":action["inbox"]}),
+                )?;
+                msg["wakeAt"] = action["at"].clone();
+                tx.put(
+                    Self::record_key(account, "wake", id),
+                    self.pack(&json!({"id":id,"at":action["at"],"inbox":action["inbox"]})),
+                )?;
+                return Ok(());
+            }
+            "wake" => {
+                if !msg["wakeAt"].is_number() || (action["at"].is_number() && msg["wakeAt"] != action["at"]) {
+                    return Ok(());
+                }
+                let source = msg["folder"].clone();
+                self.apply(
+                    tx,
+                    account,
+                    id,
+                    msg,
+                    &json!({"type":"move","value":action["inbox"],"source":source}),
+                )?;
+                self.apply(
+                    tx,
+                    account,
+                    id,
+                    msg,
+                    &json!({"type":"mark unread","source":action["inbox"]}),
+                )?;
+                msg["wokeAt"] = action["now"].clone();
+                return Ok(());
+            }
             "mark read" => ("isRead", json!(true)),
             "mark unread" => ("isRead", json!(false)),
             "flag" => ("flagged", json!(true)),
@@ -2017,43 +2094,21 @@ impl Store {
     pub fn mail_action(&self, account: &str, id: &str, action: Value) -> Result<()> {
         self.retrying(|| {
             let tx = self.tx();
-            let bytes = tx
-                .get_for_update(Self::record_key(account, "Mail", id), true)?
-                .ok_or("Message not found")?;
-            let old = self.unpack(&bytes)?;
+            let bytes = tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
+            if action["type"] == "wake" && action["at"].is_number() {
+                let k = Self::record_key(account, "wake", id);
+                if let Some(timer) = tx.get_for_update(&k, true)? {
+                    if self.unpack(&timer)?["at"] == action["at"] {
+                        tx.delete(k)?;
+                    }
+                }
+                if bytes.is_none() {
+                    return self.commit(tx);
+                }
+            }
+            let old = self.unpack(&bytes.ok_or("Message not found")?)?;
             let mut msg = old.clone();
             match action["type"].as_str() {
-                Some("snooze") => {
-                    if msg["folder"] != action["inbox"] {
-                        return Err("Select a message in Inbox.".into());
-                    }
-                    self.apply(
-                        &tx,
-                        account,
-                        id,
-                        &mut msg,
-                        &json!({"type":"move","value":action["value"]}),
-                    )?;
-                    msg["wakeAt"] = action["at"].clone();
-                    tx.put(
-                        Self::record_key(account, "wake", id),
-                        self.pack(&json!({"id":id,"at":action["at"],"inbox":action["inbox"]})),
-                    )?;
-                }
-                Some("wake") => {
-                    if !msg["wakeAt"].is_number() || msg["wakeAt"] != action["at"] {
-                        return Ok(());
-                    }
-                    self.apply(
-                        &tx,
-                        account,
-                        id,
-                        &mut msg,
-                        &json!({"type":"move","value":action["inbox"]}),
-                    )?;
-                    self.apply(&tx, account, id, &mut msg, &json!({"type":"mark unread"}))?;
-                    msg["wokeAt"] = action["now"].clone();
-                }
                 Some("resolve") => {
                     if msg["folder"] == "@snoozed" {
                         msg["folder"] = action["value"].clone();
@@ -2263,6 +2318,17 @@ impl Store {
     pub fn pending(&self, account: &str) -> Result<Vec<(Vec<u8>, Value)>> {
         self.pending_after(account, None)
     }
+    // A due tick retries timed moves without enabling periodic sync for
+    // unrelated edits in mailboxes set to manual refresh.
+    pub fn has_pending_moves(&self, account: &str) -> Result<bool> {
+        for row in self.rows(key(&["pending", account])) {
+            let job = self.unpack(&row?.1)?;
+            if job["action"]["source"].is_string() || job["action"]["value"] == "@snoozed" {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     pub fn pending_after(
         &self,
         account: &str,
@@ -2338,6 +2404,62 @@ impl Store {
         tx.delete(key(&["brief", account, &id]))?;
         tx.delete(rk)?;
         self.commit(tx)
+    }
+    /// Resolve a conditional move and its dependent flag change together.
+    /// If IMAP already synced the new UID, keep that copy and retire this one.
+    pub fn source_gone(&self, account: &str, id: &str, job: &[u8], ack: &Value) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let mk = Self::record_key(account, "Mail", id);
+            let old = self.unpack(&tx.get_for_update(&mk, true)?.ok_or("Message disappeared")?)?;
+            if tx.get_for_update(job, true)?.is_none() {
+                return Ok(());
+            }
+            let remote = val(ack, "/remote");
+            let rk = key(&["remote", account, &remote]);
+            let keep = !remote.is_empty() && tx.get_for_update(&rk, true)?.is_none_or(|ptr| ptr == id.as_bytes());
+            let mut remaining = 0_u64;
+            for k in self.tx_keys(&tx, key(&["pending", account]))? {
+                let Some(bytes) = tx.get(&k)? else { continue };
+                let pending = self.unpack(&bytes)?;
+                if pending["message"] == id {
+                    if !keep || pending["action"]["source"].is_string() {
+                        tx.delete(k)?;
+                    } else {
+                        remaining += 1;
+                    }
+                }
+            }
+            let dirty = key(&["dirty", account, id]);
+            if remaining == 0 {
+                tx.delete(dirty)?;
+            } else {
+                tx.put(dirty, remaining.to_be_bytes())?;
+            }
+            tx.delete(Self::record_key(account, "wake", id))?;
+            tx.delete(key(&["remote", account, &val(&old, "/remote")]))?;
+            if keep {
+                let mut msg = old.clone();
+                msg["remote"] = json!(remote);
+                msg["folder"] = ack["folder"].clone();
+                if ack["isRead"].is_boolean() {
+                    msg["isRead"] = ack["isRead"].clone();
+                }
+                for field in ["wakeAt", "wokeAt"] {
+                    msg.as_object_mut().ok_or("Malformed message")?.remove(field);
+                }
+                tx.put(rk, id.as_bytes())?;
+                self.write_mail(&tx, account, id, Some(&old), &msg)?;
+            } else {
+                self.unlist(&tx, account, id, &old)?;
+                for k in self.refby_keys(account, id, &old) {
+                    tx.delete(k)?;
+                }
+                tx.delete(mk)?;
+                tx.delete(key(&["brief", account, id]))?;
+            }
+            self.commit(tx)
+        })
     }
     pub fn ack(&self, account: &str, id: &str, k: &[u8], remote: &str) -> Result<()> {
         let tx = self.tx();
@@ -2471,12 +2593,55 @@ impl Store {
         tx.delete(key(&["remote", account, &remote]))?;
         self.commit(tx)
     }
+    pub fn checkpoint_send(&self, account: &str, id: &str, remote: &str) -> Result<()> {
+        let tx = self.tx();
+        let k = Self::record_key(account, "drafts", id);
+        let mut d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(STALE_DRAFT)?)?;
+        if d["delivery"] != "sending" || remote.is_empty() {
+            return Err(STALE_DRAFT.into());
+        }
+        d["serverSchedule"] = json!(remote);
+        tx.put(k, self.pack(&d))?;
+        self.commit(tx)
+    }
+    pub fn timer_draft(&self, account: &str, id: &str, item: &Value) -> Result<Option<Value>> {
+        if let Some(bytes) = self.db.get(Self::record_key(account, "drafts", id))? {
+            let d = self.unpack(&bytes)?;
+            if d["revision"] == item["revision"]
+                && d["delivery"].is_null()
+                && d["sendAt"].is_i64()
+                && (d["recovering"] == true
+                    || d["cancelling"] == true
+                    || d.get("retryAt").unwrap_or(&d["sendAt"]) == &item["at"])
+            {
+                return Ok(Some(d));
+            }
+        }
+        self.discard_timer(account, "outbox", item)?;
+        Ok(None)
+    }
+    /// Discard only the exact timer we observed, preserving concurrent edits.
+    pub fn discard_timer(&self, account: &str, kind: &str, item: &Value) -> Result<()> {
+        let tx = self.tx();
+        let k = Self::record_key(account, kind, &val(item, "/id"));
+        if let Some(bytes) = tx.get_for_update(&k, true)? {
+            if self.unpack(&bytes)? == *item {
+                tx.delete(k)?;
+            }
+        }
+        self.commit(tx)
+    }
     fn index_send(&self, tx: &Tx, account: &str, id: &str, draft: &Value, claimed: bool) -> Result<()> {
         let k = Self::record_key(account, "outbox", id);
         if !claimed && draft["sendAt"].is_number() {
+            let at = if draft["cancelling"] == true || draft["recovering"] == true {
+                json!(0)
+            } else {
+                draft.get("retryAt").unwrap_or(&draft["sendAt"]).clone()
+            };
             tx.put(
                 k,
-                self.pack(&json!({"id":id,"at":draft["sendAt"],"revision":draft["revision"]})),
+                self.pack(&json!({"id":id,"at":at,"revision":draft["revision"]})),
             )?;
         } else {
             tx.delete(k)?;
@@ -2518,6 +2683,24 @@ impl Store {
         if draft["delivery"] != "sending" {
             return Ok(());
         }
+        let recover = result == "recover" || (result == "uncertain" && draft["serverSchedule"].is_string());
+        if result == "retry" || recover {
+            draft.as_object_mut().unwrap().remove("delivery");
+            if recover {
+                draft["recovering"] = json!(true);
+                if !draft["sendAt"].is_number() {
+                    // Interrupted Send now still needs an immediate server check.
+                    draft["sendAt"] = json!(0);
+                }
+            } else {
+                let attempt = draft["attempt"].as_u64().unwrap_or(0).min(6);
+                draft["attempt"] = json!(attempt + 1);
+                draft["retryAt"] = json!(sent["now"].as_i64().ok_or("Missing retry time")? + (60_i64 << attempt));
+            }
+            self.index_send(&tx, account, id, &draft, false)?;
+            tx.put(k, self.pack(&draft))?;
+            return self.commit(tx);
+        }
         if result == "scheduled" {
             draft.as_object_mut().unwrap().remove("delivery");
             draft["serverSchedule"] = sent["remote"].clone();
@@ -2525,7 +2708,10 @@ impl Store {
             tx.put(k, self.pack(&draft))?;
             return self.commit(tx);
         }
-        draft.as_object_mut().unwrap().remove("sendAt");
+        for field in ["sendAt", "serverSchedule", "retryAt", "attempt", "delivery"] {
+            draft.as_object_mut().unwrap().remove(field);
+        }
+        tx.delete(Self::record_key(account, "outbox", id))?;
         match result {
             "ok" => {
                 tx.delete(k)?;
@@ -2535,13 +2721,10 @@ impl Store {
                 }
             }
             "uncertain" => {
-                draft["delivery"] = json!("Check Sent before resending");
+                draft["deliveryNote"] = json!("May have been sent. Check Sent before resending.");
                 tx.put(k, self.pack(&draft))?;
             }
-            _ => {
-                draft.as_object_mut().unwrap().remove("delivery");
-                tx.put(k, self.pack(&draft))?;
-            }
+            _ => tx.put(k, self.pack(&draft))?,
         }
         self.commit(tx)
     }

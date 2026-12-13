@@ -128,6 +128,8 @@ pub struct ImapState {
     pub login_tls: Option<bool>,
     pub moved_to: Option<String>,
     pub snoozed_folder: bool,
+    pub gone: bool,
+    pub appended: Vec<u8>,
     /// The server acknowledges STORE but forgets the flag.
     pub forget_flags: bool,
 }
@@ -151,7 +153,20 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     continue;
                 }
                 ("LOGIN", _) => s.login_tls = Some(c.is_tls()),
-                ("CREATE", _) if rest.contains("Snoozed") => s.snoozed_folder = true,
+                ("CREATE", _) if rest.contains("Snoozed") => {
+                    if s.snoozed_folder {
+                        c.say(&format!("{tag} NO [ALREADYEXISTS] Folder exists"));
+                        continue;
+                    }
+                    s.snoozed_folder = true;
+                }
+                ("APPEND", _) => {
+                    assert!(rest.starts_with(r#""Sent Mail" (\Seen) "#));
+                    let n = rest.rsplit_once('{').unwrap().1.trim_end_matches('}').parse().unwrap();
+                    c.say("+ ready");
+                    s.appended = c.read_exact(n);
+                    c.line();
+                }
                 ("LIST", _) => {
                     if s.snoozed_folder {
                         c.say(r#"* LIST (\HasNoChildren) "/" "Folders/Snoozed""#);
@@ -168,6 +183,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged)] limited");
                 }
                 ("UID", "SEARCH") => c.say(if selected == "INBOX" { "* SEARCH 7" } else { "* SEARCH" }),
+                ("UID", "FETCH") if s.gone && selected == "Folders/Snoozed" => (),
                 ("UID", "FETCH") if selected == "Folders/Snoozed" => c.say("* 1 FETCH (UID 12 FLAGS ())"),
                 ("UID", "FETCH") if selected == "INBOX" => {
                     let flags = if s.seen { r"\Seen" } else { "" };
@@ -218,6 +234,7 @@ pub struct SmtpState {
     /// Hang up after the message data instead of answering.
     pub drop_after_data: bool,
     pub reject_data: bool,
+    pub defer_once: bool,
     /// Answer the message data with an unexpected positive code.
     pub odd_data_reply: bool,
 }
@@ -249,6 +266,10 @@ pub fn smtp(tls: Arc<ServerConfig>, state: Arc<Mutex<SmtpState>>) -> u16 {
                     c.say(if data.contains("refused") { "550 no such user" } else { "250 OK" });
                 }
                 "DATA" => {
+                    if std::mem::take(&mut state.lock().unwrap().defer_once) {
+                        c.say("451 temporarily unavailable");
+                        continue;
+                    }
                     c.say("354 send data");
                     let mut body = vec![];
                     while let Some(l) = c.line() {

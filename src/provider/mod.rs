@@ -119,7 +119,7 @@ pub fn main() -> ! {
     std::process::exit(0)
 }
 
-fn queue(io: &mut Io, mut apply: impl FnMut(&str, &Value) -> Result<String>) -> Result<()> {
+fn queue(io: &mut Io, mut apply: impl FnMut(&str, &Value) -> Result<Value>) -> Result<()> {
     io.emit(&json!({"ready":true}))?;
     loop {
         let job = io.receive()?;
@@ -129,7 +129,7 @@ fn queue(io: &mut Io, mut apply: impl FnMut(&str, &Value) -> Result<String>) -> 
         // Report each failure and keep going, so one bad message cannot
         // reorder or block later changes.
         match apply(&val(&job, "/remote"), &job["action"]) {
-            Ok(remote) => io.emit(&json!({"remote":remote}))?,
+            Ok(reply) => io.emit(&reply)?,
             Err(e) => io.emit(&json!({"error":e.to_string().chars().take(300).collect::<String>()}))?,
         }
     }
@@ -172,13 +172,22 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             };
             match op.as_str() {
                 "send" => {
-                    if data["body"]["sendAt"].is_number() {
-                        let remote = g.schedule(&data["body"])?;
+                    if data["body"]["sendAt"].is_number() || data["checkpoint"] == true {
+                        let remote = g.schedule(&data["body"], |remote| {
+                            if data["checkpoint"] == true {
+                                io.emit(&json!({"prepared":remote}))?;
+                                if io.receive()?["continue"] != true {
+                                    return Err("Scheduled send interrupted.".into());
+                                }
+                            }
+                            Ok(())
+                        })?;
                         return io.emit(&json!({"ok":true,"remote":remote}));
                     }
                     g.send(&data["body"])?;
                     io.emit(&json!({"ok":true}))
                 }
+                "schedule-state" => io.emit(&json!({"state":g.schedule_state(&val(&data,"/remote"))?})),
                 "cancel-schedule" => {
                     g.cancel_schedule(&val(&data, "/remote"))?;
                     io.emit(&json!({"ok":true}))
@@ -186,7 +195,16 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 "attachments" => io.emit(&g.attachments(&val(&data, "/remote"))?),
                 "queue" => queue(io, |remote, action| g.apply(remote, action)),
                 "folder" => {
-                    g.req("POST", "/me/mailFolders", &[], Some(&json!({"displayName":val(&data, "/name")})))?;
+                    if let Err(e) = g.req(
+                        "POST",
+                        "/me/mailFolders",
+                        &[],
+                        Some(&json!({"displayName":val(&data, "/name")})),
+                    ) {
+                        if data["ensure"] != true || graph::status_of(e.as_ref()) != Some(409) {
+                            return Err(e);
+                        }
+                    }
                     io.emit(&json!({"folders":g.folders()?}))
                 }
                 "list-organizer" => g.list_organizer(io, &data),
@@ -212,7 +230,14 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
         "imap" | "proton" => {
             imap::check(&mut config)?;
             if op == "send" {
-                smtp::send(&config, &data["body"])?;
+                let bytes = smtp::send(&config, &data["body"])?;
+                if data["due"] == true {
+                    if let Err(e) = imap::append_sent(&config, &bytes) {
+                        return io.emit(
+                            &json!({"ok":true,"notice":format!("Message sent, but saving a Sent copy failed. {e}")}),
+                        );
+                    }
+                }
                 return io.emit(&json!({"ok":true}));
             }
             if op == "attachments" {
@@ -231,7 +256,11 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             let result = match op.as_str() {
                 "queue" => queue(io, |remote, action| imap::apply(&config, &mut c, remote, action)),
                 "folder" => {
-                    imap::create_folder(&config, &mut c, &val(&data, "/name"))?;
+                    if let Err(e) = imap::create_folder(&config, &mut c, &val(&data, "/name")) {
+                        if data["ensure"] != true || !e.to_string().to_ascii_uppercase().contains("ALREADYEXISTS") {
+                            return Err(e);
+                        }
+                    }
                     let folders = imap::folders(&config, &mut c)?;
                     io.emit(&json!({"folders":folders}))
                 }

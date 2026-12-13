@@ -251,7 +251,55 @@ impl Graph {
         Ok(())
     }
     /// Replays one queued local change; returns the message's ID afterwards.
-    pub fn apply(&self, remote: &str, action: &Value) -> Result<String> {
+    pub fn apply(&self, remote: &str, action: &Value) -> Result<Value> {
+        if let Some(source) = action["source"].as_str() {
+            let lookup = || -> Result<Value> {
+                match self.req(
+                    "GET",
+                    &format!("/me/messages/{}", quote(remote)),
+                    &[("$select", "parentFolderId,isRead")],
+                    None,
+                ) {
+                    Ok(m) if !val(&m, "/parentFolderId").is_empty() => {
+                        Ok(json!({"gone":true,"remote":remote,"folder":m["parentFolderId"],"isRead":m["isRead"]}))
+                    }
+                    Ok(_) => Err("Microsoft did not return the current folder.".into()),
+                    Err(e) if status_of(e.as_ref()) == Some(404) => Ok(json!({"gone":true})),
+                    Err(e) => Err(e),
+                }
+            };
+            let current = lookup()?;
+            if current["folder"] != source {
+                return Ok(current);
+            }
+            let path = format!("/me/mailFolders/{}/messages/{}", quote(source), quote(remote));
+            let result = if action["type"] == "move" {
+                self.req(
+                    "POST",
+                    &format!("{path}/move"),
+                    &[],
+                    Some(&json!({"destinationId":action["value"]})),
+                )
+                .map(|m| json!({"remote":m["id"]}))
+            } else {
+                self.req("PATCH", &path, &[], Some(&json!({"isRead":false})))
+                    .map(|_| json!({"remote":remote}))
+            };
+            return match result {
+                Err(e) if status_of(e.as_ref()) == Some(404) => {
+                    let latest = lookup()?;
+                    if latest["folder"] == source {
+                        Err(e)
+                    } else {
+                        Ok(latest)
+                    }
+                }
+                other => other,
+            };
+        }
+        self.apply_regular(remote, action).map(|id| json!({"remote":id}))
+    }
+    fn apply_regular(&self, remote: &str, action: &Value) -> Result<String> {
         let path = format!("/me/messages/{}", quote(remote));
         let value = val(action, "/value");
         let patch = match val(action, "/type").as_str() {
@@ -394,7 +442,7 @@ impl Graph {
     pub fn send(&self, draft: &Value) -> Result<()> {
         let files = draft["attachments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         if Self::inline_size(draft, files)? >= INLINE_LIMIT {
-            return self.send_large(draft, files).map(drop);
+            return self.send_large(draft, files, |_| Ok(())).map(drop);
         }
         self.send_inline(draft)
     }
@@ -425,34 +473,60 @@ impl Graph {
         }
         Ok(msg)
     }
-    pub fn schedule(&self, draft: &Value) -> Result<String> {
+    pub fn schedule(&self, draft: &Value, prepared: impl FnOnce(&str) -> Result<()>) -> Result<String> {
         self.send_large(
             draft,
             draft["attachments"].as_array().map(Vec::as_slice).unwrap_or_default(),
+            prepared,
         )
     }
-    // Immutable IDs survive moves to Sent. Never delete a delivered copy.
-    pub fn cancel_schedule(&self, id: &str) -> Result<()> {
-        let path = format!("/me/messages/{}", quote(id));
-        let msg = self.req("GET", &path, &[("$select", "parentFolderId,isDraft")], None)?;
-        if msg["isDraft"] != true {
-            let outbox = self.req("GET", "/me/mailFolders/outbox", &[("$select", "id")], None)?;
-            if !outbox["id"].is_string() || msg["parentFolderId"] != outbox["id"] {
-                return Err("This message is no longer pending. Check Sent.".into());
+    pub fn schedule_state(&self, id: &str) -> Result<&'static str> {
+        let msg = match self.req(
+            "GET",
+            &format!("/me/messages/{}", quote(id)),
+            &[("$select", "parentFolderId,isDraft")],
+            None,
+        ) {
+            Ok(m) => m,
+            Err(e) if status_of(e.as_ref()) == Some(404) => return Ok("unknown"),
+            Err(e) => return Err(e),
+        };
+        let parent = val(&msg, "/parentFolderId");
+        if !parent.is_empty() {
+            for (folder, state) in [
+                ("outbox", "pending"),
+                ("sentitems", "sent"),
+                ("deleteditems", "deleted"),
+            ] {
+                let f = self.req("GET", &format!("/me/mailFolders/{folder}"), &[("$select", "id")], None)?;
+                if val(&f, "/id") == parent && (state != "sent" || msg["isDraft"] == false) {
+                    return Ok(state);
+                }
             }
         }
-        let tag = msg["@odata.etag"]
-            .as_str()
-            .ok_or("Cannot confirm the scheduled message version.")?;
-        let response = self
-            .agent
-            .delete(self.url(&path)?)
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header("Prefer", r#"IdType="ImmutableId""#)
-            .header("If-Match", tag)
-            .call()?;
-        Self::read(response)?;
-        Ok(())
+        Ok("unknown")
+    }
+    // Immutable IDs survive submission. Scope the mutation itself to Outbox.
+    // Neither a missing item nor a successful DELETE alone proves cancellation.
+    pub fn cancel_schedule(&self, id: &str) -> Result<()> {
+        const SENT: &str = "Message already sent. Check Sent.";
+        const UNKNOWN: &str = "Could not cancel delivery. Check Outlook before trying again.";
+        match self.schedule_state(id) {
+            Ok("sent") => return Err(SENT.into()),
+            Ok("pending") => (),
+            _ => return Err(UNKNOWN.into()),
+        }
+        let deleted = self.req(
+            "DELETE",
+            &format!("/me/mailFolders/outbox/messages/{}", quote(id)),
+            &[],
+            None,
+        );
+        match self.schedule_state(id) {
+            Ok("deleted") if deleted.is_ok() => Ok(()),
+            Ok("sent") => Err(SENT.into()),
+            _ => Err(UNKNOWN.into()),
+        }
     }
     fn reply_method(draft: &Value) -> Result<Option<(String, String)>> {
         match draft["replyRemote"].as_str().filter(|r| !r.is_empty()) {
@@ -470,12 +544,20 @@ impl Graph {
     /// Large files: save a draft on the server, upload each file into it,
     /// then send it. Until the final send nothing has been delivered, so
     /// earlier failures are plain errors and the server draft is removed.
-    fn send_large(&self, draft: &Value, files: &[Value]) -> Result<String> {
+    fn send_large(&self, draft: &Value, files: &[Value], prepared: impl FnOnce(&str) -> Result<()>) -> Result<String> {
         let msg = Self::message(draft)?;
-        let created = match Self::reply_method(draft)? {
+        let reply = Self::reply_method(draft)?;
+        let patch_reply = reply.is_some() && draft["sendAt"].is_number();
+        let created = match reply {
             Some((source, method)) => {
                 let create = if method == "replyAll" { "createReplyAll" } else { "createReply" };
-                self.req("POST", &format!("/me/messages/{}/{create}", quote(&source)), &[], Some(&json!({"message":msg})))?
+                let body = if patch_reply { json!({}) } else { json!({"message":msg}) };
+                self.req(
+                    "POST",
+                    &format!("/me/messages/{}/{create}", quote(&source)),
+                    &[],
+                    Some(&body),
+                )?
             }
             None => self.req("POST", "/me/messages", &[], Some(&msg))?,
         };
@@ -485,19 +567,21 @@ impl Graph {
         }
         let path = format!("/me/messages/{}", quote(&id));
         let upload = || -> Result<()> {
+            if patch_reply {
+                self.req("PATCH", &path, &[], Some(&msg))?;
+            }
             for file in files {
                 self.upload(&path, file)?;
             }
-            Ok(())
+            prepared(&id)
         };
         if let Err(e) = upload() {
             let _ = self.req("DELETE", &path, &[], None);
             return Err(e);
         }
         // A clear refusal means nothing went out: the server draft goes too.
-        // When the outcome is unknown the draft stays on the server, and
-        // Bareed's own copy is locked until the user checks Sent, so a retry
-        // can never send the message twice.
+        // An uncertain result keeps the server draft and warns the user
+        // to check Sent. Never retry an ambiguous submission automatically.
         const KEPT: &str = "If it isn't in Sent, the message is still in Drafts in Outlook on the web.";
         let discard = |e: Box<dyn std::error::Error>| -> Result<String> {
             let _ = self.req("DELETE", &path, &[], None);

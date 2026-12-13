@@ -186,7 +186,7 @@ fn port(config: &Value) -> Result<u16> {
         .ok_or_else(|| "Check the incoming and outgoing TLS settings and ports.".into())
 }
 /// Sends a draft through the account's SMTP server.
-pub fn send(config: &Value, draft: &Value) -> Result<()> {
+pub fn send(config: &Value, draft: &Value) -> Result<Vec<u8>> {
     let from = val(config, "/email");
     let data = mime::build(&from, draft)?;
     let mut to: Vec<String> = vec![];
@@ -210,5 +210,5 @@ pub fn send(config: &Value, draft: &Value) -> Result<()> {
             "SMTP accepted only some recipients. Check Sent before resending.".into(),
         )));
     }
-    Ok(())
+    Ok(data)
 }

@@ -2992,3 +2992,151 @@ fn schedule_edit_cancel_send_now_and_manual_wake() {
     assert!(s.due("sample", "wake", 1800000400).unwrap().is_empty());
     assert_eq!(s.record("sample", "Mail", "manual").unwrap()["folder"], "Inbox");
 }
+
+#[test]
+fn fall_back_uses_the_first_occurrence_and_preserves_local_eight() {
+    let now = "2027-11-06T12:00:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+    let zone = zones::zone("Eastern Standard Time").unwrap();
+    assert_eq!(
+        timed::when(timed::PRESETS[0], "", now, &zone).unwrap(),
+        now.timestamp() + 25 * 3600
+    );
+    assert_eq!(
+        timed::when("Custom", "2027-11-07 01:30", now, &zone).unwrap(),
+        now.timestamp() + 17 * 3600 + 1800
+    );
+}
+
+#[test]
+fn broken_timers_do_not_block_later_items_and_scheduled_replies_keep_headers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    for field in ["to", "cc", "bcc"] {
+        let mut d = json!({"to":"a@example.test","sendAt":1800000100});
+        d[field] = json!("b@example.test, invalid");
+        assert!(jobs::run_at(&s, "sample", json!({"op":"send","body":d}), now).is_err());
+    }
+    let mut m = mail("original");
+    m["internetMessageId"] = json!("<original@example.test>");
+    m["references"] = json!("<parent@example.test>");
+    s.ingest("sample", "orig", m, &[]).unwrap();
+    for id in ["missing", "orig"] {
+        s.save_item("sample", "wake", json!({"id":id,"inbox":"Inbox","at":1800000001}))
+            .unwrap();
+    }
+    s.save_item("sample", "outbox", json!({"id":"missing","revision":1,"at":1800000001}))
+        .unwrap();
+    let result=jobs::run_at(&s,"sample",json!({"op":"send","body":{"replySource":"orig","to":"a@example.test","sendAt":1800000100,"subject":"later reply"}}),now).unwrap();
+    let d = s.record("sample", "drafts", &val(&result, "/id")).unwrap();
+    assert_eq!(d["inReplyTo"], "<original@example.test>");
+    assert_eq!(d["references"], "<parent@example.test> <original@example.test>");
+    reminders::Clock::mail_due(&s, "sample", now + chrono::Duration::seconds(101)).unwrap();
+    for k in ["wake", "outbox"] {
+        assert!(s.due("sample", k, i64::MAX).unwrap().is_empty());
+    }
+    assert_eq!(
+        s.mail("sample", "Sent", "later reply", 0, false, false, &|| false)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn concurrent_due_and_send_now_submit_only_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    let d = jobs::run_at(
+        &s,
+        "sample",
+        json!({"op":"send","body":{"sendAt":1800000100,"to":"a@example.test","subject":"racing"}}),
+        now,
+    )
+    .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            jobs::run_at(&s, "sample", json!({"op":"due"}), now + chrono::Duration::seconds(101)).unwrap();
+        });
+        barrier.wait();
+        let _ = jobs::run_at(
+            &s,
+            "sample",
+            json!({"op":"schedule-change","id":d["id"],"revision":d["revision"]}),
+            now,
+        );
+    });
+    jobs::run_at(&s, "sample", json!({"op":"due"}), now + chrono::Duration::seconds(102)).unwrap();
+    assert_eq!(
+        s.mail("sample", "Sent", "racing", 0, false, false, &|| false)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn interrupted_submission_reopens_as_an_editable_draft_without_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("local", &json!({"id":"local","provider":"imap"}))
+        .unwrap();
+    let d = s
+        .store_item("local", "drafts", json!({"sendAt":100,"body":"important"}), true)
+        .unwrap();
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    let id = val(&d, "/id");
+    let saved = s.record("local", "drafts", &id).unwrap();
+    assert_eq!(saved["body"], "important");
+    assert!(saved["deliveryNote"].as_str().unwrap().contains("May have been sent"));
+    assert!(saved["sendAt"].is_null() && saved["delivery"].is_null());
+    s.store_item("local", "drafts", saved, false).unwrap();
+    s.remove("local", "drafts", &id).unwrap();
+}
+
+#[test]
+fn conversation_snooze_covers_the_list_row_and_waking_keeps_member_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    for (id, day, folder) in [
+        ("older", 10, "Inbox"),
+        ("newer", 11, "Inbox"),
+        ("elsewhere", 12, "Sent"),
+    ] {
+        let mut m = mail("Thread snooze");
+        m["conversationId"] = json!("snooze-test");
+        m["folder"] = json!(folder);
+        m["receivedDateTime"] = json!(format!("2026-12-{day}T10:00:00Z"));
+        s.ingest("sample", id, m, &[]).unwrap();
+    }
+    let row = grouped(&s, "sample", "Inbox", "")
+        .into_iter()
+        .find(|r| r.title == "Thread snooze")
+        .unwrap();
+    let run = |req| jobs::run_at(&s, "sample", req, now).unwrap();
+    let result = run(
+        json!({"op":"snooze","at":1800000100,"body":{"folder":"Inbox","conversation":row.conversation,"messages":row.members}}),
+    );
+    assert_eq!(result["messages"], 2);
+    assert_eq!(s.record("sample", "Mail", "elsewhere").unwrap()["folder"], "Sent");
+    let snoozed = grouped(&s, "sample", "Snoozed", "").remove(0);
+    assert!(snoozed.preview.contains("Wakes"));
+    run(json!({"op":"wake","body":{"folder":"Snoozed","conversation":row.conversation,"messages":snoozed.members}}));
+    assert_eq!(
+        s.thread("sample", &row.conversation)
+            .unwrap()
+            .iter()
+            .map(|m| val(m, "/id"))
+            .collect::<Vec<_>>(),
+        ["elsewhere", "newer", "older"]
+    );
+    assert!(s.due("sample", "wake", i64::MAX).unwrap().is_empty());
+}

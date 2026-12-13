@@ -163,7 +163,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
     match req {
         Ok(Some(request)) => {
             let form = w.form_version;
-            let writes = matches!(request["op"].as_str(), Some("send" | "draft"));
+            let writes = matches!(request["op"].as_str(), Some("send" | "draft" | "schedule-change"));
             let work = Work {
                 // A request may name another mailbox (Accounts page actions).
                 account: request["account"]
@@ -238,7 +238,7 @@ fn workers(
                     if op == "auto-replies-read" && view == u64::MAX {
                         return;
                     }
-                    if matches!(op.as_str(), "send" | "draft") {
+                    if matches!(op.as_str(), "send" | "draft" | "schedule-change") {
                         w.writes_pending = w.writes_pending.saturating_sub(1);
                         // The shown copy of this draft is stale from now on, even
                         // before the refreshed one arrives.
@@ -258,15 +258,12 @@ fn workers(
                         background(&account, json!({"op":"flush-moves"}));
                     }
                     if op == "due" {
-                        match result {
-                            Ok(v) => {
-                                if let Some(line) = v["notice"].as_str() {
-                                    with_banners(&ui, |list| queue_banner(list, line));
-                                }
+                        if let Ok(v) = &result {
+                            if let Some(line) = v["notice"].as_str() {
+                                with_banners(&ui, |list| queue_banner(list, line));
                             }
-                            Err(e) => ui.set_status(e.into()),
+                            return;
                         }
-                        return;
                     }
                     if op == "sync" {
                         if let Ok(v) = &result {
@@ -293,7 +290,38 @@ fn workers(
                     {
                         return;
                     }
+                    if op == "due" {
+                        if let Err(message) = result {
+                            if ui.get_form().is_empty() {
+                                ui.set_status(message.into());
+                            }
+                        }
+                        return;
+                    }
                     ui.set_busy(false);
+                    if op == "schedule-change" {
+                        if result.as_ref().map_or(true, |v| v["error"].is_string()) {
+                            w.close_form(&ui);
+                            let _ = w.refresh(&ui);
+                        } else if let Ok(v) = &result {
+                            if v["edit"] == true && v["id"] == w.selected_id() {
+                                w.selected["sendAt"] = Value::Null;
+                                w.selected["revision"] = v["revision"].clone();
+                                if let Some(fields) = w.selected.as_object_mut() {
+                                    fields.remove("serverSchedule");
+                                    fields.remove("retryAt");
+                                    fields.remove("attempt");
+                                }
+                                match w.command("Edit", &ui) {
+                                    Ok(_) => {
+                                        ui.set_status("Schedule cancelled. Choose Send later to reschedule.".into())
+                                    }
+                                    Err(e) => ui.set_status(e.to_string().into()),
+                                }
+                                return;
+                            }
+                        }
+                    }
                     if op == "autoconfig" {
                         w.autoconfig_done(result, &ui);
                         return;
@@ -309,7 +337,10 @@ fn workers(
                     match result {
                         Err(e) => ui.set_status(e.into()),
                         Ok(v) if v["error"].is_string() => {
-                            if let Some(id) = v["draftId"].as_str() {
+                            if let Some(id) = v["draftId"]
+                                .as_str()
+                                .filter(|_| op == "send" && !ui.get_form().is_empty())
+                            {
                                 w.failed_draft(id, v["revision"].as_u64());
                             }
                             ui.set_status(store::val(&v, "/error").into());
@@ -988,17 +1019,19 @@ fn start() -> Result<()> {
                         let mut queue = scheduled.borrow_mut();
                         // The timer ticks every 2 s; 0 minutes means sync only on Refresh.
                         let every = ui.get_sync_minutes().max(0) as u32 * 30;
-                        if queue.is_empty() {
-                            let accounts: Vec<(String, String)> =
-                                w.accounts.iter().map(|a| (a.id.clone(), a.provider.clone())).collect();
-                            if clock % 5 == 0 {
-                                queue.extend(
-                                    accounts
-                                        .iter()
-                                        .filter(|(id, _)| id != calendar::LOCAL)
-                                        .map(|(id, _)| (id.clone(), json!({"op":"due"}))),
-                                );
+                        let accounts: Vec<(String, String)> =
+                            w.accounts.iter().map(|a| (a.id.clone(), a.provider.clone())).collect();
+                        let idle = queue.is_empty();
+                        // Each queued due request is also the pending flag for its
+                        // mailbox. Keep it across full channels and coalesce ticks.
+                        if clock % 5 == 0 {
+                            for (id, _) in &accounts {
+                                if id != calendar::LOCAL && !queue.iter().any(|(a, r)| a == id && r["op"] == "due") {
+                                    queue.push_back((id.clone(), json!({"op":"due"})));
+                                }
                             }
+                        }
+                        if idle {
                             queue.extend(background_work(&accounts, clock, every, &mut last_calendar.borrow_mut()));
                             queue.extend(autoreply::checks(&accounts, clock, &mut last_auto_reply.borrow_mut()));
                         }
