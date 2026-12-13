@@ -20,6 +20,10 @@ slint::slint! { #[edition = "1.19"] export {Setup} from "packaging/setup.slint";
 
 fn start() -> Result<()> {
     let dir = paths::destination()?;
+    // Bareed starts setup from its own folder (the Start menu shortcut sets
+    // it as the working directory), and Windows will not rename a folder that
+    // is any program's working directory. Step out of it first.
+    let _ = env::set_current_dir(env::temp_dir());
     let mode = env::args_os().nth(1).unwrap_or_default();
     let cancel = Arc::new(AtomicBool::new(false));
     if mode == "--quiet" {
@@ -153,8 +157,45 @@ fn start() -> Result<()> {
         ui.set_confirm(true);
         ui.invoke_go();
     }
+    #[cfg(windows)]
+    center(&ui);
     ui.run()?;
     Ok(())
+}
+/// Windows otherwise opens a new window near the top-left corner. Centre
+/// setup in the work area of the screen the pointer is on.
+#[cfg(windows)]
+fn center(ui: &Setup) {
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY},
+        UI::{
+            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            WindowsAndMessaging::GetCursorPos,
+        },
+    };
+    // setup.slint's window size, in logical pixels.
+    const SIZE: (f32, f32) = (540.0, 380.0);
+    unsafe {
+        let mut cursor = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut cursor);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return;
+        }
+        let (mut dpi, mut unused) = (96, 96);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused) != 0 {
+            dpi = 96;
+        }
+        let scale = dpi as f32 / 96.0;
+        let (width, height) = ((SIZE.0 * scale) as i32, (SIZE.1 * scale) as i32);
+        let work = info.rcWork;
+        let x = work.left + (work.right - work.left - width).max(0) / 2;
+        let y = work.top + (work.bottom - work.top - height).max(0) / 2;
+        ui.window().set_position(slint::PhysicalPosition::new(x, y));
+    }
 }
 /// Plain next steps for the errors a user can fix themselves.
 fn advice(error: &str) -> &'static str {

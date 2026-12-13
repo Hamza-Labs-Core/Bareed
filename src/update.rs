@@ -139,7 +139,8 @@ fn download(expected: &str, cache: PathBuf) -> Result<()> {
     let url=format!("https://github.com/Hamza-Labs-Core/Bareed/releases/download/v{expected}/BareedSetup-{expected}-{TARGET}{}",std::env::consts::EXE_SUFFIX);
     fs::create_dir_all(&cache)?;
     let path = stage(get(&url, 180)?, &release.asset, &cache)?;
-    Command::new(&*path).arg("--update").spawn()?;
+    // Not from Bareed's own folder, which setup has to move.
+    Command::new(&*path).arg("--update").current_dir(&cache).spawn()?;
     // A running Windows image cannot be unlinked until setup exits.
     #[cfg(windows)]
     {

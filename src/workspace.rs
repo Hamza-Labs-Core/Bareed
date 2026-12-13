@@ -613,6 +613,24 @@ impl Workspace {
         if !folders.iter().any(|f|f.1.eq_ignore_ascii_case("Snoozed") || (self.current().provider=="proton" && f.1.eq_ignore_ascii_case("Folders/Snoozed"))){
             folders.push(("@snoozed".into(),"Snoozed".into(),String::new()));
         }
+        // Servers list folders in their own order (Outlook's is alphabetical).
+        // Show the standard folders first, in Outlook's order, then the rest
+        // as the server gave them, so a folder's subfolders stay together.
+        let rank = |f: &(String, String, String)| match f.2.as_str() {
+            "inbox" => 0,
+            "starred" => 1,
+            "draft" if f.0 == "@draft" => 2,
+            "drafts" => 3,
+            "sent" => 4,
+            "draft" => 5,
+            _ if f.0 == "@snoozed" || f.1.eq_ignore_ascii_case("Snoozed") || f.1.eq_ignore_ascii_case("Folders/Snoozed") => 6,
+            "archive" => 7,
+            "junk" | "spam" => 8,
+            "trash" => 9,
+            "label" => 11,
+            _ => 10,
+        };
+        folders.sort_by_key(rank);
         folders
     }
     pub fn pick_folder(&mut self, i: usize, ui: &Desktop) -> Result<()> {
@@ -3956,6 +3974,65 @@ mod list_target_tests {
         assert_eq!(ui.get_tools().row_count(), 0, "tools cleared on toggle_focused");
         assert!(w.selected_id.is_empty(), "selected_id cleared on toggle_focused");
         assert!(ui.get_subject().is_empty(), "reading pane subject cleared on toggle_focused");
+    }
+}
+#[cfg(test)]
+mod sidebar_tests {
+    use super::*;
+
+    #[test]
+    fn standard_folders_come_first_in_outlooks_order() {
+        use slint::ComponentHandle;
+        use std::sync::Once;
+        struct HeadlessPlatform;
+        impl slint::platform::Platform for HeadlessPlatform {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(crate::store::Store::open(tmp.path()).unwrap());
+        let ui = Desktop::new().unwrap();
+        let reader = crate::reader::Reader::new(store, ui.as_weak());
+        let f = |id: &str, name: &str, role: &str| (id.to_string(), name.to_string(), role.to_string());
+        // Outlook lists top-level folders alphabetically, then subfolders.
+        let account = Account {
+            id: "a1".into(),
+            email: "me@example.test".into(),
+            provider: "graph".into(),
+            folders: vec![
+                f("ar", "Archive", "archive"),
+                f("ch", "Conversation History", ""),
+                f("de", "Deleted Items", "trash"),
+                f("dr", "Drafts", "drafts"),
+                f("in", "Inbox", "inbox"),
+                f("ju", "Junk Email", "junk"),
+                f("ou", "Outbox", ""),
+                f("se", "Sent Items", "sent"),
+                f("pr", "Projects", ""),
+                f("in-a", "Inbox / Receipts", ""),
+                f("pr-a", "Projects / Bareed", ""),
+            ],
+            ..Default::default()
+        };
+        let w = Workspace::new(reader, vec![account]).unwrap();
+        let names: Vec<String> = w.sidebar().into_iter().map(|f| f.1).collect();
+        assert_eq!(
+            names,
+            [
+                "Inbox", "Starred", "Drafts", "Server drafts", "Sent Items", "Scheduled", "Snoozed",
+                "Archive", "Junk Email", "Deleted Items", "Conversation History", "Outbox", "Projects",
+                "Inbox / Receipts", "Projects / Bareed",
+            ]
+        );
     }
 }
 #[cfg(test)]

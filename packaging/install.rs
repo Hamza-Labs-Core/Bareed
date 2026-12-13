@@ -176,7 +176,7 @@ pub fn run(
         if tries == 1 {
             let message = format!(
                 "Waiting for Windows to release {}. Close any window or program using it.",
-                path.display()
+                path.display().to_string().replace('/', std::path::MAIN_SEPARATOR_STR)
             );
             notify(&message, stoppable);
         }
@@ -184,7 +184,33 @@ pub fn run(
     };
     switch(dir, &next, || Ok(()), &mut hold)?;
     // Bareed is installed and runs without the menu entry; only report it.
-    Ok(register(dir).err().map(|e| e.to_string()))
+    let notice = register(dir).err().map(|e| e.to_string());
+    #[cfg(windows)]
+    refresh_icons(dir);
+    Ok(notice)
+}
+/// Windows caches icons by path, and an update keeps Bareed.exe at the same
+/// path, so the Start menu and taskbar would go on showing the old icon. Tell
+/// the shell the files changed so it reads the new one.
+#[cfg(windows)]
+fn refresh_icons(dir: &Path) {
+    use windows_sys::Win32::UI::Shell::{
+        SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_FLUSH, SHCNF_IDLIST, SHCNF_PATHW,
+    };
+    let mut paths = vec![executable(dir)];
+    if let Ok(folder) = base("APPDATA") {
+        paths.push(folder.join("Microsoft/Windows/Start Menu/Programs/Bareed.lnk"));
+    }
+    for path in paths {
+        let wide: Vec<u16> = path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        unsafe { SHChangeNotify(SHCNE_UPDATEITEM as i32, SHCNF_PATHW | SHCNF_FLUSH, wide.as_ptr().cast(), std::ptr::null()) };
+    }
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST | SHCNF_FLUSH, std::ptr::null(), std::ptr::null()) };
 }
 #[cfg(windows)]
 fn register(dir: &Path) -> Result<()> {
