@@ -4937,3 +4937,89 @@ fn account_removal_racing_focused_index_leaves_no_orphan_keys() {
         "no orphan focused/correspondent/override keys may remain after account removal"
     );
 }
+
+#[test]
+fn print_conversation_rejects_missing_members_and_too_many_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    s.ingest("sample", "present", mail("Hello"), &[]).unwrap();
+    for (ids, expected) in [
+        (vec!["present", "missing"], "could not be loaded"),
+        (vec!["present"; crate::print::MAX_CONVERSATION_MESSAGES + 1], "too large"),
+    ] {
+        let err = jobs::execute(&s, "sample", json!({"op":"print-conversation","messages":ids})).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}
+
+#[test]
+fn single_graph_classify_obeys_sleep_budget() {
+    let (url, log) = crate::provider::fixtures::http_with_headers(|_| {
+        (429, vec![("Retry-After".into(), "1".into())], json!({"error":{"code":"TooManyRequests"}}).to_string())
+    });
+    let env = crate::provider::Env {
+        graph: format!("{url}/v1.0"), authority: url, https_only: false, browser: |_| Ok(()),
+    };
+    let g = crate::provider::graph::Graph::new("tok", &env);
+    let action = json!({"type":"classify","value":"other"});
+    assert!(g.apply_with_budget("m1", &action, std::time::Duration::ZERO).is_err());
+    assert_eq!(log.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+}
+
+#[test]
+fn startup_sync_defers_until_correspondents_are_seeded_and_retries_unreadable_sent() {
+    for domain_reseed in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = Store::open(tmp.path()).unwrap();
+        let acct = s.connect_account(json!({
+            "email":"me@example.test","provider":"imap","imapHost":"i.x","smtpHost":"s.x",
+            "imapPort":993,"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"me","password":"p",
+            "folders":[{"id":"Sent","role":"sent"},{"id":"Bin","role":"trash"}]
+        })).unwrap();
+        for (id, folder, sender, recipient) in [
+            ("sent", "Sent", "me@example.test", "noreply@trusted.test"),
+            ("deleted", "Bin", "ME@example.test", "friend@example.test"),
+            ("incoming", "Bin", "other@example.test", "stranger@example.test"),
+        ] {
+            let mut m = mail(id);
+            m["folder"] = json!(folder);
+            m["from"]["emailAddress"]["address"] = json!(sender);
+            m["bccRecipients"] = json!([{"emailAddress":{"address":recipient}}]);
+            s.ingest(&acct, id, m, &[]).unwrap();
+        }
+        assert!(s.is_correspondent(&acct, "noreply@trusted.test").unwrap());
+        if domain_reseed {
+            s.write_legacy_focused_domain_keys(&acct, "override@example.test", "other", "old@example.test").unwrap();
+        } else {
+            s.make_legacy_focused_profile().unwrap();
+        }
+        drop(s);
+        let s = Store::open(tmp.path()).unwrap();
+        assert!(!s.is_correspondent(&acct, "noreply@trusted.test").unwrap());
+        let raw = s.raw_mail_record(&acct, "sent").unwrap().unwrap();
+        s.corrupt_mail_record(&acct, "sent").unwrap();
+        for (remote, sender) in [("known", "noreply@trusted.test"), ("unknown", "noreply@unknown.test")] {
+            let mut m = mail(remote);
+            m["from"]["emailAddress"]["address"] = json!(sender);
+            s.merge_remote(&acct, remote, &m, &[]).unwrap();
+        }
+        assert!(s.index_focused().unwrap_err().to_string().contains("1 unreadable"));
+        assert_eq!(s.focused_reindex_ids().unwrap().len(), 2);
+        assert_eq!(s.focused_tag_reseed_pending().unwrap(), domain_reseed);
+        s.restore_raw_mail_record(&acct, "sent", &raw).unwrap();
+        drop(s);
+        let s = Store::open(tmp.path()).unwrap();
+        assert!(s.index_focused().unwrap());
+        assert!(s.focused_reindex_ids().unwrap().is_empty());
+        assert!(s.is_correspondent(&acct, "friend@example.test").unwrap());
+        assert!(!s.is_correspondent(&acct, "stranger@example.test").unwrap());
+        for (remote, tab) in [("known", "focused"), ("unknown", "other")] {
+            let id = s.remote_id(&acct, remote).unwrap().unwrap();
+            assert_eq!(crate::focused::classification_of(&s.record(&acct, "Mail", &id).unwrap()), tab);
+        }
+        // Completed seeds must not rescan Sent when the indexer runs again.
+        s.corrupt_mail_record(&acct, "sent").unwrap();
+        assert!(!s.index_focused().unwrap());
+    }
+}

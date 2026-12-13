@@ -266,10 +266,10 @@ where
     out.push_str("</table>\n");
 
     // Attachment names (and sizes when present).
-    let files = msg["attachments"].as_array().cloned().unwrap_or_default();
+    let files = msg["attachments"].as_array().map(Vec::as_slice).unwrap_or_default();
     if !files.is_empty() {
         out.push_str("<div class=\"attachments\"><strong>Attachments:</strong><ul>");
-        for f in &files {
+        for f in files {
             let name = val(f, "/name");
             let name = if name.trim().is_empty() { "attachment".to_owned() } else { name };
             let b64 = f["contentBytes"].as_str().unwrap_or("");
@@ -328,23 +328,37 @@ where
     wrap_document(display_subject, &out)
 }
 
-/// Renders a multi-message conversation into a self-contained sanitized HTML
-/// document, with each member message sanitized independently inside clear
-/// visual boundaries.
-pub fn render_conversation(messages: &[Value]) -> String {
-    render_conversation_in(&Local, messages)
-}
+pub const MAX_CONVERSATION_MESSAGES: usize = 500;
+pub const MAX_CONVERSATION_BYTES: usize = 16 * 1024 * 1024;
 
-pub fn render_conversation_in<Tz: TimeZone>(tz: &Tz, messages: &[Value]) -> String
+/// Consume one record at a time. Only bounded, sanitized sections survive sorting.
+pub fn render_conversation_in<Tz: TimeZone>(
+    tz: &Tz,
+    messages: impl Iterator<Item = Result<Value>>,
+    limit: usize,
+) -> Result<String>
 where
     Tz::Offset: std::fmt::Display,
 {
-    let title = messages
-        .iter()
-        .map(|m| val(m, "/subject"))
-        .find(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "(No subject)".to_owned());
-    let total = messages.len();
+    let too_large = "Conversation too large to print. Select fewer messages (16 MiB limit).";
+    let mut sections = Vec::new();
+    let mut remaining = limit;
+    for (idx, message) in messages.enumerate() {
+        let msg = message.map_err(|_| "A conversation message could not be loaded. Printing cancelled.")?;
+        let ts = DateTime::parse_from_rfc3339(&val(&msg, "/receivedDateTime"))
+            .ok().map(|d| d.timestamp_micros());
+        let section = render_message_section(tz, &msg, false);
+        remaining = remaining.checked_sub(section.len()).ok_or(too_large)?;
+        sections.push((ts, std::cmp::Reverse(idx), val(&msg, "/subject"), section));
+    }
+    if sections.is_empty() {
+        return Err("No messages available to print.".into());
+    }
+    // Member IDs arrive newest first, including for equal timestamps.
+    sections.sort_unstable_by_key(|s| (s.0, s.1));
+    let title = sections.iter().map(|s| s.2.as_str())
+        .find(|s| !s.trim().is_empty()).unwrap_or("(No subject)");
+    let total = sections.len();
     let count_label = if total == 1 {
         "Conversation · 1 message".to_owned()
     } else {
@@ -355,17 +369,21 @@ where
         escape_html(&title),
         escape_html(&count_label)
     );
-    for (idx, msg) in messages.iter().enumerate() {
+    for (idx, (_, _, _, section)) in sections.iter().enumerate() {
         out.push_str(&format!(
             "<article class=\"conversation-message\">\n\
              <div class=\"message-boundary\">Message {} of {}</div>\n",
             idx + 1,
             total
         ));
-        out.push_str(&render_message_section(tz, msg, false));
+        out.push_str(section);
         out.push_str("</article>\n");
     }
-    wrap_document(&title, &out)
+    let document = wrap_document(title, &out);
+    if document.len() > limit {
+        return Err(too_large.into());
+    }
+    Ok(document)
 }
 
 /// Monday of the ISO week containing `day`.
@@ -915,6 +933,17 @@ mod tests {
     }
 
     #[test]
+    fn conversation_stops_loading_at_output_limit_and_omits_attachment_data() {
+        let msg = json!({"attachments":[{"name":"note.txt","contentBytes":"c2VjcmV0"}]});
+        let html = render_conversation_in(&Utc, std::iter::once(Ok(msg.clone())), MAX_CONVERSATION_BYTES).unwrap();
+        assert!(html.contains("note.txt") && !html.contains("c2VjcmV0"));
+        let mut loaded = 0;
+        let messages = (0..3).map(|_| { loaded += 1; Ok(msg.clone()) });
+        assert!(render_conversation_in(&Utc, messages, 32).unwrap_err().to_string().contains("too large"));
+        assert_eq!(loaded, 1);
+    }
+
+    #[test]
     fn conversation_print_renders_every_member_independently_sanitized_with_boundaries() {
         let messages = vec![
             json!({
@@ -943,7 +972,7 @@ mod tests {
                 "html": ""
             }),
         ];
-        let html = render_conversation_in(&Utc, &messages);
+        let html = render_conversation_in(&Utc, messages.into_iter().map(Ok), MAX_CONVERSATION_BYTES).unwrap();
         assert!(html.contains("Content-Security-Policy"));
         assert!(html.contains("Conversation · 3 messages"));
         assert_eq!(html.matches("<article class=\"conversation-message\">").count(), 3);

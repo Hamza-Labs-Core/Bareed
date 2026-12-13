@@ -395,6 +395,7 @@ impl Store {
         }
         let focused_indexed = key(&["settings", "focused-index"]);
         if store.db.get(&focused_indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
+            store.db.put(key(&["settings", "focused-correspondents-done"]), b"1")?;
             store.db.put(focused_indexed, b"1")?;
         }
         // Clean up expired print files from earlier runs at startup (Store::open runs off the UI thread).
@@ -509,7 +510,12 @@ impl Store {
     fn migrate_focused_tag_domains(&self) -> Result<()> {
         let marker = key(&["settings", "focused-tag-domains"]);
         match self.db.get(&marker)?.as_deref() {
-            Some(b"1") | Some(b"reseed") => return Ok(()),
+            Some(b"1") => return Ok(()),
+            Some(b"reseed") => {
+                // Older builds could leave a stale completion flag across a crash.
+                self.db.delete(key(&["settings", "focused-correspondents-done"]))?;
+                return Ok(());
+            }
             _ => {}
         }
         let mut override_moves: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = vec![];
@@ -550,6 +556,9 @@ impl Store {
             for old_k in &legacy_correspondents {
                 tx.delete(old_k)?;
             }
+            if needs_reseed {
+                tx.delete(key(&["settings", "focused-correspondents-done"]))?;
+            }
             tx.put(&marker, if needs_reseed { b"reseed".as_slice() } else { b"1".as_slice() })?;
             tx.commit()?;
             Ok(())
@@ -572,9 +581,20 @@ impl Store {
         }
         let finished = self.seed_legacy_correspondents_in(size, max_chunks)?;
         if finished {
-            self.db.put(&marker, b"1")?;
+            self.finish_correspondent_seed(Some(&marker))?;
         }
         Ok(finished)
+    }
+    fn finish_correspondent_seed(&self, migration: Option<&[u8]>) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            tx.put(key(&["settings", "focused-correspondents-done"]), b"1")?;
+            if let Some(marker) = migration {
+                tx.put(marker, b"1")?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
     /// Whether the HMAC domain migration still has correspondent reseeding pending.
     #[cfg(test)]
@@ -1727,15 +1747,21 @@ impl Store {
     /// `index_focused` in batches of `size`, stopping after `batches`.
     pub fn index_focused_in(&self, size: usize, batches: usize) -> Result<bool> {
         let done = key(&["settings", "focused-index"]);
-        if self.db.get(&done)?.is_some() {
-            return Ok(false);
-        }
-        let (mut indexed, mut first_error) = self.index_focused_set_aside()?;
         self.complete_focused_tag_migration_in(size, usize::MAX)?;
-        let corr_done = key(&["settings", "focused-correspondents-done"]);
-        if self.db.get(&corr_done)?.is_none() {
+        if self.db.get(key(&["settings", "focused-correspondents-done"]))?.is_none() {
             self.seed_legacy_correspondents_in(size, usize::MAX)?;
-            self.db.put(&corr_done, b"1")?;
+            self.finish_correspondent_seed(None)?;
+        }
+        // Sync may have deferred messages even on an already indexed profile.
+        let (mut indexed, mut first_error) = self.index_focused_set_aside()?;
+        if self.db.get(&done)?.is_some() {
+            if indexed {
+                self.revision.fetch_add(1, Ordering::Release);
+            }
+            if let Some(err) = first_error {
+                return Err(format!("Focused Inbox indexing incomplete: {err}").into());
+            }
+            return Ok(indexed);
         }
         let scanned = key(&["settings", "focused-index-scanned"]);
         let checkpoint = key(&["settings", "focused-index-at"]);
@@ -1815,7 +1841,7 @@ impl Store {
     /// Returns `true` when all chunks finished, or `false` if stopped after
     /// `max_chunks`.
     fn seed_legacy_correspondents_in(&self, size: usize, max_chunks: usize) -> Result<bool> {
-        let mut targets: Vec<(String, Vec<String>)> = vec![];
+        let mut targets = vec![];
         for row in self.rows(key(&["account"])) {
             let config = self.unpack(&row?.1)?;
             let provider = val(&config, "/provider");
@@ -1826,29 +1852,32 @@ impl Store {
             if account.is_empty() {
                 continue;
             }
-            let mut folders: BTreeSet<String> = ["Sent", "Sent Items", "Sent Mail"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            let mut folders = std::collections::BTreeMap::new();
+            for name in ["Sent", "Sent Items", "Sent Mail"] {
+                folders.insert(name.to_owned(), false);
+            }
+            for name in ["Trash", "Deleted Items", "Deleted Messages", "Deleted"] {
+                folders.insert(name.to_owned(), true);
+            }
             for f in config["folders"].as_array().into_iter().flatten() {
-                if val(f, "/role") == "sent" {
-                    let fid = val(f, "/id");
-                    if !fid.is_empty() {
-                        folders.insert(fid);
-                    }
+                let role = val(f, "/role");
+                let fid = val(f, "/id");
+                if !fid.is_empty() && matches!(role.as_str(), "sent" | "trash" | "deleteditems") {
+                    folders.insert(fid, role != "sent");
                 }
             }
-            targets.push((account, folders.into_iter().collect()));
+            targets.push((account, val(&config, "/email").trim().to_lowercase(), folders));
         }
         let mut chunks_done = 0usize;
-        for (account, folders) in targets {
+        let mut failed = 0usize;
+        for (account, own, folders) in targets {
             let lock = crate::jobs::account_lock(&self.root, &account);
-            for folder in folders {
+            for (folder, deleted) in folders {
                 let mut ids = vec![];
                 for hit in self.rows(key(&["list", &account, &folder])) {
                     let (k, _) = hit?;
                     if let Some(id_bytes) = split_key(&k).get(4) {
-                        ids.push(String::from_utf8_lossy(id_bytes).into_owned());
+                        ids.push((String::from_utf8_lossy(id_bytes).into_owned(), k));
                     }
                 }
                 for chunk in ids.chunks(size.max(1)) {
@@ -1861,14 +1890,22 @@ impl Store {
                         break;
                     }
                     let mut addrs = vec![];
-                    for id in chunk {
+                    for (id, list_key) in chunk {
                         let Some(bytes) = self.db.get(Self::record_key(&account, "Mail", id))? else {
+                            // A concurrent removal also deletes its list entry.
+                            if self.db.get(list_key)?.is_some() {
+                                failed += 1;
+                            }
                             continue;
                         };
                         let Ok(msg) = self.unpack(&bytes) else {
+                            failed += 1;
                             continue;
                         };
-                        for field in ["toRecipients", "ccRecipients"] {
+                        if deleted && (own.is_empty() || crate::focused::sender_address(&msg) != own) {
+                            continue;
+                        }
+                        for field in ["toRecipients", "ccRecipients", "bccRecipients"] {
                             for r in msg[field].as_array().into_iter().flatten() {
                                 let addr = val(r, "/emailAddress/address").trim().to_lowercase();
                                 if !addr.is_empty() {
@@ -1883,6 +1920,9 @@ impl Store {
                     chunks_done += 1;
                 }
             }
+        }
+        if failed != 0 {
+            return Err(format!("Focused Inbox correspondent seeding incomplete ({failed} unreadable messages).").into());
         }
         Ok(true)
     }
@@ -2478,7 +2518,7 @@ impl Store {
         // Track correspondents from Sent messages for IMAP Focused Inbox classification
         // (cached per batch; written in sorted key order in flush_batch_ctx).
         if self.account_meta(ctx, account).is_sent(&val(msg, "/folder")) {
-            for field in ["toRecipients", "ccRecipients"] {
+            for field in ["toRecipients", "ccRecipients", "bccRecipients"] {
                 for r in msg[field].as_array().into_iter().flatten() {
                     let addr = val(r, "/emailAddress/address").trim().to_lowercase();
                     if !addr.is_empty() {
@@ -3750,6 +3790,10 @@ impl Store {
     }
     fn merge_remote_once(&self, account: &str, remote: &str, patch: &Value, rules: &[Value]) -> Result<()> {
         let tx = self.tx();
+        // Hold a shared readiness lock through commit so the seeder cannot
+        // publish completion and drain the retry queue before this write lands.
+        let ready = key(&["settings", "focused-correspondents-done"]);
+        let seeded = tx.get_for_update(ready, false)?.is_some();
         let rk = key(&["remote", account, remote]);
         let id = tx
             .get_for_update(&rk, true)?
@@ -3795,10 +3839,14 @@ impl Store {
             if msg["inferenceClassification"].is_null()
                 && matches!(self.account_meta(&mut ctx, account).provider.as_deref(), Some("imap" | "proton"))
             {
-                let sender = crate::focused::sender_address(&msg);
-                let ov = self.sender_override_tx(&tx, account, &sender)?;
-                let corr = self.is_correspondent_tx(&tx, account, &sender)?;
-                msg["inferenceClassification"] = json!(crate::focused::classify_imap(&msg, ov.as_deref(), corr));
+                if seeded {
+                    let sender = crate::focused::sender_address(&msg);
+                    let ov = self.sender_override_tx(&tx, account, &sender)?;
+                    let corr = self.is_correspondent_tx(&tx, account, &sender)?;
+                    msg["inferenceClassification"] = json!(crate::focused::classify_imap(&msg, ov.as_deref(), corr));
+                } else {
+                    tx.put(key(&["focused-reindex", account, &id]), b"")?;
+                }
             }
             for action in crate::rules::actions(rules, &msg) {
                 self.apply_with(account, &id, &mut msg, &action, &mut ctx)?;

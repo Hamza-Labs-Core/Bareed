@@ -377,60 +377,29 @@ pub fn mark_downloaded(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Lexically normalizes `.` (`CurDir`) and `..` (`ParentDir`) components so
-/// `..` inside a non-existent tail resolves against its parent instead of
-/// being dropped when walking up to the longest existing ancestor.
-fn normalize_lexical(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    let mut has_root = false;
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => {
-                out.push(comp.as_os_str());
-                has_root = true;
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() && !has_root {
-                    out.push(comp.as_os_str());
-                }
-            }
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    out
-}
-
-/// Resolves `path` to an absolute, canonicalized path (without Windows `\\?\`
-/// verbatim prefixes for ordinary drive/UNC paths so ShellExecuteW and browsers
-/// accept it). For paths whose leaf does not exist yet, lexically normalizes
-/// `.` and `..` first, canonicalizes the longest existing ancestor, and appends
-/// the normalized remainder.
+/// Resolve existing links before applying parent components. A missing tail
+/// may walk back into an existing directory, where link resolution resumes.
 pub fn canonical_path(path: &Path) -> Result<PathBuf> {
-    let abs = normalize_lexical(&std::path::absolute(path)?);
-    let resolved = if abs.exists() {
-        std::fs::canonicalize(&abs)?
+    use std::path::Component;
+    let abs = std::path::absolute(path)?;
+    let resolved = if let Ok(real) = std::fs::canonicalize(&abs) {
+        real
     } else {
-        let mut tail = Vec::new();
-        let mut cur = abs.as_path();
-        while !cur.exists() {
-            if let Some(name) = cur.file_name() {
-                tail.push(name.to_owned());
+        let mut base = PathBuf::new();
+        for part in abs.components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => { base.pop(); }
+                Component::Normal(name) => {
+                    base.push(name);
+                    match std::fs::canonicalize(&base) {
+                        Ok(real) => base = real,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                _ => base.push(part.as_os_str()),
             }
-            match cur.parent() {
-                Some(p) if p != cur => cur = p,
-                _ => break,
-            }
-        }
-        let mut base = if cur.exists() {
-            std::fs::canonicalize(cur)?
-        } else {
-            cur.to_path_buf()
-        };
-        for comp in tail.into_iter().rev() {
-            base.push(comp);
         }
         base
     };
@@ -1144,6 +1113,18 @@ mod tests {
             #[cfg(windows)]
             assert!(!s.starts_with(r"\\?\"), "ordinary Windows drive path should strip verbatim prefix: {s}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_path_resolves_links_before_parent_even_with_missing_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("real/sub")).unwrap();
+        std::os::unix::fs::symlink(root.join("real/sub"), root.join("link")).unwrap();
+        let real = std::fs::canonicalize(root.join("real")).unwrap();
+        assert_eq!(canonical_path(&root.join("link/..")).unwrap(), real);
+        assert_eq!(canonical_path(&root.join("link/../missing")).unwrap(), real.join("missing"));
     }
 
     #[test]

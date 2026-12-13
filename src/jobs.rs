@@ -863,37 +863,29 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             return Ok(json!({"message":note,"path":path.to_string_lossy()}));
         }
         "print-conversation" => {
-            let ids: Vec<String> = req["messages"]
-                .as_array()
+            let ids = req["messages"].as_array()
                 .or_else(|| b["messages"].as_array())
-                .ok_or("Missing the conversation's messages.")?
-                .iter()
-                .filter_map(|m| m.as_str().map(str::to_owned))
-                .collect();
+                .ok_or("Missing the conversation's messages.")?;
+            if ids.len() > crate::print::MAX_CONVERSATION_MESSAGES {
+                return Err("Conversation too large to print. Select at most 500 messages.".into());
+            }
             let mut seen = HashSet::new();
-            let mut loaded: Vec<(Option<i64>, usize, Value)> = vec![];
-            for (idx, mid) in ids.into_iter().enumerate() {
-                if !seen.insert(mid.clone()) {
-                    continue;
-                }
-                if let Ok(record) = s.record(account, "Mail", &mid) {
-                    let ts = DateTime::parse_from_rfc3339(&val(&record, "/receivedDateTime"))
-                        .ok()
-                        .map(|d| d.timestamp_micros());
-                    loaded.push((ts, idx, record));
+            let mut members = Vec::new();
+            for item in ids {
+                let mid = item.as_str().ok_or("Invalid conversation message ID.")?;
+                if seen.insert(mid) {
+                    members.push(mid);
                 }
             }
-            if loaded.is_empty() {
-                return Err("No messages available to print.".into());
-            }
-            // Chronological order (oldest first); tie-break by reverse list order
-            // because conversation rows carry member IDs newest-first.
-            loaded.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-            let records: Vec<Value> = loaded.into_iter().map(|(_, _, r)| r).collect();
-            let html = crate::print::render_conversation(&records);
+            let count = members.len();
+            let html = crate::print::render_conversation_in(
+                &chrono::Local,
+                members.into_iter().map(|mid| s.record(account, "Mail", mid)),
+                crate::print::MAX_CONVERSATION_BYTES,
+            )?;
             let path = crate::print::write_document(&s.root, &html)?;
             let note = crate::print::launch(&path)?;
-            return Ok(json!({"message":note,"path":path.to_string_lossy(),"count":records.len()}));
+            return Ok(json!({"message":note,"path":path.to_string_lossy(),"count":count}));
         }
         "print-calendar" => {
             let day = NaiveDate::parse_from_str(&required(b, "/day")?, "%Y-%m-%d")?;

@@ -361,6 +361,14 @@ impl Graph {
     }
     /// Replays one queued local change; returns the message's ID afterwards.
     pub fn apply(&self, remote: &str, action: &Value) -> Result<String> {
+        self.apply_with_budget(remote, action, std::time::Duration::from_secs(MAX_BATCH_RETRY_BUDGET_SECS))
+    }
+    pub(crate) fn apply_with_budget(
+        &self,
+        remote: &str,
+        action: &Value,
+        mut classify_budget: std::time::Duration,
+    ) -> Result<String> {
         let path = format!("/me/messages/{}", quote(remote));
         let value = val(action, "/value");
         let patch = match val(action, "/type").as_str() {
@@ -391,7 +399,11 @@ impl Graph {
                 let Some(tab) = crate::focused::normalize(&value) else {
                     return Err("Unknown inbox tab.".into());
                 };
-                json!({"inferenceClassification":tab})
+                self.req_with_budget(
+                    "PATCH", &path, &[], Some(&json!({"inferenceClassification":tab})),
+                    Some(&mut classify_budget),
+                )?;
+                return Ok(remote.to_owned());
             }
             _ => return Err("Unknown change.".into()),
         };
