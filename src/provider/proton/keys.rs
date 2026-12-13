@@ -9,6 +9,8 @@ pub(super) struct Keys {
     pub email: String,
     pub addresses: Vec<SignedSecretKey>,
 }
+// rPGP's plain secret parameters and Password implement ZeroizeOnDrop.
+// Keep the unlocked packets local to a single provider operation.
 fn unlock_one(k: &Value, pass: &[u8]) -> Result<SignedSecretKey> {
     let mut secret = SignedSecretKey::from_string(&required(k, "/PrivateKey")?)?.0;
     secret.verify_bindings()?;
@@ -114,6 +116,8 @@ impl Client {
         if files {
             let mut out = vec![];
             let mut total = 0;
+            let mut verification = vec![];
+            let mut sender_keys = None;
             for file in list(m, "Attachments")? {
                 let path = format!("/mail/v4/attachments/{}", quote(&required(file, "/ID")?));
                 let (status, data) = self.raw("GET", &path, "application/octet-stream", &[])?;
@@ -128,9 +132,41 @@ impl Client {
                 if total > 64 * 1024 * 1024 {
                     return Err("Attachments too large.".into());
                 }
+                if let Some(sig) = file["Signature"].as_str().filter(|s| !s.is_empty()) {
+                    let public = sender_keys.get_or_insert_with(|| {
+                        self.lookup(&val(m, "/Sender/Address"))
+                            .map(|(_, keys)| keys)
+                            .unwrap_or_default()
+                    });
+                    let signature = if sig.starts_with("-----BEGIN") {
+                        DetachedSignature::from_string(sig).ok().map(|s| s.0)
+                    } else {
+                        B64.decode(sig)
+                            .ok()
+                            .and_then(|bytes| DetachedSignature::from_bytes(&bytes[..]).ok())
+                    };
+                    let verified = signature.is_some_and(|s| {
+                        public.iter().any(|key| {
+                            s.verify(&key.primary_key, &bytes).is_ok()
+                                || key
+                                    .public_subkeys
+                                    .iter()
+                                    .any(|sub| s.verify(&sub.key, &bytes).is_ok())
+                        })
+                    });
+                    let status = if verified {
+                        "signature verified"
+                    } else {
+                        "signature could not be verified"
+                    };
+                    verification.push(format!(
+                        "{} — {status}.",
+                        crate::attachments::safe_name(&val(file, "/Name"))
+                    ));
+                }
                 out.push(json!({"name":file["Name"],"contentType":file["MIMEType"],"contentBytes":B64.encode(&*bytes),"size":bytes.len(),"isInline":file["Disposition"]=="inline","contentId":file["Headers"]["content-id"]}));
             }
-            return Ok(json!({"attachments":out,"skipped":0}));
+            return Ok(json!({"attachments":out,"verification":verification}));
         }
         let armored = required(m, "/Body")?;
         let mut msg = decrypt(Message::from_string(&armored)?.0, &keys.addresses)?;

@@ -4854,6 +4854,28 @@ impl Store {
             self.commit(tx)
         })
     }
+    /// A body fetch can finish after a deletion or a flag edit. Update only
+    /// the existing copy, without replaying rules or touching pending actions.
+    pub fn cache_proton_body(&self, account: &str, id: &str, remote: &str, patch: &Value) -> Result<Value> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let raw = tx.get_for_update(Self::record_key(account, "Mail", id), true)?
+                .ok_or("This message is no longer available.")?;
+            let old = self.unpack(&raw)?;
+            if old["remote"] != remote || old["protonBody"] != true || !patch["body"].is_object() {
+                return Err("Proton message changed. Refresh and try again.".into());
+            }
+            let mut msg = old.clone();
+            for field in ["body", "html", "pictureHtml", "protonSignature"] {
+                if let Some(value) = patch.get(field) {
+                    msg[field] = value.clone();
+                }
+            }
+            self.write_mail(&tx, account, id, Some(&old), &msg)?;
+            self.commit(tx)?;
+            Ok(msg)
+        })
+    }
     /// Keeps the files downloaded for a message (and notes on any skipped),
     /// unless the message changed remote copy in the meantime.
     pub fn set_attachments(&self, account: &str, id: &str, remote: &str, files: Value, skipped: Value) -> Result<()> {

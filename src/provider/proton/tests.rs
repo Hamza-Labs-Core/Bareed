@@ -144,6 +144,10 @@ fn folders_and_incremental_events() {
             "/core/v4/labels?Type=3" => json!({"Labels":[{"ID":"work","Name":"Work"}]}),
             "/core/v4/labels?Type=1" => json!({"Labels":[{"ID":"tag","Name":"Blue"}]}),
             "/core/v4/events/latest" => json!({"EventID":"one"}),
+            "/mail/v4/messages" if r.body.contains("\"LabelID\":\"work\"") && r.body.contains("\"Page\":0") => {
+                let messages = (0..100).map(|i|json!({"ID":format!("m{i}"),"Time":1700000000,"LabelIDs":["work","5"]})).collect::<Vec<_>>();
+                json!({"Messages":messages})
+            }
             "/mail/v4/messages" if r.body.contains("\"LabelID\":\"work\"") => {
                 json!({"Messages":[{"ID":"msg","Subject":"secret","Time":1700000000,"LabelIDs":["work","tag","5","10"]}]})
             }
@@ -167,9 +171,16 @@ fn folders_and_incremental_events() {
     assert_eq!(msg["folder"], "work");
     assert_eq!(msg["categories"], json!(["Blue"]));
     assert_eq!(msg["flagged"], true);
+    let patch = json!({"body":{"content":"fresh"},"protonSignature":"Signature verified"});
+    store.cache_proton_body("a", &id, "msg", &patch).unwrap();
+    assert_eq!(
+        store.record("a", "Mail", &id).unwrap()["body"]["content"],
+        "fresh"
+    );
     assert_eq!(store.cursors("a").unwrap()["proton"], "three");
     jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
     assert!(store.remote_id("a", "msg").unwrap().is_none());
+    assert!(store.cache_proton_body("a", &id, "msg", &patch).is_err());
     assert_eq!(
         log.lock()
             .unwrap()
@@ -177,6 +188,53 @@ fn folders_and_incremental_events() {
             .filter(|r| r.path.ends_with("/latest"))
             .count(),
         1
+    );
+}
+
+#[test]
+fn actions_and_empty_respect_folder_membership() {
+    let (base, log) = fixtures::http(|r| {
+        let result = match r.path.as_str() {
+            "/core/v4/labels?Type=1" => json!({"Code":1000,"Labels":[{"Name":"Blue","ID":"tag"}]}),
+            "/mail/v4/messages" => {
+                json!({"Code":1000,"Messages":[{"ID":"trash","LabelIDs":["3"]},{"ID":"moved","LabelIDs":["0"]}]})
+            }
+            _ => json!({"Code":1000}),
+        };
+        (200, result.to_string())
+    });
+    let api = api(&config(&base));
+    for (action, value, route, label) in [
+        ("mark read", "", "read", ""),
+        ("mark unread", "", "unread", ""),
+        ("flag", "", "label", "10"),
+        ("unflag", "", "unlabel", "10"),
+        ("move", "3", "label", "3"),
+        ("categorize", "Blue", "label", "tag"),
+        ("uncategorize", "Blue", "unlabel", "tag"),
+    ] {
+        api.apply("m", &json!({"type":action,"value":value}))
+            .unwrap();
+        let log = log.lock().unwrap();
+        let req = log.last().unwrap();
+        assert_eq!(req.method, "PUT");
+        assert_eq!(req.path, format!("/mail/v4/messages/{route}"));
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["IDs"], json!(["m"]));
+        assert_eq!(val(&body, "/LabelID"), label);
+    }
+    assert!(api.purge("0", None).is_err());
+    assert!(api.purge("3", Some("moved")).is_err());
+    api.purge("3", None).unwrap();
+    let log = log.lock().unwrap();
+    let deletes = log
+        .iter()
+        .filter(|r| r.path.ends_with("/delete"))
+        .collect::<Vec<_>>();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&deletes[0].body).unwrap()["IDs"],
+        json!(["trash"])
     );
 }
 const CLIENT:&str="6QPZujeP7F4td6FhNih+HGkL5JNXrzIIfd/qiOlNVayydgRr5xC+QCPeqDpyAx0lkRvM6AkQfNi3ty+JovWs6Hmy+c9SoKkXB/DKObdKVHj0SSFCLrFMTl9/e4DJy4ENcqg0r7imXbUUp3f3YpDnhHeGHCtb+RYa9eqQ6CPOfKNvUFGvUIGEAsFN9MPTbAPp2FurXBE5+8wEYSfC4vW9gnhoMtNcIUA+2zqwMV2KEd8zApcYIOWEFnktzRCwa2k60pfIXOsb8jZyvv/auXFoo+oohgdN4OWPafHnypH0dPCOlDvz5emrOoj+8bT0+7zdcKwH09dtCyp3gf0g8jqGNw==";
@@ -203,6 +261,16 @@ fn login_unlock_sign_and_send() {
             pgp::crypto::sym::SymmetricKeyAlgorithm::AES256,
         );
     let pk = plain.to_public_key();
+    // Modern address keys use an encrypted token with a detached user signature.
+    let mut token=pgp::composed::MessageBuilder::from_bytes("", hash.as_bytes()[29..].to_vec())
+        .seipd_v1(rand::rngs::OsRng,pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
+    token.encrypt_to_key(rand::rngs::OsRng,&pk.public_subkeys[0].key).unwrap();
+    let mut address_key=key.clone();
+    address_key["Token"]=json!(token.to_armored_string(rand::rngs::OsRng,Default::default()).unwrap());
+    let signature=pgp::composed::DetachedSignature::sign_binary_data(rand::rngs::OsRng,
+        &plain.primary_key,&pgp::types::Password::empty(),pgp::crypto::hash::HashAlgorithm::Sha256,
+        &hash.as_bytes()[29..]).unwrap();
+    address_key["Signature"]=json!(signature.to_armored_string(Default::default()).unwrap());
     encrypted
         .encrypt_to_key(rand::rngs::OsRng, &pk.public_subkeys[0].key)
         .unwrap();
@@ -233,13 +301,27 @@ fn login_unlock_sign_and_send() {
                 json!({"KeySalts":[{"ID":"key","KeySalt":B64.encode([0;16])}]})
             }
             "/core/v4/addresses" => {
-                json!({"Addresses":[{"Email":"test@example.test","Keys":[key]}]})
+                json!({"Addresses":[{"Email":"test@example.test","Keys":[address_key]}]})
             }
             "/core/v4/labels?Type=1" | "/core/v4/labels?Type=3" => json!({"Labels":[]}),
             "/mail/v4/messages/m" => {
                 json!({"Message":{"Sender":{"Address":"test@example.test"},"Body":body}})
             }
             "/mail/v4/messages" => json!({"Message":{"ID":"draft"}}),
+            "/mail/v4/attachments" => {
+                assert!(
+                    r.body.contains("KeyPackets")
+                        && r.body.contains("DataPacket")
+                        && r.body.contains("Signature")
+                );
+                assert!(!r.body.contains("private attachment"));
+                json!({"Attachment":{"ID":"file"}})
+            }
+            "/mail/v4/messages/draft" if r.method == "PUT" => json!({"Message":{"ID":"draft","Attachments":[{"ID":"old"}]}}),
+            "/mail/v4/attachments/old?MessageID=draft" if r.method=="DELETE"=>json!({}),
+            "/mail/v4/messages/draft" if r.body.contains("lost@example.test") => {
+                return (0, String::new())
+            }
             "/mail/v4/messages/draft" => json!({"Sent":{"ID":"sent"}}),
             p if p.starts_with("/core/v4/keys?Email=outside") => {
                 json!({"RecipientType":2,"Keys":[]})
@@ -259,22 +341,49 @@ fn login_unlock_sign_and_send() {
     let m = api.fetch(&users, "m", false).unwrap();
     assert_eq!(m["protonSignature"], "Signature verified");
     assert_eq!(m["body"]["content"], "verified text");
+    let draft = json!({"to":"test@example.test","subject":"Subject","body":"private message","protonDraft":"draft"});
+    assert_eq!(
+        api.submit(&users, &draft, false).unwrap()["protonDraft"],
+        "draft"
+    );
     for email in ["test@example.test", "outside@example.test"] {
         api.submit(
             &users,
-            &json!({"to":email,"subject":"Subject","body":"private message"}),
+            &json!({"to":email,"subject":"Subject","body":"private message","attachments":[
+                {"name":"test.txt","contentType":"text/plain","contentBytes":B64.encode("private attachment")}
+            ]}),
             true,
         )
         .unwrap();
     }
+    let err = api
+        .submit(
+            &users,
+            &json!({"to":"lost@example.test","body":"check delivery"}),
+            true,
+        )
+        .unwrap_err();
+    assert!(err.is::<Uncertain>());
     let log = log.lock().unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|r| r.path.ends_with("/draft") && r.body.contains("lost@example.test"))
+            .count(),
+        1
+    );
     let pkgs: Vec<_> = log
         .iter()
-        .filter(|r| r.path.ends_with("/draft"))
+        .filter(|r| {
+            r.path.ends_with("/draft")
+                && r.method == "POST"
+                && !r.body.contains("lost@example.test")
+        })
         .map(|r| serde_json::from_str::<Value>(&r.body).unwrap()["Packages"][0].clone())
         .collect();
     assert_eq!(pkgs.len(), 2);
     assert!(pkgs[0]["BodyKey"].is_null());
+    assert!(pkgs[0]["Addresses"]["test@example.test"]["AttachmentKeyPackets"]["file"].is_string());
+    assert!(pkgs[1]["AttachmentKeys"]["file"]["Key"].is_string());
     assert_eq!(pkgs[1]["Addresses"]["outside@example.test"]["Type"], 4);
     assert!(pkgs[1]["BodyKey"]["Key"].is_string());
     let mut bytes = B64

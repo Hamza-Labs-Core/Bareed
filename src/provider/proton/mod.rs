@@ -146,7 +146,12 @@ impl Client {
             random.fill(42);
         }
         let (public, proof, expected) = srp::proof(&info, &password, &random)?;
-        let auth=self.request("POST","/auth/v4",json!({"Username":username,"ClientEphemeral":public,"ClientProof":proof,"SRPSession":required(&info,"/SRPSession")?}))?;
+        let auth = self.request("POST", "/auth/v4", json!({
+            "Username": username,
+            "ClientEphemeral": public,
+            "ClientProof": proof,
+            "SRPSession": required(&info,"/SRPSession")?
+        }))?;
         if !bool::from(
             expected
                 .as_bytes()
@@ -205,7 +210,11 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
             return io.emit(&json!({"ok":true}));
         }
         "refresh" => {
-            let reply=api.request("POST","/auth/v4/refresh",json!({"UID":api.auth["uid"],"RefreshToken":api.auth["refreshToken"],"GrantType":"refresh_token","ResponseType":"token","RedirectURI":"https://protonmail.ch","State":uuid::Uuid::new_v4().to_string()}))?;
+            let reply = api.request("POST", "/auth/v4/refresh", json!({
+                "UID":api.auth["uid"], "RefreshToken":api.auth["refreshToken"],
+                "GrantType":"refresh_token", "ResponseType":"token",
+                "RedirectURI":"https://protonmail.ch", "State":uuid::Uuid::new_v4().to_string()
+            }))?;
             api.tokens(&reply)?;
             return io.emit(&json!({"credentials":{"oauth":api.auth},"ok":true}));
         }

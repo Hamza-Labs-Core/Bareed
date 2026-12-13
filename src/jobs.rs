@@ -266,13 +266,11 @@ pub(crate) fn proton_body(s: &Store, account: &str, record: &mut Value) -> Resul
     if record["protonBody"] != true || record["body"].is_object() {
         return Ok(());
     }
+    let lock = account_lock(&s.root, account);
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     let remote = required(record, "/remote")?;
     let patch = call(s, &s.config(account)?, json!({"op":"body","remote":remote}))?;
-    s.merge_remote_labels(account, &remote, &patch, &[], &Default::default())?;
-    record
-        .as_object_mut()
-        .unwrap()
-        .extend(patch.as_object().ok_or("Invalid Proton body")?.clone());
+    *record = s.cache_proton_body(account, &required(record, "/id")?, &remote, &patch)?;
     Ok(())
 }
 fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
@@ -1338,7 +1336,7 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
 
 const NOT_DOWNLOADED: &str = "Download this message's attachments before forwarding it.";
 
-/// Fetches the files of a Microsoft Graph message on demand. IMAP mail
+/// Fetches Graph or native Proton files on demand. IMAP mail
 /// already arrives with its files.
 fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
     let message = s.record(account, "Mail", id)?;
@@ -1346,14 +1344,14 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
         return Ok(json!({"message":"Attachments are already on this computer."}));
     }
     let config = s.config(account)?;
-    if config["provider"] != "outlook" {
+    if !matches!(config["provider"].as_str(), Some("outlook" | "proton-native")) {
         return Err("This message has no attachments to download.".into());
     }
     let remote = required(&message, "/remote")?;
     let mut found = call(s, &config, json!({"op":"attachments","remote":remote}))?;
     // Taken out of the answer, not copied: the files may total 100 MB.
     let Some(Value::Array(mut files)) = found.get_mut("attachments").map(Value::take) else {
-        return Err("Microsoft returned an incomplete attachment list.".into());
+        return Err("The provider returned an incomplete attachment list.".into());
     };
     crate::attachments::ensure_ids(&mut files);
     let count = files.len();
@@ -1366,6 +1364,10 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
         1 => "Downloaded 1 attachment.".to_owned(),
         n => format!("Downloaded {n} attachments."),
     };
+    for status in found["verification"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        note.push(' ');
+        note.push_str(status);
+    }
     for skip in &skipped {
         note.push(' ');
         note.push_str(skip.as_str().unwrap_or(""));

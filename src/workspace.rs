@@ -780,6 +780,7 @@ impl Workspace {
         );
         let account = acc.id.clone();
         let label = folder.is_some_and(|f| f.2 == "label");
+        let proton_view = acc.provider == "proton-native" && matches!(self.folder.as_str(), "5" | "10");
         if base != self.cursor_view {
             // Another view (a new query, scope, filter, folder or account)
             // starts on its first page: its pages start elsewhere, and a
@@ -798,7 +799,9 @@ impl Workspace {
             query: query.to_string(),
             page: self.page,
             label,
-            conversations: self.conversations && mail,
+            // Proton's All Mail and Starred are secondary views of the same
+            // message, so they share the single-message indexes.
+            conversations: self.conversations && mail && !proton_view,
             expanded: self.expanded.clone(),
             tab,
             inbox_folder: (in_inbox && self.focused_enabled).then(|| self.folder.clone()),
@@ -1828,6 +1831,7 @@ impl Workspace {
                     .folders
                     .iter()
                     .filter(|f| f.2 != "label")
+                    .filter(|f| self.current().provider != "proton-native" || !matches!(f.2.as_str(), "all" | "starred"))
                     .map(|f| f.1.as_str())
                     .collect();
                 if fs.is_empty() {
@@ -2914,7 +2918,8 @@ impl Workspace {
         ));
         // Microsoft Graph sync keeps only that files exist; they download on request.
         ui.set_attachment_download(
-            v["hasAttachments"] == true && v["attachmentsCached"] != true && self.current().provider == "outlook",
+            v["hasAttachments"] == true && v["attachmentsCached"] != true
+                && matches!(self.current().provider.as_str(), "outlook" | "proton-native"),
         );
         let skipped: Vec<String> = v["attachmentsSkipped"]
             .as_array()

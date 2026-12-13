@@ -13,12 +13,34 @@ use std::{collections::BTreeMap, io::Write};
 
 const AES: SymmetricKeyAlgorithm = SymmetricKeyAlgorithm::AES256;
 fn encrypt_key(key: &SignedPublicKey) -> Result<&pgp::packet::PublicSubkey> {
+    let now = chrono::Utc::now().timestamp();
+    if !key.details.revocation_signatures.is_empty() {
+        return Err("Recipient key has been revoked.".into());
+    }
     Ok(&key
         .public_subkeys
         .iter()
         .find(|s| {
+            let Some(binding) = s.signatures.iter().max_by_key(|sig| sig.created()) else {
+                return false;
+            };
+            let flags = binding.key_flags();
+            let expired = binding
+                .key_expiration_time()
+                .and_then(|duration| duration.as_secs())
+                .is_some_and(|ttl| i64::from(s.key.created_at().as_secs()) + i64::from(ttl) <= now);
+            let stale = binding
+                .signature_expiration_time()
+                .and_then(|duration| duration.as_secs())
+                .is_some_and(|ttl| {
+                    binding
+                        .created()
+                        .is_none_or(|t| i64::from(t.as_secs()) + i64::from(ttl) <= now)
+                });
             s.key.algorithm().can_encrypt()
-                && !s.signatures.is_empty()
+                && (flags.encrypt_comms() || flags.encrypt_storage())
+                && !expired
+                && !stale
                 && s.signatures
                     .iter()
                     .all(|sig| sig.typ() == Some(pgp::packet::SignatureType::SubkeyBinding))
@@ -175,10 +197,23 @@ impl Client {
             json!({"Message":message,"AttachmentKeyPackets":[]}),
         )?;
         let id = required(&res, "/Message/ID")?;
+        if !old.is_empty() && id != old {
+            return Err("Proton returned a different draft. Refresh before sending.".into());
+        }
+        // The local draft contains the complete attachment set. The API
+        // retains earlier uploads on PUT, including files removed in Bareed.
+        // Replace them only after every new upload has succeeded.
+        let previous = res["Message"]["Attachments"].as_array().into_iter().flatten()
+            .map(|file| required(file, "/ID")).collect::<Result<Vec<_>>>()?;
         let mut attachments = BTreeMap::new();
         for file in d["attachments"].as_array().into_iter().flatten() {
             let (aid, key) = self.upload(&id, file, sender)?;
             attachments.insert(aid, key);
+        }
+        for aid in previous {
+            if !attachments.contains_key(&aid) {
+                self.request("DELETE", &format!("/mail/v4/attachments/{}?MessageID={}", quote(&aid), quote(&id)), Value::Null)?;
+            }
         }
         if !send {
             return Ok(json!({"protonDraft":id}));
@@ -194,7 +229,7 @@ impl Client {
                 _ => return Err("Unknown Proton recipient type.".into()),
             };
             mask |= scheme;
-            let mut recipient = json!({"Type":scheme,"Signature":if scheme==4{0}else{2}});
+            let mut recipient = json!({"Type":scheme,"Signature":if scheme==4{0}else{1}});
             if let Some(key) = keys.first() {
                 recipient["BodyKeyPacket"] = json!(wrap(key, &body.key)?);
                 for (id, session) in &attachments {

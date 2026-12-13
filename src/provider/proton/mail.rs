@@ -131,7 +131,17 @@ impl Client {
                 {
                     let mut prev = String::new();
                     for page in 0.. {
-                        let result=self.request("LIST","/mail/v4/messages",json!({"Page":page,"PageSize":100,"LabelID":fid,"Sort":"Time","Desc":1}))?;
+                        let result = self.request(
+                            "LIST",
+                            "/mail/v4/messages",
+                            json!({"Page":page,"PageSize":100,"LabelID":fid,"Sort":"ID","Desc":0}),
+                        )?;
+                        if yes(&result["Stale"]) {
+                            return Err(
+                                "Proton's message list changed during sync. Refresh to retry."
+                                    .into(),
+                            );
+                        }
                         let items = list(&result, "Messages")?;
                         for item in items {
                             let id = required(item, "/ID")?;
@@ -177,11 +187,26 @@ impl Client {
                     continue;
                 }
                 let mut item = change["Message"].clone();
+                if item.is_object() && !item["ID"].is_string() {
+                    item["ID"] = json!(id);
+                }
                 if !item["LabelIDs"].is_array() || !item["Time"].is_number() {
                     item =
                         self.get(&format!("/mail/v4/messages/{}", quote(&id)))?["Message"].take();
                 }
-                let msg = metadata(&item, &folders, &labels)?;
+                let mut msg = metadata(&item, &folders, &labels)?;
+                // Message updates can replace the encrypted draft body and files.
+                if change["Action"] == 2 {
+                    for field in [
+                        "body",
+                        "html",
+                        "pictureHtml",
+                        "attachments",
+                        "protonSignature",
+                    ] {
+                        msg[field] = Value::Null;
+                    }
+                }
                 io.emit(
                     &json!({"message":msg,"incoming":change["Action"]==1 && msg["folder"]=="0"}),
                 )?;
