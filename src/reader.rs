@@ -25,6 +25,11 @@ pub enum Query {
         tab: Option<String>,
         /// Inbox folder ID to read Focused/Other unread counts for, when in Inbox.
         inbox_folder: Option<String>,
+        /// Search every folder, not only `folder` (the search scope).
+        all_folders: bool,
+        /// Where the page starts: after this row of the page before; None
+        /// reads `page` by number.
+        after: Option<crate::store::Cursor>,
     },
     Detail {
         account: String,
@@ -46,72 +51,159 @@ pub enum Data {
     Detail(usize, Value),
     Month(String, crate::calendar::Month, Vec<Account>),
 }
-pub struct Reader {
-    epoch: Arc<AtomicU64>,
-    latest: Arc<Mutex<Option<(u64, Query)>>>,
+/// Reads come in two lanes, each with its own generation and thread: lists
+/// (and the calendar's month) and details. A newer request in a lane
+/// supersedes and cancels the older one. A list request also supersedes any
+/// detail, since the rows it will show are new; a detail request never
+/// cancels a list, so moving through the list while a search runs leaves
+/// the search running, and a slow search never holds up the reading pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    List,
+    Detail,
+}
+impl Query {
+    pub fn lane(&self) -> Lane {
+        match self {
+            Query::Detail { .. } => Lane::Detail,
+            Query::List { .. } | Query::Month { .. } => Lane::List,
+        }
+    }
+}
+/// The newest request of each lane.
+#[derive(Debug, Default)]
+pub struct Generations {
+    list: AtomicU64,
+    detail: AtomicU64,
+}
+impl Generations {
+    /// The generation of a new request in `lane`, superseding older ones.
+    pub fn next(&self, lane: Lane) -> u64 {
+        let detail = self.detail.fetch_add(1, Ordering::AcqRel) + 1;
+        match lane {
+            Lane::Detail => detail,
+            Lane::List => self.list.fetch_add(1, Ordering::AcqRel) + 1,
+        }
+    }
+    /// Whether `generation` is still the newest request of `lane`.
+    pub fn current(&self, lane: Lane, generation: u64) -> bool {
+        let now = match lane {
+            Lane::List => &self.list,
+            Lane::Detail => &self.detail,
+        };
+        now.load(Ordering::Acquire) == generation
+    }
+}
+/// A lane's newest request, shared with the lane's thread. Only the
+/// `Reader` holds the sender that wakes the thread: dropping the `Reader`
+/// disconnects the channel, so the thread ends (after any read it is
+/// running) and lets go of the store.
+type Latest = Arc<Mutex<Option<(u64, Query)>>>;
+struct Slot {
+    latest: Latest,
     wake: SyncSender<()>,
+}
+pub struct Reader {
+    generations: Arc<Generations>,
+    list: Slot,
+    detail: Slot,
+    /// The lanes' threads, joined only by tests: the UI thread never waits
+    /// for a read.
+    #[cfg_attr(not(test), allow(dead_code))]
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+impl Drop for Reader {
+    /// Cancels the reads running, so the threads end soon after.
+    fn drop(&mut self) {
+        self.generations.next(Lane::List);
+    }
 }
 impl Reader {
     pub fn new(store: Arc<Store>, ui: slint::Weak<Desktop>) -> Self {
-        let (epoch, latest) = (
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(Mutex::new(None::<(u64, Query)>)),
-        );
-        let (wake, rx) = mpsc::sync_channel(1);
-        let current = epoch.clone();
-        let requests = latest.clone();
-        std::thread::spawn(move || {
-            while rx.recv().is_ok() {
-                let job = requests.lock().unwrap().take();
-                if let Some((generation, request)) = job {
-                    let result = read(&store, request, || {
-                        current.load(Ordering::Acquire) != generation
-                    })
-                    .map_err(|e| e.to_string());
-                    if current.load(Ordering::Acquire) != generation {
+        let generations = Arc::new(Generations::default());
+        let mut threads = vec![];
+        let mut lane = |lane: Lane| {
+            let (wake, rx) = mpsc::sync_channel(1);
+            let latest: Latest = Default::default();
+            let (requests, current, store, ui) = (latest.clone(), generations.clone(), store.clone(), ui.clone());
+            threads.push(std::thread::spawn(move || {
+                while rx.recv().is_ok() {
+                    let job = requests.lock().unwrap().take();
+                    let Some((generation, request)) = job else { continue };
+                    let result = read(&store, request, || !current.current(lane, generation)).map_err(|e| e.to_string());
+                    if !current.current(lane, generation) {
                         continue;
                     }
-                    let epoch = current.clone();
+                    let current = current.clone();
                     let _ = ui.upgrade_in_event_loop(move |ui| {
-                        if epoch.load(Ordering::Acquire) != generation || !ui.get_form().is_empty()
-                        {
-                            return;
+                        if current.current(lane, generation) {
+                            crate::with_state(|w| answer(w, &ui, lane, generation, result));
                         }
-                        crate::with_state(|w| match result {
-                            Ok(Data::List(entries, accounts, unread)) => {
-                                if let Err(e) = w.present(entries, accounts, unread, &ui) {
-                                    ui.set_status(e.to_string().into());
-                                }
-                            }
-                            Ok(Data::Month(account, month, accounts)) => {
-                                if let Err(e) = w.present_month(&account, month, accounts, &ui) {
-                                    ui.set_status(e.to_string().into());
-                                }
-                            }
-                            Ok(Data::Detail(i, value)) => {
-                                if let Err(e) = w.show_detail(i, value, &ui) {
-                                    ui.set_status(e.to_string().into());
-                                }
-                            }
-                            Err(error) => ui.set_status(error.into()),
-                        });
                     });
                 }
-            }
-        });
-        Self {
-            epoch,
-            latest,
-            wake,
-        }
+            }));
+            Slot { latest, wake }
+        };
+        let (list, detail) = (lane(Lane::List), lane(Lane::Detail));
+        Self { generations, list, detail, threads }
     }
-    pub fn request(&self, q: Query) {
-        let token = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.latest.lock().unwrap() = Some((token, q));
-        let _ = self.wake.try_send(());
+    /// Asks for a read; returns its generation, which the answer carries
+    /// back to the workspace.
+    pub fn request(&self, q: Query) -> u64 {
+        let lane = q.lane();
+        let token = self.generations.next(lane);
+        let slot = if lane == Lane::List { &self.list } else { &self.detail };
+        *slot.latest.lock().unwrap() = Some((token, q));
+        let _ = slot.wake.try_send(());
+        token
+    }
+    /// A reader without threads: tests take its requests (`take`) and
+    /// answer them as the threads would (`read`, then `answer`).
+    #[cfg(test)]
+    pub fn manual() -> Self {
+        let slot = || Slot { latest: Default::default(), wake: mpsc::sync_channel(1).0 };
+        Self { generations: Default::default(), list: slot(), detail: slot(), threads: vec![] }
+    }
+    /// The newest request of `lane` not yet taken, while it is current.
+    #[cfg(test)]
+    pub fn take(&self, lane: Lane) -> Option<(u64, Query)> {
+        let slot = if lane == Lane::List { &self.list } else { &self.detail };
+        slot.latest.lock().unwrap().take().filter(|(generation, _)| self.generations.current(lane, *generation))
+    }
+    #[cfg(test)]
+    pub fn take_threads(&mut self) -> Vec<std::thread::JoinHandle<()>> {
+        std::mem::take(&mut self.threads)
     }
 }
-fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
+/// Shows a read's answer, on the UI thread. A dialog keeps the view as it
+/// is; the workspace asks again for a read it still waits on (see
+/// `Loading`).
+pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: Lane, generation: u64, result: std::result::Result<Data, String>) {
+    if !ui.get_form().is_empty() {
+        w.read_dropped(lane, generation);
+        return;
+    }
+    let shown = match (lane, result) {
+        (_, Ok(Data::List(entries, accounts, unread))) => w.present_list(generation, entries, accounts, unread, ui),
+        (_, Ok(Data::Month(account, month, accounts))) => {
+            w.present_month(&account, month, accounts, ui).map(|()| w.list_arrived(generation, ui))
+        }
+        (_, Ok(Data::Detail(i, value))) => w.detail_arrived(generation, i, value, ui),
+        (Lane::List, Err(error)) => {
+            w.list_failed(generation, error, ui);
+            Ok(())
+        }
+        (Lane::Detail, Err(error)) => {
+            w.detail_failed(generation, ui);
+            ui.set_status(error.into());
+            Ok(())
+        }
+    };
+    if let Err(e) = shown {
+        ui.set_status(e.to_string().into());
+    }
+}
+pub(crate) fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
     match q {
         Query::Month {
             account,
@@ -180,7 +272,13 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
             expanded,
             tab,
             inbox_folder,
+            all_folders,
+            after,
         } => {
+            let start = match &after {
+                Some(cursor) => crate::store::Start::After(cursor),
+                None => crate::store::Start::Page(page),
+            };
             let accounts = store.accounts()?;
             let rows = match kind.as_str() {
                 "Settings" | "none" => vec![],
@@ -204,11 +302,30 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
                 {
                     store.conversations_tab(&account, &folder, page, &expanded, tab.as_deref(), &cancelled)?
                 }
-                "Mail" => store.mail_tab(
+                // A search: filters like Outlook's, in this folder or all of them.
+                "Mail" if !query.trim().is_empty() => {
+                    let filter = crate::search::parse(&query)?;
+                    let scope = if all_folders {
+                        crate::store::Scope::All
+                    } else if label {
+                        crate::store::Scope::Label(folder.clone())
+                    } else {
+                        crate::store::Scope::Folder(folder.clone())
+                    };
+                    let mut rows = store.search_mail(&account, &scope, &filter, start, &cancelled)?;
+                    // Name each result's folder in a search of all of them.
+                    let names = accounts.iter().find(|a| a.id == account).map(|a| a.folders.clone()).unwrap_or_default();
+                    for row in rows.iter_mut().filter(|r| !r.folder.is_empty()) {
+                        let name = names.iter().find(|f| f.0 == row.folder).map_or(row.folder.as_str(), |f| f.1.as_str());
+                        row.preview = format!("In {name} · {}", row.preview);
+                    }
+                    rows
+                }
+                "Mail" => store.mail_from(
                     &account,
                     &folder,
                     &query,
-                    page,
+                    start,
                     folder == "@star",
                     label,
                     tab.as_deref(),
@@ -222,5 +339,51 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
             };
             Ok(Data::List(rows, accounts, unread))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_through_the_list_never_cancels_a_search() {
+        let g = Generations::default();
+        let search = g.next(Lane::List);
+        let first = g.next(Lane::Detail);
+        let second = g.next(Lane::Detail);
+        assert!(g.current(Lane::List, search), "details leave the search running");
+        assert!(!g.current(Lane::Detail, first) && g.current(Lane::Detail, second), "a newer detail supersedes");
+        // A new list (another folder, query or page) supersedes both lanes:
+        // a detail asked for the old rows is never shown over the new ones.
+        let refreshed = g.next(Lane::List);
+        assert!(!g.current(Lane::List, search) && g.current(Lane::List, refreshed));
+        assert!(!g.current(Lane::Detail, second));
+        let detail = g.next(Lane::Detail);
+        assert!(g.current(Lane::Detail, detail) && g.current(Lane::List, refreshed));
+    }
+
+    #[test]
+    fn dropping_the_reader_ends_both_threads_and_lets_go_of_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let mut reader = Reader::new(store.clone(), slint::Weak::default());
+        // Both lanes have run a read (answered to no window).
+        reader.request(Query::Detail { account: "a".into(), kind: "Mail".into(), id: "x".into(), index: 0, part: 0, thread: String::new() });
+        reader.request(Query::Month { account: "a".into(), anchor: chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), query: String::new() });
+        let threads = reader.take_threads();
+        assert_eq!(threads.len(), 2);
+        drop(reader);
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            for t in threads {
+                t.join().unwrap();
+            }
+            let _ = done.send(());
+        });
+        ended
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("both reader threads end once the reader is dropped");
+        assert_eq!(Arc::strong_count(&store), 1, "no thread keeps the store open");
     }
 }
