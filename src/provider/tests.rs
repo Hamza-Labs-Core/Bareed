@@ -1048,6 +1048,78 @@ fn imap_locate_is_unsure_rather_than_gone_or_wrong_when_it_cannot_tell() {
 }
 
 #[test]
+fn imap_locate_is_unsure_when_a_candidate_could_not_be_checked() {
+    let key = imap::remote_key("INBOX", 42, 7);
+    let locate = json!({"reconcile":true,"remote":key,"message":invoice_record()});
+    let unsure = |answers: &[Value]| answers.len() == 1 && answers[0]["unsure"].is_string() && answers[0].get("remote").is_none() && answers[0].get("gone").is_none();
+    let bulk = vec![r#"(\HasNoChildren) "/" "Bulk""#.to_owned()];
+    // Moved to Archive, but Bulk has more messages with its Message-ID than
+    // are worth reading: one of them may be another exact copy, so Archive
+    // isn't proven the only place.
+    let crowd: Vec<_> = (1..=9).map(|uid| ("Bulk".to_owned(), uid, INVOICE.to_vec(), INVOICE_DATE.to_owned())).collect();
+    let (answers, _) = imap_queue(ImapState { elsewhere: Some("Archive".into()), listed: bulk.clone(), extra: crowd.clone(), ..Default::default() }, &[locate.clone()]);
+    assert!(unsure(&answers), "{answers:?}");
+    // ...and deleted, those unchecked candidates aren't proof it's gone.
+    let (answers, _) = imap_queue(ImapState { deleted: true, listed: bulk.clone(), extra: crowd, ..Default::default() }, &[locate.clone()]);
+    assert!(unsure(&answers), "{answers:?}");
+    // A candidate whose headers didn't come back isn't counted as another message.
+    let copy = vec![("Bulk".to_owned(), 5, INVOICE.to_vec(), INVOICE_DATE.to_owned())];
+    let (answers, _) = imap_queue(ImapState { deleted: true, listed: bulk.clone(), extra: copy.clone(), headerless: true, ..Default::default() }, &[locate.clone()]);
+    assert!(unsure(&answers), "{answers:?}");
+    let (answers, _) = imap_queue(
+        ImapState { elsewhere: Some("Archive".into()), listed: bulk.clone(), extra: copy, headerless: true, ..Default::default() },
+        &[locate.clone()],
+    );
+    assert!(unsure(&answers), "{answers:?}");
+    // A folder the server won't open may hold it, or another copy.
+    for state in [
+        ImapState { deleted: true, listed: bulk.clone(), refuse_open: vec!["Bulk".into()], ..Default::default() },
+        ImapState { elsewhere: Some("Archive".into()), listed: bulk.clone(), refuse_open: vec!["Bulk".into()], ..Default::default() },
+    ] {
+        let (answers, _) = imap_queue(state, &[locate.clone()]);
+        assert!(unsure(&answers), "{answers:?}");
+    }
+    // Every folder checked: found, or gone, as before.
+    let (answers, _) = imap_queue(ImapState { elsewhere: Some("Archive".into()), listed: bulk.clone(), ..Default::default() }, &[locate.clone()]);
+    assert_eq!(answers, [json!({"remote":r#"["Archive",99,12]"#,"folder":"Archive"})]);
+    let (answers, _) = imap_queue(ImapState { deleted: true, listed: bulk, ..Default::default() }, &[locate]);
+    assert_eq!(answers, [json!({"gone":true})]);
+}
+
+#[test]
+fn imap_locate_says_gone_only_after_a_credible_complete_folder_list() {
+    let key = imap::remote_key("INBOX", 42, 7);
+    let locate = json!({"reconcile":true,"remote":key,"message":invoice_record()});
+    let unsure = |answers: &[Value]| answers.len() == 1 && answers[0]["unsure"].is_string() && answers[0].get("gone").is_none();
+    let inbox = r#"(\HasNoChildren) "/" "INBOX""#.to_owned();
+    let archive = r#"(\HasNoChildren \Archive) "/" "Archive""#.to_owned();
+    for (lines, why) in [
+        (vec![], "an empty LIST searched no folder"),
+        (vec![archive.clone()], "no INBOX"),
+        (vec![r#"(\Noselect) "/" "INBOX""#.to_owned(), archive.clone()], "an INBOX that can't be opened"),
+        (vec![inbox.clone(), archive.clone(), r#"(\HasNoChildren) "/""#.to_owned()], "a LIST line without a name"),
+        (vec![inbox.clone(), archive.clone(), r#"\HasNoChildren "/" "Lost""#.to_owned()], "a LIST line without a flag list"),
+        (vec![inbox.clone(), archive.clone(), r#"(\HasNoChildren "/" "Lost""#.to_owned()], "an unparsable LIST line"),
+    ] {
+        let (answers, _) = imap_queue(ImapState { deleted: true, list_only: Some(lines), ..Default::default() }, &[locate.clone()]);
+        assert!(unsure(&answers), "{why}: {answers:?}");
+    }
+    // The folder Bareed last saw it in isn't listed (renamed, say): its
+    // messages weren't searched, unless a \All folder holds them all.
+    let in_old = json!({"reconcile":true,"remote":imap::remote_key("Old", 5, 3),"message":invoice_record()});
+    let (answers, _) = imap_queue(ImapState { deleted: true, ..Default::default() }, &[in_old.clone()]);
+    assert!(unsure(&answers), "{answers:?}");
+    let (answers, _) = imap_queue(
+        ImapState { deleted: true, listed: vec![r#"(\HasNoChildren \All) "/" "All Mail""#.into()], ..Default::default() },
+        &[in_old],
+    );
+    assert_eq!(answers, [json!({"gone":true})]);
+    // A complete list: gone.
+    let (answers, _) = imap_queue(ImapState { deleted: true, list_only: Some(vec![inbox, archive]), ..Default::default() }, &[locate]);
+    assert_eq!(answers, [json!({"gone":true})]);
+}
+
+#[test]
 fn imap_a_uid_counts_as_there_only_when_the_fetch_answer_carries_it() {
     // The server adds a FETCH line for another message (UID 99) unasked.
     let key = imap::remote_key("INBOX", 42, 7);

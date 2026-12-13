@@ -490,6 +490,36 @@ impl Imap {
         }
         Ok(out)
     }
+    /// LIST for a lookup that must see every folder: the folders, and how
+    /// many LIST lines could not be read (unparsable, a flag list that
+    /// isn't one, no name), which [`Self::list`] passes over.
+    pub fn list_checked(&mut self) -> Result<(Vec<(Vec<String>, String, String)>, usize)> {
+        let r = self.command(&[Arg::Raw("LIST"), Arg::Raw("\"\""), Arg::Raw("\"*\"")])?;
+        let (mut out, mut malformed) = (vec![], 0);
+        for line in r.untagged {
+            if line.len() < 4 || !line[..4].eq_ignore_ascii_case(b"LIST") {
+                continue;
+            }
+            let Ok(items) = Parser::new(&line).all() else {
+                malformed += 1;
+                continue;
+            };
+            let entry = match items.as_slice() {
+                [_, Item::List(flags), delim @ (Item::Nil | Item::Str(_) | Item::Atom(_)), name @ (Item::Str(_) | Item::Atom(_)), ..]
+                    if items[0].text().eq_ignore_ascii_case("LIST") && !name.text().is_empty() =>
+                {
+                    let delim = if *delim == Item::Nil { String::new() } else { delim.text() };
+                    Some((flags.iter().map(Item::text).collect(), delim, utf7_decode(&name.text())))
+                }
+                _ => None,
+            };
+            match entry {
+                Some(e) => out.push(e),
+                None => malformed += 1,
+            }
+        }
+        Ok((out, malformed))
+    }
     /// The first personal namespace (RFC 2342): its prefix, such as "" or
     /// "INBOX.", and its hierarchy delimiter. ("", "") when the server has
     /// no NAMESPACE.
@@ -907,15 +937,22 @@ fn same_message(found: &Value, ours: &Value) -> bool {
 ///   folders sync reads whose Message-ID, subject, sender and arrival time
 ///   all match. A copy in a folder that only mirrors others (`\All`,
 ///   `\Flagged`, `\Important`) counts when no other folder has it.
-/// - `gone`: every folder sync reads was searched and none has a message
-///   with its Message-ID.
-/// - `unsure` (with why): no Message-ID to look for, several matches, or
-///   only messages that share the Message-ID but aren't this one. Nothing is
-///   deleted on that; the queue looks again later.
+/// - `gone`: a credible, complete enumeration found no message with its
+///   Message-ID: LIST answered with every line readable, INBOX and the
+///   folder Bareed last saw it in (or a `\All` folder) among them, and every
+///   folder sync reads was opened, searched and its candidates read.
+/// - `unsure` (with why): anything less. No Message-ID to look for, several
+///   matches, only messages that share the Message-ID but aren't this one,
+///   or a lookup that couldn't check every candidate (a folder it couldn't
+///   open or search, too many candidates, a candidate whose headers didn't
+///   come back): an unchecked candidate may be another exact copy, so a
+///   single match elsewhere doesn't prove where it is. Nothing is deleted on
+///   that; the queue looks again later.
 ///
-/// A folder that can't be searched fails the whole lookup, which is unsure too.
+/// A connection that fails fails the whole lookup, which is unsure too.
 pub fn locate(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Result<Value> {
     let r: Value = serde_json::from_str(remote).map_err(|_| "Invalid remote message key.")?;
+    let last = r[0].as_str().map(str::to_owned);
     if let (Some(folder), Some(validity), Some(uid)) = (r[0].as_str(), r[1].as_u64(), r[2].as_u64().and_then(|n| u32::try_from(n).ok())) {
         match c.select(folder, true) {
             Ok(meta) if meta.validity == validity => {
@@ -933,38 +970,79 @@ pub fn locate(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Re
     if id.is_empty() {
         return Ok(json!({"unsure":"The message has no Message-ID to look for."}));
     }
+    let unsure = |why: &str| Ok(json!({"unsure":why}));
+    let (listed, malformed) = c.list_checked()?;
+    if listed.is_empty() {
+        return unsure("The server listed no folders to look in.");
+    }
+    if malformed > 0 {
+        return unsure("The server's folder list couldn't be read in full.");
+    }
+    let flagged = |flags: &[String], flag: &str| flags.iter().any(|f| f.eq_ignore_ascii_case(flag));
+    let selectable = |flags: &[String]| !flagged(flags, "\\Noselect") && !flagged(flags, "\\NonExistent");
+    if !listed.iter().any(|(flags, _, name)| name.eq_ignore_ascii_case("INBOX") && selectable(flags)) {
+        return unsure("The server's folder list has no INBOX.");
+    }
+    let all = listed.iter().any(|(flags, _, _)| flagged(flags, "\\All") && selectable(flags));
+    if let Some(last) = last.as_deref().filter(|_| !all) {
+        if !listed.iter().any(|(flags, _, name)| name == last && selectable(flags)) {
+            return unsure("The folder Bareed last saw it in isn't on the server's folder list.");
+        }
+    }
     let proton = config["provider"] == "proton";
     // (remote, folder) of each match, in folders of their own and in
-    // folders that mirror others; and how many candidates weren't it.
+    // folders that mirror others; how many candidates weren't it; and why
+    // some candidate couldn't be checked, if one couldn't.
     let (mut own, mut mirrored, mut others) = (vec![], vec![], 0usize);
-    for (flags, delim, name) in c.list()? {
-        let has = |flag: &str| flags.iter().any(|f| f.eq_ignore_ascii_case(flag));
+    let mut unchecked: Option<String> = None;
+    // A server's NO for one folder leaves that folder unchecked; a broken
+    // connection ends the lookup.
+    let refused = |e: &Box<dyn std::error::Error>| no_of(e.as_ref()).is_some();
+    for (flags, delim, name) in listed {
+        let has = |flag: &str| flagged(&flags, flag);
         // The folders sync reads (see `folders`): Bridge's labels only
         // repeat messages kept in a folder.
         let label = proton && !delim.is_empty() && name.to_lowercase().starts_with(&format!("labels{}", delim.to_lowercase()));
-        if has("\\Noselect") || has("\\NonExistent") || label {
+        if !selectable(&flags) || label {
             continue;
         }
         let validity = match c.select(&name, true) {
             Ok(meta) => meta.validity,
-            Err(e) if has_code(e.as_ref(), "NONEXISTENT") => continue,
+            Err(e) if refused(&e) => {
+                unchecked.get_or_insert_with(|| format!("The server wouldn't open {name}."));
+                continue;
+            }
             Err(e) => return Err(e),
         };
-        let uids = c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(id.as_bytes())])?;
+        let uids = match c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(id.as_bytes())]) {
+            Ok(uids) => uids,
+            Err(e) if refused(&e) => {
+                unchecked.get_or_insert_with(|| format!("The server wouldn't search {name}."));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if uids.is_empty() {
             continue;
         }
         if uids.len() > MAX_CANDIDATES {
-            others += uids.len();
+            unchecked.get_or_insert_with(|| format!("Too many messages in {name} share its Message-ID."));
             continue;
         }
-        let fetched = c.fetch(&uids, "(UID INTERNALDATE BODY.PEEK[HEADER])")?;
+        let fetched = match c.fetch(&uids, "(UID INTERNALDATE BODY.PEEK[HEADER])") {
+            Ok(f) => f,
+            Err(e) if refused(&e) => {
+                unchecked.get_or_insert_with(|| format!("The server wouldn't read messages in {name}."));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         for uid in &uids {
-            let same = fetched
-                .get(uid)
-                .and_then(|row| row.body.as_deref().map(|h| mime::read(h, received(row))))
-                .is_some_and(|found| same_message(&found, message));
-            if !same {
+            let Some(found) = fetched.get(uid).and_then(|row| row.body.as_deref().map(|h| mime::read(h, received(row)))) else {
+                unchecked.get_or_insert_with(|| format!("The server didn't send the headers of a message in {name}."));
+                continue;
+            };
+            if !same_message(&found, message) {
                 others += 1;
                 continue;
             }
@@ -976,16 +1054,19 @@ pub fn locate(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Re
             }
         }
     }
+    if let Some(why) = unchecked {
+        return unsure(&why);
+    }
     let found = match (own.len(), mirrored.len()) {
         (1, _) => own.pop(),
         (0, 1) => mirrored.pop(),
         (0, 0) if others == 0 => return Ok(json!({"gone":true})),
-        (0, 0) => return Ok(json!({"unsure":"Messages on the server share its Message-ID, but none is it."})),
+        (0, 0) => return unsure("Messages on the server share its Message-ID, but none is it."),
         _ => None,
     };
     match found {
         Some((remote, folder)) => Ok(json!({"remote":remote,"folder":folder})),
-        None => Ok(json!({"unsure":"The server has more than one copy of it."})),
+        None => unsure("The server has more than one copy of it."),
     }
 }
 /// Replays one queued local change on the server; returns the message's

@@ -3081,6 +3081,7 @@ fn blocked_senders_new_inbox_mail_goes_to_junk_and_safe_senders_never_does() {
         blocked: vec!["spammer@bad.test".into(), "@bad.test".into(), "pal@friends.test".into()],
         safe: vec!["boss@bad.test".into(), "pal@friends.test".into()],
     };
+    s.set_junk_senders(&id, &senders).unwrap();
     // A rule that would put a safe sender's mail in Junk, and one that files a blocked sender's.
     let rules = [
         json!({"enabled":true,"conditions":[{"field":"sender","op":"equals","value":"pal@friends.test"}],"actions":[{"type":"move","value":"Spam"}]}),
@@ -3089,7 +3090,7 @@ fn blocked_senders_new_inbox_mail_goes_to_junk_and_safe_senders_never_does() {
     let junk = s.junk_folder(&id).unwrap();
     assert_eq!(junk.as_deref(), Some("Spam"));
     for (remote, address) in [("r1", "Spammer@Bad.test"), ("r2", "boss@bad.test"), ("r3", "pal@friends.test"), ("r4", "news@mail.bad.test"), ("r5", "a@ok.test")] {
-        s.merge_incoming(&id, remote, &from(address, remote), &rules, &senders, junk.as_deref()).unwrap();
+        s.merge_incoming(&id, remote, &from(address, remote), &rules, junk.as_deref()).unwrap();
     }
     assert_eq!(folder_of(&s, &id, "r1"), "Spam", "blocked wins over the rule's move, which still ran");
     assert_eq!(s.record(&id, "Mail", &s.remote_id(&id, "r1").unwrap().unwrap()).unwrap()["flagged"], true);
@@ -3101,8 +3102,8 @@ fn blocked_senders_new_inbox_mail_goes_to_junk_and_safe_senders_never_does() {
     let moves: Vec<Value> = s.pending(&id).unwrap().into_iter().map(|p| p.1["action"].clone()).filter(|a| a["value"] == "Spam").collect();
     assert_eq!(moves, [crate::junk::move_to("Spam", None), crate::junk::move_to("Spam", None)]);
     // Mail already stored is never moved again by a later sync.
-    s.merge_incoming(&id, "r5", &from("a@ok.test", "edited"), &rules, &crate::junk::Senders { blocked: vec!["a@ok.test".into()], safe: vec![] }, junk.as_deref())
-        .unwrap();
+    s.set_junk_senders(&id, &crate::junk::Senders { blocked: vec!["a@ok.test".into()], safe: vec![] }).unwrap();
+    s.merge_incoming(&id, "r5", &from("a@ok.test", "edited"), &rules, junk.as_deref()).unwrap();
     assert_eq!(folder_of(&s, &id, "r5"), "INBOX");
     // Running the rules by hand never moves a safe sender's mail to Junk either.
     s.set_junk_senders(&id, &senders).unwrap();
@@ -3387,14 +3388,14 @@ fn a_message_moved_to_junk_once_is_not_moved_again_when_it_comes_back() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();
     let id = junk_account(&s);
-    let senders = crate::junk::Senders { blocked: vec!["bad@x.test".into()], safe: vec![] };
+    s.set_junk_senders(&id, &crate::junk::Senders { blocked: vec!["bad@x.test".into()], safe: vec![] }).unwrap();
     let junk = s.junk_folder(&id).unwrap();
     let offer = |subject: &str, message_id: &str| {
         let mut m = from("bad@x.test", subject);
         m["internetMessageId"] = json!(message_id);
         m
     };
-    let incoming = |remote: &str, m: Value| s.merge_incoming(&id, remote, &m, &[], &senders, junk.as_deref()).unwrap();
+    let incoming = |remote: &str, m: Value| s.merge_incoming(&id, remote, &m, &[], junk.as_deref()).unwrap();
     let junk_moves = || s.pending(&id).unwrap().into_iter().filter(|p| p.1["action"]["value"] == "Spam").count();
     incoming("r1", offer("Offer", "<offer@x.test>"));
     assert_eq!(folder_of(&s, &id, "r1"), "Spam");
@@ -3534,6 +3535,10 @@ fn settle_changes_nothing_on_an_answer_that_does_not_say_where_and_keeps_the_use
     s.merge_remote("acct", "r-new", &b, &[]).unwrap();
     let (ours, theirs) = (s.remote_id("acct", "r-old").unwrap().unwrap(), s.remote_id("acct", "r-new").unwrap().unwrap());
     s.mail_action("acct", &ours, json!({"type":"mark read"})).unwrap();
+    // Only a marked message is filed by the queue's answer.
+    assert!(!s.settle("acct", &ours, &json!({"gone":true})).unwrap());
+    assert!(s.record("acct", "Mail", &ours).is_ok());
+    s.recheck("acct", &ours).unwrap();
     // Malformed answers are errors: nothing is deleted or moved.
     for place in [json!({}), json!({"folder":"Archive"}), json!({"remote":"r-new"}), json!({"gone":false})] {
         assert!(s.settle("acct", &ours, &place).is_err(), "{place}");
@@ -3554,6 +3559,7 @@ fn settle_changes_nothing_on_an_answer_that_does_not_say_where_and_keeps_the_use
     assert_eq!(s.queue_count("acct", &ours).unwrap(), 1);
     // A move queued since keeps the folder it chose, and replays from there.
     s.mail_action("acct", &ours, json!({"type":"move","value":"Trash"})).unwrap();
+    s.recheck("acct", &ours).unwrap();
     assert!(s.settle("acct", &ours, &json!({"remote":"r-3","folder":"Inbox"})).unwrap());
     let m = s.record("acct", "Mail", &ours).unwrap();
     assert_eq!((val(&m, "/remote"), val(&m, "/folder")), ("r-3".into(), "Trash".into()));
@@ -3637,4 +3643,161 @@ fn a_read_change_that_finds_its_message_moved_elsewhere_is_sent_there() {
     assert!(store.pending(&id).unwrap().is_empty());
     assert!(store.rechecks(&id).unwrap().is_empty());
     assert_eq!(store.mail(&id, "Archive", "", 0, false, false, &|| false).unwrap().len(), 1, "one copy");
+}
+
+#[test]
+fn placing_a_message_backs_off_up_to_a_day_and_keeps_its_note_until_settled() {
+    use crate::store::{placement_delay, placement_due};
+    assert_eq!((1..=4).map(placement_delay).collect::<Vec<_>>(), [0, 300, 600, 1200]);
+    assert_eq!(placement_delay(12), 86_400);
+    assert_eq!(placement_delay(u64::MAX), 86_400);
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.merge_remote("acct", "r1", &mail("Lost"), &[]).unwrap();
+    let m = s.remote_id("acct", "r1").unwrap().unwrap();
+    // Not marked: nothing to record.
+    assert_eq!(s.unplaced("acct", &m, "Several copies.", 1_000).unwrap(), None);
+    s.mail_action("acct", &m, json!({"type":"mark read"})).unwrap();
+    s.recheck("acct", &m).unwrap();
+    assert!(placement_due(&s.recheck_note("acct", &m).unwrap(), 0), "a fresh mark is looked for at once");
+    assert_eq!(s.unplaced_count("acct").unwrap(), 0, "not reported before a lookup failed");
+    let note = s.unplaced("acct", &m, "Several copies.", 1_000).unwrap().unwrap();
+    assert_eq!((note["attempts"].clone(), note["next"].clone(), val(&note, "/why")), (json!(1), json!(1_000), "Several copies.".to_owned()));
+    let note = s.unplaced("acct", &m, "Several copies.", 1_000).unwrap().unwrap();
+    assert!(!placement_due(&note, 1_299) && placement_due(&note, 1_300), "{note}");
+    assert_eq!((note["since"].clone(), s.unplaced_count("acct").unwrap()), (json!(1_000), 1));
+    // Retry: looked for at once, from the start, its changes kept.
+    assert!(s.retry_placement("acct", &m).unwrap());
+    let note = s.recheck_note("acct", &m).unwrap();
+    assert!(placement_due(&note, 0) && note.get("attempts").is_none(), "{note}");
+    assert_eq!(s.queued_actions("acct", &m).unwrap(), [json!({"type":"mark read"})]);
+    // Discard: its changes and mark go; the message stays until the server says otherwise.
+    s.unplaced("acct", &m, "Several copies.", 2_000).unwrap();
+    assert_eq!(s.discard_unplaced("acct", &m).unwrap(), Some(1));
+    assert!(s.rechecks("acct").unwrap().is_empty() && s.pending("acct").unwrap().is_empty());
+    assert_eq!(s.queue_count("acct", &m).unwrap(), 0);
+    assert!(s.record("acct", "Mail", &m).is_ok());
+    // An answer that arrives after the user discarded changes nothing.
+    assert_eq!(s.discard_unplaced("acct", &m).unwrap(), None);
+    assert!(!s.retry_placement("acct", &m).unwrap());
+    assert_eq!(s.unplaced("acct", &m, "late", 3_000).unwrap(), None);
+    assert!(!s.settle("acct", &m, &json!({"gone":true})).unwrap());
+    assert!(s.record("acct", "Mail", &m).is_ok());
+}
+
+/// The invoice moved to Archive locally and marked read, then deleted on
+/// the server, Archive holding another message with its Message-ID: the
+/// queue can't place it.
+fn unplaceable_invoice() -> (tempfile::TempDir, Store, String, String, std::sync::Arc<std::sync::Mutex<crate::provider::fixtures::ImapState>>) {
+    let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState::default()));
+    let (tmp, store, id, invoice) = fixture_account(&server);
+    store.mail_action(&id, &invoice, json!({"type":"move","value":"Archive"})).unwrap();
+    store.mail_action(&id, &invoice, json!({"type":"mark read"})).unwrap();
+    let impostor = b"From: Someone <else@example.test>\r\nSubject: Other\r\nMessage-ID: <invoice-07@example.test>\r\n\r\nHi".to_vec();
+    {
+        let mut s = server.lock().unwrap();
+        s.deleted = true;
+        s.extra = vec![("Archive".into(), 30, impostor, crate::provider::fixtures::INVOICE_DATE.into())];
+    }
+    (tmp, store, id, invoice, server)
+}
+
+#[test]
+fn a_message_that_cannot_be_placed_is_reported_and_looked_for_less_often() {
+    let (_tmp, store, id, invoice, server) = unplaceable_invoice();
+    // Reported with the sync, and on the message.
+    let done = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!(done["unplaced"], 1);
+    assert!(crate::workspace::sync_status(&done).starts_with("Sync complete. 1 message couldn't be found on the server for certain"));
+    let note = store.recheck_note(&id, &invoice).unwrap();
+    assert_eq!(note["attempts"], 1);
+    assert!(crate::workspace::unplaced_note(&json!({"unplaced":note})).contains("Retry placing or Discard waiting changes"));
+    // The next sync looks again; after that, not for a while.
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!(store.recheck_note(&id, &invoice).unwrap()["attempts"], 2);
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!(store.recheck_note(&id, &invoice).unwrap()["attempts"], 2, "not due: not looked for");
+    // The server could answer now, but isn't asked until it's due...
+    {
+        let mut s = server.lock().unwrap();
+        s.extra.clear();
+        s.deleted = false;
+        s.elsewhere = Some("Archive".into());
+    }
+    let done = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!(done["unplaced"], 1);
+    assert_eq!(store.queued_actions(&id, &invoice).unwrap(), [json!({"type":"mark read"})]);
+    assert!(!server.lock().unwrap().seen);
+    // ...or the user retries: placed, and the waiting read change replays there.
+    let done = jobs::execute(&store, &id, json!({"op":"placement","body":{"message":invoice,"discard":false}})).unwrap();
+    assert_eq!(val(&done, "/status"), "Bareed looks for this message on the server again at the next sync.");
+    let done = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!((done["unplaced"].clone(), crate::workspace::sync_status(&done)), (json!(0), "Sync complete.".to_owned()));
+    assert!(server.lock().unwrap().seen);
+    assert_eq!(invoice_state(&store, &id, &invoice), ("Archive".into(), json!(true), r#"["Archive",99,12]"#.into()));
+    assert!(store.rechecks(&id).unwrap().is_empty() && store.pending(&id).unwrap().is_empty());
+}
+
+#[test]
+fn discarding_the_waiting_changes_of_a_message_that_cannot_be_placed_shows_the_servers_copy() {
+    let (_tmp, store, id, invoice, server) = unplaceable_invoice();
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    // Kept, with its change, however often sync runs.
+    for _ in 0..2 {
+        jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+        assert!(store.record(&id, "Mail", &invoice).is_ok());
+        assert_eq!(store.queued_actions(&id, &invoice).unwrap(), [json!({"type":"mark read"})]);
+    }
+    // Only the user's word discards it.
+    let done = jobs::execute(&store, &id, json!({"op":"placement","body":{"message":invoice,"discard":true}})).unwrap();
+    assert_eq!(val(&done, "/status"), "Discarded 1 waiting change. The next sync shows the message as the server has it.");
+    assert!(store.record(&id, "Mail", &invoice).is_ok(), "nothing deleted yet");
+    let done = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!(done["unplaced"], 0);
+    // Archive now lists what the server has there: the other message, not ours.
+    assert!(store.record(&id, "Mail", &invoice).is_err());
+    let archive = store.mail(&id, "Archive", "", 0, false, false, &|| false).unwrap();
+    assert_eq!(archive.len(), 1);
+    assert!(store.remote_id(&id, r#"["Archive",99,30]"#).unwrap().is_some());
+    assert!(!server.lock().unwrap().seen, "the discarded change was never sent");
+    assert!(store.pending(&id).unwrap().is_empty() && store.rechecks(&id).unwrap().is_empty());
+}
+
+#[test]
+fn a_sender_blocked_or_trusted_while_a_sync_runs_counts_for_the_mail_it_stores_after() {
+    const PROMO: &[u8] = b"From: Shop <promo@shop.test>\r\nSubject: Sale\r\nMessage-ID: <sale@shop.test>\r\n\r\nSale now on";
+    for block in [true, false] {
+        let server = std::sync::Arc::new(std::sync::Mutex::new(crate::provider::fixtures::ImapState::default()));
+        let (_tmp, store, id, _) = fixture_account(&server);
+        let junk = store.junk_folder(&id).unwrap().unwrap();
+        if !block {
+            store.set_junk_senders(&id, &crate::junk::Senders { blocked: vec!["promo@shop.test".into()], safe: vec![] }).unwrap();
+        }
+        // The server holds its answer for the new message until the list changed.
+        let (reached, wait) = std::sync::mpsc::channel();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        {
+            let mut s = server.lock().unwrap();
+            s.extra = vec![("INBOX".into(), 20, PROMO.to_vec(), crate::provider::fixtures::INVOICE_DATE.into())];
+            s.on_body_fetch = Some(Box::new(move || {
+                reached.send(()).unwrap();
+                gate.recv().unwrap();
+            }));
+        }
+        std::thread::scope(|scope| {
+            let sync = scope.spawn(|| jobs::execute(&store, &id, json!({"op":"sync"})).map_err(|e| e.to_string()));
+            wait.recv_timeout(std::time::Duration::from_secs(60)).expect("the sync fetched the new message");
+            let list = if block { "blocked" } else { "safe" };
+            jobs::execute(&store, &id, json!({"op":"sender","body":{"address":"promo@shop.test","list":list,"folder":"INBOX","messages":[]}})).unwrap();
+            go.send(()).unwrap();
+            sync.join().unwrap().unwrap();
+        });
+        let promo = folder_of(&store, &id, &crate::provider::imap::remote_key("INBOX", 42, 20));
+        let moves = store.pending(&id).unwrap().into_iter().filter(|p| p.1["action"]["value"] == json!(junk)).count();
+        if block {
+            assert_eq!((promo, moves), (junk.clone(), 1), "a newly blocked sender's mail doesn't escape");
+        } else {
+            assert_eq!((promo, moves), ("INBOX".to_owned(), 0), "a newly trusted sender's mail isn't sent to Junk");
+        }
+    }
 }

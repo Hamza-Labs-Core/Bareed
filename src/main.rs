@@ -310,7 +310,8 @@ fn workers(
                             let status = match op.as_str() {
                                 "send" => "Message submitted.".into(),
                                 "draft" => "Draft saved.".into(),
-                                "sync" | "refresh-organizer" => "Sync complete.".into(),
+                                "sync" => workspace::sync_status(&v),
+                                "refresh-organizer" => "Sync complete.".into(),
                                 "account" => "Account connected.".into(),
                                 "remove-account" => "Account removed from this computer.".into(),
                                 "run" => format!("{} messages matched.", v["matched"]),
@@ -322,7 +323,7 @@ fn workers(
                                 },
                                 "calendar-visibility" => String::new(),
                                 "signature" => "Signature saved.".into(),
-                                "junk-senders" | "sender" => store::val(&v, "/status"),
+                                "junk-senders" | "sender" | "placement" => store::val(&v, "/status"),
                                 "auto-replies" => match v["autoReplies"]["status"].as_str() {
                                     Some("disabled") => "Automatic replies are off.".into(),
                                     _ => "Automatic replies saved.".into(),

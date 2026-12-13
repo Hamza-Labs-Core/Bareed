@@ -779,6 +779,11 @@ impl Workspace {
                                     .to_string())
                                 .unwrap_or_default()
                         );
+                        let unplaced = unplaced_note(&v);
+                        if !unplaced.is_empty() {
+                            info.push_str("   ·   ");
+                            info.push_str(&unplaced);
+                        }
                         if confirmed_invitation(&v) {
                             info.push_str("   ·   Meeting invitation");
                         } else if v["meeting"].is_null()
@@ -1074,25 +1079,30 @@ impl Workspace {
                 return Ok(Some(target.job(&self.folder, change)));
             }
             "Junk" | "Not junk" | "Block sender" | "Never block sender" => return self.junk_command(action),
-            "More" => self.dialog(
-                ui,
-                "Message actions",
-                vec![choose(
-                    "Action",
-                    &[
-                        "Toggle read",
-                        "Toggle star",
-                        "Move",
-                        if self.in_junk() { "Not junk" } else { "Junk" },
-                        "Block sender",
-                        "Never block sender",
-                        "New folder",
-                        "Run on folder",
-                    ],
-                )],
-                None,
-                &["Cancel", "Continue"],
-            ),
+            "Retry placing" | "Discard waiting changes" => {
+                if self.kind() != "Mail" || unplaced_note(&self.selected).is_empty() {
+                    return Err("This message isn't waiting to be found on the server.".into());
+                }
+                let discard = action == "Discard waiting changes";
+                return Ok(Some(json!({"op":"placement","body":{"message":self.selected_id,"discard":discard}})));
+            }
+            "More" => {
+                let mut actions = vec![
+                    "Toggle read",
+                    "Toggle star",
+                    "Move",
+                    if self.in_junk() { "Not junk" } else { "Junk" },
+                    "Block sender",
+                    "Never block sender",
+                    "New folder",
+                    "Run on folder",
+                ];
+                // Only on a message the change queue couldn't place.
+                if self.kind() == "Mail" && !unplaced_note(&self.selected).is_empty() {
+                    actions.extend(["Retry placing", "Discard waiting changes"]);
+                }
+                self.dialog(ui, "Message actions", vec![choose("Action", &actions)], None, &["Cancel", "Continue"])
+            }
             "Move" | "Run on folder" => {
                 let fs: Vec<_> = self
                     .current()
@@ -2240,6 +2250,32 @@ fn newest_auto_replies(shown: &mut std::collections::HashMap<String, u64>, accou
     }
     *seen = version;
     true
+}
+/// The status line after a sync: complete, and how many messages the change
+/// queue couldn't place on the server yet (their changes wait).
+pub fn sync_status(v: &Value) -> String {
+    match v["unplaced"].as_u64().unwrap_or(0) {
+        0 => "Sync complete.".into(),
+        1 => format!("Sync complete. 1 message {UNPLACED_HINT}"),
+        n => format!("Sync complete. {n} messages {UNPLACED_HINT}"),
+    }
+}
+const UNPLACED_HINT: &str = "couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them.";
+/// The note the reading pane shows on a message the change queue couldn't
+/// place on the server yet; empty for any other.
+pub fn unplaced_note(v: &Value) -> String {
+    let note = &v["unplaced"];
+    if !note["attempts"].as_u64().is_some_and(|a| a > 0) {
+        return String::new();
+    }
+    let why = val(note, "/why");
+    let why = why.trim().trim_end_matches('.');
+    let mut out = "Not found on the server for certain".to_owned();
+    if !why.is_empty() {
+        out.push_str(&format!(" ({why})"));
+    }
+    out.push_str("; changes wait. More: Retry placing or Discard waiting changes");
+    out
 }
 pub fn provider_label(provider: &str) -> &'static str {
     match provider {

@@ -273,8 +273,16 @@ fn folder_name(config: &Value, id: &str) -> String {
 /// is now. So are messages the server deleted while changes of them waited.
 /// A message the server can't place for certain keeps its mark and its
 /// changes for a later round; only a confirmed absence deletes it here.
+/// Each answer that can't place it puts the next lookup further off (see
+/// `store::placement_delay`), up to a day, until the user retries or
+/// discards its changes.
 fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
+    drain_at(s, account, config, chrono::Utc::now().timestamp())
+}
+fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
     let synthetic_junk = crate::junk::synthetic(config);
+    // Looked for in this sync and not placed: not looked for again until later.
+    let mut looked = HashSet::new();
     let mut failed = HashSet::new();
     let mut first_error = None;
     // One status line per refused or overtaken move, finished once the
@@ -346,7 +354,11 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
         // File marked messages where the server has them.
         let mut located = false;
         for id in s.rechecks(account)? {
-            if failed.contains(&id) {
+            if failed.contains(&id) || looked.contains(&id) {
+                continue;
+            }
+            // Not yet due for another look: its changes keep waiting.
+            if !crate::store::placement_due(&s.recheck_note(account, &id)?, now) {
                 continue;
             }
             let m = match s.mail_record(account, &id) {
@@ -380,8 +392,11 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
                 // Located next time; the mark and the waiting changes stay.
                 // An answer that was no failure (no Message-ID to look for,
                 // several candidates) is reported only with a refusal.
+                looked.insert(id.clone());
                 if place["error"].is_string() {
                     first_error.get_or_insert_with(|| why.to_owned());
+                } else {
+                    s.unplaced(account, &id, why, now)?;
                 }
                 if let Some((_, _, line)) = note.filter(|n| !n.2.is_empty()) {
                     lines.push(format!("{line} Bareed couldn't tell where it is on the server yet and will look again."));
@@ -442,8 +457,9 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
     }
     let queue_result = drain(s, account, &config);
     let rules = s.rules(account)?;
-    // Blocked senders' new inbox mail goes to Junk; safe senders' never does.
-    let senders = s.junk_senders(account)?;
+    // Blocked senders' new inbox mail goes to Junk; safe senders' never
+    // does. The lists are read as each message is stored (merge_incoming),
+    // so a sender blocked or trusted while this sync runs counts at once.
     let mut junk = Store::folder_with_role(&mut config.clone(), crate::junk::ROLE);
     let mut seen = HashSet::new();
     let mut fresh = vec![];
@@ -495,7 +511,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
             seen.insert(remote.clone());
             let incoming = event["incoming"] == true && s.remote_id(account, &remote)?.is_none();
             if event["incoming"] == true {
-                s.merge_incoming(account, &remote, msg, &rules, &senders, junk.as_deref())?;
+                s.merge_incoming(account, &remote, msg, &rules, junk.as_deref())?;
             } else {
                 s.merge_remote(account, &remote, msg, &[])?;
             }
@@ -523,7 +539,27 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
     // Messages moved to Junk on sync are remembered for a while, not forever.
     s.prune_junk_filtered(account, chrono::Utc::now().timestamp() - crate::junk::FILTERED_DAYS * 86_400)?;
     queue_result?;
-    Ok(json!({"newMail": fresh}))
+    Ok(json!({"newMail": fresh, "unplaced": s.unplaced_count(account)?}))
+}
+
+/// Retry placing or Discard waiting changes, on a message the change queue
+/// couldn't find on the server for certain. Retry looks again at the next
+/// sync; discarding drops its waiting changes, and the next sync shows the
+/// message as the server has it.
+fn placement(s: &Store, account: &str, b: &Value) -> Result<Value> {
+    let id = required(b, "/message")?;
+    let status = if b["discard"] == true {
+        match s.discard_unplaced(account, &id)? {
+            None => "This message isn't waiting to be found on the server.".to_owned(),
+            Some(1) => "Discarded 1 waiting change. The next sync shows the message as the server has it.".to_owned(),
+            Some(n) => format!("Discarded {n} waiting changes. The next sync shows the message as the server has it."),
+        }
+    } else if s.retry_placement(account, &id)? {
+        "Bareed looks for this message on the server again at the next sync.".to_owned()
+    } else {
+        "This message isn't waiting to be found on the server.".to_owned()
+    };
+    Ok(json!({"ok":true,"status":status}))
 }
 
 /// Block sender or Never block sender, from a message: the address joins
@@ -930,6 +966,7 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             return Ok(json!({"ok":true,"junk":senders,"status":"Junk email settings saved."}));
         }
         "sender" => return junk_sender(s, account, b),
+        "placement" => return placement(s, account, b),
         // Automatic replies: read or changed on the server first; the local
         // copy (for the banner) changes only once Microsoft confirms. Reads
         // and changes may run at once on different workers: a read that a

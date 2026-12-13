@@ -130,6 +130,13 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
             if kind == "Mail" && !thread.is_empty() {
                 record["thread"] = Value::Array(store.thread(&account, &thread)?);
             }
+            // A message the change queue couldn't place on the server yet.
+            if kind == "Mail" {
+                let note = store.recheck_note(&account, &id)?;
+                if note["attempts"].as_u64().is_some_and(|a| a > 0) {
+                    record["unplaced"] = note;
+                }
+            }
             if kind == "Mail" || kind == "drafts" {
                 if let Some(fields) = record.as_object_mut() {
                     // The UI thread gets names and sizes; the files stay in the store.

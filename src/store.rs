@@ -152,6 +152,20 @@ pub struct Account {
     /// Blocked and safe senders (see `junk`).
     pub junk: crate::junk::Senders,
 }
+/// How long the queue waits to look again for a message it couldn't place,
+/// after `attempts` lookups that couldn't: the next sync after the first,
+/// then 5 minutes, doubling up to a day.
+pub fn placement_delay(attempts: u64) -> i64 {
+    if attempts <= 1 {
+        return 0;
+    }
+    (300i64 << (attempts - 2).min(16)).min(86_400)
+}
+/// Whether the queue looks for a message it couldn't place at `now`, by
+/// its mark's note ([`Store::recheck_note`]).
+pub fn placement_due(note: &Value, now: i64) -> bool {
+    note["next"].as_i64().is_none_or(|next| next <= now)
+}
 pub fn val(v: &Value, path: &str) -> String {
     v.pointer(path)
         .and_then(Value::as_str)
@@ -2068,12 +2082,15 @@ impl Store {
     }
     /// Writes one encrypted per-account setting, only while the account exists.
     fn put_account_setting(&self, family: &str, account: &str, v: &Value) -> Result<()> {
-        let tx = self.db.transaction();
-        if tx.get_for_update(key(&["account", account]), true)?.is_none() {
-            return Err("Account not found".into());
-        }
-        tx.put(key(&[family, account]), self.pack(v))?;
-        self.commit(tx)
+        // Retried: a sync storing mail holds the sender lists while it does.
+        self.retrying(|| {
+            let tx = self.db.transaction();
+            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Err("Account not found".into());
+            }
+            tx.put(key(&[family, account]), self.pack(v))?;
+            self.commit(tx)
+        })
     }
     pub fn theme(&self) -> Result<String> {
         Ok(self
@@ -2617,6 +2634,88 @@ impl Store {
     pub fn recheck_note(&self, account: &str, id: &str) -> Result<Value> {
         Ok(self.db.get(key(&["recheck", account, id]))?.map(|b| self.unpack(&b)).transpose()?.unwrap_or_default())
     }
+    /// Records that the queue couldn't place marked message `id` at `now`
+    /// (Unix seconds), and why: the mark stays, with its changes, and the
+    /// queue looks again after [`placement_delay`]. Returns the note, or
+    /// None when the message was placed or its changes discarded meanwhile.
+    pub fn unplaced(&self, account: &str, id: &str, why: &str, now: i64) -> Result<Option<Value>> {
+        self.retrying(|| {
+            let tx = self.tx();
+            // The message first, as unqueue, settle and mail_action lock it.
+            tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
+            let marker = key(&["recheck", account, id]);
+            let Some(bytes) = tx.get_for_update(&marker, true)? else {
+                return Ok(None);
+            };
+            let mut note = self.unpack(&bytes)?;
+            let attempts = note["attempts"].as_u64().unwrap_or(0) + 1;
+            note["attempts"] = json!(attempts);
+            note["why"] = json!(why);
+            note["next"] = json!(now.saturating_add(placement_delay(attempts)));
+            if !note["since"].is_i64() {
+                note["since"] = json!(now);
+            }
+            tx.put(marker, self.pack(&note))?;
+            self.commit(tx)?;
+            Ok(Some(note))
+        })
+    }
+    /// Retry on a message the queue couldn't place: it looks again at the
+    /// next sync, with the waiting changes kept. False when the message is
+    /// no longer waiting to be placed.
+    pub fn retry_placement(&self, account: &str, id: &str) -> Result<bool> {
+        self.retrying(|| {
+            let tx = self.tx();
+            tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
+            let marker = key(&["recheck", account, id]);
+            let Some(bytes) = tx.get_for_update(&marker, true)? else {
+                return Ok(false);
+            };
+            let mut note = self.unpack(&bytes)?;
+            if let Some(fields) = note.as_object_mut() {
+                for field in ["attempts", "next", "why", "since"] {
+                    fields.remove(field);
+                }
+            }
+            tx.put(marker, self.pack(&note))?;
+            self.commit(tx)?;
+            Ok(true)
+        })
+    }
+    /// Discard waiting changes, on a message the queue couldn't place: its
+    /// changes leave the queue and its mark goes, so the next sync shows it
+    /// as the server has it (and forgets this copy if the server's is
+    /// elsewhere). Only on the user's word; the message itself stays here
+    /// until then. Returns how many changes were discarded, or None when it
+    /// is no longer waiting to be placed.
+    pub fn discard_unplaced(&self, account: &str, id: &str) -> Result<Option<usize>> {
+        self.retrying(|| {
+            let tx = self.tx();
+            tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
+            let marker = key(&["recheck", account, id]);
+            if tx.get_for_update(&marker, true)?.is_none() {
+                return Ok(None);
+            }
+            let queued = self.queued_for(&tx, account, id)?;
+            for (k, _) in &queued {
+                self.drop_queued(&tx, account, id, k)?;
+            }
+            self.set_dirty(&tx, account, id, 0)?;
+            tx.delete(marker)?;
+            self.commit(tx)?;
+            Ok(Some(queued.len()))
+        })
+    }
+    /// How many messages the queue looked for and couldn't place yet.
+    pub fn unplaced_count(&self, account: &str) -> Result<usize> {
+        let mut n = 0;
+        for row in self.rows(key(&["recheck", account])) {
+            if self.unpack(&row?.1)?["attempts"].as_u64().is_some_and(|a| a > 0) {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
     /// Messages marked to be filed where the server has them: after a change
     /// was refused or found the message gone, or a deletion arrived while
     /// changes of it waited for the server. Their changes wait until then.
@@ -2683,6 +2782,11 @@ impl Store {
                 self.commit(tx)?;
                 return Ok(true);
             };
+            // No longer marked: placed meanwhile, or its changes discarded
+            // by the user, who then wants it as the server has it.
+            if tx.get_for_update(&marker, true)?.is_none() {
+                return Ok(false);
+            }
             let old = self.unpack(&bytes)?;
             if gone {
                 self.forget(&tx, account, id, &old)?;
@@ -2735,17 +2839,13 @@ impl Store {
     }
     /// [`Self::merge_remote`] for mail arriving in the inbox: a new message
     /// gets the rules, then the sender lists with Junk folder `junk` (see
-    /// `junk::filter`).
-    pub fn merge_incoming(
-        &self,
-        account: &str,
-        remote: &str,
-        patch: &Value,
-        rules: &[Value],
-        senders: &crate::junk::Senders,
-        junk: Option<&str>,
-    ) -> Result<()> {
-        self.retrying(|| self.merge_remote_once(account, remote, patch, rules, Some((senders, junk))))
+    /// `junk::filter`). The lists are read in the transaction that stores
+    /// the message, locked against change until it commits: a sender
+    /// blocked or trusted while a sync runs counts for every message stored
+    /// after, and Block sender (which moves the sender's stored mail after
+    /// changing the list) sees every message stored before.
+    pub fn merge_incoming(&self, account: &str, remote: &str, patch: &Value, rules: &[Value], junk: Option<&str>) -> Result<()> {
+        self.retrying(|| self.merge_remote_once(account, remote, patch, rules, Some(junk)))
     }
     fn merge_remote_once(
         &self,
@@ -2753,7 +2853,7 @@ impl Store {
         remote: &str,
         patch: &Value,
         rules: &[Value],
-        junk: Option<(&crate::junk::Senders, Option<&str>)>,
+        junk: Option<Option<&str>>,
     ) -> Result<()> {
         let tx = self.tx();
         let rk = key(&["remote", account, remote]);
@@ -2798,12 +2898,16 @@ impl Store {
         }
         if old.is_none() {
             let mut actions = crate::rules::actions(rules, &msg);
-            if let Some((senders, folder)) = junk {
+            if let Some(folder) = junk {
+                let senders: crate::junk::Senders = match tx.get_for_update(key(&["junk-senders", account]), false)? {
+                    Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
+                    None => Default::default(),
+                };
                 // A message Bareed already moved to Junk once, back in the
                 // inbox (by a server rule, say), stays where it is.
                 let mark = key(&["junk-filtered", account, &crate::junk::identity(&msg)]);
                 let before = tx.get_for_update(&mark, true)?.is_some();
-                let (filtered, moved) = crate::junk::filter(actions, &msg, senders, folder, before);
+                let (filtered, moved) = crate::junk::filter(actions, &msg, &senders, folder, before);
                 actions = filtered;
                 if moved {
                     tx.put(&mark, Utc::now().timestamp().to_be_bytes())?;

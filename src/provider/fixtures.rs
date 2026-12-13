@@ -155,6 +155,16 @@ pub struct ImapState {
     /// Each FETCH answer starts with an unasked one for another message
     /// (UID 99), as servers send for flag changes.
     pub unsolicited: bool,
+    /// LIST answers with exactly these lines instead of the fixture's own
+    /// (with `listed` and `created`), such as none at all.
+    pub list_only: Option<Vec<String>>,
+    /// EXAMINE and SELECT of these folders answer NO.
+    pub refuse_open: Vec<String>,
+    /// FETCH of headers answers without the headers.
+    pub headerless: bool,
+    /// Runs once, before the server answers the first FETCH of whole
+    /// messages: a test acts there while a sync waits for mail.
+    pub on_body_fetch: Option<Box<dyn FnOnce() + Send>>,
 }
 impl ImapState {
     /// Where the invoice is and its UID there.
@@ -200,6 +210,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     continue;
                 }
                 ("LOGIN", _) => s.login_tls = Some(c.is_tls()),
+                ("LIST", _) if s.list_only.is_some() => {
+                    for line in s.list_only.clone().unwrap() {
+                        c.say(&format!("* LIST {line}"));
+                    }
+                }
                 ("LIST", _) => {
                     c.say(r#"* LIST (\HasNoChildren) "/" "INBOX""#);
                     c.say(r#"* LIST (\HasNoChildren \Archive) "/" "Archive""#);
@@ -221,6 +236,10 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     continue;
                 }
                 ("CREATE", _) => s.created.push(rest.trim().trim_matches('"').to_owned()),
+                ("SELECT" | "EXAMINE", _) if s.refuse_open.iter().any(|f| *f == rest.trim_matches('"')) => {
+                    c.say(&format!("{tag} NO [SERVERBUG] Can't open it now"));
+                    continue;
+                }
                 ("SELECT" | "EXAMINE", _) => {
                     selected = rest.trim_matches('"').to_owned();
                     let n = s.messages().iter().filter(|m| m.0 == selected).count();
@@ -246,10 +265,17 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     if s.unsolicited {
                         c.say("* 9 FETCH (UID 99 FLAGS ())");
                     }
+                    if upper.contains("BODY.PEEK[]") {
+                        if let Some(hook) = s.on_body_fetch.take() {
+                            hook();
+                        }
+                    }
                     for (i, (_, uid, raw, date)) in s.messages().into_iter().filter(|m| m.0 == selected && set.contains(&m.1)).enumerate() {
                         let flags = if s.seen && raw == INVOICE { r"\Seen" } else { "" };
                         let n = i + 1;
-                        if upper.contains("BODY.PEEK[HEADER]") {
+                        if upper.contains("BODY.PEEK[HEADER]") && s.headerless {
+                            c.say(&format!("* {n} FETCH (UID {uid} INTERNALDATE \"{date}\")"));
+                        } else if upper.contains("BODY.PEEK[HEADER]") {
                             let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
                             c.say(&format!("* {n} FETCH (UID {uid} INTERNALDATE \"{date}\" BODY[HEADER] {{{end}}}"));
                             c.send(&raw[..end]);
