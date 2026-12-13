@@ -229,7 +229,22 @@ pub fn send(config: &Value, draft: &Value) -> Result<Vec<u8>> {
         &val(config, "/smtpTls"),
         imap::tls(config)?,
     )?;
-    s.login(&val(config, "/username"), &val(config, "/password"))?;
+    if config["google"] == true {
+        if !s.conn.get_ref().is_tls() {
+            return Err("Google sign-in requires TLS.".into());
+        }
+        let mut reply = s.send(&format!("AUTH XOAUTH2 {}", super::google::xoauth2(config)?))?;
+        if reply.code == 334 {
+            reply = s.send("")?;
+        }
+        match reply.code {
+            235 => {}
+            535 => return Err(Box::new(super::google::Rejected)),
+            _ => return Err(reply.refusal("rejected the sign-in")),
+        }
+    } else {
+        s.login(&val(config, "/username"), &val(config, "/password"))?;
+    }
     let refused = s.submit(&from, &to, &data)?;
     s.quit();
     if !refused.is_empty() {

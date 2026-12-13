@@ -178,7 +178,8 @@ impl<'a> Transport<'a> {
                 config["oauth"] = current["oauth"].clone();
             }
         }
-        self.refresh = config["oauth"]["refreshToken"].as_str().map(str::to_owned);
+        self.refresh = config["oauth"]["refreshToken"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+        request["coordinateRefresh"] = json!(!self.account.is_empty() && self.refresh.is_some());
         request["config"] = config;
         self.write(&request)
     }
@@ -189,6 +190,10 @@ impl<'a> Transport<'a> {
         Ok(())
     }
     fn read(&mut self) -> Result<Value> {
+        // Separate from the lifecycle lock: only the token exchange and its
+        // commit are exclusive. Mail I/O can continue on other workers.
+        let lock = lifecycle(&format!("{}\0{}\0oauth", self.store.root.display(), self.account));
+        let mut refresh_guard = None;
         loop {
             let mut line = zeroize::Zeroizing::new(String::new());
             if self.reader.read_line(&mut line)? == 0 {
@@ -208,6 +213,20 @@ impl<'a> Transport<'a> {
                 self.write(&next)?;
                 continue;
             }
+            if event["beginRefresh"] == true {
+                if refresh_guard.is_some() || self.account.is_empty() {
+                    return Err("Unexpected token refresh request.".into());
+                }
+                refresh_guard = Some(lock.write().unwrap_or_else(|e| e.into_inner()));
+                let current = self.store.config(&self.account)?;
+                self.refresh = current["oauth"]["refreshToken"].as_str().map(str::to_owned);
+                self.write(&current["oauth"])?;
+                continue;
+            }
+            if event["endRefresh"] == true {
+                refresh_guard = None;
+                continue;
+            }
             // Rotated sign-in tokens are saved before anything that depends on them.
             if let Some(patch) = event.get("credentials") {
                 if !self.account.is_empty()
@@ -217,6 +236,7 @@ impl<'a> Transport<'a> {
                         self.refresh = Some(next.to_owned());
                     }
                 }
+                refresh_guard = None;
                 if event["ok"] == true { return Ok(event); }
                 continue;
             }
@@ -1530,6 +1550,10 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             s.remove_account(account)?;
             if config["provider"] == "proton-native" && call(s, &config, json!({"op":"revoke"})).is_err() {
                 return Ok(json!({"notice":"Mailbox removed. Revoke Bareed’s session in Proton account settings."}));
+            }
+            // Revocation is best effort and must not delay the removal response.
+            if config["google"] == true {
+                let _ = std::thread::Builder::new().name("google-revoke".into()).spawn(move || crate::provider::google::revoke(&config));
             }
         }
         "autoconfig" => {

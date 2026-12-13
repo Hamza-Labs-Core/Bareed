@@ -449,11 +449,23 @@ impl Imap {
         self.conn.get_mut().write_all(&out)?;
         self.conn.get_mut().flush()?;
         let mut untagged = vec![];
+        let mut answered = false;
         loop {
             let line = self.read_line()?;
             if let Some(rest) = line.strip_prefix(b"* ") {
                 untagged.push(rest.to_vec());
             } else if line.starts_with(b"+") {
+                // Gmail sends a SASL error challenge before the tagged NO.
+                if matches!(args.first(), Some(Arg::Raw("AUTHENTICATE"))) {
+                    if answered {
+                        self.conn.get_mut().write_all(b"*\r\n")?;
+                        self.conn.get_mut().flush()?;
+                        return Err("Unexpected second IMAP authentication challenge.".into());
+                    }
+                    answered = true;
+                    self.conn.get_mut().write_all(b"\r\n")?;
+                    self.conn.get_mut().flush()?;
+                }
                 continue;
             } else if let Some(rest) = line.strip_prefix(format!("{tag} ").as_bytes()) {
                 let text = String::from_utf8_lossy(rest).into_owned();
@@ -679,7 +691,21 @@ pub fn open(config: &Value) -> Result<Imap> {
         &val(config, "/imapTls"),
         tls(config)?,
     )?;
-    c.login(&val(config, "/username"), &val(config, "/password"))?;
+    if config["google"] == true {
+        if !c.conn.get_ref().is_tls() {
+            return Err("Google sign-in requires TLS.".into());
+        }
+        let response = super::google::xoauth2(config)?;
+        if let Err(e) = c.command(&[Arg::Raw("AUTHENTICATE"), Arg::Raw("XOAUTH2"), Arg::Raw(&response)]) {
+            if e.downcast_ref::<Refused>().is_some_and(|r| r.response_code.as_deref() == Some("AUTHENTICATIONFAILED")) {
+                return Err(Box::new(super::google::Rejected));
+            }
+            return Err(e);
+        }
+        c.capabilities()?;
+    } else {
+        c.login(&val(config, "/username"), &val(config, "/password"))?;
+    }
     Ok(c)
 }
 /// The remote identity of an IMAP message: [folder, UIDVALIDITY, UID] as
