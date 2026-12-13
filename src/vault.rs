@@ -110,6 +110,10 @@ pub fn open(root: &Path) -> Result<Fernet> {
     } else {
         uuid::Uuid::parse_str(&fs::read_to_string(&path)?)?
     };
+    // The Secret Service can stall when one process makes several calls at
+    // once, so a process talks to it one call at a time.
+    static KEYRING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = KEYRING.lock().unwrap_or_else(|e| e.into_inner());
     let entry = keyring::Entry::new("dev.hamzalabs.bareed", &identifier.to_string())?;
     if fresh {
         let secret = Zeroizing::new(Fernet::generate_key());
