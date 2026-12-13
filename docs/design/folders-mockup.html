@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bareed · Folders and Favorites</title>
+<style>
+:root{--paper:#fff;--rail:#beb7dc;--sidebar:#f7f6f8;--list:#fafafa;--toolbar:#f1eff3;--ink:#080808;--body:#535353;--muted:#625e67;--edge:#eee;--accent:#3000ff;--hover:#eeebf5;--chip:#e6e0ff;--chip-ink:#2a1a8c}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:13px/1.45 "Segoe UI",sans-serif}
+main{max-width:1216px;margin:auto;padding:36px 32px}
+header,.row,.bar,footer,.account,.actions,.phase{display:flex;align-items:center;gap:10px}
+header{border-bottom:1px solid var(--edge);padding-bottom:20px;margin-bottom:26px}
+header span{margin-left:auto;color:var(--muted)}
+.logo,.avatar{background:var(--accent);color:white;width:32px;height:32px;display:grid;place-items:center;border-radius:8px;font-weight:700}
+.avatar{border-radius:50%}
+h1,h2,h3,p{margin:0}
+h1{font-size:21px;letter-spacing:-.5px;font-weight:600}
+h2{font-size:15px;font-weight:600;margin-bottom:12px}
+h2 span{color:var(--accent);margin-right:9px;font-size:12px}
+.grid{display:grid;grid-template-columns:1.32fr 1fr;gap:28px}
+.window,.scene,.delivery{border:1px solid var(--edge);border-radius:9px;overflow:hidden}
+.window{position:relative}
+.app{display:grid;grid-template-columns:48px 216px 1fr;height:646px}
+nav{background:var(--rail);padding-top:14px;display:flex;align-items:center;flex-direction:column;gap:18px}
+svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;flex:none}
+nav svg,.logo svg{width:20px;height:20px}
+nav svg:first-child{background:white;color:var(--accent);padding:7px;width:34px;height:34px;border-radius:6px}
+aside{background:var(--sidebar);padding:10px 12px;display:flex;flex-direction:column}
+.account{height:50px}
+small{display:block;font-size:11px;color:var(--muted)}
+h3{font-size:13px;color:var(--muted);font-weight:600;line-height:32px}
+.row{height:32px;padding:0 8px;border-radius:6px;margin-bottom:2px}
+.row svg{color:var(--muted)}
+.active{background:var(--paper);font-weight:600}
+.target{background:var(--hover);outline:1px solid var(--accent)}
+i{margin-left:auto;width:13px;height:13px;border-radius:50%;border:2px solid var(--chip);border-top-color:var(--accent);border-right-color:var(--accent)}
+.list{background:var(--list);margin-left:10px;padding:0 16px}
+.bar{height:60px;font-weight:600;font-size:18px}
+.bar small{margin-left:auto;font-weight:400}
+.skeleton{height:89px;border-top:1px solid var(--edge);padding:17px 0}
+.skeleton b{display:block;width:46%;height:9px;border-radius:4px;margin-bottom:10px;background:var(--edge)}
+.skeleton b+b{width:88%}.skeleton b:last-child{width:69%}
+.skeleton:nth-child(odd) b:first-child{width:61%}
+.menu,.dialog{background:white;border:1px solid var(--edge);box-shadow:0 8px 28px #08080820,0 2px 6px #0808080d;border-radius:8px}
+.menu{position:absolute;top:362px;left:197px;width:202px;padding:5px}
+.menu .row{margin:0}
+.menu .row:nth-child(4){background:var(--hover)}
+hr{border:0;border-top:1px solid var(--edge);margin:4px}
+.disabled{color:var(--muted);opacity:.65}
+footer{height:36px;background:var(--toolbar);color:var(--body);padding:0 14px;font-size:12px}
+footer b{margin-left:auto;color:var(--accent)}
+.scene{background:var(--sidebar);display:grid;place-items:center;min-height:330px;padding:22px}
+.dialog{padding:22px;max-width:378px}
+.dialog strong{font-size:18px;font-weight:600}
+.dialog small{margin-top:3px;font-size:12px}
+p{color:var(--body);line-height:1.6;margin:16px 0 22px}
+.actions{justify-content:flex-end;flex-wrap:wrap}
+.actions span{padding:6px 12px;border-radius:6px;font-weight:500}
+.cancel{outline:1px solid var(--accent)}
+.primary{background:var(--accent);color:white}
+section+section{margin-top:32px}
+.delivery{padding:20px}
+.phase{font-weight:600}
+.phase svg{color:var(--accent)}
+.phase span{margin-left:auto;font-weight:400;color:var(--muted)}
+.track{height:4px;background:var(--edge);margin:16px 0 10px;border-radius:4px}
+.track div{height:100%;background:var(--accent);width:64.516%;border-radius:4px}
+.delivery footer{margin:18px -20px -20px;padding:0 20px}
+.delivery small{font-size:12px}
+@media(max-width:990px){.grid{grid-template-columns:1fr}main{max-width:720px;padding:20px 12px}}
+@media(max-width:520px){.app{grid-template-columns:216px 1fr}nav,header span,.bar small{display:none}.menu{left:auto;right:8px;top:375px}.list{padding:0 6px;margin:0}.scene{padding:9px}.dialog{padding:16px}.bar{font-size:14px}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="logo"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 5h20v14H2z M2 5l10 8L22 5"/></svg></div><h1>Bareed · Folders and Favorites</h1><span>Desktop mail &nbsp; / &nbsp; Interaction study</span></header>
+<div class="grid">
+<section>
+<h2><span>01</span>Open the Archive menu while Inbox loads</h2>
+<div class="window">
+<div class="app">
+<nav aria-label="Apps"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 5h20v14H2z M2 5l10 8L22 5"/></svg><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5h16v16H4z M8 3v4m8-4v4M4 10h16"/></svg><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M4 21a8 7 0 0 1 16 0"/></svg></nav>
+<aside>
+<div class="account"><div class="avatar">@</div><div><b>alex@example.com</b><small>Outlook</small></div></div>
+<h3>Favorites</h3>
+<div class="row active"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 13 6 5h12l3 8v6H3z M3 13h5l2 3h4l2-3h5"/></svg>Inbox<i></i></div>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h7l2 3h9v12H3z"/></svg>Projects</div>
+<h3>Folders</h3>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 13 6 5h12l3 8v6H3z M3 13h5l2 3h4l2-3h5"/></svg>Inbox<i></i></div>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 3 6 6.5 1-4.8 4.6 1.2 6.4-5.9-3-5.9 3 1.2-6.4L2.5 10 9 9z"/></svg>Starred</div>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 5H5v15h14v-9 M10 15l1-4 8-8 3 3-8 8z"/></svg>Drafts</div>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 5H5v15h14v-9 M10 15l1-4 8-8 3 3-8 8z"/></svg>Server drafts</div>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 3l18 9-18 9 3-9z M6 12h15"/></svg>Sent Items</div>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M12 6v6l4 2"/></svg>Scheduled</div>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M12 6v6l4 2"/></svg>Snoozed</div>
+<div class="row target"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v4H3z M5 8v12h14V8 M10 12h4"/></svg>Archive</div>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M6 6l12 12"/></svg>Junk Email</div>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18 M9 6V3h6v3 M6 6l1 15h10l1-15 M10 10v7 M14 10v7"/></svg>Deleted Items</div>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h7l2 3h9v12H3z"/></svg>Projects</div>
+<h3>Accounts</h3><div class="row active">alex@example.com</div>
+</aside>
+<div class="list"><div class="bar">Inbox <small>Loading…</small></div>
+<div class="skeleton" aria-hidden="true"><b></b><b></b><b></b></div>
+<div class="skeleton" aria-hidden="true"><b></b><b></b><b></b></div>
+<div class="skeleton" aria-hidden="true"><b></b><b></b><b></b></div>
+<div class="skeleton" aria-hidden="true"><b></b><b></b><b></b></div>
+<div class="skeleton" aria-hidden="true"><b></b><b></b><b></b></div>
+<div class="skeleton" aria-hidden="true"><b></b><b></b><b></b></div>
+</div>
+</div>
+<div class="menu" aria-label="Archive actions">
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 3 6 6.5 1-4.8 4.6 1.2 6.4-5.9-3-5.9 3 1.2-6.4L2.5 10 9 9z"/></svg>Add to Favorites</div><hr>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m3 9 9-6 9 6v11H3z M3 9l9 6 9-6"/></svg>Mark all as read</div>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18 M9 6V3h6v3 M6 6l1 15h10l1-15 M10 10v7 M14 10v7"/></svg>Empty folder…</div><hr>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>Move up</div>
+<div class="row "><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 4v16m-7-7 7 7 7-7"/></svg>Move down</div>
+<div class="row disabled"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 11a8 8 0 1 1 1 6 M4 4v7h7"/></svg>Reset order</div>
+</div>
+<footer>Loading Inbox… <b>Cancel</b></footer>
+</div>
+</section>
+<div>
+<section>
+<h2><span>02</span>Confirm which messages will move</h2>
+<div class="scene">
+<div class="dialog" role="dialog" aria-labelledby="title">
+<strong id="title">Empty Archive?</strong>
+<small>alex@example.com</small>
+<p>Move 248 messages from Archive to Deleted Items? Subfolders won’t be affected.</p>
+<div class="actions"><span class="cancel">Cancel</span><span class="primary">Move to Deleted Items</span></div>
+</div>
+</div>
+</section>
+<section>
+<h2><span>03</span>Track changes while reading mail</h2>
+<div class="delivery">
+<div class="phase"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v4H3z M5 8v12h14V8 M10 12h4"/></svg>Archive <span>160 of 248</span></div>
+<div class="track" role="progressbar" aria-label="Changes sent" aria-valuenow="160" aria-valuemax="248"><div></div></div>
+<small>88 messages left to move to Deleted Items.</small>
+<footer>Sending changes · 160 of 248 <b>Pause</b></footer>
+</div>
+<p>You can switch folders while Bareed sends the changes. If you go offline, the remaining changes will wait until you reconnect.</p>
+</section>
+</div>
+</div>
+</main>
+</body>
+</html>
