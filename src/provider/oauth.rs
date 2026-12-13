@@ -179,10 +179,13 @@ fn wait_for_code(provider: &str, listeners: &[TcpListener], state: &str, deadlin
             return Ok(code);
         }
         let reason = get("error_description")
-            .or(get("error"))
-            .unwrap_or_else(|| "Sign-in was cancelled.".into());
-        page(provider, &mut stream, "200 OK", Outcome::Stopped, reason.lines().next().unwrap_or(""));
-        return Err(format!("{provider} sign-in did not complete: {}", reason.lines().next().unwrap_or("")).into());
+            .filter(|r| !r.trim().is_empty())
+            .or(get("error").filter(|r| !r.trim().is_empty()))
+            .unwrap_or_default();
+        let reason = reason.lines().next().unwrap_or("");
+        page(provider, &mut stream, "200 OK", Outcome::Stopped, reason);
+        let reason = if reason.is_empty() { "Sign-in was cancelled." } else { reason };
+        return Err(format!("{provider} sign-in did not complete: {reason}").into());
     }
 }
 fn token_request(env: &Env, form: &[(&str, &str)]) -> Result<Value> {

@@ -41,7 +41,7 @@ Choose **Add account** (Mail, Accounts or Settings) and enter your email address
 
 ### Enabling Google sign-in in a desktop build
 
-The built-in Google registration is empty. Set both `BAREED_GOOGLE_CLIENT_ID` and `BAREED_GOOGLE_CLIENT_SECRET` when building or launching Bareed. Runtime values override build values. These identify the desktop app and are never requested from mailbox users. A distributed desktop client cannot keep a client secret confidential.
+Tagged release builds include Bareed's Google registration from the repository secrets; branch, pull request and local builds leave it empty. To test Sign in with Google in those, set both `BAREED_GOOGLE_CLIENT_ID` and `BAREED_GOOGLE_CLIENT_SECRET` when building or launching Bareed. Runtime values override build values. These identify the desktop app and are never requested from mailbox users. A distributed desktop client cannot keep a client secret confidential.
 
 1. Create or select a Bareed project in Google Cloud and enable the Gmail API. In [Google Auth Platform](https://developers.google.com/workspace/guides/configure-oauth-consent), set the app name to Bareed, choose a monitored user support address, select External for personal Gmail accounts, and enter a developer contact address. Accept the user data policy.
 2. In Audience, keep Testing and add each tester's Google address under Test users. In Data Access, declare `openid`, `email` (shown as `https://www.googleapis.com/auth/userinfo.email`), and [`https://mail.google.com/`](https://developers.google.com/workspace/gmail/imap/xoauth2-protocol) for IMAP and SMTP.

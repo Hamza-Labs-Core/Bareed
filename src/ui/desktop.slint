@@ -243,7 +243,7 @@ export component Desktop inherits Window {
             HorizontalLayout { padding-left: 16px; spacing: 10px;
                 Image { width: 24px; height: 24px; source: @image-url("../../website/logo-small.svg"); }
                 Label { text: "Bareed"; width: 54px; font-weight: 700; font-size: 16px; }
-                if root.has-account: Action { text: root.syncing ? "Syncing..." : "Sync"; height: 28px; y: 5px;
+                if root.has-account: Action { text: "Sync"; height: 28px; y: 5px;
                     hint: root.syncing ? "Syncing this mailbox" : "Sync this mailbox now (F9)";
                     trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
                 Label { text: root.sync-state; color: Colors.muted; width: 110px; font-size: 11px; vertical-alignment: center; }

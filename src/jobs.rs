@@ -178,8 +178,8 @@ impl<'a> Transport<'a> {
                 config["oauth"] = current["oauth"].clone();
             }
         }
-        self.refresh = config["oauth"]["refreshToken"].as_str().map(str::to_owned);
-        request["coordinateRefresh"] = json!(self.refresh.is_some());
+        self.refresh = config["oauth"]["refreshToken"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+        request["coordinateRefresh"] = json!(!self.account.is_empty() && self.refresh.is_some());
         request["config"] = config;
         self.write(&request)
     }
