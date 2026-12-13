@@ -97,6 +97,23 @@ table.headers td {
 }
 .body-content table { border-collapse: collapse; max-width: 100%; }
 .body-content th, .body-content td { border: 1px solid #ddd; padding: 4px 8px; }
+.conversation-message {
+    margin: 20px 0 24px 0;
+    padding: 14px 16px;
+    border: 1px solid #ccc;
+    border-top: 3px solid #222;
+    border-radius: 4px;
+}
+.message-boundary {
+    font-size: 12px;
+    font-weight: 600;
+    color: #444;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 10px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid #e0e0e0;
+}
 .day-block {
     margin-bottom: 18px;
     page-break-inside: avoid;
@@ -196,7 +213,7 @@ pub fn render_message(msg: &Value, is_draft: bool) -> String {
     render_message_in(&Local, msg, is_draft)
 }
 
-pub fn render_message_in<Tz: TimeZone>(tz: &Tz, msg: &Value, is_draft: bool) -> String
+fn render_message_section<Tz: TimeZone>(tz: &Tz, msg: &Value, is_draft: bool) -> String
 where
     Tz::Offset: std::fmt::Display,
 {
@@ -229,7 +246,6 @@ where
     };
 
     let mut out = String::new();
-    out.push_str(&format!("<h1 class=\"doc-title\">{}</h1>\n", escape_html(display_subject)));
     out.push_str("<table class=\"headers\">\n");
     for (label, value) in [
         ("From:", from.as_str()),
@@ -294,8 +310,62 @@ where
         out.push_str(&format!("<pre class=\"body-plain\">{}</pre>", escape_html(&plain)));
     }
     out.push_str("\n</div>\n");
+    out
+}
 
+pub fn render_message_in<Tz: TimeZone>(tz: &Tz, msg: &Value, is_draft: bool) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let subject = val(msg, "/subject");
+    let display_subject = if subject.trim().is_empty() {
+        "(No subject)"
+    } else {
+        subject.as_str()
+    };
+    let mut out = format!("<h1 class=\"doc-title\">{}</h1>\n", escape_html(display_subject));
+    out.push_str(&render_message_section(tz, msg, is_draft));
     wrap_document(display_subject, &out)
+}
+
+/// Renders a multi-message conversation into a self-contained sanitized HTML
+/// document, with each member message sanitized independently inside clear
+/// visual boundaries.
+pub fn render_conversation(messages: &[Value]) -> String {
+    render_conversation_in(&Local, messages)
+}
+
+pub fn render_conversation_in<Tz: TimeZone>(tz: &Tz, messages: &[Value]) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let title = messages
+        .iter()
+        .map(|m| val(m, "/subject"))
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "(No subject)".to_owned());
+    let total = messages.len();
+    let count_label = if total == 1 {
+        "Conversation · 1 message".to_owned()
+    } else {
+        format!("Conversation · {total} messages")
+    };
+    let mut out = format!(
+        "<h1 class=\"doc-title\">{}</h1>\n<div class=\"sub-title\">{}</div>\n",
+        escape_html(&title),
+        escape_html(&count_label)
+    );
+    for (idx, msg) in messages.iter().enumerate() {
+        out.push_str(&format!(
+            "<article class=\"conversation-message\">\n\
+             <div class=\"message-boundary\">Message {} of {}</div>\n",
+            idx + 1,
+            total
+        ));
+        out.push_str(&render_message_section(tz, msg, false));
+        out.push_str("</article>\n");
+    }
+    wrap_document(&title, &out)
 }
 
 /// Monday of the ISO week containing `day`.
@@ -841,6 +911,57 @@ mod tests {
         assert!(html.contains("<p>Hello <b>team</b></p>"));
         for banned in ["<script>", "steal()", "onclick", "<img", "track.test"] {
             assert!(!html.contains(banned), "{banned} leaked into print HTML");
+        }
+    }
+
+    #[test]
+    fn conversation_print_renders_every_member_independently_sanitized_with_boundaries() {
+        let messages = vec![
+            json!({
+                "subject": "Project <Alpha>",
+                "receivedDateTime": "2026-12-10T09:00:00Z",
+                "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
+                "toRecipients": [{"emailAddress": {"address": "bob@example.test"}}],
+                "body": {"content": "First fallback"},
+                "html": "<div><b>First message<script>evil1()</script>"
+            }),
+            json!({
+                "subject": "Re: Project <Alpha>",
+                "receivedDateTime": "2026-12-10T10:00:00Z",
+                "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
+                "toRecipients": [{"emailAddress": {"address": "alice@example.test"}}],
+                "body": {"content": "Second fallback"},
+                "html": "<p onclick=\"evil2()\">Second <i>reply</i><img src=\"https://track.test/p.gif\"></p>",
+                "attachments": [{"name": "spec & <v2>.pdf", "contentBytes": "JVBERi0="}]
+            }),
+            json!({
+                "subject": "Re: Project <Alpha>",
+                "receivedDateTime": "2026-12-10T11:00:00Z",
+                "from": {"emailAddress": {"name": "Carol", "address": "carol@example.test"}},
+                "toRecipients": [{"emailAddress": {"address": "alice@example.test"}}],
+                "body": {"content": "Third plain <script>evil3()</script> & wrap"},
+                "html": ""
+            }),
+        ];
+        let html = render_conversation_in(&Utc, &messages);
+        assert!(html.contains("Content-Security-Policy"));
+        assert!(html.contains("Conversation · 3 messages"));
+        assert_eq!(html.matches("<article class=\"conversation-message\">").count(), 3);
+        assert!(html.contains("Message 1 of 3"));
+        assert!(html.contains("Message 2 of 3"));
+        assert!(html.contains("Message 3 of 3"));
+        assert!(html.contains("Alice &lt;alice@example.test&gt;"));
+        assert!(html.contains("Bob &lt;bob@example.test&gt;"));
+        assert!(html.contains("Carol &lt;carol@example.test&gt;"));
+        assert!(html.contains("First message"));
+        assert!(html.contains("Second <i>reply</i>"));
+        assert!(html.contains("spec &amp; &lt;v2&gt;.pdf"));
+        assert!(html.contains("Third plain &lt;script&gt;evil3()&lt;/script&gt; &amp; wrap"));
+        // Message 1's unclosed tags are closed inside its own sanitized block, not leaking into Message 2.
+        assert!(html.find("Message 1 of 3").unwrap() < html.find("Message 2 of 3").unwrap());
+        assert!(html.find("Message 2 of 3").unwrap() < html.find("Message 3 of 3").unwrap());
+        for banned in ["<script>", "evil1()", "evil2()", "onclick", "<img", "track.test"] {
+            assert!(!html.contains(banned), "{banned} leaked into conversation print HTML");
         }
     }
 

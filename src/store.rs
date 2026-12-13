@@ -250,6 +250,9 @@ pub struct Store {
     /// Index entries conversation merges have moved, for tests that bound it.
     #[cfg(test)]
     pub moved: AtomicU64,
+    /// RocksDB deadlock errors seen during retries, for lock-order regression tests.
+    #[cfg(test)]
+    pub deadlocks: AtomicU64,
     /// Per account, bumped when a change to automatic replies starts and
     /// when it is stored; see `store_auto_replies`.
     auto_reply_versions: Mutex<std::collections::HashMap<String, u64>>,
@@ -279,6 +282,7 @@ struct WriteBatchCtx {
     accounts: std::collections::HashMap<String, AccountMeta>,
     tab_deltas: std::collections::BTreeMap<(String, String, &'static str), (i64, i64)>,
     correspondents: BTreeSet<Vec<u8>>,
+    queued: Vec<(String, String, Value)>,
 }
 type Tx<'a> = Transaction<'a, TransactionDB>;
 // Length-prefixed components keep arbitrary provider IDs and folder names distinct.
@@ -364,6 +368,8 @@ impl Store {
             search_key,
             #[cfg(test)]
             moved: AtomicU64::new(0),
+            #[cfg(test)]
+            deadlocks: AtomicU64::new(0),
             auto_reply_versions: Default::default(),
             override_versions: Default::default(),
         };
@@ -492,13 +498,19 @@ impl Store {
             Ok(changed)
         })
     }
-    /// Migrates any `override` and `correspondent` keys stored under the
-    /// legacy `conversation\0` HMAC domain prefix to their own domain-separated
-    /// prefixes (`override\0` and `correspondent\0`).
+    /// Phase 1 of the HMAC domain-separation migration (runs in `Store::open`):
+    /// migrates any `override` keys stored under the legacy `conversation\0`
+    /// prefix to `override\0` (never overwriting an existing new-domain key),
+    /// deletes legacy `correspondent` keys, and atomically records a `"reseed"`
+    /// phase marker in the same transaction so the startup indexer thread
+    /// finishes reseeding IMAP/Proton correspondents off the startup path —
+    /// safely resuming even if the process terminates right after deletion or
+    /// partway through reseeding.
     fn migrate_focused_tag_domains(&self) -> Result<()> {
         let marker = key(&["settings", "focused-tag-domains"]);
-        if self.db.get(&marker)?.is_some() {
-            return Ok(());
+        match self.db.get(&marker)?.as_deref() {
+            Some(b"1") | Some(b"reseed") => return Ok(()),
+            _ => {}
         }
         let mut override_moves: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = vec![];
         for row in self.rows(key(&["override"])) {
@@ -522,26 +534,52 @@ impl Store {
             .rows(key(&["correspondent"]))
             .map(|r| r.map(|(k, _)| k))
             .collect::<std::result::Result<_, _>>()?;
-        if !override_moves.is_empty() || !legacy_correspondents.is_empty() {
-            self.retrying(|| {
-                let tx = self.tx();
-                for (old_k, new_k, raw) in &override_moves {
-                    tx.put(new_k, raw)?;
-                    tx.delete(old_k)?;
-                }
-                for old_k in &legacy_correspondents {
-                    tx.delete(old_k)?;
-                }
-                tx.commit()?;
-                Ok(())
-            })?;
-            if !legacy_correspondents.is_empty() {
-                // Re-seed correspondents from Sent folders under the new domain prefix.
-                self.seed_correspondents_for_all_accounts(INDEX_BATCH)?;
-            }
+        if override_moves.is_empty() && legacy_correspondents.is_empty() {
+            self.db.put(marker, b"1")?;
+            return Ok(());
         }
-        self.db.put(marker, b"1")?;
+        let needs_reseed = !legacy_correspondents.is_empty();
+        self.retrying(|| {
+            let tx = self.tx();
+            for (old_k, new_k, raw) in &override_moves {
+                if tx.get(new_k)?.is_none() {
+                    tx.put(new_k, raw)?;
+                }
+                tx.delete(old_k)?;
+            }
+            for old_k in &legacy_correspondents {
+                tx.delete(old_k)?;
+            }
+            tx.put(&marker, if needs_reseed { b"reseed".as_slice() } else { b"1".as_slice() })?;
+            tx.commit()?;
+            Ok(())
+        })?;
         Ok(())
+    }
+    /// Phase 2 of the HMAC domain-separation migration (runs on the startup
+    /// indexer thread): when the `"reseed"` phase marker is pending (even with
+    /// zero correspondent keys present), reseeds `correspondent` keys from Sent
+    /// folders for IMAP/Proton accounts and marks the migration complete.
+    pub fn complete_focused_tag_migration(&self) -> Result<bool> {
+        self.complete_focused_tag_migration_in(INDEX_BATCH, usize::MAX)
+    }
+    /// Like [`Self::complete_focused_tag_migration`], bounded by chunk `size`
+    /// and `max_chunks` so tests can simulate termination partway through reseeding.
+    pub fn complete_focused_tag_migration_in(&self, size: usize, max_chunks: usize) -> Result<bool> {
+        let marker = key(&["settings", "focused-tag-domains"]);
+        if self.db.get(&marker)?.as_deref() != Some(b"reseed") {
+            return Ok(false);
+        }
+        let finished = self.seed_legacy_correspondents_in(size, max_chunks)?;
+        if finished {
+            self.db.put(&marker, b"1")?;
+        }
+        Ok(finished)
+    }
+    /// Whether the HMAC domain migration still has correspondent reseeding pending.
+    #[cfg(test)]
+    pub fn focused_tag_reseed_pending(&self) -> Result<bool> {
+        Ok(self.db.get(key(&["settings", "focused-tag-domains"]))?.as_deref() == Some(b"reseed"))
     }
     /// Bareed 0.5.2 and earlier synced Outlook mail as plain text. Forget each
     /// Outlook account's sync checkpoints once, so the next sync fetches every
@@ -723,6 +761,10 @@ impl Store {
         for _ in 1..WRITE_ATTEMPTS {
             match write() {
                 Err(e) if transient(e.as_ref()) => {
+                    #[cfg(test)]
+                    if e.to_string().contains("Deadlock") {
+                        self.deadlocks.fetch_add(1, Ordering::Relaxed);
+                    }
                     std::thread::sleep(pause);
                     pause *= 3;
                 }
@@ -1591,14 +1633,19 @@ impl Store {
         Ok(indexed)
     }
     /// Indexes a batch, retrying lock conflicts; if it still fails, each
-    /// message on its own, setting aside those that fail.
+    /// message on its own, setting aside those that fail (only while the
+    /// record still exists under the account's lifecycle read lock).
     fn index_resilient(&self, batch: &[(String, String)]) -> Result<()> {
         if self.retrying(|| self.index_batch(batch)).is_ok() {
             return Ok(());
         }
         for item in batch {
             if self.retrying(|| self.index_batch(std::slice::from_ref(item))).is_err() {
-                self.db.put(key(&["reindex", &item.0, &item.1]), b"")?;
+                let lock = crate::jobs::account_lock(&self.root, &item.0);
+                let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+                if self.db.get(Self::record_key(&item.0, "Mail", &item.1))?.is_some() {
+                    self.db.put(key(&["reindex", &item.0, &item.1]), b"")?;
+                }
             }
         }
         Ok(())
@@ -1623,12 +1670,24 @@ impl Store {
         }
         Ok(indexed)
     }
-    /// Indexes messages in one transaction, locking their records in key
-    /// order up front before acquiring shared counter locks, as every bulk change does.
+    /// Indexes messages in one transaction, holding per-account lifecycle read
+    /// locks in sorted order so account removal cannot race this batch and
+    /// leave orphan alias/reindex keys, and locking their records in key order
+    /// up front before acquiring shared counter locks, as every bulk change does.
     fn index_batch(&self, batch: &[(String, String)]) -> Result<()> {
         let mut batch = batch.to_vec();
         batch.sort();
         batch.dedup();
+        let mut acct_names: Vec<&str> = batch.iter().map(|(a, _)| a.as_str()).collect();
+        acct_names.dedup();
+        let locks: Vec<_> = acct_names
+            .iter()
+            .map(|a| crate::jobs::account_lock(&self.root, a))
+            .collect();
+        let _guards: Vec<_> = locks
+            .iter()
+            .map(|l| l.read().unwrap_or_else(|e| e.into_inner()))
+            .collect();
         let tx = self.tx();
         let mut locked = Vec::with_capacity(batch.len());
         for (account, id) in &batch {
@@ -1672,9 +1731,10 @@ impl Store {
             return Ok(false);
         }
         let (mut indexed, mut first_error) = self.index_focused_set_aside()?;
+        self.complete_focused_tag_migration_in(size, usize::MAX)?;
         let corr_done = key(&["settings", "focused-correspondents-done"]);
         if self.db.get(&corr_done)?.is_none() {
-            self.seed_legacy_correspondents(size)?;
+            self.seed_legacy_correspondents_in(size, usize::MAX)?;
             self.db.put(&corr_done, b"1")?;
         }
         let scanned = key(&["settings", "focused-index-scanned"]);
@@ -1752,20 +1812,14 @@ impl Store {
     /// Seeds `correspondent` keys from legacy Sent messages of IMAP/Proton
     /// accounts so local Focused Inbox classification recognizes prior
     /// correspondence during migration without rewriting any message records.
-    fn seed_legacy_correspondents(&self, size: usize) -> Result<()> {
-        self.seed_correspondents_matching(size, |p| matches!(p, "imap" | "proton"))
-    }
-    /// Seeds `correspondent` keys from Sent folders across all accounts (used
-    /// when migrating legacy `correspondent` keys to the domain-separated HMAC).
-    fn seed_correspondents_for_all_accounts(&self, size: usize) -> Result<()> {
-        self.seed_correspondents_matching(size, |_| true)
-    }
-    fn seed_correspondents_matching(&self, size: usize, want_provider: impl Fn(&str) -> bool) -> Result<()> {
+    /// Returns `true` when all chunks finished, or `false` if stopped after
+    /// `max_chunks`.
+    fn seed_legacy_correspondents_in(&self, size: usize, max_chunks: usize) -> Result<bool> {
         let mut targets: Vec<(String, Vec<String>)> = vec![];
         for row in self.rows(key(&["account"])) {
             let config = self.unpack(&row?.1)?;
             let provider = val(&config, "/provider");
-            if !want_provider(&provider) {
+            if !matches!(provider.as_str(), "imap" | "proton") {
                 continue;
             }
             let account = val(&config, "/id");
@@ -1786,6 +1840,7 @@ impl Store {
             }
             targets.push((account, folders.into_iter().collect()));
         }
+        let mut chunks_done = 0usize;
         for (account, folders) in targets {
             let lock = crate::jobs::account_lock(&self.root, &account);
             for folder in folders {
@@ -1797,6 +1852,9 @@ impl Store {
                     }
                 }
                 for chunk in ids.chunks(size.max(1)) {
+                    if chunks_done >= max_chunks {
+                        return Ok(false);
+                    }
                     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
                     // Stop if the account was removed before this chunk ran.
                     if self.db.get(key(&["account", &account]))?.is_none() {
@@ -1822,10 +1880,11 @@ impl Store {
                     if !addrs.is_empty() {
                         self.note_correspondents(&account, &addrs)?;
                     }
+                    chunks_done += 1;
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
     /// Indexes a batch into the tab index, retrying lock conflicts; if the
     /// batch still fails, tries each message on its own and persists any
@@ -1911,10 +1970,9 @@ impl Store {
         }
         let mut ctx = WriteBatchCtx::default();
         for (account, id, mk, mut msg) in locked {
-            // Already indexed by a concurrent write or earlier run.
-            if tx.get_for_update(self.tab_key(account, id, &msg), true)?.is_some() {
-                continue;
-            }
+            let old_tab = crate::focused::classification_of(&msg);
+            let old_tkey = self.tab_key(account, id, &msg);
+            let had_tab = tx.get_for_update(&old_tkey, true)?.is_some();
             let folder = val(&msg, "/folder");
             let (is_imap_like, is_sent) = {
                 let meta = self.account_meta(&mut ctx, account);
@@ -1923,8 +1981,14 @@ impl Store {
                     meta.is_sent(&folder),
                 )
             };
+            let needs_classify = msg["inferenceClassification"].is_null() && is_imap_like && !is_sent;
+            // Already indexed by a concurrent write or earlier run, and either
+            // not a legacy unclassified IMAP/Proton message or already classified.
+            if had_tab && !needs_classify {
+                continue;
+            }
             let mut msg_changed = false;
-            if msg["inferenceClassification"].is_null() && is_imap_like && !is_sent {
+            if needs_classify {
                 let sender = crate::focused::sender_address(&msg);
                 let ov = self.sender_override_tx(&tx, account, &sender)?;
                 let corr = self.is_correspondent_tx(&tx, account, &sender)?;
@@ -1935,9 +1999,25 @@ impl Store {
                 }
             }
             let tab = crate::focused::classification_of(&msg);
+            // If `index_conversations` already wrote default `"focused"` tab
+            // entries on a <= 0.6.1 upgrade and classification kept `"focused"`,
+            // nothing needs to change.
+            if had_tab && tab == old_tab {
+                continue;
+            }
             let sort = format!("{:016x}", !(received_micros(&msg).max(0) as u64));
             let group = self.group(&tx, account, id, &msg)?;
             let summary_key = key(&["brief", account, id]);
+            let unread = if msg["isRead"] == true { 0 } else { 1 };
+            if had_tab {
+                // Reclassified out of the default `"focused"` tab entry written
+                // earlier (e.g. by `index_conversations` on a <= 0.6.1 upgrade).
+                tx.delete(&old_tkey)?;
+                tx.delete(key(&["tabthread", account, &folder, old_tab, &sort, &group, id]))?;
+                let old_entry = ctx.tab_deltas.entry((account.to_owned(), folder.clone(), old_tab)).or_insert((0, 0));
+                old_entry.0 -= 1;
+                old_entry.1 -= unread;
+            }
             let tkey = key(&["tablist", account, &folder, tab, &sort, id]);
             if tx.get_for_update(&tkey, true)?.is_some() {
                 continue;
@@ -1956,7 +2036,6 @@ impl Store {
             if msg_changed {
                 tx.put(&mk, self.pack(&msg))?;
             }
-            let unread = if msg["isRead"] == true { 0 } else { 1 };
             let entry = ctx.tab_deltas.entry((account.to_owned(), folder, tab)).or_insert((0, 0));
             entry.0 += 1;
             entry.1 += unread;
@@ -2233,7 +2312,7 @@ impl Store {
                 }
                 covered += 1;
                 let mut msg = old.clone();
-                self.apply_with(&tx, account, id, &mut msg, action, &mut ctx)?;
+                self.apply_with(account, id, &mut msg, action, &mut ctx)?;
                 if *old != msg {
                     self.write_mail_with(&tx, account, id, Some(old), &msg, &mut ctx)?;
                 }
@@ -2266,9 +2345,11 @@ impl Store {
             AccountMeta { provider, sent_folders }
         })
     }
-    /// Applies accumulated correspondent puts (in sorted RocksDB key order) and
-    /// `tabstat` counter deltas (in sorted `(account, folder, tab)` order) once
-    /// after all message record locks in a transaction have been acquired.
+    /// Applies accumulated correspondent puts (in sorted RocksDB key order),
+    /// `tabstat` counter deltas (in sorted `(account, folder, tab)` order), and
+    /// deferred queue writes (`sequence` then sorted `dirty` then `pending`)
+    /// once at the end of a transaction, strictly after all record, alias, and
+    /// `convstat` locks have been acquired.
     fn flush_batch_ctx(&self, tx: &Tx, ctx: &mut WriteBatchCtx) -> Result<()> {
         for k in &ctx.correspondents {
             if tx.get(k)?.is_none() {
@@ -2289,6 +2370,45 @@ impl Store {
                 self.adjust_tabstat(tx, account, &deltas)?;
             }
             ctx.tab_deltas.clear();
+        }
+        if !ctx.queued.is_empty() {
+            let mut by_account: std::collections::BTreeMap<&str, Vec<(&str, &Value)>> = Default::default();
+            for (account, id, action) in &ctx.queued {
+                by_account
+                    .entry(account.as_str())
+                    .or_default()
+                    .push((id.as_str(), action));
+            }
+            for (account, items) in by_account {
+                let seq_key = key(&["sequence", account]);
+                let mut seq = tx
+                    .get_for_update(&seq_key, true)?
+                    .map(|b| b.try_into().map(u64::from_be_bytes))
+                    .transpose()
+                    .map_err(|_| "Invalid queue sequence")?
+                    .unwrap_or(0);
+                let mut dirty_adds: std::collections::BTreeMap<&str, u64> = Default::default();
+                for (id, action) in items {
+                    seq = seq.checked_add(1).ok_or("Queue sequence overflow")?;
+                    tx.put(
+                        key(&["pending", account, &format!("{seq:016x}")]),
+                        self.pack(&json!({"message":id,"action":action,"sequence":seq})),
+                    )?;
+                    *dirty_adds.entry(id).or_insert(0) += 1;
+                }
+                tx.put(seq_key, seq.to_be_bytes())?;
+                for (id, add) in dirty_adds {
+                    let dirty = key(&["dirty", account, id]);
+                    let count = tx
+                        .get_for_update(&dirty, true)?
+                        .map(|b| b.try_into().map(u64::from_be_bytes))
+                        .transpose()
+                        .map_err(|_| "Invalid queue count")?
+                        .unwrap_or(0);
+                    tx.put(dirty, (count + add).to_be_bytes())?;
+                }
+            }
+            ctx.queued.clear();
         }
         Ok(())
     }
@@ -2904,7 +3024,11 @@ impl Store {
                     let mut msg = old.clone();
                     msg["inferenceClassification"] = json!(target);
                     if queue_remote && account != "sample" {
-                        self.queued(&tx, account, id, &json!({"type":"classify","value":target}))?;
+                        ctx.queued.push((
+                            account.to_owned(),
+                            (*id).to_owned(),
+                            json!({"type":"classify","value":target}),
+                        ));
                     }
                     self.write_mail_with(&tx, account, id, Some(old), &msg, &mut ctx)?;
                     changed += 1;
@@ -3093,33 +3217,8 @@ impl Store {
         self.db.put(key(&["settings", "theme"]), v.as_bytes())?;
         Ok(())
     }
-    fn queued(&self, tx: &Tx, account: &str, id: &str, action: &Value) -> Result<()> {
-        let seq_key = key(&["sequence", account]);
-        let prev = tx
-            .get_for_update(&seq_key, true)?
-            .map(|b| b.try_into().map(u64::from_be_bytes))
-            .transpose()
-            .map_err(|_| "Invalid queue sequence")?
-            .unwrap_or(0);
-        let seq = prev.checked_add(1).ok_or("Queue sequence overflow")?;
-        tx.put(seq_key, seq.to_be_bytes())?;
-        let dirty = key(&["dirty", account, id]);
-        let count = tx
-            .get_for_update(&dirty, true)?
-            .map(|b| b.try_into().map(u64::from_be_bytes))
-            .transpose()
-            .map_err(|_| "Invalid queue count")?
-            .unwrap_or(0);
-        tx.put(dirty, (count + 1).to_be_bytes())?;
-        tx.put(
-            key(&["pending", account, &format!("{seq:016x}")]),
-            self.pack(&json!({"message":id,"action":action,"sequence":seq})),
-        )?;
-        Ok(())
-    }
     fn apply_with(
         &self,
-        tx: &Tx,
         account: &str,
         id: &str,
         msg: &mut Value,
@@ -3157,7 +3256,7 @@ impl Store {
                 true
             };
             if should_queue {
-                self.queued(tx, account, id, action)?;
+                ctx.queued.push((account.to_owned(), id.to_owned(), action.clone()));
             }
         }
         Ok(())
@@ -3172,7 +3271,7 @@ impl Store {
             let old = self.unpack(&bytes)?;
             let mut msg = old.clone();
             let mut ctx = WriteBatchCtx::default();
-            self.apply_with(&tx, account, id, &mut msg, &action, &mut ctx)?;
+            self.apply_with(account, id, &mut msg, &action, &mut ctx)?;
             if old != msg {
                 self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
                 self.flush_batch_ctx(&tx, &mut ctx)?;
@@ -3281,7 +3380,7 @@ impl Store {
         msg["id"] = json!(id);
         let mut ctx = WriteBatchCtx::default();
         for action in crate::rules::actions(rules, &msg) {
-            self.apply_with(&tx, account, id, &mut msg, &action, &mut ctx)?;
+            self.apply_with(account, id, &mut msg, &action, &mut ctx)?;
         }
         self.write_mail_with(&tx, account, id, None, &msg, &mut ctx)?;
         self.flush_batch_ctx(&tx, &mut ctx)?;
@@ -3464,6 +3563,20 @@ impl Store {
             .map(|fam| self.rows(key(&[fam, account])).count())
             .sum()
     }
+    /// Counts all remaining per-account keys across every family (for account-removal race tests).
+    #[cfg(test)]
+    pub fn all_keys_for_account(&self, account: &str) -> usize {
+        [
+            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat",
+            "correspondent", "cursor", "dirty", "focused-reindex", "label", "list",
+            "members", "msgid", "organizer-version", "override", "pending", "record",
+            "refby", "reindex", "reminded", "remote", "search", "sequence", "signature",
+            "tablist", "tabstat", "tabthread", "thread", "topic",
+        ]
+        .into_iter()
+        .map(|fam| self.rows(key(&[fam, account])).count())
+        .sum()
+    }
     pub fn rules(&self, account: &str) -> Result<Vec<Value>> {
         self.rows(key(&["record", account, "Rules"]))
             .map(|r| self.unpack(&r?.1))
@@ -3502,7 +3615,7 @@ impl Store {
         }
         let mut ctx = WriteBatchCtx::default();
         for a in actions {
-            self.apply_with(&tx, account, id, &mut msg, &a, &mut ctx)?;
+            self.apply_with(account, id, &mut msg, &a, &mut ctx)?;
         }
         if old != msg {
             self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
@@ -3688,7 +3801,7 @@ impl Store {
                 msg["inferenceClassification"] = json!(crate::focused::classify_imap(&msg, ov.as_deref(), corr));
             }
             for action in crate::rules::actions(rules, &msg) {
-                self.apply_with(&tx, account, &id, &mut msg, &action, &mut ctx)?;
+                self.apply_with(account, &id, &mut msg, &action, &mut ctx)?;
             }
         }
         self.write_mail_with(&tx, account, &id, old.as_ref(), &msg, &mut ctx)?;

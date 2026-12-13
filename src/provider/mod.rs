@@ -159,21 +159,15 @@ fn queue_graph(io: &mut Io, g: &graph::Graph) -> Result<()> {
                 .iter()
                 .map(|j| (val(j, "/remote"), j["action"].clone()))
                 .collect();
-            match g.apply_batch(&pairs) {
-                Ok(outcomes) => {
-                    let list: Vec<Value> = outcomes
-                        .into_iter()
-                        .map(|r| match r {
-                            Ok(remote) => json!({"remote": remote}),
-                            Err(e) => json!({"error": e.chars().take(300).collect::<String>()}),
-                        })
-                        .collect();
-                    io.emit(&json!({"results": list}))?;
-                }
-                Err(e) => {
-                    io.emit(&json!({"error": e.to_string().chars().take(300).collect::<String>()}))?;
-                }
-            }
+            let list: Vec<Value> = g
+                .apply_batch(&pairs)
+                .into_iter()
+                .map(|r| match r {
+                    Ok(remote) => json!({"remote": remote}),
+                    Err(e) => json!({"error": e.chars().take(300).collect::<String>()}),
+                })
+                .collect();
+            io.emit(&json!({"results": list}))?;
             continue;
         }
         match g.apply(&val(&job, "/remote"), &job["action"]) {

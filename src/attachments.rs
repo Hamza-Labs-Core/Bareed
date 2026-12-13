@@ -377,12 +377,39 @@ pub fn mark_downloaded(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Lexically normalizes `.` (`CurDir`) and `..` (`ParentDir`) components so
+/// `..` inside a non-existent tail resolves against its parent instead of
+/// being dropped when walking up to the longest existing ancestor.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                out.push(comp.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !has_root {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
 /// Resolves `path` to an absolute, canonicalized path (without Windows `\\?\`
 /// verbatim prefixes for ordinary drive/UNC paths so ShellExecuteW and browsers
-/// accept it). For paths whose leaf does not exist yet, canonicalizes the
-/// longest existing ancestor and appends the normalized remainder.
+/// accept it). For paths whose leaf does not exist yet, lexically normalizes
+/// `.` and `..` first, canonicalizes the longest existing ancestor, and appends
+/// the normalized remainder.
 pub fn canonical_path(path: &Path) -> Result<PathBuf> {
-    let abs = std::path::absolute(path)?;
+    let abs = normalize_lexical(&std::path::absolute(path)?);
     let resolved = if abs.exists() {
         std::fs::canonicalize(&abs)?
     } else {
@@ -1117,5 +1144,28 @@ mod tests {
             #[cfg(windows)]
             assert!(!s.starts_with(r"\\?\"), "ordinary Windows drive path should strip verbatim prefix: {s}");
         }
+    }
+
+    #[test]
+    fn canonical_path_normalizes_dot_and_parent_in_nonexistent_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = canonical_path(dir.path()).unwrap();
+
+        let with_parent = dir.path().join(".").join("newdir").join("..").join("profile");
+        let resolved = canonical_path(&with_parent).unwrap();
+        assert_eq!(
+            resolved,
+            base.join("profile"),
+            "./newdir/../profile must resolve to <base>/profile, not <base>/newdir/profile"
+        );
+
+        let nested_parent = dir.path().join("a").join("b").join("..").join("..").join(".").join("c");
+        assert_eq!(canonical_path(&nested_parent).unwrap(), base.join("c"));
+
+        // Non-existent intermediate returning to an existing directory.
+        let existing = dir.path().join("real");
+        std::fs::create_dir(&existing).unwrap();
+        let back_to_real = dir.path().join("ghost").join("..").join("real");
+        assert_eq!(canonical_path(&back_to_real).unwrap(), base.join("real"));
     }
 }

@@ -512,6 +512,15 @@ fn new_mail_text(fresh: &[Value], mailbox: &str) -> (String, String) {
     (title, text)
 }
 
+/// Resolves the profile directory off the UI thread and opens the store at the
+/// canonical path, returning both so callers (such as `update::bind`) receive
+/// the resolved path without touching the filesystem before the window appears.
+fn open_profile(raw_root: &std::path::Path) -> Result<(PathBuf, Arc<store::Store>)> {
+    let resolved = attachments::canonical_path(raw_root)?;
+    let store = Arc::new(store::Store::open(&resolved)?);
+    Ok((resolved, store))
+}
+
 fn start() -> Result<()> {
     #[cfg(unix)]
     let mut root = unix::profile()?;
@@ -527,12 +536,12 @@ fn start() -> Result<()> {
             return Err("Usage: bareed-desktop [--data-dir DIRECTORY]".into());
         }
     }
-    root = attachments::canonical_path(&root)?;
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
         .select()?;
     let guard = install_paths::installed_lock()?;
+    let installed = guard.is_some() && env::args_os().len() == 1;
     let ui = Desktop::new()?;
     ui.set_reminders(slint::ModelRc::new(slint::VecModel::<slint::SharedString>::default()));
     ui.on_dismiss_reminder({
@@ -551,11 +560,6 @@ fn start() -> Result<()> {
             }
         }
     });
-    update::bind(
-        &ui,
-        guard.is_some() && env::args_os().len() == 1,
-        root.clone(),
-    );
     let (local, rx) = mpsc::sync_channel::<Work>(16);
     let (provider, provider_rx) = mpsc::sync_channel::<Work>(16);
     let send = WorkQueues { local, provider };
@@ -563,10 +567,11 @@ fn start() -> Result<()> {
     let (theme_tx, theme_rx) = mpsc::channel::<String>();
     ui.set_status("Opening mailbox...".into());
     let weak = ui.as_weak();
-    // Native controls are already available while the background thread unlocks storage.
+    // Native controls are already available while the background thread resolves
+    // the profile path and unlocks storage.
     std::thread::spawn(move || {
         let open = (|| -> Result<_> {
-            let store = Arc::new(store::Store::open(&root)?);
+            let (resolved_root, store) = open_profile(&root)?;
             let accounts = store.accounts()?;
             let theme = store.theme()?;
             let sync = store.sync_minutes()?;
@@ -576,12 +581,13 @@ fn start() -> Result<()> {
             let dark = windows_dark();
             #[cfg(unix)]
             let dark = false;
-            Ok((store, accounts, theme, dark, (sync, conversations, focused)))
+            Ok((resolved_root, store, accounts, theme, dark, (sync, conversations, focused)))
         })()
         .map_err(|e| e.to_string());
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => ui.set_status(e.into()),
-            Ok((store, accounts, theme, system_dark, (sync, conversations, focused))) => {
+            Ok((resolved_root, store, accounts, theme, system_dark, (sync, conversations, focused))) => {
+                update::bind(&ui, installed, resolved_root);
                 SYSTEM_DARK.with(|c| c.set(system_dark));
                 ui.set_sync_minutes(sync);
                 ui.set_conversations(conversations);
@@ -593,6 +599,20 @@ fn start() -> Result<()> {
                 // It resumes where it stopped, so a failed run is tried again
                 // after a pause, a few times, before the error is shown.
                 std::thread::spawn(move || {
+                    let mut pause = Duration::from_secs(2);
+                    for attempt in 1..=4 {
+                        match indexer.complete_focused_tag_migration() {
+                            Ok(_) => break,
+                            Err(e) if attempt == 4 => {
+                                let message = e.to_string();
+                                let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_status(message.into()));
+                            }
+                            Err(_) => {
+                                std::thread::sleep(pause);
+                                pause *= 3;
+                            }
+                        }
+                    }
                     let mut pause = Duration::from_secs(2);
                     for attempt in 1..=4 {
                         match indexer.index_conversations() {

@@ -4180,32 +4180,675 @@ fn classification_override_routes_to_local_queue_for_imap_and_proton_and_provide
 fn focused_hmac_domain_separation_and_legacy_key_migration() {
     let tmp = tempfile::tempdir().unwrap();
     let s = Store::open(tmp.path()).unwrap();
-    let acct = s.connect_account(json!({
+    let imap = s.connect_account(json!({
         "email":"me@example.test","provider":"imap","imapHost":"i.x.test","smtpHost":"s.x.test",
         "imapPort":993,"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"me","password":"p",
         "folders":[{"id":"INBOX","name":"INBOX","role":"inbox"},{"id":"Sent","name":"Sent","role":"sent"}]
     })).unwrap();
-    // Seed a Sent message to friend@example.test.
-    s.ingest(&acct, "sent-1", json!({
-        "folder":"Sent","subject":"Hi","isRead":true,
+    let outlook = s.connect_account(json!({
+        "email":"me@outlook.com","provider":"outlook","homeId":"h-hmac",
+        "folders":[{"id":"Inbox","name":"Inbox","role":"inbox"},{"id":"Sent","name":"Sent","role":"sent"}]
+    })).unwrap();
+    // Seed two IMAP Sent messages (to friend1 and friend2) and one Outlook Sent message.
+    s.ingest(&imap, "sent-1", json!({
+        "folder":"Sent","subject":"Hi 1","isRead":true,
         "from":{"emailAddress":{"address":"me@example.test"}},
-        "toRecipients":[{"emailAddress":{"address":"friend@example.test"}}],
-        "body":{"content":"Hi"},"receivedDateTime":"2026-12-10T09:00:00Z"
+        "toRecipients":[{"emailAddress":{"address":"friend1@example.test"}}],
+        "body":{"content":"Hi 1"},"receivedDateTime":"2026-12-10T09:00:00Z"
     }), &[]).unwrap();
-    // Simulate legacy pre-domain-separation profile.
-    s.write_legacy_focused_domain_keys(&acct, "promo@shop.test", "other", "friend@example.test").unwrap();
-    assert!(s.has_domain_key("override", &acct, b"conversation", "promo@shop.test").unwrap());
-    assert!(s.has_domain_key("correspondent", &acct, b"conversation", "friend@example.test").unwrap());
+    s.ingest(&imap, "sent-2", json!({
+        "folder":"Sent","subject":"Hi 2","isRead":true,
+        "from":{"emailAddress":{"address":"me@example.test"}},
+        "toRecipients":[{"emailAddress":{"address":"friend2@example.test"}}],
+        "body":{"content":"Hi 2"},"receivedDateTime":"2026-12-10T10:00:00Z"
+    }), &[]).unwrap();
+    s.ingest(&outlook, "sent-o", json!({
+        "folder":"Sent","subject":"Hi O","isRead":true,
+        "from":{"emailAddress":{"address":"me@outlook.com"}},
+        "toRecipients":[{"emailAddress":{"address":"outlook-friend@example.test"}}],
+        "body":{"content":"Hi O"},"receivedDateTime":"2026-12-10T09:00:00Z"
+    }), &[]).unwrap();
+
+    // Pre-existing new-domain override for conflict@shop.test ("focused") must NOT be
+    // overwritten by a stale legacy override ("other") for the same address.
+    s.set_sender_override(&imap, "conflict@shop.test", "Conflict", "focused", None).unwrap();
+    // Simulate legacy pre-domain-separation keys alongside the existing new-domain override.
+    s.write_legacy_focused_domain_keys(&imap, "promo@shop.test", "other", "friend1@example.test").unwrap();
+    s.write_legacy_focused_domain_keys(&imap, "conflict@shop.test", "other", "friend2@example.test").unwrap();
+    assert!(s.has_domain_key("override", &imap, b"conversation", "promo@shop.test").unwrap());
+    assert!(s.has_domain_key("override", &imap, b"conversation", "conflict@shop.test").unwrap());
+    assert!(s.has_domain_key("correspondent", &imap, b"conversation", "friend1@example.test").unwrap());
     drop(s);
 
-    // Reopen triggers one-shot migration to distinct override\0 and correspondent\0 domains.
+    // Phase 1 on reopen: migrates overrides without clobbering existing new-domain keys,
+    // deletes legacy correspondent keys, and atomically persists the "reseed" phase marker
+    // WITHOUT running heavy correspondent seeding inside Store::open().
     let s = Store::open(tmp.path()).unwrap();
-    assert!(!s.has_domain_key("override", &acct, b"conversation", "promo@shop.test").unwrap(), "legacy override key removed");
-    assert!(!s.has_domain_key("correspondent", &acct, b"conversation", "friend@example.test").unwrap(), "legacy correspondent key removed");
-    assert!(s.has_domain_key("override", &acct, b"override", "promo@shop.test").unwrap(), "migrated to override domain");
-    assert!(s.has_domain_key("correspondent", &acct, b"correspondent", "friend@example.test").unwrap(), "migrated to correspondent domain");
-    assert_eq!(s.sender_override(&acct, "promo@shop.test").unwrap().as_deref(), Some("other"));
-    assert!(s.is_correspondent(&acct, "friend@example.test").unwrap());
+    assert!(!s.has_domain_key("override", &imap, b"conversation", "promo@shop.test").unwrap(), "legacy override key removed");
+    assert!(!s.has_domain_key("override", &imap, b"conversation", "conflict@shop.test").unwrap(), "stale legacy override removed");
+    assert!(s.has_domain_key("override", &imap, b"override", "promo@shop.test").unwrap(), "migrated to override domain");
+    assert_eq!(s.sender_override(&imap, "promo@shop.test").unwrap().as_deref(), Some("other"));
+    assert_eq!(
+        s.sender_override(&imap, "conflict@shop.test").unwrap().as_deref(),
+        Some("focused"),
+        "existing new-domain override must not be overwritten by legacy key"
+    );
+    assert!(!s.has_domain_key("correspondent", &imap, b"conversation", "friend1@example.test").unwrap());
+    assert!(!s.is_correspondent(&imap, "friend1@example.test").unwrap(), "seeding deferred off Store::open()");
+    assert!(!s.is_correspondent(&imap, "friend2@example.test").unwrap(), "seeding deferred off Store::open()");
+    assert!(s.focused_tag_reseed_pending().unwrap(), "reseed phase marker persisted atomically with deletion");
+
+    // Crash simulation #1: termination right after deletion (zero correspondent keys exist).
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(s.focused_tag_reseed_pending().unwrap(), "reseed remains pending even with zero correspondent keys");
+
+    // Crash simulation #2: termination partway through reseeding (only 1 chunk of 1 message seeded).
+    let finished = s.complete_focused_tag_migration_in(1, 1).unwrap();
+    assert!(!finished, "stopped partway through reseeding");
+    assert!(s.focused_tag_reseed_pending().unwrap(), "phase marker stays pending until all chunks complete");
+    let seeded_so_far = usize::from(s.is_correspondent(&imap, "friend1@example.test").unwrap())
+        + usize::from(s.is_correspondent(&imap, "friend2@example.test").unwrap());
+    assert_eq!(seeded_so_far, 1, "one Sent chunk seeded before simulated crash");
+    drop(s);
+
+    // Reopen after partial reseed: Store::open must NOT delete already-reseeded keys,
+    // and completing migration finishes the remaining chunks (IMAP/Proton only).
+    let s = Store::open(tmp.path()).unwrap();
+    assert!(s.focused_tag_reseed_pending().unwrap());
+    let still_seeded = usize::from(s.is_correspondent(&imap, "friend1@example.test").unwrap())
+        + usize::from(s.is_correspondent(&imap, "friend2@example.test").unwrap());
+    assert_eq!(still_seeded, 1, "reopen must not delete already-reseeded correspondents");
+
+    assert!(s.complete_focused_tag_migration().unwrap(), "migration finishes remaining chunks");
+    assert!(!s.focused_tag_reseed_pending().unwrap(), "phase marker cleared to done");
+    assert!(s.has_domain_key("correspondent", &imap, b"correspondent", "friend1@example.test").unwrap());
+    assert!(s.has_domain_key("correspondent", &imap, b"correspondent", "friend2@example.test").unwrap());
+    assert!(s.is_correspondent(&imap, "friend1@example.test").unwrap());
+    assert!(s.is_correspondent(&imap, "friend2@example.test").unwrap());
+    assert!(
+        !s.is_correspondent(&outlook, "outlook-friend@example.test").unwrap(),
+        "correspondent reseeding must be restricted to IMAP/Proton accounts"
+    );
+    // Idempotent once complete.
+    assert!(!s.complete_focused_tag_migration().unwrap());
+}
+
+#[test]
+fn graph_batch_preserves_finalized_successes_across_throttle_and_transport_failure_and_blocks_overtaking_on_503() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Part A: Mixed 200 + 429/503 + 400 in round 1, then transport drop (status 0) on retry.
+    // Finalized successes (rem-0, rem-1) MUST be acked all the way through drain -> Store::ack.
+    let batch_attempt = Arc::new(AtomicUsize::new(0));
+    let ba = batch_attempt.clone();
+    let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_ref = base_holder.clone();
+    let (url, _log) = crate::provider::fixtures::http_with_headers(move |req| {
+        let base = base_ref.lock().unwrap().clone();
+        let path = req.path.split('?').next().unwrap_or("");
+        let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+        let json_resp = |status: u16, headers: Vec<(String, String)>, v: Value| (status, headers, v.to_string());
+        match (req.method.as_str(), path) {
+            ("GET", "/v1.0/me/mailFolders/inbox") => json_resp(200, vec![], json!({"id":"inbox-id"})),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => {
+                json_resp(404, vec![], json!({"error":{"code":"ErrorFolderNotFound"}}))
+            }
+            ("GET", "/v1.0/me/mailFolders") => json_resp(200, vec![], json!({"value":[{"id":"inbox-id","displayName":"Inbox","childFolderCount":0}]})),
+            ("GET", "/v1.0/me/mailFolders/inbox-id/messages/delta") => {
+                json_resp(200, vec![], json!({"value":[],"@odata.deltaLink":format!("{base}/v1.0/cursor/inbox")}))
+            }
+            ("GET", "/v1.0/me/inferenceClassification/overrides") => json_resp(200, vec![], json!({"value":[]})),
+            ("POST", "/v1.0/$batch") => {
+                let n = ba.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let reqs = body["requests"].as_array().cloned().unwrap_or_default();
+                    let responses: Vec<Value> = reqs
+                        .iter()
+                        .map(|r| {
+                            let rid = val(r, "/id");
+                            let u = val(r, "/url");
+                            if u.ends_with("/rem-0") || u.ends_with("/rem-1") {
+                                json!({"id": rid, "status": 200, "body": {}})
+                            } else if u.ends_with("/rem-2") {
+                                json!({"id": rid, "status": 429, "headers": {"Retry-After": "0"}, "body": {"error":{"code":"TooManyRequests"}}})
+                            } else if u.ends_with("/rem-3") {
+                                json!({"id": rid, "status": 503, "headers": {"Retry-After": "0"}, "body": {"error":{"code":"ServiceUnavailable"}}})
+                            } else {
+                                json!({"id": rid, "status": 400, "body": {"error":{"code":"ErrorInvalidRequest"}}})
+                            }
+                        })
+                        .collect();
+                    json_resp(200, vec![], json!({"responses": responses}))
+                } else {
+                    // Simulate transport drop mid-retry for [rem-2, rem-3].
+                    (0, vec![], String::new())
+                }
+            }
+            _ => json_resp(404, vec![], json!({"error":{"code":"ErrorItemNotFound"}})),
+        }
+    });
+    *base_holder.lock().unwrap() = url.clone();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = outlook_account(&s, &url);
+    let mut ids = vec![];
+    for i in 0..5u32 {
+        let remote = format!("rem-{i}");
+        s.merge_remote(&acct, &remote, &json!({
+            "folder": "inbox-id",
+            "subject": format!("Msg {i}"),
+            "isRead": false,
+            "inferenceClassification": "focused",
+            "from": {"emailAddress": {"address": "a@example.test"}},
+            "body": {"content": "Hi"},
+            "receivedDateTime": format!("2026-12-10T10:{i:02}:00Z")
+        }), &[]).unwrap();
+        let id = s.remote_id(&acct, &remote).unwrap().unwrap();
+        s.mail_action(&acct, &id, json!({"type":"classify","value":"other"})).unwrap();
+        ids.push(id);
+    }
+    assert_eq!(s.pending(&acct).unwrap().len(), 5);
+    let err = jobs::execute(&s, &acct, json!({"op":"sync"})).unwrap_err();
+    assert!(!err.to_string().is_empty());
+    let left: Vec<String> = s
+        .pending(&acct)
+        .unwrap()
+        .into_iter()
+        .map(|(_, j)| val(&j, "/message"))
+        .collect();
+    assert!(!left.contains(&ids[0]), "rem-0 finalized success must be acked despite later transport drop");
+    assert!(!left.contains(&ids[1]), "rem-1 finalized success must be acked despite later transport drop");
+    assert!(left.contains(&ids[2]), "rem-2 failed on retry transport drop and must remain pending");
+    assert!(left.contains(&ids[3]), "rem-3 failed on retry transport drop and must remain pending");
+    assert!(left.contains(&ids[4]), "rem-4 failed with HTTP 400 and must remain pending");
+    assert_eq!(left.len(), 3);
+
+    // Part B: Persistent HTTP 503 on batch 1 trips classify_throttled; batch 2 classify on m20
+    // is skipped AND m20 is inserted into `failed`, so a subsequent `flag` on m20 cannot overtake it.
+    let batch_calls = Arc::new(AtomicUsize::new(0));
+    let bc = batch_calls.clone();
+    let holder2: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let base_ref2 = holder2.clone();
+    let (url2, log2) = crate::provider::fixtures::http_with_headers(move |req| {
+        let base = base_ref2.lock().unwrap().clone();
+        let path = req.path.split('?').next().unwrap_or("");
+        let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+        let json_resp = |status: u16, headers: Vec<(String, String)>, v: Value| (status, headers, v.to_string());
+        match (req.method.as_str(), path) {
+            ("GET", "/v1.0/me/mailFolders/inbox") => json_resp(200, vec![], json!({"id":"inbox-id"})),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") && !p.ends_with("/messages/delta") => {
+                json_resp(404, vec![], json!({"error":{"code":"ErrorFolderNotFound"}}))
+            }
+            ("GET", "/v1.0/me/mailFolders") => json_resp(200, vec![], json!({"value":[{"id":"inbox-id","displayName":"Inbox","childFolderCount":0}]})),
+            ("GET", "/v1.0/me/mailFolders/inbox-id/messages/delta") => {
+                json_resp(200, vec![], json!({"value":[],"@odata.deltaLink":format!("{base}/v1.0/cursor/inbox")}))
+            }
+            ("GET", "/v1.0/me/inferenceClassification/overrides") => json_resp(200, vec![], json!({"value":[]})),
+            ("POST", "/v1.0/$batch") => {
+                bc.fetch_add(1, Ordering::SeqCst);
+                let reqs = body["requests"].as_array().cloned().unwrap_or_default();
+                let responses: Vec<Value> = reqs
+                    .iter()
+                    .map(|r| {
+                        let rid = val(r, "/id");
+                        let u = val(r, "/url");
+                        if u.ends_with("/rem-19") {
+                            json!({"id": rid, "status": 503, "headers": {"Retry-After": "0"}, "body": {"error":{"code":"ServiceUnavailable"}}})
+                        } else {
+                            json!({"id": rid, "status": 200, "body": {}})
+                        }
+                    })
+                    .collect();
+                json_resp(200, vec![], json!({"responses": responses}))
+            }
+            ("PATCH", _) => json_resp(200, vec![], json!({})),
+            _ => json_resp(404, vec![], json!({"error":{"code":"ErrorItemNotFound"}})),
+        }
+    });
+    *holder2.lock().unwrap() = url2.clone();
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let s2 = Store::open(tmp2.path()).unwrap();
+    let acct2 = outlook_account(&s2, &url2);
+    let mut ids2 = vec![];
+    for i in 0..21u32 {
+        let remote = format!("rem-{i:02}");
+        s2.merge_remote(&acct2, &remote, &json!({
+            "folder": "inbox-id",
+            "subject": format!("B{i}"),
+            "isRead": false,
+            "inferenceClassification": "focused",
+            "from": {"emailAddress": {"address": "a@example.test"}},
+            "body": {"content": "Hi"},
+            "receivedDateTime": format!("2026-12-10T10:{i:02}:00Z")
+        }), &[]).unwrap();
+        let id = s2.remote_id(&acct2, &remote).unwrap().unwrap();
+        s2.mail_action(&acct2, &id, json!({"type":"classify","value":"other"})).unwrap();
+        ids2.push(id);
+    }
+    // Queue a later `flag` op on rem-20 (the 21st message, after the first 20-item batch).
+    s2.mail_action(&acct2, &ids2[20], json!({"type":"flag"})).unwrap();
+    assert_eq!(s2.pending(&acct2).unwrap().len(), 22);
+
+    let err2 = jobs::execute(&s2, &acct2, json!({"op":"sync"})).unwrap_err();
+    assert!(err2.to_string().contains("HTTP 503"), "{err2}");
+    // rem-00..rem-18 acked; rem-19 failed with 503; rem-20 classify was skipped AND rem-20 flag did NOT overtake it.
+    let remaining_ops: Vec<(String, String)> = s2
+        .pending(&acct2)
+        .unwrap()
+        .into_iter()
+        .map(|(_, j)| (val(&j, "/message"), val(&j, "/action/type")))
+        .collect();
+    assert_eq!(
+        remaining_ops,
+        vec![
+            (ids2[19].clone(), "classify".into()),
+            (ids2[20].clone(), "classify".into()),
+            (ids2[20].clone(), "flag".into()),
+        ],
+        "503 must trip classify_throttled and prevent flag on skipped message from overtaking classify"
+    );
+    assert!(
+        !log2.lock().unwrap().iter().any(|r| r.method == "PATCH" && r.path.contains("rem-20")),
+        "rem-20 flag PATCH must never be sent while rem-20 classify was skipped"
+    );
+}
+
+#[test]
+fn graph_req_only_retries_replay_safe_ops_and_apply_batch_caps_retry_after_sleep_budget() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // 1. Replay-safety predicate check.
+    assert!(crate::provider::graph::is_replay_safe("GET", "/me/messages", None));
+    assert!(crate::provider::graph::is_replay_safe("PATCH", "/me/messages/1", None));
+    assert!(crate::provider::graph::is_replay_safe("DELETE", "/me/events/1", None));
+    assert!(crate::provider::graph::is_replay_safe(
+        "POST",
+        "/$batch",
+        Some(&json!({"requests":[{"id":"0","method":"PATCH","url":"/me/messages/1","body":{"inferenceClassification":"other"}}]}))
+    ));
+    assert!(!crate::provider::graph::is_replay_safe("POST", "/me/events", Some(&json!({"subject":"Meet"}))));
+    assert!(!crate::provider::graph::is_replay_safe("POST", "/me/events/1/accept", Some(&json!({}))));
+    assert!(!crate::provider::graph::is_replay_safe("POST", "/me/messages/1/move", Some(&json!({}))));
+    assert!(!crate::provider::graph::is_replay_safe(
+        "POST",
+        "/$batch",
+        Some(&json!({"requests":[{"id":"0","method":"POST","url":"/me/events","body":{}}]}))
+    ));
+    assert!(!crate::provider::graph::is_replay_safe("POST", "/$batch", Some(&json!({"requests":[]}))));
+
+    // 2. Live fixture: non-idempotent POST (event create, meeting accept) must NEVER retry on 429;
+    //    GET and PATCH DO retry on 429 with Retry-After: 0.
+    let event_post_calls = Arc::new(AtomicUsize::new(0));
+    let rsvp_post_calls = Arc::new(AtomicUsize::new(0));
+    let patch_calls = Arc::new(AtomicUsize::new(0));
+    let get_calls = Arc::new(AtomicUsize::new(0));
+    let (ep, rp, pc, gc) = (
+        event_post_calls.clone(),
+        rsvp_post_calls.clone(),
+        patch_calls.clone(),
+        get_calls.clone(),
+    );
+    let (url, _log) = crate::provider::fixtures::http_with_headers(move |req| {
+        let path = req.path.split('?').next().unwrap_or("");
+        let json_resp = |status: u16, headers: Vec<(String, String)>, v: Value| (status, headers, v.to_string());
+        match (req.method.as_str(), path) {
+            ("POST", "/v1.0/me/calendars/c1/events") => {
+                ep.fetch_add(1, Ordering::SeqCst);
+                json_resp(429, vec![("Retry-After".into(), "0".into())], json!({"error":{"code":"TooManyRequests"}}))
+            }
+            ("POST", "/v1.0/me/events/e1/accept") => {
+                rp.fetch_add(1, Ordering::SeqCst);
+                json_resp(429, vec![("Retry-After".into(), "0".into())], json!({"error":{"code":"TooManyRequests"}}))
+            }
+            ("PATCH", "/v1.0/me/messages/m1") => {
+                if pc.fetch_add(1, Ordering::SeqCst) == 0 {
+                    json_resp(429, vec![("Retry-After".into(), "0".into())], json!({"error":{"code":"TooManyRequests"}}))
+                } else {
+                    json_resp(200, vec![], json!({"id":"m1"}))
+                }
+            }
+            ("GET", "/v1.0/me/mailboxSettings") => {
+                if gc.fetch_add(1, Ordering::SeqCst) == 0 {
+                    json_resp(429, vec![("Retry-After".into(), "0".into())], json!({"error":{"code":"TooManyRequests"}}))
+                } else {
+                    json_resp(200, vec![], json!({"timeZone":"UTC","automaticRepliesSetting":{"status":"disabled"}}))
+                }
+            }
+            _ => json_resp(404, vec![], json!({"error":{"code":"ErrorItemNotFound"}})),
+        }
+    });
+    let env = crate::provider::Env {
+        graph: format!("{url}/v1.0"),
+        authority: url.clone(),
+        https_only: false,
+        browser: |_| Ok(()),
+    };
+    let g = crate::provider::graph::Graph::new("tok", &env);
+    // Non-idempotent POSTs fail on the first 429 with zero retries.
+    assert!(g.req("POST", "/me/calendars/c1/events", &[], Some(&json!({"subject":"Sync"}))).is_err());
+    assert_eq!(event_post_calls.load(Ordering::SeqCst), 1, "event creation POST must not auto-retry");
+    assert!(g.req("POST", "/me/events/e1/accept", &[], Some(&json!({"sendResponse":true}))).is_err());
+    assert_eq!(rsvp_post_calls.load(Ordering::SeqCst), 1, "meeting response POST must not auto-retry");
+    // Replay-safe GET & PATCH retry on 429 and succeed.
+    assert!(g.req("GET", "/me/mailboxSettings", &[], None).is_ok());
+    assert_eq!(get_calls.load(Ordering::SeqCst), 2, "GET should retry on 429");
+    assert!(g.req("PATCH", "/me/messages/m1", &[], Some(&json!({"isRead":true}))).is_ok());
+    assert_eq!(patch_calls.load(Ordering::SeqCst), 2, "PATCH should retry on 429");
+
+    // 3. apply_batch total Retry-After sleep budget (~90s cap in production).
+    assert_eq!(crate::provider::graph::MAX_BATCH_RETRY_BUDGET_SECS, 90);
+    let budget_calls = Arc::new(AtomicUsize::new(0));
+    let bc = budget_calls.clone();
+    let (url_b, _log_b) = crate::provider::fixtures::http_with_headers(move |req| {
+        let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+        let reqs = body["requests"].as_array().cloned().unwrap_or_default();
+        bc.fetch_add(1, Ordering::SeqCst);
+        let responses: Vec<Value> = reqs
+            .iter()
+            .map(|r| {
+                let rid = val(r, "/id");
+                let u = val(r, "/url");
+                if u.ends_with("/ok-1") {
+                    json!({"id": rid, "status": 200, "body": {}})
+                } else {
+                    // Request a 60s Retry-After (exceeds test budget of 30s).
+                    json!({"id": rid, "status": 429, "headers": {"Retry-After": "60"}, "body": {"error":{"code":"TooManyRequests"}}})
+                }
+            })
+            .collect();
+        (200, vec![], json!({"responses": responses}).to_string())
+    });
+    let env_b = crate::provider::Env {
+        graph: format!("{url_b}/v1.0"),
+        authority: url_b,
+        https_only: false,
+        browser: |_| Ok(()),
+    };
+    let g_b = crate::provider::graph::Graph::new("tok", &env_b);
+    let items = vec![
+        ("ok-1".to_owned(), json!({"type":"classify","value":"other"})),
+        ("throttled-2".to_owned(), json!({"type":"classify","value":"other"})),
+    ];
+    let started = Instant::now();
+    let outcomes = g_b.apply_batch_with_budget(&items, std::time::Duration::from_secs(30));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "must not sleep past budget");
+    assert_eq!(budget_calls.load(Ordering::SeqCst), 1, "stopped without sleeping when Retry-After exceeded budget");
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(outcomes[0].as_deref(), Ok("ok-1"), "finalized success kept");
+    assert!(outcomes[1].as_ref().unwrap_err().contains("HTTP 429"), "{:?}", outcomes[1]);
+}
+
+#[test]
+fn conversation_action_and_reclassify_on_separate_messages_in_one_conversation_never_deadlock() {
+    use std::sync::atomic::Ordering;
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = s.connect_account(json!({
+        "email":"me@outlook.com","provider":"outlook","homeId":"h-lockorder","folders":[]
+    })).unwrap();
+    // Three separate messages from three distinct senders in ONE shared conversation.
+    for (id, sender, hour) in [
+        ("m1", "alice@example.test", 9),
+        ("m2", "bob@example.test", 10),
+        ("m3", "carol@example.test", 11),
+    ] {
+        s.ingest(&acct, id, json!({
+            "folder": "Inbox",
+            "subject": "Shared thread",
+            "isRead": false,
+            "flagged": false,
+            "categories": [],
+            "conversationId": "conv-one",
+            "inferenceClassification": "focused",
+            "from": {"emailAddress": {"name": id, "address": sender}},
+            "body": {"content": "Hello"},
+            "receivedDateTime": format!("2026-12-10T{hour:02}:00:00Z")
+        }), &[]).unwrap();
+    }
+    let row = s.conversations(&acct, "Inbox", 0, "", &|| false).unwrap().into_iter().next().unwrap();
+    assert_eq!(row.count, 3);
+    let tag = row.conversation.clone();
+
+    let gate = Barrier::new(3);
+    std::thread::scope(|scope| {
+        // Thread 1: conversation_action targeting ONLY m1 (locks m1 -> alias -> convstat -> tabstat -> sequence).
+        scope.spawn(|| {
+            gate.wait();
+            for r in 0..80u32 {
+                let op = if r % 2 == 0 { "mark read" } else { "mark unread" };
+                s.conversation_action(&acct, "Inbox", &tag, &["m1".to_owned()], &json!({"type": op})).unwrap();
+            }
+        });
+        // Thread 2: reclassify_sender_in_inbox_in targeting ONLY m2 (locks m2 -> alias -> convstat -> tabstat -> sequence).
+        scope.spawn(|| {
+            gate.wait();
+            for r in 0..80u32 {
+                let tab = if r % 2 == 0 { "other" } else { "focused" };
+                s.reclassify_sender_in_inbox_in(&acct, "Inbox", "bob@example.test", tab, true, 4).unwrap();
+            }
+        });
+        // Thread 3: mail_action targeting ONLY m3 (locks m3 -> alias -> convstat -> tabstat -> sequence).
+        scope.spawn(|| {
+            gate.wait();
+            for r in 0..80u32 {
+                let op = if r % 2 == 0 { "flag" } else { "unflag" };
+                s.mail_action(&acct, "m3", json!({"type": op})).unwrap();
+            }
+        });
+    });
+
+    assert_eq!(
+        s.deadlocks.load(Ordering::Relaxed),
+        0,
+        "global lock order (record -> alias -> convstat -> tabstat -> sequence -> dirty) must prevent AB-BA deadlocks"
+    );
+    assert_eq!(s.conversation_counts(&acct, "Inbox", &tag).unwrap().0, 3);
+    let (mut want_f, mut want_o) = (0u64, 0u64);
+    for id in ["m1", "m2", "m3"] {
+        let rec = s.record(&acct, "Mail", id).unwrap();
+        if rec["isRead"] != true {
+            if rec["inferenceClassification"] == "other" { want_o += 1; } else { want_f += 1; }
+        }
+    }
+    assert_eq!(s.inbox_unread_counts(&acct, "Inbox").unwrap(), (want_f, want_o));
+}
+
+#[test]
+fn print_conversation_job_writes_sanitized_document_for_every_member_in_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = s.connect_account(json!({
+        "email":"me@example.test","provider":"imap","imapHost":"i.x","smtpHost":"s.x",
+        "imapPort":993,"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"me","password":"p",
+        "folders":[{"id":"INBOX","name":"INBOX","role":"inbox"}]
+    })).unwrap();
+    s.ingest(&acct, "c1", json!({
+        "folder":"INBOX","subject":"Launch Plan","isRead":false,
+        "from":{"emailAddress":{"name":"Alice","address":"alice@example.test"}},
+        "body":{"content":"Kickoff"},
+        "html":"<p>Kickoff <b>notes</b><script>bad1()</script></p>",
+        "receivedDateTime":"2026-12-10T09:00:00Z",
+        "internetMessageId":"<m1@x>"
+    }), &[]).unwrap();
+    s.ingest(&acct, "c2", json!({
+        "folder":"INBOX","subject":"Re: Launch Plan","isRead":false,
+        "from":{"emailAddress":{"name":"Bob","address":"bob@example.test"}},
+        "body":{"content":"Looks <good> & ready"},
+        "html":"",
+        "receivedDateTime":"2026-12-10T10:00:00Z",
+        "internetMessageId":"<m2@x>","inReplyTo":"<m1@x>","references":"<m1@x>"
+    }), &[]).unwrap();
+    s.ingest(&acct, "c3", json!({
+        "folder":"INBOX","subject":"Re: Launch Plan","isRead":false,
+        "from":{"emailAddress":{"name":"Carol","address":"carol@example.test"}},
+        "body":{"content":"Ship it"},
+        "html":"<p onclick=\"bad3()\">Ship it!<img src=\"https://evil.test/t.gif\"></p>",
+        "receivedDateTime":"2026-12-10T11:00:00Z",
+        "internetMessageId":"<m3@x>","inReplyTo":"<m2@x>","references":"<m1@x> <m2@x>"
+    }), &[]).unwrap();
+
+    let rows = s.conversations(&acct, "INBOX", 0, "", &|| false).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].members, vec!["c3", "c2", "c1"]);
+
+    let res = jobs::execute(&s, &acct, json!({
+        "op": "print-conversation",
+        "conversation": rows[0].conversation,
+        "messages": rows[0].members,
+    })).unwrap();
+    assert_eq!(res["count"], 3);
+    let path = std::path::PathBuf::from(val(&res, "/path"));
+    let html = std::fs::read_to_string(&path).unwrap();
+    assert!(html.contains("Conversation · 3 messages"));
+    assert!(html.contains("Message 1 of 3"));
+    assert!(html.contains("Message 2 of 3"));
+    assert!(html.contains("Message 3 of 3"));
+    assert!(html.find("Kickoff").unwrap() < html.find("Looks &lt;good&gt; &amp; ready").unwrap());
+    assert!(html.find("Looks &lt;good&gt; &amp; ready").unwrap() < html.find("Ship it!").unwrap());
+    for banned in ["<script>", "bad1()", "bad3()", "onclick", "<img", "evil.test"] {
+        assert!(!html.contains(banned), "{banned} leaked into printed conversation");
+    }
+}
+
+#[test]
+fn legacy_pre_062_upgrade_classifies_imap_messages_after_index_conversations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let acct = s.connect_account(json!({
+        "email":"me@example.test","provider":"imap","imapHost":"i.x","smtpHost":"s.x",
+        "imapPort":993,"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"me","password":"p",
+        "folders":[{"id":"INBOX","name":"INBOX","role":"inbox"},{"id":"Sent","name":"Sent","role":"sent"}]
+    })).unwrap();
+    s.ingest(&acct, "sent-1", json!({
+        "folder":"Sent","subject":"Re: Deal","isRead":true,
+        "from":{"emailAddress":{"address":"me@example.test"}},
+        "toRecipients":[{"emailAddress":{"address":"partner@example.test"}}],
+        "body":{"content":"Sent"},"receivedDateTime":"2026-12-08T10:00:00Z"
+    }), &[]).unwrap();
+    for (id, addr, subj, extra) in [
+        ("m-personal", "alice@example.test", "Lunch", json!({})),
+        ("m-noreply", "noreply@bank.test", "Statement", json!({})),
+        ("m-bulk", "promo@shop.test", "Sale", json!({"listUnsubscribe": true})),
+        ("m-partner", "partner@example.test", "Partner news", json!({"listUnsubscribe": true})),
+    ] {
+        let mut m = json!({
+            "folder":"INBOX","subject":subj,"isRead":false,"categories":[],
+            "from":{"emailAddress":{"name":addr,"address":addr}},
+            "body":{"content":"Hello"},"receivedDateTime":"2026-12-10T10:00:00Z",
+            "internetMessageId":format!("<{id}@x>")
+        });
+        if let Some(o) = extra.as_object() {
+            for (k, v) in o { m[k] = v.clone(); }
+        }
+        s.ingest(&acct, id, m, &[]).unwrap();
+    }
+    // Simulate a genuine <= 0.6.1 upgrade: neither conversation-index nor focused-index exists.
+    s.forget_conversation_index().unwrap();
+    s.make_legacy_focused_profile().unwrap();
+    assert!(!s.conversations_ready().unwrap());
+    assert!(!s.focused_index_ready().unwrap());
+
+    // Step 1 on startup: index_conversations writes default "focused" tab entries.
+    assert!(s.index_conversations().unwrap());
+    assert!(s.conversations_ready().unwrap());
+    assert!(!s.focused_index_ready().unwrap());
+
+    // Step 2 on startup: index_focused MUST still classify legacy IMAP messages where
+    // inferenceClassification is null, moving bulk/noreply out of default "focused" to "other".
+    assert!(s.index_focused().unwrap());
+    assert!(s.focused_index_ready().unwrap());
+    assert_eq!(s.inbox_unread_counts(&acct, "INBOX").unwrap(), (2, 2));
+
+    let mut focused_ids: Vec<String> = s
+        .conversations_tab(&acct, "INBOX", 0, "", Some("focused"), &|| false)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    focused_ids.sort();
+    assert_eq!(focused_ids, vec!["m-partner", "m-personal"]);
+
+    let mut other_ids: Vec<String> = s
+        .conversations_tab(&acct, "INBOX", 0, "", Some("other"), &|| false)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    other_ids.sort();
+    assert_eq!(other_ids, vec!["m-bulk", "m-noreply"]);
+
+    // Subsequent action updates tabstat cleanly, proving old default "focused" entries were removed.
+    s.mail_action(&acct, "m-bulk", json!({"type":"mark read"})).unwrap();
+    assert_eq!(s.inbox_unread_counts(&acct, "INBOX").unwrap(), (2, 1));
+}
+
+#[test]
+fn account_removal_racing_conversation_index_leaves_no_orphan_keys() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = s.connect_account(json!({
+        "email":"conv-race@example.test","provider":"imap","imapHost":"i.x.test","smtpHost":"s.x.test",
+        "imapPort":993,"smtpPort":465,"imapTls":"TLS","smtpTls":"TLS","username":"convrace","password":"p",
+        "folders":[{"id":"INBOX","name":"INBOX","role":"inbox"}]
+    })).unwrap();
+    for i in 0..40u32 {
+        let parent = if i % 4 == 0 { String::new() } else { format!("<m{}@x>", (i / 4) * 4) };
+        s.ingest(&acct, &format!("c{i:02}"), json!({
+            "folder":"INBOX","subject":format!("Thread {}", i / 4),"isRead":false,"categories":[],
+            "from":{"emailAddress":{"address":"a@example.test"}},
+            "body":{"content":"Hi"},"receivedDateTime":format!("2026-12-10T10:{:02}:00Z", i),
+            "internetMessageId":format!("<m{i}@x>"),"inReplyTo":parent,"references":parent
+        }), &[]).unwrap();
+    }
+    s.forget_conversation_index().unwrap();
+    // Corrupt one record so index_resilient exercises the reindex path too.
+    s.corrupt_mail_record(&acct, "c15").unwrap();
+    assert!(!s.conversations_ready().unwrap());
+
+    let gate = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            gate.wait();
+            let _ = s.index_conversations_in(4, usize::MAX);
+        });
+        scope.spawn(|| {
+            gate.wait();
+            for _ in 0..50 {
+                match jobs::execute(&s, &acct, json!({"op":"remove-account"})) {
+                    Ok(_) => return,
+                    Err(e) if e.to_string().contains("Wait for this mailbox") => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("unexpected remove-account error: {e}"),
+                }
+            }
+            panic!("remove-account did not complete");
+        });
+    });
+    assert!(s.config(&acct).is_err(), "account must be removed");
+    assert_eq!(
+        s.all_keys_for_account(&acct),
+        0,
+        "no orphan alias, reindex, or index keys may remain after account removal"
+    );
+}
+
+#[test]
+fn open_profile_resolves_non_canonical_path_on_worker_and_passes_resolved_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let raw = tmp.path().join(".").join("nonexistent-dir").join("..").join("profile");
+    let expected = crate::attachments::canonical_path(&tmp.path().join("profile")).unwrap();
+    let (resolved, store) = std::thread::spawn(move || {
+        crate::open_profile(&raw).unwrap()
+    })
+    .join()
+    .unwrap();
+    assert!(resolved.is_absolute());
+    assert_eq!(resolved, expected);
+    assert_eq!(store.root, resolved);
+    assert!(tmp.path().join("profile").is_dir());
+    assert!(!tmp.path().join("nonexistent-dir").exists());
 }
 
 #[test]

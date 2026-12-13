@@ -264,18 +264,38 @@ impl Workspace {
     fn active_tab(&self) -> Option<String> {
         (self.in_inbox() && self.focused_enabled).then(|| self.inbox_tab.clone())
     }
+    /// Clears list rows, selection, reading pane, thread cards, and toolbar so
+    /// switching tabs, views, or sections never leaves stale rows or actions on
+    /// screen while the fresh `List` read is in flight.
+    fn clear_list_view(&mut self, ui: &Desktop) {
+        self.page = 0;
+        self.entries.clear();
+        self.selected = Value::Null;
+        self.selected_id.clear();
+        self.expanded.clear();
+        self.row_id.clear();
+        self.row_child = false;
+        self.clear_thread(ui);
+        ui.set_rows(model(vec![]));
+        ui.set_picked(-1);
+        ui.set_body("".into());
+        ui.set_rich(false);
+        ui.set_subject("".into());
+        ui.set_sender("".into());
+        ui.set_info("".into());
+        ui.set_attachments(model(vec![]));
+        ui.set_attachment_note("".into());
+        ui.set_attachment_download(false);
+        ui.set_text_previous(false);
+        ui.set_text_next(false);
+        ui.set_tools(strings(&[]));
+    }
     /// View: Focused Inbox on or off.
     pub fn toggle_focused(&mut self, on: bool, ui: &Desktop) -> Result<()> {
         self.focused_enabled = on;
-        self.expanded.clear();
-        self.page = 0;
-        self.row_id.clear();
-        self.row_child = false;
-        self.selected = Value::Null;
-        self.selected_id.clear();
-        self.clear_thread(ui);
         ui.set_focused_enabled(on);
         if self.section == "Mail" {
+            self.clear_list_view(ui);
             self.refresh(ui)?;
         }
         Ok(())
@@ -289,14 +309,8 @@ impl Workspace {
             return Ok(());
         }
         self.inbox_tab = tab.to_owned();
-        self.page = 0;
-        self.expanded.clear();
-        self.row_id.clear();
-        self.row_child = false;
-        self.selected = Value::Null;
-        self.selected_id.clear();
-        self.clear_thread(ui);
         ui.set_inbox_tab(tab.into());
+        self.clear_list_view(ui);
         self.refresh(ui)
     }
     pub fn switch_account(&mut self, i: usize, ui: &Desktop) -> Result<()> {
@@ -310,21 +324,7 @@ impl Workspace {
     pub fn navigate(&mut self, section: &str, ui: &Desktop) -> Result<()> {
         self.view_version += 1;
         self.section = section.into();
-        self.page = 0;
-        self.entries.clear();
-        self.selected = Value::Null;
-        self.selected_id.clear();
-        self.expanded.clear();
-        self.row_id.clear();
-        self.row_child = false;
-        self.clear_thread(ui);
-        ui.set_rows(model(vec![]));
-        ui.set_body("".into());
-        ui.set_rich(false);
-        ui.set_subject("".into());
-        ui.set_sender("".into());
-        ui.set_info("".into());
-        ui.set_tools(strings(&[]));
+        self.clear_list_view(ui);
         ui.set_search("".into());
         ui.set_status("".into());
         self.clear_calendar(ui);
@@ -1043,10 +1043,15 @@ impl Workspace {
                     return Ok(None);
                 }
                 if matches!(self.section.as_str(), "Mail" | "Drafts") {
-                    if id.is_empty() {
-                        return Err("Select a message to print first.".into());
-                    }
-                    return Ok(Some(json!({"op":"print-message","kind":self.kind(),"id":id})));
+                    return Ok(Some(print_request(
+                        &self.section,
+                        self.kind(),
+                        &self.entries,
+                        &self.row_id,
+                        self.row_child,
+                        &self.focus,
+                        &id,
+                    )?));
                 }
                 return Err("Print is available for messages and the calendar.".into());
             }
@@ -2496,6 +2501,36 @@ fn list_target(section: &str, entries: &[Entry], row_id: &str, child: bool, show
         flagged: if current { shown_flag } else { row.flagged },
     })
 }
+/// Builds the print job for the current Mail or Drafts selection:
+/// printing a conversation row (without an individual reading-pane card
+/// focused) prints every member message of the conversation; printing a child
+/// row, an individual reading-pane card, a single-message row, or a draft
+/// prints that single message.
+fn print_request(
+    section: &str,
+    kind: &str,
+    entries: &[Entry],
+    row_id: &str,
+    row_child: bool,
+    focus: &str,
+    selected_id: &str,
+) -> Result<Value> {
+    if selected_id.is_empty() {
+        return Err("Select a message to print first.".into());
+    }
+    if section == "Mail" && focus.is_empty() {
+        if let Some(row) = entries.iter().find(|e| e.id == row_id && e.child == row_child) {
+            if !row.child && row.count > 1 && !row.members.is_empty() {
+                return Ok(json!({
+                    "op": "print-conversation",
+                    "conversation": row.conversation,
+                    "messages": row.members,
+                }));
+            }
+        }
+    }
+    Ok(json!({"op": "print-message", "kind": kind, "id": selected_id}))
+}
 /// Focused Inbox actions are allowed only while viewing the Inbox and when the
 /// reading-pane card is not from another folder (e.g. a Sent reply picked via `thread_pick`).
 fn inbox_card_allowed(in_inbox: bool, inbox_folder: &str, selected: &Value) -> bool {
@@ -2676,6 +2711,132 @@ mod list_target_tests {
             inbox_row_sender(&entries, "m1", false, "Inbox", "sent-reply", &sent_card),
             Some(("alice@example.test".into(), "Alice".into()))
         );
+    }
+
+    #[test]
+    fn print_request_prints_collapsed_conversation_and_keeps_single_card_printing() {
+        let entries = [
+            row("m3", 3, false, &["m3", "m2", "m1"]),
+            row("m3", 1, true, &[]),
+            row("m2", 1, true, &[]),
+            row("m1", 1, true, &[]),
+            Entry {
+                id: "m9".into(),
+                conversation: "solo".into(),
+                count: 1,
+                members: vec!["m9".into()],
+                ..Default::default()
+            },
+        ];
+        // Collapsed (or parent) conversation row with no individual reading-pane card focused.
+        assert_eq!(
+            print_request("Mail", "Mail", &entries, "m3", false, "", "m3").unwrap(),
+            json!({"op":"print-conversation","conversation":"trip","messages":["m3","m2","m1"]})
+        );
+        // Individual child row under an expanded conversation: single message only.
+        assert_eq!(
+            print_request("Mail", "Mail", &entries, "m2", true, "", "m2").unwrap(),
+            json!({"op":"print-message","kind":"Mail","id":"m2"})
+        );
+        // Individual card clicked in the reading pane (`focus` set): single message only.
+        assert_eq!(
+            print_request("Mail", "Mail", &entries, "m3", false, "m1", "m1").unwrap(),
+            json!({"op":"print-message","kind":"Mail","id":"m1"})
+        );
+        // Single-message row: single message print.
+        assert_eq!(
+            print_request("Mail", "Mail", &entries, "m9", false, "", "m9").unwrap(),
+            json!({"op":"print-message","kind":"Mail","id":"m9"})
+        );
+        // Drafts always use single-message print.
+        assert_eq!(
+            print_request("Drafts", "drafts", &entries, "d1", false, "", "d1").unwrap(),
+            json!({"op":"print-message","kind":"drafts","id":"d1"})
+        );
+        // Nothing selected fails cleanly.
+        assert!(print_request("Mail", "Mail", &entries, "", false, "", "").is_err());
+    }
+
+    #[test]
+    fn select_inbox_tab_and_toggle_focused_clear_stale_rows_picked_and_tools_before_refresh() {
+        use slint::{ComponentHandle, Model};
+        use std::sync::Once;
+        struct HeadlessPlatform;
+        impl slint::platform::Platform for HeadlessPlatform {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(crate::store::Store::open(tmp.path()).unwrap());
+        let ui = Desktop::new().unwrap();
+        let reader = crate::reader::Reader::new(store, ui.as_weak());
+        let account = Account {
+            id: "a1".into(),
+            email: "me@example.test".into(),
+            provider: "imap".into(),
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into())],
+            ..Default::default()
+        };
+        let mut w = Workspace::new(reader, vec![account]).unwrap();
+
+        let seed_stale = |w: &mut Workspace, ui: &Desktop| {
+            w.entries = vec![Entry {
+                id: "focused-1".into(),
+                title: "Focused mail".into(),
+                subtitle: "Alice".into(),
+                tab: "focused".into(),
+                ..Default::default()
+            }];
+            w.row_id = "focused-1".into();
+            w.selected_id = "focused-1".into();
+            w.selected = json!({"id":"focused-1","folder":"INBOX","subject":"Focused mail"});
+            ui.set_rows(model(vec![Row {
+                title: "Focused mail".into(),
+                subtitle: "Alice".into(),
+                meta: "2026-12-10".into(),
+                unread: true,
+                preview: "Hi".into(),
+                count: 1,
+                child: false,
+                expanded: false,
+            }]));
+            ui.set_picked(0);
+            ui.set_subject("Focused mail".into());
+            ui.set_body("Body".into());
+            ui.set_tools(strings(&["Reply", "Archive", "Trash", "More"]));
+        };
+
+        // Switching to Other tab must immediately clear stale Focused rows, entries, picked, and tools.
+        seed_stale(&mut w, &ui);
+        w.select_inbox_tab("other", &ui).unwrap();
+        assert_eq!(ui.get_inbox_tab().as_str(), "other");
+        assert!(w.entries.is_empty(), "entries cleared on tab switch");
+        assert_eq!(ui.get_rows().row_count(), 0, "UI rows cleared on tab switch");
+        assert_eq!(ui.get_picked(), -1, "picked reset on tab switch");
+        assert_eq!(ui.get_tools().row_count(), 0, "tools cleared on tab switch");
+        assert!(w.selected_id.is_empty(), "selected_id cleared on tab switch");
+        assert!(ui.get_subject().is_empty(), "reading pane subject cleared on tab switch");
+
+        // Toggling Focused Inbox off while in Mail must also clear stale rows, entries, picked, and tools.
+        seed_stale(&mut w, &ui);
+        w.toggle_focused(false, &ui).unwrap();
+        assert!(!ui.get_focused_enabled());
+        assert!(w.entries.is_empty(), "entries cleared on toggle_focused");
+        assert_eq!(ui.get_rows().row_count(), 0, "UI rows cleared on toggle_focused");
+        assert_eq!(ui.get_picked(), -1, "picked reset on toggle_focused");
+        assert_eq!(ui.get_tools().row_count(), 0, "tools cleared on toggle_focused");
+        assert!(w.selected_id.is_empty(), "selected_id cleared on toggle_focused");
+        assert!(ui.get_subject().is_empty(), "reading pane subject cleared on toggle_focused");
     }
 }
 #[cfg(test)]

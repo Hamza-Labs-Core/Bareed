@@ -247,6 +247,57 @@ fn required(v: &Value, path: &str) -> Result<String> {
     }
     Ok(s)
 }
+fn is_throttle_error(error: &str) -> bool {
+    error.contains("HTTP 429") || error.contains("HTTP 503")
+}
+fn apply_batch_ack(
+    s: &Store,
+    account: &str,
+    group: Vec<(Vec<u8>, String, Value, Value)>,
+    ack: &Value,
+    failed: &mut HashSet<String>,
+    first_error: &mut Option<String>,
+    classify_throttled: &mut bool,
+) -> Result<()> {
+    if let Some(error) = ack["error"].as_str() {
+        if is_throttle_error(error) {
+            *classify_throttled = true;
+        }
+        for (_, gid, _, _) in group {
+            failed.insert(gid);
+        }
+        first_error.get_or_insert_with(|| error.to_owned());
+    } else if let Some(results) = ack["results"].as_array() {
+        for (idx, (k, gid, _, _)) in group.into_iter().enumerate() {
+            let Some(item) = results.get(idx) else {
+                failed.insert(gid);
+                first_error.get_or_insert_with(|| "Incomplete batch response from provider.".into());
+                continue;
+            };
+            if let Some(error) = item["error"].as_str() {
+                if is_throttle_error(error) {
+                    *classify_throttled = true;
+                }
+                failed.insert(gid);
+                first_error.get_or_insert_with(|| error.to_owned());
+            } else {
+                match required(item, "/remote") {
+                    Ok(remote) => s.ack(account, &gid, &k, &remote)?,
+                    Err(e) => {
+                        failed.insert(gid);
+                        first_error.get_or_insert_with(|| e.to_string());
+                    }
+                }
+            }
+        }
+    } else {
+        for (_, gid, _, _) in group {
+            failed.insert(gid);
+        }
+        first_error.get_or_insert_with(|| "Incomplete batch response from provider.".into());
+    }
+    Ok(())
+}
 fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
     let mut after: Option<Vec<u8>> = None;
     let mut failed = HashSet::new();
@@ -273,6 +324,7 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
             // travel in batched calls instead of thousands of single PATCHes.
             if is_outlook && val(job, "/action/type") == "classify" {
                 if classify_throttled {
+                    failed.insert(id);
                     i += 1;
                     continue;
                 }
@@ -310,7 +362,7 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
                     t.write(&json!({"remote":m["remote"],"action":action,"message":m}))?;
                     let ack = t.read()?;
                     if let Some(error) = ack["error"].as_str() {
-                        if error.contains("HTTP 429") {
+                        if is_throttle_error(error) {
                             classify_throttled = true;
                         }
                         failed.insert(gid);
@@ -325,32 +377,15 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
                         .collect();
                     t.write(&json!({"batch": payload}))?;
                     let ack = t.read()?;
-                    if let Some(error) = ack["error"].as_str() {
-                        if error.contains("HTTP 429") {
-                            classify_throttled = true;
-                        }
-                        for (_, gid, _, _) in group {
-                            failed.insert(gid);
-                        }
-                        first_error.get_or_insert_with(|| error.to_owned());
-                    } else if let Some(results) = ack["results"].as_array() {
-                        for ((k, gid, _, _), item) in group.into_iter().zip(results.iter()) {
-                            if let Some(error) = item["error"].as_str() {
-                                if error.contains("HTTP 429") {
-                                    classify_throttled = true;
-                                }
-                                failed.insert(gid);
-                                first_error.get_or_insert_with(|| error.to_owned());
-                            } else {
-                                s.ack(account, &gid, &k, &required(item, "/remote")?)?;
-                            }
-                        }
-                    } else {
-                        for (_, gid, _, _) in group {
-                            failed.insert(gid);
-                        }
-                        first_error.get_or_insert_with(|| "Incomplete batch response from provider.".into());
-                    }
+                    apply_batch_ack(
+                        s,
+                        account,
+                        group,
+                        &ack,
+                        &mut failed,
+                        &mut first_error,
+                        &mut classify_throttled,
+                    )?;
                 }
                 continue;
             }
@@ -827,6 +862,39 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
             let note = crate::print::launch(&path)?;
             return Ok(json!({"message":note,"path":path.to_string_lossy()}));
         }
+        "print-conversation" => {
+            let ids: Vec<String> = req["messages"]
+                .as_array()
+                .or_else(|| b["messages"].as_array())
+                .ok_or("Missing the conversation's messages.")?
+                .iter()
+                .filter_map(|m| m.as_str().map(str::to_owned))
+                .collect();
+            let mut seen = HashSet::new();
+            let mut loaded: Vec<(Option<i64>, usize, Value)> = vec![];
+            for (idx, mid) in ids.into_iter().enumerate() {
+                if !seen.insert(mid.clone()) {
+                    continue;
+                }
+                if let Ok(record) = s.record(account, "Mail", &mid) {
+                    let ts = DateTime::parse_from_rfc3339(&val(&record, "/receivedDateTime"))
+                        .ok()
+                        .map(|d| d.timestamp_micros());
+                    loaded.push((ts, idx, record));
+                }
+            }
+            if loaded.is_empty() {
+                return Err("No messages available to print.".into());
+            }
+            // Chronological order (oldest first); tie-break by reverse list order
+            // because conversation rows carry member IDs newest-first.
+            loaded.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            let records: Vec<Value> = loaded.into_iter().map(|(_, _, r)| r).collect();
+            let html = crate::print::render_conversation(&records);
+            let path = crate::print::write_document(&s.root, &html)?;
+            let note = crate::print::launch(&path)?;
+            return Ok(json!({"message":note,"path":path.to_string_lossy(),"count":records.len()}));
+        }
         "print-calendar" => {
             let day = NaiveDate::parse_from_str(&required(b, "/day")?, "%Y-%m-%d")?;
             let week = b["week"] == true;
@@ -1205,5 +1273,58 @@ mod notify_tests {
         assert!(!worth_notifying(&mail("archive", false, "2026-12-12T11:30:00Z"), &synced, now), "a rule moved it");
         assert!(!worth_notifying(&mail("inbox", false, "2026-12-12T09:00:00Z"), &synced, now), "old mail from a first sync");
         assert!(!worth_notifying(&mail("inbox", false, "not a date"), &synced, now));
+    }
+
+    #[test]
+    fn short_batch_ack_marks_missing_items_failed_and_sets_first_error_and_trips_503_throttle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::store::Store::open(tmp.path()).unwrap();
+        let acct = s
+            .connect_account(json!({"provider":"outlook","homeId":"h-short","email":"o@x.test","folders":[]}))
+            .unwrap();
+        let mut group = vec![];
+        for i in 0..3u32 {
+            let id = format!("m{i}");
+            let remote = format!("rem-{i}");
+            s.merge_remote(
+                &acct,
+                &remote,
+                &json!({
+                    "folder": "Inbox",
+                    "subject": format!("S{i}"),
+                    "isRead": false,
+                    "inferenceClassification": "focused",
+                    "from": {"emailAddress": {"address": "a@x.test"}},
+                    "body": {"content": "Hi"},
+                    "receivedDateTime": "2026-12-10T10:00:00Z"
+                }),
+                &[],
+            )
+            .unwrap();
+            let mid = s.remote_id(&acct, &remote).unwrap().unwrap();
+            s.mail_action(&acct, &mid, json!({"type":"classify","value":"other"})).unwrap();
+            let pending = s.pending(&acct).unwrap();
+            let (k, job) = pending.into_iter().find(|(_, j)| j["message"] == mid).unwrap();
+            let m = s.record(&acct, "Mail", &mid).unwrap();
+            group.push((k, mid, job["action"].clone(), m));
+            let _ = id;
+        }
+        let ids: Vec<String> = group.iter().map(|(_, gid, _, _)| gid.clone()).collect();
+        let mut failed = std::collections::HashSet::new();
+        let mut first_error = None;
+        let mut throttled = false;
+        // Short results array: only 1 of 3 items returned (item 0 succeeds, items 1 & 2 missing).
+        let ack = json!({"results": [{"remote": "rem-0"}]});
+        super::apply_batch_ack(&s, &acct, group, &ack, &mut failed, &mut first_error, &mut throttled).unwrap();
+        assert!(!failed.contains(&ids[0]), "item 0 succeeded and was acked");
+        assert!(failed.contains(&ids[1]), "missing item 1 must be marked failed");
+        assert!(failed.contains(&ids[2]), "missing item 2 must be marked failed");
+        assert_eq!(first_error.as_deref(), Some("Incomplete batch response from provider."));
+        assert_eq!(s.pending(&acct).unwrap().len(), 2, "only item 0 was acked");
+
+        // HTTP 503 trips classify_throttled just like HTTP 429.
+        assert!(super::is_throttle_error("Microsoft Graph returned HTTP 429. TooManyRequests"));
+        assert!(super::is_throttle_error("Microsoft Graph returned HTTP 503. ServiceUnavailable"));
+        assert!(!super::is_throttle_error("Microsoft Graph returned HTTP 400. BadRequest"));
     }
 }

@@ -33,6 +33,30 @@ pub const BATCH_LIMIT: usize = 20;
 const MAX_THROTTLE_RETRIES: usize = 4;
 /// Upper bound on a single `Retry-After` sleep so one header never stalls a worker indefinitely.
 const MAX_RETRY_AFTER_SECS: u64 = 60;
+/// Upper bound on total `Retry-After` sleep across one `apply_batch` call so
+/// sustained throttling returns remaining items as errors instead of blocking
+/// a background worker for tens of minutes.
+pub(crate) const MAX_BATCH_RETRY_BUDGET_SECS: u64 = 90;
+/// Only replay-safe requests may be retried automatically on HTTP 429/503:
+/// GET, PATCH, DELETE, and `/$batch` calls containing only idempotent PATCH
+/// sub-requests. Non-idempotent POSTs (event creation, meeting responses,
+/// moves, sends, folder/override creation) are never auto-retried.
+pub(crate) fn is_replay_safe(method: &str, path: &str, body: Option<&Value>) -> bool {
+    match method {
+        "GET" | "PATCH" | "DELETE" => true,
+        "POST" if path == "/$batch" => body
+            .and_then(|b| b["requests"].as_array())
+            .is_some_and(|reqs| {
+                !reqs.is_empty()
+                    && reqs.iter().all(|r| {
+                        r["method"]
+                            .as_str()
+                            .is_some_and(|m| m.eq_ignore_ascii_case("PATCH"))
+                    })
+            }),
+        _ => false,
+    }
+}
 /// Parses a `Retry-After` header value (delta seconds or RFC 2822 HTTP-date).
 pub(crate) fn parse_retry_after(raw: Option<&str>, attempt: usize) -> std::time::Duration {
     if let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) {
@@ -219,6 +243,17 @@ impl Graph {
         Ok((Some(value), read))
     }
     pub fn req(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value> {
+        self.req_with_budget(method, path, query, body, None)
+    }
+    fn req_with_budget(
+        &self,
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+        mut sleep_budget: Option<&mut std::time::Duration>,
+    ) -> Result<Value> {
+        let replay_safe = is_replay_safe(method, path, body);
         let mut attempt = 0;
         let value = loop {
             let r = self.call(method, path, query, body)??;
@@ -228,14 +263,30 @@ impl Graph {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
-            if (status == 429 || (status == 503 && retry_after.is_some())) && attempt < MAX_THROTTLE_RETRIES {
+            if replay_safe
+                && (status == 429 || (status == 503 && retry_after.is_some()))
+                && attempt < MAX_THROTTLE_RETRIES
+            {
                 let wait = parse_retry_after(retry_after.as_deref(), attempt);
-                drop(r);
-                if !wait.is_zero() {
-                    std::thread::sleep(wait);
+                let allowed = match sleep_budget.as_deref_mut() {
+                    Some(remaining) => {
+                        if wait > *remaining {
+                            false
+                        } else {
+                            *remaining -= wait;
+                            true
+                        }
+                    }
+                    None => true,
+                };
+                if allowed {
+                    drop(r);
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                    attempt += 1;
+                    continue;
                 }
-                attempt += 1;
-                continue;
             }
             break Self::read(r)?;
         };
@@ -349,12 +400,26 @@ impl Graph {
     }
     /// Replays up to `BATCH_LIMIT` (20) queued `classify` PATCHes in one
     /// Microsoft Graph JSON `$batch` call, honoring `Retry-After` on both outer
-    /// and per-subrequest HTTP 429/503 responses.
-    pub fn apply_batch(&self, items: &[(String, Value)]) -> Result<Vec<std::result::Result<String, String>>> {
+    /// and per-subrequest HTTP 429/503 responses within a total sleep budget
+    /// (`MAX_BATCH_RETRY_BUDGET_SECS`). Always returns per-item outcomes so
+    /// already-finalized successes are never discarded if a later retry or
+    /// chunk fails.
+    pub fn apply_batch(&self, items: &[(String, Value)]) -> Vec<std::result::Result<String, String>> {
+        self.apply_batch_with_budget(
+            items,
+            std::time::Duration::from_secs(MAX_BATCH_RETRY_BUDGET_SECS),
+        )
+    }
+    pub(crate) fn apply_batch_with_budget(
+        &self,
+        items: &[(String, Value)],
+        max_sleep: std::time::Duration,
+    ) -> Vec<std::result::Result<String, String>> {
         if items.is_empty() {
-            return Ok(vec![]);
+            return vec![];
         }
         let mut results: Vec<Option<std::result::Result<String, String>>> = vec![None; items.len()];
+        let mut sleep_budget = max_sleep;
         for (chunk_start, chunk) in items.chunks(BATCH_LIMIT).enumerate() {
             let offset = chunk_start * BATCH_LIMIT;
             let mut pending: Vec<(usize, String, &'static str)> = vec![];
@@ -385,17 +450,36 @@ impl Graph {
                         })
                     })
                     .collect();
-                let answer = self.req("POST", "/$batch", &[], Some(&json!({"requests": requests})))?;
-                let responses = answer["responses"]
-                    .as_array()
-                    .ok_or("Microsoft returned an incomplete batch response.")?;
+                let answer = match self.req_with_budget(
+                    "POST",
+                    "/$batch",
+                    &[],
+                    Some(&json!({"requests": requests})),
+                    Some(&mut sleep_budget),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        for (idx, _, _) in pending {
+                            results[idx] = Some(Err(msg.clone()));
+                        }
+                        break;
+                    }
+                };
+                let Some(responses) = answer["responses"].as_array() else {
+                    let msg = "Microsoft returned an incomplete batch response.".to_owned();
+                    for (idx, _, _) in pending {
+                        results[idx] = Some(Err(msg.clone()));
+                    }
+                    break;
+                };
                 let mut by_id: std::collections::HashMap<usize, &Value> = Default::default();
                 for resp in responses {
                     if let Some(id) = resp["id"].as_str().and_then(|s| s.parse::<usize>().ok()) {
                         by_id.insert(id, resp);
                     }
                 }
-                let mut throttled: Vec<(usize, String, &'static str)> = vec![];
+                let mut throttled: Vec<(usize, String, &'static str, u16, String)> = vec![];
                 let mut wait = std::time::Duration::ZERO;
                 for (req_id, (idx, remote, tab)) in pending.into_iter().enumerate() {
                     let Some(resp) = by_id.get(&req_id).copied() else {
@@ -408,25 +492,39 @@ impl Graph {
                     } else if (status == 429 || status == 503) && attempt < MAX_THROTTLE_RETRIES {
                         let header = batch_header(resp, "retry-after");
                         wait = wait.max(parse_retry_after(header.as_deref(), attempt));
-                        throttled.push((idx, remote, tab));
+                        let code = val(&resp["body"], "/error/code");
+                        throttled.push((idx, remote, tab, status, code));
                     } else {
                         let code = val(&resp["body"], "/error/code");
                         results[idx] = Some(Err(Status(status, code).to_string()));
                     }
                 }
                 if !throttled.is_empty() {
-                    if !wait.is_zero() {
-                        std::thread::sleep(wait);
+                    if wait <= sleep_budget {
+                        sleep_budget -= wait;
+                        if !wait.is_zero() {
+                            std::thread::sleep(wait);
+                        }
+                        attempt += 1;
+                        pending = throttled
+                            .into_iter()
+                            .map(|(idx, remote, tab, _, _)| (idx, remote, tab))
+                            .collect();
+                    } else {
+                        for (idx, _, _, status, code) in throttled {
+                            results[idx] = Some(Err(Status(status, code).to_string()));
+                        }
+                        pending = vec![];
                     }
-                    attempt += 1;
+                } else {
+                    pending = vec![];
                 }
-                pending = throttled;
             }
         }
-        Ok(results
+        results
             .into_iter()
             .map(|r| r.unwrap_or_else(|| Err("Missing batch result.".into())))
-            .collect())
+            .collect()
     }
     /// Downloads the files of one message. Graph lists a message's
     /// attachments with their sizes first; each file within the size limits
