@@ -21,6 +21,10 @@ pub enum Query {
         conversations: bool,
         /// The conversation whose messages are listed under it.
         expanded: String,
+        /// Optional Focused Inbox tab ("focused" or "other").
+        tab: Option<String>,
+        /// Inbox folder ID to read Focused/Other unread counts for, when in Inbox.
+        inbox_folder: Option<String>,
         /// Search every folder, not only `folder` (the search scope).
         all_folders: bool,
         /// Where the page starts: after this row of the page before; None
@@ -44,7 +48,7 @@ pub enum Query {
     },
 }
 pub enum Data {
-    List(Vec<Entry>, Vec<Account>),
+    List(Vec<Entry>, Vec<Account>, (u64, u64)),
     Detail(usize, Value),
     Month(String, crate::calendar::Month, Vec<Account>),
 }
@@ -207,7 +211,7 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         return;
     }
     let shown = match (lane, result) {
-        (_, Ok(Data::List(entries, accounts))) => w.present_list(generation, entries, accounts, ui),
+        (_, Ok(Data::List(entries, accounts, unread))) => w.present_list(generation, entries, accounts, unread, ui),
         (_, Ok(Data::Month(account, month, accounts))) => {
             w.present_month(&account, month, accounts, ui).map(|()| w.list_arrived(generation, ui))
         }
@@ -324,6 +328,8 @@ pub(crate) fn read(
             label,
             conversations,
             expanded,
+            tab,
+            inbox_folder,
             all_folders,
             after,
         } => {
@@ -352,7 +358,7 @@ pub(crate) fn read(
                         && !label
                         && store.conversations_ready()? =>
                 {
-                    store.conversations(&account, &folder, page, &expanded, &cancelled)?
+                    store.conversations_tab(&account, &folder, page, &expanded, tab.as_deref(), &cancelled)?
                 }
                 // A search: filters like Outlook's, in this folder or all of them.
                 "Mail" if !query.trim().is_empty() => {
@@ -385,12 +391,17 @@ pub(crate) fn read(
                     start,
                     folder == "@star",
                     label,
+                    tab.as_deref(),
                     &cancelled,
                 )?,
                 "drafts" if folder == "@scheduled" => store.items(&account, "scheduled", &query, page, &cancelled)?,
                 k => store.items(&account, k, &query, page, &cancelled)?,
             };
-            Ok(Data::List(rows, accounts))
+            let unread = match inbox_folder.as_deref() {
+                Some(f) if !cancelled() => store.inbox_unread_counts_cancellable(&account, f, &cancelled)?,
+                _ => (0, 0),
+            };
+            Ok(Data::List(rows, accounts, unread))
         }
     }
 }

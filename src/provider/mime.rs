@@ -309,7 +309,7 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
         .header_raw("Importance")
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_else(|| "normal".into());
-    json!({
+    let mut record = json!({
         "html": html, "pictureHtml":pictures,
         "subject": m.subject().unwrap_or(""),
         "internetMessageId": m.message_id().map(|i| format!("<{i}>")).unwrap_or_default(),
@@ -319,12 +319,29 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
         "from": addresses(m.from()).into_iter().next().unwrap_or_else(|| json!({})),
         "toRecipients": addresses(m.to()),
         "ccRecipients": addresses(m.cc()),
+        "bccRecipients": addresses(m.bcc()),
         "body": {"contentType":"text","content":body},
         "receivedDateTime": received.with_timezone(&Utc).to_rfc3339(),
         "hasAttachments": !attachments.is_empty(),
         "attachments": attachments,
         "importance": if importance.is_empty() { "normal".into() } else { importance },
-    })
+    });
+    if m.header_raw("List-Unsubscribe")
+        .or_else(|| m.header_raw("List-Unsubscribe-Post"))
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        record["listUnsubscribe"] = json!(true);
+    }
+    if m.header_raw("List-Id").is_some_and(|s| !s.trim().is_empty()) {
+        record["listId"] = json!(true);
+    }
+    if let Some(p) = m.header_raw("Precedence").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+        record["precedence"] = json!(p);
+    }
+    if let Some(a) = m.header_raw("Auto-Submitted").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+        record["autoSubmitted"] = json!(a);
+    }
+    record
 }
 
 /// Bridge exposes one message under several folders and labels. Its internal
@@ -567,6 +584,11 @@ Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--X--\r\n";
         assert_eq!(state["isRead"], true);
         assert_eq!(state["flagged"], false);
         assert_eq!(state["categories"], json!(["Bills & tax"]));
+    }
+    #[test]
+    fn sent_copy_preserves_bcc_header_for_correspondent_seeding() {
+        let msg = read(b"From: me@example.test\r\nBcc: hidden@example.test\r\n\r\nHi", when());
+        assert_eq!(msg["bccRecipients"][0]["emailAddress"]["address"], "hidden@example.test");
     }
     #[test]
     fn built_mail_threads_replies_and_hides_bcc() {

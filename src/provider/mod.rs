@@ -130,10 +130,52 @@ fn queue(io: &mut Io, mut apply: impl FnMut(&str, &Value) -> Result<Value>) -> R
         if job.is_null() {
             break;
         }
+        if let Some(items) = job["batch"].as_array() {
+            let list: Vec<Value> = items
+                .iter()
+                .map(|j| match apply(&val(j, "/remote"), &j["action"]) {
+                    Ok(remote) => json!({"remote": remote}),
+                    Err(e) => json!({"error": e.to_string().chars().take(300).collect::<String>()}),
+                })
+                .collect();
+            io.emit(&json!({"results": list}))?;
+            continue;
+        }
         // Report each failure and keep going, so one bad message cannot
         // reorder or block later changes.
         match apply(&val(&job, "/remote"), &job["action"]) {
             Ok(reply) => io.emit(&reply)?,
+            Err(e) => io.emit(&json!({"error":e.to_string().chars().take(300).collect::<String>()}))?,
+        }
+    }
+    io.emit(&json!({"ok":true}))
+}
+
+fn queue_graph(io: &mut Io, g: &graph::Graph) -> Result<()> {
+    io.emit(&json!({"ready":true}))?;
+    loop {
+        let job = io.receive()?;
+        if job.is_null() {
+            break;
+        }
+        if let Some(items) = job["batch"].as_array() {
+            let pairs: Vec<(String, Value)> = items
+                .iter()
+                .map(|j| (val(j, "/remote"), j["action"].clone()))
+                .collect();
+            let list: Vec<Value> = g
+                .apply_batch(&pairs)
+                .into_iter()
+                .map(|r| match r {
+                    Ok(remote) => json!({"remote": remote}),
+                    Err(e) => json!({"error": e.chars().take(300).collect::<String>()}),
+                })
+                .collect();
+            io.emit(&json!({"results": list}))?;
+            continue;
+        }
+        match g.apply(&val(&job, "/remote"), &job["action"]) {
+            Ok(response) => io.emit(&response)?,
             Err(e) => io.emit(&json!({"error":e.to_string().chars().take(300).collect::<String>()}))?,
         }
     }
@@ -201,7 +243,7 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"state":g.cancel_schedule(&val(&data, "/remote"), deadline)?}))
                 }
                 "attachments" => io.emit(&g.attachments(&val(&data, "/remote"))?),
-                "queue" => queue(io, |remote, action| g.apply(remote, action)),
+                "queue" => queue_graph(io, &g),
                 "folder" => {
                     if let Err(e) = g.req(
                         "POST",
@@ -219,6 +261,14 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                 "organizer" => io.emit(&g.organizer(&data)?),
                 "rsvp" => io.emit(&g.respond(&data)?),
                 "meeting" => io.emit(&g.meeting(&val(&data, "/message"))?),
+                "classification-override" => {
+                    let item = g.set_classification_override(
+                        &val(&data, "/address"),
+                        &val(&data, "/name"),
+                        &val(&data, "/classifyAs"),
+                    )?;
+                    io.emit(&json!({"override":item}))
+                }
                 "connect" => {
                     config["folders"] = json!(g.folders()?);
                     io.emit(&json!({"account":config}))
@@ -227,6 +277,9 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     let folders = g.folders()?;
                     io.emit(&json!({"folders":folders}))?;
                     graph::sync(io, &g, &folders, &data["cursors"])?;
+                    if let Ok(overrides) = g.classification_overrides() {
+                        io.emit(&json!({"classificationOverrides":overrides}))?;
+                    }
                     if let Some(done) = data["backfill"].as_array() {
                         graph::backfill_conversations(io, &g, &folders, done)?;
                     }

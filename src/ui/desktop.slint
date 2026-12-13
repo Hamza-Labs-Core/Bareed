@@ -111,6 +111,13 @@ export component Desktop inherits Window {
     in property <int> thread-focus: -1; in property <bool> focus-open: true;
     callback thread-pick(int);
     in property <bool> conversations: true; callback show-conversations(bool);
+    in property <bool> is-inbox;
+    in property <bool> focused-enabled: true;
+    in property <string> inbox-tab: "focused";
+    in property <int> focused-unread: 0;
+    in property <int> other-unread: 0;
+    callback toggle-focused(bool);
+    callback select-inbox-tab(string);
     in property <string> status;
     // Event reminders, oldest first; each shown over everything until dismissed.
     in property <[string]> reminders;
@@ -252,15 +259,55 @@ export component Desktop inherits Window {
             if root.list-view: Rectangle { width:324px;background:Colors.list;border-color:Colors.edge;border-width:1px;border-radius:6px;
                 VerticalLayout {
                     Rectangle { height:42px;background:Colors.toolbar;
-                        HorizontalLayout {padding-left:12px;padding-right:6px;Label{text:root.heading;font-weight:700;font-size:15px;}
+                        HorizontalLayout {padding-left:10px;padding-right:6px;spacing:4px;
+                            Label{text:root.heading;font-weight:700;font-size:15px;horizontal-stretch:1;}
                             // View: Show as conversations, kept for next time.
-                            if root.mode=="Mail" && root.has-account: Action{text:root.conversations ? "Conversations" : "Messages";
+                            if root.mode=="Mail" && root.has-account: Action{text:root.conversations ? "Threads" : "List";
                                 hint:root.conversations ? "Showing conversations. Show individual messages" : "Showing individual messages. Show as conversations";
                                 trigger=>{root.show-conversations(!root.conversations);}}
                             if root.mode=="Mail" && root.has-account: Action{text:"Filter";selected:root.filters-open;
                                 hint:root.filters-open ? "Hide search filters" : "Show search filters";
                                 trigger=>{root.filters-open = !root.filters-open;}}
-                            Action{text:"↻";hint:"Refresh";trigger=>{root.cmd("Refresh");}} }
+                            if root.is-inbox && root.search == "": Action{text:root.focused-enabled ? "Focused" : "All mail";
+                                selected:root.focused-enabled;
+                                hint:root.focused-enabled ? "Focused Inbox is on. Turn off to show all mail together" : "Focused Inbox is off. Turn on Focused and Other tabs";
+                                trigger=>{root.toggle-focused(!root.focused-enabled);}}
+                            Action{text:"↻";width:30px;hint:"Refresh";trigger=>{root.cmd("Refresh");}} }
+                    }
+                    if root.is-inbox && root.focused-enabled && root.search == "": Rectangle { height:36px; background:Colors.toolbar;
+                        HorizontalLayout { padding-left:8px; padding-right:8px; spacing:4px;
+                            Rectangle { horizontal-stretch:1; height:36px;
+                                background: focused-hit.has-hover ? Colors.hover : transparent;
+                                accessible-role:button;
+                                accessible-label: root.focused-unread > 0 ? "Focused, " + root.focused-unread + " unread" : "Focused";
+                                accessible-action-default => { root.select-inbox-tab("focused"); }
+                                focused-hit := TouchArea { mouse-cursor:pointer; clicked => { root.select-inbox-tab("focused"); } }
+                                HorizontalLayout { alignment:center; spacing:6px;
+                                    Label { text:"Focused"; font-weight: root.inbox-tab == "focused" ? 700 : 500;
+                                        color: root.inbox-tab == "focused" ? Colors.ink : Colors.muted; }
+                                    if root.focused-unread > 0: Rectangle { y:9px; height:18px; width:fu.preferred-width + 10px; border-radius:9px; background:Colors.chip;
+                                        fu := Text { text:root.focused-unread; font-size:10px; font-weight:600; color:Colors.chip-ink; horizontal-alignment:center; vertical-alignment:center; }
+                                    }
+                                }
+                                if root.inbox-tab == "focused": Rectangle { y:parent.height - 2px; height:2px; background:Colors.accent; }
+                            }
+                            Rectangle { horizontal-stretch:1; height:36px;
+                                background: other-hit.has-hover ? Colors.hover : transparent;
+                                accessible-role:button;
+                                accessible-label: root.other-unread > 0 ? "Other, " + root.other-unread + " unread" : "Other";
+                                accessible-action-default => { root.select-inbox-tab("other"); }
+                                other-hit := TouchArea { mouse-cursor:pointer; clicked => { root.select-inbox-tab("other"); } }
+                                HorizontalLayout { alignment:center; spacing:6px;
+                                    Label { text:"Other"; font-weight: root.inbox-tab == "other" ? 700 : 500;
+                                        color: root.inbox-tab == "other" ? Colors.ink : Colors.muted; }
+                                    if root.other-unread > 0: Rectangle { y:9px; height:18px; width:ou.preferred-width + 10px; border-radius:9px; background:Colors.chip;
+                                        ou := Text { text:root.other-unread; font-size:10px; font-weight:600; color:Colors.chip-ink; horizontal-alignment:center; vertical-alignment:center; }
+                                    }
+                                }
+                                if root.inbox-tab == "other": Rectangle { y:parent.height - 2px; height:2px; background:Colors.accent; }
+                            }
+                        }
+                        Rectangle { y:parent.height - 1px; height:1px; background:Colors.edge; }
                     }
                     // Search filters like Outlook's; each builds the same query as typing it.
                     if root.mode=="Mail" && root.has-account && (root.filters-open || root.search != ""): VerticalLayout {
@@ -340,6 +387,7 @@ export component Desktop inherits Window {
                                 Action { text:"Today"; trigger=>{root.cmd("Today");} }
                                 Action { text:"‹"; hint:"Previous month"; trigger=>{root.cmd("Previous month");} }
                                 Action { text:"›"; hint:"Next month"; trigger=>{root.cmd("Next month");} }
+                                Action { text:"Print"; hint:"Print calendar (Ctrl+P)"; trigger=>{root.cmd("Print");} }
                                 Action { text:"New event"; primary:true; trigger=>{root.cmd("New event");} }
                             }
                         }

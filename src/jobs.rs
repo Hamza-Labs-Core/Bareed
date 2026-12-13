@@ -30,6 +30,11 @@ fn lifecycle(account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
         .or_default()
         .clone()
 }
+/// Returns the per-profile, per-account lifecycle RwLock shared with
+/// `remove-account` so background indexers cannot race account deletion.
+pub fn account_lock(root: &std::path::Path, account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
+    lifecycle(&format!("{}\0{account}", root.display()))
+}
 struct AccountSync(String);
 impl AccountSync {
     /// Claims are per profile: two stores in one process never block each other.
@@ -242,22 +247,150 @@ fn required(v: &Value, path: &str) -> Result<String> {
     }
     Ok(s)
 }
+fn is_throttle_error(error: &str) -> bool {
+    error.contains("HTTP 429") || error.contains("HTTP 503")
+}
+fn apply_batch_ack(
+    s: &Store,
+    account: &str,
+    group: Vec<(Vec<u8>, String, Value, Value)>,
+    ack: &Value,
+    failed: &mut HashSet<String>,
+    first_error: &mut Option<String>,
+    classify_throttled: &mut bool,
+) -> Result<()> {
+    if let Some(error) = ack["error"].as_str() {
+        if is_throttle_error(error) {
+            *classify_throttled = true;
+        }
+        for (_, gid, _, _) in group {
+            failed.insert(gid);
+        }
+        first_error.get_or_insert_with(|| error.to_owned());
+    } else if let Some(results) = ack["results"].as_array() {
+        for (idx, (k, gid, _, _)) in group.into_iter().enumerate() {
+            let Some(item) = results.get(idx) else {
+                failed.insert(gid);
+                first_error.get_or_insert_with(|| "Incomplete batch response from provider.".into());
+                continue;
+            };
+            if let Some(error) = item["error"].as_str() {
+                if is_throttle_error(error) {
+                    *classify_throttled = true;
+                }
+                failed.insert(gid);
+                first_error.get_or_insert_with(|| error.to_owned());
+            } else {
+                match required(item, "/remote") {
+                    Ok(remote) => s.ack(account, &gid, &k, &remote)?,
+                    Err(e) => {
+                        failed.insert(gid);
+                        first_error.get_or_insert_with(|| e.to_string());
+                    }
+                }
+            }
+        }
+    } else {
+        for (_, gid, _, _) in group {
+            failed.insert(gid);
+        }
+        first_error.get_or_insert_with(|| "Incomplete batch response from provider.".into());
+    }
+    Ok(())
+}
 fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
     let mut after: Option<Vec<u8>> = None;
     let mut failed = HashSet::new();
     let mut first_error = None;
     let mut transport = None;
+    let is_outlook = config["provider"] == "outlook";
+    let mut classify_throttled = false;
     loop {
         let batch = s.pending_after(account, after.as_deref())?;
         if batch.is_empty() {
             break;
         }
-        for (key, mut job) in batch {
-            let id = required(&job, "/message")?;
+        let mut i = 0;
+        while i < batch.len() {
+            let (ref key, ref job) = batch[i];
+            let id = required(job, "/message")?;
             after = Some(key.clone());
             if failed.contains(&id) {
+                i += 1;
                 continue;
             }
+            // Group consecutive Outlook `classify` actions (distinct messages,
+            // up to Graph's 20-item `$batch` limit) so bulk reclassifications
+            // travel in batched calls instead of thousands of single PATCHes.
+            if is_outlook && val(job, "/action/type") == "classify" {
+                if classify_throttled {
+                    failed.insert(id);
+                    i += 1;
+                    continue;
+                }
+                let mut group: Vec<(Vec<u8>, String, Value, Value)> = vec![];
+                let mut seen_ids = HashSet::new();
+                let mut j = i;
+                while j < batch.len() && group.len() < crate::provider::graph::BATCH_LIMIT {
+                    let (ref gk, ref gjob) = batch[j];
+                    let gid = required(gjob, "/message")?;
+                    if failed.contains(&gid) {
+                        after = Some(gk.clone());
+                        j += 1;
+                        continue;
+                    }
+                    if val(gjob, "/action/type") != "classify" || !seen_ids.insert(gid.clone()) {
+                        break;
+                    }
+                    let m = s.record(account, "Mail", &gid)?;
+                    group.push((gk.clone(), gid, gjob["action"].clone(), m));
+                    after = Some(gk.clone());
+                    j += 1;
+                }
+                i = j;
+                if group.is_empty() {
+                    continue;
+                }
+                if transport.is_none() {
+                    let mut t = Transport::open(s, config, json!({"op":"queue"}))?;
+                    checked(t.read()?)?;
+                    transport = Some(t);
+                }
+                let t = transport.as_mut().unwrap();
+                if group.len() == 1 {
+                    let (k, gid, action, m) = group.into_iter().next().unwrap();
+                    t.write(&json!({"remote":m["remote"],"action":action,"message":m}))?;
+                    let ack = t.read()?;
+                    if let Some(error) = ack["error"].as_str() {
+                        if is_throttle_error(error) {
+                            classify_throttled = true;
+                        }
+                        failed.insert(gid);
+                        first_error.get_or_insert_with(|| error.to_owned());
+                    } else {
+                        s.ack(account, &gid, &k, &required(&ack, "/remote")?)?;
+                    }
+                } else {
+                    let payload: Vec<Value> = group
+                        .iter()
+                        .map(|(_, _, action, m)| json!({"remote": m["remote"], "action": action}))
+                        .collect();
+                    t.write(&json!({"batch": payload}))?;
+                    let ack = t.read()?;
+                    apply_batch_ack(
+                        s,
+                        account,
+                        group,
+                        &ack,
+                        &mut failed,
+                        &mut first_error,
+                        &mut classify_throttled,
+                    )?;
+                }
+                continue;
+            }
+            i += 1;
+            let mut job = job.clone();
             let resolve = || -> Result<String> {
                 if let Some(folder) = crate::timed::folder(&s.config(account)?, "name", "Snoozed") {
                     return Ok(folder);
@@ -296,13 +429,13 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
             t.write(&json!({"remote":m["remote"],"action":job["action"],"message":m}))?;
             let ack = t.read()?;
             if ack["gone"] == true {
-                s.source_gone(account, &id, &key, &ack)?;
+                s.source_gone(account, &id, key, &ack)?;
                 failed.insert(id);
             } else if let Some(error) = ack["error"].as_str() {
                 failed.insert(id);
                 first_error.get_or_insert_with(|| error.to_owned());
             } else {
-                s.ack(account, &id, &key, &required(&ack, "/remote")?)?;
+                s.ack(account, &id, key, &required(&ack, "/remote")?)?;
             }
         }
     }
@@ -371,6 +504,7 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
         return Ok(json!({}));
     }
     let queue_result = drain(s, account, &config);
+    let overrides_version = s.override_version(account);
     if queue_result.is_ok() {
         s.mail_retries.reset(account, "");
     }
@@ -460,6 +594,8 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
             s.backfilled_folder(account, fid)?;
         } else if event["backfillFinished"] == true {
             s.backfill_finished(account)?;
+        } else if let Some(overrides) = event["classificationOverrides"].as_array() {
+            s.sync_sender_overrides(account, overrides, Some(overrides_version))?;
         }
     }
     queue_result?;
@@ -1069,6 +1205,104 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             return run_at(s, account, json!({"op":"send","body":draft,"replacement":true}), now);
         }
         "mail" => s.mail_action(account, &id, b.clone())?,
+        "classification-override" => {
+            let address = required(b, "/address")?;
+            let name = val(b, "/name");
+            let tab = crate::focused::normalize(&val(b, "/classifyAs"))
+                .ok_or("Unknown inbox tab.")?;
+            let config = s.config(account)?;
+            let is_outlook = config["provider"] == "outlook";
+            s.begin_override_change(account);
+            let mut remote_id = String::new();
+            if is_outlook {
+                let ans = call(
+                    s,
+                    &config,
+                    json!({"op":"classification-override","address":address,"name":name,"classifyAs":tab}),
+                )?;
+                remote_id = val(&ans, "/override/id");
+            }
+            s.set_sender_override(
+                account,
+                &address,
+                &name,
+                tab,
+                (!remote_id.is_empty()).then_some(remote_id.as_str()),
+            )?;
+            let inbox = {
+                let explicit = val(b, "/folder");
+                if !explicit.is_empty() {
+                    explicit
+                } else {
+                    config["folders"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|f| val(f, "/role") == "inbox")
+                        .map(|f| val(f, "/id"))
+                        .unwrap_or_else(|| "Inbox".into())
+                }
+            };
+            let moved = s.reclassify_sender_in_inbox(account, &inbox, &address, tab, is_outlook)?;
+            return Ok(json!({"ok":true,"address":address,"classifyAs":tab,"moved":moved}));
+        }
+        "print-message" => {
+            if !matches!(kind.as_str(), "Mail" | "drafts") {
+                return Err("Only messages can be printed here.".into());
+            }
+            let record = s.record(account, &kind, &id)?;
+            let html = crate::print::render_message(&record, kind == "drafts");
+            let path = crate::print::write_document(&s.root, &html)?;
+            let note = crate::print::launch(&path)?;
+            return Ok(json!({"message":note,"path":path.to_string_lossy()}));
+        }
+        "print-conversation" => {
+            let ids = req["messages"].as_array()
+                .or_else(|| b["messages"].as_array())
+                .ok_or("Missing the conversation's messages.")?;
+            if ids.len() > crate::print::MAX_CONVERSATION_MESSAGES {
+                return Err("Conversation too large to print. Select at most 500 messages.".into());
+            }
+            let mut seen = HashSet::new();
+            let mut members = Vec::new();
+            for item in ids {
+                let mid = item.as_str().ok_or("Invalid conversation message ID.")?;
+                if seen.insert(mid) {
+                    members.push(mid);
+                }
+            }
+            let count = members.len();
+            let html = crate::print::render_conversation_in(
+                &chrono::Local,
+                members.into_iter().map(|mid| s.record(account, "Mail", mid)),
+                crate::print::MAX_CONVERSATION_BYTES,
+            )?;
+            let path = crate::print::write_document(&s.root, &html)?;
+            let note = crate::print::launch(&path)?;
+            return Ok(json!({"message":note,"path":path.to_string_lossy(),"count":count}));
+        }
+        "print-calendar" => {
+            let day = NaiveDate::parse_from_str(&required(b, "/day")?, "%Y-%m-%d")?;
+            let week = b["week"] == true;
+            let hidden = s.hidden_calendars(account)?;
+            let events: Vec<crate::calendar::Event> = s
+                .events(account)?
+                .into_iter()
+                .filter(|v| !hidden.contains(&val(v, "/calendarId")))
+                .filter_map(|v| crate::calendar::event_in(&chrono::Local, v))
+                .collect();
+            let label = if account == crate::calendar::LOCAL {
+                "On this computer".to_owned()
+            } else {
+                s.config(account)
+                    .map(|c| val(&c, "/email"))
+                    .unwrap_or_default()
+            };
+            let html = crate::print::render_calendar(day, week, &label, &events);
+            let path = crate::print::write_document(&s.root, &html)?;
+            let note = crate::print::launch(&path)?;
+            return Ok(json!({"ok":true,"status":note,"path":path.to_string_lossy()}));
+        }
         // One change to the messages of a conversation the user saw in one folder.
         "conversation" => {
             let ids: Vec<String> = b["messages"]
@@ -1469,6 +1703,15 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 json!({"now":now.timestamp(),"error":result["error"]})
             };
             s.finish_send(account, &id, status, settlement)?;
+            if status == "ok" {
+                let mut sent_to = vec![];
+                for field in ["to", "cc", "bcc"] {
+                    if let Ok(list) = crate::provider::mime::recipients(&val(&draft, &format!("/{field}"))) {
+                        sent_to.extend(list.into_iter().map(|(_, addr)| addr));
+                    }
+                }
+                let _ = s.note_correspondents(account, &sent_to);
+            }
             if status != "ok" {
                 return Ok(json!({"error":result["error"],"draftId":id,"revision":revision,"retry":status=="retry","permanent":status=="permanent","uncertain":status=="uncertain"}));
             }
@@ -1494,6 +1737,59 @@ mod notify_tests {
         assert!(!worth_notifying(&mail("archive", false, "2026-12-12T11:30:00Z"), &synced, now), "a rule moved it");
         assert!(!worth_notifying(&mail("inbox", false, "2026-12-12T09:00:00Z"), &synced, now), "old mail from a first sync");
         assert!(!worth_notifying(&mail("inbox", false, "not a date"), &synced, now));
+    }
+
+    #[test]
+    fn short_batch_ack_marks_missing_items_failed_and_sets_first_error_and_trips_503_throttle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::store::Store::open(tmp.path()).unwrap();
+        let acct = s
+            .connect_account(json!({"provider":"outlook","homeId":"h-short","email":"o@x.test","folders":[]}))
+            .unwrap();
+        let mut group = vec![];
+        for i in 0..3u32 {
+            let id = format!("m{i}");
+            let remote = format!("rem-{i}");
+            s.merge_remote(
+                &acct,
+                &remote,
+                &json!({
+                    "folder": "Inbox",
+                    "subject": format!("S{i}"),
+                    "isRead": false,
+                    "inferenceClassification": "focused",
+                    "from": {"emailAddress": {"address": "a@x.test"}},
+                    "body": {"content": "Hi"},
+                    "receivedDateTime": "2026-12-10T10:00:00Z"
+                }),
+                &[],
+            )
+            .unwrap();
+            let mid = s.remote_id(&acct, &remote).unwrap().unwrap();
+            s.mail_action(&acct, &mid, json!({"type":"classify","value":"other"})).unwrap();
+            let pending = s.pending(&acct).unwrap();
+            let (k, job) = pending.into_iter().find(|(_, j)| j["message"] == mid).unwrap();
+            let m = s.record(&acct, "Mail", &mid).unwrap();
+            group.push((k, mid, job["action"].clone(), m));
+            let _ = id;
+        }
+        let ids: Vec<String> = group.iter().map(|(_, gid, _, _)| gid.clone()).collect();
+        let mut failed = std::collections::HashSet::new();
+        let mut first_error = None;
+        let mut throttled = false;
+        // Short results array: only 1 of 3 items returned (item 0 succeeds, items 1 & 2 missing).
+        let ack = json!({"results": [{"remote": "rem-0"}]});
+        super::apply_batch_ack(&s, &acct, group, &ack, &mut failed, &mut first_error, &mut throttled).unwrap();
+        assert!(!failed.contains(&ids[0]), "item 0 succeeded and was acked");
+        assert!(failed.contains(&ids[1]), "missing item 1 must be marked failed");
+        assert!(failed.contains(&ids[2]), "missing item 2 must be marked failed");
+        assert_eq!(first_error.as_deref(), Some("Incomplete batch response from provider."));
+        assert_eq!(s.pending(&acct).unwrap().len(), 2, "only item 0 was acked");
+
+        // HTTP 503 trips classify_throttled just like HTTP 429.
+        assert!(super::is_throttle_error("Microsoft Graph returned HTTP 429. TooManyRequests"));
+        assert!(super::is_throttle_error("Microsoft Graph returned HTTP 503. ServiceUnavailable"));
+        assert!(!super::is_throttle_error("Microsoft Graph returned HTTP 400. BadRequest"));
     }
 }
 

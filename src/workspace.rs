@@ -184,6 +184,10 @@ pub struct Workspace {
     pub invitation_checks: std::collections::HashSet<String>,
     /// Show as conversations: mail folders list one row per conversation.
     pub conversations: bool,
+    /// Focused Inbox: split Inbox into Focused and Other tabs.
+    pub focused_enabled: bool,
+    /// Active Inbox tab when Focused Inbox is on ("focused" or "other").
+    pub inbox_tab: String,
     /// The conversation whose messages the list shows under it.
     expanded: String,
     /// The list row picked: its message id and whether it is a message
@@ -282,6 +286,8 @@ impl Workspace {
             written_drafts: Default::default(),
             invitation_checks: Default::default(),
             conversations: true,
+            focused_enabled: true,
+            inbox_tab: crate::focused::FOCUSED.into(),
             expanded: String::new(),
             row_id: String::new(),
             row_child: false,
@@ -327,6 +333,70 @@ impl Workspace {
             s => s,
         }
     }
+    fn in_inbox(&self) -> bool {
+        self.section == "Mail"
+            && self.connected()
+            && self.role("inbox").as_deref() == Some(self.folder.as_str())
+    }
+    fn active_tab(&self) -> Option<String> {
+        (self.in_inbox() && self.focused_enabled).then(|| self.inbox_tab.clone())
+    }
+    /// Clears list rows, selection, reading pane, thread cards, and toolbar so
+    /// switching tabs, views, or sections never leaves stale rows or actions on
+    /// screen while the fresh `List` read is in flight.
+    fn clear_list_view(&mut self, ui: &Desktop) {
+        self.page = 0;
+        self.cursors.clear();
+        self.loading.detail_settled();
+        self.loading.shown.clear();
+        self.entries.clear();
+        self.selected = Value::Null;
+        self.selected_id.clear();
+        self.expanded.clear();
+        self.row_id.clear();
+        self.row_child = false;
+        self.clear_thread(ui);
+        ui.set_rows(model(vec![]));
+        ui.set_picked(-1);
+        ui.set_body("".into());
+        ui.set_rich(false);
+        ui.set_body_blocks(model(vec![]));
+        ui.set_blocked_pictures(false);
+        ui.set_trusted_pictures(false);
+        ui.set_known_sender(false);
+        ui.set_subject("".into());
+        ui.set_sender("".into());
+        ui.set_info("".into());
+        ui.set_attachments(model(vec![]));
+        ui.set_attachment_note("".into());
+        ui.set_attachment_download(false);
+        ui.set_text_previous(false);
+        ui.set_text_next(false);
+        ui.set_tools(strings(&[]));
+    }
+    /// View: Focused Inbox on or off.
+    pub fn toggle_focused(&mut self, on: bool, ui: &Desktop) -> Result<()> {
+        self.focused_enabled = on;
+        ui.set_focused_enabled(on);
+        if self.section == "Mail" {
+            self.clear_list_view(ui);
+            self.refresh(ui)?;
+        }
+        Ok(())
+    }
+    /// Switches between Focused and Other tabs on the Inbox.
+    pub fn select_inbox_tab(&mut self, tab: &str, ui: &Desktop) -> Result<()> {
+        let Some(tab) = crate::focused::normalize(tab) else {
+            return Ok(());
+        };
+        if self.inbox_tab == tab {
+            return Ok(());
+        }
+        self.inbox_tab = tab.to_owned();
+        ui.set_inbox_tab(tab.into());
+        self.clear_list_view(ui);
+        self.refresh(ui)
+    }
     pub fn switch_account(&mut self, i: usize, ui: &Desktop) -> Result<()> {
         if i >= self.accounts.len() {
             return Ok(());
@@ -338,28 +408,7 @@ impl Workspace {
     pub fn navigate(&mut self, section: &str, ui: &Desktop) -> Result<()> {
         self.view_version += 1;
         self.section = section.into();
-        self.page = 0;
-        self.cursors.clear();
-        // A detail asked for in the view left behind never arrives.
-        self.loading.detail_settled();
-        self.entries.clear();
-        self.selected = Value::Null;
-        self.selected_id.clear();
-        self.expanded.clear();
-        self.row_id.clear();
-        self.row_child = false;
-        self.clear_thread(ui);
-        ui.set_rows(model(vec![]));
-        ui.set_body("".into());
-        ui.set_rich(false);
-        ui.set_body_blocks(model(vec![]));
-        ui.set_blocked_pictures(false);
-        ui.set_trusted_pictures(false);
-        ui.set_known_sender(false);
-        ui.set_subject("".into());
-        ui.set_sender("".into());
-        ui.set_info("".into());
-        ui.set_tools(strings(&[]));
+        self.clear_list_view(ui);
         ui.set_search("".into());
         ui.set_status("".into());
         self.clear_calendar(ui);
@@ -452,6 +501,14 @@ impl Workspace {
         self.show_auto_replies(ui);
         let mail = self.section == "Mail";
         let folder = folders.iter().find(|f| f.0 == self.folder);
+        let in_inbox = self.in_inbox();
+        ui.set_is_inbox(in_inbox);
+        ui.set_focused_enabled(self.focused_enabled);
+        ui.set_inbox_tab(self.inbox_tab.clone().into());
+        if !in_inbox || !self.focused_enabled {
+            ui.set_focused_unread(0);
+            ui.set_other_unread(0);
+        }
         ui.set_heading(
             if mail || self.folder == "@scheduled" && self.section == "Drafts" {
                 folder.map(|f| f.1.as_str()).unwrap_or("Inbox")
@@ -490,8 +547,10 @@ impl Workspace {
         // What the rows list: actions on rows wait while a list of anything
         // else is on its way (a new query, scope, folder, page or expanded
         // conversation).
+        // Search spans both Inbox tabs. Clearing it restores the selected tab.
+        let tab = if query.trim().is_empty() { self.active_tab() } else { None };
         let base = format!(
-            "{}\u{1}{}\u{1}{}\u{1}{query}\u{1}{all_folders}\u{1}{}\u{1}{disconnected}",
+            "{}\u{1}{}\u{1}{}\u{1}{query}\u{1}{all_folders}\u{1}{}\u{1}{disconnected}\u{1}{tab:?}",
             self.section, acc.id, self.folder, self.conversations
         );
         let account = acc.id.clone();
@@ -516,6 +575,8 @@ impl Workspace {
             label,
             conversations: self.conversations && mail,
             expanded: self.expanded.clone(),
+            tab,
+            inbox_folder: (in_inbox && self.focused_enabled).then(|| self.folder.clone()),
             all_folders,
             after: if self.page > 0 { self.cursors.get(self.page).cloned().flatten() } else { None },
         };
@@ -715,11 +776,14 @@ impl Workspace {
         &mut self,
         mut entries: Vec<Entry>,
         accounts: Vec<Account>,
+        unread_counts: (u64, u64),
         ui: &Desktop,
     ) -> Result<()> {
         if self.set_accounts(accounts, ui) {
             return self.navigate(&self.section.clone(), ui);
         }
+        ui.set_focused_unread(unread_counts.0.min(i32::MAX as u64) as i32);
+        ui.set_other_unread(unread_counts.1.min(i32::MAX as u64) as i32);
         // A page holds PAGE rows, not counting messages listed under their
         // conversation; one more tells there is a next page.
         let mut tops = 0;
@@ -850,10 +914,12 @@ impl Workspace {
         self.show_detail(i, Value::Null, ui)
     }
     /// A list read answered: shows it if it is the one the view waits on.
-    pub fn present_list(&mut self, token: u64, entries: Vec<Entry>, accounts: Vec<Account>, ui: &Desktop) -> Result<()> {
-        self.loading.list_done(token);
+    pub fn present_list(&mut self, token: u64, entries: Vec<Entry>, accounts: Vec<Account>, unread: (u64, u64), ui: &Desktop) -> Result<()> {
+        if !self.loading.list_done(token) {
+            return Ok(());
+        }
         ui.set_search_error("".into());
-        self.present(entries, accounts, ui)
+        self.present(entries, accounts, unread, ui)
     }
     /// The calendar's month arrived (`present_month` drew it).
     pub fn list_arrived(&mut self, token: u64, ui: &Desktop) {
@@ -1271,11 +1337,82 @@ impl Workspace {
             "Edit" | "Delete" | "Complete" | "Toggle" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
             | "More" | "Download attachments" | "Accept" | "Tentative" | "Decline" | "Edit time" | "Send now"
             | "Cancel send" | "Cancel & edit"
+            | "Move to Focused" | "Move to Other" | "Always move to Focused" | "Always move to Other"
                 // Actions on the list row need only the row picked, not its
                 // detail, which may still be on its way.
                 if id.is_empty() && !(ROW_ACTIONS.contains(&action) && self.picked_row().is_some()) =>
             {
                 return Err("Select an item first.".into());
+            }
+            "Print" => {
+                if self.section == "Calendar" {
+                    let monday = crate::print::week_start(self.day);
+                    let sunday = monday + chrono::Duration::days(6);
+                    self.dialog(
+                        ui,
+                        "Print calendar",
+                        vec![choose("Range", &["Selected week", "Selected day"])],
+                        None,
+                        &["Cancel", "Print"],
+                    );
+                    ui.set_status(
+                        format!(
+                            "Day: {} · Week: {} – {}",
+                            self.day.format("%b %-d, %Y"),
+                            monday.format("%b %-d"),
+                            sunday.format("%b %-d, %Y")
+                        )
+                        .into(),
+                    );
+                    return Ok(None);
+                }
+                if matches!(self.section.as_str(), "Mail" | "Drafts") {
+                    return Ok(Some(print_request(
+                        &self.section,
+                        self.kind(),
+                        &self.entries,
+                        &self.row_id,
+                        self.row_child,
+                        &self.focus,
+                        &id,
+                    )?));
+                }
+                return Err("Print is available for messages and the calendar.".into());
+            }
+            "Move to Focused" | "Move to Other" => {
+                if !inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected) {
+                    return Err("Focused Inbox actions apply only to Inbox messages.".into());
+                }
+                let target = self.list_target().ok_or("Select an item first.")?;
+                let tab = if action == "Move to Focused" {
+                    crate::focused::FOCUSED
+                } else {
+                    crate::focused::OTHER
+                };
+                return Ok(Some(target.job(&self.folder, json!({"type":"classify","value":tab}))));
+            }
+            "Always move to Focused" | "Always move to Other" => {
+                if !inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected) {
+                    return Err("Focused Inbox actions apply only to Inbox messages.".into());
+                }
+                let (address, name) = inbox_row_sender(
+                    &self.entries,
+                    &self.row_id,
+                    self.row_child,
+                    &self.folder,
+                    &self.selected_id,
+                    &self.selected,
+                )
+                .ok_or("This message has no sender address.")?;
+                let tab = if action == "Always move to Focused" {
+                    crate::focused::FOCUSED
+                } else {
+                    crate::focused::OTHER
+                };
+                return Ok(Some(json!({
+                    "op": "classification-override",
+                    "body": {"address": address, "name": name, "classifyAs": tab, "folder": self.folder}
+                })));
             }
             "New event" => return self.command("New", ui),
             "Download attachments" => {
@@ -1383,7 +1520,18 @@ impl Workspace {
                 {
                     actions.push("Unsnooze");
                 }
-                actions.extend(["Move", "New folder", "Run on folder"]);
+                actions.push("Move");
+                if inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected) {
+                    let row = self.picked_row().and_then(|i| self.entries.get(i));
+                    if inbox_move_direction(self.focused_enabled && ui.get_search().trim().is_empty(), &self.inbox_tab, row) == crate::focused::OTHER {
+                        actions.push("Move to Focused");
+                        actions.push("Always move to Focused");
+                    } else {
+                        actions.push("Move to Other");
+                        actions.push("Always move to Other");
+                    }
+                }
+                actions.extend(["Print", "New folder", "Run on folder"]);
                 self.dialog(
                     ui,
                     "Message actions",
@@ -1731,6 +1879,13 @@ impl Workspace {
                 let action = f(0);
                 self.close_form(ui);
                 return self.command(&action, ui);
+            }
+            "Print calendar" => {
+                let week = f(0) != "Selected day";
+                return Ok(Some(json!({
+                    "op": "print-calendar",
+                    "body": {"day": self.day.format("%Y-%m-%d").to_string(), "week": week}
+                })));
             }
             "Move" | "Run on folder" => {
                 let target = self
@@ -2850,6 +3005,88 @@ fn list_target(section: &str, entries: &[Entry], row_id: &str, child: bool, show
         flagged: if current { shown_flag } else { row.flagged },
     })
 }
+/// Builds the print job for the current Mail or Drafts selection:
+/// printing a conversation row (without an individual reading-pane card
+/// focused) prints every member message of the conversation; printing a child
+/// row, an individual reading-pane card, a single-message row, or a draft
+/// prints that single message.
+fn print_request(
+    section: &str,
+    kind: &str,
+    entries: &[Entry],
+    row_id: &str,
+    row_child: bool,
+    focus: &str,
+    selected_id: &str,
+) -> Result<Value> {
+    if selected_id.is_empty() {
+        return Err("Select a message to print first.".into());
+    }
+    if section == "Mail" && focus.is_empty() {
+        if let Some(row) = entries.iter().find(|e| e.id == row_id && e.child == row_child) {
+            if !row.child && row.count > 1 && !row.members.is_empty() {
+                return Ok(json!({
+                    "op": "print-conversation",
+                    "conversation": row.conversation,
+                    "messages": row.members,
+                }));
+            }
+        }
+    }
+    Ok(json!({"op": "print-message", "kind": kind, "id": selected_id}))
+}
+/// Focused Inbox actions are allowed only while viewing the Inbox and when the
+/// reading-pane card is not from another folder (e.g. a Sent reply picked via `thread_pick`).
+fn inbox_card_allowed(in_inbox: bool, inbox_folder: &str, selected: &Value) -> bool {
+    if !in_inbox {
+        return false;
+    }
+    if selected.is_object() {
+        let card_folder = val(selected, "/folder");
+        if !card_folder.is_empty() && card_folder != inbox_folder {
+            return false;
+        }
+    }
+    true
+}
+/// The effective tab of the current Inbox row for offering "Move to Other" vs
+/// "Move to Focused": uses the active Inbox tab when Focused Inbox tabs are on,
+/// or the picked Inbox row's own tab when tabs are off (never a reading-pane
+/// card from another tab or folder).
+fn inbox_move_direction(focused_enabled: bool, inbox_tab: &str, row: Option<&Entry>) -> &'static str {
+    if focused_enabled {
+        crate::focused::normalize(inbox_tab).unwrap_or(crate::focused::FOCUSED)
+    } else {
+        row.and_then(|r| crate::focused::normalize(&r.tab))
+            .unwrap_or(crate::focused::FOCUSED)
+    }
+}
+/// The sender `(address, display_name)` of the picked Inbox list row for
+/// "Always move to Focused/Other": reads from the picked row so clicking a Sent
+/// reply or other-tab card in the reading pane can never override the wrong sender.
+fn inbox_row_sender(
+    entries: &[Entry],
+    row_id: &str,
+    row_child: bool,
+    inbox_folder: &str,
+    selected_id: &str,
+    selected: &Value,
+) -> Option<(String, String)> {
+    let row = entries.iter().find(|e| e.id == row_id && e.child == row_child)?;
+    if !row.address.trim().is_empty() {
+        return Some((row.address.clone(), row.sender_name.clone()));
+    }
+    if selected.is_object()
+        && selected_id == row.id
+        && val(selected, "/folder") == inbox_folder
+    {
+        let address = val(selected, "/from/emailAddress/address");
+        if !address.trim().is_empty() {
+            return Some((address, val(selected, "/from/emailAddress/name")));
+        }
+    }
+    None
+}
 /// The item a Delete acts on: the list row picked, whose detail may still
 /// be on its way, or with no row picked (the calendar), the item shown.
 fn delete_target(entries: &[Entry], row_id: &str, child: bool, shown_id: &str) -> String {
@@ -2869,6 +3106,8 @@ const DETAIL_ACTIONS: &[&str] = &[
     "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
     "Download attachments", "Download pictures", "Always allow pictures", "Block pictures", "Edit time", "Send now",
     "Cancel send", "Cancel & edit",
+    "Print",
+    "Move to Focused", "Move to Other", "Always move to Focused", "Always move to Other",
 ];
 /// The reads the view waits on. Reads finish on the reader's threads and
 /// arrive on the UI thread, which never waits for them: until they do, the
@@ -3093,6 +3332,203 @@ mod list_target_tests {
         assert!(asked.contains("6") && !asked.contains("5"));
         assert_eq!(invitation_check(&mut asked, "6"), None, "asked once");
         assert_eq!(invitation_check(&mut asked, ""), None);
+    }
+
+    #[test]
+    fn inbox_focused_actions_follow_picked_inbox_row_and_disallow_non_inbox_cards() {
+        let entries = [
+            Entry {
+                id: "m1".into(),
+                conversation: "c1".into(),
+                count: 2,
+                child: false,
+                unread: true,
+                members: vec!["m1".into(), "m0".into()],
+                address: "alice@example.test".into(),
+                sender_name: "Alice".into(),
+                tab: "focused".into(),
+                ..Default::default()
+            },
+            Entry {
+                id: "m2".into(),
+                conversation: "c2".into(),
+                count: 1,
+                child: false,
+                unread: false,
+                members: vec!["m2".into()],
+                address: "deals@shop.test".into(),
+                sender_name: "Deals".into(),
+                tab: "other".into(),
+                ..Default::default()
+            },
+        ];
+        // After thread_pick of a Sent reply in the same conversation, Focused Inbox
+        // actions are disallowed so the user's own address can never be overridden.
+        let sent_card = json!({
+            "id": "sent-reply",
+            "folder": "Sent",
+            "inferenceClassification": "other",
+            "from": {"emailAddress": {"name": "Me", "address": "me@example.test"}}
+        });
+        assert!(!inbox_card_allowed(true, "Inbox", &sent_card));
+        assert!(!inbox_card_allowed(false, "Sent", &Value::Null));
+
+        // After thread_pick of an other-tab Inbox card in the same conversation:
+        // allowed because it is an Inbox card, direction follows the active Inbox tab
+        // ("focused"), and "Always move" uses the picked Inbox row's sender (Alice),
+        // NOT the other-tab card's sender (bot@example.test).
+        let other_tab_inbox_card = json!({
+            "id": "m-other",
+            "folder": "Inbox",
+            "inferenceClassification": "other",
+            "from": {"emailAddress": {"name": "Bot", "address": "bot@example.test"}}
+        });
+        assert!(inbox_card_allowed(true, "Inbox", &other_tab_inbox_card));
+        assert_eq!(
+            inbox_move_direction(true, "focused", entries.first()),
+            "focused",
+            "direction follows the active Inbox tab, not the other-tab reading-pane card"
+        );
+        assert_eq!(
+            inbox_move_direction(false, "focused", entries.get(1)),
+            "other",
+            "when Focused tabs are off, direction follows the picked Inbox row's tab"
+        );
+        assert_eq!(
+            inbox_row_sender(&entries, "m1", false, "Inbox", "m-other", &other_tab_inbox_card),
+            Some(("alice@example.test".into(), "Alice".into())),
+            "Always move must use the picked Inbox row's sender, not the reading-pane card's"
+        );
+        assert_eq!(
+            inbox_row_sender(&entries, "m1", false, "Inbox", "sent-reply", &sent_card),
+            Some(("alice@example.test".into(), "Alice".into()))
+        );
+    }
+
+    #[test]
+    fn print_request_prints_collapsed_conversation_and_keeps_single_card_printing() {
+        let entries = [
+            row("m3", 3, false, &["m3", "m2", "m1"]),
+            row("m3", 1, true, &[]),
+            row("m2", 1, true, &[]),
+            row("m1", 1, true, &[]),
+            Entry {
+                id: "m9".into(),
+                conversation: "solo".into(),
+                count: 1,
+                members: vec!["m9".into()],
+                ..Default::default()
+            },
+        ];
+        // Collapsed (or parent) conversation row with no individual reading-pane card focused.
+        assert_eq!(
+            print_request("Mail", "Mail", &entries, "m3", false, "", "m3").unwrap(),
+            json!({"op":"print-conversation","conversation":"trip","messages":["m3","m2","m1"]})
+        );
+        // Individual child row under an expanded conversation: single message only.
+        assert_eq!(
+            print_request("Mail", "Mail", &entries, "m2", true, "", "m2").unwrap(),
+            json!({"op":"print-message","kind":"Mail","id":"m2"})
+        );
+        // Individual card clicked in the reading pane (`focus` set): single message only.
+        assert_eq!(
+            print_request("Mail", "Mail", &entries, "m3", false, "m1", "m1").unwrap(),
+            json!({"op":"print-message","kind":"Mail","id":"m1"})
+        );
+        // Single-message row: single message print.
+        assert_eq!(
+            print_request("Mail", "Mail", &entries, "m9", false, "", "m9").unwrap(),
+            json!({"op":"print-message","kind":"Mail","id":"m9"})
+        );
+        // Drafts always use single-message print.
+        assert_eq!(
+            print_request("Drafts", "drafts", &entries, "d1", false, "", "d1").unwrap(),
+            json!({"op":"print-message","kind":"drafts","id":"d1"})
+        );
+        // Nothing selected fails cleanly.
+        assert!(print_request("Mail", "Mail", &entries, "", false, "", "").is_err());
+    }
+
+    #[test]
+    fn select_inbox_tab_and_toggle_focused_clear_stale_rows_picked_and_tools_before_refresh() {
+        use slint::{ComponentHandle, Model};
+        use std::sync::Once;
+        struct HeadlessPlatform;
+        impl slint::platform::Platform for HeadlessPlatform {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                    slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
+                ))
+            }
+        }
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(crate::store::Store::open(tmp.path()).unwrap());
+        let ui = Desktop::new().unwrap();
+        let reader = crate::reader::Reader::new(store, ui.as_weak());
+        let account = Account {
+            id: "a1".into(),
+            email: "me@example.test".into(),
+            provider: "imap".into(),
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into())],
+            ..Default::default()
+        };
+        let mut w = Workspace::new(reader, vec![account]).unwrap();
+
+        let seed_stale = |w: &mut Workspace, ui: &Desktop| {
+            w.entries = vec![Entry {
+                id: "focused-1".into(),
+                title: "Focused mail".into(),
+                subtitle: "Alice".into(),
+                tab: "focused".into(),
+                ..Default::default()
+            }];
+            w.row_id = "focused-1".into();
+            w.selected_id = "focused-1".into();
+            w.selected = json!({"id":"focused-1","folder":"INBOX","subject":"Focused mail"});
+            ui.set_rows(model(vec![Row {
+                title: "Focused mail".into(),
+                subtitle: "Alice".into(),
+                meta: "2026-12-10".into(),
+                unread: true,
+                preview: "Hi".into(),
+                count: 1,
+                child: false,
+                expanded: false,
+            }]));
+            ui.set_picked(0);
+            ui.set_subject("Focused mail".into());
+            ui.set_body("Body".into());
+            ui.set_tools(strings(&["Reply", "Archive", "Trash", "More"]));
+        };
+
+        // Switching to Other tab must immediately clear stale Focused rows, entries, picked, and tools.
+        seed_stale(&mut w, &ui);
+        w.select_inbox_tab("other", &ui).unwrap();
+        assert_eq!(ui.get_inbox_tab().as_str(), "other");
+        assert!(w.entries.is_empty(), "entries cleared on tab switch");
+        assert_eq!(ui.get_rows().row_count(), 0, "UI rows cleared on tab switch");
+        assert_eq!(ui.get_picked(), -1, "picked reset on tab switch");
+        assert_eq!(ui.get_tools().row_count(), 0, "tools cleared on tab switch");
+        assert!(w.selected_id.is_empty(), "selected_id cleared on tab switch");
+        assert!(ui.get_subject().is_empty(), "reading pane subject cleared on tab switch");
+
+        // Toggling Focused Inbox off while in Mail must also clear stale rows, entries, picked, and tools.
+        seed_stale(&mut w, &ui);
+        w.toggle_focused(false, &ui).unwrap();
+        assert!(!ui.get_focused_enabled());
+        assert!(w.entries.is_empty(), "entries cleared on toggle_focused");
+        assert_eq!(ui.get_rows().row_count(), 0, "UI rows cleared on toggle_focused");
+        assert_eq!(ui.get_picked(), -1, "picked reset on toggle_focused");
+        assert_eq!(ui.get_tools().row_count(), 0, "tools cleared on toggle_focused");
+        assert!(w.selected_id.is_empty(), "selected_id cleared on toggle_focused");
+        assert!(ui.get_subject().is_empty(), "reading pane subject cleared on toggle_focused");
     }
 }
 #[cfg(test)]
@@ -3603,6 +4039,81 @@ mod view_tests {
         assert!(v.rows().is_empty());
         assert!(!v.ui.get_search_error().is_empty());
         assert_eq!(v.command("Trash"), Err("Select an item first.".into()));
+    }
+
+    #[test]
+    fn inbox_switches_wait_for_new_rows_and_print_waits_for_their_detail() {
+        let mut other = message("Note B", "Bo", "2026-12-02T00:00:00Z", "<b@x>", "");
+        other["inferenceClassification"] = json!("other");
+        let mut v = View::new(false, &[
+            ("a", message("Note A", "Ann", "2026-12-01T00:00:00Z", "<a@x>", "")),
+            ("b", other),
+        ]);
+        assert_eq!(v.rows(), ["a"]);
+        assert_eq!((v.ui.get_focused_unread(), v.ui.get_other_unread()), (1, 1));
+        v.w.select_inbox_tab("other", &v.ui).unwrap();
+        for action in ["Trash", "Print", "Next page", "Always move to Focused"] {
+            assert_eq!(v.command(action), Err(LIST_WAIT.into()));
+        }
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows(), ["b"]);
+        assert_eq!(v.command("Print"), Err(ITEM_WAIT.into()));
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.command("Print").unwrap().unwrap()["id"], "b");
+
+        v.ui.set_search("subject:Note".into());
+        v.w.search(&v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows(), ["b", "a"]);
+        assert_eq!(v.w.entries[1].tab, "focused");
+        v.w.shortcut("Clear search", &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows(), ["b"]);
+
+        // Returning to the last shown tab before the next read finishes
+        // still waits because the switch cleared its rows.
+        v.w.select_inbox_tab("focused", &v.ui).unwrap();
+        v.w.select_inbox_tab("other", &v.ui).unwrap();
+        assert_eq!(v.command("Delete"), Err(LIST_WAIT.into()));
+        assert!(v.run(Lane::List));
+        v.w.toggle_focused(false, &v.ui).unwrap();
+        assert_eq!(v.command("Print"), Err(LIST_WAIT.into()));
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows(), ["b", "a"]);
+    }
+
+    #[test]
+    fn inbox_cursor_survives_index_migration_and_resets_on_tab_change() {
+        let mut v = View::new(false, &[]);
+        let start = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z").unwrap();
+        let mail = (0..2 * (PAGE + 1)).map(|i| {
+            let at = (start + chrono::Duration::minutes(i as i64)).to_rfc3339();
+            let mut m = message("Note", "Ann", &at, &format!("<{i}@x>"), "");
+            m["inferenceClassification"] = json!(if i % 2 == 0 { "focused" } else { "other" });
+            (format!("m{i}"), m)
+        }).collect();
+        v.store.ingest_many("a", mail).unwrap();
+        v.store.forget_focused_index().unwrap();
+        v.w.refresh(&v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows().len(), PAGE);
+        assert!(v.w.cursors[1].is_some());
+        let fallback = v.store.mail_tab("a", "Inbox", "", 1, false, false, Some("focused"), &|| false).unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].id, "m0");
+        assert!(v.store.index_focused().unwrap());
+        v.store.ingest("a", "new", message("New", "Bo", "2026-12-11T00:00:00Z", "<new@x>", ""), &[]).unwrap();
+        v.command("Next page").unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows(), ["m0"]);
+        v.w.select_inbox_tab("other", &v.ui).unwrap();
+        assert_eq!(v.w.page, 0);
+        assert!(v.w.cursors.is_empty());
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows()[0], format!("m{}", 2 * PAGE + 1));
+        v.command("Next page").unwrap();
+        assert!(v.run(Lane::List));
+        assert_eq!(v.rows(), ["m1"]);
     }
 
     #[test]

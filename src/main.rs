@@ -2,10 +2,12 @@
 mod attachments;
 mod autoreply;
 mod calendar;
+mod compose;
+mod focused;
 mod install_paths;
 mod jobs;
-mod compose;
 mod pictures;
+mod print;
 mod provider;
 mod reader;
 mod reminders;
@@ -149,13 +151,14 @@ struct WorkQueues {
     provider: mpsc::SyncSender<Work>,
 }
 impl WorkQueues {
-    fn submit(&self, work: Work, network_account: bool) -> bool {
+    fn submit(&self, work: Work, provider: &str) -> bool {
         let network = match work.request["op"].as_str() {
             Some(
                 "flush-moves" | "due" | "schedule-change" | "account" | "autoconfig" | "sync" | "refresh-organizer"
                 | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
-            Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => network_account,
+            Some("classification-override") => provider == "outlook",
+            Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => provider != "local",
             _ => false,
         };
         if work.request["op"] == "due" {
@@ -195,7 +198,8 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 _files: if writes { w.held_files() } else { vec![] },
                 request,
             };
-            if !sender.submit(work, w.current().provider != "local") {
+            let provider = w.current().provider.clone();
+            if !sender.submit(work, &provider) {
                 ui.set_status("Background workers are busy. Try again shortly.".into());
             } else {
                 if writes {
@@ -400,6 +404,12 @@ fn workers(
                                     Some("disabled") => "Automatic replies are off.".into(),
                                     _ => "Automatic replies saved.".into(),
                                 },
+                                "print-calendar" => store::val(&v, "/status"),
+                                "classification-override" => format!(
+                                    "Always moving {} to {}.",
+                                    store::val(&v, "/address"),
+                                    if store::val(&v, "/classifyAs") == "other" { "Other" } else { "Focused" }
+                                ),
                                 _ => "Saved.".into(),
                             };
                             ui.set_status(
@@ -577,6 +587,15 @@ fn new_mail_text(fresh: &[Value], mailbox: &str) -> (String, String) {
     (title, text)
 }
 
+/// Resolves the profile directory off the UI thread and opens the store at the
+/// canonical path, returning both so callers (such as `update::bind`) receive
+/// the resolved path without touching the filesystem before the window appears.
+fn open_profile(raw_root: &std::path::Path) -> Result<(PathBuf, Arc<store::Store>)> {
+    let resolved = attachments::canonical_path(raw_root)?;
+    let store = Arc::new(store::Store::open(&resolved)?);
+    Ok((resolved, store))
+}
+
 fn wire_formatting(ui: &Desktop, database: impl Fn() -> Option<Arc<store::Store>> + 'static) {
     ui.on_selection(|a, b| with_state(|w| w.editor.selected(a, b)));
     ui.on_body_edited({
@@ -661,6 +680,7 @@ fn start() -> Result<()> {
         .renderer_name("software".into())
         .select()?;
     let guard = install_paths::installed_lock()?;
+    let installed = guard.is_some() && env::args_os().len() == 1;
     let ui = Desktop::new()?;
     ui.set_reminders(slint::ModelRc::new(slint::VecModel::<slint::SharedString>::default()));
     ui.on_dismiss_reminder({
@@ -679,11 +699,6 @@ fn start() -> Result<()> {
             }
         }
     });
-    update::bind(
-        &ui,
-        guard.is_some() && env::args_os().len() == 1,
-        root.clone(),
-    );
     let (local, rx) = mpsc::sync_channel::<Work>(16);
     let (provider, provider_rx) = mpsc::sync_channel::<Work>(16);
     let send = WorkQueues { local, provider };
@@ -691,27 +706,33 @@ fn start() -> Result<()> {
     let (theme_tx, theme_rx) = mpsc::channel::<String>();
     ui.set_status("Opening mailbox...".into());
     let weak = ui.as_weak();
-    // Native controls are already available while the background thread unlocks storage.
+    let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_indexing = closing.clone();
+    // Native controls are already available while the background thread resolves
+    // the profile path and unlocks storage.
     std::thread::spawn(move || {
         let open = (|| -> Result<_> {
-            let store = Arc::new(store::Store::open(&root)?);
+            let (resolved_root, store) = open_profile(&root)?;
             let accounts = store.accounts()?;
             let theme = store.theme()?;
             let sync = store.sync_minutes()?;
             let conversations = store.conversations_view()?;
+            let focused = store.focused_inbox()?;
             #[cfg(windows)]
             let dark = windows_dark();
             #[cfg(unix)]
             let dark = false;
-            Ok((store, accounts, theme, dark, (sync, conversations)))
+            Ok((resolved_root, store, accounts, theme, dark, (sync, conversations, focused)))
         })()
         .map_err(|e| e.to_string());
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => ui.set_status(e.into()),
-            Ok((store, accounts, theme, system_dark, (sync, conversations))) => {
+            Ok((resolved_root, store, accounts, theme, system_dark, (sync, conversations, focused))) => {
+                update::bind(&ui, installed, resolved_root);
                 SYSTEM_DARK.with(|c| c.set(system_dark));
                 ui.set_sync_minutes(sync);
                 ui.set_conversations(conversations);
+                ui.set_focused_enabled(focused);
                 // Mail stored before conversations were kept joins the index
                 // once, off the UI thread; lists group as soon as it is done.
                 let indexer = store.clone();
@@ -721,7 +742,39 @@ fn start() -> Result<()> {
                 std::thread::spawn(move || {
                     let mut pause = Duration::from_secs(2);
                     for attempt in 1..=4 {
-                        match indexer.index_conversations() {
+                        match indexer.complete_focused_tag_migration() {
+                            Ok(_) => break,
+                            Err(e) if attempt == 4 => {
+                                let message = e.to_string();
+                                let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_status(message.into()));
+                            }
+                            Err(_) => {
+                                std::thread::sleep(pause);
+                                pause *= 3;
+                            }
+                        }
+                    }
+                    let mut pause = Duration::from_secs(2);
+                    for attempt in 1..=4 {
+                        let cancelled = || stop_indexing.load(std::sync::atomic::Ordering::Relaxed);
+                        match indexer.index_conversations().and_then(|_| indexer.index_search(&cancelled)) {
+                            Ok(_) => break,
+                            Err(e) if attempt == 4 => {
+                                let message = e.to_string();
+                                let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_status(message.into()));
+                            }
+                            Err(_) => {
+                                std::thread::sleep(pause);
+                                pause *= 3;
+                            }
+                        }
+                    }
+                    let mut pause = Duration::from_secs(2);
+                    for attempt in 1..=4 {
+                        if stop_indexing.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        match indexer.index_focused() {
                             Ok(_) => break,
                             Err(e) if attempt == 4 => {
                                 let message = e.to_string();
@@ -739,16 +792,23 @@ fn start() -> Result<()> {
                 std::thread::spawn(move || {
                     #[cfg(windows)]
                     let mut previous = system_dark;
+                    let mut last_print_sweep = std::time::Instant::now();
+                    let print_sweep_interval = Duration::from_secs(10 * 60);
                     loop {
                         match theme_rx.recv_timeout(Duration::from_secs(3)) {
                             Ok(mode) => {
                                 // Settings writes stay off the UI thread; "sync:N" is the sync interval.
-                                let saved = match (mode.strip_prefix("sync:"), mode.strip_prefix("conversations:")) {
-                                    (Some(n), _) => n
+                                let saved = match (
+                                    mode.strip_prefix("sync:"),
+                                    mode.strip_prefix("conversations:"),
+                                    mode.strip_prefix("focused:"),
+                                ) {
+                                    (Some(n), _, _) => n
                                         .parse()
                                         .map_err(|_| "Unsupported sync interval".into())
                                         .and_then(|n| settings_store.set_sync_minutes(n)),
-                                    (_, Some(on)) => settings_store.set_conversations_view(on == "1"),
+                                    (_, Some(on), _) => settings_store.set_conversations_view(on == "1"),
+                                    (_, _, Some(on)) => settings_store.set_focused_inbox(on == "1"),
                                     _ => settings_store.set_theme(&mode),
                                 };
                                 if let Err(error) = saved {
@@ -760,6 +820,10 @@ fn start() -> Result<()> {
                             }
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if last_print_sweep.elapsed() >= print_sweep_interval {
+                                    last_print_sweep = std::time::Instant::now();
+                                    print::sweep_root(&settings_store.root, print::PRINT_LIFETIME);
+                                }
                                 #[cfg(windows)]
                                 let dark = windows_dark();
                                 #[cfg(windows)]
@@ -806,6 +870,7 @@ fn start() -> Result<()> {
                 match Workspace::new(reader, accounts) {
                     Ok(mut w) => {
                         w.conversations = conversations;
+                        w.focused_enabled = focused;
                         apply_theme(&ui, &theme);
                         ui.set_status("".into());
                         let _ = w.refresh(&ui);
@@ -843,6 +908,9 @@ fn start() -> Result<()> {
         let weak = ui.as_weak();
         move |on| {
             if let Some(ui) = weak.upgrade() {
+                if !ui.get_form().is_empty() {
+                    return;
+                }
                 ui.set_conversations(on);
                 with_state(|w| {
                     if let Err(e) = w.show_conversations(on, &ui) {
@@ -850,6 +918,38 @@ fn start() -> Result<()> {
                     }
                 });
                 let _ = theme_tx.send(format!("conversations:{}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_toggle_focused({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !ui.get_form().is_empty() {
+                    return;
+                }
+                ui.set_focused_enabled(on);
+                with_state(|w| {
+                    if let Err(e) = w.toggle_focused(on, &ui) {
+                        ui.set_status(e.to_string().into());
+                    }
+                });
+                let _ = theme_tx.send(format!("focused:{}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_select_inbox_tab({
+        let weak = ui.as_weak();
+        move |tab| {
+            if let Some(ui) = weak.upgrade() {
+                if ui.get_form().is_empty() {
+                    with_state(|w| {
+                        if let Err(e) = w.select_inbox_tab(&tab, &ui) {
+                            ui.set_status(e.to_string().into());
+                        }
+                    });
+                }
             }
         }
     });
@@ -1222,7 +1322,7 @@ fn start() -> Result<()> {
                                     request: request.clone(),
                                     _files: vec![],
                                 },
-                                true,
+                                "outlook",
                             ) {
                                 break;
                             }
@@ -1274,6 +1374,7 @@ fn start() -> Result<()> {
     #[cfg(unix)]
     let _platform = unix::install(&ui);
     let ran = ui.run();
+    closing.store(true, std::sync::atomic::Ordering::Relaxed);
     // Stop the reminder clock before the window and tray go away.
     if let Some(clock) = CLOCK.with(|c| c.borrow_mut().take()) {
         clock.stop();
@@ -1287,7 +1388,7 @@ fn start() -> Result<()> {
 pub(crate) fn background(account: &str, request: Value) -> bool {
     QUEUES.with(|q| {
         q.borrow().as_ref().is_some_and(|q| {
-            q.submit(Work { account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, _files: vec![] }, true)
+            q.submit(Work { account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, _files: vec![] }, "outlook")
         })
     })
 }
