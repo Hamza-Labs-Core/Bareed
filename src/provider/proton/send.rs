@@ -1,0 +1,226 @@
+use super::*;
+use pgp::{
+    composed::{
+        DetachedSignature, MessageBuilder, RawSessionKey, SignedPublicKey, SignedSecretKey,
+    },
+    crypto::{hash::HashAlgorithm, sym::SymmetricKeyAlgorithm},
+    packet::{Packet, PacketParser, PublicKeyEncryptedSessionKey},
+    ser::Serialize,
+    types::{KeyDetails, Password},
+};
+use rand::rngs::OsRng;
+use std::{collections::BTreeMap, io::Write};
+
+const AES: SymmetricKeyAlgorithm = SymmetricKeyAlgorithm::AES256;
+fn encrypt_key(key: &SignedPublicKey) -> Result<&pgp::packet::PublicSubkey> {
+    Ok(&key
+        .public_subkeys
+        .iter()
+        .find(|s| {
+            s.key.algorithm().can_encrypt()
+                && !s.signatures.is_empty()
+                && s.signatures
+                    .iter()
+                    .all(|sig| sig.typ() == Some(pgp::packet::SignatureType::SubkeyBinding))
+        })
+        .ok_or("No encryption subkey.")?
+        .key)
+}
+fn wrap(key: &SignedPublicKey, session: &RawSessionKey) -> Result<String> {
+    let packet = PublicKeyEncryptedSessionKey::from_session_key_v3(
+        OsRng,
+        session,
+        AES,
+        encrypt_key(key)?,
+        false,
+    )?;
+    Ok(B64.encode(Packet::PublicKeyEncryptedSessionKey(packet).to_bytes()?))
+}
+fn clear(key: &RawSessionKey) -> Value {
+    json!({"Algorithm":"aes256","Key":B64.encode(key.as_ref())})
+}
+struct Encrypted {
+    key: RawSessionKey,
+    packet: Vec<u8>,
+    data: Vec<u8>,
+}
+fn split(bytes: &[u8], sender: &SignedSecretKey, sign: bool) -> Result<Encrypted> {
+    let public = sender.to_public_key();
+    let mut builder = MessageBuilder::from_bytes("", bytes.to_vec()).seipd_v1(OsRng, AES);
+    if sign {
+        builder.sign(
+            &sender.primary_key,
+            Password::empty(),
+            HashAlgorithm::Sha256,
+        );
+    }
+    builder.encrypt_to_key(OsRng, encrypt_key(&public)?)?;
+    let key = builder.session_key().clone();
+    let raw = builder.to_vec(OsRng)?;
+    let packet = PacketParser::new(&raw[..])
+        .next()
+        .ok_or("Missing session key packet.")??
+        .to_bytes()?;
+    let data = raw
+        .strip_prefix(&packet[..])
+        .ok_or("Invalid OpenPGP packet boundary.")?
+        .to_vec();
+    Ok(Encrypted { key, packet, data })
+}
+impl Client {
+    fn upload(
+        &self,
+        draft: &str,
+        file: &Value,
+        sender: &SignedSecretKey,
+    ) -> Result<(String, RawSessionKey)> {
+        let (name, bytes) = crate::attachments::decode(file)?;
+        let enc = split(&bytes, sender, false)?;
+        let sig = DetachedSignature::sign_binary_data(
+            OsRng,
+            &sender.primary_key,
+            &Password::empty(),
+            HashAlgorithm::Sha256,
+            &bytes[..],
+        )?
+        .to_bytes()?;
+        let boundary = uuid::Uuid::new_v4().simple().to_string();
+        let mut body = vec![];
+        for (field, value) in [
+            ("MessageID", draft),
+            ("Filename", &name),
+            (
+                "MIMEType",
+                file["contentType"]
+                    .as_str()
+                    .unwrap_or("application/octet-stream"),
+            ),
+            (
+                "Disposition",
+                if file["isInline"] == true {
+                    "inline"
+                } else {
+                    "attachment"
+                },
+            ),
+            ("ContentID", file["contentId"].as_str().unwrap_or("")),
+        ] {
+            write!(body,"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{value}\r\n")?;
+        }
+        for (field, value) in [
+            ("KeyPackets", enc.packet),
+            ("DataPacket", enc.data),
+            ("Signature", sig),
+        ] {
+            write!(body,"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"blob\"\r\nContent-Type: application/octet-stream\r\n\r\n")?;
+            body.extend(value);
+            body.extend(b"\r\n");
+        }
+        write!(body, "--{boundary}--\r\n")?;
+        let (status, data) = self.raw(
+            "POST",
+            "/mail/v4/attachments",
+            &format!("multipart/form-data; boundary={boundary}"),
+            &body,
+        )?;
+        Ok((
+            required(&self.parse(status, &data)?, "/Attachment/ID")?,
+            enc.key,
+        ))
+    }
+    pub(super) fn submit(&self, users: &Value, d: &Value, send: bool) -> Result<Value> {
+        let keys = self.unlock(users)?;
+        let sender = &keys.addresses[0];
+        let public = sender.to_public_key();
+        let mut recipients = BTreeMap::new();
+        let mut message =
+            json!({"Subject":d["subject"],"Sender":{"Address":keys.email,"Name":""},"Unread":0});
+        for (key, field) in [("to", "ToList"), ("cc", "CCList"), ("bcc", "BCCList")] {
+            let mut addresses = vec![];
+            for (name, email) in mime::recipients(&val(d, &format!("/{key}")))? {
+                if send {
+                    recipients.insert(email.clone(), self.lookup(&email)?);
+                }
+                addresses.push(json!({"Address":email,"Name":name}));
+            }
+            message[field] = json!(addresses);
+        }
+        if send && recipients.is_empty() {
+            return Err("No recipients.".into());
+        }
+        let html = val(d, "/html");
+        let (content, ty) = if html.is_empty()
+            || recipients
+                .values()
+                .any(|(kind, k)| *kind == 2 && !k.is_empty())
+        {
+            (val(d, "/body"), "text/plain")
+        } else {
+            (mime::outgoing(&html), "text/html")
+        };
+        let mut draft =
+            MessageBuilder::from_bytes("", content.as_bytes().to_vec()).seipd_v1(OsRng, AES);
+        draft.encrypt_to_key(OsRng, encrypt_key(&public)?)?;
+        message["Body"] = json!(draft.to_armored_string(OsRng, Default::default())?);
+        message["MIMEType"] = json!(ty);
+        let old = val(d, "/protonDraft");
+        let (method, path) = if old.is_empty() {
+            ("POST", "/mail/v4/messages".to_owned())
+        } else {
+            ("PUT", format!("/mail/v4/messages/{}", quote(&old)))
+        };
+        let res = self.request(
+            method,
+            &path,
+            json!({"Message":message,"AttachmentKeyPackets":[]}),
+        )?;
+        let id = required(&res, "/Message/ID")?;
+        let mut attachments = BTreeMap::new();
+        for file in d["attachments"].as_array().into_iter().flatten() {
+            let (aid, key) = self.upload(&id, file, sender)?;
+            attachments.insert(aid, key);
+        }
+        if !send {
+            return Ok(json!({"protonDraft":id}));
+        }
+        let body = split(content.as_bytes(), sender, true)?;
+        let mut pkg = json!({"Addresses":{},"Body":B64.encode(body.data),"MIMEType":ty});
+        let mut mask = 0;
+        for (email, (kind, keys)) in recipients {
+            let scheme = match (kind, keys.first()) {
+                (1, Some(_)) => 1,
+                (2, None) => 4,
+                (2, Some(_)) => 8,
+                _ => return Err("Unknown Proton recipient type.".into()),
+            };
+            mask |= scheme;
+            let mut recipient = json!({"Type":scheme,"Signature":if scheme==4{0}else{2}});
+            if let Some(key) = keys.first() {
+                recipient["BodyKeyPacket"] = json!(wrap(key, &body.key)?);
+                for (id, session) in &attachments {
+                    recipient["AttachmentKeyPackets"][id] = json!(wrap(key, session)?);
+                }
+            } else {
+                pkg["BodyKey"] = clear(&body.key);
+                for (id, session) in &attachments {
+                    pkg["AttachmentKeys"][id] = clear(session);
+                }
+            }
+            pkg["Addresses"][email] = recipient;
+        }
+        pkg["Type"] = json!(mask);
+        // A lost response, including invalid JSON, can mean successful delivery.
+        let result = self.request(
+            "POST",
+            &format!("/mail/v4/messages/{}", quote(&id)),
+            json!({"Packages":[pkg]}),
+        );
+        match result {
+            Ok(v) if v["Sent"]["ID"].is_string() => Ok(json!({"ok":true})),
+            _ => Err(Uncertain(
+                "Proton did not confirm delivery. Check Sent before sending again.".into(),
+            )
+            .into()),
+        }
+    }
+}

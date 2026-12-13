@@ -1333,6 +1333,9 @@ impl Workspace {
                                     .to_string())
                                 .unwrap_or_default()
                         );
+                        if let Some(signature) = v["protonSignature"].as_str() {
+                            info.push_str(&format!("  ·  {signature}"));
+                        }
                         if v["wakeAt"].is_number() {
                             info.push_str(&format!(" - Wakes {}", crate::timed::display(&v["wakeAt"])));
                         }
@@ -1776,8 +1779,17 @@ impl Workspace {
                 ))
             }
             "Unsnooze" => return Ok(Some(self.timed_job("wake", Value::Null)?)),
+            "Empty folder" | "Delete permanently" => {
+                self.dialog(ui, action, vec![], None, &["Cancel", "Permanently delete"]);
+                ui.set_status(if action=="Empty folder" {
+                    "Permanently delete every message in this folder from Proton Mail?"
+                } else { "Permanently delete this message from Proton Mail?" }.into());
+            }
             "More" => {
                 let mut actions = vec!["Toggle read", "Toggle star"];
+                if self.current().provider=="proton-native" && matches!(self.folder.as_str(),"3"|"4") {
+                    actions.extend(["Delete permanently", "Empty folder"]);
+                }
                 if self.role("inbox").as_deref() == Some(&self.folder) {
                     actions.push("Snooze");
                 } else if self.folder == "@snoozed"
@@ -2241,6 +2253,10 @@ impl Workspace {
             "Remove account" => {
                 return Ok(Some(json!({"op":"remove-account","account":self.picked_account})));
             }
+            "Empty folder" | "Delete permanently" => {
+                return Ok(Some(json!({"op":"proton-purge","id":self.selected_id(),
+                    "body":{"folder":self.folder,"empty":form=="Empty folder"}})));
+            }
             "Signature" => {
                 let text = crate::signature::Signature::clean(ui.get_editor_body().as_str());
                 return Ok(Some(json!({"op":"signature","account":self.settings_account,
@@ -2257,7 +2273,7 @@ impl Workspace {
                     self.dialog(
                         ui,
                         "Advanced setup",
-                        vec![choose("Account type", &[MICROSOFT, "IMAP / SMTP", "Proton Mail Bridge"])],
+                        vec![choose("Account type", &[MICROSOFT, "IMAP / SMTP", "Proton Mail Bridge", "Proton Mail"])],
                         None,
                         &["Cancel", "Continue"],
                     );
@@ -2273,7 +2289,7 @@ impl Workspace {
                         json!({"op":"account","body":{"provider":"outlook","loginHint":email}}),
                     )),
                     Preset::Proton => {
-                        self.setup_form("Proton Mail Bridge", &json!({}), false, ui);
+                        self.proton_form(ui);
                         Ok(None)
                     }
                     Preset::Imap(settings) => {
@@ -2288,6 +2304,7 @@ impl Workspace {
             }
             "Advanced setup" => {
                 return match f(0).as_str() {
+                    "Proton Mail" => { self.proton_form(ui); Ok(None) }
                     MICROSOFT => Ok(Some(
                         json!({"op":"account","body":{"provider":"outlook","loginHint":self.setup_email}}),
                     )),
@@ -2298,6 +2315,16 @@ impl Workspace {
                         Ok(None)
                     }
                 };
+            }
+            "Proton Mail" => {
+                if f(0).is_empty() || self.fields[1].value.is_empty() {
+                    return Err("Enter your Proton username and password.".into());
+                }
+                return Ok(Some(
+                    json!({"op":"account","body":{"provider":"proton-native","email":f(0),
+                    "password":self.fields[1].value.as_str(),"totp":f(2),
+                    "mailboxPassword":self.fields[3].value.as_str(),"verification":f(4)}}),
+                ));
             }
             "IMAP / SMTP" | "Proton Mail Bridge" => {
                 let values = self.setup_values();
@@ -3057,6 +3084,25 @@ impl Workspace {
             None => Ok(()),
         }
     }
+    fn proton_form(&mut self, ui: &Desktop) {
+        let secret = |name: &str| Field {
+            secret: true,
+            ..field(name, String::new())
+        };
+        self.dialog(
+            ui,
+            "Proton Mail",
+            vec![
+                field("Email or username", self.setup_email.clone()),
+                secret("Password"),
+                secret("Authenticator code (if enabled)"),
+                secret("Mailbox password (two-password mode only)"),
+                secret("Verification token (if requested)"),
+            ],
+            None,
+            &["Cancel", "Sign in"],
+        );
+    }
     pub fn selected_id(&self) -> String {
         self.selected_id.clone()
     }
@@ -3304,6 +3350,7 @@ fn newest_auto_replies(shown: &mut std::collections::HashMap<String, u64>, accou
 pub fn provider_label(provider: &str) -> &'static str {
     match provider {
         "proton" => "Proton Mail Bridge",
+        "proton-native" => "Proton Mail",
         "outlook" => "Microsoft (Outlook.com / Microsoft 365)",
         "local" => "On this computer",
         _ => "IMAP / SMTP",

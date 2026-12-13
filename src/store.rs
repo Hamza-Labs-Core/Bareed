@@ -1109,7 +1109,7 @@ impl Store {
     }
     pub fn connect_account(&self, mut config: Value) -> Result<String> {
         let provider = val(&config, "/provider");
-        let identity = if provider == "outlook" {
+        let identity = if matches!(provider.as_str(), "outlook" | "proton-native") {
             val(&config, "/homeId")
         } else {
             json!([
@@ -1405,6 +1405,14 @@ impl Store {
         }
         if msg["flagged"] == true {
             keys.push(key(&["list", account, "@star", &sort, id]));
+        }
+        if msg["protonBody"] == true {
+            if !matches!(folder.as_str(), "3" | "4" | "5") {
+                keys.push(key(&["list", account, "5", &sort, id]));
+            }
+            if msg["flagged"] == true {
+                keys.push(key(&["list", account, "10", &sort, id]));
+            }
         }
         for cat in msg["categories"]
             .as_array()

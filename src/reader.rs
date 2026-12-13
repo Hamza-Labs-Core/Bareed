@@ -258,6 +258,9 @@ pub(crate) fn read(
             thread,
         } => {
             let mut record = store.record(&account, &kind, &id)?;
+            if kind == "Mail" {
+                crate::jobs::proton_body(store, &account, &mut record)?;
+            }
             if kind == "Mail" && !thread.is_empty() {
                 record["thread"] = Value::Array(store.thread(&account, &thread)?);
             }

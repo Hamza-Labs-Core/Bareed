@@ -195,6 +195,14 @@ impl<'a> Transport<'a> {
                 return Err("The mail provider process ended before confirming the operation.".into());
             }
             let event: Value = serde_json::from_str(&line)?;
+            if event["refreshProton"] == true {
+                self.write(&refresh_proton(
+                    self.store,
+                    &self.account,
+                    self.refresh.as_deref(),
+                )?)?;
+                continue;
+            }
             // Rotated sign-in tokens are saved before anything that depends on them.
             if let Some(patch) = event.get("credentials") {
                 if !self.account.is_empty()
@@ -204,6 +212,7 @@ impl<'a> Transport<'a> {
                         self.refresh = Some(next.to_owned());
                     }
                 }
+                if event["ok"] == true { return Ok(event); }
                 continue;
             }
             return Ok(event);
@@ -229,6 +238,42 @@ pub fn microsoft_client_id() -> Result<String> {
         return Err("Microsoft sign-in isn't available in this build of Bareed yet.".into());
     }
     Ok(id.to_owned())
+}
+// Only hold a lock during rotation. Other workers can still read mail.
+fn refresh_proton(s: &Store, account: &str, previous: Option<&str>) -> Result<Value> {
+    use std::sync::{Arc, LazyLock, Mutex, Weak};
+    type Locks = std::collections::HashMap<String, Weak<Mutex<()>>>;
+    static LOCKS: LazyLock<Mutex<Locks>> = LazyLock::new(Default::default);
+    let lock = {
+        let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, v| v.strong_count() > 0);
+        let entry = locks.entry(account.to_owned()).or_default();
+        let lock = entry.upgrade().unwrap_or_default();
+        *entry = Arc::downgrade(&lock);
+        lock
+    };
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let c = s.config(account)?;
+    if c["provider"] != "proton-native" {
+        return Err("Invalid refresh request".into());
+    }
+    if c["oauth"]["refreshToken"].as_str() == previous {
+        call(s, &c, json!({"op":"refresh"}))?;
+    }
+    Ok(s.config(account)?["oauth"].take())
+}
+pub(crate) fn proton_body(s: &Store, account: &str, record: &mut Value) -> Result<()> {
+    if record["protonBody"] != true || record["body"].is_object() {
+        return Ok(());
+    }
+    let remote = required(record, "/remote")?;
+    let patch = call(s, &s.config(account)?, json!({"op":"body","remote":remote}))?;
+    s.merge_remote_labels(account, &remote, &patch, &[], &Default::default())?;
+    record
+        .as_object_mut()
+        .unwrap()
+        .extend(patch.as_object().ok_or("Invalid Proton body")?.clone());
+    Ok(())
 }
 fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
     let mut t = Transport::open(s, c, req)?;
@@ -827,6 +872,14 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
             s.store_synced_categories(account, &cats, cat_version)?;
         } else if let Some(fid) = event["cursor"].as_str() {
             s.set_cursor(account, fid, &event["value"])?;
+        } else if let Some(folder) = event["protonSnapshot"].as_str() {
+            let ids = serde_json::from_value(event["seen"].clone())?;
+            s.prune(account, folder, &ids)?;
+        } else if let Some(remote) = event["protonRemoved"].as_str() {
+            if let Some(id) = s.remote_id(account, remote)? {
+                let msg = s.record(account, "Mail", &id)?;
+                s.remove_remote(account, &required(&msg, "/folder")?, remote)?;
+            }
         } else if let Some(remote) = event["removed"].as_str() {
             s.remove_remote(account, &required(&event, "/folder")?, remote)?;
         } else if event["labels"].is_object() {
@@ -1405,7 +1458,11 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 .map(|k| AccountSync::claim(s, &format!("{account}{k}")))
                 .collect::<Result<Vec<_>>>()
                 .map_err(|_| "Wait for this mailbox to finish syncing, then try again.")?;
+            let config = s.config(account)?;
             s.remove_account(account)?;
+            if config["provider"] == "proton-native" && call(s, &config, json!({"op":"revoke"})).is_err() {
+                return Ok(json!({"notice":"Mailbox removed. Revoke Bareed’s session in Proton account settings."}));
+            }
         }
         "autoconfig" => {
             let email = required(b, "/email")?;
@@ -1417,6 +1474,16 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         }
         "refresh-organizer" => refresh_organizer(s, account, &kind)?,
         "sync" => return sync(s, account),
+        "proton-purge" => {
+            let config = s.config(account)?;
+            if config["provider"] != "proton-native" { return Err("Not a native Proton mailbox.".into()); }
+            let folder = required(b, "/folder")?;
+            let remote = if b["empty"] == true { None } else {
+                Some(required(&s.record(account, "Mail", &required(&req, "/id")?)?, "/remote")?)
+            };
+            call(s, &config, json!({"op":"purge","remote":remote,"folder":folder}))?;
+            return sync(s, account);
+        }
         "download-attachments" => return download_attachments(s, account, &id),
         "open-attachment" | "save-attachment" => {
             if !matches!(kind.as_str(), "Mail" | "drafts") {
@@ -2173,6 +2240,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         draft["quoteHtml"] = saved["quoteHtml"].clone();
                         draft["quoteText"] = saved["quoteText"].clone();
                     }
+                    draft["protonDraft"] = saved["protonDraft"].clone();
                     base = saved["attachments"].as_array().cloned().unwrap_or_default();
                     // Graph-only related files were fetched after the form was opened.
                     // Restore those hidden parts on retry, even if the source is gone.
@@ -2234,6 +2302,12 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let id = required(&draft, "/id")?;
             let revision = draft["revision"].clone();
             if op == "draft" {
+                if config["provider"] == "proton-native" {
+                    let saved = call(s, &config, json!({"op":"draft","body":draft}))?;
+                    draft["protonDraft"] = saved["protonDraft"].clone();
+                    let saved = s.store_item(account, "drafts", draft, false)?;
+                    return Ok(json!({"id":id,"revision":saved["revision"]}));
+                }
                 return Ok(json!({"id":id,"revision":revision}));
             }
 

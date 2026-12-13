@@ -8,6 +8,7 @@ pub mod imap;
 pub mod mime;
 pub mod net;
 pub mod oauth;
+mod proton;
 pub mod smtp;
 #[cfg(test)]
 pub mod fixtures;
@@ -231,6 +232,7 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
     }
     let mut config = data["config"].clone();
     match val(&config, "/provider").as_str() {
+        "proton-native" => proton::run(io, &data, env),
         "outlook" => {
             if op == "connect" {
                 config = oauth::sign_in(&config, env)?;
