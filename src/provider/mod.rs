@@ -62,8 +62,10 @@ pub enum Outcome {
 }
 /// Classifies a failed change. IMAP answers are classified where they arise
 /// (see `imap::No::is_final`); Graph's by status: 400 and 403 are final unless
-/// Microsoft names throttling (see `throttled`), 404 and 410 mean the message is gone, and
-/// 429 and 5xx are worth retrying.
+/// Microsoft names throttling (see `throttled`), 404 is gone only for
+/// `ErrorItemNotFound` (a missing folder `ErrorFolderNotFound` is refused, and
+/// any other 404 is retried), 410 is gone unless it names a missing folder,
+/// and 429 and 5xx are worth retrying.
 pub fn outcome(e: &(dyn std::error::Error + 'static)) -> Outcome {
     if e.downcast_ref::<Refused>().is_some() {
         return Outcome::Refused;
@@ -78,20 +80,41 @@ pub fn outcome(e: &(dyn std::error::Error + 'static)) -> Outcome {
         return match status.0 {
             400 | 403 if throttled(&status.1) => Outcome::Retry,
             400 | 403 => Outcome::Refused,
-            404 | 410 => Outcome::Gone,
+            404 if status.1.eq_ignore_ascii_case("ErrorItemNotFound") => Outcome::Gone,
+            404 if status.1.eq_ignore_ascii_case("ErrorFolderNotFound") => Outcome::Refused,
+            404 => Outcome::Retry,
+            410 if status.1.eq_ignore_ascii_case("ErrorFolderNotFound") => Outcome::Refused,
+            410 => Outcome::Gone,
             _ => Outcome::Retry,
         };
     }
     Outcome::Retry
 }
-/// Whether Microsoft's answer names throttling or too many requests at once
-/// (ApplicationThrottled, MailboxConcurrency, TooManyRequests and the
-/// like), which it sends with 400 and 403 too: worth retrying.
-fn throttled(text: &str) -> bool {
+/// Whether Microsoft's answer names throttling, quota or message limits
+/// (ApplicationThrottled, MailboxConcurrency, TooManyRequests,
+/// ErrorExceededMessageLimit, ErrorQuotaExceeded and the like), which it sends
+/// with 400 and 403 too: worth retrying with backoff.
+pub fn throttled(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    ["throttl", "concurrency", "toomanyrequests", "too many requests", "ratelimit", "rate limit"]
-        .iter()
-        .any(|w| lower.contains(w))
+    [
+        "throttl",
+        "concurrency",
+        "toomanyrequests",
+        "too many requests",
+        "ratelimit",
+        "rate limit",
+        "exceededmessagelimit",
+        "quotaexceeded",
+        "quota exceeded",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+}
+/// Whether an error signals rate limiting / throttling so the queue should
+/// back off for the rest of this round.
+fn is_throttled(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.downcast_ref::<graph::Status>()
+        .is_some_and(|s| s.0 == 429 || (matches!(s.0, 400 | 403) && throttled(&s.1)))
 }
 /// The queue's answer for a change that failed.
 fn failure(e: &(dyn std::error::Error + 'static)) -> Value {
@@ -99,10 +122,17 @@ fn failure(e: &(dyn std::error::Error + 'static)) -> Value {
     match outcome(e) {
         Outcome::Refused => answer["refused"] = json!(true),
         Outcome::Gone => answer["gone"] = json!(true),
-        Outcome::Retry => {}
+        Outcome::Retry => {
+            if is_throttled(e) {
+                answer["throttled"] = json!(true);
+            }
+        }
     }
     answer
 }
+
+/// Largest single IPC JSON line accepted between desktop and provider.
+pub const MAX_IPC_LINE: usize = 256 * 1024 * 1024;
 
 /// Newline-delimited JSON to and from the desktop process.
 pub struct Io {
@@ -123,11 +153,18 @@ impl Io {
         Ok(())
     }
     pub fn receive(&mut self) -> Result<Value> {
-        let mut line = String::new();
-        if self.input.read_line(&mut line)? == 0 {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        let n = (&mut self.input)
+            .take((MAX_IPC_LINE + 1) as u64)
+            .read_until(b'\n', &mut buf)?;
+        if n == 0 {
             return Err("Bareed closed the provider connection.".into());
         }
-        Ok(serde_json::from_str(&line)?)
+        if buf.len() > MAX_IPC_LINE {
+            return Err("Provider IPC message exceeds size limit.".into());
+        }
+        Ok(serde_json::from_slice(&buf)?)
     }
 }
 
@@ -261,7 +298,12 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
                     if job["reconcile"] == true {
                         return g.locate(&remote);
                     }
-                    Ok(json!({"remote":g.apply(&remote, &job["action"])?}))
+                    let (id, folder) = g.apply(&remote, &job["action"])?;
+                    let mut out = json!({"remote":id});
+                    if let Some(folder) = folder.filter(|f| *f != val(&job["action"], "/value")) {
+                        out["folder"] = json!(folder);
+                    }
+                    Ok(out)
                 }),
                 "folder" => {
                     g.req("POST", "/me/mailFolders", &[], Some(&json!({"displayName":val(&data, "/name")})))?;

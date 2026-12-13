@@ -161,12 +161,18 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
         Ok(Some(request)) => {
             let form = w.form_version;
             let writes = matches!(request["op"].as_str(), Some("send" | "draft"));
+            let saving_junk = request["op"] == "junk-senders";
+            let account = request["account"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| w.current().id.clone());
+            if saving_junk && w.junk_saving.contains(&account) {
+                ui.set_status("Wait for the previous Junk email settings save to finish.".into());
+                return;
+            }
             let work = Work {
                 // A request may name another mailbox (Accounts page actions).
-                account: request["account"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| w.current().id.clone()),
+                account: account.clone(),
                 view: w.view_version,
                 form,
                 _files: if writes { w.held_files() } else { vec![] },
@@ -177,6 +183,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             } else {
                 if writes {
                     w.writes_pending += 1;
+                }
+                if saving_junk {
+                    w.junk_saving.insert(account);
                 }
                 if !ui.get_form().is_empty() {
                     ui.set_busy(true);
@@ -225,6 +234,9 @@ fn workers(
                             w.invitation_checks.remove(&checked_message);
                         }
                         return;
+                    }
+                    if op == "junk-senders" {
+                        w.junk_saving.remove(&account);
                     }
                     // The banner follows the saved or read setting at once.
                     if let Ok(v) = &result {

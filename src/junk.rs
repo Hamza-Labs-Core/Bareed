@@ -20,15 +20,19 @@
 use crate::store::val;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 /// The folder role Bareed gives an account's Junk Email folder.
 pub const ROLE: &str = "junk";
 /// The most addresses one list keeps.
 pub const MAX_ENTRIES: usize = 5000;
+/// Entries shown per page in the Junk email settings editor so the text box
+/// stays small and responsive even at MAX_ENTRIES.
+pub const PAGE_SIZE: usize = 100;
 /// Shown with the lists of a Microsoft account.
 pub const MICROSOFT_NOTE: &str = "Bareed moves mail from blocked senders to Junk Email after each sync, and never moves mail from safe senders there. Outlook's own blocked and safe senders lists aren't available to apps; manage them in Outlook on the web under Settings > Mail > Junk email.";
 /// Shown with the lists of any other account.
-pub const NOTE: &str = "Bareed moves mail from blocked senders to Junk after each sync, and never moves mail from safe senders there. Separate addresses with commas. An entry like @example.com covers a whole domain; an address listed on its own beats its domain's entry.";
+pub const NOTE: &str = "Bareed moves mail from blocked senders to Junk after each sync, and never moves mail from safe senders there. Enter one address per line or separate with commas. An entry like @example.com covers a whole domain; an address listed on its own beats its domain's entry.";
 /// How long Bareed remembers a message it moved to Junk on sync.
 pub const FILTERED_DAYS: i64 = 90;
 
@@ -42,28 +46,79 @@ pub struct Senders {
     pub safe: Vec<String>,
 }
 
-/// One list entry as Bareed keeps it, or None for text that is neither an
-/// address nor a domain.
-fn entry(raw: &str) -> Option<String> {
-    let e = raw.trim().trim_matches(['<', '>', '"', '\'']).trim().to_lowercase();
-    let e = e.strip_prefix("mailto:").unwrap_or(&e).to_owned();
+/// Strips outer whitespace, angle brackets, quotes and an optional `mailto:`
+/// prefix.
+fn clean_raw(raw: &str) -> &str {
+    let mut e = raw.trim().trim_matches(['<', '>', '"', '\'']).trim();
+    if e.len() >= 7 && e[..7].eq_ignore_ascii_case("mailto:") {
+        e = e[7..].trim();
+    }
+    e
+}
+/// Whether `domain` (already lower case) has at least two non-empty, well-formed
+/// labels (no leading/trailing dot, no empty `..` label, no leading/trailing
+/// hyphen in a label).
+fn valid_domain(domain: &str) -> bool {
+    if domain.is_empty()
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+    {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| !c.is_whitespace() && !c.is_control() && !matches!(c, '@' | '<' | '>' | '"' | '\'' | ',' | ';'))
+    })
+}
+/// Validates and normalizes one email address across every path: trims,
+/// strips surrounding angle brackets/quotes and `mailto:`, rejects empty
+/// labels, leading/trailing dots, multiple `@`, whitespace or control chars,
+/// and lowercases the address.
+pub fn normalize_address(raw: &str) -> Option<String> {
+    let e = clean_raw(raw);
     if e.is_empty() || e.len() > 320 || e.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
-    match e.rsplit_once('@') {
-        // "@example.com": the whole domain.
-        Some(("", _)) | None => {
-            let domain = domain_of(&e);
-            (domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')).then(|| format!("@{domain}"))
-        }
-        Some((local, domain)) => (!local.is_empty() && domain.contains('.') && !domain.ends_with('.')).then_some(e),
+    let (local, domain) = e.split_once('@')?;
+    if local.is_empty()
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+        || local.chars().any(|c| matches!(c, '<' | '>' | '"' | '\'' | ',' | ';'))
+        || domain.contains('@')
+    {
+        return None;
     }
+    let domain = domain.to_lowercase();
+    if !valid_domain(&domain) {
+        return None;
+    }
+    Some(format!("{}@{domain}", local.to_lowercase()))
 }
-fn domain_of(e: &str) -> &str {
-    e.trim_start_matches('@')
+/// One list entry as Bareed keeps it (`user@example.com` or `@example.com`),
+/// or None for text that is neither a valid address nor a valid domain.
+fn entry(raw: &str) -> Option<String> {
+    let e = clean_raw(raw);
+    if e.is_empty() || e.len() > 320 || e.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if let Some(rest) = e.strip_prefix('@') {
+        let domain = rest.to_lowercase();
+        return valid_domain(&domain).then(|| format!("@{domain}"));
+    }
+    if e.contains('@') {
+        return normalize_address(e);
+    }
+    let domain = e.to_lowercase();
+    valid_domain(&domain).then(|| format!("@{domain}"))
 }
-/// Whether list entry `e` covers `address` (lower case): the same address,
-/// or an address in the domain or one of its subdomains.
+/// Whether list entry `e` covers `address` (normalized lower case): the same
+/// address, or an address in the domain or one of its subdomains.
 fn covers(e: &str, address: &str) -> bool {
     match e.strip_prefix('@') {
         Some(domain) => address
@@ -74,11 +129,15 @@ fn covers(e: &str, address: &str) -> bool {
 }
 impl Senders {
     /// The entries in `text`, separated by commas, semicolons, spaces or
-    /// lines; duplicates and text that is no address are left out.
+    /// lines; duplicates and invalid entries are left out, in linear time.
     pub fn parse(text: &str) -> Vec<String> {
-        let mut out: Vec<String> = vec![];
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for e in text.split([',', ';', '\n', '\r', ' ', '\t']).filter_map(entry) {
-            if !out.contains(&e) && out.len() < MAX_ENTRIES {
+            if out.len() >= MAX_ENTRIES {
+                break;
+            }
+            if seen.insert(e.clone()) {
                 out.push(e);
             }
         }
@@ -87,21 +146,22 @@ impl Senders {
     /// The lists from the settings form. An entry in both stays safe only.
     pub fn from_text(blocked: &str, safe: &str) -> Self {
         let safe = Self::parse(safe);
-        let blocked = Self::parse(blocked).into_iter().filter(|e| !safe.contains(e)).collect();
+        let safe_set: HashSet<&str> = safe.iter().map(String::as_str).collect();
+        let blocked = Self::parse(blocked)
+            .into_iter()
+            .filter(|e| !safe_set.contains(e.as_str()))
+            .collect();
         Self { blocked, safe }
     }
     /// Some(true) for a blocked sender, Some(false) for a safe one: an exact
     /// address entry decides first, then the domain entries; at each level
     /// safe beats blocked.
     fn verdict(&self, address: &str) -> Option<bool> {
-        let a = address.trim().to_lowercase();
-        if a.is_empty() {
-            return None;
-        }
-        if self.safe.contains(&a) {
+        let a = normalize_address(address)?;
+        if self.safe.iter().any(|e| e == &a) {
             return Some(false);
         }
-        if self.blocked.contains(&a) {
+        if self.blocked.iter().any(|e| e == &a) {
             return Some(true);
         }
         let domain = |list: &[String]| list.iter().any(|e| e.starts_with('@') && covers(e, &a));
@@ -119,7 +179,7 @@ impl Senders {
     /// Blocks one address: it joins the blocked senders and leaves the safe
     /// ones. A safe domain entry stays; the address entry beats it.
     pub fn block(&mut self, address: &str) -> Result<(), &'static str> {
-        let e = entry(address).filter(|e| !e.starts_with('@')).ok_or(NO_ADDRESS)?;
+        let e = normalize_address(address).ok_or(NO_ADDRESS)?;
         if !self.blocked.contains(&e) && self.blocked.len() >= MAX_ENTRIES {
             return Err(BLOCKED_FULL);
         }
@@ -132,7 +192,7 @@ impl Senders {
     /// Trusts one address: it joins the safe senders and leaves the blocked
     /// ones. A blocked domain entry stays; the address entry beats it.
     pub fn trust(&mut self, address: &str) -> Result<(), &'static str> {
-        let e = entry(address).filter(|e| !e.starts_with('@')).ok_or(NO_ADDRESS)?;
+        let e = normalize_address(address).ok_or(NO_ADDRESS)?;
         if !self.safe.contains(&e) && self.safe.len() >= MAX_ENTRIES {
             return Err(SAFE_FULL);
         }
@@ -143,15 +203,105 @@ impl Senders {
         Ok(())
     }
 }
+/// Paged editor state for large blocked/safe sender lists so each multi-line
+/// editor holds at most `PAGE_SIZE` entries at a time.
+#[derive(Clone, Debug, Default)]
+pub struct PagedSenders {
+    pub blocked: Vec<String>,
+    pub safe: Vec<String>,
+    pub page: usize,
+    pub version: u64,
+}
+impl PagedSenders {
+    pub fn new(senders: &Senders, version: u64) -> Self {
+        Self {
+            blocked: senders.blocked.clone(),
+            safe: senders.safe.clone(),
+            page: 0,
+            version,
+        }
+    }
+    pub fn page_count(&self) -> usize {
+        let longest = self.blocked.len().max(self.safe.len());
+        longest.div_ceil(PAGE_SIZE).max(1)
+    }
+    fn slice(list: &[String], page: usize) -> (usize, usize) {
+        let start = (page * PAGE_SIZE).min(list.len());
+        let end = (start + PAGE_SIZE).min(list.len());
+        (start, end)
+    }
+    pub fn blocked_page(&self) -> String {
+        let (s, e) = Self::slice(&self.blocked, self.page);
+        self.blocked[s..e].join("\n")
+    }
+    pub fn safe_page(&self) -> String {
+        let (s, e) = Self::slice(&self.safe, self.page);
+        self.safe[s..e].join("\n")
+    }
+    pub fn label(base: &str, total: usize, page: usize, pages: usize) -> String {
+        if pages <= 1 {
+            return base.to_owned();
+        }
+        let start = (page * PAGE_SIZE).min(total);
+        let end = (start + PAGE_SIZE).min(total);
+        if start == end {
+            format!("{base} (page {} of {pages}, {total} total)", page + 1)
+        } else {
+            format!("{base} ({}–{} of {total}, page {} of {pages})", start + 1, end, page + 1)
+        }
+    }
+    /// Splices edits made to the current page back into both lists in O(N),
+    /// deduplicating and respecting `MAX_ENTRIES` and safe-over-blocked precedence.
+    pub fn apply_page(&mut self, blocked_text: &str, safe_text: &str) {
+        let splice = |list: &mut Vec<String>, page: usize, text: &str| {
+            let (start, end) = Self::slice(list, page);
+            let edited = Senders::parse(text);
+            let mut merged = Vec::with_capacity(list.len().saturating_sub(end - start) + edited.len());
+            let mut seen = HashSet::new();
+            for item in list[..start]
+                .iter()
+                .cloned()
+                .chain(edited)
+                .chain(list[end..].iter().cloned())
+            {
+                if merged.len() >= MAX_ENTRIES {
+                    break;
+                }
+                if seen.insert(item.clone()) {
+                    merged.push(item);
+                }
+            }
+            *list = merged;
+        };
+        splice(&mut self.safe, self.page, safe_text);
+        splice(&mut self.blocked, self.page, blocked_text);
+        let safe_set: HashSet<&str> = self.safe.iter().map(String::as_str).collect();
+        self.blocked.retain(|e| !safe_set.contains(e.as_str()));
+        let pages = self.page_count();
+        if self.page >= pages {
+            self.page = pages - 1;
+        }
+    }
+    pub fn into_senders(self) -> Senders {
+        let safe_set: HashSet<&str> = self.safe.iter().map(String::as_str).collect();
+        let blocked = self
+            .blocked
+            .iter()
+            .filter(|e| !safe_set.contains(e.as_str()))
+            .cloned()
+            .collect();
+        Senders { blocked, safe: self.safe }
+    }
+}
 pub const NO_ADDRESS: &str = "This message has no sender address Bareed can block or trust.";
 pub const BLOCKED_FULL: &str =
     "The blocked senders list is full (5,000 entries). Remove some under Settings > Junk email, or block a whole domain.";
 pub const SAFE_FULL: &str =
     "The safe senders list is full (5,000 entries). Remove some under Settings > Junk email, or trust a whole domain.";
 
-/// A message's sender address, lower case.
+/// A message's normalized sender address, or empty if absent/invalid.
 pub fn sender(msg: &Value) -> String {
-    val(msg, "/from/emailAddress/address").trim().to_lowercase()
+    normalize_address(&val(msg, "/from/emailAddress/address")).unwrap_or_default()
 }
 /// The move that puts a message in Junk; `report` tells Microsoft (see
 /// `provider::graph`), for the user's own Junk and Not junk only. Whether
@@ -179,42 +329,81 @@ pub fn filter(mut actions: Vec<Value>, msg: &Value, senders: &Senders, junk: Opt
     }
     (actions, block)
 }
-/// A message's identity that survives a move between folders (which gives
-/// an IMAP message a new UID): its Message-ID, or without one its sender,
-/// date and subject; hashed, so the record keeps no address or subject.
-pub fn identity(msg: &Value) -> String {
-    use sha2::{Digest, Sha256};
+/// The unhashed identity basis of a message that survives a move between
+/// folders: its normalized Message-ID, or without one its sender, date and
+/// subject.
+pub fn identity_basis(msg: &Value) -> String {
     let id = val(msg, "/internetMessageId").trim().to_lowercase();
-    let basis = if id.is_empty() {
+    if id.is_empty() {
         format!("from:{}\n{}\n{}", sender(msg), val(msg, "/receivedDateTime"), val(msg, "/subject"))
     } else {
         format!("id:{id}")
-    };
-    format!("{:x}", Sha256::digest(basis.as_bytes()))
+    }
+}
+/// A message's keyed identity for `junk-filtered` records, using HMAC-SHA256
+/// with the store's `search_key` so keys on disk reveal neither Message-IDs
+/// nor sender/subject hashes.
+pub fn identity(key: &[u8], msg: &Value) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let basis = identity_basis(msg);
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+    mac.update(b"junk-filtered\0");
+    mac.update(basis.as_bytes());
+    format!("{:x}", mac.finalize().into_bytes())
+}
+/// Legacy unkeyed SHA-256 identity used by profiles before HMAC migration.
+pub fn legacy_identity(msg: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(identity_basis(msg).as_bytes()))
+}
+/// Whether a move target refers to the account's Junk folder (including Graph's
+/// well-known `"junkemail"` alias so rules saved before folder ID resolution
+/// cannot bypass `spare_safe`).
+pub fn is_junk_destination(target: &str, junk: &str) -> bool {
+    !junk.is_empty() && (target == junk || target.eq_ignore_ascii_case("junkemail"))
 }
 /// Drops the moves to Junk folder `junk` from a safe sender's actions;
 /// returns whether the sender is safe.
 pub fn spare_safe(actions: &mut Vec<Value>, msg: &Value, senders: &Senders, junk: &str) -> bool {
     let safe = senders.is_safe(&sender(msg));
     if safe {
-        actions.retain(|a| !(a["type"] == "move" && a["value"] == junk));
+        actions.retain(|a| {
+            !(a["type"] == "move" && a["value"].as_str().is_some_and(|v| is_junk_destination(v, junk)))
+        });
     }
     safe
 }
 
-/// The folder Bareed treats as Junk when a provider lists none: Graph's
-/// well-known name, which Graph accepts wherever a folder ID goes, or a
-/// "Junk" folder an IMAP server gets when mail is first moved there (marked
-/// `synthetic`; the IMAP provider names it in the server's personal
-/// namespace at the next sync, see `provider::imap::folders`).
+/// The folder Bareed treats as Junk when a provider lists none: an existing
+/// `spam`-role folder (upgraded from 0.6.3) or unroled top-level junk folder
+/// is promoted to `role: "junk"` instead of creating a duplicate; otherwise
+/// Graph's well-known name (resolved to its real ID on sync/move) or a
+/// synthetic `"Junk"` folder for IMAP.
 pub fn ensure_folder(provider: &str, folders: &mut Value) {
     let Some(list) = folders.as_array_mut() else { return };
     if list.iter().any(|f| f["role"] == ROLE) {
         return;
     }
+    // Upgrading from 0.6.3: IMAP saved "Spam" with role "spam".
+    if let Some(f) = list.iter_mut().find(|f| val(f, "/role").eq_ignore_ascii_case("spam")) {
+        f["role"] = json!(ROLE);
+        return;
+    }
     let (id, name) = if provider == "outlook" { ("junkemail", "Junk Email") } else { ("Junk", "Junk") };
-    // A folder of that name the provider listed is the one, whatever its role was.
-    if let Some(f) = list.iter_mut().find(|f| val(f, "/role").is_empty() && val(f, "/name").eq_ignore_ascii_case(name)) {
+    // A folder of that name (or another top-level junk/spam name) the provider
+    // listed is the one, whatever its role was.
+    if let Some(f) = list
+        .iter_mut()
+        .find(|f| val(f, "/role").is_empty() && val(f, "/name").eq_ignore_ascii_case(name))
+    {
+        f["role"] = json!(ROLE);
+        return;
+    }
+    if let Some(f) = list
+        .iter_mut()
+        .find(|f| val(f, "/role").is_empty() && junk_name(&val(f, "/name"), ""))
+    {
         f["role"] = json!(ROLE);
         return;
     }
@@ -328,6 +517,8 @@ mod tests {
 
     #[test]
     fn a_message_keeps_its_identity_across_folders() {
+        let key = [7u8; 32];
+        let other_key = [9u8; 32];
         let m = |id: &str, subject: &str| {
             json!({"internetMessageId":id,"subject":subject,"receivedDateTime":"2026-12-10T08:00:00+00:00",
                 "from":{"emailAddress":{"address":"Bad@X.test"}},"folder":"INBOX","remote":"r1"})
@@ -335,12 +526,13 @@ mod tests {
         let mut moved = m("<A@x.test>", "Offer");
         moved["folder"] = json!("Junk");
         moved["remote"] = json!("r2");
-        assert_eq!(identity(&m("<a@x.test>", "Offer")), identity(&moved));
-        assert_ne!(identity(&m("<a@x.test>", "Offer")), identity(&m("<b@x.test>", "Offer")));
+        assert_eq!(identity(&key, &m("<a@x.test>", "Offer")), identity(&key, &moved));
+        assert_ne!(identity(&key, &m("<a@x.test>", "Offer")), identity(&other_key, &moved), "keyed with search_key");
+        assert_ne!(identity(&key, &m("<a@x.test>", "Offer")), identity(&key, &m("<b@x.test>", "Offer")));
         // Without a Message-ID: sender, date and subject.
-        assert_eq!(identity(&m("", "Offer")), identity(&m("", "Offer")));
-        assert_ne!(identity(&m("", "Offer")), identity(&m("", "Other")));
-        assert!(!identity(&m("", "Offer")).contains("bad@x.test"));
+        assert_eq!(identity(&key, &m("", "Offer")), identity(&key, &m("", "Offer")));
+        assert_ne!(identity(&key, &m("", "Offer")), identity(&key, &m("", "Other")));
+        assert!(!identity(&key, &m("", "Offer")).contains("bad@x.test"));
     }
 
     #[test]
@@ -392,5 +584,104 @@ mod tests {
         assert!(!junk_name("INBOX.Projects.Spam", "INBOX."));
         assert!(!junk_name("Junk", "INBOX."), "outside the personal namespace");
         assert!(!junk_name("Spam.Reports", ""));
+    }
+
+    #[test]
+    fn upgrading_from_0_6_3_maps_spam_role_to_junk_without_duplicate() {
+        let mut upgraded = json!([
+            {"id":"INBOX","name":"INBOX","role":"inbox"},
+            {"id":"Spam","name":"Spam","role":"spam"}
+        ]);
+        ensure_folder("imap", &mut upgraded);
+        assert_eq!(upgraded.as_array().unwrap().len(), 2, "no duplicate Junk folder");
+        assert_eq!(upgraded[1], json!({"id":"Spam","name":"Spam","role":"junk"}));
+        let mut unroled_spam = json!([
+            {"id":"INBOX","name":"INBOX","role":"inbox"},
+            {"id":"Spam","name":"Spam","role":""}
+        ]);
+        ensure_folder("imap", &mut unroled_spam);
+        assert_eq!(unroled_spam.as_array().unwrap().len(), 2);
+        assert_eq!(unroled_spam[1]["role"], "junk");
+    }
+
+    #[test]
+    fn address_validation_rejects_bad_dots_and_normalizes_consistently() {
+        for bad in [
+            "",
+            "user@.example.com",
+            "user@example.com.",
+            "user@a..b.com",
+            "@.example.com",
+            "@example.com.",
+            "@a..b.com",
+            ".user@example.com",
+            "user.@example.com",
+            "u..ser@example.com",
+            "a@b@example.com",
+            "user@-bad.com",
+            "user@bad-.com",
+            "user@localhost",
+            "user @example.com",
+        ] {
+            assert_eq!(normalize_address(bad), None, "normalize_address({bad})");
+            if !bad.starts_with('@') && !bad.contains(' ') {
+                assert!(Senders::parse(bad).is_empty(), "parse({bad})");
+            }
+        }
+        for bad_domain in ["@.example.com", "@example.com.", "@a..b.com", "@-bad.com", "@bad-.com"] {
+            assert!(Senders::parse(bad_domain).is_empty(), "parse({bad_domain})");
+        }
+        // Consistent normalization across every entry point.
+        for raw in ["  <User.Name@Sub.Example.COM> ", "mailto:User.Name@Sub.Example.COM", "\"user.name@sub.example.com\""] {
+            assert_eq!(normalize_address(raw).as_deref(), Some("user.name@sub.example.com"), "{raw}");
+            assert_eq!(Senders::parse(raw), ["user.name@sub.example.com"], "{raw}");
+            assert_eq!(sender(&from(raw)), "user.name@sub.example.com", "{raw}");
+        }
+        let s = Senders { blocked: vec!["user.name@sub.example.com".into()], safe: vec![] };
+        assert!(s.is_blocked("  <User.Name@Sub.Example.COM> "));
+        assert!(s.is_blocked("mailto:User.Name@Sub.Example.COM"));
+    }
+
+    #[test]
+    fn parsing_and_paging_5000_senders_is_linear_and_preserves_all_pages() {
+        let mut raw_blocked = String::new();
+        let mut raw_safe = String::new();
+        for i in 0..MAX_ENTRIES {
+            raw_blocked.push_str(&format!("b{i}@spam.test, b{i}@spam.test\n"));
+        }
+        raw_blocked.push_str("overlap@safe.test\n");
+        for i in 0..500 {
+            raw_safe.push_str(&format!("s{i}@safe.test\n"));
+        }
+        raw_safe.push_str("overlap@safe.test\n");
+        let parsed = Senders::from_text(&raw_blocked, &raw_safe);
+        assert_eq!(parsed.blocked.len(), MAX_ENTRIES);
+        assert_eq!(parsed.safe.len(), 501);
+        assert!(!parsed.blocked.contains(&"overlap@safe.test".to_owned()));
+
+        let mut paged = PagedSenders::new(&parsed, 3);
+        assert_eq!(paged.page_count(), MAX_ENTRIES / PAGE_SIZE);
+        assert_eq!(paged.blocked_page().lines().count(), PAGE_SIZE);
+        assert!(paged.blocked_page().len() < 4096, "page stays small for the UI editor");
+        // Edit page 1 (entries 100..200): replace with a single address.
+        paged.page = 1;
+        paged.apply_page("edited@page1.test", &paged.safe_page());
+        let final_lists = paged.into_senders();
+        assert_eq!(final_lists.blocked.len(), MAX_ENTRIES - PAGE_SIZE + 1);
+        assert_eq!(final_lists.blocked[0], "b0@spam.test", "page 0 untouched");
+        assert_eq!(final_lists.blocked[100], "edited@page1.test");
+        assert_eq!(final_lists.blocked[101], "b200@spam.test", "pages 2..49 untouched");
+    }
+
+    #[test]
+    fn spare_safe_recognizes_graph_junkemail_alias() {
+        let s = Senders { blocked: vec![], safe: vec!["friend@x.test".into()] };
+        let mut actions = vec![
+            json!({"type":"flag"}),
+            json!({"type":"move","value":"junkemail"}),
+            json!({"type":"move","value":"real-junk-id"}),
+        ];
+        assert!(spare_safe(&mut actions, &from("friend@x.test"), &s, "real-junk-id"));
+        assert_eq!(actions, [json!({"type":"flag"})]);
     }
 }

@@ -184,12 +184,19 @@ impl<'a> Transport<'a> {
         Ok(())
     }
     fn read(&mut self) -> Result<Value> {
+        use std::io::Read;
         loop {
-            let mut line = String::new();
-            if self.reader.read_line(&mut line)? == 0 {
+            let mut buf = Vec::new();
+            let n = (&mut self.reader)
+                .take((crate::provider::MAX_IPC_LINE + 1) as u64)
+                .read_until(b'\n', &mut buf)?;
+            if n == 0 {
                 return Err("The mail provider process ended before confirming the operation.".into());
             }
-            let event: Value = serde_json::from_str(&line)?;
+            if buf.len() > crate::provider::MAX_IPC_LINE {
+                return Err("The mail provider sent an oversized IPC response.".into());
+            }
+            let event: Value = serde_json::from_slice(&buf)?;
             // Rotated sign-in tokens are saved before anything that depends on them.
             if let Some(patch) = event.get("credentials") {
                 if !self.account.is_empty() {
@@ -263,6 +270,16 @@ fn folder_name(config: &Value, id: &str) -> String {
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| id.to_owned())
 }
+/// The small metadata subset `imap::locate` needs to tell a candidate message
+/// apart, keeping bodies, HTML and attachments off the provider IPC pipe.
+pub(crate) fn reconcile_identity(m: &Value) -> Value {
+    json!({
+        "internetMessageId": val(m, "/internetMessageId"),
+        "subject": val(m, "/subject"),
+        "receivedDateTime": val(m, "/receivedDateTime"),
+        "from": {"emailAddress": {"address": val(m, "/from/emailAddress/address")}},
+    })
+}
 /// Sends the change queue to the server, oldest first. A change that fails
 /// for a passing reason stays queued, with every later change of the same
 /// message, for the next round. A change the server refuses for good, or
@@ -299,6 +316,7 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
         Ok(())
     }
     // A message located in one pass replays its waiting changes in the next.
+    let mut throttled_out = false;
     for _ in 0..3 {
         // Messages whose place on the server isn't known: their changes are
         // not sent anywhere until it is.
@@ -316,19 +334,39 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 if failed.contains(&id) || unplaced.contains(&id) || !s.is_queued(&key)? {
                     continue;
                 }
+                let is_move = job["action"]["type"] == "move";
+                // Coalesce chained moves (e.g. A -> Junk -> B) before sending
+                // anything so an intermediate move isn't sent or dropped on refusal.
+                if is_move && s.coalesce_move(account, &id, &key)? {
+                    continue;
+                }
+                let m = match s.mail_record(account, &id) {
+                    Ok(Some(m)) => m,
+                    // Orphan op whose Mail record is gone: drop it so it never
+                    // bricks the rest of the account's queue.
+                    Ok(None) => {
+                        s.drop_orphan(account, &id, &key)?;
+                        continue;
+                    }
+                    Err(e) => {
+                        failed.insert(id);
+                        first_error.get_or_insert_with(|| e.to_string());
+                        continue;
+                    }
+                };
                 open(s, config, &mut transport)?;
                 let t = transport.as_mut().unwrap();
-                let m = s.record(account, "Mail", &id)?;
                 let action = for_server(&job["action"], synthetic_junk.as_deref());
-                t.write(&json!({"remote":m["remote"],"action":action,"message":m}))?;
+                // Send only the remote ID and action — never the full Mail record.
+                t.write(&json!({"remote":m["remote"],"action":action}))?;
                 let ack = t.read()?;
                 let Some(raw) = ack["error"].as_str() else {
-                    s.ack(account, &id, &key, &required(&ack, "/remote")?)?;
+                    s.ack_with_folder(account, &id, &key, &required(&ack, "/remote")?, ack["folder"].as_str())?;
                     continue;
                 };
                 let error = raw.trim().trim_end_matches('.');
-                let is_move = job["action"]["type"] == "move";
-                let target = folder_name(config, &val(&job, "/action/value"));
+                let target_id = val(&job, "/action/value");
+                let target = folder_name(config, &target_id);
                 if ack["gone"] == true && is_move {
                     s.unqueue(account, &id, &key, true)?;
                     unplaced.insert(id.clone());
@@ -338,18 +376,36 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                     s.recheck(account, &id)?;
                     unplaced.insert(id.clone());
                 } else if ack["refused"] == true && is_move {
-                    s.unqueue(account, &id, &key, true)?;
+                    // Keep any move queued concurrently after this in-flight move;
+                    // offline chains were already coalesced above.
+                    s.unqueue(account, &id, &key, false)?;
+                    s.recheck_with_moved(account, &id, Some(&target_id))?;
                     unplaced.insert(id.clone());
                     let line = format!("The server refused to move a message to {target}: {error}.");
                     notes.push((id, target, line));
                 } else if ack["refused"] == true {
+                    // Reconcile refused non-move ops on both Graph and IMAP so
+                    // Graph's delta sync doesn't leave local flags stuck stale.
                     s.unqueue(account, &id, &key, false)?;
+                    s.recheck(account, &id)?;
+                    unplaced.insert(id.clone());
                     first_error.get_or_insert_with(|| format!("The server refused a change: {error}."));
+                } else if ack["throttled"] == true {
+                    failed.insert(id);
+                    first_error.get_or_insert_with(|| raw.to_owned());
+                    throttled_out = true;
+                    break;
                 } else {
                     failed.insert(id);
                     first_error.get_or_insert_with(|| raw.to_owned());
                 }
             }
+            if throttled_out {
+                break;
+            }
+        }
+        if throttled_out {
+            break;
         }
         // File marked messages where the server has them.
         let mut located = false;
@@ -384,7 +440,7 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
                 .or_else(|| Some(s.recheck_note(account, &id).ok()?["moved"].clone()).filter(|m| m.is_string()));
             open(s, config, &mut transport)?;
             let t = transport.as_mut().unwrap();
-            t.write(&json!({"reconcile":true,"remote":m["remote"],"message":m}))?;
+            t.write(&json!({"reconcile":true,"remote":m["remote"],"message":reconcile_identity(&m)}))?;
             let place = t.read()?;
             let note = notes.iter().position(|n| n.0 == id).map(|i| notes.remove(i));
             let unsure = place["unsure"].as_str().or(place["error"].as_str());
@@ -407,8 +463,18 @@ fn drain_at(s: &Store, account: &str, config: &Value, now: i64) -> Result<()> {
             }
             match s.settle(account, &id, &place) {
                 Ok(true) => located = true,
-                Ok(false) => continue,
+                Ok(false) => {
+                    // Put the note back so a refused-move report isn't lost when
+                    // settle defers (e.g. another copy under that remote key is dirty).
+                    if let Some(n) = note {
+                        notes.push(n);
+                    }
+                    continue;
+                }
                 Err(e) => {
+                    if let Some(n) = note {
+                        notes.push(n);
+                    }
                     first_error.get_or_insert_with(|| e.to_string());
                     continue;
                 }
@@ -571,20 +637,31 @@ fn placement(s: &Store, account: &str, b: &Value) -> Result<Value> {
 /// conversation row carries everyone's) to the inbox. Each move goes to the
 /// server through the change queue.
 fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
-    let address = val(b, "/address");
+    let address = crate::junk::normalize_address(&val(b, "/address")).ok_or(crate::junk::NO_ADDRESS)?;
     let block = match val(b, "/list").as_str() {
         "blocked" => true,
         "safe" => false,
         _ => return Err("Unknown sender list.".into()),
     };
-    let senders = s.change_junk_senders(account, |list| if block { list.block(&address) } else { list.trust(&address) })?;
     let mut config = s.config(account)?;
+    let requested_folder = val(b, "/folder");
+    if block
+        && (requested_folder == "@star"
+            || config["folders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|f| f["id"] == requested_folder && f["role"] == "label"))
+    {
+        return Err("Block sender isn't available in Starred or label views. Open the message's folder first.".into());
+    }
+    let (senders, version) =
+        s.change_junk_senders(account, |list| if block { list.block(&address) } else { list.trust(&address) })?;
     let junk = Store::folder_with_role(&mut config, crate::junk::ROLE).unwrap_or_default();
     let inbox = Store::folder_with_role(&mut config, "inbox").unwrap_or_default();
-    let address = address.trim().to_lowercase();
     let status = if block {
         let mut folders = vec![inbox];
-        folders.push(val(b, "/folder"));
+        folders.push(requested_folder);
         folders.retain(|f| !f.is_empty());
         folders.dedup();
         let moved = s.junk_sender_mail(account, &address, &folders, &junk)?;
@@ -595,14 +672,18 @@ fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
         }
     } else {
         let ids: Vec<String> = b["messages"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-        let moved = s.move_sender_mail(account, &address, &ids, &junk, &inbox)?;
+        let mut moved = s.move_sender_mail(account, &address, &ids, &junk, &inbox)?;
+        // Rescue messages still sitting under Graph's well-known "junkemail" alias.
+        if config["provider"] == "outlook" && !junk.eq_ignore_ascii_case("junkemail") {
+            moved += s.move_sender_mail(account, &address, &ids, "junkemail", &inbox)?;
+        }
         if moved > 0 {
             format!("Bareed won't move mail from {address} to Junk. Moved back to the inbox.")
         } else {
             format!("Bareed won't move mail from {address} to Junk.")
         }
     };
-    Ok(json!({"ok":true,"junk":senders,"status":status}))
+    Ok(json!({"ok":true,"junk":senders,"version":version,"status":status}))
 }
 
 /// The calendar a new event goes to when none was picked: the default one,
@@ -963,9 +1044,19 @@ fn run(s: &Store, account: &str, req: Value) -> Result<Value> {
         }
         // The blocked and safe senders lists, from the account's settings.
         "junk-senders" => {
-            let senders = crate::junk::Senders::from_text(&val(b, "/blocked"), &val(b, "/safe"));
-            s.set_junk_senders(account, &senders)?;
-            return Ok(json!({"ok":true,"junk":senders,"status":"Junk email settings saved."}));
+            let senders = if b["blocked"].is_array() || b["safe"].is_array() {
+                let text = |v: &Value| {
+                    v.as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
+                        .unwrap_or_else(|| v.as_str().unwrap_or("").to_owned())
+                };
+                crate::junk::Senders::from_text(&text(&b["blocked"]), &text(&b["safe"]))
+            } else {
+                crate::junk::Senders::from_text(&val(b, "/blocked"), &val(b, "/safe"))
+            };
+            let expected = b["version"].as_u64();
+            let version = s.set_junk_senders_checked(account, &senders, expected)?;
+            return Ok(json!({"ok":true,"junk":senders,"version":version,"status":"Junk email settings saved."}));
         }
         "sender" => return junk_sender(s, account, b),
         "placement" => return placement(s, account, b),

@@ -1320,3 +1320,169 @@ fn graph_maps_junkemail_and_junk_actions_move_then_report() {
         ]
     );
 }
+
+#[test]
+fn imap_locate_normalizes_message_id_searches_both_forms_and_treats_odd_as_unsure() {
+    let key = imap::remote_key("INBOX", 42, 7);
+    let unsure = |answers: &[Value]| answers.len() == 1 && answers[0]["unsure"].is_string() && answers[0].get("gone").is_none();
+    // Server has the message in Archive with no angle brackets around its Message-ID.
+    let no_brackets = b"From: Bills <bills@example.test>\r\nSubject: Invoice-07.pdf\r\nMessage-ID: invoice-07@example.test\r\n\r\nAmount due".to_vec();
+    let (answers, _) = imap_queue(
+        ImapState { deleted: true, extra: vec![("Archive".into(), 14, no_brackets, INVOICE_DATE.into())], ..Default::default() },
+        &[json!({"reconcile":true,"remote":key,"message":invoice_record()})],
+    );
+    assert_eq!(answers, [json!({"remote":r#"["Archive",99,14]"#,"folder":"Archive"})]);
+
+    // Server has padding spaces inside angle brackets.
+    let padded = b"From: Bills <bills@example.test>\r\nSubject: Invoice-07.pdf\r\nMessage-ID: <  invoice-07@example.test  >\r\n\r\nAmount due".to_vec();
+    let (answers, _) = imap_queue(
+        ImapState { deleted: true, extra: vec![("Archive".into(), 15, padded, INVOICE_DATE.into())], ..Default::default() },
+        &[json!({"reconcile":true,"remote":key,"message":invoice_record()})],
+    );
+    assert_eq!(answers, [json!({"remote":r#"["Archive",99,15]"#,"folder":"Archive"})]);
+
+    // Local copy itself has bare or padded Message-ID; server has standard bracketed header.
+    for local_id in ["invoice-07@example.test", "  < invoice-07@example.test >  "] {
+        let mut msg = invoice_record();
+        msg["internetMessageId"] = json!(local_id);
+        let (answers, _) = imap_queue(
+            ImapState { elsewhere: Some("Archive".into()), ..Default::default() },
+            &[json!({"reconcile":true,"remote":key,"message":msg})],
+        );
+        assert_eq!(answers, [json!({"remote":r#"["Archive",99,12]"#,"folder":"Archive"})], "{local_id}");
+    }
+
+    // Empty or malformed/odd Message-IDs must always be `unsure`, never `gone`.
+    for odd in ["", "<>", "<   >", "<unbalanced@example.test", "unbalanced@example.test>", "<a b@example.test>", "<a@x><b@x>"] {
+        let mut msg = invoice_record();
+        msg["internetMessageId"] = json!(odd);
+        let (answers, _) = imap_queue(
+            ImapState { deleted: true, ..Default::default() },
+            &[json!({"reconcile":true,"remote":key,"message":msg})],
+        );
+        assert!(unsure(&answers), "{odd:?}: {answers:?}");
+    }
+
+    // Odd/incomplete SEARCH response from the server must be `unsure`, never `gone`.
+    let (answers, _) = imap_queue(
+        ImapState { deleted: true, odd_search: true, ..Default::default() },
+        &[json!({"reconcile":true,"remote":key,"message":invoice_record()})],
+    );
+    assert!(unsure(&answers), "{answers:?}");
+}
+
+#[test]
+fn graph_resolves_junkemail_well_known_folder_and_returns_real_folder_id() {
+    let (url, log) = http(|r| {
+        let (method, path, query, _) = parts(r);
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox-id","displayName":"Inbox"}).to_string()),
+            ("GET", "/v1.0/me/mailFolders/junkemail") => (200, json!({"id":"real-junk-id","displayName":"Junk Email"}).to_string()),
+            // `/me/mailFolders` omits the junk folder (e.g. hidden), yet well-known lookup resolved it.
+            ("GET", "/v1.0/me/mailFolders") => (200, json!({"value":[{"id":"inbox-id","displayName":"Inbox","childFolderCount":0}]}).to_string()),
+            ("GET", p) if p.starts_with("/v1.0/me/mailFolders/") => (404, json!({"error":{"code":"ErrorFolderNotFound"}}).to_string()),
+            ("GET", "/v1.0/me/messages/m1") if query == "$select=parentFolderId" => (200, json!({"parentFolderId":"inbox-id"}).to_string()),
+            ("GET", "/v1.0/me/messages/m2") if query == "$select=parentFolderId" => (200, json!({"parentFolderId":"real-junk-id"}).to_string()),
+            ("POST", "/v1.0/me/messages/m1/move") => (201, json!({"id":"m1","parentFolderId":"real-junk-id"}).to_string()),
+            _ => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+        }
+    });
+    let g = graph::Graph::new("live", &test_env(&url));
+    let folders = g.folders().unwrap();
+    assert!(folders.iter().any(|f| f["id"] == "real-junk-id" && f["role"] == "junk"), "{folders:?}");
+    log.lock().unwrap().clear();
+    let (events, result) = run_with(
+        json!({"op":"queue","config":outlook(&url, &url)}),
+        &[
+            // Moving to legacy "junkemail" alias resolves to real-junk-id and returns folder.
+            json!({"remote":"m1","action":crate::junk::move_to("junkemail", None)}),
+            // Replay when m2 is already in real-junk-id recognizes idempotency via resolved ID.
+            json!({"remote":"m2","action":crate::junk::move_to("junkemail", Some("junk"))}),
+            Value::Null,
+        ],
+    );
+    result.unwrap();
+    assert_eq!(
+        &events[1..],
+        [
+            json!({"remote":"m1","folder":"real-junk-id"}),
+            json!({"remote":"m2","folder":"real-junk-id"}),
+            json!({"ok":true}),
+        ]
+    );
+    let moves: Vec<Value> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(parts)
+        .filter(|p| p.0 == "POST" && p.1.ends_with("/move"))
+        .map(|p| p.3)
+        .collect();
+    assert_eq!(moves, [json!({"destinationId":"real-junk-id"})], "m2 already in real-junk-id wasn't moved again");
+}
+
+#[test]
+fn graph_folder_not_found_404_is_refused_and_never_deletes() {
+    use super::{outcome, Outcome};
+    let status = |code: u16, name: &str| -> Box<dyn std::error::Error> { Box::new(graph::Status(code, name.into())) };
+    assert_eq!(outcome(status(404, "ErrorFolderNotFound").as_ref()), Outcome::Refused);
+    assert_eq!(outcome(status(404, "").as_ref()), Outcome::Retry);
+    assert_eq!(outcome(status(404, "ErrorItemNotFound").as_ref()), Outcome::Gone);
+    assert_eq!(outcome(status(410, "ErrorFolderNotFound").as_ref()), Outcome::Refused);
+
+    let (url, _) = http(|r| {
+        let (method, path, _, _) = parts(r);
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/v1.0/me/messages/m1") => (200, json!({"id":"m1","parentFolderId":"inbox-id","isRead":false}).to_string()),
+            ("POST", "/v1.0/me/messages/m1/move") => (404, json!({"error":{"code":"ErrorFolderNotFound"}}).to_string()),
+            ("GET", "/v1.0/me/messages/m-odd") => (404, json!({"error":{"code":"ErrorFolderNotFound"}}).to_string()),
+            ("GET", "/v1.0/me/messages/m-empty404") => (404, json!({}).to_string()),
+            ("GET", "/v1.0/me/messages/m-gone") => (404, json!({"error":{"code":"ErrorItemNotFound"}}).to_string()),
+            _ => (500, "{}".into()),
+        }
+    });
+    let (events, result) = run_with(
+        json!({"op":"queue","config":outlook(&url, &url)}),
+        &[
+            json!({"remote":"m1","action":{"type":"move","value":"deleted-folder"}}),
+            json!({"reconcile":true,"remote":"m-odd"}),
+            json!({"reconcile":true,"remote":"m-empty404"}),
+            json!({"reconcile":true,"remote":"m-gone"}),
+            Value::Null,
+        ],
+    );
+    result.unwrap();
+    assert_eq!(events[1]["refused"], true, "ErrorFolderNotFound on move is refused, not gone: {}", events[1]);
+    assert_eq!(events[1].get("gone"), None);
+    assert!(events[2]["unsure"].is_string() && events[2].get("gone").is_none(), "locate ErrorFolderNotFound is unsure: {}", events[2]);
+    assert!(events[3]["unsure"].is_string() && events[3].get("gone").is_none(), "locate bare 404 is unsure: {}", events[3]);
+    assert_eq!(events[4], json!({"gone":true}), "ErrorItemNotFound confirms gone");
+}
+
+#[test]
+fn graph_exceeded_message_limit_and_quota_exceeded_are_throttles() {
+    use super::{failure, outcome, Outcome};
+    let status = |code: u16, name: &str| -> Box<dyn std::error::Error> { Box::new(graph::Status(code, name.into())) };
+    for (code, name) in [
+        (400, "ErrorExceededMessageLimit"),
+        (403, "ErrorExceededMessageLimit"),
+        (400, "ErrorQuotaExceeded"),
+        (403, "ErrorQuotaExceeded"),
+        (429, "TooManyRequests"),
+    ] {
+        let e = status(code, name);
+        assert_eq!(outcome(e.as_ref()), Outcome::Retry, "{code} {name}");
+        let ans = failure(e.as_ref());
+        assert_eq!(ans["throttled"], true, "{code} {name}: {ans}");
+        assert_eq!(ans.get("refused"), None);
+    }
+}
+
+#[test]
+fn imap_apply_checks_source_before_creating_synthetic_junk_folder() {
+    let key = imap::remote_key("INBOX", 42, 7);
+    let junk = json!({"remote":key,"action":{"type":"move","value":"Junk","create":true}});
+    let (answers, state) = imap_queue(ImapState { deleted: true, ..Default::default() }, &[junk]);
+    assert_eq!(answers[0]["gone"], true, "{}", answers[0]);
+    assert!(state.lock().unwrap().created.is_empty(), "CREATE must not run when the source message is gone");
+}

@@ -204,6 +204,7 @@ impl Graph {
     }
     pub fn folders(&self) -> Result<Vec<Value>> {
         let mut roles = std::collections::HashMap::new();
+        let mut junk_folder: Option<(String, String)> = None;
         for (name, role) in [
             ("inbox", "inbox"),
             ("deleteditems", "trash"),
@@ -212,9 +213,15 @@ impl Graph {
             ("drafts", "drafts"),
             ("junkemail", crate::junk::ROLE),
         ] {
-            match self.req("GET", &format!("/me/mailFolders/{name}"), &[("$select", "id")], None) {
+            match self.req("GET", &format!("/me/mailFolders/{name}"), &[("$select", "id,displayName")], None) {
                 Ok(r) => {
-                    roles.insert(val(&r, "/id"), role);
+                    let id = val(&r, "/id");
+                    if !id.is_empty() {
+                        roles.insert(id.clone(), role);
+                        if role == crate::junk::ROLE {
+                            junk_folder = Some((id, val(&r, "/displayName")));
+                        }
+                    }
                 }
                 Err(e) if status_of(e.as_ref()) == Some(404) && role != "inbox" => {}
                 Err(e) => return Err(e),
@@ -222,6 +229,15 @@ impl Graph {
         }
         let mut out = vec![];
         self.visit("/me/mailFolders", "", &roles, &mut out)?;
+        // If Graph resolved the well-known junkemail folder to its real ID but
+        // `/me/mailFolders` didn't list it (for instance a hidden folder), keep
+        // the real folder ID rather than falling back to the synthetic alias.
+        if !out.iter().any(|f| f["role"] == crate::junk::ROLE) {
+            if let Some((id, name)) = junk_folder {
+                let name = if name.is_empty() { "Junk Email".to_owned() } else { name };
+                out.push(json!({"id":id,"name":name,"role":crate::junk::ROLE}));
+            }
+        }
         Ok(out)
     }
     fn visit(
@@ -251,26 +267,42 @@ impl Graph {
         }
         Ok(())
     }
-    /// Replays one queued local change; returns the message's ID afterwards.
-    pub fn apply(&self, remote: &str, action: &Value) -> Result<String> {
+    /// Resolves Graph's well-known `"junkemail"` alias to the mailbox's actual
+    /// Junk Email folder ID so comparisons and stored folders use the real ID.
+    fn resolve_folder(&self, id: &str) -> Result<String> {
+        if id.eq_ignore_ascii_case("junkemail") {
+            let r = self.req("GET", "/me/mailFolders/junkemail", &[("$select", "id")], None)?;
+            let resolved = val(&r, "/id");
+            if resolved.is_empty() {
+                return Err("Microsoft didn't return the Junk Email folder ID.".into());
+            }
+            return Ok(resolved);
+        }
+        Ok(id.to_owned())
+    }
+    /// Replays one queued local change; returns the message's ID afterwards and,
+    /// for moves, the destination folder's actual ID on Graph.
+    pub fn apply(&self, remote: &str, action: &Value) -> Result<(String, Option<String>)> {
         let path = format!("/me/messages/{}", quote(remote));
         let value = val(action, "/value");
         let patch = match val(action, "/type").as_str() {
             "move" => {
+                let dest = self.resolve_folder(&value)?;
                 let current = self.req("GET", &path, &[("$select", "parentFolderId")], None)?;
-                if val(&current, "/parentFolderId") == value {
+                if val(&current, "/parentFolderId") == dest {
                     // Already there: a replay of a move that went through,
                     // whose report (if any) was sent with it.
-                    return Ok(remote.to_owned());
+                    return Ok((remote.to_owned(), Some(dest)));
                 }
-                let moved = self.req("POST", &format!("{path}/move"), &[], Some(&json!({"destinationId":value})))?;
+                let moved = self.req("POST", &format!("{path}/move"), &[], Some(&json!({"destinationId":dest})))?;
                 let id = val(&moved, "/id");
+                let folder = Some(val(&moved, "/parentFolderId")).filter(|f| !f.is_empty()).unwrap_or(dest);
                 // The user's own Junk or Not junk is also reported to
                 // Microsoft, once: only by the attempt that moved it.
                 if let Some(report) = action["report"].as_str() {
                     self.report(&id, report);
                 }
-                return Ok(id);
+                return Ok((id, Some(folder)));
             }
             "categorize" => {
                 let current = self.req("GET", &path, &[("$select", "categories")], None)?;
@@ -290,23 +322,42 @@ impl Graph {
             _ => return Err("Unknown change.".into()),
         };
         self.req("PATCH", &path, &[], Some(&patch))?;
-        Ok(remote.to_owned())
+        Ok((remote.to_owned(), None))
     }
-    /// Where Microsoft has a message now, for the change queue: its ID and
-    /// folder (`remote`, `folder`), or `gone` once it no longer exists.
+    /// Where Microsoft has a message now, for the change queue: its ID, folder
+    /// and current server flags (`remote`, `folder`, and when returned `isRead`,
+    /// `flagged`, `categories`), or `gone` only when Microsoft confirms the item
+    /// itself no longer exists (`ErrorItemNotFound` / 410). A missing folder
+    /// (`ErrorFolderNotFound`) or other unexpected 404 is `unsure`, never `gone`.
     pub fn locate(&self, remote: &str) -> Result<Value> {
         let path = format!("/me/messages/{}", quote(remote));
-        match self.req("GET", &path, &[("$select", "id,parentFolderId")], None) {
+        match self.req("GET", &path, &[("$select", "id,parentFolderId,isRead,flag,categories")], None) {
             Ok(m) => {
                 let folder = val(&m, "/parentFolderId");
                 if folder.is_empty() {
                     return Err("Microsoft didn't say which folder the message is in. Try again.".into());
                 }
                 let id = Some(val(&m, "/id")).filter(|i| !i.is_empty()).unwrap_or_else(|| remote.to_owned());
-                Ok(json!({"remote":id,"folder":folder}))
+                let mut out = json!({"remote":id,"folder":folder});
+                if m["isRead"].is_boolean() {
+                    out["isRead"] = m["isRead"].clone();
+                }
+                if m.get("flag").is_some() {
+                    out["flagged"] = json!(m["flag"]["flagStatus"] == "flagged");
+                }
+                if m["categories"].is_array() {
+                    out["categories"] = m["categories"].clone();
+                }
+                Ok(out)
             }
-            Err(e) if matches!(status_of(e.as_ref()), Some(404 | 410)) => Ok(json!({"gone":true})),
-            Err(e) => Err(e),
+            Err(e) => match e.downcast_ref::<Status>() {
+                Some(s) if s.0 == 404 && s.1.eq_ignore_ascii_case("ErrorItemNotFound") => Ok(json!({"gone":true})),
+                Some(s) if s.0 == 410 && !s.1.eq_ignore_ascii_case("ErrorFolderNotFound") => Ok(json!({"gone":true})),
+                Some(s) if s.0 == 404 || (matches!(s.0, 400 | 403) && !super::throttled(&s.1)) => {
+                    Ok(json!({"unsure":e.to_string()}))
+                }
+                _ => Err(e),
+            },
         }
     }
     /// Reports a message Bareed already moved as junk or not junk, with

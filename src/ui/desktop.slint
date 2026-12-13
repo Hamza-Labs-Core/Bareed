@@ -4,7 +4,7 @@ export struct Row { title: string, subtitle: string, meta: string, unread: bool,
 // One message of the conversation in the reading pane, other than the one shown in full.
 export struct ThreadItem { sender: string, info: string, preview: string, text: string, open: bool, unread: bool }
 export struct Nav { name: string, icon-index: int }
-export struct Field { label: string, value: string, secret: bool, choices:[string] }
+export struct Field { label: string, value: string, secret: bool, multiline: bool, choices:[string] }
 export struct CalDay { label: string, in-month: bool, today: bool, selected: bool, more: int }
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
 export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
@@ -475,7 +475,8 @@ export component Desktop inherits Window {
                     VerticalLayout{spacing:8px;alignment:start;
                         for field[i] in root.fields: VerticalLayout{spacing:3px;
                             Label{text:field.label;color:Colors.body;height:20px;}
-                            if field.choices.length==0: LineEdit{text:field.value;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
+                            if field.choices.length==0 && !field.multiline: LineEdit{text:field.value;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
+                            if field.choices.length==0 && field.multiline: TextEdit{preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
                             if field.choices.length>0: ComboBox{model:field.choices;current-value:field.value;accessible-label:field.label;selected(s)=>{root.change-field(i,s);}}
                         }
                         if root.has-body: TextEdit{preferred-height:170px;text<=>root.editor-body;wrap:word-wrap;accessible-label:"Message body";}

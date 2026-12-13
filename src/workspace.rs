@@ -21,6 +21,12 @@ fn field(label: &str, value: String) -> Field {
         ..Default::default()
     }
 }
+fn multiline_field(label: &str, value: String) -> Field {
+    Field {
+        multiline: true,
+        ..field(label, value)
+    }
+}
 /// A choice field showing `current`, which should be one of `options`.
 fn choose_value(label: &str, options: &[&str], current: String) -> Field {
     Field {
@@ -30,8 +36,8 @@ fn choose_value(label: &str, options: &[&str], current: String) -> Field {
 }
 const INVITE: &str = "Invite people (email addresses, separated by commas)";
 const RESPOND: &str = "Respond to invitation";
-const JUNK_BLOCKED: &str = "Blocked senders: mail from them goes to Junk (separate with commas)";
-const JUNK_SAFE: &str = "Safe senders: never moved to Junk (separate with commas)";
+const JUNK_BLOCKED: &str = "Blocked senders (one per line or comma-separated)";
+const JUNK_SAFE: &str = "Safe senders (one per line or comma-separated)";
 /// A message Microsoft confirmed is a meeting request the user can answer.
 /// Only these show the answer buttons; the confirmation is kept on the
 /// message by the "check-invitation" job.
@@ -170,6 +176,13 @@ pub struct Workspace {
     focus_open: bool,
     /// The account the open signature or automatic replies form is for.
     settings_account: String,
+    /// Paged editor state while the Junk email settings dialog is open.
+    junk_edit: Option<crate::junk::PagedSenders>,
+    /// Accounts with an in-flight `junk-senders` save so overlapping saves are prevented.
+    pub junk_saving: std::collections::HashSet<String>,
+    /// Highest junk-senders version applied per account so out-of-order worker
+    /// replies cannot overwrite newer state.
+    junk_versions: std::collections::HashMap<String, u64>,
     /// The automatic replies version each account's shown setting came from
     /// (see `Store::store_auto_replies`): an older answer arriving late is dropped.
     auto_reply_versions: std::collections::HashMap<String, u64>,
@@ -224,6 +237,9 @@ impl Workspace {
             focus: String::new(),
             focus_open: true,
             settings_account: String::new(),
+            junk_edit: None,
+            junk_saving: Default::default(),
+            junk_versions: Default::default(),
             auto_reply_versions: Default::default(),
             auto_reply_due: Default::default(),
         };
@@ -251,6 +267,11 @@ impl Workspace {
     fn in_junk(&self) -> bool {
         self.section == "Mail" && !self.folder.is_empty() && self.role(crate::junk::ROLE).as_deref() == Some(self.folder.as_str())
     }
+    /// Whether the current view is a virtual folder (`@star` or a Proton label)
+    /// where `Block sender` cannot move messages from the view's folder.
+    fn in_virtual_folder(&self) -> bool {
+        is_virtual_folder(&self.folder, &self.current().folders)
+    }
     /// Junk, Not junk, Block sender and Never block sender on the picked
     /// list row; the sender is the one of the message the reading pane shows.
     fn junk_command(&self, action: &str) -> Result<Option<Value>> {
@@ -271,6 +292,9 @@ impl Workspace {
                 target.job(&self.folder, json!({"type":"move","value":inbox,"report":"notJunk"}))
             }
             _ => {
+                if action == "Block sender" && self.in_virtual_folder() {
+                    return Err("Block sender isn't available in Starred or label views. Open the message's folder first.".into());
+                }
                 let address = crate::junk::sender(&self.selected);
                 if address.is_empty() {
                     return Err(crate::junk::NO_ADDRESS.into());
@@ -918,7 +942,12 @@ impl Workspace {
         self.form_version += 1;
         self.fields = fields;
         // Size the dialog to its content: title, actions, fields and an optional body.
-        let height = 150.0 + 75.0 * self.fields.len() as f32 + if body.is_some() { 190.0 } else { 0.0 };
+        let fields_height: f32 = self
+            .fields
+            .iter()
+            .map(|f| if f.multiline { 155.0 } else { 75.0 })
+            .sum();
+        let height = 150.0 + fields_height + if body.is_some() { 190.0 } else { 0.0 };
         ui.set_form_height(height.clamp(240.0, 680.0));
         ui.set_form_title(name.into());
         ui.set_fields(model(self.fields.clone()));
@@ -938,6 +967,7 @@ impl Workspace {
         ui.set_busy(false);
         self.fields.clear();
         self.editing.clear();
+        self.junk_edit = None;
         self.draft_base = Value::Null;
         self.compose_files.clear();
         self.compose_bytes = 0;
@@ -1091,20 +1121,11 @@ impl Workspace {
                 return Ok(Some(json!({"op":"placement","body":{"message":self.selected_id,"discard":discard}})));
             }
             "More" => {
-                let mut actions = vec![
-                    "Toggle read",
-                    "Toggle star",
-                    "Move",
-                    if self.in_junk() { "Not junk" } else { "Junk" },
-                    "Block sender",
-                    "Never block sender",
-                    "New folder",
-                    "Run on folder",
-                ];
-                // Only on a message the change queue couldn't place.
-                if self.kind() == "Mail" && !unplaced_note(&self.selected).is_empty() {
-                    actions.extend(["Retry placing", "Discard waiting changes"]);
-                }
+                let actions = more_actions(
+                    self.in_junk(),
+                    self.in_virtual_folder(),
+                    self.kind() == "Mail" && !unplaced_note(&self.selected).is_empty(),
+                );
                 self.dialog(ui, "Message actions", vec![choose("Action", &actions)], None, &["Cancel", "Continue"])
             }
             "Move" | "Run on folder" => {
@@ -1491,7 +1512,31 @@ impl Workspace {
                     "body":{"text":text,"newMessages":f(0) != "No","replies":f(1) != "No"}})));
             }
             "Junk email" => {
-                return Ok(Some(json!({"op":"junk-senders","account":self.settings_account,"body":{"blocked":f(0),"safe":f(1)}})));
+                if self.junk_saving.contains(&self.settings_account) {
+                    return Err("Wait for the previous Junk email settings save to finish.".into());
+                }
+                let blocked_text = f(0);
+                let safe_text = f(1);
+                let Some(edit) = self.junk_edit.as_mut() else {
+                    return Ok(Some(json!({"op":"junk-senders","account":self.settings_account,"body":{"blocked":blocked_text,"safe":safe_text}})));
+                };
+                edit.apply_page(&blocked_text, &safe_text);
+                if matches!(action, "Previous" | "Next") {
+                    let pages = edit.page_count();
+                    edit.page = if action == "Previous" {
+                        edit.page.saturating_sub(1)
+                    } else {
+                        (edit.page + 1).min(pages - 1)
+                    };
+                    if let Some(acc) = self.accounts.iter().find(|a| a.id == self.settings_account).cloned() {
+                        self.show_junk_page(&acc.email, &acc.provider, ui);
+                    }
+                    return Ok(None);
+                }
+                let version = edit.version;
+                let senders = edit.clone().into_senders();
+                return Ok(Some(json!({"op":"junk-senders","account":self.settings_account,
+                    "body":{"blocked":senders.blocked,"safe":senders.safe,"version":version}})));
             }
             "Automatic replies" => {
                 let change = auto_reply_change(&self.fields, ui.get_editor_body().as_str(), &self.draft_base)?;
@@ -1510,12 +1555,12 @@ impl Workspace {
                     );
                     return Ok(None);
                 }
-                let Some((local, domain)) = email.rsplit_once('@').filter(|(l, d)| !l.is_empty() && d.contains('.')) else {
+                let Some(normalized) = crate::junk::normalize_address(&email) else {
                     return Err("Enter your full email address, like name@example.com.".into());
                 };
-                let _ = local;
+                let (_, domain) = normalized.rsplit_once('@').unwrap();
                 self.setup_email = email.clone();
-                return match preset(&domain.to_lowercase()) {
+                return match preset(domain) {
                     Preset::Microsoft => Ok(Some(
                         json!({"op":"account","body":{"provider":"outlook","loginHint":email}}),
                     )),
@@ -1782,17 +1827,12 @@ impl Workspace {
             return Ok(Some(json!({"op":"auto-replies-read","account":acc.id})));
         }
         if action == "Junk email" {
-            self.dialog(
-                ui,
-                "Junk email",
-                vec![field(JUNK_BLOCKED, acc.junk.blocked.join(", ")), field(JUNK_SAFE, acc.junk.safe.join(", "))],
-                None,
-                &["Cancel", "Save"],
-            );
+            if self.junk_saving.contains(&acc.id) {
+                return Err("Wait for the previous Junk email settings save to finish.".into());
+            }
             self.settings_account = acc.id.clone();
-            ui.set_form_title(format!("Junk email for {}", acc.email).into());
-            let note = if acc.provider == "outlook" { crate::junk::MICROSOFT_NOTE } else { crate::junk::NOTE };
-            ui.set_status(note.into());
+            self.junk_edit = Some(crate::junk::PagedSenders::new(&acc.junk, acc.junk_version));
+            self.show_junk_page(&acc.email, &acc.provider, ui);
             return Ok(None);
         }
         let yes_no = |on: bool| if on { ["Yes", "No"] } else { ["No", "Yes"] };
@@ -1811,6 +1851,29 @@ impl Workspace {
         ui.set_form_title(format!("Signature for {}", acc.email).into());
         ui.set_status("Plain text. Bareed adds it below what you write, after a \"-- \" line, and above quoted text.".into());
         Ok(None)
+    }
+    /// Renders the current page of `self.junk_edit` into the Junk email dialog.
+    fn show_junk_page(&mut self, email: &str, provider: &str, ui: &Desktop) {
+        let Some(edit) = self.junk_edit.as_ref() else { return };
+        let pages = edit.page_count();
+        let blocked_label = crate::junk::PagedSenders::label(JUNK_BLOCKED, edit.blocked.len(), edit.page, pages);
+        let safe_label = crate::junk::PagedSenders::label(JUNK_SAFE, edit.safe.len(), edit.page, pages);
+        let fields = vec![
+            multiline_field(&blocked_label, edit.blocked_page()),
+            multiline_field(&safe_label, edit.safe_page()),
+        ];
+        let mut actions = vec!["Cancel"];
+        if edit.page > 0 {
+            actions.push("Previous");
+        }
+        if edit.page + 1 < pages {
+            actions.push("Next");
+        }
+        actions.push("Save");
+        self.dialog(ui, "Junk email", fields, None, &actions);
+        ui.set_form_title(format!("Junk email for {email}").into());
+        let note = if provider == "outlook" { crate::junk::MICROSOFT_NOTE } else { crate::junk::NOTE };
+        ui.set_status(note.into());
     }
     /// The automatic replies form, filled with the setting just read for `account`.
     pub fn auto_replies_form(&mut self, account: &str, setting: &Value, ui: &Desktop) {
@@ -1876,8 +1939,14 @@ impl Workspace {
                 Err(_) => return,
             },
             "junk-senders" | "sender" => {
+                if !newest_junk_senders(&mut self.junk_versions, account, v) {
+                    return;
+                }
                 if let Ok(junk) = serde_json::from_value(v["junk"].clone()) {
                     acc.junk = junk;
+                    if let Some(version) = v["version"].as_u64() {
+                        acc.junk_version = version;
+                    }
                 }
                 return;
             }
@@ -2239,6 +2308,40 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
         change["externalReplyMessage"] = json!(external);
     }
     Ok(change)
+}
+/// Whether `folder` is a virtual view (`@star` or a Proton label) where
+/// `Block sender` cannot move mail out of that view.
+pub(crate) fn is_virtual_folder(folder: &str, folders: &[(String, String, String)]) -> bool {
+    folder == "@star" || folders.iter().any(|f| f.0 == folder && f.2 == "label")
+}
+/// Actions offered in the message `More` menu.
+pub(crate) fn more_actions(in_junk: bool, virtual_folder: bool, unplaced: bool) -> Vec<&'static str> {
+    let mut actions = vec![
+        "Toggle read",
+        "Toggle star",
+        "Move",
+        if in_junk { "Not junk" } else { "Junk" },
+    ];
+    if !virtual_folder {
+        actions.push("Block sender");
+    }
+    actions.extend(["Never block sender", "New folder", "Run on folder"]);
+    if unplaced {
+        actions.extend(["Retry placing", "Discard waiting changes"]);
+    }
+    actions
+}
+/// Whether a `junk-senders` / `sender` worker reply is at least as new as the
+/// last one applied for `account`, so out-of-order worker replies never clobber
+/// fresher sender lists on the UI thread.
+pub(crate) fn newest_junk_senders(shown: &mut std::collections::HashMap<String, u64>, account: &str, v: &Value) -> bool {
+    let version = v["version"].as_u64().unwrap_or(0);
+    let seen = shown.entry(account.to_owned()).or_insert(0);
+    if version < *seen {
+        return false;
+    }
+    *seen = version;
+    true
 }
 /// Whether an automatic replies answer (a read or a save, see `jobs`) is
 /// the newest for `account`: a read a change overtook ("stale") never is,
@@ -2868,5 +2971,31 @@ mod account_settings_tests {
         assert_eq!(shown["a"], 2);
         assert!(newest_auto_replies(&mut shown, "a", &answer(2, false)), "a later read at the same version");
         assert!(newest_auto_replies(&mut shown, "b", &answer(0, false)), "accounts are separate");
+    }
+
+    #[test]
+    fn block_sender_is_hidden_in_starred_and_proton_label_views() {
+        let folders = vec![
+            ("INBOX".into(), "INBOX".into(), "inbox".into()),
+            ("Labels/Work".into(), "Labels/Work".into(), "label".into()),
+            ("Junk".into(), "Junk".into(), "junk".into()),
+        ];
+        assert!(is_virtual_folder("@star", &folders));
+        assert!(is_virtual_folder("Labels/Work", &folders));
+        assert!(!is_virtual_folder("INBOX", &folders));
+        assert!(!is_virtual_folder("Junk", &folders));
+        assert!(more_actions(false, false, false).contains(&"Block sender"));
+        assert!(!more_actions(false, true, false).contains(&"Block sender"));
+        assert!(more_actions(false, true, false).contains(&"Never block sender"));
+    }
+
+    #[test]
+    fn stale_junk_senders_worker_reply_does_not_overwrite_newer_version() {
+        let mut shown = std::collections::HashMap::new();
+        assert!(newest_junk_senders(&mut shown, "a", &json!({"version":2})));
+        assert!(!newest_junk_senders(&mut shown, "a", &json!({"version":1})), "out-of-order reply dropped");
+        assert!(newest_junk_senders(&mut shown, "a", &json!({"version":2})));
+        assert!(newest_junk_senders(&mut shown, "a", &json!({"version":3})));
+        assert!(newest_junk_senders(&mut shown, "b", &json!({"version":1})));
     }
 }

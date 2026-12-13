@@ -151,6 +151,8 @@ pub struct Account {
     pub auto_replies: Value,
     /// Blocked and safe senders (see `junk`).
     pub junk: crate::junk::Senders,
+    /// Monotonic version of `junk`, bumped on every save or block/trust.
+    pub junk_version: u64,
 }
 /// How long the queue waits to look again for a message it couldn't place,
 /// after `attempts` lookups that couldn't: the next sync after the first,
@@ -227,6 +229,9 @@ pub fn uid() -> String {
 /// A save started from a copy of a draft that has been saved again since.
 pub const STALE_DRAFT: &str =
     "This draft was saved again after you opened it. Close it and open the draft again to see the latest version.";
+/// A Junk email settings save started from an older copy of the sender lists.
+pub const STALE_JUNK_SENDERS: &str =
+    "Blocked or safe senders changed while this dialog was open. Reopen Junk email settings to review and save again.";
 /// A change counter threads can wait on. The store bumps `calendar` on every
 /// change to events, calendar lists or calendar visibility, so the reminder
 /// clock wakes at once for those and sleeps through mail traffic.
@@ -417,12 +422,76 @@ impl Store {
         store.resync_outlook_for_html()?;
         store.index_queue()?;
         store.plan_outlook_conversations()?;
+        store.migrate_junk_filtered()?;
         // A profile without mail has nothing to index.
         let indexed = key(&["settings", "conversation-index"]);
         if store.db.get(&indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
             store.db.put(indexed, b"1")?;
         }
         Ok(store)
+    }
+    /// Profiles before HMAC-keyed `junk-filtered` keys stored unkeyed SHA-256
+    /// digests in RocksDB keys. Wrap every legacy key with `search_key`
+    /// (`v0:<HMAC>`) and delete the unkeyed key once so no unkeyed hashes
+    /// remain on disk while preserving every 90-day anti-loop mark.
+    fn migrate_junk_filtered(&self) -> Result<()> {
+        let done = key(&["settings", "junk-filtered-hmac"]);
+        if self.db.get(&done)?.is_some() {
+            return Ok(());
+        }
+        let rows: Vec<(Box<[u8]>, Box<[u8]>)> = self
+            .rows(key(&["junk-filtered"]))
+            .collect::<std::result::Result<_, _>>()?;
+        let tx = self.tx();
+        for (k, v) in rows {
+            let parts = split_key(&k);
+            let (Some(account), Some(digest)) = (parts.get(1), parts.get(2)) else { continue };
+            let account = std::str::from_utf8(account)?;
+            let digest = std::str::from_utf8(digest)?;
+            if digest.starts_with("v0:") || digest.starts_with("v1:") {
+                continue;
+            }
+            let wrapped = self.legacy_junk_filtered_key(account, digest);
+            tx.put(wrapped, &v)?;
+            tx.delete(k)?;
+        }
+        tx.put(done, b"1")?;
+        tx.commit()?;
+        Ok(())
+    }
+    /// Keyed `junk-filtered` RocksDB key (`v1:<HMAC(search_key, basis)>`).
+    fn junk_filtered_key(&self, account: &str, msg: &Value) -> Vec<u8> {
+        let tag = crate::junk::identity(&self.search_key, msg);
+        key(&["junk-filtered", account, &format!("v1:{tag}")])
+    }
+    /// Keyed migration lookup key (`v0:<HMAC(search_key, "junk-filtered-legacy\0" || legacy_sha256)>`).
+    fn legacy_junk_filtered_key(&self, account: &str, legacy_hex: &str) -> Vec<u8> {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.search_key).unwrap();
+        mac.update(b"junk-filtered-legacy\0");
+        mac.update(legacy_hex.as_bytes());
+        let wrapped = format!("v0:{:x}", mac.finalize().into_bytes());
+        key(&["junk-filtered", account, &wrapped])
+    }
+    /// Makes the profile look as it was before HMAC migration of `junk-filtered` keys.
+    #[cfg(test)]
+    pub fn write_legacy_junk_filtered(&self, account: &str, msg: &Value, at: i64) -> Result<()> {
+        let legacy = crate::junk::legacy_identity(msg);
+        self.db.put(key(&["junk-filtered", account, &legacy]), at.to_be_bytes())?;
+        self.db.delete(key(&["settings", "junk-filtered-hmac"]))?;
+        Ok(())
+    }
+    /// All raw third key components under `junk-filtered/<account>`, for tests.
+    #[cfg(test)]
+    pub fn junk_filtered_keys(&self, account: &str) -> Result<Vec<String>> {
+        let mut out = vec![];
+        for row in self.rows(key(&["junk-filtered", account])) {
+            let (k, _) = row?;
+            if let Some(part) = split_key(&k).get(2) {
+                out.push(String::from_utf8_lossy(part).into_owned());
+            }
+        }
+        Ok(out)
     }
     /// Profiles from before the per-message queue index list each queued
     /// change under its message once, so a message's changes are found
@@ -759,6 +828,7 @@ impl Store {
                 signature: self.signature(&id)?,
                 auto_replies: self.auto_replies(&id)?,
                 junk: self.junk_senders(&id)?,
+                junk_version: self.junk_senders_version(&id)?,
                 id,
                 email: val(&v, "/email"),
                 provider: val(&v, "/provider"),
@@ -851,7 +921,7 @@ impl Store {
         let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
         tx.delete(&k)?;
         for family in [
-            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "cursor", "dirty", "junk-filtered", "junk-senders", "label", "list",
+            "alias", "auto-replies", "backfill", "brief", "calendars", "conv", "convstat", "cursor", "dirty", "junk-filtered", "junk-senders", "junk-version", "label", "list",
             "members", "msgid", "organizer-version", "pending", "queued", "recheck", "record", "refby", "reindex", "reminded", "remote", "search",
             "sequence", "signature", "thread", "topic",
         ] {
@@ -878,26 +948,126 @@ impl Store {
         replace: Option<&Value>,
         new_name: Option<&str>,
     ) -> Result<()> {
-        let k = key(&["account", account]);
-        let tx = self.tx();
-        let mut config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account missing")?)?;
-        if let Some(rows) = replace {
-            config["folders"] = rows.clone();
-            crate::junk::ensure_folder(&val(&config, "/provider"), &mut config["folders"]);
-            config["knownFolders"] = remember_folders(&config["knownFolders"], &config["folders"], Utc::now().timestamp());
-        }
-        if let Some(name) = new_name {
-            let folders = config["folders"].as_array_mut().ok_or("Invalid folders")?;
-            if folders
-                .iter()
-                .any(|f| val(f, "/name").eq_ignore_ascii_case(name))
-            {
-                return Err("Folder already exists".into());
+        let resolved_junk = self.retrying(|| {
+            let k = key(&["account", account]);
+            let tx = self.tx();
+            let mut config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account missing")?)?;
+            let mut resolved_junk: Option<String> = None;
+            if let Some(rows) = replace {
+                let provider = val(&config, "/provider");
+                config["folders"] = rows.clone();
+                crate::junk::ensure_folder(&provider, &mut config["folders"]);
+                config["knownFolders"] = remember_folders(&config["knownFolders"], &config["folders"], Utc::now().timestamp());
+                if provider == "outlook" {
+                    resolved_junk = config["folders"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|f| f["role"] == crate::junk::ROLE)
+                        .map(|f| val(f, "/id"))
+                        .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("junkemail"));
+                }
             }
-            folders.push(json!({"id":name,"name":name,"role":""}));
+            if let Some(name) = new_name {
+                let folders = config["folders"].as_array_mut().ok_or("Invalid folders")?;
+                if folders
+                    .iter()
+                    .any(|f| val(f, "/name").eq_ignore_ascii_case(name))
+                {
+                    return Err("Folder already exists".into());
+                }
+                folders.push(json!({"id":name,"name":name,"role":""}));
+            }
+            tx.put(k, self.pack(&config))?;
+            self.commit(tx)?;
+            Ok(resolved_junk)
+        })?;
+        // Rescue any Graph messages, queued moves or rules still pointing at
+        // the synthetic "junkemail" alias now that we know the real folder ID.
+        if let Some(real_junk) = resolved_junk {
+            self.migrate_junkemail_alias(account, &real_junk)?;
         }
-        tx.put(k, self.pack(&config))?;
-        self.commit(tx)
+        Ok(())
+    }
+    /// Re-files messages, queued moves and rules on an Outlook account from
+    /// the well-known `"junkemail"` alias to the mailbox's actual Junk folder ID.
+    fn migrate_junkemail_alias(&self, account: &str, real_junk: &str) -> Result<()> {
+        let mut ids = vec![];
+        for row in self.rows(key(&["list", account, "junkemail"])) {
+            let Some(brief) = self.db.get(row?.1)? else { continue };
+            let id = val(&self.unpack(&brief)?, "/id");
+            if !id.is_empty() {
+                ids.push(id);
+            }
+        }
+        for id in ids {
+            self.retrying(|| {
+                let tx = self.tx();
+                let mk = Self::record_key(account, "Mail", &id);
+                let Some(bytes) = tx.get_for_update(&mk, true)? else {
+                    return Ok(());
+                };
+                let old = self.unpack(&bytes)?;
+                if val(&old, "/folder").eq_ignore_ascii_case("junkemail") {
+                    let mut msg = old.clone();
+                    msg["folder"] = json!(real_junk);
+                    self.write_mail(&tx, account, &id, Some(&old), &msg)?;
+                    self.commit(tx)?;
+                }
+                Ok(())
+            })?;
+        }
+        // Rewrite queued moves still targeting "junkemail".
+        let pending_keys: Vec<Box<[u8]>> = self
+            .rows(key(&["pending", account]))
+            .map(|r| r.map(|(k, _)| k))
+            .collect::<std::result::Result<_, _>>()?;
+        for k in pending_keys {
+            self.retrying(|| {
+                let tx = self.tx();
+                let Some(bytes) = tx.get_for_update(&k, true)? else {
+                    return Ok(());
+                };
+                let mut job = self.unpack(&bytes)?;
+                if job["action"]["type"] == "move"
+                    && val(&job, "/action/value").eq_ignore_ascii_case("junkemail")
+                {
+                    job["action"]["value"] = json!(real_junk);
+                    tx.put(&k, self.pack(&job))?;
+                    self.commit(tx)?;
+                }
+                Ok(())
+            })?;
+        }
+        // Rewrite rules whose move action targeted "junkemail".
+        let rule_keys: Vec<Box<[u8]>> = self
+            .rows(key(&["record", account, "Rules"]))
+            .map(|r| r.map(|(k, _)| k))
+            .collect::<std::result::Result<_, _>>()?;
+        for k in rule_keys {
+            self.retrying(|| {
+                let tx = self.tx();
+                let Some(bytes) = tx.get_for_update(&k, true)? else {
+                    return Ok(());
+                };
+                let mut rule = self.unpack(&bytes)?;
+                let mut changed = false;
+                if let Some(actions) = rule["actions"].as_array_mut() {
+                    for a in actions {
+                        if a["type"] == "move" && val(a, "/value").eq_ignore_ascii_case("junkemail") {
+                            a["value"] = json!(real_junk);
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    tx.put(&k, self.pack(&rule))?;
+                    self.commit(tx)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
     pub fn organizer_version(&self, account: &str, kind: &str) -> Result<Vec<u8>> {
         Ok(self
@@ -2029,6 +2199,15 @@ impl Store {
             None => Ok(Default::default()),
         }
     }
+    /// Monotonic version of `account`'s blocked/safe sender lists.
+    pub fn junk_senders_version(&self, account: &str) -> Result<u64> {
+        Ok(self
+            .db
+            .get(key(&["junk-version", account]))?
+            .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+            .map(u64::from_be_bytes)
+            .unwrap_or(0))
+    }
     /// The ID of an account's Junk folder (see `junk::ensure_folder`).
     pub fn junk_folder(&self, account: &str) -> Result<Option<String>> {
         let mut config = self.config(account)?;
@@ -2040,16 +2219,50 @@ impl Store {
         crate::junk::ensure_folder(&val(config, "/provider"), &mut config["folders"]);
         config["folders"].as_array()?.iter().find(|f| f["role"] == role).map(|f| val(f, "/id"))
     }
+    #[cfg(test)]
     pub fn set_junk_senders(&self, account: &str, senders: &crate::junk::Senders) -> Result<()> {
-        self.put_account_setting("junk-senders", account, &serde_json::to_value(senders)?)
+        self.set_junk_senders_checked(account, senders, None).map(drop)
+    }
+    /// Saves an account's sender lists under a retrying, deadlock-detecting
+    /// transaction. When `expected` is given, refuses a stale overwrite if
+    /// another change landed meanwhile. Returns the new version.
+    pub fn set_junk_senders_checked(
+        &self,
+        account: &str,
+        senders: &crate::junk::Senders,
+        expected: Option<u64>,
+    ) -> Result<u64> {
+        let encoded = serde_json::to_value(senders)?;
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Err("Account not found".into());
+            }
+            let k = key(&["junk-senders", account]);
+            let _ = tx.get_for_update(&k, true)?;
+            let vk = key(&["junk-version", account]);
+            let current = tx
+                .get_for_update(&vk, true)?
+                .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+                .map(u64::from_be_bytes)
+                .unwrap_or(0);
+            if expected.is_some_and(|want| want != current) {
+                return Err(STALE_JUNK_SENDERS.into());
+            }
+            let next = current + 1;
+            tx.put(&k, self.pack(&encoded))?;
+            tx.put(&vk, next.to_be_bytes())?;
+            self.commit(tx)?;
+            Ok(next)
+        })
     }
     /// Changes an account's sender lists in one transaction, so two changes
-    /// made at once both stay; returns the lists as stored.
+    /// made at once both stay; returns the lists as stored and their new version.
     pub fn change_junk_senders(
         &self,
         account: &str,
         change: impl Fn(&mut crate::junk::Senders) -> std::result::Result<(), &'static str>,
-    ) -> Result<crate::junk::Senders> {
+    ) -> Result<(crate::junk::Senders, u64)> {
         self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
@@ -2060,17 +2273,27 @@ impl Store {
                 Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
                 None => Default::default(),
             };
+            let vk = key(&["junk-version", account]);
+            let current = tx
+                .get_for_update(&vk, true)?
+                .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
+                .map(u64::from_be_bytes)
+                .unwrap_or(0);
             change(&mut senders)?;
+            let next = current + 1;
             tx.put(&k, self.pack(&serde_json::to_value(&senders)?))?;
+            tx.put(&vk, next.to_be_bytes())?;
             self.commit(tx)?;
-            Ok(senders)
+            Ok((senders, next))
         })
     }
     /// Moves the messages from `address` in `folders` to the Junk folder
     /// `junk`, each through the change queue; returns how many moved.
     pub fn junk_sender_mail(&self, account: &str, address: &str, folders: &[String], junk: &str) -> Result<usize> {
-        let address = address.trim().to_lowercase();
-        if address.is_empty() || junk.is_empty() {
+        let Some(address) = crate::junk::normalize_address(address) else {
+            return Ok(0);
+        };
+        if junk.is_empty() {
             return Ok(0);
         }
         let mut moved = 0;
@@ -2079,7 +2302,7 @@ impl Store {
             for row in self.rows(key(&["list", account, folder])) {
                 let Some(brief) = self.db.get(row?.1)? else { continue };
                 let brief = self.unpack(&brief)?;
-                if val(&brief, "/address").trim().eq_ignore_ascii_case(&address) {
+                if crate::junk::normalize_address(&val(&brief, "/address")).as_deref() == Some(address.as_str()) {
                     ids.push(val(&brief, "/id"));
                 }
             }
@@ -2091,8 +2314,10 @@ impl Store {
     /// were sent by `address` to folder `to`, each through the change queue;
     /// the checks and the move share one transaction. Returns how many moved.
     pub fn move_sender_mail(&self, account: &str, address: &str, ids: &[String], from: &str, to: &str) -> Result<usize> {
-        let address = address.trim().to_lowercase();
-        if address.is_empty() || from.is_empty() || to.is_empty() || from == to {
+        let Some(address) = crate::junk::normalize_address(address) else {
+            return Ok(0);
+        };
+        if from.is_empty() || to.is_empty() || from == to {
             return Ok(0);
         }
         let mut moved = 0;
@@ -2134,7 +2359,7 @@ impl Store {
     fn put_account_setting(&self, family: &str, account: &str, v: &Value) -> Result<()> {
         // Retried: a sync storing mail holds the sender lists while it does.
         self.retrying(|| {
-            let tx = self.db.transaction();
+            let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
                 return Err("Account not found".into());
             }
@@ -2503,35 +2728,94 @@ impl Store {
         tx.delete(rk)?;
         self.commit(tx)
     }
+    #[cfg(test)]
     pub fn ack(&self, account: &str, id: &str, k: &[u8], remote: &str) -> Result<()> {
-        let tx = self.tx();
-        let mk = Self::record_key(account, "Mail", id);
-        let mut msg = self.unpack(
-            &tx.get_for_update(&mk, true)?
-                .ok_or("Pending message disappeared")?,
-        )?;
-        if tx.get_for_update(k, true)?.is_none() {
-            return Ok(());
-        }
-        let old = val(&msg, "/remote");
-        if old != remote {
-            tx.delete(key(&["remote", account, &old]))?;
-            tx.put(key(&["remote", account, remote]), id.as_bytes())?;
-            msg["remote"] = json!(remote);
-            tx.put(mk, self.pack(&msg))?;
-        }
-        let dirty = key(&["dirty", account, id]);
-        let bytes = tx
-            .get_for_update(&dirty, true)?
-            .ok_or("Missing queue count")?;
-        let count = u64::from_be_bytes(bytes.try_into().map_err(|_| "Invalid queue count")?);
-        if count <= 1 {
-            tx.delete(dirty)?;
-        } else {
-            tx.put(dirty, (count - 1).to_be_bytes())?;
-        }
-        self.drop_queued(&tx, account, id, k)?;
-        self.commit(tx)
+        self.ack_with_folder(account, id, k, remote, None)
+    }
+    /// Acknowledges a replayed change, retrying transient lock conflicts.
+    /// If the provider resolved a folder alias (such as Graph `"junkemail"` ->
+    /// real folder ID), updates the local message folder when no later move is
+    /// queued. If the Mail record disappeared meanwhile, drops the orphan op.
+    pub fn ack_with_folder(&self, account: &str, id: &str, k: &[u8], remote: &str, folder: Option<&str>) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let mk = Self::record_key(account, "Mail", id);
+            let record = tx.get_for_update(&mk, true)?;
+            if tx.get_for_update(k, true)?.is_none() {
+                return Ok(());
+            }
+            self.drop_queued(&tx, account, id, k)?;
+            let remaining = self.queued_for(&tx, account, id)?;
+            self.set_dirty(&tx, account, id, remaining.len())?;
+            if let Some(bytes) = record {
+                let old = self.unpack(&bytes)?;
+                let mut msg = old.clone();
+                let prev_remote = val(&old, "/remote");
+                if prev_remote != remote {
+                    let old_rk = key(&["remote", account, &prev_remote]);
+                    if tx.get_for_update(&old_rk, true)?.as_deref() == Some(id.as_bytes()) {
+                        tx.delete(old_rk)?;
+                    }
+                    tx.put(key(&["remote", account, remote]), id.as_bytes())?;
+                    msg["remote"] = json!(remote);
+                }
+                let refile = folder
+                    .filter(|f| !f.is_empty() && msg["folder"] != *f)
+                    .filter(|_| !remaining.iter().any(|(_, job)| job["action"]["type"] == "move"));
+                if let Some(real_folder) = refile {
+                    msg["folder"] = json!(real_folder);
+                    self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                } else if msg != old {
+                    tx.put(&mk, self.pack(&msg))?;
+                }
+            }
+            self.commit(tx)
+        })
+    }
+    /// Drops a queued `"move"` `k` when a later queued `"move"` for the same
+    /// message supersedes it (`A -> Junk -> B` coalesces into `A -> B` before
+    /// anything is sent to the server). Returns `true` if `k` was dropped.
+    pub fn coalesce_move(&self, account: &str, id: &str, k: &[u8]) -> Result<bool> {
+        self.retrying(|| {
+            let tx = self.tx();
+            tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
+            let Some(bytes) = tx.get_for_update(k, true)? else {
+                return Ok(false);
+            };
+            let job = self.unpack(&bytes)?;
+            if job["action"]["type"] != "move" {
+                return Ok(false);
+            }
+            let queued = self.queued_for(&tx, account, id)?;
+            let has_later_move = queued
+                .iter()
+                .any(|(qk, qjob)| qk.as_ref() > k && qjob["action"]["type"] == "move");
+            if !has_later_move {
+                return Ok(false);
+            }
+            self.drop_queued(&tx, account, id, k)?;
+            let left = queued.len().saturating_sub(1);
+            self.set_dirty(&tx, account, id, left)?;
+            self.commit(tx)?;
+            Ok(true)
+        })
+    }
+    /// Drops a queued change whose `Mail` record no longer exists so an orphan
+    /// op cannot brick the account's queue.
+    pub fn drop_orphan(&self, account: &str, id: &str, k: &[u8]) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(Self::record_key(account, "Mail", id), true)?.is_some() {
+                return Ok(());
+            }
+            if tx.get_for_update(k, true)?.is_none() {
+                return Ok(());
+            }
+            self.drop_queued(&tx, account, id, k)?;
+            let left = self.queued_for(&tx, account, id)?.len();
+            self.set_dirty(&tx, account, id, left)?;
+            self.commit(tx)
+        })
     }
     /// Deletes queued change `k` of message `id` and its index entry.
     fn drop_queued(&self, tx: &Tx, account: &str, id: &str, k: &[u8]) -> Result<()> {
@@ -2669,13 +2953,24 @@ impl Store {
     /// Marks message `id` to be filed where the server has it, its queued
     /// changes kept: one found it gone from where Bareed last saw it.
     pub fn recheck(&self, account: &str, id: &str) -> Result<()> {
+        self.recheck_with_moved(account, id, None)
+    }
+    /// Marks message `id` to be filed where the server has it, optionally
+    /// noting the folder `moved` that a move tried to take it to.
+    pub fn recheck_with_moved(&self, account: &str, id: &str, moved: Option<&str>) -> Result<()> {
         self.retrying(|| {
             let tx = self.tx();
             tx.get_for_update(Self::record_key(account, "Mail", id), true)?;
             let marker = key(&["recheck", account, id]);
-            if tx.get_for_update(&marker, true)?.is_none() {
-                tx.put(marker, self.pack(&json!({})))?;
+            let mut note = tx
+                .get_for_update(&marker, true)?
+                .map(|b| self.unpack(&b))
+                .transpose()?
+                .unwrap_or_else(|| json!({}));
+            if let Some(target) = moved.filter(|t| !t.is_empty()) {
+                note["moved"] = json!(target);
             }
+            tx.put(marker, self.pack(&note))?;
             self.commit(tx)
         })
     }
@@ -2894,8 +3189,22 @@ impl Store {
             }
             let mut msg = old.clone();
             msg["remote"] = json!(remote);
-            if !queued.iter().any(|(_, job)| job["action"]["type"] == "move") {
+            let has_queued = |kinds: &[&str]| {
+                queued
+                    .iter()
+                    .any(|(_, job)| kinds.contains(&val(job, "/action/type").as_str()))
+            };
+            if !has_queued(&["move"]) {
                 msg["folder"] = json!(folder);
+            }
+            if place["isRead"].is_boolean() && !has_queued(&["mark read", "mark unread"]) {
+                msg["isRead"] = place["isRead"].clone();
+            }
+            if place["flagged"].is_boolean() && !has_queued(&["flag", "unflag"]) {
+                msg["flagged"] = place["flagged"].clone();
+            }
+            if place["categories"].is_array() && !has_queued(&["categorize"]) {
+                msg["categories"] = place["categories"].clone();
             }
             if msg != old {
                 self.write_mail(&tx, account, id, Some(&old), &msg)?;
@@ -2989,8 +3298,10 @@ impl Store {
                 };
                 // A message Bareed already moved to Junk once, back in the
                 // inbox (by a server rule, say), stays where it is.
-                let mark = key(&["junk-filtered", account, &crate::junk::identity(&msg)]);
-                let before = tx.get_for_update(&mark, true)?.is_some();
+                let mark = self.junk_filtered_key(account, &msg);
+                let legacy = self.legacy_junk_filtered_key(account, &crate::junk::legacy_identity(&msg));
+                let before = tx.get_for_update(&mark, true)?.is_some()
+                    || tx.get_for_update(&legacy, true)?.is_some();
                 let (filtered, moved) = crate::junk::filter(actions, &msg, &senders, folder, before);
                 actions = filtered;
                 if moved {

@@ -169,6 +169,10 @@ pub struct ImapState {
     pub refuse_open_reply: Option<String>,
     /// The connection drops at a search by Message-ID.
     pub hang_up_on_lookup: bool,
+    /// UID SEARCH HEADER Message-ID answers with a malformed/missing SEARCH line.
+    pub odd_search: bool,
+    /// Tagged answer to UID STORE instead of OK, such as `NO [NOPERM] ...`.
+    pub store_reply: Option<String>,
     /// Runs once, before the server answers the first FETCH of whole
     /// messages: a test acts there while a sync waits for mail.
     pub on_body_fetch: Option<Box<dyn FnOnce() + Send>>,
@@ -257,13 +261,31 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     c.say(r"* OK [PERMANENTFLAGS (\Seen \Flagged)] limited");
                 }
                 ("UID", "SEARCH") if s.hang_up_on_lookup && rest.to_uppercase().contains("HEADER MESSAGE-ID") => return,
+                ("UID", "SEARCH") if s.odd_search && rest.to_uppercase().contains("HEADER MESSAGE-ID") => {
+                    // Answers OK with no `* SEARCH` line (incomplete/odd search answer).
+                }
                 ("UID", "SEARCH") => {
                     let all = rest.to_uppercase().contains("SEARCH ALL");
-                    let wanted = rest.split_once('"').and_then(|(_, t)| t.rsplit_once('"')).map(|(id, _)| format!("Message-ID: {id}\r\n"));
+                    let wanted = rest
+                        .split_once('"')
+                        .and_then(|(_, t)| t.rsplit_once('"'))
+                        .map(|(id, _)| id.to_ascii_lowercase());
                     let uids: Vec<String> = s
                         .messages()
                         .into_iter()
-                        .filter(|m| m.0 == selected && (all || wanted.as_ref().is_some_and(|w| m.2.windows(w.len()).any(|x| x == w.as_bytes()))))
+                        .filter(|m| {
+                            m.0 == selected
+                                && (all
+                                    || wanted.as_ref().is_some_and(|w| {
+                                        let text = String::from_utf8_lossy(&m.2);
+                                        text.lines().any(|line| {
+                                            line.split_once(':').is_some_and(|(k, v)| {
+                                                k.eq_ignore_ascii_case("message-id")
+                                                    && v.to_ascii_lowercase().contains(w.as_str())
+                                            })
+                                        })
+                                    }))
+                        })
                         .map(|m| m.1.to_string())
                         .collect();
                     c.say(&format!("* SEARCH {}", uids.join(" ")).trim_end());
@@ -304,6 +326,10 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     }
                 }
                 ("UID", "STORE") => {
+                    if let Some(reply) = s.store_reply.clone() {
+                        c.say(&format!("{tag} {reply}"));
+                        continue;
+                    }
                     if !s.forget_flags {
                         s.seen = rest.contains("+FLAGS");
                         let flags = if s.seen { r"\Seen" } else { "" };

@@ -301,10 +301,23 @@ pub struct Mailbox {
     pub permanent_flags: Vec<String>,
 }
 
+/// The server sent an incomplete or malformed SEARCH response.
+#[derive(Debug)]
+struct SearchOdd(String);
+impl std::fmt::Display for SearchOdd {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for SearchOdd {}
+
 pub struct Imap {
     conn: BufReader<net::Stream>,
     tag: u32,
     pub caps: HashSet<String>,
+    /// True after a mid-command I/O or literal protocol desync; further commands
+    /// on this connection fail immediately instead of reading shifted replies.
+    poisoned: bool,
 }
 impl Imap {
     /// Connects with implicit TLS ("TLS") or STARTTLS. Nothing is sent in
@@ -325,6 +338,7 @@ impl Imap {
             conn: BufReader::new(stream),
             tag: 0,
             caps: HashSet::new(),
+            poisoned: false,
         };
         let greeting = imap.read_line()?;
         if !(greeting.starts_with(b"* OK") || greeting.starts_with(b"* PREAUTH")) {
@@ -341,6 +355,7 @@ impl Imap {
                 conn: BufReader::new(net::Stream::tls(tcp, host, tls)?),
                 tag,
                 caps: HashSet::new(),
+                poisoned: false,
             };
         }
         imap.capabilities()?;
@@ -414,9 +429,8 @@ impl Imap {
             }
         }
     }
-    fn write_str(&mut self, out: &mut Vec<u8>, s: &[u8]) -> Result<()> {
-        let plain = !s.is_empty()
-            && s.iter().all(|&c| (0x20..0x7f).contains(&c));
+    fn write_str(&mut self, tag: &str, out: &mut Vec<u8>, untagged: &mut Vec<Vec<u8>>, s: &[u8]) -> Result<()> {
+        let plain = s.iter().all(|&c| (0x20..0x7f).contains(&c));
         if plain {
             out.push(b'"');
             for &c in s {
@@ -430,38 +444,73 @@ impl Imap {
         }
         // Anything else goes as a literal once the server is ready for it.
         out.extend_from_slice(format!("{{{}}}\r\n", s.len()).as_bytes());
-        self.conn.get_mut().write_all(out)?;
-        self.conn.get_mut().flush()?;
+        if let Err(e) = self.conn.get_mut().write_all(out).and_then(|()| self.conn.get_mut().flush()) {
+            self.poisoned = true;
+            return Err(e.into());
+        }
         out.clear();
-        let reply = self.read_line()?;
-        if !reply.starts_with(b"+") {
+        let tagged = format!("{tag} ");
+        loop {
+            let reply = match self.read_line() {
+                Ok(l) => l,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            };
+            // RFC 3501 allows untagged responses before "+" continuation.
+            if let Some(rest) = reply.strip_prefix(b"* ") {
+                untagged.push(rest.to_vec());
+                continue;
+            }
+            if reply.starts_with(b"+") {
+                out.extend_from_slice(s);
+                return Ok(());
+            }
+            // Server cleanly rejected the literal with a tagged NO/BAD: no desync.
+            if let Some(rest) = reply.strip_prefix(tagged.as_bytes()) {
+                let text = String::from_utf8_lossy(rest).into_owned();
+                let (status, detail) = text.split_once(' ').unwrap_or((&text, ""));
+                return Err(Box::new(No::parse(status, detail)));
+            }
+            self.poisoned = true;
             return Err(format!("The mail server refused: {}", String::from_utf8_lossy(&reply)).into());
         }
-        out.extend_from_slice(s);
-        Ok(())
     }
     pub fn command(&mut self, args: &[Arg]) -> Result<Response> {
+        if self.poisoned {
+            return Err("The mail server connection lost synchronization.".into());
+        }
         self.tag += 1;
         let tag = format!("b{}", self.tag);
         let mut out = tag.clone().into_bytes();
+        let mut untagged = vec![];
         for a in args {
             out.push(b' ');
             match a {
                 Arg::Raw(r) => out.extend_from_slice(r.as_bytes()),
-                Arg::Str(s) => self.write_str(&mut out, s)?,
+                Arg::Str(s) => self.write_str(&tag, &mut out, &mut untagged, s)?,
             }
         }
         out.extend_from_slice(b"\r\n");
-        self.conn.get_mut().write_all(&out)?;
-        self.conn.get_mut().flush()?;
-        let mut untagged = vec![];
+        if let Err(e) = self.conn.get_mut().write_all(&out).and_then(|()| self.conn.get_mut().flush()) {
+            self.poisoned = true;
+            return Err(e.into());
+        }
+        let tagged = format!("{tag} ");
         loop {
-            let line = self.read_line()?;
+            let line = match self.read_line() {
+                Ok(l) => l,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            };
             if let Some(rest) = line.strip_prefix(b"* ") {
                 untagged.push(rest.to_vec());
             } else if line.starts_with(b"+") {
                 continue;
-            } else if let Some(rest) = line.strip_prefix(format!("{tag} ").as_bytes()) {
+            } else if let Some(rest) = line.strip_prefix(tagged.as_bytes()) {
                 let text = String::from_utf8_lossy(rest).into_owned();
                 let (status, detail) = text.split_once(' ').unwrap_or((&text, ""));
                 if status.eq_ignore_ascii_case("OK") {
@@ -581,7 +630,9 @@ impl Imap {
         let mut ids = vec![];
         let mut answered = false;
         for line in r.untagged {
-            let items = Parser::new(&line).all()?;
+            let items = Parser::new(&line)
+                .all()
+                .map_err(|_| Box::new(SearchOdd("The mail server sent an unreadable search result.".into())) as Box<dyn std::error::Error>)?;
             if matches!(items.first(), Some(Item::Atom(a)) if a.eq_ignore_ascii_case("SEARCH")) {
                 answered = true;
                 for item in &items[1..] {
@@ -589,13 +640,13 @@ impl Imap {
                         Item::Atom(a) => uid_number(a),
                         _ => None,
                     }
-                    .ok_or("The mail server sent an unreadable search result.")?;
+                    .ok_or_else(|| Box::new(SearchOdd("The mail server sent an unreadable search result.".into())) as Box<dyn std::error::Error>)?;
                     ids.push(uid);
                 }
             }
         }
         if !answered {
-            return Err("The mail server didn't list the folder's messages.".into());
+            return Err(Box::new(SearchOdd("The mail server didn't list the folder's messages.".into())));
         }
         ids.sort_unstable();
         ids.dedup();
@@ -922,17 +973,45 @@ fn has_uid(c: &mut Imap, uid: u32) -> Result<bool> {
 /// More messages than this sharing one Message-ID in a folder are not worth
 /// telling apart: the answer is unsure.
 const MAX_CANDIDATES: usize = 8;
+/// Normalizes a Message-ID to its bare core without surrounding angle brackets
+/// or padding spaces. Returns None when empty or malformed (unbalanced angle
+/// brackets, internal whitespace, control characters, or extra brackets), so
+/// a lookup treats it as `unsure` instead of falsely declaring it `gone`.
+pub(crate) fn normalize_message_id(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let core = match (s.starts_with('<'), s.ends_with('>')) {
+        (true, true) => s[1..s.len() - 1].trim(),
+        (false, false) => s,
+        _ => return None,
+    };
+    if core.is_empty()
+        || core.len() > 998
+        || core.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>'))
+    {
+        return None;
+    }
+    Some(core.to_owned())
+}
 /// Whether a message the server has (headers and INTERNALDATE, read as sync
 /// reads them) is the one Bareed keeps: the same Message-ID, subject, sender
 /// and arrival time. A Message-ID alone can be shared, by a copy sent to
 /// oneself or by a careless sender.
 fn same_message(found: &Value, ours: &Value) -> bool {
-    let id = val(ours, "/internetMessageId");
-    !id.trim().is_empty()
-        && val(found, "/internetMessageId") == id
+    let Some(our_id) = normalize_message_id(&val(ours, "/internetMessageId")) else {
+        return false;
+    };
+    let Some(found_id) = normalize_message_id(&val(found, "/internetMessageId")) else {
+        return false;
+    };
+    found_id.eq_ignore_ascii_case(&our_id)
         && val(found, "/subject") == val(ours, "/subject")
         && val(found, "/receivedDateTime") == val(ours, "/receivedDateTime")
-        && val(found, "/from/emailAddress/address").eq_ignore_ascii_case(&val(ours, "/from/emailAddress/address"))
+        && val(found, "/from/emailAddress/address")
+            .trim()
+            .eq_ignore_ascii_case(val(ours, "/from/emailAddress/address").trim())
 }
 /// Where the server has a message now, for the change queue, as one of
 /// three answers:
@@ -1008,11 +1087,10 @@ fn locate_checked(config: &Value, c: &mut Imap, remote: &str, message: &Value) -
             Err(e) => return Err(e),
         }
     }
-    let id = val(message, "/internetMessageId");
-    let id = id.trim();
-    if id.is_empty() {
-        return unsure("The message has no Message-ID to look for.");
-    }
+    let Some(core_id) = normalize_message_id(&val(message, "/internetMessageId")) else {
+        return unsure("The message has no usable Message-ID to look for.");
+    };
+    let bracketed_id = format!("<{core_id}>");
     // What a candidate is told apart by: without all of it, no candidate
     // can be shown to be it, or not.
     if DateTime::parse_from_rfc3339(&val(message, "/receivedDateTime")).is_err() || val(message, "/from/emailAddress/address").trim().is_empty() {
@@ -1073,14 +1151,27 @@ fn locate_checked(config: &Value, c: &mut Imap, remote: &str, message: &Value) -
             }
             Err(e) => return Err(e),
         };
-        let uids = match c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(id.as_bytes())]) {
-            Ok(uids) => uids,
-            Err(e) if refused(&e) => {
-                unchecked.get_or_insert_with(|| format!("The server wouldn't search {name}."));
-                continue;
+        // Search both bracketed ("<id>") and bare ("id") forms so servers whose
+        // Message-ID header lacks angle brackets or has padding spaces inside
+        // them are still found, and an odd or refused SEARCH is `unsure`.
+        let mut uids = vec![];
+        let mut search_failed = false;
+        for form in [bracketed_id.as_str(), core_id.as_str()] {
+            match c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(form.as_bytes())]) {
+                Ok(found) => uids.extend(found),
+                Err(e) if refused(&e) || e.downcast_ref::<SearchOdd>().is_some() => {
+                    unchecked.get_or_insert_with(|| format!("The server wouldn't search {name}."));
+                    search_failed = true;
+                    break;
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
-        };
+        }
+        if search_failed {
+            continue;
+        }
+        uids.sort_unstable();
+        uids.dedup();
         if uids.is_empty() {
             continue;
         }
@@ -1156,26 +1247,9 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
     if label && !folders(config, c)?.iter().any(|f| f["role"] == "label" && f["id"] == json!(value)) {
         return Err("Choose a label exposed by Proton Mail Bridge.".into());
     }
-    // A move to Junk on a server without a Junk folder creates it first
-    // (Bareed shows a Junk folder for every account), in the personal
-    // namespace: "INBOX.Junk" where the server keeps folders under INBOX.
-    if kind == "move" && action["create"] == true {
-        let listed = c.list()?;
-        if !listed.iter().any(|(_, _, name)| *name == value) {
-            let (prefix, _) = c.namespace()?;
-            if value.get(..prefix.len()).is_none_or(|head| !head.eq_ignore_ascii_case(&prefix)) {
-                value = format!("{prefix}{value}");
-            }
-            if !listed.iter().any(|(_, _, name)| *name == value) {
-                if !c.has("MOVE") || !c.has("UIDPLUS") {
-                    return Err(Box::new(super::Refused(NO_MOVE.into())));
-                }
-                create_for_move(c, &value)?;
-            }
-        }
-    }
-    // The message must still be where Bareed last saw it; if it isn't, the
-    // queue finds out where it is now instead.
+    // Check the source message first, before creating any synthetic destination
+    // folder: if it is gone or moved, the queue reconciles it instead of
+    // leaving an empty folder behind.
     let meta = match c.select(&folder, false) {
         Err(e) if has_code(e.as_ref(), "NONEXISTENT") => return Err(Box::new(super::Gone(SOURCE_GONE.into()))),
         other => other?,
@@ -1189,6 +1263,31 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value) -> Resu
         return Ok(remote.to_owned());
     }
     if kind == "move" {
+        if folder == value {
+            return Ok(remote.to_owned());
+        }
+        // A move to Junk on a server without a Junk folder creates it first
+        // (Bareed shows a Junk folder for every account), in the personal
+        // namespace: "INBOX.Junk" where the server keeps folders under INBOX.
+        // LIST, NAMESPACE and CREATE do not change the selected mailbox.
+        if action["create"] == true {
+            let listed = c.list()?;
+            if !listed.iter().any(|(_, _, name)| *name == value) {
+                let (prefix, _) = c.namespace()?;
+                if value.get(..prefix.len()).is_none_or(|head| !head.eq_ignore_ascii_case(&prefix)) {
+                    value = format!("{prefix}{value}");
+                }
+                if folder == value {
+                    return Ok(remote.to_owned());
+                }
+                if !listed.iter().any(|(_, _, name)| *name == value) {
+                    if !c.has("MOVE") || !c.has("UIDPLUS") {
+                        return Err(Box::new(super::Refused(NO_MOVE.into())));
+                    }
+                    create_for_move(c, &value)?;
+                }
+            }
+        }
         if !c.has("MOVE") || !c.has("UIDPLUS") {
             return Err(Box::new(super::Refused(NO_MOVE.into())));
         }
@@ -1291,5 +1390,60 @@ Sent"#).all().unwrap();
         assert_eq!(utf7_decode("broken&"), "broken&");
         // Matches Python's json.dumps([...], separators=(",", ":")).
         assert_eq!(remote_key("Entwürfe", 42, 7), r#"["Entw\u00fcrfe",42,7]"#);
+    }
+    #[test]
+    fn write_str_handles_untagged_before_continuation_and_tagged_rejection_without_desync() {
+        let cert = super::super::fixtures::cert();
+        let port = super::super::fixtures::serve(cert.server.clone(), true, move |mut c| {
+            c.say("* OK literal test IMAP");
+            while let Some(line) = c.line() {
+                let parts: Vec<&str> = line.trim().splitn(3, ' ').collect();
+                let (tag, cmd, rest) = (parts[0], parts.get(1).copied().unwrap_or(""), parts.get(2).copied().unwrap_or(""));
+                match cmd {
+                    "CAPABILITY" => {
+                        c.say("* CAPABILITY IMAP4rev1");
+                        c.say(&format!("{tag} OK done"));
+                    }
+                    "NOOP" => c.say(&format!("{tag} OK noop")),
+                    "ECHO" => {
+                        // Expects a synchronizing literal {N}.
+                        let n: usize = rest.trim_matches(['{', '}']).parse().unwrap();
+                        // Send an untagged line BEFORE `+` continuation (allowed by RFC 3501).
+                        c.say("* 5 EXISTS");
+                        c.say("+ Ready for literal");
+                        let payload = c.read_exact(n);
+                        let _crlf = c.line();
+                        c.say(&format!("* ECHOED {}", payload.len()));
+                        c.say(&format!("{tag} OK echoed"));
+                    }
+                    "REJECT" => {
+                        // Rejects the synchronizing literal cleanly with a tagged NO.
+                        c.say(&format!("{tag} NO [TOOBIG] Literal rejected"));
+                    }
+                    "GARBAGE" => {
+                        // Protocol violation: neither untagged, continuation, nor our tag.
+                        c.say("WRONG_TAG BAD desync");
+                    }
+                    _ => c.say(&format!("{tag} OK")),
+                }
+            }
+        });
+        let tls = net::pinned_tls(&cert.pem).unwrap();
+        let mut imap = Imap::connect("127.0.0.1", port, "TLS", tls).unwrap();
+        // Non-ASCII triggers a synchronizing literal.
+        let non_ascii = "héllo".as_bytes();
+        let r = imap.command(&[Arg::Raw("ECHO"), Arg::Str(non_ascii)]).unwrap();
+        assert!(r.untagged.iter().any(|l| l == b"5 EXISTS"), "kept untagged before +");
+        assert!(r.untagged.iter().any(|l| l == format!("ECHOED {}", non_ascii.len()).as_bytes()));
+        // Next command stays in sync.
+        assert_eq!(imap.command(&[Arg::Raw("NOOP")]).unwrap().text, "noop");
+        // Tagged rejection of a literal returns a structured No and keeps the wire in sync.
+        let err = imap.command(&[Arg::Raw("REJECT"), Arg::Str(non_ascii)]).err().unwrap();
+        assert_eq!(no_of(err.as_ref()).map(|n| n.code.as_str()), Some("TOOBIG"));
+        assert_eq!(imap.command(&[Arg::Raw("NOOP")]).unwrap().text, "noop");
+        // Unexpected non-tagged reply poisons the connection so shifted replies can't be read.
+        assert!(imap.command(&[Arg::Raw("GARBAGE"), Arg::Str(non_ascii)]).is_err());
+        let follow = imap.command(&[Arg::Raw("NOOP")]).err().unwrap();
+        assert!(follow.to_string().contains("synchronization"), "{follow}");
     }
 }
