@@ -6359,6 +6359,7 @@ impl Store {
     }
     /// Acknowledges a replayed change, returning `true` when acknowledged and
     /// `false` when deferred on a dirty duplicate. See [`Self::ack_with_folder_outcome`].
+    #[cfg(test)]
     pub fn ack_with_folder(&self, account: &str, id: &str, k: &[u8], remote: &str, folder: Option<&str>) -> Result<bool> {
         Ok(matches!(
             self.ack_with_folder_outcome(account, id, k, remote, folder, None)?,
