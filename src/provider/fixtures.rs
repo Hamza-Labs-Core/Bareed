@@ -130,6 +130,7 @@ pub struct ImapState {
     pub snoozed_folder: bool,
     pub gone: bool,
     pub appended: Vec<u8>,
+    pub logged_out: bool,
     /// The server acknowledges STORE but forgets the flag.
     pub forget_flags: bool,
 }
@@ -153,9 +154,13 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     continue;
                 }
                 ("LOGIN", _) => s.login_tls = Some(c.is_tls()),
+                ("CREATE", _) if rest.contains("Denied") => {
+                    c.say(&format!("{tag} NO Cannot create mailbox"));
+                    continue;
+                }
                 ("CREATE", _) if rest.contains("Snoozed") => {
                     if s.snoozed_folder {
-                        c.say(&format!("{tag} NO [ALREADYEXISTS] Folder exists"));
+                        c.say(&format!("{tag} NO Cannot create mailbox"));
                         continue;
                     }
                     s.snoozed_folder = true;
@@ -215,6 +220,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     c.say("* 1 EXPUNGE");
                 }
                 ("LOGOUT", _) => {
+                    s.logged_out = true;
                     c.say("* BYE closing");
                     c.say(&format!("{tag} OK logged out"));
                     return;

@@ -150,8 +150,7 @@ impl<'a> Transport<'a> {
                 let env = crate::provider::Env::for_tests(&req);
                 crate::provider::run(&mut io, req, &env)
             }) {
-                let uncertain = e.downcast_ref::<crate::provider::Uncertain>().is_some();
-                let _ = io.emit(&json!({"error":e.to_string(),"uncertain":uncertain}));
+                let _ = io.emit(&crate::provider::error_event(e.as_ref()));
             }
         });
         let mut io = Self {
@@ -316,17 +315,23 @@ fn drain(s: &Store, account: &str, config: &Value) -> Result<()> {
     Ok(())
 }
 pub(crate) fn flush_moves(s: &Store, account: &str) -> Result<()> {
+    flush_moves_at(s, account, Utc::now().timestamp())
+}
+pub(crate) fn flush_moves_at(s: &Store, account: &str, now: i64) -> Result<()> {
     if !s.has_pending_moves(account)? {
+        s.mail_retries.reset(account, "");
         return Ok(());
     }
     let Ok(_guard) = AccountSync::claim(s, account) else {
         return Ok(()); // The next due tick retries the durable queue.
     };
-    let config = s.config(account)?;
-    if config["provider"] != "sample" {
-        drain(s, account, &config)?;
-    }
-    Ok(())
+    s.mail_retries.run(account, "", now, || {
+        let config = s.config(account)?;
+        if config["provider"] != "sample" {
+            drain(s, account, &config)?;
+        }
+        Ok(())
+    })
 }
 pub(crate) fn reconcile_schedule(s: &Store, account: &str, mut d: Value) -> Result<Option<String>> {
     let id = required(&d, "/id")?;
@@ -363,6 +368,9 @@ fn sync(s: &Store, account: &str) -> Result<Value> {
         return Ok(json!({}));
     }
     let queue_result = drain(s, account, &config);
+    if queue_result.is_ok() {
+        s.mail_retries.reset(account, "");
+    }
     let rules = s.rules(account)?;
     let mut seen = HashSet::new();
     let mut fresh = vec![];
@@ -823,22 +831,16 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     }
                     Some("missing") => {
                         missing = true;
-                        draft["deliveryNote"] = json!("Outlook schedule missing. Check Sent before resending.");
                     }
                     Some("cancelled") => (),
                     _ => return Err("Could not verify cancellation. Check Outlook.".into()),
                 }
             }
-            for field in [
-                "serverSchedule",
-                "sendAt",
-                "cancelling",
-                "recovering",
-                "retryAt",
-                "attempt",
-            ] {
-                draft.as_object_mut().ok_or("Invalid draft")?.remove(field);
+            crate::timed::clear_schedule(&mut draft);
+            if missing {
+                draft["deliveryNote"] = json!("Outlook schedule missing. Check Sent before resending.");
             }
+            s.mail_retries.reset(account, &id);
             if req["cancel"] == true || s.config(account)?["provider"] == "outlook" {
                 draft = s.store_item(account, "drafts", draft, false)?;
             }
@@ -1162,8 +1164,12 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     draft["references"] = json!(refs.trim());
                 }
             }
-            if op == "send" {
-                draft.as_object_mut().ok_or("Invalid draft")?.remove("deliveryNote");
+            if !due {
+                let at = draft["sendAt"].take();
+                crate::timed::clear_schedule(&mut draft);
+                if op == "send" && at.is_number() {
+                    draft["sendAt"] = at;
+                }
             }
             let scheduled = !due && op == "send" && draft["sendAt"].is_number();
             if scheduled {
@@ -1212,6 +1218,8 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 "ok"
             } else if result["uncertain"] == true {
                 "uncertain"
+            } else if due && result["permanent"] == true {
+                "permanent"
             } else if due {
                 "retry"
             } else {
@@ -1221,11 +1229,11 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 json!({"folder":"Sent","subject":draft["subject"],"body":{"content":draft["body"]},
                     "isRead":true,"receivedDateTime":now.to_rfc3339(),"from":{"emailAddress":{"name":config["email"]}}})
             } else {
-                json!({"now":now.timestamp()})
+                json!({"now":now.timestamp(),"error":result["error"]})
             };
             s.finish_send(account, &id, status, settlement)?;
             if status != "ok" {
-                return Ok(json!({"error":result["error"],"draftId":id,"revision":revision,"retry":status=="retry"}));
+                return Ok(json!({"error":result["error"],"draftId":id,"revision":revision,"retry":status=="retry","permanent":status=="permanent"}));
             }
             return Ok(json!({"ok":true,"id":id,"revision":revision,"notice":result["notice"]}));
         }

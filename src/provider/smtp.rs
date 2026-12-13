@@ -15,6 +15,26 @@ pub struct Reply {
     pub code: u16,
     pub text: String,
 }
+#[derive(Debug)]
+pub struct Permanent(String);
+impl std::fmt::Display for Permanent {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Permanent {}
+
+impl Reply {
+    fn refusal(&self, context: &str) -> Box<dyn std::error::Error> {
+        let message = format!("The outgoing mail server {context}: {} {}", self.code, self.text);
+        if (500..600).contains(&self.code) {
+            Box::new(Permanent(message))
+        } else {
+            message.into()
+        }
+    }
+}
+
 impl Smtp {
     fn reply(&mut self) -> Result<Reply> {
         let mut text = String::new();
@@ -47,7 +67,7 @@ impl Smtp {
     fn expect(&mut self, line: &str, codes: &[u16]) -> Result<Reply> {
         let r = self.send(line)?;
         if !codes.contains(&r.code) {
-            return Err(format!("The outgoing mail server refused: {} {}", r.code, r.text).into());
+            return Err(r.refusal("refused"));
         }
         Ok(r)
     }
@@ -84,8 +104,9 @@ impl Smtp {
             conn: BufReader::new(stream),
             extensions: vec![],
         };
-        if s.reply()?.code != 220 {
-            return Err("The outgoing mail server refused the connection.".into());
+        let greeting = s.reply()?;
+        if greeting.code != 220 {
+            return Err(greeting.refusal("refused the connection"));
         }
         s.ehlo()?;
         if security == "STARTTLS" {
@@ -118,7 +139,7 @@ impl Smtp {
             return Err("The outgoing mail server offers no password sign-in Bareed supports.".into());
         };
         if r.code != 235 {
-            return Err(format!("The outgoing mail server rejected the sign-in: {}", r.text).into());
+            return Err(r.refusal("rejected the sign-in"));
         }
         Ok(())
     }
@@ -132,15 +153,21 @@ impl Smtp {
         let params = if utf8 { " SMTPUTF8" } else { "" };
         self.expect(&format!("MAIL FROM:<{from}>{params}"), &[250])?;
         let mut refused = vec![];
+        let mut refusal = None;
         for rcpt in to {
             let r = self.send(&format!("RCPT TO:<{rcpt}>"))?;
             if !(250..=251).contains(&r.code) {
                 refused.push(rcpt.clone());
+                // Retrying a wholly rejected envelope is useful if any
+                // recipient was deferred. Never retry a partial delivery.
+                if refusal.is_none() || (400..500).contains(&r.code) {
+                    refusal = Some(r);
+                }
             }
         }
-        if refused.len() == to.len() {
+        if let Some(reply) = refusal.filter(|_| refused.len() == to.len()) {
             let _ = self.send("RSET");
-            return Err(format!("The outgoing mail server refused every recipient: {}", refused.join(", ")).into());
+            return Err(reply.refusal("refused every recipient"));
         }
         self.expect("DATA", &[354])?;
         // From here the server may deliver even if Bareed never hears back.
@@ -166,7 +193,7 @@ impl Smtp {
             // Only a clear transient or permanent refusal means nothing was
             // accepted. Any other reply could hide a delivered message.
             Ok(r) if (400..600).contains(&r.code) => {
-                Err(format!("The outgoing mail server rejected the message: {} {}", r.code, r.text).into())
+                Err(r.refusal("rejected the message"))
             }
             Ok(_) | Err(_) => Err(Box::new(Uncertain(
                 "Delivery is uncertain. Check Sent before resending.".into(),

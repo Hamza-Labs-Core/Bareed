@@ -2883,6 +2883,10 @@ fn merged_conversations_list_and_act_through_their_aliases() {
     assert_eq!(before.len(), 2);
     let root = before.iter().find(|e| e.title == "Plan").unwrap().clone();
     assert_eq!(root.members, ["1"]);
+    // The smaller side now has a promoted thread key, while its member
+    // entry still sorts by the original received time.
+    s.mail_action("a", "1", json!({"type":"snooze","value":"Snoozed","at":1800000000,"inbox":"Inbox"})).unwrap();
+    s.mail_action("a", "1", json!({"type":"wake","inbox":"Inbox","now":1800000000000000_i64})).unwrap();
     // The missing parent arrives and joins the two.
     s.ingest("a", "2", imap_mail("Inbox", "Re: Plan", "2026-12-10T02:00:00Z", "Bo", "<b@x>", "<a@x>", "<a@x>"), &[]).unwrap();
     let after = grouped(&s, "a", "Inbox", "");
@@ -2892,12 +2896,14 @@ fn merged_conversations_list_and_act_through_their_aliases() {
     // No record was written again: the root keeps the conversation it was stored with.
     assert_eq!(val(&s.record("a", "Mail", "1").unwrap(), "/conversation"), "h:a@x");
     assert_ne!(root.conversation, after[0].conversation, "the smaller side became an alias");
+    assert_eq!(s.thread_tags("a", "Inbox", "1"), [after[0].conversation.clone()]);
     // The reading pane and actions from the row listed before the merge still reach it.
     let thread: Vec<_> = s.thread("a", &root.conversation).unwrap().iter().map(|m| val(m, "/id")).collect();
     assert_eq!(thread, ["4", "3", "2", "1"]);
     let covered = jobs::execute(&s, "a", json!({"op":"conversation","body":{"folder":"Inbox","conversation":root.conversation,
         "messages":root.members,"action":{"type":"move","value":"Archive"}}})).unwrap();
     assert_eq!(covered["messages"], 1, "only the message the row stood for");
+    assert!(s.thread_tags("a", "Inbox", "1").is_empty());
     assert_eq!(rows_of(&s, "a", "Archive"), vec![("Plan".to_owned(), 1)]);
     assert_eq!(s.conversation_counts("a", "Inbox", &after[0].conversation).unwrap(), (3, 3));
     // Later replies to any part of it join the same conversation, and moves keep the counters exact.
@@ -2960,6 +2966,33 @@ fn snooze_and_schedule_survive_restart_and_dst() {
             .len(),
         1
     );
+}
+
+#[test]
+fn cancel_edit_clears_delivery_state_before_saving_or_rescheduling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    let mut selected = s.store_item("sample", "drafts", json!({
+        "to":"a@example.test","subject":"Edit","sendAt":1800000100,
+        "cancelling":true,"recovering":true,"deliveryNote":"stale","retryAt":1,"attempt":2
+    }), false).unwrap();
+    let result = jobs::run_at(&s, "sample", json!({"op":"schedule-change","id":selected["id"],
+        "revision":selected["revision"],"cancel":true,"edit":true}), now).unwrap();
+    assert_eq!(result["edit"], true);
+    let saved = s.record("sample", "drafts", selected["id"].as_str().unwrap()).unwrap();
+    timed::clear_schedule(&mut selected);
+    selected["revision"] = result["revision"].clone();
+    assert_eq!(saved, selected);
+    for key in ["sendAt","cancelling","recovering","deliveryNote","retryAt","attempt"] {
+        assert!(saved.get(key).is_none());
+    }
+    selected["recovering"] = json!(true);
+    selected["sendAt"] = json!(1800000200);
+    jobs::run_at(&s, "sample", json!({"op":"send","body":selected}), now).unwrap();
+    assert!(s.due("sample", "outbox", 1800000199).unwrap().is_empty());
+    assert_eq!(s.due("sample", "outbox", 1800000200).unwrap().len(), 1);
 }
 
 #[test]

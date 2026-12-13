@@ -141,7 +141,7 @@ fn smtp_sends_over_starttls_and_reports_uncertain_delivery() {
     // Every recipient refused: nothing was sent, so it is safe to try again.
     let none = json!({"to":"refused@example.test","subject":"No","body":"x"});
     let err = run_with(json!({"op":"send","config":config,"body":none}), &[]).1.unwrap_err();
-    assert!(err.downcast_ref::<Uncertain>().is_none() && err.to_string().contains("refused every recipient"));
+    assert!(err.is::<smtp::Permanent>() && err.to_string().contains("refused every recipient"));
     // A clear rejection of the data is a failure, not an uncertain delivery.
     state.lock().unwrap().reject_data = true;
     let err = run_with(json!({"op":"send","config":config,"body":ok}), &[]).1.unwrap_err();
@@ -881,6 +881,19 @@ fn imap_scheduled_send_uses_smtp_only_when_due_after_restart() {
 }
 
 #[test]
+fn imap_ensure_accepts_generic_create_refusal_only_for_listed_folder() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { snoozed_folder: true, ..Default::default() }));
+    let port = imap(cert.server.clone(), state);
+    let config = proton(&cert, port, 1);
+    let (events, result) = run_with(json!({"op":"folder","name":"Snoozed","ensure":true,"config":config}), &[]);
+    result.unwrap();
+    assert!(events[0]["folders"].as_array().unwrap().iter().any(|f| f["id"] == "Folders/Snoozed"));
+    let (_, denied) = run_with(json!({"op":"folder","name":"Denied","ensure":true,"config":config}), &[]);
+    assert!(denied.is_err());
+}
+
+#[test]
 fn imap_snooze_creates_folder_and_replays_both_moves() {
     use crate::{jobs, reminders::Clock, store::Store};
     let cert = cert();
@@ -1044,6 +1057,14 @@ fn smtp_due_retries_clean_failure_continues_batch_and_never_retries_ambiguous_da
     );
     tick(160);
     assert!(s.due("local", "outbox", i64::MAX).unwrap().is_empty());
+    state.lock().unwrap().reject_data = true;
+    let rejected = schedule("rejected");
+    let notice = tick(165);
+    assert!(val(&notice, "/notice").contains("554"), "{notice}");
+    let saved = s.record("local", "drafts", &val(&rejected, "/id")).unwrap();
+    assert!(saved["sendAt"].is_null() && val(&saved, "/deliveryNote").contains("554"));
+    assert!(s.due("local", "outbox", i64::MAX).unwrap().is_empty());
+    state.lock().unwrap().reject_data = false;
     state.lock().unwrap().drop_after_data = true;
     let d = schedule("uncertain");
     tick(170);
@@ -1153,11 +1174,37 @@ fn imap_sent_copy_uses_the_submitted_mime_as_a_seen_literal() {
     let port = imap(cert.server.clone(), state.clone());
     let mut config = proton(&cert, port, 1);
     config["folders"] = json!([{"id":"Sent Mail","role":"sent"}]);
-    let mut c = imap::open(&config).unwrap();
     let data = b"Subject: copy\r\n\r\n.body\r\n";
-    imap::append_copy(&config, &mut c, data).unwrap();
+    imap::append_copy(&config, imap::open(&config).unwrap(), data).unwrap();
+    assert!(state.lock().unwrap().logged_out);
     assert_eq!(state.lock().unwrap().appended, data);
     imap::append_sent(&json!({"smtpHost":"smtp.gmail.com"}), data).unwrap();
+}
+
+#[test]
+fn offline_schedule_and_move_retries_are_independent_and_quiet() {
+    let (url, log) = http(|_| (400, json!({"error":{"message":"Offline"}}).to_string()));
+    let tmp = tempfile::tempdir().unwrap();
+    let s = crate::store::Store::open(tmp.path()).unwrap();
+    let mut config = outlook(&url, &url);
+    config["id"] = json!("ms");
+    config["folders"] = json!([{"id":"inbox","role":"inbox","name":"Inbox"}]);
+    s.save_config("ms", &config).unwrap();
+    s.store_item("ms", "drafts", json!({"sendAt":100,"serverSchedule":"deferred"}), false).unwrap();
+    s.merge_remote("ms", "remote", &json!({"folder":"inbox","subject":"Move"}), &[]).unwrap();
+    let id = s.remote_id("ms", "remote").unwrap().unwrap();
+    let at = |t| chrono::DateTime::from_timestamp(t, 0).unwrap();
+    crate::jobs::run_at(&s, "ms", json!({"op":"snooze","id":id,"at":10000}), at(90)).unwrap();
+    let tick = |t| crate::reminders::Clock::mail_due(&s, "ms", at(t)).unwrap();
+    let first = val(&tick(100), "/notice");
+    assert!(first.contains("scheduled delivery") && first.contains("pending changes"), "{first}");
+    let calls = || log.lock().unwrap().len();
+    let n = calls();
+    assert!(n >= 2);
+    for (t, attempts) in [(110,1), (129,1), (130,2), (160,2), (189,2), (190,3)] {
+        assert!(tick(t)["notice"].is_null());
+        assert_eq!(calls(), n * attempts);
+    }
 }
 
 #[test]
@@ -1186,6 +1233,9 @@ fn restart_checks_graph_claim_and_cancellation_before_expiry() {
         .unwrap();
     let sent = s.store_item("ms", "drafts", json!({"sendAt":100}), true).unwrap();
     s.checkpoint_send("ms", &val(&sent, "/id"), "sentitems").unwrap();
+    let immediate = s.store_item("ms", "drafts", json!({"subject":"Send now"}), true).unwrap();
+    let started = chrono::Utc::now().timestamp();
+    s.checkpoint_send("ms", &val(&immediate, "/id"), "outbox").unwrap();
     let pending = s.store_item("ms", "drafts", json!({"sendAt":300}), true).unwrap();
     s.checkpoint_send("ms", &val(&pending, "/id"), "outbox").unwrap();
     drop(s);
@@ -1196,6 +1246,9 @@ fn restart_checks_graph_claim_and_cancellation_before_expiry() {
     assert!(saved["sendAt"].is_null());
     assert!(s.record("ms", "drafts", &val(&sent, "/id")).is_err());
     let d = s.record("ms", "drafts", &val(&pending, "/id")).unwrap();
+    let immediate = s.record("ms", "drafts", &val(&immediate, "/id")).unwrap();
+    assert!(immediate["sendAt"].as_i64().unwrap() >= started);
+    assert!(immediate["recovering"].is_null());
     assert_eq!(d["sendAt"], 300);
     assert!(d["delivery"].is_null() && d["recovering"].is_null());
     assert!(log.lock().unwrap().iter().all(|r| r.method == "GET"));

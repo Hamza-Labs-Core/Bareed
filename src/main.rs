@@ -305,13 +305,8 @@ fn workers(
                             let _ = w.refresh(&ui);
                         } else if let Ok(v) = &result {
                             if v["edit"] == true && v["id"] == w.selected_id() {
-                                w.selected["sendAt"] = Value::Null;
+                                timed::clear_schedule(&mut w.selected);
                                 w.selected["revision"] = v["revision"].clone();
-                                if let Some(fields) = w.selected.as_object_mut() {
-                                    fields.remove("serverSchedule");
-                                    fields.remove("retryAt");
-                                    fields.remove("attempt");
-                                }
                                 match w.command("Edit", &ui) {
                                     Ok(_) => {
                                         ui.set_status("Schedule cancelled. Choose Send later to reschedule.".into())

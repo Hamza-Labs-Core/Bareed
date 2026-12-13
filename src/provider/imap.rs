@@ -876,10 +876,14 @@ pub fn append_sent(config: &Value, data: &[u8]) -> Result<()> {
     if config["provider"] == "proton" || matches!(host.as_str(), "smtp.gmail.com" | "smtp.googlemail.com") {
         return Ok(());
     }
-    let mut c = open(config)?;
-    append_copy(config, &mut c, data)
+    append_copy(config, open(config)?, data)
 }
-pub(super) fn append_copy(config: &Value, c: &mut Imap, data: &[u8]) -> Result<()> {
+pub(super) fn append_copy(config: &Value, mut c: Imap, data: &[u8]) -> Result<()> {
+    let result = append_message(config, &mut c, data);
+    c.logout();
+    result
+}
+fn append_message(config: &Value, c: &mut Imap, data: &[u8]) -> Result<()> {
     let sent = match crate::timed::folder(config, "role", "sent") {
         Some(id) => id,
         None => folders(config, c)?

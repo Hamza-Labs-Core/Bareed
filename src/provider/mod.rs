@@ -106,6 +106,11 @@ fn watch_parent() {
     });
 }
 
+pub(crate) fn error_event(e: &(dyn std::error::Error + 'static)) -> Value {
+    let message: String = e.to_string().chars().take(300).collect();
+    json!({"error":message,"uncertain":e.is::<Uncertain>(),"permanent":e.is::<smtp::Permanent>()})
+}
+
 /// Entry point for `--provider`. Never returns.
 pub fn main() -> ! {
     #[cfg(unix)]
@@ -113,8 +118,7 @@ pub fn main() -> ! {
     let mut io = Io::new(std::io::BufReader::new(std::io::stdin()), std::io::stdout());
     let outcome = io.receive().and_then(|req| run(&mut io, req, &Env::default()));
     if let Err(e) = outcome {
-        let message: String = e.to_string().chars().take(300).collect();
-        let _ = io.emit(&json!({"error":message,"uncertain":e.downcast_ref::<Uncertain>().is_some()}));
+        let _ = io.emit(&error_event(e.as_ref()));
     }
     std::process::exit(0)
 }
@@ -256,12 +260,20 @@ pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
             let result = match op.as_str() {
                 "queue" => queue(io, |remote, action| imap::apply(&config, &mut c, remote, action)),
                 "folder" => {
-                    if let Err(e) = imap::create_folder(&config, &mut c, &val(&data, "/name")) {
-                        if data["ensure"] != true || !e.to_string().to_ascii_uppercase().contains("ALREADYEXISTS") {
-                            return Err(e);
+                    let name = val(&data, "/name");
+                    let created = imap::create_folder(&config, &mut c, &name);
+                    let folders = match created {
+                        Ok(()) => imap::folders(&config, &mut c)?,
+                        Err(e) if data["ensure"] == true => {
+                            let folders = imap::folders(&config, &mut c)?;
+                            config["folders"] = json!(folders);
+                            if crate::timed::folder(&config, "name", &name).is_none() {
+                                return Err(e);
+                            }
+                            folders
                         }
-                    }
-                    let folders = imap::folders(&config, &mut c)?;
+                        Err(e) => return Err(e),
+                    };
                     io.emit(&json!({"folders":folders}))
                 }
                 "connect" => {

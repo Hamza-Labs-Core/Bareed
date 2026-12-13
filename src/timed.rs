@@ -79,6 +79,72 @@ pub fn when(
     Ok(at)
 }
 
+#[derive(Default)]
+pub(crate) struct Retries(std::sync::Mutex<std::collections::HashMap<(String, String), Failure>>);
+
+struct Failure {
+    next: i64,
+    delay: i64,
+    message: String,
+}
+
+impl Retries {
+    // The caller holds the account's move or timer claim. Never hold the
+    // shared map lock while contacting a provider.
+    pub(crate) fn run<T: Default>(
+        &self,
+        account: &str,
+        task: &str,
+        now: i64,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let key = (account.to_owned(), task.to_owned());
+        if self.0.lock().unwrap().get(&key).is_some_and(|f| now < f.next) {
+            return Ok(T::default());
+        }
+        let result = work();
+        let mut retries = self.0.lock().unwrap();
+        let previous = retries.remove(&key);
+        if let Err(e) = &result {
+            let message = e.to_string();
+            let delay = previous.as_ref().map_or(30, |f| (2 * f.delay).min(3600));
+            let repeated = previous.is_some_and(|f| f.message == message);
+            retries.insert(
+                key,
+                Failure {
+                    next: now.saturating_add(delay),
+                    delay,
+                    message,
+                },
+            );
+            if repeated {
+                return Ok(T::default());
+            }
+        }
+        result
+    }
+
+    pub(crate) fn reset(&self, account: &str, task: &str) {
+        self.0.lock().unwrap().remove(&(account.to_owned(), task.to_owned()));
+    }
+}
+
+pub(crate) fn clear_schedule(draft: &mut Value) {
+    if let Some(fields) = draft.as_object_mut() {
+        for key in [
+            "serverSchedule",
+            "sendAt",
+            "cancelling",
+            "recovering",
+            "retryAt",
+            "attempt",
+            "deliveryNote",
+        ] {
+            fields.remove(key);
+        }
+    }
+}
+
 impl Clock {
     /// The same explicit UTC tick drives startup catch-up and subsequent passes.
     /// Only the small timer records are scanned. Each mutation checks its
@@ -101,7 +167,7 @@ impl Clock {
         }
         // A previous replay may have lost the account claim to sync, even
         // when automatic sync is disabled and no new wakes are due.
-        if let Err(e) = jobs::flush_moves(s, account) {
+        if let Err(e) = jobs::flush_moves_at(s, account, now.timestamp()) {
             notices.push(format!("Could not sync pending changes. {e}"));
         }
         Ok(if notices.is_empty() {
@@ -118,12 +184,16 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
         return Ok(None);
     };
     if d["serverSchedule"].is_string() {
-        return jobs::reconcile_schedule(s, account, d);
+        return s.mail_retries.run(account, &id, now.timestamp(), || {
+            jobs::reconcile_schedule(s, account, d)
+        });
     }
     let at = d["sendAt"].as_i64().ok_or("Invalid scheduled time")?;
     let result = jobs::run_at(s, account, json!({"op":"send","body":d,"due":true}), now)?;
     let notice = if let Some(error) = result["error"].as_str() {
-        if result["retry"] == true {
+        if result["permanent"] == true {
+            format!("Scheduled delivery rejected. Check Drafts. {error}")
+        } else if result["retry"] == true {
             format!("Scheduled delivery delayed. Bareed will retry. {error}")
         } else {
             format!("Scheduled message may have been sent. Check Drafts and Sent. {error}")
@@ -139,4 +209,26 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
         "Scheduled message submitted.".into()
     };
     Ok(Some(notice))
+}
+
+#[test]
+fn retry_delay_caps_and_resets_after_success() {
+    let retries = Retries::default();
+    let mut now = 0;
+    for delay in [30, 60, 120, 240, 480, 960, 1920, 3600, 3600] {
+        let mut ran = false;
+        let result = retries.run::<()>("a", "draft", now, || {
+            ran = true;
+            Err("offline".into())
+        });
+        assert!(ran);
+        assert_eq!(result.is_err(), now == 0);
+        now += delay;
+        retries
+            .run::<()>("a", "draft", now - 1, || panic!("early retry"))
+            .unwrap();
+    }
+    retries.run("a", "draft", now, || Ok(())).unwrap();
+    assert!(retries.run::<()>("a", "draft", now, || Err("offline".into())).is_err());
+    assert!(retries.run("a", "draft", now + 30, || Ok(true)).unwrap());
 }

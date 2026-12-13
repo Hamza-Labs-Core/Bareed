@@ -252,6 +252,7 @@ pub struct Store {
     /// Per account, bumped when a change to automatic replies starts and
     /// when it is stored; see `store_auto_replies`.
     auto_reply_versions: Mutex<std::collections::HashMap<String, u64>>,
+    pub(crate) mail_retries: crate::timed::Retries,
 }
 type Tx<'a> = Transaction<'a, TransactionDB>;
 // Length-prefixed components keep arbitrary provider IDs and folder names distinct.
@@ -337,6 +338,7 @@ impl Store {
             search_key,
             #[cfg(test)]
             moved: AtomicU64::new(0),
+            mail_retries: Default::default(),
             auto_reply_versions: Default::default(),
         };
         // Retire only the built-in account. Keep any user-created drafts and
@@ -1035,6 +1037,14 @@ impl Store {
         let msg = self.unpack(&tx.get(Self::record_key(account, "Mail", id))?.ok_or("No such message")?)?;
         self.root(&tx, account, &conversation_of(&msg, id))
     }
+    #[cfg(test)]
+    pub fn thread_tags(&self, account: &str, folder: &str, id: &str) -> Vec<String> {
+        self.rows(key(&["thread", account, folder])).filter_map(|row| {
+            let (k, _) = row.unwrap();
+            let parts = split_key(&k);
+            (parts[5] == id.as_bytes()).then(|| String::from_utf8_lossy(parts[4]).into_owned())
+        }).collect()
+    }
     /// A conversation's messages and unread messages in one folder.
     #[cfg(test)]
     pub fn conversation_counts(&self, account: &str, folder: &str, tag: &str) -> Result<(u64, u64)> {
@@ -1243,10 +1253,27 @@ impl Store {
                 continue;
             };
             let summary = key(&["brief", account, id]);
+            // Members are chronological, but a wake promotes the thread.
+            // Only read the full record when the ordinary thread key is absent.
+            let ordinary = key(&["thread", account, folder, sort, &child, id]);
+            let (old_thread, new_thread) = if tx.get_for_update(&ordinary, true)?.is_some() {
+                (ordinary, key(&["thread", account, folder, sort, &to, id]))
+            } else {
+                let bytes = tx.get_for_update(Self::record_key(account, "Mail", id), true)?
+                    .ok_or("Missing conversation member")?;
+                let msg = self.unpack(&bytes)?;
+                let stamp = msg["wokeAt"].as_i64().unwrap_or_else(|| received_micros(&msg));
+                let promoted = format!("{:016x}", !(stamp.max(0) as u64));
+                (
+                    key(&["thread", account, folder, &promoted, &child, id]),
+                    key(&["thread", account, folder, &promoted, &to, id]),
+                )
+            };
+            tx.delete(old_thread)?;
+            tx.put(new_thread, &summary)?;
             for (old, new) in [
                 (key(&["members", account, &child, sort, id, folder]), key(&["members", account, &to, sort, id, folder])),
                 (key(&["conv", account, folder, &child, sort, id]), key(&["conv", account, folder, &to, sort, id])),
-                (key(&["thread", account, folder, sort, &child, id]), key(&["thread", account, folder, sort, &to, id])),
             ] {
                 if tx.get_for_update(&old, true)?.is_some() {
                     tx.delete(old)?;
@@ -2599,6 +2626,11 @@ impl Store {
             return Err(STALE_DRAFT.into());
         }
         d["serverSchedule"] = json!(remote);
+        // A replacement sent immediately has no deferred time. Keep its
+        // submission time for recovery if the process stops after preparation.
+        if !d["sendAt"].is_number() {
+            d["sendAt"] = json!(chrono::Utc::now().timestamp());
+        }
         tx.put(k, self.pack(&d))?;
         self.commit(tx)
     }
@@ -2687,8 +2719,8 @@ impl Store {
             if recover {
                 draft["recovering"] = json!(true);
                 if !draft["sendAt"].is_number() {
-                    // Interrupted Send now still needs an immediate server check.
-                    draft["sendAt"] = json!(0);
+                    // Older checkpoints did not record the submission time.
+                    draft["sendAt"] = json!(chrono::Utc::now().timestamp());
                 }
             } else {
                 let attempt = draft["attempt"].as_u64().unwrap_or(0).min(6);
@@ -2717,6 +2749,10 @@ impl Store {
                     sent["id"] = json!(id);
                     self.write_mail(&tx, account, id, None, &sent)?;
                 }
+            }
+            "permanent" => {
+                draft["deliveryNote"] = sent["error"].clone();
+                tx.put(k, self.pack(&draft))?;
             }
             "uncertain" => {
                 draft["deliveryNote"] = json!("May have been sent. Check Sent before resending.");
