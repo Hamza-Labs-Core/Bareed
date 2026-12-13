@@ -1527,3 +1527,68 @@ fn imap_send_now_appends_and_uncertain_normal_send_requires_edit() {
     saved["body"] = json!("Reviewed");
     assert_eq!(run(json!({"op":"send","body":saved,"edited":true})).unwrap()["ok"], true);
 }
+
+#[test]
+fn scheduled_graph_send_keeps_inline_cids() {
+    let (url, log) = http(|r| match r.method.as_str() {
+        "POST" if r.path.ends_with("/send") => (202, String::new()),
+        "POST" => (201, json!({"id":"d1"}).to_string()),
+        _ => (404, String::new()),
+    });
+    let draft = json!({"to":"a@example.test","subject":"Later","body":"pic","sendAt":1800000100,
+        "html":"<p>Hi &amp; bye</p><img src=\"cid:pic@bareed\">",
+        "attachments":[{"name":"pic.png","contentType":"image/png","contentBytes":"AQID","isInline":true,"contentId":"pic@bareed"},
+                       {"name":"doc.txt","contentType":"text/plain","contentBytes":"aGk="}]});
+    let (events, result) = run_with(json!({"op":"send","config":outlook(&url,&url),"body":draft,"checkpoint":true}),
+        &[json!({"continue":true})]);
+    result.unwrap();
+    assert_eq!(events[0], json!({"prepared":"d1"}));
+    assert_eq!(events[1], json!({"ok":true,"remote":"d1"}));
+    let log = log.lock().unwrap();
+    let paths: Vec<String> = log.iter().map(|r| r.path.split('?').next().unwrap().to_owned()).collect();
+    assert_eq!(paths, ["/v1.0/me/messages", "/v1.0/me/messages/d1/attachments", "/v1.0/me/messages/d1/attachments", "/v1.0/me/messages/d1/send"]);
+    let created: Value = serde_json::from_str(&log[0].body).unwrap();
+    assert_eq!(created["singleValueExtendedProperties"][0]["id"], "SystemTime 0x3FEF");
+    assert!(created["body"]["content"].as_str().unwrap().contains("cid:pic@bareed"));
+    let pic: Value = serde_json::from_str(&log[1].body).unwrap();
+    assert_eq!(pic["isInline"], true);
+    assert_eq!(pic["contentId"], "pic@bareed");
+    assert_eq!(pic["contentBytes"], "AQID");
+    let doc: Value = serde_json::from_str(&log[2].body).unwrap();
+    assert!(doc.get("contentId").is_none(), "{doc}");
+    assert!(doc.get("isInline").is_none(), "{doc}");
+}
+
+#[test]
+fn scheduled_imap_send_carries_inline_parts() {
+    use crate::{jobs, reminders::Clock, store::Store};
+    let cert = cert();
+    let state = Arc::new(Mutex::new(SmtpState::default()));
+    let smtp_port = smtp(cert.server.clone(), state.clone());
+    let imap_state = Arc::new(Mutex::new(ImapState::default()));
+    let imap_port = imap(cert.server.clone(), imap_state.clone());
+    let mut config = proton(&cert, imap_port, smtp_port);
+    config["id"] = json!("local");
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
+    config["folders"] = json!([{"id":"Sent Mail","role":"sent","name":"Sent Mail"}]);
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("local", &config).unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    jobs::run_at(&s, "local", json!({"op":"send","body":{"sendAt":1800000100,"to":"a@example.test","subject":"Deferred",
+        "editorText":"Hi[Picture]","formats":[{"start":2,"end":11,"style":"Picture","value":"p1"}],
+        "attachments":[{"fileId":"p1","name":"pic.png","contentType":"image/png","contentBytes":"AQID"}]}}), now).unwrap();
+    Clock::mail_due(&s, "local", now).unwrap();
+    assert!(state.lock().unwrap().message.is_empty(), "nothing before the time");
+    Clock::mail_due(&s, "local", now + chrono::Duration::seconds(150)).unwrap();
+    let text = String::from_utf8_lossy(&state.lock().unwrap().message).to_string();
+    assert!(text.contains("Subject: Deferred"), "{text}");
+    assert!(text.contains("Content-ID: <p1@bareed>"), "{text}");
+    assert!(text.contains("Content-Disposition: inline"), "{text}");
+    assert!(text.contains("cid:p1@bareed"), "{text}");
+    assert!(text.contains("multipart/related"), "{text}");
+    let appended = String::from_utf8_lossy(&imap_state.lock().unwrap().appended).to_string();
+    assert!(appended.contains("Content-ID: <p1@bareed>"), "{appended}");
+    assert!(s.due("local", "outbox", i64::MAX).unwrap().is_empty());
+}

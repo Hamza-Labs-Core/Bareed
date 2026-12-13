@@ -3427,3 +3427,30 @@ fn untouched_legacy_html_survives_a_subject_edit() {
     compose::finish(&mut d).unwrap();
     assert_eq!(d["html"], "New");
 }
+
+#[test]
+fn scheduled_inline_picture_lands_in_sent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    let d = jobs::run_at(&s, "sample", json!({"op":"send","body":{"sendAt":1800000100,"to":"a@b.test","subject":"LaterPic",
+        "editorText":"Hi[Picture]","formats":[{"start":2,"end":11,"style":"Picture","value":"p1"}],
+        "attachments":[{"fileId":"p1","name":"pic.png","contentType":"image/png","contentBytes":"AQID"}]}}), now).unwrap();
+    assert_eq!(d["scheduled"], true, "{d}");
+    let stored = s.record("sample", "drafts", d["id"].as_str().unwrap()).unwrap();
+    assert_eq!(stored["attachments"][0]["contentId"], "p1@bareed");
+    assert!(stored["html"].as_str().unwrap().contains("cid:p1@bareed"));
+    reminders::Clock::mail_due(&s, "sample", now).unwrap();
+    assert!(s.record("sample", "drafts", d["id"].as_str().unwrap()).is_ok(), "not sent before the time");
+    reminders::Clock::mail_due(&s, "sample", now + chrono::Duration::seconds(150)).unwrap();
+    assert!(s.record("sample", "drafts", d["id"].as_str().unwrap()).is_err(), "draft gone once sent");
+    let sent = s.mail("sample", "Sent", "LaterPic", 0, false, false, &|| false).unwrap();
+    assert_eq!(sent.len(), 1);
+    let m = s.record("sample", "Mail", &sent[0].id).unwrap();
+    assert!(m["pictureHtml"].as_str().unwrap().contains("cid:p1@bareed"), "{m}");
+    assert_eq!(m["attachments"][0]["contentId"], "p1@bareed");
+    assert_eq!(m["attachments"][0]["isInline"], true);
+    assert_eq!(m["html"], m["pictureHtml"]);
+    assert_eq!(m["body"]["content"], "Hi[Picture]");
+}
