@@ -371,6 +371,12 @@ impl Workspace {
             .into(),
         );
         let query = ui.get_search();
+        // The filter row shows what the query asks for.
+        let shown = crate::search::shown(&query, Local::now().date_naive());
+        ui.set_filter_unread(shown.unread);
+        ui.set_filter_flagged(shown.flagged);
+        ui.set_filter_attachment(shown.attachment);
+        ui.set_filter_date(shown.date.into());
         if self.section == "Calendar" {
             ui.set_cal_title(self.anchor.format("%B %Y").to_string().into());
             ui.set_cal_account(if self.connected() {
@@ -397,6 +403,7 @@ impl Workspace {
             label: folder.is_some_and(|f| f.2 == "label"),
             conversations: self.conversations && mail,
             expanded: self.expanded.clone(),
+            all_folders: mail && ui.get_search_scope() == "All folders",
         };
         self.reader.request(job);
         Ok(())
@@ -1025,11 +1032,13 @@ impl Workspace {
                 };
                 self.refresh(ui)?;
             }
-            "Archive" | "Trash" | "Toggle read" | "Toggle star" => {
+            "Archive" | "Trash" | "Toggle read" | "Toggle star" | "Mark read" | "Mark unread" => {
                 // The picked list row, whichever message the reading pane shows.
                 let target = self.list_target().ok_or("Select an item first.")?;
                 let change = match action {
                     "Toggle read" => json!({"type":if target.unread{"mark read"}else{"mark unread"}}),
+                    "Mark read" => json!({"type":"mark read"}),
+                    "Mark unread" => json!({"type":"mark unread"}),
                     "Toggle star" => json!({"type":if target.flagged{"unflag"}else{"flag"}}),
                     _ => {
                         json!({"type":"move","value":self.role(if action=="Trash"{"trash"}else{"archive"}).ok_or("This mailbox has no matching destination folder")?})
@@ -1896,6 +1905,51 @@ impl Workspace {
         self.entries
             .iter()
             .position(|e| e.id == self.row_id && e.child == self.row_child)
+    }
+    /// Runs a keyboard shortcut's command (see `shortcuts::command`): list
+    /// movement and leaving search here, the rest as the toolbar runs them.
+    pub fn shortcut(&mut self, command: &str, ui: &Desktop) -> Result<Option<Value>> {
+        match command {
+            "Clear search" => {
+                ui.set_search("".into());
+                self.search(ui)?;
+            }
+            "Open item" => match self.picked_row() {
+                Some(i) => self.pick(i, ui)?,
+                None if !self.entries.is_empty() => self.open_row(0, ui)?,
+                None => {}
+            },
+            c if crate::shortcuts::step(Some(0), 1, c).is_some() => {
+                let picked = self.picked_row();
+                let Some(i) = crate::shortcuts::step(picked, self.entries.len(), c) else {
+                    return Ok(None);
+                };
+                if Some(i) != picked {
+                    // Like a click, but moving never expands a conversation.
+                    self.focus.clear();
+                    self.focus_open = true;
+                    self.thread_open.clear();
+                    self.open_row(i, ui)?;
+                }
+                self.reveal(i, ui);
+            }
+            c => return self.command(c, ui),
+        }
+        Ok(None)
+    }
+    /// Scrolls the list so row `i` is in view, from the row heights the
+    /// list draws (desktop.slint).
+    fn reveal(&self, i: usize, ui: &Desktop) {
+        let mail = self.section == "Mail";
+        let height = |e: &Entry| match (mail, e.child) {
+            (true, true) => 58.0,
+            (true, false) => 76.0,
+            _ => 60.0,
+        };
+        let top: f32 = self.entries.iter().take(i).map(height).sum();
+        ui.set_reveal_top(top);
+        ui.set_reveal_height(self.entries.get(i).map_or(0.0, height));
+        ui.set_reveal(ui.get_reveal().wrapping_add(1));
     }
     /// What the toolbar's folder actions act on: the picked list row, not
     /// the message the reading pane shows.

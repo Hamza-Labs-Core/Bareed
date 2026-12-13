@@ -1,0 +1,284 @@
+//! Search queries like Outlook's: free text combined with `from:`, `to:`,
+//! `subject:`, `has:attachment`, `is:unread`, `is:read`, `is:flagged`,
+//! `before:` and `after:` (dates as YYYY-MM-DD). Values with spaces go in
+//! double quotes: `subject:"quarterly report"`, `"exact phrase"`.
+//!
+//! Parsing is cheap and pure; the store runs the parsed filter on the reader
+//! thread (see `Store::search_mail`). The filter row in the list pane edits
+//! the query text with `apply`, so typed and clicked filters are one query.
+use chrono::{Datelike, NaiveDate};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Filter {
+    /// Free text: every word must appear in the subject, sender name or address.
+    pub words: Vec<String>,
+    /// Each must appear in the sender's name or address.
+    pub from: Vec<String>,
+    /// Each must appear in a To recipient's name or address.
+    pub to: Vec<String>,
+    /// Each must appear in the subject.
+    pub subject: Vec<String>,
+    pub attachment: bool,
+    /// `is:unread` (Some(false)) or `is:read` (Some(true)).
+    pub read: Option<bool>,
+    pub flagged: bool,
+    /// Received before this day (the day itself excluded), in local time.
+    pub before: Option<NaiveDate>,
+    /// Received on or after this day, in local time.
+    pub after: Option<NaiveDate>,
+}
+impl Filter {
+    /// Text terms whose index trigrams narrow the candidates: free words,
+    /// senders and subjects are all in the search index; recipients are not.
+    pub fn indexed_terms(&self) -> impl Iterator<Item = &String> {
+        self.words.iter().chain(&self.from).chain(&self.subject)
+    }
+}
+
+/// One whitespace-separated term of a query, as typed (`raw`), with its
+/// `key:` (lowercase; empty for free text) and unquoted value.
+#[derive(Clone, Debug, PartialEq)]
+struct Term {
+    raw: String,
+    key: String,
+    value: String,
+}
+const KEYS: &[&str] = &["from", "to", "subject", "has", "is", "before", "after"];
+
+/// Splits a query into terms. Double quotes group words, also after `key:`;
+/// an unclosed quote runs to the end, so a query being typed still parses.
+fn terms(query: &str) -> Vec<Term> {
+    let mut out = vec![];
+    let mut chars = query.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        if chars.peek().is_none() {
+            return out;
+        }
+        let (mut raw, mut text, mut quoted) = (String::new(), String::new(), false);
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() && !quoted {
+                break;
+            }
+            chars.next();
+            raw.push(c);
+            if c == '"' {
+                quoted = !quoted;
+            } else {
+                text.push(c);
+            }
+        }
+        let (key, value) = match raw.split_once(':') {
+            Some((k, _)) if KEYS.contains(&k.to_lowercase().as_str()) => {
+                (k.to_lowercase(), text.split_once(':').map_or("", |(_, v)| v).to_owned())
+            }
+            _ => (String::new(), text),
+        };
+        out.push(Term { raw, key, value: value.trim().to_lowercase() });
+    }
+}
+
+fn date(key: &str, value: &str) -> Result<NaiveDate, String> {
+    let shaped = value.len() == 10
+        && value.char_indices().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() });
+    shaped
+        .then(|| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
+        .flatten()
+        .ok_or_else(|| format!("{key}: needs a real date written YYYY-MM-DD, like {key}:2026-12-31. \"{value}\" is not one."))
+}
+
+/// Parses a search query. Unknown `word:` terms (like "re:" or a web
+/// address) are free text. A known key with nothing after it yet is
+/// skipped, so the list does not flash an error mid-word; a value the key
+/// cannot take is an error that says what it accepts.
+pub fn parse(query: &str) -> Result<Filter, String> {
+    let mut f = Filter::default();
+    for t in terms(query) {
+        if t.value.is_empty() {
+            continue;
+        }
+        match t.key.as_str() {
+            "" => f.words.push(t.value),
+            "from" => f.from.push(t.value),
+            "to" => f.to.push(t.value),
+            "subject" => f.subject.push(t.value),
+            "has" => match t.value.as_str() {
+                "attachment" | "attachments" => f.attachment = true,
+                other => return Err(format!("has: takes has:attachment, not \"{other}\".")),
+            },
+            "is" => match t.value.as_str() {
+                "unread" => f.read = Some(false),
+                "read" => f.read = Some(true),
+                "flagged" | "starred" => f.flagged = true,
+                other => return Err(format!("is: takes is:unread, is:read or is:flagged, not \"{other}\".")),
+            },
+            "before" => f.before = Some(date("before", &t.value)?),
+            "after" => f.after = Some(date("after", &t.value)?),
+            _ => unreachable!(),
+        }
+    }
+    if let (Some(after), Some(before)) = (f.after, f.before) {
+        if after >= before {
+            return Err(format!("No day is both on or after {after} and before {before}."));
+        }
+    }
+    Ok(f)
+}
+
+/// The filter row's state for a query: which toggles are on and the date
+/// choice shown. Works on any text, also one that does not parse yet.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shown {
+    pub unread: bool,
+    pub flagged: bool,
+    pub attachment: bool,
+    pub date: String,
+}
+pub const DATES: &[&str] = &["Any time", "Today", "Last 7 days", "Last 30 days", "This year"];
+fn date_start(choice: &str, today: NaiveDate) -> Option<NaiveDate> {
+    match choice {
+        "Today" => Some(today),
+        "Last 7 days" => Some(today - chrono::Duration::days(6)),
+        "Last 30 days" => Some(today - chrono::Duration::days(29)),
+        "This year" => NaiveDate::from_ymd_opt(today.year(), 1, 1),
+        _ => None,
+    }
+}
+pub fn shown(query: &str, today: NaiveDate) -> Shown {
+    let ts = terms(query);
+    let has = |k: &str, values: &[&str]| ts.iter().any(|t| t.key == k && values.contains(&t.value.as_str()));
+    let after = ts.iter().find(|t| t.key == "after").map(|t| t.value.clone());
+    let before = ts.iter().any(|t| t.key == "before");
+    let date = match (after, before) {
+        (None, false) => "Any time".to_owned(),
+        (Some(a), false) => DATES
+            .iter()
+            .find(|c| date_start(c, today).is_some_and(|d| d.format("%Y-%m-%d").to_string() == a))
+            .map_or("Custom dates", |c| c)
+            .to_owned(),
+        _ => "Custom dates".to_owned(),
+    };
+    Shown {
+        unread: has("is", &["unread"]),
+        flagged: has("is", &["flagged", "starred"]),
+        attachment: has("has", &["attachment", "attachments"]),
+        date,
+    }
+}
+
+/// The query after a click in the filter row: a toggle ("Unread", "Flagged",
+/// "Attachments") adds its term or takes it away; a date choice replaces any
+/// `after:`/`before:`; "From", "To" and "Subject" add an empty `key:` to type
+/// into. Other text in the query is kept as typed.
+pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
+    let mut ts = terms(query);
+    let toggle = |ts: &mut Vec<Term>, key: &str, values: &[&str], add: &str| {
+        let before = ts.len();
+        ts.retain(|t| !(t.key == key && values.contains(&t.value.as_str())));
+        if ts.len() == before {
+            if key == "is" {
+                // is:read and is:unread exclude each other.
+                ts.retain(|t| !(t.key == "is" && matches!(t.value.as_str(), "read" | "unread")) || values.contains(&"flagged"));
+            }
+            ts.push(Term { raw: add.into(), key: key.into(), value: String::new() });
+        }
+    };
+    match choice {
+        "Unread" => toggle(&mut ts, "is", &["unread"], "is:unread"),
+        "Flagged" => toggle(&mut ts, "is", &["flagged", "starred"], "is:flagged"),
+        "Attachments" => toggle(&mut ts, "has", &["attachment", "attachments"], "has:attachment"),
+        "From" | "To" | "Subject" => {
+            let key = choice.to_lowercase();
+            ts.retain(|t| !(t.key == key && t.value.is_empty()));
+            let mut text = ts.iter().map(|t| t.raw.as_str()).collect::<Vec<_>>().join(" ");
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            return text + &key + ":";
+        }
+        c if DATES.contains(&c) => {
+            ts.retain(|t| t.key != "after" && t.key != "before");
+            if let Some(d) = date_start(c, today) {
+                ts.push(Term { raw: format!("after:{}", d.format("%Y-%m-%d")), key: "after".into(), value: String::new() });
+            }
+        }
+        _ => {}
+    }
+    ts.iter().map(|t| t.raw.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn day(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn quotes_keys_and_several_terms_combine() {
+        let f = parse(r#"Budget from:ann  subject:"Quarterly Report" "next week" to:"Bo Li" has:attachment is:unread is:flagged"#).unwrap();
+        assert_eq!(f.words, ["budget", "next week"]);
+        assert_eq!(f.from, ["ann"]);
+        assert_eq!(f.subject, ["quarterly report"]);
+        assert_eq!(f.to, ["bo li"]);
+        assert!(f.attachment && f.flagged);
+        assert_eq!(f.read, Some(false));
+        // Keys in any case; the same key twice means both.
+        let f = parse("FROM:ann From:lee IS:READ").unwrap();
+        assert_eq!(f.from, ["ann", "lee"]);
+        assert_eq!(f.read, Some(true));
+        // Unknown keys and lone words are free text; a key being typed is skipped.
+        let f = parse("re: https://x.test/a from:").unwrap();
+        assert_eq!(f.words, ["re:", "https://x.test/a"]);
+        assert!(f.from.is_empty());
+        // An unclosed quote runs to the end of the query.
+        assert_eq!(parse(r#"subject:"half typed"#).unwrap().subject, ["half typed"]);
+        assert_eq!(parse("   ").unwrap(), Filter::default());
+    }
+
+    #[test]
+    fn dates_must_be_real_and_written_yyyy_mm_dd() {
+        let f = parse("after:2026-01-31 before:2026-03-01").unwrap();
+        assert_eq!((f.after, f.before), (Some(day("2026-01-31")), Some(day("2026-03-01"))));
+        for bad in ["before:2026-02-30", "before:2026-13-01", "after:2026-1-5", "after:yesterday", "before:12/31/2026", "after:2026-01-011"] {
+            let error = parse(bad).unwrap_err();
+            assert!(error.contains("YYYY-MM-DD"), "{bad}: {error}");
+            let (key, value) = bad.split_once(':').unwrap();
+            assert!(error.starts_with(key) && error.contains(value), "{bad}: {error}");
+        }
+        assert!(parse("after:2026-03-01 before:2026-03-01").unwrap_err().contains("No day"));
+        assert!(parse("has:pictures").unwrap_err().contains("has:attachment"));
+        assert!(parse("is:important").unwrap_err().contains("is:unread"));
+    }
+
+    #[test]
+    fn the_filter_row_edits_the_query_text() {
+        let today = day("2026-12-12");
+        let q = apply("budget", "Unread", today);
+        assert_eq!(q, "budget is:unread");
+        assert!(shown(&q, today).unread);
+        assert_eq!(apply(&q, "Unread", today), "budget", "a second click takes it away");
+        assert_eq!(apply("is:read x", "Unread", today), "x is:unread", "read and unread exclude each other");
+        assert_eq!(apply("is:unread", "Flagged", today), "is:unread is:flagged");
+        assert_eq!(apply("x", "Attachments", today), "x has:attachment");
+        let q = apply(r#"subject:"a b" before:2020-01-01"#, "Last 7 days", today);
+        assert_eq!(q, r#"subject:"a b" after:2026-12-06"#);
+        assert_eq!(shown(&q, today).date, "Last 7 days");
+        assert_eq!(shown("after:2026-01-01", today).date, "This year");
+        assert_eq!(shown("after:2026-05-01", today).date, "Custom dates");
+        assert_eq!(apply(&q, "Any time", today), r#"subject:"a b""#);
+        assert_eq!(apply("x", "From", today), "x from:");
+        assert_eq!(apply("", "Subject", today), "subject:");
+        assert_eq!(apply("to: x", "To", today), "x to:", "an empty key is not added twice");
+        // Every query the row builds parses.
+        for c in ["Unread", "Flagged", "Attachments", "Today", "Last 30 days", "This year"] {
+            assert!(parse(&apply("hello", c, today)).is_ok(), "{c}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod store_tests;

@@ -1,0 +1,168 @@
+//! Search execution over synthetic stores: each filter, folder scope,
+//! paging, and the time a 50,000-message mailbox takes.
+use crate::search::parse;
+use crate::store::{Entry, Scope, Store, PAGE};
+use chrono::TimeZone;
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+fn who(name: &str) -> Value {
+    json!({"emailAddress":{"name":name,"address":format!("{}@x.test", name.to_lowercase())}})
+}
+#[allow(clippy::too_many_arguments)]
+fn message(folder: &str, subject: &str, from: &str, to: &str, at: &str, read: bool, flagged: bool, attach: bool) -> Value {
+    json!({"folder":folder,"subject":subject,"from":who(from),"toRecipients":[who(to)],"receivedDateTime":at,
+        "isRead":read,"flagged":flagged,"hasAttachments":attach,"categories":[],"body":{"content":format!("{subject} body")}})
+}
+fn mailbox() -> (tempfile::TempDir, Store) {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    for (id, m) in [
+        ("1", message("Inbox", "Quarterly report", "Ann", "Bo", "2026-03-10T12:00:00Z", false, true, true)),
+        ("2", message("Inbox", "Lunch", "Lee", "Ann", "2026-03-01T12:00:00Z", true, false, false)),
+        ("3", message("Archive", "Quarterly report draft", "Ann", "Cy", "2026-02-10T12:00:00Z", true, false, true)),
+        ("4", message("Sent", "Re: Lunch", "Me", "Lee", "2026-03-05T12:00:00Z", true, false, false)),
+        ("5", message("Inbox", "Budget next week", "Bo", "Ann", "2026-01-05T12:00:00Z", false, false, false)),
+    ] {
+        s.ingest("a", id, m, &[]).unwrap();
+    }
+    (tmp, s)
+}
+fn search(s: &Store, scope: &Scope, query: &str) -> Vec<Entry> {
+    s.search_mail("a", scope, &parse(query).unwrap(), 0, &|| false).unwrap()
+}
+fn ids(s: &Store, scope: &Scope, query: &str) -> Vec<String> {
+    search(s, scope, query).into_iter().map(|e| e.id).collect()
+}
+
+#[test]
+fn each_filter_finds_its_mail_newest_first() {
+    let (_tmp, s) = mailbox();
+    let (inbox, all) = (Scope::Folder("Inbox".into()), Scope::All);
+    let cases: &[(&Scope, &str, &[&str])] = &[
+        (&inbox, "quarterly", &["1"]),
+        (&all, "quarterly", &["1", "3"]),
+        (&all, "QUARTERLY Report", &["1", "3"]),
+        (&all, "\"report draft\"", &["3"]),
+        (&all, "report lunch", &[]),
+        (&all, "from:ann", &["1", "3"]),
+        (&all, "from:ann@x.test", &["1", "3"]),
+        (&all, "from:lee", &["2"]),
+        (&inbox, "to:bo", &["1"]),
+        (&all, "to:lee", &["4"]),
+        (&all, "to:ann", &["2", "5"]),
+        (&all, "subject:lunch", &["4", "2"]),
+        (&all, "subject:ann", &[]),
+        (&all, "has:attachment", &["1", "3"]),
+        (&inbox, "has:attachment", &["1"]),
+        (&inbox, "is:unread", &["1", "5"]),
+        (&inbox, "is:read", &["2"]),
+        (&all, "is:flagged", &["1"]),
+        (&inbox, "is:flagged", &["1"]),
+        (&Scope::Folder("Archive".into()), "is:flagged", &[]),
+        (&all, "after:2026-03-03", &["1", "4"]),
+        (&all, "before:2026-03-03 after:2026-02-01", &["2", "3"]),
+        (&all, "before:2026-01-06", &["5"]),
+        (&all, "quarterly from:ann has:attachment is:unread", &["1"]),
+        (&all, "from:ann is:read after:2026-02-01 before:2026-03-01", &["3"]),
+        (&all, "lunch is:read to:lee", &["4"]),
+    ];
+    for (scope, query, want) in cases {
+        assert_eq!(ids(&s, scope, query), *want, "{query} in {scope:?}");
+    }
+    // A search of all folders names each result's folder.
+    let found = search(&s, &all, "quarterly");
+    assert_eq!((found[0].folder.as_str(), found[1].folder.as_str()), ("Inbox", "Archive"));
+    assert!(search(&s, &inbox, "quarterly")[0].folder.is_empty());
+    // The folder list's search runs the same filters, and rejects a bad date clearly.
+    assert_eq!(s.mail("a", "Inbox", "from:ann", 0, false, false, &|| false).unwrap().len(), 1);
+    let error = s.mail("a", "Inbox", "before:2026-02-30", 0, false, false, &|| false).unwrap_err().to_string();
+    assert!(error.contains("YYYY-MM-DD") && error.contains("2026-02-30"), "{error}");
+    // Starred and labels are searched too.
+    assert_eq!(s.mail("a", "@star", "report", 0, true, false, &|| false).unwrap().len(), 1);
+}
+
+#[test]
+fn results_come_a_page_at_a_time_and_stop_when_cancelled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let messages: Vec<(String, Value)> = (0..240)
+        .map(|i| {
+            let at = (start + chrono::Duration::minutes(i)).to_rfc3339();
+            let folder = ["Inbox", "Archive", "Sent"][i as usize % 3];
+            (format!("{i:04}"), message(folder, &format!("Status {i}"), "Ann", "Bo", &at, i % 2 == 0, false, false))
+        })
+        .collect();
+    s.ingest_many("a", messages).unwrap();
+    // 120 unread across three folders, merged newest first.
+    let page = |n: usize| s.search_mail("a", &Scope::All, &parse("status is:unread").unwrap(), n, &|| false).unwrap();
+    let (first, second, third) = (page(0), page(1), page(2));
+    assert_eq!((first.len(), second.len(), third.len()), (PAGE + 1, PAGE + 1, 20));
+    assert_eq!(first[0].id, "0239");
+    assert_eq!(first[PAGE].id, second[0].id, "the extra row starts the next page");
+    let mut seen: Vec<String> = first[..PAGE].iter().chain(&second[..PAGE]).chain(&third).map(|e| e.id.clone()).collect();
+    assert!(seen.windows(2).all(|w| w[0] > w[1]), "newest first across folders");
+    seen.dedup();
+    assert_eq!(seen.len(), 120);
+    assert!(s.search_mail("a", &Scope::All, &parse("status").unwrap(), 0, &|| true).unwrap().is_empty());
+}
+
+/// Local midnight of a day, as search reads `before:` and `after:`.
+fn midnight(day: &str) -> i64 {
+    let d = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap().and_hms_opt(0, 0, 0).unwrap();
+    chrono::Local.from_local_datetime(&d).earliest().unwrap().timestamp_micros()
+}
+
+#[test]
+fn searching_fifty_thousand_messages_stays_bounded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("a", &json!({"id":"a","email":"a@example.test","provider":"fixture","folders":[]})).unwrap();
+    let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let at = |i: usize| start + chrono::Duration::minutes(i as i64);
+    let n = 50_000;
+    let messages: Vec<(String, Value)> = (0..n)
+        .map(|i| {
+            let folder = ["Inbox", "Inbox", "Inbox", "Archive", "Sent"][i % 5];
+            let subject = if i % 1000 == 7 { format!("Needle {i}") } else { format!("Update {i}") };
+            let m = message(folder, &subject, ["Ann", "Bo", "Cy"][i % 3], "Dee", &at(i).to_rfc3339(), i % 2 == 0, i % 500 == 0, i % 100 == 0);
+            (format!("{i:06}"), m)
+        })
+        .collect();
+    s.ingest_many("a", messages).unwrap();
+    let timed = |query: &str, page: usize| {
+        let filter = parse(query).unwrap();
+        let t = Instant::now();
+        let rows = s.search_mail("a", &Scope::All, &filter, page, &|| false).unwrap();
+        (rows, t.elapsed())
+    };
+    // Rare words read only their posting lists.
+    let (rows, word) = timed("needle", 0);
+    assert_eq!(rows.len(), PAGE, "fifty needles");
+    // A common filter stops once a page is full.
+    let (rows, common) = timed("has:attachment", 0);
+    assert_eq!(rows.len(), PAGE + 1);
+    assert_eq!(rows[0].id, "049900");
+    let (rows, deep) = timed("has:attachment", 9);
+    assert_eq!((rows.len(), rows.last().map(|r| r.id.as_str())), (50, Some("000000")), "the last of 500");
+    // A filter nothing matches reads every summary once, and no more.
+    let (rows, everything) = timed("to:nobody", 0);
+    assert!(rows.is_empty());
+    // A date range reads only the messages in it: the index is in date order.
+    let from = midnight("2026-02-03");
+    let expected: Vec<String> =
+        (0..n).rev().filter(|&i| at(i).timestamp_micros() >= from && i % 100 == 0).map(|i| format!("{i:06}")).collect();
+    assert!(!expected.is_empty() && expected.len() < PAGE);
+    let (rows, ranged) = timed("after:2026-02-03 has:attachment", 0);
+    assert_eq!(rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>(), expected);
+    let (rows, _) = timed("before:2026-01-02 is:flagged", 0);
+    let until = midnight("2026-01-02");
+    assert_eq!(rows.len(), (0..n).filter(|&i| at(i).timestamp_micros() < until && i % 500 == 0).count());
+    println!("Search of {n} messages: word {word:?}, first page {common:?}, tenth page {deep:?}, no match {everything:?}, date range {ranged:?}");
+    assert!(word < Duration::from_millis(250), "{word:?}");
+    assert!(common < Duration::from_millis(250), "{common:?}");
+    assert!(ranged < Duration::from_millis(250), "{ranged:?}");
+    assert!(everything < Duration::from_secs(5), "{everything:?}");
+    assert!(ranged * 4 < everything, "the date range read less than the whole mailbox: {ranged:?} vs {everything:?}");
+}

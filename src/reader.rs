@@ -21,6 +21,8 @@ pub enum Query {
         conversations: bool,
         /// The conversation whose messages are listed under it.
         expanded: String,
+        /// Search every folder, not only `folder` (the search scope).
+        all_folders: bool,
     },
     Detail {
         account: String,
@@ -174,6 +176,7 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
             label,
             conversations,
             expanded,
+            all_folders,
         } => {
             let accounts = store.accounts()?;
             let rows = match kind.as_str() {
@@ -197,6 +200,25 @@ fn read(store: &Store, q: Query, cancelled: impl Fn() -> bool) -> Result<Data> {
                         && store.conversations_ready()? =>
                 {
                     store.conversations(&account, &folder, page, &expanded, &cancelled)?
+                }
+                // A search: filters like Outlook's, in this folder or all of them.
+                "Mail" if !query.trim().is_empty() => {
+                    let filter = crate::search::parse(&query)?;
+                    let scope = if all_folders {
+                        crate::store::Scope::All
+                    } else if label {
+                        crate::store::Scope::Label(folder.clone())
+                    } else {
+                        crate::store::Scope::Folder(folder.clone())
+                    };
+                    let mut rows = store.search_mail(&account, &scope, &filter, page, &cancelled)?;
+                    // Name each result's folder in a search of all of them.
+                    let names = accounts.iter().find(|a| a.id == account).map(|a| a.folders.clone()).unwrap_or_default();
+                    for row in rows.iter_mut().filter(|r| !r.folder.is_empty()) {
+                        let name = names.iter().find(|f| f.0 == row.folder).map_or(row.folder.as_str(), |f| f.1.as_str());
+                        row.preview = format!("In {name} · {}", row.preview);
+                    }
+                    rows
                 }
                 "Mail" => store.mail(
                     &account,
