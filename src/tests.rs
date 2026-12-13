@@ -8319,3 +8319,43 @@ mod toolbar {
         assert_eq!(ui.get_tip(), "");
     }
 }
+
+#[test]
+fn large_sync_reopened_graph_snapshot_prunes_only_unseen_mail() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let starts = Arc::new(AtomicUsize::new(0));
+    let calls = starts.clone();
+    let attempts = AtomicUsize::new(0);
+    let (url, _) = graph_fixture(move |method, path, _, _, base| match (method, path) {
+        ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox"})),
+        ("GET", "/v1.0/me/mailFolders") => (200,
+            json!({"value":[{"id":"inbox","displayName":"Inbox","childFolderCount":0}]})),
+        ("GET", "/v1.0/me/mailFolders/inbox/messages/delta") => {
+            calls.fetch_add(1, Ordering::Relaxed);
+            (200, json!({"value":[{"id":"newest","subject":"Newest"}],
+                "@odata.nextLink":format!("{base}/v1.0/older")}))
+        }
+        ("GET", "/v1.0/older") if attempts.fetch_add(1, Ordering::Relaxed)==0 =>
+            graph_error(403,"ErrorAccessDenied"),
+        ("GET", "/v1.0/older") => (200, json!({"value":[{"id":"oldest","subject":"Oldest"}],
+            "@odata.deltaLink":format!("{base}/v1.0/complete")})),
+        ("GET", "/v1.0/me/outlook/masterCategories") => (200, json!({"value":[]})),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = outlook_account(&s, &url);
+    s.merge_remote(&a,"stale",&json!({"folder":"inbox","subject":"Stale"}),&[]).unwrap();
+    assert!(jobs::execute(&s,&a,json!({"op":"sync"})).is_err());
+    assert!(s.remote_id(&a,"newest").unwrap().is_some());
+    assert!(s.remote_id(&a,"stale").unwrap().is_some());
+    drop(s);
+    let s = Store::open(dir.path()).unwrap();
+    assert_eq!(s.cursors(&a).unwrap()["inbox"]["count"],1);
+    jobs::execute(&s,&a,json!({"op":"sync"})).unwrap();
+    assert_eq!(starts.load(Ordering::Relaxed),1);
+    assert!(s.remote_id(&a,"newest").unwrap().is_some());
+    assert!(s.remote_id(&a,"oldest").unwrap().is_some());
+    assert!(s.remote_id(&a,"stale").unwrap().is_none());
+    assert_eq!(s.cursors(&a).unwrap()["inbox"],format!("{url}/v1.0/complete"));
+}

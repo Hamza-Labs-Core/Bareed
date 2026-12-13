@@ -176,7 +176,10 @@ impl Graph {
     ) -> Result<std::result::Result<Response, ureq::Error>> {
         let url = self.url(path)?;
         let auth = format!("Bearer {}", self.token);
-        let prefer = format!(r#"IdType="ImmutableId", outlook.body-content-type="{}""#, self.body);
+        let mut prefer = format!(r#"IdType="ImmutableId", outlook.body-content-type="{}""#, self.body);
+        if path.contains("/messages/delta") {
+            prefer.push_str(", odata.maxpagesize=50");
+        }
         macro_rules! go {
             ($b:expr) => {{
                 let mut b = $b.header("Authorization", &auth).header("Prefer", &prefer);
@@ -268,7 +271,7 @@ impl Graph {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
             if replay_safe
-                && (status == 429 || (status == 503 && retry_after.is_some()))
+                && (status == 429 || (status == 503 && (retry_after.is_some() || method == "GET" && path.contains("/messages/delta"))))
                 && attempt < MAX_THROTTLE_RETRIES
             {
                 let wait = parse_retry_after(retry_after.as_deref(), attempt);
@@ -1336,18 +1339,29 @@ pub fn is_meeting_request(m: &Value) -> bool {
 /// the same shape IMAP mail has.
 pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Result<()> {
     let g = &g.html();
-    for folder in folders {
+    let mut ordered: Vec<_> = folders.iter().filter(|f| f["virtual"] != true).collect();
+    ordered.sort_by_key(|f| f["role"] != "inbox");
+    for folder in ordered {
         let fid = val(folder, "/id");
-        if folder["virtual"] == true { continue; }
         let entry = format!("/me/mailFolders/{}/messages/delta", quote(&fid));
-        let mut path = cursors[&fid].as_str().filter(|c| !c.is_empty()).unwrap_or(&entry).to_owned();
-        let mut full = path == entry;
+        let saved = &cursors[&fid];
+        let mut path = saved["next"].as_str().or_else(|| saved.as_str())
+            .filter(|c| !c.is_empty()).unwrap_or(&entry).to_owned();
+        let mut full = path == entry || saved["full"] == true;
+        let mut count = saved["count"].as_u64().unwrap_or_default();
+        let mut reset = false;
         io.emit(&json!({"begin":fid}))?;
         loop {
-            let query: &[(&str, &str)] = if path == entry { &[("$select", SYNC_FIELDS)] } else { &[] };
+            let query: &[(&str, &str)] = if path == entry {
+                &[("$select", SYNC_FIELDS), ("$orderby", "receivedDateTime desc")]
+            } else { &[] };
             let page = match g.req("GET", &path, query, None) {
                 Ok(p) => p,
-                Err(e) if status_of(e.as_ref()) == Some(410) && path != entry => {
+                Err(e) if path != entry && !reset && (status_of(e.as_ref()) == Some(410)
+                    || e.downcast_ref::<Status>().is_some_and(|s| matches!(s.1.as_str(),
+                        "SyncStateNotFound" | "InvalidDeltaToken" | "resyncRequired"))) => {
+                    reset = true;
+                    count = 0;
                     path = entry.clone();
                     full = true;
                     io.emit(&json!({"begin":fid}))?;
@@ -1355,7 +1369,9 @@ pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Resul
                 }
                 Err(e) => return Err(e),
             };
-            for mut m in Graph::items(&page)?.clone() {
+            for item in Graph::items(&page)? {
+                let mut m = item.clone();
+                count += 1;
                 if m.get("@removed").is_some() {
                     io.emit(&json!({"removed":m["id"],"folder":fid}))?;
                     continue;
@@ -1374,7 +1390,13 @@ pub fn sync(io: &mut Io, g: &Graph, folders: &[Value], cursors: &Value) -> Resul
                 io.emit(&json!({"message":m,"incoming":folder["role"] == "inbox"}))?;
             }
             match page["@odata.nextLink"].as_str() {
-                Some(next) => path = next.to_owned(),
+                Some(next) => {
+                    if next == path || !next.starts_with(&format!("{}/", g.base)) {
+                        return Err("Invalid Graph continuation URL.".into());
+                    }
+                    io.emit(&json!({"cursor":fid,"value":{"next":next,"full":full,"count":count}}))?;
+                    path = next.to_owned();
+                }
                 None => {
                     // The last page of a delta round always carries the next cursor.
                     let cursor = page["@odata.deltaLink"].as_str().unwrap_or_default();
@@ -1410,12 +1432,18 @@ pub fn backfill_conversations(io: &mut Io, g: &Graph, folders: &[Value], done: &
             continue;
         }
         let entry = format!("/me/mailFolders/{}/messages", quote(&fid));
-        let mut path = entry.clone();
+        let mut path = done.iter().find(|v| v["folder"] == fid)
+            .and_then(|v| v["next"].as_str()).unwrap_or(&entry).to_owned();
         loop {
             let query: &[(&str, &str)] =
                 if path == entry { &[("$select", "id,conversationId"), ("$top", BACKFILL_PAGE)] } else { &[] };
-            let Ok(page) = g.req("GET", &path, query, None) else {
-                return Ok(());
+            let page = match g.req("GET", &path, query, None) {
+                Ok(page) => page,
+                Err(e) if path != entry && matches!(status_of(e.as_ref()), Some(400 | 410)) => {
+                    io.emit(&json!({"backfillPage":{"folder":fid}}))?;
+                    return Ok(());
+                }
+                Err(_) => return Ok(()),
             };
             let listed: Vec<Value> = Graph::items(&page)?
                 .iter()
@@ -1425,7 +1453,10 @@ pub fn backfill_conversations(io: &mut Io, g: &Graph, folders: &[Value], done: &
                 io.emit(&json!({"conversations":listed}))?;
             }
             match page["@odata.nextLink"].as_str() {
-                Some(next) if next.starts_with(&format!("{}/", g.base)) => path = next.to_owned(),
+                Some(next) if next != path && next.starts_with(&format!("{}/", g.base)) => {
+                    io.emit(&json!({"backfillPage":{"folder":fid,"next":next}}))?;
+                    path = next.to_owned();
+                }
                 Some(_) => return Ok(()),
                 None => break,
             }

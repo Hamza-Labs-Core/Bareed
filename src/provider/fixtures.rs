@@ -124,6 +124,7 @@ pub fn serve(tls: Arc<ServerConfig>, implicit: bool, handler: impl Fn(Conn) + Se
 
 #[derive(Default)]
 pub struct ImapState {
+    pub large_inbox: u32,
     pub xoauth: Vec<String>,
     pub reject_all: bool,
     pub repeat_challenge: bool,
@@ -271,7 +272,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         }
                     }
                     selected = rest.trim_matches('"').to_owned();
-                    let (n, v) = if selected == "INBOX" { (1, 42) } else { (0, 99) };
+                    let (n, v) = if selected == "INBOX" { (s.large_inbox.max(1), 42) } else { (0, 99) };
                     c.say(&format!("* {n} EXISTS"));
                     c.say(&format!("* OK [UIDVALIDITY {v}] valid"));
                     match &s.permanent_flags_override {
@@ -297,6 +298,17 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         }
                     }
                     s.expunged = true;
+                }
+                ("UID", "SEARCH") if selected=="INBOX" && s.large_inbox>0 => {
+                    let (lo,hi) = rest.split_whitespace().nth(1).unwrap().split_once(':').unwrap_or(("1","1"));
+                    let ids = (lo.parse::<u32>().unwrap()..=hi.parse::<u32>().unwrap()).map(|n|n.to_string()).collect::<Vec<_>>();
+                    assert!(ids.len()<=1024);
+                    c.say(&format!("* SEARCH {}",ids.join(" ")));
+                }
+                ("UID", "FETCH") if selected=="INBOX" && s.large_inbox>0 => {
+                    for uid in rest.split_whitespace().nth(1).unwrap().split(',') {
+                        c.say(&format!("* {uid} FETCH (UID {uid} FLAGS ())"));
+                    }
                 }
                 ("UID", "SEARCH") if selected == "Papierkorb" => {
                     c.say(if s.expunged { "* SEARCH" } else { "* SEARCH 7" })

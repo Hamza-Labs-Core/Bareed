@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 fn address(a: &Value) -> Value {
     json!({"emailAddress":{"name":a["Name"],"address":a["Address"]}})
@@ -165,40 +165,41 @@ impl Client {
         let mut reset = false;
         loop {
             if cursor.is_empty() {
-                cursor = required(&self.get("/core/v4/events/latest")?, "/EventID")?;
-                let mut seen = HashSet::new();
-                let mut by_folder: HashMap<String, Vec<String>> = HashMap::new();
-                for fid in ["5", "3", "4"] {
-                    let mut prev = String::new();
-                    let mut ends = HashSet::new();
+                // Keep the event anchor from before the first page so changes
+                // made while offline are replayed after the snapshot.
+                let saved = &cursors["proton"];
+                let resume = !reset && saved["anchor"].is_string();
+                let mut start = 0;
+                let mut prev = String::new();
+                let mut count = 0;
+                if resume {
+                    cursor = required(saved, "/anchor")?;
+                    start = saved["index"].as_u64().unwrap_or_default() as usize;
+                    prev = val(saved, "/end");
+                    count = saved["count"].as_u64().unwrap_or_default();
+                } else {
+                    cursor = required(&self.get("/core/v4/events/latest")?, "/EventID")?;
+                }
+                io.emit(&json!({"begin":"proton","full":true,"resume":resume,"count":count}))?;
+                for (index, fid) in ["5", "3", "4"].into_iter().enumerate().skip(start) {
                     loop {
                         let result = self.page(fid, &prev)?;
                         let items = list(&result, "Messages")?;
                         for item in items {
-                            let id = required(item, "/ID")?;
-                            if !seen.insert(id.clone()) {
-                                continue;
-                            }
                             let msg = self.describe(io, item, &mut catalogue)?;
-                            by_folder
-                                .entry(required(&msg, "/folder")?)
-                                .or_default()
-                                .push(id);
                             io.emit(&json!({"message":msg,"incoming":msg["folder"]=="0"}))?;
                         }
-                        if items.len() < 100 {
-                            break;
-                        }
-                        let last = required(&items[99], "/ID")?;
-                        if !ends.insert(last.clone()) {
+                        count += items.len() as u64;
+                        let more = items.len() == 100;
+                        let end = if more { required(&items[99], "/ID")? } else { String::new() };
+                        if more && end == prev {
                             return Err("Proton repeated a message page.".into());
                         }
-                        prev = last;
+                        prev = end;
+                        io.emit(&json!({"cursor":"proton","value":{"anchor":cursor,
+                            "index":if more {index} else {index+1},"end":prev,"count":count}}))?;
+                        if !more { break; }
                     }
-                }
-                for folder in &catalogue.0 {
-                    let id = val(folder, "/id");
-                    io.emit(&json!({"protonSnapshot":id,"seen":by_folder.remove(&id).unwrap_or_default()}))?;
                 }
                 io.emit(&json!({"protonSnapshotComplete":true}))?;
                 io.emit(&json!({"cursor":"proton","value":cursor}))?;

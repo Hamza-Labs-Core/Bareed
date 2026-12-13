@@ -1009,6 +1009,40 @@ pub(crate) fn reconcile_schedule(s: &Store, account: &str, mut d: Value) -> Resu
 fn sync(s: &Store, account: &str) -> Result<Value> {
     sync_mail(s, account, false)
 }
+/// One bounded write buffer. A checkpoint can lag committed mail (replay
+/// is idempotent), but must never precede the membership writes.
+struct Snapshot<'a> {
+    store: &'a Store,
+    account: &'a str,
+    scope: String,
+    count: u64,
+    full: bool,
+    pending: Vec<String>,
+}
+impl Snapshot<'_> {
+    fn mark(&mut self, remote: &str) -> Result<()> {
+        if self.full {
+            self.pending.push(remote.to_owned());
+            if self.pending.len() >= 128 { self.flush()?; }
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.store.mark_seen(self.account, &self.scope, &self.pending)?;
+        self.pending.clear();
+        Ok(())
+    }
+    fn progress(&mut self, count: u64) {
+        self.count = count;
+        self.store.sync_progress.lock().unwrap_or_else(|e| e.into_inner())
+            .insert(self.account.to_owned(), (self.scope.clone(), count));
+    }
+}
+impl Drop for Snapshot<'_> {
+    fn drop(&mut self) {
+        self.store.sync_progress.lock().unwrap_or_else(|e| e.into_inner()).remove(self.account);
+    }
+}
 fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
     let _guard = AccountSync::claim(s, account)?;
     let config = s.config(account)?;
@@ -1034,7 +1068,8 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
     let cal_queue_result = drain_calendar_queue(s, account, &config);
     let cat_version = s.category_version(account);
     let rules = s.rules(account)?;
-    let mut seen = HashSet::new();
+    let mut snapshot = Snapshot { store: s, account, scope: String::new(), count: 0,
+        full: false, pending: Vec::with_capacity(128) };
     let mut fresh = vec![];
     let mut cursors = s.cursors(account)?;
     if refresh_rights && config["provider"] == "imap" {
@@ -1095,19 +1130,27 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
                 })
                 .collect();
             s.store_synced_categories(account, &cats, cat_version)?;
+        } else if let Some(fid) = event["scan"].as_str() {
+            snapshot.flush()?;
+            s.set_scan(account, fid, &event["value"])?;
+            snapshot.progress(event["value"]["count"].as_u64().unwrap_or_default());
         } else if let Some(fid) = event["cursor"].as_str() {
+            snapshot.flush()?;
             s.set_cursor(account, fid, &event["value"])?;
-            if config["provider"]=="outlook" && event["value"].is_string() && begun.contains(fid) {
-                s.folder_coverage(account,fid,&json!({"read":true,"move":true,"purge":true,"writable":true}))?;
+            if event["value"].is_string() && begun.contains(fid) {
+                if snapshot.full {
+                    s.clear_seen(account, fid)?;
+                    snapshot.full = false;
+                }
+                if config["provider"] == "outlook" {
+                    s.folder_coverage(account,fid,&json!({"read":true,"move":true,"purge":true,"writable":true}))?;
+                }
             }
         } else if event["protonSnapshotComplete"] == true && config["provider"] == "proton-native" {
+            snapshot.flush()?;
             for old in proton_folders.drain() {
-                s.prune(account, &old, &HashSet::new())?;
+                s.prune_snapshot(account, &old, "proton")?;
             }
-        } else if let Some(folder) = event["protonSnapshot"].as_str() {
-            proton_folders.remove(folder);
-            let ids = serde_json::from_value(event["seen"].clone())?;
-            s.prune(account, folder, &ids)?;
         } else if let Some(remote) = event["protonRemoved"].as_str() {
             if let Some(id) = s.remote_id(account, remote)? {
                 let msg = s.record(account, "Mail", &id)?;
@@ -1119,15 +1162,23 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
             labels = event["labels"].clone();
         } else if let Some(fid)=event["begin"].as_str() {
             let restarted = !begun.insert(fid.to_owned());
-            if restarted || event["full"]==true || !cursors[fid].is_string() {
+            snapshot.scope = fid.to_owned();
+            snapshot.pending.clear();
+            let saved = &cursors[fid];
+            let graph_page = !restarted && saved["next"].is_string();
+            snapshot.full = restarted || event["full"] == true ||
+                (!saved.is_string() && (!graph_page || saved["full"] == true));
+            if snapshot.full {
+                if !graph_page && event["resume"] != true {
+                    s.clear_seen(account, fid)?;
+                }
                 s.folder_coverage(account,fid,&Value::Null)?;
             }
-            seen.clear();
+            snapshot.progress(if graph_page { saved["count"].as_u64() } else { event["count"].as_u64() }.unwrap_or_default());
         } else if let Some(heads) = event["heads"].as_array() {
             let mut need = vec![];
             for h in heads {
                 let remote = required(h, "/remote")?;
-                seen.insert(remote.clone());
                 if let Some(id) = s.remote_id(account, &remote)? {
                     let mut patch = h.clone();
                     if labels.is_object() || recover_images {
@@ -1146,6 +1197,7 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
                         }
                     }
                     s.merge_remote_labels(account, &remote, &patch, &[], &bridge_label_folders)?;
+                    snapshot.mark(&remote)?;
                 } else {
                     need.push(remote);
                 }
@@ -1153,8 +1205,7 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
             t.write(&json!(need))?;
         } else if let Some(msg) = event.get("message") {
             let remote = required(msg, "/remote")?;
-            seen.insert(remote.clone());
-            let incoming = event["incoming"] == true && s.remote_id(account, &remote)?.is_none();
+            let incoming = fresh.len() < 100 && event["incoming"] == true && s.remote_id(account, &remote)?.is_none();
             s.merge_remote_labels(
                 account,
                 &remote,
@@ -1166,6 +1217,8 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
                 },
                 &bridge_label_folders,
             )?;
+            snapshot.mark(&remote)?;
+            snapshot.progress(snapshot.count + 1);
             if incoming {
                 if let Some(id) = s.remote_id(account, &remote)? {
                     let stored = s.record(account, "Mail", &id)?;
@@ -1178,12 +1231,19 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
                 }
             }
         } else if let Some(fid) = event["end"].as_str() {
-            s.prune(account, fid, &seen)?;
+            snapshot.flush()?;
+            s.prune_snapshot(account, fid, fid)?;
+            if config["provider"] != "outlook" {
+                s.set_scan(account, fid, &Value::Null)?;
+                s.clear_seen(account, fid)?;
+            }
             if event["coverage"].is_object() { s.folder_coverage(account,fid,&event["coverage"])?; }
         } else if let Some(listed) = event["conversations"].as_array() {
             s.set_conversation_ids(account, listed)?;
         } else if let Some(fid) = event["backfilled"].as_str() {
-            s.backfilled_folder(account, fid)?;
+            s.backfilled_folder(account, fid, None)?;
+        } else if let Some(fid) = event["backfillPage"]["folder"].as_str() {
+            s.backfilled_folder(account, fid, Some(&event["backfillPage"]))?;
         } else if event["backfillFinished"] == true {
             s.backfill_finished(account)?;
         } else if let Some(overrides) = event["classificationOverrides"].as_array() {

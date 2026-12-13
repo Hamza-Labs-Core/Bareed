@@ -131,6 +131,8 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "convstat",
     "correspondent",
     "cursor",
+    "sync-scan",
+    "sync-seen",
     "dirty",
     "folder-layout",
     "folder-coverage",
@@ -471,6 +473,7 @@ pub struct Store {
     pub root: PathBuf,
     pub kept_at_startup: bool,
     pub revision: AtomicU64,
+    pub sync_progress: Mutex<std::collections::HashMap<String, (String, u64)>>,
     /// Bumped on calendar changes only; see `Signal`.
     pub calendar: Signal,
     search_key: [u8; 32],
@@ -608,6 +611,7 @@ impl Store {
             cipher,
             root: root.to_owned(),
             revision: AtomicU64::new(0),
+            sync_progress: Default::default(),
             calendar: Signal::default(),
             search_key,
             #[cfg(test)]
@@ -706,12 +710,15 @@ impl Store {
             .transpose()
     }
     /// Notes that one folder's conversation IDs are fetched.
-    pub fn backfilled_folder(&self, account: &str, folder: &str) -> Result<()> {
+    pub fn backfilled_folder(&self, account: &str, folder: &str, page: Option<&Value>) -> Result<()> {
         let k = key(&["backfill", account]);
         let Some(v) = self.db.get(&k)? else { return Ok(()) };
         let mut plan = self.unpack(&v)?;
         if let Some(done) = plan["done"].as_array_mut() {
-            if !done.contains(&json!(folder)) {
+            done.retain(|v| v["folder"] != folder);
+            if let Some(page) = page {
+                done.push(page.clone());
+            } else if !done.contains(&json!(folder)) {
                 done.push(json!(folder));
             }
         }
@@ -5477,7 +5484,22 @@ impl Store {
             }
             cursors[val(&item, "/folder")] = item["value"].clone();
         }
+        for row in self.rows(key(&["sync-scan", account])) {
+            let item = self.unpack(&row?.1)?;
+            cursors[val(&item, "/folder")]["scan"] = item["value"].clone();
+        }
         Ok(cursors)
+    }
+    // Keep IMAP traversal separate from the keyword/ACL cursor, which
+    // foreground actions can replace independently of a running sync.
+    pub fn set_scan(&self, account: &str, folder: &str, value: &Value) -> Result<()> {
+        let k = key(&["sync-scan", account, folder]);
+        if value.is_null() {
+            self.db.delete(k)?;
+        } else {
+            self.db.put(k, self.pack(&json!({"folder":folder,"value":value}))?)?;
+        }
+        Ok(())
     }
     pub fn set_cursor(&self, account: &str, folder: &str, value: &Value) -> Result<()> {
         // An action's read-only SELECT has no previous cursor. Preserve a
@@ -5763,14 +5785,50 @@ impl Store {
         tx.put(rk, id.as_bytes())?;
         self.commit(tx)
     }
-    pub fn prune(
-        &self,
-        account: &str,
-        folder: &str,
-        seen: &std::collections::HashSet<String>,
-    ) -> Result<()> {
+    // Snapshot membership is keyed by the same brief pointer as the list
+    // index. A hit avoids decrypting both brief and body during pruning.
+    // Flush a bounded batch before advancing any provider continuation.
+    pub fn mark_seen(&self, account: &str, scope: &str, remotes: &[String]) -> Result<()> {
+        if remotes.is_empty() { return Ok(()); }
+        let prefix = key(&["sync-seen", account, scope]);
+        let tx = self.tx();
+        for remote in remotes {
+            if let Some(id) = self.remote_id(account, remote)? {
+                tx.put([prefix.as_slice(), &key(&["brief", account, &id])].concat(), b"")?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn clear_seen(&self, account: &str, scope: &str) -> Result<()> {
+        let mut tx = self.tx();
+        for (i, row) in self.rows(key(&["sync-seen", account, scope])).enumerate() {
+            tx.delete(row?.0)?;
+            if i % 512 == 511 {
+                tx.commit()?;
+                tx = self.tx();
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn prune(&self, account: &str, folder: &str, seen: &std::collections::HashSet<String>) -> Result<()> {
+        self.prune_list(account, folder, None, seen)
+    }
+    pub fn prune_snapshot(&self, account: &str, folder: &str, scope: &str) -> Result<()> {
+        self.prune_list(account, folder, Some(key(&["sync-seen", account, scope])), &Default::default())
+    }
+    fn prune_list(&self, account: &str, folder: &str, marks: Option<Vec<u8>>,
+        seen: &std::collections::HashSet<String>) -> Result<()> {
         for hit in self.rows(key(&["list", account, folder])) {
-            let Some(bytes) = self.db.get(hit?.1)? else {
+            let pointer = hit?.1;
+            if let Some(prefix) = &marks {
+                if self.db.get([prefix.as_slice(), &pointer].concat())?.is_some() {
+                    continue;
+                }
+            }
+            let Some(bytes) = self.db.get(pointer)? else {
                 continue;
             };
             let brief = self.unpack(&bytes)?;

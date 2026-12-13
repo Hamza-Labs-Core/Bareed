@@ -283,6 +283,7 @@ pub struct Response {
 }
 #[derive(Default, Debug)]
 pub struct Fetched {
+    size: Option<u64>,
     /// None when the response carried no FLAGS item at all, which is not
     /// the same answer as an explicit empty "FLAGS ()".
     pub flags: Option<Vec<String>>,
@@ -290,6 +291,7 @@ pub struct Fetched {
     pub internal_date: Option<String>,
 }
 pub struct Mailbox {
+    exists: Option<u32>,
     pub readonly: bool,
     pub validity: u64,
     pub permanent_flags: Vec<String>,
@@ -505,10 +507,16 @@ impl Imap {
             Arg::Raw(if readonly { "EXAMINE" } else { "SELECT" }),
             Arg::Str(encoded.as_bytes()),
         ])?;
+        let mut exists = None;
         let mut validity = None;
         let mut permanent = vec![];
         for line in &r.untagged {
             let text = String::from_utf8_lossy(line);
+            let mut words = text.split_whitespace();
+            let number = words.next();
+            if words.next().is_some_and(|w| w.eq_ignore_ascii_case("EXISTS")) {
+                exists = number.and_then(|n| n.parse().ok());
+            }
             if let Some(v) = code(&text, "UIDVALIDITY") {
                 validity = v.parse().ok();
             }
@@ -521,6 +529,7 @@ impl Imap {
             }
         }
         Ok(Mailbox {
+            exists,
             readonly: readonly || r.text.split_whitespace().next().is_some_and(|v| v.eq_ignore_ascii_case("[READ-ONLY]")),
             validity: validity.ok_or("The mail server did not report UIDVALIDITY.")?,
             permanent_flags: permanent,
@@ -577,6 +586,7 @@ impl Imap {
                 let [key, value] = pair else { continue };
                 match key.text().to_ascii_uppercase().as_str() {
                     "UID" => uid = value.number(),
+                    "RFC822.SIZE" => f.size = value.number(),
                     "FLAGS" => {
                         if let Item::List(l) = value {
                             f.flags = Some(l.iter().map(Item::text).collect());
@@ -596,6 +606,7 @@ impl Imap {
                 if f.flags.is_some() {
                     entry.flags = f.flags;
                 }
+                entry.size = f.size.or(entry.size);
                 entry.body = f.body.or(entry.body.take());
                 entry.internal_date = f.internal_date.or(entry.internal_date.take());
             }
@@ -822,15 +833,25 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         // Send only label metadata; already cached messages keep their downloaded body.
         io.emit(&json!({"labels":labels}))?;
     }
-    // Sync Sent folders before Inbox so correspondents from Sent mail are
-    // recorded before Inbox messages are classified into Focused/Other on first sync.
-    let mut mail_folders: Vec<&Value> = folders.iter().filter(|f| f["role"] != "label").collect();
-    mail_folders.sort_by_key(|f| match val(f, "/role").as_str() {
-        "sent" => 0u8,
-        "inbox" => 2u8,
-        _ => 1u8,
-    });
-    for folder in mail_folders {
+    // Finish an interrupted folder before repeating completed scans. Seed
+    // Focused from small Sent folders first, but never make Inbox wait
+    // for a historical Sent import.
+    let mut mail_folders = Vec::new();
+    for folder in folders.iter().filter(|f| f["role"] != "label") {
+        let id = val(folder, "/id");
+        let priority = if cursors[&id]["scan"].is_object() {
+            0
+        } else if folder["role"] == "sent" && c.select(&id, true)?.exists.is_some_and(|n| n <= 64) {
+            1
+        } else if folder["role"] == "inbox" {
+            2
+        } else {
+            3
+        };
+        mail_folders.push((priority, folder));
+    }
+    mail_folders.sort_by_key(|(priority, _)| *priority);
+    for (_, folder) in mail_folders {
         let fid = val(folder, "/id");
         // EXAMINE preserves Recent but cannot establish write access.
         // ACLs and PERMANENTFLAGS can change without a new UIDVALIDITY.
@@ -864,18 +885,41 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         if proton { meta = c.select_for_keywords(&fid)?; }
         let validity = meta.validity;
         let no_keywords = !keywords;
-        io.emit(&json!({"begin":fid,"full":true}))?;
-        let ids = c.search_all()?;
-        for chunk in ids.chunks(64) {
-            let fetched = c.fetch(chunk, "(FLAGS)")?;
+        // SEARCH takes sequence numbers but returns UIDs. Descending windows
+        // avoid scanning gaps in sparse UID spaces. Expunges can shift a UID
+        // down into the next window, never up past it. Filter that overlap.
+        let scan = &previous["scan"];
+        let resume = scan["validity"] == validity && scan["remaining"].is_u64();
+        let mut high = meta.exists.ok_or("Missing IMAP EXISTS count")?;
+        let mut before = u64::MAX;
+        let mut count = 0;
+        if resume {
+            high = high.min(scan["remaining"].as_u64().unwrap() as u32);
+            before = scan["before"].as_u64().unwrap_or(before);
+            count = scan["count"].as_u64().unwrap_or_default();
+        }
+        io.emit(&json!({"begin":fid,"full":true,"resume":resume,"count":count}))?;
+        while high > 0 {
+            let low = high.saturating_sub(63).max(1);
+            let mut ids = c.search(&[Arg::Raw(&format!("UID SEARCH {low}:{high}"))])?;
+            if ids.len() != (high - low + 1) as usize {
+                return Err("IMAP folder changed during search. Retry sync.".into());
+            }
+            high = low - 1;
+            ids.retain(|&id| u64::from(id) < before);
+            let Some(&first) = ids.first() else { continue };
+            before = u64::from(first);
+            count += ids.len() as u64;
+            let chunk = ids.as_slice();
+            let fetched = c.fetch(chunk, "(RFC822.SIZE FLAGS)")?;
             if !chunk.iter().all(|uid| fetched.get(uid).is_some_and(|row| row.flags.is_some())) {
                 return Err("Incomplete IMAP flag list".into());
             }
-            let heads: Vec<Value> = fetched.into_iter()
+            let heads: Vec<Value> = fetched.iter().rev()
                 .filter(|(uid,_)| chunk.contains(uid))
                 .map(|(uid, row)| {
                     let mut head = mime::flags(row.flags.as_deref().unwrap_or_default());
-                    head["remote"] = json!(remote_key(&fid, validity, uid as u64));
+                    head["remote"] = json!(remote_key(&fid, validity, *uid as u64));
                     head["folder"] = json!(fid);
                     if proton {
                         head.as_object_mut().unwrap().remove("categories");
@@ -895,30 +939,47 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                 .filter(|r| r[0] == json!(fid) && r[1].as_u64() == Some(validity))
                 .filter_map(|r| r[2].as_u64().map(|u| u as u32))
                 .collect();
-            let bodies=c.fetch(&uids, "(BODY.PEEK[] FLAGS INTERNALDATE)")?;
-            if !uids.iter().all(|id|bodies.contains_key(id)) {return Err("Incomplete IMAP body list".into());}
-            for (uid, row) in bodies {
-                let raw = row.body.as_ref().ok_or("Missing IMAP body")?;
-                let mut msg = mime::read(raw, received(&row));
-                let state = mime::flags(row.flags.as_deref().unwrap_or_default());
-                for k in ["isRead", "flagged"] {
-                    msg[k] = state[k].clone();
+            // Bound aggregate literals, not just the number of UIDs. A large
+            // message travels alone. Servers omitting SIZE get small batches.
+            let mut rest = uids.as_slice();
+            while !rest.is_empty() {
+                let mut bytes = 0u64;
+                let mut n = 0;
+                for uid in rest {
+                    let size = fetched[uid].size.unwrap_or(2 << 20);
+                    if n > 0 && bytes.saturating_add(size) > 8 << 20 { break; }
+                    bytes = bytes.saturating_add(size);
+                    n += 1;
                 }
-                if !proton {
-                    if no_keywords {
-                        msg["localCategories"] = json!(true);
+                let (batch, tail) = rest.split_at(n);
+                rest = tail;
+                let bodies=c.fetch(batch, "(BODY.PEEK[] FLAGS INTERNALDATE)")?;
+                if !batch.iter().all(|id|bodies.contains_key(id)) {return Err("Incomplete IMAP body list".into());}
+                for (uid, row) in bodies.into_iter().rev().filter(|(uid,_)| batch.contains(uid)) {
+                    let raw = row.body.as_ref().ok_or("Missing IMAP body")?;
+                    let mut msg = mime::read(raw, received(&row));
+                    let state = mime::flags(row.flags.as_deref().unwrap_or_default());
+                    for k in ["isRead", "flagged"] {
+                        msg[k] = state[k].clone();
                     }
-                    msg["categories"] = state["categories"].clone();
+                    if !proton {
+                        if no_keywords {
+                            msg["localCategories"] = json!(true);
+                        }
+                        msg["categories"] = state["categories"].clone();
+                    }
+                    msg["folder"] = json!(fid);
+                    msg["remote"] = json!(remote_key(&fid, validity, uid as u64));
+                    if proton {
+                        let key = mime::bridge_key(raw);
+                        msg["categories"] = json!(labels.get(&key).cloned().unwrap_or_default());
+                        msg["bridgeKey"] = json!(key);
+                    }
+                    io.emit(&json!({"message":msg,"incoming":folder["role"] == "inbox"}))?;
                 }
-                msg["folder"] = json!(fid);
-                msg["remote"] = json!(remote_key(&fid, validity, uid as u64));
-                if proton {
-                    let key = mime::bridge_key(raw);
-                    msg["categories"] = json!(labels.get(&key).cloned().unwrap_or_default());
-                    msg["bridgeKey"] = json!(key);
-                }
-                io.emit(&json!({"message":msg,"incoming":folder["role"] == "inbox"}))?;
             }
+            io.emit(&json!({"scan":fid,"value":{"validity":validity,"remaining":high,
+                "before":before,"count":count}}))?;
         }
         let rights = if !proton && cached.is_some() && previous["rights"]["validity"] == validity {
             previous["rights"].clone()
