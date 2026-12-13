@@ -17,6 +17,7 @@ mod signature;
 mod store;
 #[cfg(test)]
 mod tests;
+mod timed;
 #[cfg(windows)]
 mod tray;
 #[cfg(unix)]
@@ -150,10 +151,29 @@ struct WorkQueues {
 impl WorkQueues {
     fn submit(&self, work: Work, network_account: bool) -> bool {
         let network = match work.request["op"].as_str() {
-            Some("account" | "autoconfig" | "sync" | "refresh-organizer" | "check-invitation" | "auto-replies-read" | "auto-replies") => true,
+            Some(
+                "flush-moves" | "due" | "schedule-change" | "account" | "autoconfig" | "sync" | "refresh-organizer"
+                | "check-invitation" | "auto-replies-read" | "auto-replies",
+            ) => true,
             Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => network_account,
             _ => false,
         };
+        if work.request["op"] == "due" {
+            // Submissions and completion callbacks both run on the UI thread.
+            // A full channel leaves the request in the timer's local queue.
+            return DUE_IN_FLIGHT.with(|pending| {
+                let mut pending = pending.borrow_mut();
+                if pending.contains(&work.account) {
+                    return true;
+                }
+                let account = work.account.clone();
+                if self.provider.try_send(work).is_err() {
+                    return false;
+                }
+                pending.insert(account);
+                true
+            });
+        }
         (if network { &self.provider } else { &self.local })
             .try_send(work)
             .is_ok()
@@ -163,7 +183,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
     match req {
         Ok(Some(request)) => {
             let form = w.form_version;
-            let writes = matches!(request["op"].as_str(), Some("send" | "draft"));
+            let writes = matches!(request["op"].as_str(), Some("send" | "draft" | "schedule-change"));
             let work = Work {
                 // A request may name another mailbox (Accounts page actions).
                 account: request["account"]
@@ -208,7 +228,12 @@ fn workers(
             let op = store::val(&work.request, "/op");
             let checked_message = store::val(&work.request, "/body/message");
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
-            let result = jobs::execute(&store, &work.account, work.request);
+            // A panicking job still reports back, so its in-flight marks
+            // (due timers, pending draft writes) are always released.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                jobs::execute(&store, &work.account, work.request)
+            }))
+            .unwrap_or_else(|_| Err("Background task failed unexpectedly.".into()));
             // The job is done with the picked files.
             drop(work._files);
             // Which calendars failed a calendar refresh (none when it worked).
@@ -220,6 +245,9 @@ fn workers(
             let result = result.map_err(|e| e.to_string());
             let (account, view, form) = (work.account, work.view, work.form);
             let _ = weak.upgrade_in_event_loop(move |ui| {
+                if op == "due" {
+                    due_finished(&account);
+                }
                 with_state(|w| {
                     if op == "check-invitation" {
                         // Quiet either way; a failed check is tried again next time
@@ -238,7 +266,7 @@ fn workers(
                     if op == "auto-replies-read" && view == u64::MAX {
                         return;
                     }
-                    if matches!(op.as_str(), "send" | "draft") {
+                    if matches!(op.as_str(), "send" | "draft" | "schedule-change") {
                         w.writes_pending = w.writes_pending.saturating_sub(1);
                         // The shown copy of this draft is stale from now on, even
                         // before the refreshed one arrives.
@@ -252,6 +280,17 @@ fn workers(
                         // stored, so the next Edit starts from it.
                         if w.form_version != form && ui.get_form().is_empty() && w.current().id == account {
                             let _ = w.refresh(&ui);
+                        }
+                    }
+                    if matches!(op.as_str(), "snooze" | "wake") && result.is_ok() {
+                        background(&account, json!({"op":"flush-moves"}));
+                    }
+                    if op == "due" {
+                        if let Ok(v) = &result {
+                            if let Some(line) = v["notice"].as_str() {
+                                with_banners(&ui, |list| queue_banner(list, line));
+                            }
+                            return;
                         }
                     }
                     if op == "sync" {
@@ -280,6 +319,24 @@ fn workers(
                         return;
                     }
                     ui.set_busy(false);
+                    if op == "schedule-change" {
+                        if result.as_ref().map_or(true, |v| v["error"].is_string()) {
+                            w.close_form(&ui);
+                            let _ = w.refresh(&ui);
+                        } else if let Ok(v) = &result {
+                            if v["edit"] == true && v["id"] == w.selected_id() {
+                                timed::clear_schedule(&mut w.selected);
+                                w.selected["revision"] = v["revision"].clone();
+                                match w.command("Edit", &ui) {
+                                    Ok(_) => {
+                                        ui.set_status("Schedule cancelled. Choose Send later to reschedule.".into())
+                                    }
+                                    Err(e) => ui.set_status(e.to_string().into()),
+                                }
+                                return;
+                            }
+                        }
+                    }
                     if op == "autoconfig" {
                         w.autoconfig_done(result, &ui);
                         return;
@@ -295,7 +352,13 @@ fn workers(
                     match result {
                         Err(e) => ui.set_status(e.into()),
                         Ok(v) if v["error"].is_string() => {
-                            if let Some(id) = v["draftId"].as_str() {
+                            if op == "send" && v["uncertain"] == true {
+                                w.close_form(&ui);
+                                let _ = w.refresh(&ui);
+                            } else if let Some(id) = v["draftId"]
+                                .as_str()
+                                .filter(|_| op == "send" && !ui.get_form().is_empty())
+                            {
                                 w.failed_draft(id, v["revision"].as_u64());
                             }
                             ui.set_status(store::val(&v, "/error").into());
@@ -311,7 +374,15 @@ fn workers(
                             w.close_form(&ui);
                             let result = w.refresh(&ui);
                             let status = match op.as_str() {
-                                "send" => "Message submitted.".into(),
+                                "send" | "schedule-change" if v["scheduled"] == true => {
+                                    if w.current().provider == "outlook" {
+                                        "Scheduled with Microsoft.".into()
+                                    } else {
+                                        "Scheduled. If Bareed is closed, it will send on next start.".into()
+                                    }
+                                }
+                                "schedule-change" if v["sent"] == true => "Message already sent. Check Sent.".into(),
+                                "send" | "schedule-change" => submission_status(&v),
                                 "draft" => "Draft saved.".into(),
                                 "sync" | "refresh-organizer" => "Sync complete.".into(),
                                 "account" => "Account connected.".into(),
@@ -791,12 +862,11 @@ fn start() -> Result<()> {
             }
         }
     });
+    let fields_ui = ui.as_weak();
     ui.on_change_field(move |i, v| {
-        with_state(|w| {
-            if let Some(f) = w.fields.get_mut(i as usize) {
-                f.value = v;
-            }
-        })
+        if let Some(ui) = fields_ui.upgrade() {
+            with_state(|w| workspace::change_field(&mut w.fields, i as usize, v, ui.get_fields()));
+        }
     });
     ui.on_open_link(|url| {
         let url = url.to_string();
@@ -1127,9 +1197,19 @@ fn start() -> Result<()> {
                         let mut queue = scheduled.borrow_mut();
                         // The timer ticks every 2 s; 0 minutes means sync only on Refresh.
                         let every = ui.get_sync_minutes().max(0) as u32 * 30;
-                        if queue.is_empty() {
-                            let accounts: Vec<(String, String)> =
-                                w.accounts.iter().map(|a| (a.id.clone(), a.provider.clone())).collect();
+                        let accounts: Vec<(String, String)> =
+                            w.accounts.iter().map(|a| (a.id.clone(), a.provider.clone())).collect();
+                        let idle = queue.is_empty();
+                        // Each queued due request is also the pending flag for its
+                        // mailbox. Keep it across full channels and coalesce ticks.
+                        if clock % 5 == 0 {
+                            for (id, _) in &accounts {
+                                if id != calendar::LOCAL && !queue.iter().any(|(a, r)| a == id && r["op"] == "due") {
+                                    queue.push_back((id.clone(), json!({"op":"due"})));
+                                }
+                            }
+                        }
+                        if idle {
                             queue.extend(background_work(&accounts, clock, every, &mut last_calendar.borrow_mut()));
                             queue.extend(autoreply::checks(&accounts, clock, &mut last_auto_reply.borrow_mut()));
                         }
@@ -1211,7 +1291,20 @@ pub(crate) fn background(account: &str, request: Value) -> bool {
         })
     })
 }
+fn submission_status(v: &Value) -> String {
+    let status = if v["cancelled"] == true { "Returned to Drafts." } else { "Message submitted." };
+    match v["notice"].as_str() {
+        Some(note) => format!("{status} {note}"),
+        None => status.into(),
+    }
+}
+
+fn due_finished(account: &str) {
+    DUE_IN_FLIGHT.with(|pending| pending.borrow_mut().remove(account));
+}
+
 thread_local! {
+    static DUE_IN_FLIGHT: RefCell<std::collections::HashSet<String>> = RefCell::new(Default::default());
     static QUEUES: RefCell<Option<WorkQueues>> = const { RefCell::new(None) };
     /// Calendars whose background refresh failure was already reported, by mailbox.
     static WARNED: RefCell<std::collections::HashMap<String, std::collections::HashSet<String>>> = RefCell::new(Default::default());

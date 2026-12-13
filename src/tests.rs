@@ -626,6 +626,7 @@ fn local_calendar_items_need_no_account_and_removal_deletes_only_that_mailbox() 
     s.save_config("keep", &json!({"id":"keep","provider":"imap","email":"keep@example.test"})).unwrap();
     s.save_item("keep", "tasks", json!({"title":"keep me"})).unwrap();
     jobs::execute(&s, "sample", json!({"op":"remove-account"})).unwrap();
+    assert_eq!(jobs::execute(&s, "sample", json!({"op":"due"})).unwrap(), json!({}));
     assert!(s.config("sample").is_err());
     assert!(s.mail("sample", "Inbox", "", 0, false, false, &|| false).unwrap().is_empty());
     assert!(s.items("sample", "Rules", "", 0, &|| false).unwrap().is_empty());
@@ -2882,6 +2883,10 @@ fn merged_conversations_list_and_act_through_their_aliases() {
     assert_eq!(before.len(), 2);
     let root = before.iter().find(|e| e.title == "Plan").unwrap().clone();
     assert_eq!(root.members, ["1"]);
+    // The smaller side now has a promoted thread key, while its member
+    // entry still sorts by the original received time.
+    s.mail_action("a", "1", json!({"type":"snooze","value":"Snoozed","at":1800000000,"inbox":"Inbox"})).unwrap();
+    s.mail_action("a", "1", json!({"type":"wake","inbox":"Inbox","now":1800000000000000_i64})).unwrap();
     // The missing parent arrives and joins the two.
     s.ingest("a", "2", imap_mail("Inbox", "Re: Plan", "2026-12-10T02:00:00Z", "Bo", "<b@x>", "<a@x>", "<a@x>"), &[]).unwrap();
     let after = grouped(&s, "a", "Inbox", "");
@@ -2891,12 +2896,14 @@ fn merged_conversations_list_and_act_through_their_aliases() {
     // No record was written again: the root keeps the conversation it was stored with.
     assert_eq!(val(&s.record("a", "Mail", "1").unwrap(), "/conversation"), "h:a@x");
     assert_ne!(root.conversation, after[0].conversation, "the smaller side became an alias");
+    assert_eq!(s.thread_tags("a", "Inbox", "1"), [after[0].conversation.clone()]);
     // The reading pane and actions from the row listed before the merge still reach it.
     let thread: Vec<_> = s.thread("a", &root.conversation).unwrap().iter().map(|m| val(m, "/id")).collect();
     assert_eq!(thread, ["4", "3", "2", "1"]);
     let covered = jobs::execute(&s, "a", json!({"op":"conversation","body":{"folder":"Inbox","conversation":root.conversation,
         "messages":root.members,"action":{"type":"move","value":"Archive"}}})).unwrap();
     assert_eq!(covered["messages"], 1, "only the message the row stood for");
+    assert!(s.thread_tags("a", "Inbox", "1").is_empty());
     assert_eq!(rows_of(&s, "a", "Archive"), vec![("Plan".to_owned(), 1)]);
     assert_eq!(s.conversation_counts("a", "Inbox", &after[0].conversation).unwrap(), (3, 3));
     // Later replies to any part of it join the same conversation, and moves keep the counters exact.
@@ -2905,9 +2912,304 @@ fn merged_conversations_list_and_act_through_their_aliases() {
     s.mail_action("a", "5", json!({"type":"move","value":"Archive"})).unwrap();
     assert_eq!(rows_of(&s, "a", "Archive"), vec![("Re: Plan".to_owned(), 2)]);
     assert_eq!(s.conversation_counts("a", "Archive", &after[0].conversation).unwrap(), (2, 2));
-    // Removing the account leaves no alias behind.
+    // Removing the account leaves no alias, nor a woken message's key, behind.
+    s.mail_action("a", "3", json!({"type":"snooze","value":"Snoozed","at":1800000000,"inbox":"Inbox"})).unwrap();
+    s.mail_action("a", "3", json!({"type":"wake","inbox":"Inbox","now":1800000000000000_i64})).unwrap();
+    assert!(s.has_keys("woke", "a"));
     s.remove_account("a").unwrap();
     assert!(s.thread("a", &root.conversation).unwrap().is_empty());
+    assert!(!s.has_keys("woke", "a"));
+}
+
+#[test]
+fn snooze_and_schedule_survive_restart_and_dst() {
+    use chrono::{DateTime, Duration, Utc};
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let now = "2027-03-13T13:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    let zone = zones::zone("America/New_York").unwrap();
+    let at = timed::when(timed::PRESETS[0], "", now, &zone).unwrap();
+    assert_eq!(at, (now + Duration::hours(23)).timestamp());
+    assert_eq!(timed::when(timed::PRESETS[1], "", now, &zone).unwrap(), at + 86400);
+    assert_eq!(
+        timed::when("Custom", "2027-03-14 02:30", now, &zone).unwrap(),
+        at - 16200
+    );
+    let mut m = mail("Wake this up");
+    m["isRead"] = json!(true);
+    s.ingest("sample", "sleep", m, &[]).unwrap();
+    jobs::run_at(&s, "sample", json!({"op":"snooze","id":"sleep","at":at}), now).unwrap();
+    assert_eq!(s.record("sample", "Mail", "sleep").unwrap()["folder"], "Snoozed");
+    let scheduled = jobs::run_at(
+        &s,
+        "sample",
+        json!({"op":"send","body":{"sendAt":at,"to":"a@b.test","subject":"Later","body":"Body"}}),
+        now,
+    )
+    .unwrap();
+    assert_eq!(s.items("sample", "scheduled", "Later", 0, &|| false).unwrap().len(), 1);
+    assert!(s.items("sample", "drafts", "Later", 0, &|| false).unwrap().is_empty());
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let tick = |t| reminders::Clock::mail_due(&s, "sample", DateTime::from_timestamp(t, 0).unwrap()).unwrap();
+    tick(at - 1);
+    assert_eq!(s.record("sample", "Mail", "sleep").unwrap()["folder"], "Snoozed");
+    assert!(tick(at + 90)["notice"].as_str().unwrap().contains("overdue"));
+    assert_eq!(s.record("sample", "Mail", "sleep").unwrap()["isRead"], false);
+    assert_eq!(
+        s.mail("sample", "Inbox", "", 0, false, false, &|| false).unwrap()[0].id,
+        "sleep"
+    );
+    assert!(s.record("sample", "drafts", &val(&scheduled, "/id")).is_err());
+    assert!(tick(at + 180)["notice"].is_null());
+    assert_eq!(
+        s.mail("sample", "Sent", "Later", 0, false, false, &|| false)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn cancel_edit_clears_delivery_state_before_saving_or_rescheduling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    let mut selected = s.store_item("sample", "drafts", json!({
+        "to":"a@example.test","subject":"Edit","sendAt":1800000100,
+        "cancelling":true,"recovering":true,"deliveryNote":"stale","retryAt":1,"attempt":2
+    }), false).unwrap();
+    let result = jobs::run_at(&s, "sample", json!({"op":"schedule-change","id":selected["id"],
+        "revision":selected["revision"],"cancel":true,"edit":true}), now).unwrap();
+    assert_eq!(result["edit"], true);
+    let saved = s.record("sample", "drafts", selected["id"].as_str().unwrap()).unwrap();
+    timed::clear_schedule(&mut selected);
+    selected["revision"] = result["revision"].clone();
+    assert_eq!(saved, selected);
+    for key in ["sendAt","cancelling","recovering","deliveryNote","retryAt","attempt"] {
+        assert!(saved.get(key).is_none());
+    }
+    selected["recovering"] = json!(true);
+    selected["sendAt"] = json!(1800000200);
+    jobs::run_at(&s, "sample", json!({"op":"send","body":selected}), now).unwrap();
+    assert!(s.due("sample", "outbox", 1800000199).unwrap().is_empty());
+    assert_eq!(s.due("sample", "outbox", 1800000200).unwrap().len(), 1);
+}
+
+#[test]
+fn schedule_edit_cancel_send_now_and_manual_wake() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    let run = |req| jobs::run_at(&s, "sample", req, now);
+    let schedule = || {
+        run(json!({"op":"send","body":{"sendAt":1800000100,"to":"a@b.test","subject":"Change","body":"text"}})).unwrap()
+    };
+    let d = schedule();
+    let edited = run(json!({"op":"schedule-change","id":d["id"],"revision":d["revision"],"at":1800000300})).unwrap();
+    assert!(s.due("sample", "outbox", 1800000100).unwrap().is_empty());
+    assert!(run(json!({"op":"schedule-change","id":d["id"],"revision":d["revision"],"cancel":true})).is_err());
+    run(json!({"op":"schedule-change","id":d["id"],"revision":edited["revision"],"cancel":true})).unwrap();
+    assert!(s.due("sample", "outbox", 1800000400).unwrap().is_empty());
+    assert_eq!(s.items("sample", "drafts", "Change", 0, &|| false).unwrap().len(), 1);
+    let d = schedule();
+    run(json!({"op":"schedule-change","id":d["id"],"revision":d["revision"]})).unwrap();
+    assert_eq!(
+        s.mail("sample", "Sent", "Change", 0, false, false, &|| false)
+            .unwrap()
+            .len(),
+        1
+    );
+    s.ingest("sample", "manual", mail("Wake"), &[]).unwrap();
+    run(json!({"op":"snooze","id":"manual","at":1800000100})).unwrap();
+    run(json!({"op":"wake","id":"manual","at":1800000100})).unwrap();
+    assert!(s.due("sample", "wake", 1800000400).unwrap().is_empty());
+    assert_eq!(s.record("sample", "Mail", "manual").unwrap()["folder"], "Inbox");
+}
+
+#[test]
+fn fall_back_uses_the_first_occurrence_and_preserves_local_eight() {
+    let now = "2027-11-06T12:00:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+    let zone = zones::zone("Eastern Standard Time").unwrap();
+    assert_eq!(
+        timed::when(timed::PRESETS[0], "", now, &zone).unwrap(),
+        now.timestamp() + 25 * 3600
+    );
+    assert_eq!(
+        timed::when("Custom", "2027-11-07 01:30", now, &zone).unwrap(),
+        now.timestamp() + 17 * 3600 + 1800
+    );
+}
+
+#[test]
+fn broken_timers_do_not_block_later_items_and_scheduled_replies_keep_headers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    for field in ["to", "cc", "bcc"] {
+        let mut d = json!({"to":"a@example.test","sendAt":1800000100});
+        d[field] = json!("b@example.test, invalid");
+        assert!(jobs::run_at(&s, "sample", json!({"op":"send","body":d}), now).is_err());
+    }
+    let mut m = mail("original");
+    m["internetMessageId"] = json!("<original@example.test>");
+    m["references"] = json!("<parent@example.test>");
+    s.ingest("sample", "orig", m, &[]).unwrap();
+    for id in ["missing", "orig"] {
+        s.save_item("sample", "wake", json!({"id":id,"inbox":"Inbox","at":1800000001}))
+            .unwrap();
+    }
+    s.save_item("sample", "outbox", json!({"id":"missing","revision":1,"at":1800000001}))
+        .unwrap();
+    let result=jobs::run_at(&s,"sample",json!({"op":"send","body":{"replySource":"orig","to":"a@example.test","sendAt":1800000100,"subject":"later reply"}}),now).unwrap();
+    let d = s.record("sample", "drafts", &val(&result, "/id")).unwrap();
+    assert_eq!(d["inReplyTo"], "<original@example.test>");
+    assert_eq!(d["references"], "<parent@example.test> <original@example.test>");
+    reminders::Clock::mail_due(&s, "sample", now + chrono::Duration::seconds(101)).unwrap();
+    for k in ["wake", "outbox"] {
+        assert!(s.due("sample", k, i64::MAX).unwrap().is_empty());
+    }
+    assert_eq!(
+        s.mail("sample", "Sent", "later reply", 0, false, false, &|| false)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn concurrent_due_and_send_now_submit_only_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    let d = jobs::run_at(
+        &s,
+        "sample",
+        json!({"op":"send","body":{"sendAt":1800000100,"to":"a@example.test","subject":"racing"}}),
+        now,
+    )
+    .unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            jobs::run_at(&s, "sample", json!({"op":"due"}), now + chrono::Duration::seconds(101)).unwrap();
+        });
+        barrier.wait();
+        let _ = jobs::run_at(
+            &s,
+            "sample",
+            json!({"op":"schedule-change","id":d["id"],"revision":d["revision"]}),
+            now,
+        );
+    });
+    jobs::run_at(&s, "sample", json!({"op":"due"}), now + chrono::Duration::seconds(102)).unwrap();
+    assert_eq!(
+        s.mail("sample", "Sent", "racing", 0, false, false, &|| false)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn interrupted_submission_reopens_as_an_editable_draft_without_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.save_config("local", &json!({"id":"local","provider":"imap"}))
+        .unwrap();
+    let d = s
+        .store_item("local", "drafts", json!({"sendAt":100,"body":"important"}), true)
+        .unwrap();
+    drop(s);
+    let s = Store::open(tmp.path()).unwrap();
+    let id = val(&d, "/id");
+    let saved = s.record("local", "drafts", &id).unwrap();
+    assert_eq!(saved["body"], "important");
+    assert!(saved["deliveryNote"].as_str().unwrap().contains("May have been sent"));
+    assert!(saved["sendAt"].is_null() && saved["delivery"].is_null());
+    s.store_item("local", "drafts", saved, false).unwrap();
+    s.remove("local", "drafts", &id).unwrap();
+}
+
+#[test]
+fn conversation_snooze_covers_the_list_row_and_waking_keeps_member_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    s.seed().unwrap();
+    let now = chrono::DateTime::from_timestamp(1800000000, 0).unwrap();
+    for (id, day, folder) in [
+        ("older", 10, "Inbox"),
+        ("newer", 11, "Inbox"),
+        ("elsewhere", 12, "Sent"),
+    ] {
+        let mut m = mail("Thread snooze");
+        m["conversationId"] = json!("snooze-test");
+        m["folder"] = json!(folder);
+        m["receivedDateTime"] = json!(format!("2026-12-{day}T10:00:00Z"));
+        s.ingest("sample", id, m, &[]).unwrap();
+    }
+    let row = grouped(&s, "sample", "Inbox", "")
+        .into_iter()
+        .find(|r| r.title == "Thread snooze")
+        .unwrap();
+    let run = |req| jobs::run_at(&s, "sample", req, now).unwrap();
+    let result = run(
+        json!({"op":"snooze","at":1800000100,"body":{"folder":"Inbox","conversation":row.conversation,"messages":row.members}}),
+    );
+    assert_eq!(result["messages"], 2);
+    assert_eq!(s.record("sample", "Mail", "elsewhere").unwrap()["folder"], "Sent");
+    let snoozed = grouped(&s, "sample", "Snoozed", "").remove(0);
+    assert!(snoozed.preview.contains("Wakes"));
+    run(json!({"op":"wake","body":{"folder":"Snoozed","conversation":row.conversation,"messages":snoozed.members}}));
+    assert_eq!(
+        s.thread("sample", &row.conversation)
+            .unwrap()
+            .iter()
+            .map(|m| val(m, "/id"))
+            .collect::<Vec<_>>(),
+        ["elsewhere", "newer", "older"]
+    );
+    assert!(s.due("sample", "wake", i64::MAX).unwrap().is_empty());
+}
+
+#[test]
+fn due_work_is_coalesced_until_completion_and_retried_after_full_queue() {
+    let (local, _rx) = mpsc::sync_channel(1);
+    let (provider, rx) = mpsc::sync_channel(2);
+    let queues = WorkQueues { local, provider };
+    let submit = |account: &str, op: &str| queues.submit(Work {
+        account: account.into(), view: u64::MAX, form: u64::MAX,
+        request: json!({"op":op}), _files: vec![],
+    }, true);
+    for _ in 0..32 {
+        assert!(submit("a", "due"));
+    }
+    assert!(submit("a", "send"));
+    assert!(!submit("b", "due"));
+    assert_eq!(rx.try_recv().unwrap().request["op"], "due");
+    assert!(submit("b", "due"));
+    assert_eq!(rx.try_recv().unwrap().request["op"], "send");
+    assert!(submit("a", "due"));
+    assert_eq!(rx.try_recv().unwrap().account, "b");
+    assert!(rx.try_recv().is_err());
+    due_finished("a");
+    assert!(submit("a", "due"));
+    assert_eq!(rx.try_recv().unwrap().account, "a");
+    due_finished("a");
+    due_finished("b");
+}
+
+#[test]
+fn sent_copy_notices_report_submission_and_preserve_cancellation_warnings() {
+    assert_eq!(submission_status(&json!({"notice":"Copy failed"})), "Message submitted. Copy failed");
+    assert_eq!(submission_status(&json!({"cancelled":true,"notice":"Check Sent"})), "Returned to Drafts. Check Sent");
 }
 
 #[test]
