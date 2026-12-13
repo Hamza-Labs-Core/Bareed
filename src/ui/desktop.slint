@@ -19,19 +19,21 @@ export struct KeyHelp { keys: string, action: string }
 
 global Colors {
     in property <bool> dark;
-    out property <color> paper: dark ? #1d1c23 : #ffffff;
-    out property <color> rail: dark ? #393448 : #beb7dc;
-    out property <color> sidebar: dark ? #24222c : #f7f6f8;
-    out property <color> list: dark ? #201f26 : #fafafa;
-    out property <color> toolbar: dark ? #2a2732 : #f1eff3;
-    out property <color> ink: dark ? #f3f1f8 : #080808;
-    out property <color> body: dark ? #cbc7d3 : #535353;
-    out property <color> muted: dark ? #bdb7c9 : #625e67;
-    out property <color> edge: dark ? #38343f : #eeeeee;
-    out property <color> accent: dark ? #ac98ff : #3000ff;
-    out property <color> hover: dark ? #383341 : #eeebf5;
-    out property <color> chip: dark ? #3a3256 : #e6e0ff;
-    out property <color> chip-ink: dark ? #ddd5ff : #2a1a8c;
+    // Panels, borders and text are kept clearly apart (WCAG AA or better for
+    // all text on every panel).
+    out property <color> paper: dark ? #17161c : #ffffff;
+    out property <color> rail: dark ? #3d3650 : #b9b0dd;
+    out property <color> sidebar: dark ? #211f28 : #eeecf2;
+    out property <color> list: dark ? #1b1a21 : #f7f6f9;
+    out property <color> toolbar: dark ? #2a2733 : #e7e4ee;
+    out property <color> ink: dark ? #f8f6fc : #0a090d;
+    out property <color> body: dark ? #e0dce8 : #2c2a31;
+    out property <color> muted: dark ? #c6c0d2 : #4f4b57;
+    out property <color> edge: dark ? #55505f : #bcb6c8;
+    out property <color> accent: dark ? #b3a2ff : #2a00e0;
+    out property <color> hover: dark ? #3c3647 : #dfd9ee;
+    out property <color> chip: dark ? #40366a : #ddd4ff;
+    out property <color> chip-ink: dark ? #ebe5ff : #22127a;
 }
 component Label inherits Text {
     color: Colors.ink; font-size: 13px; vertical-alignment: center; overflow: elide;
@@ -53,8 +55,11 @@ component Action inherits Rectangle {
     callback trigger;
     accessible-role: button; accessible-label: hint; accessible-action-default => { root.trigger(); }
     preferred-height: 32px; preferred-width: text == "" ? 34px : max(52px, txt.preferred-width + 16px);
-    border-radius: round ? self.height/2 : 6px; border-color: Colors.accent;
-    border-width: keys.has-focus ? 1px : 0;
+    border-radius: round ? self.height/2 : 6px;
+    // Text buttons get an outline so they read as buttons; focus is a
+    // thicker accent ring.
+    border-color: keys.has-focus ? Colors.accent : Colors.edge;
+    border-width: keys.has-focus ? 2px : (!primary && !round && text != "") ? 1px : 0;
     background: primary ? Colors.accent : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
     forward-focus: keys;
     txt := Label { text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: 500; }
@@ -125,7 +130,8 @@ export component Desktop inherits Window {
     // Event reminders, oldest first; each shown over everything until dismissed.
     in property <[string]> reminders;
     callback dismiss-reminder(int); callback dismiss-reminders();
-    in property <string> sync-state: "Local";
+    in property <string> sync-state;
+    in property <bool> syncing;
     in property <bool> busy;
     in property <string> theme-mode;
     in-out property <string> search;
@@ -237,7 +243,10 @@ export component Desktop inherits Window {
             HorizontalLayout { padding-left: 16px; spacing: 10px;
                 Image { width: 24px; height: 24px; source: @image-url("../../website/logo-small.svg"); }
                 Label { text: "Bareed"; width: 54px; font-weight: 700; font-size: 16px; }
-                Label { text: root.sync-state; color: Colors.muted; width: 95px; font-size: 11px; }
+                if root.has-account: Action { text: root.syncing ? "Syncing..." : "Sync"; height: 28px; y: 5px;
+                    hint: root.syncing ? "Syncing this mailbox" : "Sync this mailbox now (F9)";
+                    trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
+                Label { text: root.sync-state; color: Colors.muted; width: 110px; font-size: 11px; vertical-alignment: center; }
                 if root.available!="": Action { text:"Update"; primary:true; trigger=>{ root.cmd("Settings"); } }
                 Rectangle { }
                 search-input := LineEdit { enabled: root.form == "" && !root.cat-manage-open; preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
