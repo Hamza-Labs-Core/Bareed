@@ -157,6 +157,10 @@ pub struct ImapState {
     pub commands: Vec<String>,
     pub bulk_trash: bool,
     pub archive_list: Option<Vec<&'static str>>,
+    pub omit_copyuid: bool,
+    pub gmail_extension: bool,
+    pub inbox_gone: bool,
+    pub archive_missing: bool,
     pub no_uidplus: bool,
     pub no_move: bool,
     pub expunged: bool,
@@ -187,6 +191,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 list.join(" ")
             };
             match (cmd.as_str(), sub.as_str()) {
+                ("CAPABILITY", _) if s.gmail_extension => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE X-GM-EXT-1"),
                 ("CAPABILITY", _) if s.no_uidplus => c.say("* CAPABILITY IMAP4rev1 STARTTLS MOVE"),
                 ("CAPABILITY", _) if s.no_move => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS"),
                 ("CAPABILITY", _) => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE"),
@@ -308,7 +313,10 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 ("UID", "SEARCH") if selected == "Papierkorb" => {
                     c.say(if s.expunged { "* SEARCH" } else { "* SEARCH 7" })
                 }
-                ("UID", "SEARCH") => c.say(if selected == "INBOX" {
+                ("UID", "SEARCH") if selected == "[Gmail]/Alle Nachrichten" && !s.archive_missing => {
+                    c.say("* SEARCH 12")
+                }
+                ("UID", "SEARCH") => c.say(if selected == "INBOX" && !s.inbox_gone && !rest.contains("absent@example.test") {
                     "* SEARCH 7"
                 } else {
                     "* SEARCH"
@@ -326,6 +334,13 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         }
                     }
                 }
+                ("UID", "FETCH") if s.inbox_gone && selected == "INBOX" => (),
+                ("UID", "FETCH") if s.gmail_extension && rest == "FETCH 18 (UID X-GM-MSGID)" => {
+                    c.say("* 1 FETCH (UID 18 X-GM-MSGID 9876543210123456789)")
+                }
+                ("UID", "FETCH") if selected == "[Gmail]/Alle Nachrichten" => {
+                    c.say(&format!("* 1 FETCH (UID 12 FLAGS ({}))", current_flags(&s)))
+                }
                 ("UID", "FETCH") if s.gone && selected == "Folders/Snoozed" => (),
                 ("UID", "FETCH") if selected == "Folders/Snoozed" => {
                     c.say("* 1 FETCH (UID 12 FLAGS ())")
@@ -336,7 +351,9 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         c.say(&format!("{tag} OK gone"));
                         continue;
                     }
-                    if rest.to_uppercase().contains("BODY.PEEK[]") {
+                    if rest.contains("X-GM-MSGID") && s.gmail_extension {
+                        c.say(&format!("* 1 FETCH (UID 7 X-GM-MSGID 9876543210123456789 FLAGS ({flags}))"));
+                    } else if rest.to_uppercase().contains("BODY.PEEK[]") {
                         c.say(&format!(
                             "* 1 FETCH (UID 7 FLAGS ({flags}) INTERNALDATE \"10-Dec-2026 08:00:00 +0000\" BODY[] {{{}}}",
                             INVOICE.len()
@@ -386,16 +403,19 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             }
                         }
                         let flags = current_flags(&s);
-                        c.say(&format!("* 1 FETCH (UID 7 FLAGS ({flags}))"));
+                        let uid = if selected == "[Gmail]/Alle Nachrichten" { 12 } else { 7 };
+                        c.say(&format!("* 1 FETCH (UID {uid} FLAGS ({flags}))"));
                     }
                 }
                 ("UID", "MOVE") => {
                     s.moved_to = Some(rest.rsplit(' ').next().unwrap_or("").trim_matches('"').to_owned());
-                    c.say(if selected == "Folders/Snoozed" {
-                        "* OK [COPYUID 42 12 7] moved"
-                    } else {
-                        "* OK [COPYUID 99 7 12] moved"
-                    });
+                    if !s.omit_copyuid {
+                        c.say(if selected == "Folders/Snoozed" || selected == "[Gmail]/Alle Nachrichten" {
+                            "* OK [COPYUID 42 12 7] moved"
+                        } else {
+                            "* OK [COPYUID 99 7 12] moved"
+                        });
+                    }
                     c.say("* 1 EXPUNGE");
                 }
                 ("LOGOUT", _) => {

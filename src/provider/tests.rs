@@ -49,18 +49,38 @@ fn proton(cert: &Cert, imap: u16, smtp: u16) -> Value {
            "smtpHost":"127.0.0.1","smtpPort":smtp.to_string(),"smtpTls":"STARTTLS","certificate":cert.pem})
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ArchiveCase {
+    Synced, Unsynced, Real, Gmail, MessageId, Replay, Missing, BothDirty, Undo,
+}
+
 #[test]
 fn imap_archive_moves_to_localized_all_mail_without_duplicating_the_synced_uid() {
-    check_archive(false, false);
-    check_archive(false, true);
+    check_archive(ArchiveCase::Synced);
+    check_archive(ArchiveCase::Unsynced);
 }
 
 #[test]
 fn imap_archive_prefers_real_archive_over_all_mail() {
-    check_archive(true, false);
+    check_archive(ArchiveCase::Real);
 }
 
-fn check_archive(real_archive: bool, later_edit: bool) {
+#[test]
+fn imap_archive_recovers_missing_copyuid_and_replays_without_moving_twice() {
+    for case in [ArchiveCase::Gmail, ArchiveCase::MessageId, ArchiveCase::Replay, ArchiveCase::Missing] {
+        check_archive(case);
+    }
+}
+
+#[test]
+fn imap_archive_drains_edits_on_both_copies_and_queued_undo() {
+    check_archive(ArchiveCase::BothDirty);
+    check_archive(ArchiveCase::Undo);
+}
+
+fn check_archive(case: ArchiveCase) {
+    use ArchiveCase::*;
+    let real_archive = case == Real;
     let cert = cert();
     let mut rows = vec![
         r#"* LIST () "/" "[Gmail]/All Mail""#,
@@ -75,11 +95,23 @@ fn check_archive(real_archive: bool, later_edit: bool) {
     if real_archive {
         rows.push(r#"* LIST (\Archive) "/" "Archiv""#);
     }
-    let state = Arc::new(Mutex::new(ImapState { archive_list: Some(rows), ..Default::default() }));
+    let state = Arc::new(Mutex::new(ImapState {
+        archive_list: Some(rows),
+        omit_copyuid: matches!(case, Gmail | MessageId | Missing),
+        gmail_extension: case == Gmail,
+        inbox_gone: case == Replay,
+        archive_missing: case == Missing,
+        allow_keywords: true,
+        ..Default::default()
+    }));
     let port = imap(cert.server.clone(), state.clone());
     let mut c = imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
     c.login("user", "pw").unwrap();
-    let mut config = json!({"provider":"imap","email":"user@example.test"});
+    let mut config = proton(&cert, port, 1);
+    let bridge = imap::folders(&config, &mut c).unwrap();
+    assert!(!bridge.iter().any(|f| f["role"] == "all"));
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
     config["folders"] = json!(imap::folders(&config, &mut c).unwrap());
     let dir = tempfile::tempdir().unwrap();
     let db = crate::store::Store::open(dir.path()).unwrap();
@@ -94,33 +126,122 @@ fn check_archive(real_archive: bool, later_edit: bool) {
         db.remote_id(&a, remote).unwrap().unwrap()
     };
     let id = sync(&source, "INBOX");
-    let existing = (!real_archive).then(|| sync(&target, dest));
+    let existing = (!matches!(case, Real | Unsynced | Missing)).then(|| sync(&target, dest));
+    if case == Synced {
+        db.merge_remote(&a, &source, &json!({"isRead":true,"flagged":true,"categories":["Blue"]}), &[]).unwrap();
+    }
     let mail = |folder| db.mail(&a, folder, "", 0, false, false, &|| false).unwrap();
     assert_eq!(mail("INBOX").len(), 1);
     let action = crate::workspace::archive_action(&account, "INBOX").unwrap().unwrap();
     db.mail_action(&a, &id, action).unwrap();
     assert!(mail("INBOX").is_empty());
-    if later_edit {
+    if matches!(case, BothDirty | Undo) {
+        db.mail_action(&a, existing.as_ref().unwrap(), json!({"type":"mark read"})).unwrap();
         db.mail_action(&a, &id, json!({"type":"flag"})).unwrap();
+        if case == Undo {
+            db.mail_action(&a, &id, json!({"type":"move","value":"INBOX"})).unwrap();
+        }
     }
-    let (k, job) = &db.pending(&a).unwrap()[0];
-    let ack = imap::apply(&config, &mut c, &source, &job["action"], |_| Ok(())).unwrap();
-    assert!(state.lock().unwrap().commands.contains(&format!(r#"UID MOVE 7 "{dest}""#)));
-    assert_eq!(ack["remote"], target);
-    db.ack(&a, &id, k, &target).unwrap();
+    drop(c);
+    assert_eq!(db.has_pending_moves(&a).unwrap(), !real_archive);
+    crate::jobs::drain(&db, &a, &db.config(&a).unwrap()).unwrap();
+    assert!(db.pending(&a).unwrap().is_empty());
+    let commands = state.lock().unwrap().commands.clone();
+    assert_eq!(commands.contains(&format!(r#"UID MOVE 7 "{dest}""#)), case != Replay, "{commands:?}");
+    if case == Gmail {
+        assert!(commands.contains(&"UID SEARCH X-GM-MSGID 9876543210123456789".to_owned()));
+    }
+    if matches!(case, MessageId | Missing | Replay) {
+        assert!(commands.contains(&r#"UID SEARCH HEADER Message-ID "<same@example.test>""#.to_owned()));
+    }
+    if matches!(case, BothDirty | Undo) {
+        assert!(commands.iter().any(|cmd| cmd.starts_with("UID STORE 12") && cmd.contains(r"\Flagged")));
+        assert!(commands.iter().any(|cmd| cmd.starts_with("UID STORE 12") && cmd.contains(r"\Seen")));
+    }
+    if case == Undo {
+        assert!(commands.contains(&r#"UID MOVE 12 "INBOX""#.to_owned()));
+        assert_eq!(db.remote_id(&a, &source).unwrap(), existing);
+        assert_eq!(mail("INBOX").len(), 1);
+        assert!(mail(dest).is_empty());
+        return;
+    }
     assert!(db.remote_id(&a, &source).unwrap().is_none());
+    if case == Missing {
+        assert!(db.record_if_present(&a, "Mail", &id).unwrap().is_none());
+        assert!(mail(dest).is_empty());
+    } else {
+        assert_eq!(db.remote_id(&a, &target).unwrap().as_ref(), Some(existing.as_ref().unwrap_or(&id)));
+    }
     let survivor = sync(&target, dest);
     assert!(mail("INBOX").is_empty());
     assert_eq!(mail(dest).len(), 1);
     assert_eq!(mail(dest)[0].id, survivor);
-    if let Some(existing) = existing {
-        let retired = if later_edit { &existing } else { &id };
-        assert!(db.record_if_present(&a, "Mail", retired).unwrap().is_none());
+    if existing.is_some() {
+        assert!(db.record_if_present(&a, "Mail", &id).unwrap().is_none());
     }
-    assert_eq!(db.pending(&a).unwrap().len(), usize::from(later_edit));
-    if later_edit {
-        assert_eq!(survivor, id);
-        assert_eq!(db.record(&a, "Mail", &id).unwrap()["flagged"], true);
+    if matches!(case, Synced | BothDirty) {
+        let row = db.record(&a, "Mail", &survivor).unwrap();
+        assert_eq!(row["flagged"], true);
+        assert_eq!(row["isRead"], true);
+        if case == Synced {
+            assert_eq!(row["categories"], json!(["Blue"]));
+        }
+        // The final edit cleared dirty, so server patches are accepted again.
+        db.merge_remote(&a, &target, &json!({"flagged":false}), &[]).unwrap();
+        assert_eq!(db.record(&a, "Mail", &survivor).unwrap()["flagged"], false);
+    }
+}
+
+#[test]
+fn imap_archive_from_labels_only_moves_the_inbox_uid() {
+    for folder in ["[Gmail]/Starred", "[Gmail]/Important", "[Gmail]/Sent Mail", "Work"] {
+        let cert = cert();
+        let state = Arc::new(Mutex::new(ImapState {
+            gmail_extension: folder != "Work",
+            ..Default::default()
+        }));
+        let port = imap(cert.server.clone(), state.clone());
+        let mut config = proton(&cert, port, 1);
+        config["provider"] = json!("imap");
+        config["testPinnedTls"] = json!(true);
+        let all = "[Gmail]/Alle Nachrichten";
+        config["folders"] = json!([{"id":"INBOX","role":"inbox"},{"id":all,"role":"all","virtual":true},
+            {"id":folder,"role":if folder.ends_with("Sent Mail") {"sent"} else {""},"virtual":folder != "Work"}]);
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::store::Store::open(tmp.path()).unwrap();
+        let a = db.connect_account(config).unwrap();
+        let account = db.accounts().unwrap().pop().unwrap();
+        assert_eq!(crate::workspace::archive_action(&account, folder).unwrap().unwrap()["lookupInbox"], true);
+        let add = |folder: &str, validity, uid, mid: &str| {
+            let remote = imap::remote_key(folder, validity, uid);
+            db.merge_remote(&a, &remote, &json!({"folder":folder,"internetMessageId":mid,"flagged":true,
+                "receivedDateTime":"2026-12-01T10:00:00Z","subject":"Keep my label"}), &[]).unwrap();
+            db.remote_id(&a, &remote).unwrap().unwrap()
+        };
+        let picked = add(folder, 99, 18, "<same@example.test>");
+        let absent = add(folder, 99, 19, "<absent@example.test>");
+        if folder != "Work" {
+            add("INBOX", 42, 7, "<same@example.test>");
+        }
+        let dest = add(all, 99, 12, "<same@example.test>");
+        let no_op = crate::jobs::execute(&db, &a, json!({"op":"archive-inbox","messages":[absent]})).unwrap();
+        assert_eq!(no_op["note"], "Not in the Inbox.");
+        assert!(!db.has_pending_moves(&a).unwrap());
+        let result = crate::jobs::execute(&db, &a, json!({"op":"archive-inbox","messages":[absent,picked]})).unwrap();
+        assert_eq!(result["messages"], 1);
+        assert!(db.has_pending_moves(&a).unwrap());
+        crate::jobs::execute(&db, &a, json!({"op":"flush-moves"})).unwrap();
+        assert!(db.pending(&a).unwrap().is_empty());
+        assert!(db.mail(&a, "INBOX", "", 0, false, false, &|| false).unwrap().is_empty());
+        assert_eq!(db.record(&a, "Mail", &picked).unwrap()["folder"], folder);
+        assert_eq!(db.record(&a, "Mail", &picked).unwrap()["flagged"], true);
+        assert_eq!(db.record(&a, "Mail", &dest).unwrap()["folder"], all);
+        let commands = state.lock().unwrap().commands.clone();
+        let moves: Vec<_> = commands.iter().filter(|c| c.starts_with("UID MOVE")).cloned().collect();
+        assert_eq!(moves, [format!(r#"UID MOVE 7 "{all}""#)]);
+        if folder != "Work" {
+            assert!(commands.contains(&"UID SEARCH X-GM-MSGID 9876543210123456789".to_owned()));
+        }
     }
 }
 

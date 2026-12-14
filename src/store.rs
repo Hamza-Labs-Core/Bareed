@@ -4876,6 +4876,9 @@ impl Store {
             return Err("Waiting to delete this message".into());
         }
         let action_type = val(action, "/type");
+        if action["archiveAll"] == true && action["inbox"].is_string() && msg["folder"] != action["inbox"] {
+            return Ok(());
+        }
         let mut cleaned;
         let action = if matches!(action_type.as_str(), "categorize" | "uncategorize") {
             cleaned = action.clone();
@@ -4981,6 +4984,41 @@ impl Store {
         }
         Ok(())
     }
+    /// A label search proved this Inbox UID exists. Queue against that
+    /// identity even if the Inbox has not synced the message yet.
+    pub(crate) fn archive_inbox_copy(
+        &self, account: &str, remote: &str, selected: &Value, action: &Value,
+    ) -> Result<bool> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let rk = key(&["remote", account, remote]);
+            let mapping = tx.get(&rk)?;
+            let id = mapping.clone().map(String::from_utf8).transpose()?.unwrap_or_else(uid);
+            let mk = Self::record_key(account, "Mail", &id);
+            let old = tx.get_for_update(mk, true)?.map(|b| self.unpack(&b)).transpose()?;
+            if tx.get_for_update(&rk, true)? != mapping {
+                return Err(Box::new(RemoteChanged));
+            }
+            let mut msg = old.clone().unwrap_or_else(|| {
+                let mut copy = selected.clone();
+                copy["id"] = json!(id);
+                copy["remote"] = json!(remote);
+                copy["folder"] = action["inbox"].clone();
+                copy
+            });
+            if msg["folder"] != action["inbox"] || msg["pendingPurge"].is_string() {
+                return Ok(false);
+            }
+            let mut ctx = WriteBatchCtx::default();
+            self.apply_with(&tx, account, &id, &mut msg, action, &mut ctx)?;
+            tx.put(rk, id.as_bytes())?;
+            self.write_mail_with(&tx, account, &id, old.as_ref(), &msg, &mut ctx)?;
+            self.flush_batch_ctx(&tx, &mut ctx)?;
+            self.commit(tx)?;
+            Ok(true)
+        })
+    }
+
     /// Applies one change to a message. A lock conflict is retried.
     pub fn mail_action(&self, account: &str, id: &str, action: Value) -> Result<()> {
         self.retrying(|| {
@@ -5422,6 +5460,7 @@ impl Store {
         for row in self.rows(key(&["pending", account])) {
             let job = self.unpack(&row?.1)?;
             if job["action"]["source"].is_string()
+                || job["action"]["archiveAll"] == true
                 || (job["action"]["type"] == "move" && job["action"]["value"] == "@snoozed")
             {
                 return Ok(true);
@@ -5610,13 +5649,53 @@ impl Store {
             self.commit(tx)
         })
     }
+    /// Both Mail rows are locked. Move later edits to the surviving UID,
+    /// keeping sequence numbers so edits on either copy drain in user order.
+    /// With no destination evidence, retire the dead UID and its queue.
+    fn archive_edits(
+        &self, tx: &Tx, account: &str, id: &str, receipt: &[u8], survivor: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let mut edits = std::collections::BTreeMap::new();
+        for owner in std::iter::once(id).chain(survivor) {
+            for index in self.tx_keys(tx, key(&["pending-message", account, owner]))? {
+                let pk = tx.get(&index)?.ok_or("Missing pending index")?;
+                edits.insert(pk, (owner, index));
+            }
+        }
+        let mut actions = Vec::new();
+        for (pk, (owner, index)) in edits {
+            let bytes = tx.get_for_update(&pk, true)?.ok_or("Missing pending edit")?;
+            if owner == id {
+                tx.delete(index)?;
+                if pk == receipt || survivor.is_none() {
+                    tx.delete(pk)?;
+                    continue;
+                }
+            }
+            let mut edit = self.unpack(&bytes)?;
+            if owner == id {
+                let dest = survivor.ok_or("Missing archive destination")?;
+                let seq = edit["sequence"].as_u64().ok_or("Missing sequence")?;
+                edit["message"] = json!(dest);
+                tx.put(&pk, self.pack(&edit))?;
+                tx.put(key(&["pending-message", account, dest, &format!("{seq:016x}")]), &pk)?;
+            }
+            actions.push(edit["action"].take());
+        }
+        Ok(actions)
+    }
+
     pub fn ack(&self, account: &str, id: &str, k: &[u8], remote: &str) -> Result<()> {
+        self.ack_with(account, id, k, remote, || {})
+    }
+    fn ack_with(&self, account: &str, id: &str, k: &[u8], remote: &str, mut after_lookup: impl FnMut()) -> Result<()> {
         self.retrying(|| {
             let tx = self.tx();
             // COPYUID may point at an already synced All Mail row. Discover
             // both identities before locking Mail, then recheck the mapping.
             let rk = key(&["remote", account, remote]);
             let mapping = tx.get(&rk)?;
+            after_lookup();
             let other = mapping.as_deref().filter(|ptr| *ptr != id.as_bytes())
                 .map(std::str::from_utf8).transpose()?;
             let mk = Self::record_key(account, "Mail", id);
@@ -5639,37 +5718,59 @@ impl Store {
             let mut msg = self.unpack(&row.ok_or("Pending message disappeared")?)?;
             let old = val(&msg, "/remote");
             let dirty = key(&["dirty", account, id]);
-            if old != remote {
-                let archive_all = p["action"]["archiveAll"] == true;
-                if archive_all && tx.get_for_update(&rk, true)? != mapping {
+            let archive = p["action"]["type"] == "move" && p["action"]["archiveAll"] == true;
+            if archive && (remote.is_empty() || other.is_some()) {
+                let edits = self.archive_edits(&tx, account, id, k, other)?;
+                if tx.get_for_update(&rk, true)? != mapping {
                     return Err(Box::new(RemoteChanged));
                 }
-                tx.delete(key(&["remote", account, &old]))?;
-                let mut keep_source = true;
-                if let Some(other) = other.filter(|_| archive_all) {
+                tx.get_for_update(key(&["remote", account, &old]), true)?;
+                let mut ctx = WriteBatchCtx::default();
+                self.erase_mail(&tx, account, id, &msg, &mut ctx)?;
+                if let Some(dest) = other {
                     let existing = self.unpack(&copy.ok_or("Missing All Mail copy")?)?;
                     if existing["remote"] != remote {
                         return Err("Ambiguous All Mail identity".into());
                     }
-                    // Mail locks stabilize the queue counts. Preserve the synced
-                    // copy unless later edits must follow the source to its new UID.
-                    let mut ctx = WriteBatchCtx::default();
-                    if tx.get(&dirty)?.as_deref() == Some(1_u64.to_be_bytes().as_slice()) {
-                        self.erase_mail(&tx, account, id, &msg, &mut ctx)?;
-                        keep_source = false;
-                    } else {
-                        if tx.get(key(&["dirty", account, other]))?.is_some() {
-                            return Err("Both copies have pending changes".into());
+                    let mut merged = existing.clone();
+                    for field in ["isRead", "flagged"] {
+                        if let Some(value) = msg.get(field) {
+                            merged[field] = value.clone();
                         }
-                        self.erase_mail(&tx, account, other, &existing, &mut ctx)?;
                     }
-                    self.flush_batch_ctx(&tx, &mut ctx)?;
+                    let mut categories = crate::categories::names_of(&existing);
+                    for name in crate::categories::names_of(&msg) {
+                        if !categories.iter().any(|c| crate::categories::same_name(c, &name)) {
+                            categories.push(name);
+                        }
+                    }
+                    merged["categories"] = json!(categories);
+                    // Reapply optimistic changes without enqueueing them twice.
+                    for action in &edits {
+                        if !action["job"].is_string() && !merged["pendingPurge"].is_string() {
+                            self.apply_with(&tx, account, dest, &mut merged, action, &mut ctx)?;
+                        }
+                    }
+                    ctx.queued.clear();
+                    if merged != existing {
+                        self.write_mail_with(&tx, account, dest, Some(&existing), &merged, &mut ctx)?;
+                    }
                 }
-                if keep_source {
-                    tx.put(&rk, id.as_bytes())?;
-                    msg["remote"] = json!(remote);
-                    tx.put(mk, self.pack(&msg))?;
+                self.flush_batch_ctx(&tx, &mut ctx)?;
+                tx.delete(dirty)?;
+                if let Some(dest) = other.filter(|_| !edits.is_empty()) {
+                    tx.put(key(&["dirty", account, dest]), (edits.len() as u64).to_be_bytes())?;
                 }
+                return self.commit(tx);
+            }
+            if old != remote {
+                if archive && tx.get_for_update(&rk, true)? != mapping {
+                    return Err(Box::new(RemoteChanged));
+                }
+                tx.delete(key(&["remote", account, &old]))?;
+                tx.put(&rk, id.as_bytes())?;
+                msg["remote"] = json!(remote);
+                tx.put(mk, self.pack(&msg))?;
             }
             let bytes = tx
                 .get_for_update(&dirty, true)?
@@ -6067,6 +6168,39 @@ mod conversation_write_tests {
         json!({"folder":"Inbox","subject":"Trip","isRead":false,"categories":[],"from":{"emailAddress":{"address":"a@x.test"}},
             "body":{"content":"Hi"},"receivedDateTime":format!("2026-12-10T{hour:02}:00:00Z"),
             "internetMessageId":own,"inReplyTo":parent,"references":parent})
+    }
+
+    #[test]
+    fn imap_archive_retries_when_sync_installs_mapping_between_lookup_and_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut m = mail("<trip@x>", "", 10);
+        store.save_config("a", &json!({"provider":"imap"})).unwrap();
+        let local = "local".repeat(7);
+        assert!(crate::provider::mime::category_flag_checked(&local).is_none());
+        m["categories"] = json!([local]);
+        store.merge_remote("a", "in", &m, &[]).unwrap();
+        let id = store.remote_id("a", "in").unwrap().unwrap();
+        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        let receipt = store.pending("a").unwrap()[0].0.clone();
+        let mut attempts = 0;
+        store.ack_with("a", &id, &receipt, "all", || {
+            attempts += 1;
+            if attempts == 1 {
+                m["folder"] = json!("All");
+                m["categories"] = json!(["Blue"]);
+                store.merge_remote("a", "all", &m, &[]).unwrap();
+            }
+        }).unwrap();
+        assert_eq!(attempts, 2);
+        let survivor = store.remote_id("a", "all").unwrap().unwrap();
+        assert_ne!(survivor, id);
+        assert!(store.record_if_present("a", "Mail", &id).unwrap().is_none());
+        assert!(store.pending("a").unwrap().is_empty());
+        assert!(store.db.get(key(&["dirty", "a", &id])).unwrap().is_none());
+        assert!(store.db.get(key(&["dirty", "a", &survivor])).unwrap().is_none());
+        store.merge_remote("a", "all", &m, &[]).unwrap();
+        assert_eq!(store.record("a", "Mail", &survivor).unwrap()["categories"], json!(["Blue", local]));
     }
 
     #[test]

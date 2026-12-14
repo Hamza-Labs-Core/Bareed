@@ -668,7 +668,8 @@ fn drain_tracking(
             }
             let t = transport.as_mut().unwrap();
             let m = s.record(account, "Mail", &id)?;
-            if job["action"]["source"].is_string() {
+            let archive = provider == "imap" && action_type == "move" && job["action"]["archiveAll"] == true;
+            if archive || job["action"]["source"].is_string() {
                 job["action"]["messageId"] = m["internetMessageId"].clone();
             }
             t.write(&json!({"remote":m["remote"],"action":job["action"],"message":m}))?;
@@ -677,7 +678,10 @@ fn drain_tracking(
                 s.set_cursor(account, folder, &ack["value"])?;
                 ack = t.read()?;
             }
-            if ack["gone"] == true {
+            if archive && ack["gone"] == true {
+                s.ack(account, &id, key, "")?;
+                break; // The retired source's other queued actions are gone too.
+            } else if ack["gone"] == true {
                 s.source_gone(account, &id, key, &ack)?;
                 failed.insert(id);
             } else if let Some(error) = ack["error"].as_str() {
@@ -691,6 +695,11 @@ fn drain_tracking(
                 first_error.get_or_insert_with(|| error.to_owned());
             } else {
                 s.ack(account, &id, key, &required(&ack, "/remote")?)?;
+                if archive {
+                    // The remaining prefetched actions may now belong to the
+                    // previously synced All Mail copy. Resume after this key.
+                    break;
+                }
             }
         }
     }
@@ -1625,6 +1634,40 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
     }
     Ok(json!({"message":note}))
 }
+/// Labels and virtual folders are views of a Gmail message. Resolve each
+/// picked message independently and queue only its Inbox UID for MOVE.
+fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
+    let config = s.config(account)?;
+    if config["provider"] != "imap" {
+        return Err("This mailbox does not use IMAP.".into());
+    }
+    let inbox = crate::timed::folder(&config, "role", "inbox").ok_or("No Inbox for this account.")?;
+    let all = crate::timed::folder(&config, "role", "all").ok_or("No All Mail folder for this account.")?;
+    let action = json!({"type":"move","value":all,"archiveAll":true,"inbox":inbox});
+    let mut t = Transport::open(s, &config, json!({"op":"queue"}))?;
+    checked(t.read()?)?;
+    let mut covered = 0;
+    for id in req["messages"].as_array().ok_or("Select a message first.")? {
+        let Some(msg) = s.record_if_present(account, "Mail", id.as_str().ok_or("Invalid selection")?)? else { continue };
+        if msg["folder"] == all || msg["pendingPurge"].is_string() {
+            continue;
+        }
+        t.write(&json!({"remote":msg["remote"],"action":{"type":"find inbox","messageId":msg["internetMessageId"]}}))?;
+        let found = checked(t.read()?)?;
+        if let Some(remote) = found["remote"].as_str() {
+            if s.archive_inbox_copy(account, remote, &msg, &action)? {
+                covered += 1;
+            }
+        }
+    }
+    t.write(&Value::Null)?;
+    checked(t.read()?)?;
+    if covered == 0 {
+        return Ok(json!({"messages":0,"note":"Not in the Inbox."}));
+    }
+    Ok(json!({"messages":covered}))
+}
+
 pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     let op = val(&req, "/op");
     if matches!(op.as_str(), "theme" | "account" | "autoconfig") || account == crate::calendar::LOCAL {
@@ -1665,6 +1708,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
     let id = val(&req, "/id");
     let kind = val(&req, "/kind");
     match op.as_str() {
+        "archive-inbox" => return archive_inbox(s, account, &req),
         "folder-layout" => return s.edit_layout(account, b),
         "folder-check" | "folder-mark-read" => {
             let sample = s.config(account)?["provider"] == "sample";

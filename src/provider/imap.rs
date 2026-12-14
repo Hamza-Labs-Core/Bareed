@@ -283,6 +283,7 @@ pub struct Response {
 }
 #[derive(Default, Debug)]
 pub struct Fetched {
+    gmail_id: Option<u64>,
     /// None when the response carried no FLAGS item at all, which is not
     /// the same answer as an explicit empty "FLAGS ()".
     pub flags: Option<Vec<String>>,
@@ -577,6 +578,7 @@ impl Imap {
                 let [key, value] = pair else { continue };
                 match key.text().to_ascii_uppercase().as_str() {
                     "UID" => uid = value.number(),
+                    "X-GM-MSGID" => f.gmail_id = value.number(),
                     "FLAGS" => {
                         if let Item::List(l) = value {
                             f.flags = Some(l.iter().map(Item::text).collect());
@@ -593,6 +595,7 @@ impl Imap {
             }
             if let Some(uid) = uid {
                 let entry: &mut Fetched = out.entry(uid as u32).or_default();
+                entry.gmail_id = f.gmail_id.or(entry.gmail_id);
                 if f.flags.is_some() {
                     entry.flags = f.flags;
                 }
@@ -955,6 +958,26 @@ fn locate(config: &Value, c: &mut Imap, action: &Value) -> Result<Value> {
     }
     Ok(json!({"gone":true}))
 }
+/// Never choose between multiple copies of the same Message-ID.
+fn find_copy(c: &mut Imap, target: &str, gmail_id: Option<u64>, action: &Value) -> Result<Value> {
+    let meta = c.select(target, true)?;
+    let ids = if let Some(id) = gmail_id {
+        c.search(&[Arg::Raw(&format!("UID SEARCH X-GM-MSGID {id}"))])?
+    } else if let Some(mid) = action["messageId"].as_str().filter(|s| !s.is_empty()) {
+        c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(mid.as_bytes())])?
+    } else {
+        return Ok(json!({"gone":true}));
+    };
+    let [uid] = ids.as_slice() else { return Ok(json!({"gone":true})) };
+    Ok(json!({"remote":remote_key(target, meta.validity, (*uid).into())}))
+}
+
+/// MOVE already succeeded (or the source vanished before a replay).
+/// Even a failed lookup must never retry MOVE against a dead UID.
+fn archived(c: &mut Imap, target: &str, gmail_id: Option<u64>, action: &Value) -> Value {
+    find_copy(c, target, gmail_id, action).unwrap_or_else(|_| json!({"gone":true}))
+}
+
 /// Replays one queued local change on the server; returns the message's
 /// remote key afterwards (a move gives it a new one).
 pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emit: impl FnMut(&Value) -> Result<()>) -> Result<Value> {
@@ -966,6 +989,15 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     );
     let kind = val(action, "/type");
     let value = val(action, "/value");
+    if kind == "find inbox" && config["provider"] == "imap" {
+        let inbox = crate::timed::folder(config, "role", "inbox").ok_or("No Inbox for this account.")?;
+        let gmail_id = if c.has("X-GM-EXT-1") && c.select(&folder, true)?.validity == validity {
+            c.fetch(&[uid], "(UID X-GM-MSGID)")?.get(&uid).and_then(|f| f.gmail_id)
+        } else {
+            None
+        };
+        return find_copy(c, &inbox, gmail_id, action);
+    }
     if kind == "classify" {
         return Ok(json!({"remote":remote}));
     }
@@ -975,6 +1007,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         return Ok(json!({"remote":remote}));
     }
     let timed = action["source"].is_string();
+    let archive = kind == "move" && config["provider"] == "imap" && action["archiveAll"] == true;
     if timed && action["source"] != folder {
         return locate(config, c, action);
     }
@@ -1000,9 +1033,13 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     let fetched = if meta.validity != validity {
         BTreeMap::new()
     } else {
-        c.fetch(&[uid], "(UID FLAGS)")?
+        let items = if archive && c.has("X-GM-EXT-1") { "(UID FLAGS X-GM-MSGID)" } else { "(UID FLAGS)" };
+        c.fetch(&[uid], items)?
     };
     let Some(current) = fetched.get(&uid) else {
+        if archive {
+            return Ok(archived(c, &value, None, action));
+        }
         if timed {
             return locate(config, c, action);
         }
@@ -1017,6 +1054,9 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
             return Err("This server lacks MOVE or UIDPLUS. Move the message in webmail.".into());
         }
         let Some((v, new)) = c.move_to(uid, &value)? else {
+            if archive {
+                return Ok(archived(c, &value, current.gmail_id, action));
+            }
             return Err("Move was submitted without a destination UID. Check the destination folder.".into());
         };
         return Ok(json!({"remote":remote_key(&value, v, new)}));
