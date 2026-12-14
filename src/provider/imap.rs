@@ -455,7 +455,7 @@ impl Imap {
         let stream = match security {
             "TLS" => net::Stream::tls(tcp, host, tls.clone())?,
             "STARTTLS" => net::Stream::Plain(tcp),
-            _ => return Err("Choose TLS or STARTTLS for the incoming server.".into()),
+            _ => return Err(crate::i18n::tr("Choose TLS or STARTTLS for the incoming server.").into()),
         };
         let mut imap = Self {
             conn: BufReader::new(stream),
@@ -465,13 +465,13 @@ impl Imap {
         };
         let greeting = imap.read_line()?;
         if !(greeting.starts_with(b"* OK") || greeting.starts_with(b"* PREAUTH")) {
-            return Err("The incoming mail server refused the connection.".into());
+            return Err(crate::i18n::tr("The incoming mail server refused the connection.").into());
         }
         if security == "STARTTLS" {
             imap.command(&[Arg::Raw("STARTTLS")])?;
             let Imap { conn, tag, .. } = imap;
             if !conn.buffer().is_empty() {
-                return Err("The incoming mail server sent data before encryption started.".into());
+                return Err(crate::i18n::tr("The incoming mail server sent data before encryption started.").into());
             }
             let tcp = conn.into_inner().into_plain()?;
             imap = Self {
@@ -486,7 +486,7 @@ impl Imap {
     }
     pub fn login(&mut self, user: &str, password: &str) -> Result<()> {
         if !self.conn.get_ref().is_tls() {
-            return Err("Refusing to send a password without encryption.".into());
+            return Err(crate::i18n::tr("Refusing to send a password without encryption.").into());
         }
         self.command(&[
             Arg::Raw("LOGIN"),

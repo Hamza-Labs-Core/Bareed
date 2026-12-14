@@ -399,8 +399,12 @@ fn strip_cfg_test_items(src: &str) -> String {
             i = next;
             continue;
         }
-        if bytes[i..].starts_with(b"#[cfg(test)]") {
-            i += "#[cfg(test)]".len();
+        if bytes[i..].starts_with(b"#[cfg(test)]") || bytes[i..].starts_with(b"#[test]") {
+            i += if bytes[i..].starts_with(b"#[cfg(test)]") {
+                "#[cfg(test)]".len()
+            } else {
+                "#[test]".len()
+            };
             let mut paren = 0usize;
             let mut bracket = 0usize;
             let mut brace = 0usize;
@@ -726,14 +730,28 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         }
     }
     // 1b-ter. Guard user-visible Err("..."), ok_or("..."), set_status("..."), and format!
-    // status/error literals across workspace.rs, jobs.rs, and main.rs.
+    // error/notice/status literals across UI and core app modules, plus a repo-wide scan
+    // of `src/` for `is_empty() { "..." }` UI fallbacks and user-facing `format!` notices.
     let cli_startup_allowlist = [
         "\"Missing profile directory\"",
         "\"Missing Windows profile\"",
         "\"Missing language code after --lang\"",
         "\"Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]\".into()",
     ];
-    for rel in ["src/workspace.rs", "src/jobs.rs", "src/main.rs"] {
+    let internal_err_allowlist = [
+        "\"Expected an absolute file path.\".into()",
+    ];
+    for rel in [
+        "src/workspace.rs",
+        "src/jobs.rs",
+        "src/main.rs",
+        "src/timed.rs",
+        "src/autoreply.rs",
+        "src/update.rs",
+        "src/categories.rs",
+        "src/attachments.rs",
+        "src/pictures.rs",
+    ] {
         let src = strip_cfg_test_items(&std::fs::read_to_string(root.join(rel)).unwrap());
         for pat in ["Err(", "ok_or(", "set_status("] {
             let mut pos = 0usize;
@@ -754,6 +772,9 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
                 if rel == "src/main.rs" && cli_startup_allowlist.contains(&arg.as_str()) {
                     continue;
                 }
+                if rel == "src/attachments.rs" && internal_err_allowlist.contains(&arg.as_str()) {
+                    continue;
+                }
                 assert!(
                     !arg.starts_with('"') && !arg.starts_with("format!("),
                     "{rel}: {pat}...) must route user-facing text through i18n::tr*: {arg:?}"
@@ -761,8 +782,49 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
             }
         }
     }
+    // 1b-quater. Repo-wide scan across all of `src/` for untranslated `is_empty() { "..." }`
+    // UI fallbacks (such as "(No title)") and user-facing `format!` notices/errors.
+    for file in &rs_files {
+        let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name == "i18n_tests.rs" || name == "tests.rs" || name == "search_tests.rs" || name == "fixtures.rs" {
+            continue;
+        }
+        let rel = file.strip_prefix(root).unwrap_or(file).display().to_string();
+        let src = strip_cfg_test_items(&std::fs::read_to_string(file).unwrap());
+        for pat in [
+            "notices.push(format!(",
+            "skipped.push(format!(",
+            "first_error.get_or_insert_with(|| format!(",
+            "first_error.get_or_insert_with(|| \"",
+        ] {
+            assert!(
+                !src.contains(pat),
+                "{rel}: user-visible message `{pat}...` must route through i18n::tr*"
+            );
+        }
+        let mut pos = 0usize;
+        while let Some(rel_pos) = src[pos..].find("is_empty()") {
+            let after_empty = skip_ws(&src, pos + rel_pos + "is_empty()".len());
+            pos = after_empty;
+            if src.as_bytes().get(after_empty) == Some(&b'{') {
+                let inside = skip_ws(&src, after_empty + 1);
+                if let Some((lit, _)) = parse_code_string(&src, inside) {
+                    let looks_like_ui_fallback = !lit.starts_with('<')
+                        && (lit.starts_with('(')
+                            || (lit.contains(' ')
+                                && lit != "Junk Email"
+                                && lit != "Signature could not be verified"));
+                    assert!(
+                        !looks_like_ui_fallback,
+                        "{rel}: `is_empty() {{ {lit:?} }}` fallback must route through i18n::tr"
+                    );
+                }
+            }
+        }
+    }
 
-    // 1c. Verify every Outlook category preset, built-in folder, and search choice translates.
+    // 1c. Verify every Outlook category preset, built-in folder (by role or reserved id),
+    // roleless custom folder preservation, and search choice translates.
     {
         let _guard = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
         for preset in categories::PRESETS {
@@ -773,9 +835,31 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
                 preset.label
             );
         }
-        for folder in ["Inbox", "Starred", "Sent", "Drafts", "Archive", "Trash", "Junk Email", "Snoozed"] {
-            let ar = i18n::format_folder_name(folder, "");
-            assert_ne!(ar, folder, "folder {folder:?} missing Arabic translation");
+        for (id, name, role) in [
+            ("INBOX", "Inbox", "inbox"),
+            ("@star", "Starred", "starred"),
+            ("sent-1", "Sent Items", "sent"),
+            ("@draft", "Drafts", "draft"),
+            ("srv-drafts", "Server drafts", "drafts"),
+            ("@scheduled", "Scheduled", "draft"),
+            ("@snoozed", "Snoozed", ""),
+            ("arch-1", "Archive", "archive"),
+            ("trash-1", "Deleted Items", "trash"),
+            ("junk-1", "Junk Email", "junk"),
+        ] {
+            let ar = i18n::format_folder_name(id, name, role);
+            assert_ne!(
+                ar, name,
+                "system folder ({id:?}, {name:?}, {role:?}) missing Arabic translation"
+            );
+        }
+        // Roleless custom user folders named like system folders MUST stay verbatim.
+        for custom in ["Archive", "Sent", "Scheduled", "Inbox", "Snoozed", "Trash", "Drafts"] {
+            assert_eq!(
+                i18n::format_folder_name("custom-folder-id", custom, ""),
+                custom,
+                "roleless user folder {custom:?} must never be translated"
+            );
         }
         for choice in [
             "This folder",
@@ -2779,6 +2863,238 @@ fn v0623_uses_layout_interim_bidi_stripping_and_retranslate_clear_structured_tex
             ui.get_body_blocks().row_data(0).unwrap().cells.row_data(0).unwrap().rtl,
             "neutral interim block re-rendered after Arabic switch must adopt rtl=true"
         );
+    }
+}
+
+#[test]
+fn review_round_c30c45a2_fixes_sync_busy_all_day_bidi_dir_auto_retranslate_toolbar_and_wording() {
+    use crate::{attachments, calendar, jobs, print, reader};
+    use chrono::NaiveDate;
+    use slint::Model;
+    i_slint_backend_testing::init_no_event_loop();
+
+    // 1. Typed SyncBusy error works in Arabic without English substring matching.
+    {
+        let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store::Store::open(tmp.path()).unwrap();
+        let _first = jobs::AccountSync::claim(&s, "acct-1").unwrap();
+        let err = jobs::AccountSync::claim(&s, "acct-1").err().expect("second sync claim must fail");
+        assert!(
+            err.downcast_ref::<jobs::SyncBusy>().is_some(),
+            "second sync claim must return typed SyncBusy"
+        );
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("already has a sync in progress"),
+            "Arabic SyncBusy display must be translated, got {msg:?}"
+        );
+    }
+
+    // 2, 5, 7. All-day events, calendar bidi stripping, and untitled events in Arabic.
+    {
+        let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+        let all_day_raw = json!({
+            "id": "ev-allday",
+            "subject": "Holiday \u{202E}gpj.exe",
+            "location": {"displayName": "Hall \u{202E}A"},
+            "start": {"dateTime": "2026-12-15T00:00:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-12-16T00:00:00", "timeZone": "UTC"},
+            "calendarId": "c1"
+        });
+        let untitled_raw = json!({
+            "id": "ev-untitled",
+            "subject": "",
+            "start": {"dateTime": "2026-12-15T00:00:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-12-16T00:00:00", "timeZone": "UTC"},
+            "calendarId": "c1"
+        });
+        let ev = calendar::event_in(&chrono::Utc, all_day_raw.clone()).unwrap();
+        assert!(calendar::is_all_day(&ev), "all-day helper must detect midnight-to-midnight event in Arabic");
+        assert!(!ev.subject.contains('\u{202E}'), "Event.subject must strip RLO");
+        assert!(!ev.location.contains('\u{202E}'), "Event.location must strip RLO");
+        assert!(ev.raw["subject"].as_str().unwrap().contains('\u{202E}'), "raw storage must stay untouched");
+
+        let month = calendar::month_in(
+            &chrono::Utc,
+            NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            "",
+            [Ok(all_day_raw.clone()), Ok(untitled_raw)].into_iter(),
+        )
+        .unwrap();
+        let (bars, _) = calendar::layout(&month);
+        let hol = bars.iter().find(|b| b.id == "ev-allday").unwrap();
+        assert!(
+            !hol.text.starts_with("00:00"),
+            "all-day month bar in Arabic must not gain a 00:00 prefix: {:?}",
+            hol.text
+        );
+        assert!(!hol.text.contains('\u{202E}'));
+        let unt = bars.iter().find(|b| b.id == "ev-untitled").unwrap();
+        assert_eq!(unt.text, i18n::tr("(No title)"));
+
+        // Edit flow on an all-day event in Arabic must keep All day = "Yes" and inclusive end date.
+        let tmp = tempfile::tempdir().unwrap();
+        let s = std::sync::Arc::new(store::Store::open(tmp.path()).unwrap());
+        let today = chrono::Local::now().date_naive();
+        let tomorrow = today + chrono::Duration::days(1);
+        let local_all_day = json!({
+            "id": "ev-local-allday",
+            "subject": "Day Off",
+            "start": {"dateTime": format!("{}T00:00:00", today.format("%Y-%m-%d")), "timeZone": ""},
+            "end": {"dateTime": format!("{}T00:00:00", tomorrow.format("%Y-%m-%d")), "timeZone": ""},
+            "isAllDay": true,
+            "calendarId": "local"
+        });
+        s.save_item(calendar::LOCAL, "calendar", local_all_day).unwrap();
+        let ui = crate::Desktop::new().unwrap();
+        let mut w = workspace::Workspace::new(reader::Reader::manual(), s.accounts().unwrap()).unwrap();
+        w.navigate("Calendar", &ui).unwrap();
+        let (list_token, q) = w.reader.take(reader::Lane::List).unwrap();
+        let data = reader::read(&s, q, list_token, &mut None, || false).unwrap();
+        reader::answer(&mut w, &ui, reader::Lane::List, list_token, Ok(data));
+        w.pick_event(0, &ui).unwrap();
+        w.command("Edit", &ui).unwrap();
+        let end_date_field = w.fields.iter().find(|f| f.label == i18n::tr("End date (YYYY-MM-DD)")).unwrap();
+        let all_day_field = w.fields.iter().find(|f| f.label == i18n::tr("All day")).unwrap();
+        assert_eq!(all_day_field.value, i18n::tr("Yes"), "Edit in Arabic must keep All day = Yes");
+        assert_eq!(
+            end_date_field.value,
+            today.format("%Y-%m-%d").to_string(),
+            "Edit in Arabic must keep inclusive end date"
+        );
+        w.close_form(&ui);
+    }
+
+    // 3. Attachment-name bidi gaps: ALM (U+061C) in safe_name, print.rs, and attachment_note.
+    {
+        let clean_disk = attachments::safe_name("report\u{061C}fdp.exe");
+        assert!(!clean_disk.contains('\u{061C}'), "safe_name must neutralize ALM U+061C: {clean_disk:?}");
+        let html = print::render_message(
+            &json!({
+                "subject": "Files",
+                "from": {"emailAddress": {"name": "A", "address": "a@example.test"}},
+                "attachments": [{"name": "invoice\u{202E}\u{061C}fdp.exe", "contentBytes": "AQID"}],
+                "body": {"content": "hello"}
+            }),
+            false,
+        );
+        assert!(!html.contains('\u{202E}') && !html.contains('\u{061C}'), "print HTML must strip bidi from attachment names");
+    }
+
+    // 7. Runtime strings translate in Arabic (timed, jobs download plural, store snoozed preview).
+    {
+        let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+        let err = crate::timed::future(&json!(0), chrono::Utc::now()).unwrap_err().to_string();
+        assert_ne!(err, "Choose a time in the future.");
+        assert_eq!(i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", 1), "تم تنزيل مرفق واحد.");
+        assert_eq!(i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", 2), "تم تنزيل مرفقَين.");
+        assert_eq!(i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", 5), "تم تنزيل 5 مرفقات.");
+        assert_ne!(i18n::tr("The incoming mail server refused the connection."), "The incoming mail server refused the connection.");
+        assert!(i18n::tr2("Wakes {} - {}", &"2026-12-15 08:00", &"hi").contains("يستيقظ"));
+    }
+
+    // 8 & 11. `dir="auto"` resolves from first strong char in both EN and AR,
+    // and pictures in English mail align left even in Arabic UI.
+    {
+        let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+        let en_auto = pictures::mail::layout(r#"<div dir="ltr"><p dir="auto">مرحبا بالعالم</p></div>"#).unwrap();
+        assert!(en_auto[0].is_rtl(), "dir=auto with Arabic text inside dir=ltr must resolve to RTL in EN UI");
+        let en_pic_ar = pictures::mail::layout(r#"<p>مرحبا</p><img src="https://example.test/a.png">"#).unwrap();
+        let img = en_pic_ar.iter().find(|b| !b.src_str().is_empty()).unwrap();
+        assert!(img.is_rtl(), "image following Arabic text in EN UI must inherit RTL");
+    }
+    {
+        let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+        let ar_auto = pictures::mail::layout(r#"<div dir="rtl"><p dir="auto">Hello world</p></div>"#).unwrap();
+        assert!(!ar_auto[0].is_rtl(), "dir=auto with Latin text inside dir=rtl must resolve to LTR in AR UI");
+        let ar_pic_en = pictures::mail::layout(r#"<p>Hello world</p><img src="https://example.test/a.png">"#).unwrap();
+        let img_after = ar_pic_en.iter().find(|b| !b.src_str().is_empty()).unwrap();
+        assert!(!img_after.is_rtl(), "image following English text in AR UI must align left (rtl=false)");
+        let ar_logo_en = pictures::mail::layout(r#"<img src="https://example.test/logo.png"><p>Hello world</p>"#).unwrap();
+        let img_before = ar_logo_en.iter().find(|b| !b.src_str().is_empty()).unwrap();
+        assert!(!img_before.is_rtl(), "header logo before English text in AR UI must align left (rtl=false)");
+    }
+
+    // 9. Toolbar must NOT disappear between list and detail deliveries during `retranslate`.
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = std::sync::Arc::new(store::Store::open(tmp.path()).unwrap());
+        s.save_config(
+            "a",
+            &json!({
+                "id": "a",
+                "email": "me@example.test",
+                "provider": "imap",
+                "folders": [{"id": "Inbox", "name": "Inbox", "role": "inbox"}]
+            }),
+        )
+        .unwrap();
+        s.ingest(
+            "a",
+            "m1",
+            json!({
+                "folder": "Inbox",
+                "subject": "No Flicker",
+                "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
+                "receivedDateTime": "2026-12-10T10:00:00Z",
+                "body": {"content": "Hello"},
+                "attachmentsSkipped": ["bad\u{202E}file skipped"]
+            }),
+            &[],
+        )
+        .unwrap();
+        let ui = crate::Desktop::new().unwrap();
+        let mut w = workspace::Workspace::new(reader::Reader::manual(), s.accounts().unwrap()).unwrap();
+        {
+            let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+            w.refresh(&ui).unwrap();
+            let (lg, lq) = w.reader.take(reader::Lane::List).unwrap();
+            let ld = reader::read(&s, lq, lg, &mut None, || false).unwrap();
+            reader::answer(&mut w, &ui, reader::Lane::List, lg, Ok(ld));
+            let (dg, dq) = w.reader.take(reader::Lane::Detail).unwrap();
+            let dd = reader::read(&s, dq, dg, &mut None, || false).unwrap();
+            reader::answer(&mut w, &ui, reader::Lane::Detail, dg, Ok(dd));
+            assert!(ui.get_tools().row_count() > 0, "toolbar must be populated when mail is open");
+            assert!(!ui.get_attachment_note().as_str().contains('\u{202E}'), "attachment_note must strip RLO");
+        }
+        {
+            let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+            w.retranslate(&ui).unwrap();
+            assert!(ui.get_tools().row_count() > 0, "retranslate must keep toolbar immediately");
+            // Deliver List ONLY — before Detail arrives!
+            let (lg, lq) = w.reader.take(reader::Lane::List).unwrap();
+            let ld = reader::read(&s, lq, lg, &mut None, || false).unwrap();
+            reader::answer(&mut w, &ui, reader::Lane::List, lg, Ok(ld));
+            assert!(
+                ui.get_tools().row_count() > 0,
+                "toolbar must NOT flicker away between list and detail deliveries during retranslate"
+            );
+            // Now deliver Detail and verify it re-renders cleanly.
+            let (dg, dq) = w.reader.take(reader::Lane::Detail).unwrap();
+            let dd = reader::read(&s, dq, dg, &mut None, || false).unwrap();
+            reader::answer(&mut w, &ui, reader::Lane::Detail, dg, Ok(dd));
+            assert!(ui.get_tools().row_count() > 0);
+        }
+    }
+
+    // 10. Wording checks: Focused -> المركَّز, action context Archive/Trash, dual افتحهما.
+    {
+        let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+        assert_eq!(i18n::tr("Focused"), "المركَّز");
+        assert_eq!(i18n::tr("Move to Focused"), "نقل إلى المركَّز");
+        assert_eq!(i18n::tr("Archive"), "الأرشيف");
+        assert_eq!(i18n::tr("Trash"), "العناصر المحذوفة");
+        assert!(i18n::tr_n(
+            "Sync complete. {} message couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them.",
+            "Sync complete. {} messages couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them.",
+            2
+        ).contains("افتحهما"));
+        assert!(i18n::tr_n(
+            "{} message couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them.",
+            "{} messages couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them.",
+            2
+        ).contains("افتحهما"));
     }
 }
 

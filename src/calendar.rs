@@ -382,8 +382,8 @@ fn event_in_viewer<V: ViewerTz>(tz: &V, v: Value) -> Option<Event> {
     };
     Some(Event {
         id: val(&v, "/id"),
-        subject: val(&v, "/subject"),
-        location: val(&v, "/location/displayName"),
+        subject: crate::bidi::strip_bidi_controls(&val(&v, "/subject")),
+        location: crate::bidi::strip_bidi_controls(&val(&v, "/location/displayName")),
         start,
         end,
         calendar: val(&v, "/calendarId"),
@@ -422,10 +422,7 @@ pub fn time_label(e: &Event, day: NaiveDate) -> String {
     let starts = e.start.date() == day;
     let ends = e.end.date() == day || (e.end.time() == NaiveTime::MIN && e.end.date() == day + Duration::days(1));
     match (starts, ends) {
-        _ if e.start.time() == NaiveTime::MIN
-            && e.end.time() == NaiveTime::MIN
-            && e.end > e.start =>
-        {
+        _ if is_all_day(e) => {
             crate::i18n::tr("All day").into()
         }
         (true, true) if e.end == e.start => e.start.format("%H:%M").to_string(),
@@ -517,8 +514,8 @@ pub fn layout(month: &Month) -> (Vec<Bar>, Vec<usize>) {
                 }
                 continue;
             }
-            let title = if e.subject.is_empty() { "(No title)" } else { &e.subject };
-            let timed = starts && e.start != e.end && time_label(e, e.start.date()) != "All day";
+            let title = if e.subject.is_empty() { crate::i18n::tr("(No title)") } else { &e.subject };
+            let timed = starts && e.start != e.end && !is_all_day(e);
             let text = if timed {
                 format!("{} {title}", e.start.format("%H:%M"))
             } else if !starts {
@@ -1607,7 +1604,7 @@ pub fn time_grid_layout(days: &[Day]) -> TimeGridLayout {
             used.resize_with(lane + 1, || vec![false; n_cols]);
         }
         used[lane][col..col + span].iter_mut().for_each(|u| *u = true);
-        let title = if e.subject.is_empty() { "(No title)" } else { &e.subject };
+        let title = if e.subject.is_empty() { crate::i18n::tr("(No title)") } else { &e.subject };
         let text = if !starts { format!("… {title}") } else { title.to_string() };
         all_day.push(AllDayBar {
             id: e.id.clone(),

@@ -112,11 +112,19 @@ msgstr "المؤجلة"
 msgid "Archive"
 msgstr "الأرشيف"
 
+msgctxt "action"
+msgid "Archive"
+msgstr "أرشفة"
+
 msgid "Junk Email"
 msgstr "البريد العشوائي"
 
 msgid "Trash"
 msgstr "العناصر المحذوفة"
+
+msgctxt "action"
+msgid "Trash"
+msgstr "حذف"
 
 msgid "Switch to {}"
 msgstr "التبديل إلى {}"
@@ -145,7 +153,7 @@ msgid "Show search filters"
 msgstr "إظهار عوامل تصفية البحث"
 
 msgid "Focused"
-msgstr "مركز"
+msgstr "المركَّز"
 
 msgid "Other"
 msgstr "أخرى"
@@ -154,13 +162,13 @@ msgid "All mail"
 msgstr "كل البريد"
 
 msgid "Focused Inbox is on. Turn off to show all mail together"
-msgstr "علبة الوارد المركزة قيد التشغيل. أوقفها لعرض كل البريد معاً"
+msgstr "علبة الوارد المركَّزة قيد التشغيل. أوقفها لعرض كل البريد معاً"
 
 msgid "Focused Inbox is off. Turn on Focused and Other tabs"
-msgstr "علبة الوارد المركزة متوقفة. شغّلها لإظهار علامتي تبويب مركز وأخرى"
+msgstr "علبة الوارد المركَّزة متوقفة. شغّلها لإظهار علامتي تبويب المركَّز وأخرى"
 
 msgid "Focused, {} unread"
-msgstr "مركز، {} غير مقروءة"
+msgstr "المركَّز، {} غير مقروءة"
 
 msgid "Other, {} unread"
 msgstr "أخرى، {} غير مقروءة"
@@ -392,13 +400,13 @@ msgid "Move to Other"
 msgstr "نقل إلى أخرى"
 
 msgid "Move to Focused"
-msgstr "نقل إلى مركز"
+msgstr "نقل إلى المركَّز"
 
 msgid "Always move to Other"
 msgstr "النقل دائماً إلى أخرى"
 
 msgid "Always move to Focused"
-msgstr "النقل دائماً إلى مركز"
+msgstr "النقل دائماً إلى المركَّز"
 
 msgid "Sign in with Google"
 msgstr "تسجيل الدخول عبر Google"
@@ -1945,7 +1953,7 @@ msgid "Sync complete. {} message couldn't be found on the server for certain; it
 msgid_plural "Sync complete. {} messages couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them."
 msgstr[0] "اكتملت المزامنة."
 msgstr[1] "اكتملت المزامنة. تعذّر التحقق من وجود رسالة واحدة على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
-msgstr[2] "اكتملت المزامنة. تعذّر التحقق من وجود رسالتين على الخادم؛ وتنتظر تغييراتهما. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
+msgstr[2] "اكتملت المزامنة. تعذّر التحقق من وجود رسالتين على الخادم؛ وتنتظر تغييراتهما. افتحهما ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
 msgstr[3] "اكتملت المزامنة. تعذّر التحقق من وجود {} رسائل على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
 msgstr[4] "اكتملت المزامنة. تعذّر التحقق من وجود {} رسالة على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
 msgstr[5] "اكتملت المزامنة. تعذّر التحقق من وجود {} رسالة على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
@@ -1957,7 +1965,7 @@ msgid "{} message couldn't be found on the server for certain; its changes wait.
 msgid_plural "{} messages couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them."
 msgstr[0] "لا توجد رسائل منتظرة."
 msgstr[1] "تعذّر التحقق من وجود رسالة واحدة على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
-msgstr[2] "تعذّر التحقق من وجود رسالتين على الخادم؛ وتنتظر تغييراتهما. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
+msgstr[2] "تعذّر التحقق من وجود رسالتين على الخادم؛ وتنتظر تغييراتهما. افتحهما ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
 msgstr[3] "تعذّر التحقق من وجود {} رسائل على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
 msgstr[4] "تعذّر التحقق من وجود {} رسالة على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
 msgstr[5] "تعذّر التحقق من وجود {} رسالة على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
@@ -2384,3 +2392,248 @@ msgstr "انتظر حتى يكتمل تحميل القائمة."
 
 msgid "Wait for the item to finish loading."
 msgstr "انتظر حتى يكتمل تحميل العنصر."
+
+# --- Runtime errors, notices, attachments, scheduled delivery & provider messages ---
+
+msgid "Incomplete batch response from provider."
+msgstr "استجابة دُفعة غير مكتملة من مزوّد الخدمة."
+
+msgid "The server refused a change: {}."
+msgstr "رفض الخادم إجراء تغيير: {}."
+
+msgid "The server refused to move a message to {}: {}."
+msgstr "رفض الخادم نقل رسالة إلى {}: {}."
+
+msgid "Incomplete folder reply"
+msgstr "استجابة مجلد غير مكتملة"
+
+msgid "A message change is waiting for another copy to finish syncing."
+msgstr "ينتظر تغيير الرسالة اكتمال مزامنة نسخة أخرى."
+
+msgid "Attachments are already on this computer."
+msgstr "المرفقات موجودة بالفعل على هذا الكمبيوتر."
+
+msgid "Downloaded {} attachment."
+msgid_plural "Downloaded {} attachments."
+msgstr[0] "لم تُنزَّل أي مرفقات."
+msgstr[1] "تم تنزيل مرفق واحد."
+msgstr[2] "تم تنزيل مرفقَين."
+msgstr[3] "تم تنزيل {} مرفقات."
+msgstr[4] "تم تنزيل {} مرفقًا."
+msgstr[5] "تم تنزيل {} مرفق."
+
+msgid "Wait for this mailbox to finish syncing, then try again."
+msgstr "انتظر حتى تنتهي مزامنة صندوق البريد هذا، ثم حاول مرة أخرى."
+
+msgid "Mailbox removed. Revoke Bareed’s session in Proton account settings."
+msgstr "تمت إزالة صندوق البريد. ألغِ جلسة بريد من إعدادات حساب Proton."
+
+msgid "Wakes {} - {}"
+msgstr "يستيقظ {} - {}"
+
+msgid "Choose TLS or STARTTLS for the incoming server."
+msgstr "اختر TLS أو STARTTLS لخادم البريد الوارد."
+
+msgid "The incoming mail server refused the connection."
+msgstr "رفض خادم البريد الوارد الاتصال."
+
+msgid "The incoming mail server sent data before encryption started."
+msgstr "أرسل خادم البريد الوارد بيانات قبل بدء التشفير."
+
+msgid "Refusing to send a password without encryption."
+msgstr "رُفض إرسال كلمة المرور دون تشفير."
+
+msgid "{} is an attached Outlook item. Open it in Outlook on the web."
+msgstr "{} هو عنصر Outlook مرفق. افتحه في Outlook على الويب."
+
+msgid "{} is a link to a file in the cloud, not a copy."
+msgstr "{} هو رابط لملف في السحابة وليس نسخة منه."
+
+msgid "{} is a kind of attachment Bareed can't download."
+msgstr "{} هو نوع مرفق لا يمكن لبريد تنزيله."
+
+msgid "{} didn't come with its size, so Bareed didn't download it."
+msgstr "لم يصل {} مع حجمه، لذلك لم ينزّله بريد."
+
+msgid "{} ({}) is larger than the {} Bareed downloads."
+msgstr "حجم {} ({}) أكبر من الحد المسموح به للتنزيل في بريد وهو {}."
+
+msgid "{} ({}) would take this message past the {} Bareed downloads per message."
+msgstr "سيجعل {} ({}) هذه الرسالة تتجاوز الحد المسموح به للتنزيل لكل رسالة في بريد وهو {}."
+
+msgid "{} would take this message past the {} Bareed downloads per message."
+msgstr "سيجعل {} هذه الرسالة تتجاوز الحد المسموح به للتنزيل لكل رسالة في بريد وهو {}."
+
+msgid "{} is larger than Microsoft said, so Bareed didn't keep it."
+msgstr "حجم {} أكبر مما ذكرت Microsoft، لذلك لم يحتفظ به بريد."
+
+msgid "Microsoft didn't return the contents of {}. Try again."
+msgstr "لم تُرجع Microsoft محتويات {}. حاول مرة أخرى."
+
+msgid "{} is larger than the {} Bareed downloads."
+msgstr "حجم {} أكبر من الحد المسموح به للتنزيل في بريد وهو {}."
+
+msgid "Choose a time in the future."
+msgstr "اختر وقتًا في المستقبل."
+
+msgid "Enter a local date and time as YYYY-MM-DD HH:MM."
+msgstr "أدخل تاريخًا ووقتًا محليين بصيغة YYYY-MM-DD HH:MM."
+
+msgid "Date out of range"
+msgstr "التاريخ خارج النطاق المسموح به"
+
+msgid "Could not wake message. {}"
+msgstr "تعذّر إيقاظ الرسالة. {}"
+
+msgid "Could not process scheduled delivery. {}"
+msgstr "تعذّرت معالجة الإرسال المجدول. {}"
+
+msgid "Could not sync pending changes. {}"
+msgstr "تعذّرت مزامنة التغييرات المعلّقة. {}"
+
+msgid "Scheduled delivery rejected. Check Drafts. {}"
+msgstr "رُفض الإرسال المجدول. راجع المسودات. {}"
+
+msgid "Scheduled delivery delayed. Bareed will retry. {}"
+msgstr "تأخّر الإرسال المجدول. سيعيد بريد المحاولة. {}"
+
+msgid "Scheduled message may have been sent. Check Drafts and Sent. {}"
+msgstr "ربما أُرسلت الرسالة المجدولة. راجع المسودات والبريد المرسل. {}"
+
+msgid "Sent overdue message scheduled for {} when Bareed resumed."
+msgstr "أُرسلت الرسالة المتأخرة المجدولة في {} عند استئناف بريد."
+
+msgid "Scheduled message submitted."
+msgstr "تم إرسال الرسالة المجدولة."
+
+msgid "Microsoft returned an automatic replies status Bareed doesn't know ({})."
+msgstr "أرجعت Microsoft حالة ردود تلقائية لا يعرفها بريد ({})."
+
+msgid "Choose whether automatic replies are on."
+msgstr "اختر ما إذا كانت الردود التلقائية قيد التشغيل."
+
+msgid "Choose who outside your organization gets replies."
+msgstr "اختر من يتلقى الردود خارج مؤسستك."
+
+msgid "Enter when automatic replies start and end."
+msgstr "أدخل وقت بدء وانتهاء الردود التلقائية."
+
+msgid "Enter when automatic replies start and end, with a time zone."
+msgstr "أدخل وقت بدء وانتهاء الردود التلقائية مع المنطقة الزمنية."
+
+msgid "Enter times as YYYY-MM-DD HH:MM, for example 2026-12-24 09:00 (got \"{}\")."
+msgstr "أدخل الأوقات بصيغة YYYY-MM-DD HH:MM، مثل 2026-12-24 09:00 (تم استلام \"{}\")."
+
+msgid "Malformed release signature"
+msgstr "توقيع الإصدار غير صالح"
+
+msgid "Release signature rejected"
+msgstr "تم رفض توقيع الإصدار"
+
+msgid "Invalid release version"
+msgstr "رقم الإصدار غير صالح"
+
+msgid "No build for this platform"
+msgstr "لا يتوفر إصدار لهذه المنصة"
+
+msgid "Invalid installer size"
+msgstr "حجم المثبّت غير صالح"
+
+msgid "Release information too large"
+msgstr "معلومات الإصدار كبيرة جدًا"
+
+msgid "Installer verification failed"
+msgstr "فشل التحقق من المثبّت"
+
+msgid "Release withdrawn. Check again."
+msgstr "تم سحب الإصدار. تحقّق مرة أخرى."
+
+msgid "Available version changed. Check again."
+msgstr "تغيّر الإصدار المتاح. تحقّق مرة أخرى."
+
+msgid "Enter a category name."
+msgstr "أدخل اسم الفئة."
+
+msgid "Category names must be {} characters or fewer."
+msgstr "يجب ألا يتجاوز اسم الفئة {} حرفًا."
+
+msgid "A message can carry at most {} attachments."
+msgstr "يمكن أن تحمل الرسالة {} مرفقًا كحد أقصى."
+
+msgid "Attachments total {}. The limit is {} per message."
+msgstr "إجمالي حجم المرفقات {}. الحد الأقصى هو {} لكل رسالة."
+
+msgid "This attachment is damaged."
+msgstr "هذا المرفق تالف."
+
+msgid "{} could run a program on this computer, so Bareed won't open it. Use Save if you trust the sender."
+msgstr "قد يشغّل {} برنامجًا على هذا الكمبيوتر، لذلك لن يفتحه بريد. استخدم حفظ إذا كنت تثق بالمرسل."
+
+msgid "Bareed opens only documents, pictures and media, so it won't open {}. Use Save if you trust the sender."
+msgstr "يفتح بريد المستندات والصور والوسائط فقط، لذلك لن يفتح {}. استخدم حفظ إذا كنت تثق بالمرسل."
+
+msgid "No app on this computer opens this kind of file. Use Save instead."
+msgstr "لا يوجد تطبيق على هذا الكمبيوتر يفتح هذا النوع من الملفات. استخدم حفظ بدلًا من ذلك."
+
+msgid "Couldn't read {}: {}"
+msgstr "تعذّرت قراءة {}: {}"
+
+msgid "A file you attached is no longer available. Attach it again."
+msgstr "لم يعد أحد الملفات التي أرفقتها متاحًا. أرفقه مرة أخرى."
+
+msgid "Picture exceeds 8192 pixels per side or 12 megapixels."
+msgstr "تتجاوز الصورة 8192 بكسل لكل جانب أو 12 ميجابكسل."
+
+msgid "Truncated WebP"
+msgstr "ملف WebP مبتور"
+
+msgid "Invalid WebP length."
+msgstr "طول ملف WebP غير صالح."
+
+msgid "Use a simple lossy WebP or PNG picture."
+msgstr "استخدم صورة WebP بسيطة أو PNG."
+
+msgid "Invalid GIF."
+msgstr "ملف GIF غير صالح."
+
+msgid "GIF frame lies outside its picture."
+msgstr "إطار GIF يقع خارج حدود الصورة."
+
+msgid "Picture exceeds 8 MB."
+msgstr "تتجاوز الصورة 8 ميجابايت."
+
+msgid "This message's pictures are too large to show."
+msgstr "صور هذه الرسالة كبيرة جدًا ولا يمكن عرضها."
+
+msgid "Picture is too large."
+msgstr "الصورة كبيرة جدًا."
+
+msgid "Pictures must be 8 MB or smaller."
+msgstr "يجب أن يكون حجم الصور 8 ميجابايت أو أقل."
+
+msgid "Choose a PNG, JPEG, GIF or WebP picture."
+msgstr "اختر صورة بصيغة PNG أو JPEG أو GIF أو WebP."
+
+msgid "Could not insert picture."
+msgstr "تعذّر إدراج الصورة."
+
+msgid "Picture worker unavailable."
+msgstr "عامل الصور غير متاح."
+
+msgid "Could not save picture permission. {}"
+msgstr "تعذّر حفظ إذن الصور. {}"
+
+msgid "Could not display picture."
+msgstr "تعذّر عرض الصورة."
+
+msgid "Unsigned"
+msgstr "غير موقّعة"
+
+msgid "Signature verified"
+msgstr "تم التحقق من التوقيع"
+
+msgid "Invalid signature"
+msgstr "توقيع غير صالح"
+
+msgid "Signature could not be verified"
+msgstr "تعذّر التحقق من التوقيع"

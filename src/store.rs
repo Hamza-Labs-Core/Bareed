@@ -269,7 +269,7 @@ fn split_key(mut bytes: &[u8]) -> Vec<&[u8]> {
 }
 fn mail_preview(v: &Value) -> String {
     if v["wakeAt"].is_number() {
-        format!("Wakes {} - {}", crate::timed::display(&v["wakeAt"]), val(v, "/preview"))
+        crate::i18n::tr2("Wakes {} - {}", &crate::timed::display(&v["wakeAt"]), &val(v, "/preview"))
     } else {
         val(v, "/preview")
     }
@@ -2777,17 +2777,37 @@ impl Store {
         let mut woke_by_id: Option<std::collections::HashMap<String, String>> = None;
         let mut plan: Vec<(String, String, String, String)> = Vec::with_capacity(member_keys.len());
         for k in &member_keys {
-            let parts: Vec<String> = split_key(k).iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
-            let [_, _, _, sort, id, folder] = parts.as_slice() else {
+            let raw_parts = split_key(k);
+            let [p0, p1, p2, sort_b, id_b, folder_b] = raw_parts.as_slice() else {
                 return Ok(());
             };
-            if tx.get(key(&["conv", account, folder, &child, sort, id]))?.is_none() {
+            let (Ok(p0), Ok(p1), Ok(p2), Ok(sort), Ok(id), Ok(folder)) = (
+                std::str::from_utf8(p0),
+                std::str::from_utf8(p1),
+                std::str::from_utf8(p2),
+                std::str::from_utf8(sort_b),
+                std::str::from_utf8(id_b),
+                std::str::from_utf8(folder_b),
+            ) else {
+                return Ok(());
+            };
+            // Require strict UTF-8 and byte-for-byte round-trip equality so a
+            // truncated tail or extra bytes cannot pass Phase 1 and diverge in Phase 2.
+            if p0 != "members"
+                || p1 != account
+                || p2 != child
+                || key(&["members", account, &child, sort, id, folder]).as_slice() != &**k
+            {
+                return Ok(());
+            }
+            let (sort, id, folder) = (sort.to_owned(), id.to_owned(), folder.to_owned());
+            if tx.get(key(&["conv", account, &folder, &child, &sort, &id]))?.is_none() {
                 return Ok(());
             }
             let has_thread = |cand: &str| -> Result<bool> {
-                Ok(tx.get(key(&["thread", account, folder, cand, &child, id]))?.is_some())
+                Ok(tx.get(key(&["thread", account, &folder, cand, &child, &id]))?.is_some())
             };
-            if has_thread(sort)? {
+            if has_thread(&sort)? {
                 plan.push((sort.clone(), id.clone(), folder.clone(), sort.clone()));
                 continue;
             }
@@ -2795,7 +2815,7 @@ impl Store {
             // unlocked from Mail -> brief["wokeAt"] -> woke index, validating
             // each candidate actually points to an existing `thread` key.
             let mut promoted: Option<String> = None;
-            if let Some(bytes) = tx.get(Self::record_key(account, "Mail", id))? {
+            if let Some(bytes) = tx.get(Self::record_key(account, "Mail", &id))? {
                 if let Ok(msg) = self.unpack(&bytes) {
                     let cand = sort_key(list_stamp(&msg));
                     if has_thread(&cand)? {
@@ -2804,7 +2824,7 @@ impl Store {
                 }
             }
             if promoted.is_none() {
-                if let Some(bytes) = tx.get(key(&["brief", account, id]))? {
+                if let Some(bytes) = tx.get(key(&["brief", account, &id]))? {
                     if let Ok(brief) = self.unpack(&bytes) {
                         if let Some(woke) = brief["wokeAt"].as_i64() {
                             let received = DateTime::parse_from_rfc3339(&val(&brief, "/date"))
@@ -2824,17 +2844,23 @@ impl Store {
                     None => {
                         let mut m = std::collections::HashMap::new();
                         for wk in self.tx_keys(tx, key(&["woke", account]))? {
-                            if let [_, _, sort_b, id_b] = split_key(&wk).as_slice() {
-                                m.insert(
-                                    String::from_utf8_lossy(id_b).into_owned(),
-                                    String::from_utf8_lossy(sort_b).into_owned(),
-                                );
+                            if let [w0, w1, sort_b, id_b] = split_key(&wk).as_slice() {
+                                if let (Ok("woke"), Ok(acc), Ok(sort_s), Ok(id_s)) = (
+                                    std::str::from_utf8(w0),
+                                    std::str::from_utf8(w1),
+                                    std::str::from_utf8(sort_b),
+                                    std::str::from_utf8(id_b),
+                                ) {
+                                    if acc == account && key(&["woke", account, sort_s, id_s]).as_slice() == &*wk {
+                                        m.insert(id_s.to_owned(), sort_s.to_owned());
+                                    }
+                                }
                             }
                         }
                         woke_by_id.insert(m)
                     }
                 };
-                if let Some(cand) = map.get(id) {
+                if let Some(cand) = map.get(&id) {
                     if has_thread(cand)? {
                         promoted = Some(cand.clone());
                     }
@@ -9979,6 +10005,93 @@ mod conversation_write_tests {
         for (tag, stat, conv_n, mem_n) in s.conv_consistency_for_test("stale", "Inbox").unwrap() {
             assert_eq!((stat as usize, conv_n, mem_n), (mem_n, mem_n, mem_n), "Case B2 tag {tag}");
         }
+
+        // 4b. Case B3 (malformed membership key with truncated tail): `split_key`
+        // silently stops before truncated trailing bytes, so Phase 1 MUST verify
+        // strict UTF-8 and byte-for-byte equality with the rebuilt key before
+        // accepting the plan or publishing an alias.
+        for (id, mid, reply, ts) in [
+            ("mt1", "<mt1@t>", "", "2026-04-10T10:00:00Z"),
+            ("mt2", "<mt2@t>", "<mt1@t>", "2026-04-11T10:00:00Z"),
+            ("mt3", "<mt3@t>", "<mt2@t>", "2026-04-12T10:00:00Z"),
+            ("mt_child", "<mt_child@t>", "<missing-mt@t>", "2026-04-13T10:00:00Z"),
+        ] {
+            s.ingest(
+                "malformed",
+                id,
+                json!({
+                    "folder": "Inbox",
+                    "subject": "Malformed Tail",
+                    "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
+                    "receivedDateTime": ts,
+                    "isRead": false,
+                    "categories": [],
+                    "body": {"content": id},
+                    "internetMessageId": mid,
+                    "inReplyTo": reply
+                }),
+                &[],
+            )
+            .unwrap();
+        }
+        // Append a truncated tail `[0, 0, 0, 99, 0xaa]` to `mt_child`'s membership key.
+        {
+            let tx = s.tx();
+            let prefix = key(&["members", "malformed"]);
+            let child_key = s
+                .tx_keys(&tx, prefix)
+                .unwrap()
+                .into_iter()
+                .find(|k| split_key(k).get(4).is_some_and(|id| *id == b"mt_child"))
+                .expect("mt_child membership key");
+            let mut bad_key = child_key.to_vec();
+            bad_key.extend_from_slice(&[0, 0, 0, 99, 0xaa]);
+            tx.delete(child_key).unwrap();
+            tx.put(bad_key, b"").unwrap();
+            tx.commit().unwrap();
+        }
+        let stats_before_mt = s.conv_consistency_for_test("malformed", "Inbox").unwrap();
+        let moved_before_mt = s.moved.load(Ordering::Relaxed);
+        s.ingest(
+            "malformed",
+            "p_mt",
+            json!({
+                "folder": "Inbox",
+                "subject": "Malformed Tail",
+                "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
+                "receivedDateTime": "2026-04-15T10:00:00Z",
+                "isRead": false,
+                "categories": [],
+                "body": {"content": "bridge"},
+                "internetMessageId": "<missing-mt@t>",
+                "inReplyTo": "<mt3@t>"
+            }),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            s.moved.load(Ordering::Relaxed),
+            moved_before_mt,
+            "Case B3: malformed membership key tail must defer merge (moved unchanged)"
+        );
+        assert_eq!(
+            s.alias_count_for_test("malformed").unwrap(),
+            0,
+            "Case B3: malformed membership key tail must publish zero aliases"
+        );
+        let child_stat_before = stats_before_mt
+            .iter()
+            .find(|(_, stat, _, _)| *stat == 1)
+            .expect("child convstat before");
+        let stats_after_mt = s.conv_consistency_for_test("malformed", "Inbox").unwrap();
+        let child_stat_after = stats_after_mt
+            .iter()
+            .find(|(tag, _, _, _)| tag == &child_stat_before.0)
+            .expect("child convstat after");
+        assert_eq!(
+            child_stat_after.1, child_stat_before.1,
+            "Case B3: child convstat counter must remain unchanged when merge defers"
+        );
 
         // 5. Case C (corrupt refby skipped, readable refby merges) & Case D (deleted woken Mail recovers).
         let tmp_c = tempfile::tempdir().unwrap();

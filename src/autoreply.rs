@@ -55,10 +55,10 @@ pub fn from_graph(settings: &Value) -> Result<Value> {
     let s = settings
         .get("automaticRepliesSetting")
         .filter(|s| s.is_object())
-        .ok_or("Microsoft didn't return the automatic replies setting.")?;
+        .ok_or(crate::i18n::tr("Microsoft didn't return the automatic replies setting."))?;
     let status = val(s, "/status");
     if !STATUSES.contains(&status.as_str()) {
-        return Err(format!("Microsoft returned an automatic replies status Bareed doesn't know ({status}).").into());
+        return Err(crate::i18n::tr1("Microsoft returned an automatic replies status Bareed doesn't know ({}).", &status).into());
     }
     let time = |key: &str| json!({"dateTime":val(s, &format!("/{key}/dateTime")),"timeZone":val(s, &format!("/{key}/timeZone"))});
     Ok(json!({
@@ -77,12 +77,12 @@ pub fn from_graph(settings: &Value) -> Result<Value> {
 pub fn to_graph(change: &Value) -> Result<Value> {
     let status = val(change, "/status");
     if !STATUSES.contains(&status.as_str()) {
-        return Err("Choose whether automatic replies are on.".into());
+        return Err(crate::i18n::tr("Choose whether automatic replies are on.").into());
     }
     let mut setting = json!({"status":status});
     if let Some(audience) = change["externalAudience"].as_str() {
         if !AUDIENCES.contains(&audience) {
-            return Err("Choose who outside your organization gets replies.".into());
+            return Err(crate::i18n::tr("Choose who outside your organization gets replies.").into());
         }
         setting["externalAudience"] = json!(audience);
     }
@@ -91,7 +91,7 @@ pub fn to_graph(change: &Value) -> Result<Value> {
         let t = &change[key];
         if t.is_null() {
             if scheduled {
-                return Err("Enter when automatic replies start and end.".into());
+                return Err(crate::i18n::tr("Enter when automatic replies start and end.").into());
             }
             continue;
         }
@@ -100,7 +100,7 @@ pub fn to_graph(change: &Value) -> Result<Value> {
         let at = val(t, "/dateTime");
         let zone = val(t, "/timeZone");
         if graph_time(&at).is_none() || zone.trim().is_empty() {
-            return Err("Enter when automatic replies start and end, with a time zone.".into());
+            return Err(crate::i18n::tr("Enter when automatic replies start and end, with a time zone.").into());
         }
         setting[key] = json!({"dateTime":at,"timeZone":zone});
     }
@@ -137,7 +137,7 @@ pub fn form_time(text: &str) -> Result<String> {
     let t = text.trim().replace('T', " ");
     NaiveDateTime::parse_from_str(&t, "%Y-%m-%d %H:%M")
         .map(|t| t.format("%Y-%m-%dT%H:%M:%S").to_string())
-        .map_err(|_| format!("Enter times as YYYY-MM-DD HH:MM, for example 2026-12-24 09:00 (got \"{}\").", text.trim()).into())
+        .map_err(|_| crate::i18n::tr1("Enter times as YYYY-MM-DD HH:MM, for example 2026-12-24 09:00 (got \"{}\").", &text.trim()).into())
 }
 /// A form time that may name its own time zone after it, in brackets
 /// ("2026-12-20 08:00 (Custom Zone)"), as Microsoft's dateTime and that zone.

@@ -512,6 +512,10 @@ pub struct Workspace {
     /// Per-direction text blocks for mixed-direction mail, preserved across
     /// `restore_text` when the picture worker finds no structured/image layout.
     bidi_blocks: Vec<crate::BodyBlock>,
+    /// Set by `retranslate` so the next `show_detail` re-renders headers, body,
+    /// and blocks in the new language without clearing `selected`/`detail_account`
+    /// (which would briefly hide the toolbar between list and detail deliveries).
+    retranslating_detail: bool,
 }
 fn check_draft_action(section: &str, action: &str, pending: usize, stale: bool) -> Result<()> {
     // Only Drafts actions touch a draft; Edit elsewhere opens other items.
@@ -622,6 +626,7 @@ impl Workspace {
             cursor_view: String::new(),
             delete_target: None,
             bidi_blocks: vec![],
+            retranslating_detail: false,
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
@@ -1031,7 +1036,7 @@ impl Workspace {
         self.show_account_names(ui);
         let folders = self.sidebar();
         let nav = folders.iter().map(|f| Nav {
-            name: crate::i18n::format_folder_name(&f.1, &f.2).into(),
+            name: crate::i18n::format_folder_name(&f.0, &f.1, &f.2).into(),
             icon_index: match f.2.as_str() {
                 "inbox" => 0,
                 "starred" => 1,
@@ -1059,7 +1064,7 @@ impl Workspace {
         ui.set_heading(
             if mail || self.folder == "@scheduled" && self.section == "Drafts" {
                 folder
-                    .map(|f| crate::i18n::format_folder_name(&f.1, &f.2))
+                    .map(|f| crate::i18n::format_folder_name(&f.0, &f.1, &f.2))
                     .unwrap_or_else(|| crate::i18n::tr("Inbox").to_owned())
             } else {
                 crate::i18n::tr_str(&self.section)
@@ -1645,10 +1650,10 @@ impl Workspace {
         self.cal_range_view = None;
         self.month = None;
         // Force rows, detail, and bidi/picture blocks to re-render in the new language
-        // while keeping `selected_id` / `row_id` so the open message stays open.
+        // while keeping `selected`, `detail_account`, and `selected_id` intact so
+        // `open_row` never hides the toolbar between list and detail deliveries.
         self.entries.clear();
-        self.selected = Value::Null;
-        self.detail_account.clear();
+        self.retranslating_detail = true;
         self.picture_version = None;
         self.bidi_blocks.clear();
         self.structured_text = None;
@@ -2049,8 +2054,10 @@ impl Workspace {
                 if id != self.selected_id {
                     self.text_part = 0;
                 }
-                let same = self.kind() == "Mail" && id == self.selected_id
-                    && self.detail_account == self.current().id && self.selected.is_object();
+                let same = (self.kind() == "Mail" || self.retranslating_detail)
+                    && id == self.selected_id
+                    && self.detail_account == self.current().id
+                    && self.selected.is_object();
                 let token = self.reader.request(crate::reader::Query::Detail {
                     account: self.current().id.clone(),
                     kind: self.kind().into(),
@@ -2138,6 +2145,7 @@ impl Workspace {
         ui.set_cat_menu_open(false);
         self.selected = Value::Null;
         self.selected_id.clear();
+        self.retranslating_detail = false;
         self.clear_thread(ui);
         ui.set_subject("".into());
         ui.set_sender("".into());
@@ -2229,7 +2237,8 @@ impl Workspace {
         // Each successful read still settles its generation. Compare the projected
         // record (including pending category edits) before touching any delegates.
         let mut v = v;
-        let same_mail = self.kind() == "Mail" && v.is_object() && self.selected.is_object()
+        let force_retranslate = std::mem::take(&mut self.retranslating_detail);
+        let same_mail = !force_retranslate && self.kind() == "Mail" && v.is_object() && self.selected.is_object()
             && !self.selected_id.is_empty() && self.entries.get(i).is_some()
             && self.detail_account == self.current().id && v["id"] == self.selected_id;
         if same_mail {
@@ -2253,6 +2262,7 @@ impl Workspace {
         let prev_id = self.selected_id.clone();
         self.selected = Value::Null;
         self.selected_id.clear();
+        self.retranslating_detail = false;
         if !same_body {
             self.picture_version = None;
             self.bidi_blocks.clear();
@@ -2327,7 +2337,7 @@ impl Workspace {
                             info.push_str(&unplaced);
                         }
                         if let Some(signature) = v["protonSignature"].as_str() {
-                            info.push_str(&format!("  ·  {signature}"));
+                            info.push_str(&format!("  ·  {}", crate::i18n::tr_str(signature)));
                         }
                         if v["wakeAt"].is_number() {
                             info.push_str(&format!(" - {}", crate::i18n::tr1("Wakes {}", &crate::timed::display(&v["wakeAt"]))));
@@ -3218,7 +3228,7 @@ impl Workspace {
                 }
                 // Times are edited as local date + clock times, like Outlook.
                 let existing = if action == "Edit" { calendar::event_in(&Local, v.clone()) } else { None };
-                let all_day = existing.as_ref().is_some_and(|e| calendar::time_label(e, e.start.date()) == "All day");
+                let all_day = existing.as_ref().is_some_and(calendar::is_all_day);
                 let ymd = |d: NaiveDate| d.format("%Y-%m-%d").to_string();
                 let slot = self.new_event_slot.take();
                 let (date, start, end_date, end) = match &existing {
@@ -4279,7 +4289,7 @@ impl Workspace {
                         let mut label =
                             crate::attachments::size_label(a["size"].as_u64().unwrap_or(0));
                         if let Some(status) = a["protonSignature"].as_str() {
-                            label.push_str(&format!(" - {status}"));
+                            label.push_str(&format!(" - {}", crate::i18n::tr_str(status)));
                         }
                         label.into()
                     },
@@ -4296,7 +4306,7 @@ impl Workspace {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|n| n.as_str().map(str::to_owned))
+            .filter_map(|n| n.as_str().map(crate::bidi::strip_bidi_controls))
             .collect();
         ui.set_attachment_note(skipped.join(" ").into());
     }
@@ -4417,7 +4427,7 @@ impl Workspace {
             let place = folders
                 .iter()
                 .find(|f| f.0 == folder)
-                .map(|f| crate::bidi::safe_identity(&crate::i18n::format_folder_name(&f.1, &f.2)))
+                .map(|f| crate::bidi::safe_identity(&crate::i18n::format_folder_name(&f.0, &f.1, &f.2)))
                 .unwrap_or_default();
             let info = if place.is_empty() { date } else { format!("{date} · {place}") };
             let text = crate::bidi::strip_bidi_controls(&val(m, "/text"));

@@ -40,7 +40,7 @@ pub fn future(at: &Value, now: DateTime<Utc>) -> Result<()> {
         .and_then(|t| DateTime::from_timestamp(t, 0))
         .is_none_or(|t| t <= now)
     {
-        return Err("Choose a time in the future.".into());
+        return Err(crate::i18n::tr("Choose a time in the future.").into());
     }
     Ok(())
 }
@@ -60,7 +60,7 @@ pub fn when(
         .parse::<chrono::NaiveDate>()?;
     let local = if choice == "Custom" {
         NaiveDateTime::parse_from_str(custom.trim(), "%Y-%m-%d %H:%M")
-            .map_err(|_| "Enter a local date and time as YYYY-MM-DD HH:MM.")?
+            .map_err(|_| crate::i18n::tr("Enter a local date and time as YYYY-MM-DD HH:MM."))?
     } else {
         let days = if choice == PRESETS[0] {
             1
@@ -70,7 +70,7 @@ pub fn when(
         today
             .checked_add_days(Days::new(days))
             .and_then(|d| d.and_hms_opt(8, 0, 0))
-            .ok_or("Date out of range")?
+            .ok_or(crate::i18n::tr("Date out of range"))?
     };
     let civil = local.to_string().parse::<jiff::civil::DateTime>()?;
     let at = zone.to_ambiguous_timestamp(civil).compatible()?.as_second();
@@ -177,14 +177,14 @@ impl Clock {
             let action = json!({"type":"wake","at":item["at"],"inbox":item["inbox"],"now":now.timestamp_micros()});
             match s.mail_action(account, &id, action) {
                 Ok(_) => woke = true,
-                Err(e) => notices.push(format!("Could not wake message. {e}")),
+                Err(e) => notices.push(crate::i18n::tr1("Could not wake message. {}", &e)),
             }
         }
         for item in s.due(account, "outbox", now.timestamp())? {
             match deliver(s, account, &item, now) {
                 Ok(Some(line)) => notices.push(line),
                 Ok(None) => (),
-                Err(e) => notices.push(format!("Could not process scheduled delivery. {e}")),
+                Err(e) => notices.push(crate::i18n::tr1("Could not process scheduled delivery. {}", &e)),
             }
         }
         if woke {
@@ -194,7 +194,7 @@ impl Clock {
         // A previous replay may have lost the account claim to sync, even
         // when automatic sync is disabled and no new wakes are due.
         if let Err(e) = jobs::flush_moves_at(s, account, now.timestamp()) {
-            notices.push(format!("Could not sync pending changes. {e}"));
+            notices.push(crate::i18n::tr1("Could not sync pending changes. {}", &e));
         }
         Ok(if notices.is_empty() {
             json!({})
@@ -214,25 +214,25 @@ fn deliver(s: &Store, account: &str, item: &Value, now: DateTime<Utc>) -> Result
             jobs::reconcile_schedule(s, account, d)
         });
     }
-    let at = d["sendAt"].as_i64().ok_or("Invalid scheduled time")?;
+    let at = d["sendAt"].as_i64().ok_or(crate::i18n::tr("Invalid scheduled time"))?;
     let result = jobs::run_at(s, account, json!({"op":"send","body":d,"due":true}), now)?;
     let notice = if let Some(error) = result["error"].as_str() {
         if result["permanent"] == true {
-            format!("Scheduled delivery rejected. Check Drafts. {error}")
+            crate::i18n::tr1("Scheduled delivery rejected. Check Drafts. {}", &error)
         } else if result["retry"] == true {
-            format!("Scheduled delivery delayed. Bareed will retry. {error}")
+            crate::i18n::tr1("Scheduled delivery delayed. Bareed will retry. {}", &error)
         } else {
-            format!("Scheduled message may have been sent. Check Drafts and Sent. {error}")
+            crate::i18n::tr1("Scheduled message may have been sent. Check Drafts and Sent. {}", &error)
         }
     } else if let Some(note) = result["notice"].as_str() {
         note.to_owned()
     } else if now.timestamp().saturating_sub(at) > 30 {
-        format!(
+        crate::i18n::tr1(
             "Sent overdue message scheduled for {} when Bareed resumed.",
-            display(&json!(at))
+            &display(&json!(at)),
         )
     } else {
-        "Scheduled message submitted.".into()
+        crate::i18n::tr("Scheduled message submitted.").into()
     };
     Ok(Some(notice))
 }

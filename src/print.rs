@@ -284,7 +284,7 @@ where
             escape_html(crate::i18n::tr("Attachments:"))
         ));
         for f in files {
-            let name = val(f, "/name");
+            let name = crate::bidi::strip_bidi_controls(&val(f, "/name"));
             let name = if name.trim().is_empty() { crate::i18n::tr("attachment").to_owned() } else { name };
             let b64 = f["contentBytes"].as_str().unwrap_or("");
             if !b64.is_empty() {

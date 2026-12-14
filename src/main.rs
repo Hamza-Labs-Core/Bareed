@@ -505,6 +505,9 @@ fn workers(
                 Ok(_) => Some(vec![]),
                 Err(e) => e.downcast_ref::<jobs::CalendarsFailed>().map(|f| f.ids.clone()),
             };
+            let sync_busy = op == "sync"
+                && (result.as_ref().is_err_and(|e| e.downcast_ref::<jobs::SyncBusy>().is_some())
+                    || result.as_ref().is_ok_and(|v| v["busy"] == true));
             let result = result.map_err(|e| e.to_string());
             let (account, view, form, category_toggle) = (work.account, work.view, work.form, work.category_toggle);
             let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -517,10 +520,8 @@ fn workers(
                         return;
                     }
                     if op == "sync" {
-                        let busy = result.as_ref().is_err_and(|e| e.to_string().contains("already has a sync in progress"))
-                            || result.as_ref().is_ok_and(|v| v["error"].as_str().is_some_and(|e| e.contains("already has a sync in progress")));
                         let ok = result.as_ref().is_ok_and(|v| !v["error"].is_string());
-                        w.sync_finished(&account, (!busy).then_some(ok), &ui);
+                        w.sync_finished(&account, (!sync_busy).then_some(ok), &ui);
                     }
                     if op == "check-invitation" {
                         // Quiet either way; a failed check is tried again next time
@@ -2040,7 +2041,7 @@ fn start() -> Result<()> {
                                         .folders
                                         .iter()
                                         .find(|f| &f.0 == folder)
-                                        .map(|f| bidi::safe_identity(&i18n::format_folder_name(&f.1, &f.2)))
+                                        .map(|f| bidi::safe_identity(&i18n::format_folder_name(&f.0, &f.1, &f.2)))
                                         .unwrap_or_else(|| i18n::tr("mail").to_owned());
                                     ui.set_sync_state(i18n::tr2("Syncing {}… {} messages", &name, count).into());
                                 }

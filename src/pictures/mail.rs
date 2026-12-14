@@ -116,6 +116,13 @@ pub(crate) fn attribute(
     (!attr.is_empty() && attr.len() <= 384).then_some(attr)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum HtmlDir {
+    Ltr,
+    Rtl,
+    Auto,
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct Style {
     pub size: i32,
@@ -132,8 +139,8 @@ pub(super) struct Style {
     pub row: usize,
     pub cell: usize,
     pub button: bool,
-    /// Inherited explicit HTML `dir` attribute (`Some(true)` = RTL, `Some(false)` = LTR).
-    pub dir: Option<bool>,
+    /// Inherited explicit HTML `dir` attribute (`Ltr`, `Rtl`, or `Auto`).
+    pub dir: Option<HtmlDir>,
     /// True when the enclosing `<table>`/`<tr>` direction is RTL.
     pub row_rtl: bool,
 }
@@ -151,7 +158,11 @@ impl Style {
             }
             "dir" => {
                 if let Some(d) = crate::bidi::parse_html_dir(value) {
-                    self.dir = Some(d == "rtl");
+                    self.dir = Some(match d {
+                        "rtl" => HtmlDir::Rtl,
+                        "ltr" => HtmlDir::Ltr,
+                        _ => HtmlDir::Auto,
+                    });
                 }
             }
             "color" => self.fg = color(value),
@@ -213,7 +224,7 @@ impl Style {
             }
         }
         if matches!(name, "table" | "tr") {
-            self.row_rtl = self.dir.unwrap_or(false);
+            self.row_rtl = matches!(self.dir, Some(HtmlDir::Rtl));
         }
         self.button = name == "a"
             && self.bg.is_some()
@@ -291,9 +302,12 @@ impl Flow {
             if self.lines > crate::rich::MAX_LINES {
                 return None;
             }
-            let rtl = style
-                .dir
-                .unwrap_or_else(|| crate::bidi::is_rtl_paragraph(&label, crate::i18n::is_rtl()));
+            let rtl = match style.dir {
+                Some(HtmlDir::Rtl) => true,
+                Some(HtmlDir::Ltr) => false,
+                Some(HtmlDir::Auto) => crate::bidi::is_rtl_paragraph(&label, false),
+                None => crate::bidi::is_rtl_paragraph(&label, crate::i18n::is_rtl()),
+            };
             self.blocks.push(Block {
                 style,
                 font_px: if style.size == 0 { 14 } else { style.size },
@@ -307,7 +321,22 @@ impl Flow {
             });
         }
         if let Some((src, style)) = image {
-            let rtl = style.dir.unwrap_or_else(crate::i18n::is_rtl);
+            let rtl = match style.dir {
+                Some(HtmlDir::Rtl) => true,
+                Some(HtmlDir::Ltr) => false,
+                Some(HtmlDir::Auto) | None => {
+                    if style.row != 0 && style.row_rtl {
+                        true
+                    } else {
+                        self.blocks
+                            .iter()
+                            .rev()
+                            .find(|b| !b.label.trim().is_empty())
+                            .map(|b| b.rtl)
+                            .unwrap_or_else(crate::i18n::is_rtl)
+                    }
+                }
+            };
             self.blocks.push(Block {
                 src: src.to_owned(),
                 style,
@@ -444,6 +473,27 @@ pub(crate) fn layout(html: &str) -> Option<Vec<Block>> {
     });
     ok?;
     flow.flush(None)?;
+    // Images that precede any text block (e.g. a header logo in an English
+    // email opened in Arabic UI) inherit the first text block's direction
+    // unless their enclosing markup specified an explicit `dir` or RTL row.
+    if let Some(first_text_rtl) = flow
+        .blocks
+        .iter()
+        .find(|b| !b.label.trim().is_empty())
+        .map(|b| b.rtl)
+    {
+        for b in &mut flow.blocks {
+            if !b.label.trim().is_empty() {
+                break;
+            }
+            if !b.src.is_empty()
+                && !matches!(b.style.dir, Some(HtmlDir::Ltr | HtmlDir::Rtl))
+                && !(b.style.row != 0 && b.style.row_rtl)
+            {
+                b.rtl = first_text_rtl;
+            }
+        }
+    }
     let bytes: usize = flow.blocks.iter().map(|b| b.text.len()).sum();
     (!flow.blocks.is_empty() && bytes <= crate::rich::MAX_LEN).then_some(flow.blocks)
 }

@@ -59,7 +59,7 @@ pub fn inline_id(file: &Value) -> Option<&str> {
 
 fn dimensions(w: u32, h: u32) -> Result<()> {
     if w == 0 || h == 0 || w > 8192 || h > 8192 || u64::from(w) * u64::from(h) > PIXELS {
-        return Err("Picture exceeds 8192 pixels per side or 12 megapixels.".into());
+        return Err(crate::i18n::tr("Picture exceeds 8192 pixels per side or 12 megapixels.").into());
     }
     Ok(())
 }
@@ -67,13 +67,13 @@ fn dimensions(w: u32, h: u32) -> Result<()> {
 // Extended WebP can hide a much larger VP8 frame inside a small VP8X
 // canvas. Accept only a single simple bitstream, including its RIFF padding.
 fn simple_webp(bytes: &[u8]) -> Result<()> {
-    let header = bytes.get(..20).ok_or("Truncated WebP")?;
+    let header = bytes.get(..20).ok_or(crate::i18n::tr("Truncated WebP"))?;
     let size = u32::from_le_bytes(header[16..20].try_into()?) as usize;
     if u32::from_le_bytes(header[4..8].try_into()?) as usize != bytes.len() - 8
         || size > BYTES
         || size.next_multiple_of(2) != bytes.len() - 20
     {
-        return Err("Invalid WebP length.".into());
+        return Err(crate::i18n::tr("Invalid WebP length.").into());
     }
     let frame = &bytes[20..20 + size];
     match &header[12..16] {
@@ -83,31 +83,31 @@ fn simple_webp(bytes: &[u8]) -> Result<()> {
                 u16::from_le_bytes(frame[8..10].try_into()?) as u32 & 0x3fff,
             )
         }
-        _ => Err("Use a simple lossy WebP or PNG picture.".into()),
+        _ => Err(crate::i18n::tr("Use a simple lossy WebP or PNG picture.").into()),
     }
 }
 
 // A GIF's screen can be 1x1 while its first frame, the one decoded, is far
 // larger: only frames that fit inside a screen within limits are accepted.
 fn gif_frame(bytes: &[u8]) -> Result<()> {
-    const BAD: &str = "Invalid GIF.";
+    let bad = || crate::i18n::tr("Invalid GIF.");
     let u16_at = |i: usize| -> Result<u32> {
-        Ok(u32::from(u16::from_le_bytes(bytes.get(i..i + 2).ok_or(BAD)?.try_into()?)))
+        Ok(u32::from(u16::from_le_bytes(bytes.get(i..i + 2).ok_or_else(bad)?.try_into()?)))
     };
     let (w, h) = (u16_at(6)?, u16_at(8)?);
     dimensions(w, h)?;
-    let packed = *bytes.get(10).ok_or(BAD)?;
+    let packed = *bytes.get(10).ok_or_else(bad)?;
     let mut i = 13;
     if packed & 0x80 != 0 {
         i += 3 << ((packed & 7) + 1);
     }
     loop {
-        match *bytes.get(i).ok_or(BAD)? {
+        match *bytes.get(i).ok_or_else(bad)? {
             0x21 => {
                 // Extension: label, then sub-blocks until an empty one.
                 i += 2;
                 loop {
-                    let n = usize::from(*bytes.get(i).ok_or(BAD)?);
+                    let n = usize::from(*bytes.get(i).ok_or_else(bad)?);
                     i += 1 + n;
                     if n == 0 {
                         break;
@@ -117,18 +117,18 @@ fn gif_frame(bytes: &[u8]) -> Result<()> {
             0x2c => {
                 let (left, top, fw, fh) = (u16_at(i + 1)?, u16_at(i + 3)?, u16_at(i + 5)?, u16_at(i + 7)?);
                 if fw == 0 || fh == 0 || left + fw > w || top + fh > h {
-                    return Err("GIF frame lies outside its picture.".into());
+                    return Err(crate::i18n::tr("GIF frame lies outside its picture.").into());
                 }
                 return Ok(());
             }
-            _ => return Err(BAD.into()),
+            _ => return Err(bad().into()),
         }
     }
 }
 
 fn read_image(bytes: &[u8], format: ImageFormat) -> Result<image::DynamicImage> {
     if bytes.len() > BYTES {
-        return Err("Picture exceeds 8 MB.".into());
+        return Err(crate::i18n::tr("Picture exceeds 8 MB.").into());
     }
     if format == ImageFormat::WebP {
         simple_webp(bytes)?;
@@ -149,25 +149,25 @@ fn read_image(bytes: &[u8], format: ImageFormat) -> Result<image::DynamicImage> 
     let needed = u64::from(w) * u64::from(h);
     let left = PIXELS_LEFT.with(|p| p.get());
     if needed > left {
-        return Err("This message's pictures are too large to show.".into());
+        return Err(crate::i18n::tr("This message's pictures are too large to show.").into());
     }
     PIXELS_LEFT.with(|p| p.set(left - needed));
     if decoder.total_bytes() > 96 << 20 {
-        return Err("Picture is too large.".into());
+        return Err(crate::i18n::tr("Picture is too large.").into());
     }
     Ok(image::DynamicImage::from_decoder(decoder)?)
 }
 
 fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
     if bytes.len() > BYTES {
-        return Err("Pictures must be 8 MB or smaller.".into());
+        return Err(crate::i18n::tr("Pictures must be 8 MB or smaller.").into());
     }
     let format = image::guess_format(bytes)?;
     if !matches!(
         format,
         ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
     ) {
-        return Err("Choose a PNG, JPEG, GIF or WebP picture.".into());
+        return Err(crate::i18n::tr("Choose a PNG, JPEG, GIF or WebP picture.").into());
     }
     let img = read_image(bytes, format)?;
     let (w, h) = (img.width(), img.height());
@@ -185,7 +185,7 @@ fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
 
 pub fn guard_insert<T>(work: impl FnOnce() -> Result<T>) -> std::result::Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-        .map_err(|_| "Could not insert picture.".to_owned())?
+        .map_err(|_| crate::i18n::tr("Could not insert picture.").to_owned())?
         .map_err(|e| e.to_string())
 }
 
@@ -1214,7 +1214,7 @@ impl Worker {
                         denied.insert(key);
                     }
                     let _ = ui.upgrade_in_event_loop(move |ui| {
-                        ui.set_status(format!("Could not save picture permission. {error}").into());
+                        ui.set_status(crate::i18n::tr1("Could not save picture permission. {}", &error).into());
                     });
                 }
                 let Some(mut job) = job else { continue };
@@ -1318,7 +1318,7 @@ impl Worker {
                 if outcome.is_err() {
                     completed(false, true);
                     let _ = ui.upgrade_in_event_loop(|ui| {
-                        ui.set_status("Could not display picture.".into())
+                        ui.set_status(crate::i18n::tr("Could not display picture.").into())
                     });
                 }
             }
@@ -1335,7 +1335,7 @@ impl Worker {
     pub fn permission(&self, account: String, sender: String, allow: bool) -> Result<()> {
         self.changes
             .send((account, sender, allow))
-            .map_err(|_| "Picture worker unavailable.")?;
+            .map_err(|_| crate::i18n::tr("Picture worker unavailable."))?;
         let _ = self.wake.try_send(());
         Ok(())
     }

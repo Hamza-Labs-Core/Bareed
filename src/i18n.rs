@@ -574,40 +574,29 @@ where
     format!("{} {}", format_long_date(dt.date_naive()), dt.format("%H:%M"))
 }
 
-/// Translates well-known built-in folder display names while leaving custom
-/// user-created folders untouched.
-pub fn format_folder_name(name: &str, role: &str) -> String {
+/// Translates well-known built-in folder display names (by role or reserved
+/// synthetic folder id) while leaving custom user-created folders verbatim.
+pub fn format_folder_name(id: &str, name: &str, role: &str) -> String {
     if current_lang() == Lang::En {
         return name.to_owned();
     }
-    match role {
-        "inbox" => return tr("Inbox").to_owned(),
-        "starred" => return tr("Starred").to_owned(),
-        "sent" => return tr("Sent").to_owned(),
-        "draft" => {
-            if name == "Scheduled" {
-                return tr("Scheduled").to_owned();
-            }
-            return tr("Drafts").to_owned();
-        }
-        "drafts" => return tr("Server drafts").to_owned(),
-        "archive" => return tr("Archive").to_owned(),
-        "junk" | "spam" => return tr("Junk Email").to_owned(),
-        "trash" => return tr("Trash").to_owned(),
+    match id {
+        "@star" => return tr("Starred").to_owned(),
+        "@draft" => return tr("Drafts").to_owned(),
+        "@scheduled" => return tr("Scheduled").to_owned(),
+        "@snoozed" => return tr("Snoozed").to_owned(),
         _ => {}
     }
-    match name {
-        "Inbox" => tr("Inbox").to_owned(),
-        "Starred" => tr("Starred").to_owned(),
-        "Sent" | "Sent Items" | "Sent Mail" => tr("Sent").to_owned(),
-        "Drafts" => tr("Drafts").to_owned(),
-        "Server drafts" => tr("Server drafts").to_owned(),
-        "Scheduled" => tr("Scheduled").to_owned(),
-        "Snoozed" => tr("Snoozed").to_owned(),
-        "Archive" => tr("Archive").to_owned(),
-        "Trash" | "Deleted Items" => tr("Trash").to_owned(),
-        "Junk" | "Junk Email" | "Spam" => tr("Junk Email").to_owned(),
-        other => other.to_owned(),
+    match role {
+        "inbox" => tr("Inbox").to_owned(),
+        "starred" => tr("Starred").to_owned(),
+        "sent" => tr("Sent").to_owned(),
+        "draft" => tr("Drafts").to_owned(),
+        "drafts" => tr("Server drafts").to_owned(),
+        "archive" => tr("Archive").to_owned(),
+        "junk" | "spam" => tr("Junk Email").to_owned(),
+        "trash" => tr("Trash").to_owned(),
+        _ => name.to_owned(),
     }
 }
 

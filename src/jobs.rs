@@ -36,6 +36,16 @@ fn lifecycle(account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
 pub fn account_lock(root: &std::path::Path, account: &str) -> std::sync::Arc<std::sync::RwLock<()>> {
     lifecycle(&format!("{}\0{account}", root.display()))
 }
+/// Returned when a mailbox already has an active sync in progress.
+#[derive(Debug)]
+pub struct SyncBusy;
+impl std::fmt::Display for SyncBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::i18n::tr("This mailbox already has a sync in progress."))
+    }
+}
+impl std::error::Error for SyncBusy {}
+
 pub(crate) struct AccountSync(String);
 impl AccountSync {
     /// Claims are per profile: two stores in one process never block each other.
@@ -44,7 +54,7 @@ impl AccountSync {
         if ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
             Ok(Self(key))
         } else {
-            Err(crate::i18n::tr("This mailbox already has a sync in progress.").into())
+            Err(Box::new(SyncBusy))
         }
     }
 }
@@ -722,7 +732,7 @@ fn apply_batch_ack(
         for (idx, (k, gid, _, _)) in group.into_iter().enumerate() {
             let Some(item) = results.get(idx) else {
                 failed.insert(gid);
-                first_error.get_or_insert_with(|| "Incomplete batch response from provider.".into());
+                first_error.get_or_insert_with(|| crate::i18n::tr("Incomplete batch response from provider.").into());
                 continue;
             };
             if let Some(raw) = item["error"].as_str() {
@@ -737,7 +747,7 @@ fn apply_batch_ack(
                 } else if item["refused"] == true {
                     s.unqueue(account, &gid, &k, true)?;
                     unplaced.insert(gid);
-                    first_error.get_or_insert_with(|| format!("The server refused a change: {error}."));
+                    first_error.get_or_insert_with(|| crate::i18n::tr1("The server refused a change: {}.", &error));
                 } else {
                     failed.insert(gid);
                     first_error.get_or_insert_with(|| raw.to_owned());
@@ -778,7 +788,7 @@ fn apply_batch_ack(
         for (_, gid, _, _) in group {
             failed.insert(gid);
         }
-        first_error.get_or_insert_with(|| "Incomplete batch response from provider.".into());
+        first_error.get_or_insert_with(|| crate::i18n::tr("Incomplete batch response from provider.").into());
     }
     Ok(())
 }
@@ -1034,7 +1044,7 @@ fn drain_tracking(
                             first_error.get_or_insert_with(|| {
                                 r["error"]
                                     .as_str()
-                                    .unwrap_or("Incomplete folder reply")
+                                    .unwrap_or_else(|| crate::i18n::tr("Incomplete folder reply"))
                                     .to_owned()
                             });
                         }
@@ -1171,7 +1181,7 @@ fn drain_tracking(
                             } else if ack["refused"] == true {
                                 s.unqueue(account, &gid, &k, true)?;
                                 unplaced.insert(gid);
-                                first_error.get_or_insert_with(|| format!("The server refused a change: {error}."));
+                                first_error.get_or_insert_with(|| crate::i18n::tr1("The server refused a change: {}.", &error));
                             } else {
                                 failed.insert(gid);
                                 first_error.get_or_insert_with(|| raw.to_owned());
@@ -1392,14 +1402,14 @@ fn drain_tracking(
                     // and mark recheck (with destination) atomically.
                     s.unqueue(account, &id, &key, true)?;
                     unplaced.insert(id.clone());
-                    let line = format!("The server refused to move a message to {target}: {error}.");
+                    let line = crate::i18n::tr2("The server refused to move a message to {}: {}.", &target, &error);
                     notes.push((id, target, line));
                 } else if ack["refused"] == true {
                     // Reconcile refused non-move ops on both Graph and IMAP so
                     // Graph's delta sync doesn't leave local flags stuck stale.
                     s.unqueue(account, &id, &key, true)?;
                     unplaced.insert(id.clone());
-                    first_error.get_or_insert_with(|| format!("The server refused a change: {error}."));
+                    first_error.get_or_insert_with(|| crate::i18n::tr1("The server refused a change: {}.", &error));
                 } else {
                     failed.insert(id);
                     first_error.get_or_insert_with(|| raw.to_owned());
@@ -1550,7 +1560,7 @@ fn drain_tracking(
     }
     if !deferred_acks.is_empty() {
         first_error.get_or_insert_with(|| {
-            "A message change is waiting for another copy to finish syncing.".into()
+            crate::i18n::tr("A message change is waiting for another copy to finish syncing.").into()
         });
     }
     // Refused moves whose message wasn't located.
@@ -2693,7 +2703,7 @@ const NOT_DOWNLOADED: &str = "Download this message's attachments before forward
 fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
     let message = s.record(account, "Mail", id)?;
     if message["attachments"].is_array() {
-        return Ok(json!({"message":"Attachments are already on this computer."}));
+        return Ok(json!({"message": crate::i18n::tr("Attachments are already on this computer.")}));
     }
     let config = s.config(account)?;
     if !matches!(config["provider"].as_str(), Some("outlook" | "proton-native")) {
@@ -2712,17 +2722,14 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
         _ => vec![],
     };
     s.set_attachments(account, id, &remote, Value::Array(files), json!(skipped))?;
-    let mut note = match count {
-        1 => "Downloaded 1 attachment.".to_owned(),
-        n => format!("Downloaded {n} attachments."),
-    };
+    let mut note = crate::i18n::tr_n("Downloaded {} attachment.", "Downloaded {} attachments.", count as i64);
     for status in found["verification"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         note.push(' ');
         note.push_str(status);
     }
     for skip in &skipped {
         note.push(' ');
-        note.push_str(skip.as_str().unwrap_or(""));
+        note.push_str(&crate::bidi::strip_bidi_controls(skip.as_str().unwrap_or("")));
     }
     Ok(json!({"message":note}))
 }
@@ -2831,11 +2838,11 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 .iter()
                 .map(|k| AccountSync::claim(s, &format!("{account}{k}")))
                 .collect::<Result<Vec<_>>>()
-                .map_err(|_| "Wait for this mailbox to finish syncing, then try again.")?;
+                .map_err(|_| crate::i18n::tr("Wait for this mailbox to finish syncing, then try again."))?;
             let config = s.config(account)?;
             let kept = s.remove_account(account)?;
             if config["provider"] == "proton-native" && call(s, &config, json!({"op":"revoke"})).is_err() {
-                return Ok(json!({"kept": kept, "notice":"Mailbox removed. Revoke Bareed’s session in Proton account settings."}));
+                return Ok(json!({"kept": kept, "notice": crate::i18n::tr("Mailbox removed. Revoke Bareed’s session in Proton account settings.")}));
             }
             // Revocation is best effort and must not delay the removal response.
             if config["google"] == true {

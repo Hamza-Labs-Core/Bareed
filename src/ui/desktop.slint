@@ -72,7 +72,7 @@ export global Toolbar {
         if (name == "Reply all") { return { icon: Dir.rtl ? @image-url("icons/reply-all-rtl.svg") : @image-url("icons/reply-all.svg"), hint: @tr("Reply all") + (mac ? " (Cmd+Shift+R)" : " (Ctrl+Shift+R)") }; }
         if (name == "Forward") { return { icon: Dir.rtl ? @image-url("icons/reply.svg") : @image-url("icons/forward.svg"), hint: @tr("Forward") + (mac ? " (Cmd+J)" : " (Ctrl+F)") }; }
         if (name == "Categorize") { return { icon: @image-url("icons/categorize.svg"), hint: @tr("Categorize") }; }
-        if (name == "Archive") { return { icon: @image-url("icons/archive.svg"), hint: @tr("Archive") }; }
+        if (name == "Archive") { return { icon: @image-url("icons/archive.svg"), hint: @tr("action" => "Archive") }; }
         if (name == "Trash") { return { icon: @image-url("icons/delete.svg"), hint: @tr("Delete") + " (Del)" }; }
         if (name == "More") { return { icon: @image-url("icons/more.svg"), hint: @tr("More") }; }
         if (name == "Accept") { return { icon: @image-url("icons/accept.svg"), hint: @tr("Accept") }; }
@@ -443,8 +443,8 @@ export component Desktop inherits Window {
         if (id == "Reply all") { return @tr("Reply all"); }
         if (id == "Forward") { return @tr("Forward"); }
         if (id == "Categorize") { return @tr("Categorize"); }
-        if (id == "Archive") { return @tr("Archive"); }
-        if (id == "Trash") { return @tr("Trash"); }
+        if (id == "Archive") { return @tr("action" => "Archive"); }
+        if (id == "Trash") { return @tr("action" => "Trash"); }
         if (id == "More") { return @tr("More"); }
         if (id == "Accept") { return @tr("Accept"); }
         if (id == "Tentative") { return @tr("Tentative"); }

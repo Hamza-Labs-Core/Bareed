@@ -92,7 +92,7 @@ struct Update {
 }
 fn bytes<const N: usize>(s: &str) -> Result<[u8; N]> {
     if s.len() != 2 * N || !s.is_ascii() {
-        return Err("Malformed release signature".into());
+        return Err(crate::i18n::tr("Malformed release signature").into());
     }
     let mut out = [0; N];
     for (i, b) in out.iter_mut().enumerate() {
@@ -106,19 +106,19 @@ fn verify(data: &[u8], key: &VerifyingKey, current: &str) -> Result<Option<Updat
         envelope.body.as_bytes(),
         &Signature::from_bytes(&bytes(&envelope.signature)?),
     )
-    .map_err(|_| "Release signature rejected")?;
+    .map_err(|_| crate::i18n::tr("Release signature rejected"))?;
     let mut manifest: Manifest = serde_json::from_str(&envelope.body)?;
     let version = Version::parse(&manifest.version)?;
     if !version.pre.is_empty() || !version.build.is_empty() {
-        return Err("Invalid release version".into());
+        return Err(crate::i18n::tr("Invalid release version").into());
     }
     let asset = manifest
         .assets
         .remove(TARGET)
-        .ok_or("No build for this platform")?;
+        .ok_or(crate::i18n::tr("No build for this platform"))?;
     bytes::<32>(&asset.sha256)?;
     if !(1..=100 * 1024 * 1024).contains(&asset.size) {
-        return Err("Invalid installer size".into());
+        return Err(crate::i18n::tr("Invalid installer size").into());
     }
     Ok((version > Version::parse(current)?).then_some(Update { version, asset }))
 }
@@ -134,7 +134,7 @@ fn check() -> Result<Option<Update>> {
     let mut data = vec![];
     get(FEED, 15)?.take(65537).read_to_end(&mut data)?;
     if data.len() > 65536 {
-        return Err("Release information too large".into());
+        return Err(crate::i18n::tr("Release information too large").into());
     }
     verify(
         &data,
@@ -162,7 +162,7 @@ fn stage(reader: impl Read, asset: &Asset, folder: &std::path::Path) -> Result<t
         file.write_all(&buf[..n])?;
     }
     if count != asset.size || format!("{:x}", digest.finalize()) != asset.sha256 {
-        return Err("Installer verification failed".into());
+        return Err(crate::i18n::tr("Installer verification failed").into());
     }
     #[cfg(unix)]
     {
@@ -174,9 +174,9 @@ fn stage(reader: impl Read, asset: &Asset, folder: &std::path::Path) -> Result<t
     Ok(file.into_temp_path())
 }
 fn download(expected: &str, cache: PathBuf) -> Result<()> {
-    let release = check()?.ok_or("Release withdrawn. Check again.")?;
+    let release = check()?.ok_or(crate::i18n::tr("Release withdrawn. Check again."))?;
     if expected != release.version.to_string() {
-        return Err("Available version changed. Check again.".into());
+        return Err(crate::i18n::tr("Available version changed. Check again.").into());
     }
     let url=format!("https://github.com/Hamza-Labs-Core/Bareed/releases/download/v{expected}/BareedSetup-{expected}-{TARGET}{}",std::env::consts::EXE_SUFFIX);
     let path = stage(get(&url, 180)?, &release.asset, &cache)?;

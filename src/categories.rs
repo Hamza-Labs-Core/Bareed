@@ -100,10 +100,10 @@ pub fn rgb(code: &str) -> Option<(u8, u8, u8)> {
 pub fn clean_name(raw: &str) -> Result<String> {
     let name: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
     if name.is_empty() {
-        return Err("Enter a category name.".into());
+        return Err(crate::i18n::tr("Enter a category name.").into());
     }
     if name.chars().count() > MAX_NAME_LEN {
-        return Err(format!("Category names must be {MAX_NAME_LEN} characters or fewer.").into());
+        return Err(crate::i18n::tr1("Category names must be {} characters or fewer.", &MAX_NAME_LEN).into());
     }
     Ok(name)
 }
