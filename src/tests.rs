@@ -8214,3 +8214,108 @@ fn folder_graph_expired_delta_clears_coverage_until_full_sync() {
     jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
     assert!(covered());
 }
+
+mod toolbar {
+    use slint::ComponentHandle;
+    use std::time::Duration;
+    slint::slint! {
+        #[edition = "1.19"]
+        import { ToolbarToggle, IconAction, Tips } from "src/ui/desktop.slint";
+        export component Probe inherits Window {
+            in property <bool> active;
+            in property <string> action;
+            out property <bool> checked: toggle.accessible-checked;
+            out property <bool> checkable: toggle.accessible-checkable;
+            out property <string> label: toggle.accessible-label;
+            out property <string> tip: Tips.message;
+            out property <image> glyph: refresh.icon;
+            public function focus-toggle() { toggle.focus(); }
+            toggle := ToolbarToggle { x: 0px; y: 0px; command: root.action; selected: root.active; }
+            refresh := IconAction { x: 40px; y: 0px; command: "Refresh"; }
+            named := ToolbarToggle { x: 80px; y: 0px; command: "Focused"; name: "Focused Inbox"; hint: "Turn off Focused Inbox"; selected: true; }
+            out property <string> named-label: named.accessible-label;
+        }
+    }
+
+    #[test]
+    fn toolbar_icons_and_shortcuts() {
+        use crate::{Desktop, Toolbar};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = Desktop::new().unwrap();
+        let toolbar = ui.global::<Toolbar>();
+        for name in [
+            "New folder", "Categorize", "Archive", "More", "Accept", "Tentative", "Decline",
+            "Add account", "Signature", "Automatic replies", "Remove account", "Edit", "Toggle",
+            "Run on folder", "Edit time", "Cancel & edit", "Send now", "Cancel send", "Complete",
+            "Threads", "List", "Filter", "Focused", "All mail", "Junk", "Bold", "Italic",
+            "Underline", "Bullets", "Numbers", "Small", "Large", "Clear", "Link", "Insert picture",
+            "Paste picture",
+        ] {
+            let tool = toolbar.invoke_lookup(name.into());
+            assert!(tool.icon.size().width > 0 && !tool.hint.trim().is_empty(), "{name}");
+        }
+        for (name, windows, mac) in [
+            ("Compose", "Ctrl+N", "Cmd+N"),
+            ("New", "Ctrl+N", "Cmd+N"),
+            ("New event", "Ctrl+N", "Cmd+N"),
+            ("Refresh", "F5", "Cmd+K"),
+            ("Reply", "Ctrl+R", "Cmd+R"),
+            ("Reply all", "Ctrl+Shift+R", "Cmd+Shift+R"),
+            ("Forward", "Ctrl+F", "Cmd+J"),
+            ("Print", "Ctrl+P", "Cmd+P"),
+            ("Move", "Ctrl+Shift+V", "Cmd+Shift+M"),
+            ("Toggle star", "Insert", "Cmd+Shift+G"),
+            ("Mark read", "Ctrl+Q", "Cmd+T"),
+            ("Mark unread", "Ctrl+U", "Cmd+Shift+T"),
+            ("Trash", "Del", "Del"),
+            ("Delete", "Del", "Del"),
+            ("Previous period", "PgUp", "PgUp"),
+            ("Next period", "PgDn", "PgDn"),
+            ("Today", "T", "T"),
+        ] {
+            for (is_mac, key) in [(false, windows), (true, mac)] {
+                toolbar.set_mac(is_mac);
+                let tool = toolbar.invoke_lookup(name.into());
+                assert!(tool.icon.size().width > 0, "{name}");
+                assert!(tool.hint.ends_with(&format!(" ({key})")), "{name}: {}", tool.hint);
+            }
+        }
+    }
+
+    #[test]
+    fn toolbar_toggle_accessibility_and_delayed_hints() {
+        use i_slint_backend_testing::mock_elapsed_time;
+        use slint::{platform::WindowEvent, LogicalPosition};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = Probe::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(100., 40.));
+        ui.show().unwrap();
+        assert!(ui.get_glyph().size().width > 0);
+        assert_eq!(ui.get_named_label(), "Focused Inbox");
+        for name in ["Threads", "Filter", "Focused"] {
+            ui.set_action(name.into());
+            assert_eq!(ui.get_label(), name);
+            assert!(ui.get_checkable());
+            for active in [true, false] {
+                ui.set_active(active);
+                assert_eq!(ui.get_checked(), active);
+            }
+        }
+        let tick = |ms| mock_elapsed_time(Duration::from_millis(ms));
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(55., 12.) });
+        tick(1);
+        tick(400);
+        assert_eq!(ui.get_tip(), "");
+        tick(120);
+        assert_eq!(ui.get_tip(), "Refresh (F5)");
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+        tick(1);
+        assert_eq!(ui.get_tip(), "");
+        ui.invoke_focus_toggle();
+        tick(1);
+        tick(510);
+        assert_eq!(ui.get_tip(), "Focused");
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Escape.into() });
+        assert_eq!(ui.get_tip(), "");
+    }
+}

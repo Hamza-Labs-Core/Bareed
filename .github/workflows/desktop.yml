@@ -45,7 +45,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libclang-dev libgtk-3-dev libayatana-appindicator3-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-0 gnome-keyring xvfb
+          sudo apt-get install -y libclang-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-0 gnome-keyring xvfb
       - if: runner.os == 'Windows'
         run: echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
@@ -57,17 +57,21 @@ jobs:
         run: |
           dbus-run-session -- bash -ec '
             eval "$(printf test | gnome-keyring-daemon --unlock --components=secrets)"
-            cargo test --release --locked -- --include-ignored
+            cargo test --release --locked -- --include-ignored --skip searching_fifty_thousand_messages_stays_bounded
+            cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
             xvfb-run -a cargo xtask smoke
           '
       - if: runner.os == 'macOS'
         run: |
-          cargo test --release --locked -- --include-ignored
+          cargo test --release --locked -- --include-ignored --skip searching_fifty_thousand_messages_stays_bounded
+          cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
           cargo xtask smoke
+      # The search timing test runs on its own: other tests running beside it skew the clock.
       # The native window test needs an unlocked interactive desktop, which hosted Windows runners lack.
       - if: runner.os == 'Windows'
         run: |
-          cargo test --release --locked
+          cargo test --release --locked -- --skip searching_fifty_thousand_messages_stays_bounded
+          cargo test --release --locked searching_fifty_thousand_messages_stays_bounded
           cargo xtask smoke
       - run: cargo xtask package ${{ matrix.platform }}
       - run: cargo xtask setup ${{ matrix.platform }} --test

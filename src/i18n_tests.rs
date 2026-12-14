@@ -623,11 +623,19 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
     // --- English (LTR) assertions ---
     assert!(!ui.get_rtl());
     let en_close = find_one("Close");
-    let en_sync = find_one("Sync this mailbox now (F9)");
+    let en_sync = find_one(if cfg!(target_os = "macos") {
+        "Sync this mailbox now (Cmd+K)"
+    } else {
+        "Sync this mailbox now (F9)"
+    });
     let en_settings = find_one("Settings");
     let en_folder = find_one("Inbox");
     let en_search_in = find_one("Search in");
-    let en_reply = find_one("Reply");
+    let en_reply = find_one(if cfg!(target_os = "macos") {
+        "Reply (Cmd+R)"
+    } else {
+        "Reply (Ctrl+R)"
+    });
 
     assert!(
         en_sync.absolute_position().x < 400.0,
@@ -665,8 +673,8 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
 
     // Check English Calendar navigation order (Previous left of Next):
     ui.set_mode("Calendar".into());
-    let en_prev = find_one("Previous month");
-    let en_next = find_one("Next month");
+    let en_prev = find_one("Previous period (PgUp)");
+    let en_next = find_one("Next period (PgDn)");
     assert!(
         en_prev.absolute_position().x < en_next.absolute_position().x,
         "LTR Previous ({}) must be left of Next ({})",
@@ -699,11 +707,19 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
 
     // Bundled Arabic translations are live on Slint elements AND mirrored:
     let ar_close = find_one("إغلاق");
-    let ar_sync = find_one("مزامنة صندوق البريد الآن (F9)");
+    let ar_sync = find_one(if cfg!(target_os = "macos") {
+        "مزامنة صندوق البريد الآن (Cmd+K)"
+    } else {
+        "مزامنة صندوق البريد الآن (F9)"
+    });
     let ar_settings = find_one("الإعدادات");
     let ar_folder = find_one("البريد الوارد");
     let ar_search_in = find_one("البحث في");
-    let ar_reply = find_one("رد");
+    let ar_reply = find_one(if cfg!(target_os = "macos") {
+        "رد (Cmd+R)"
+    } else {
+        "رد (Ctrl+R)"
+    });
 
     assert!(
         ar_sync.absolute_position().x > 850.0,
@@ -734,8 +750,8 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
 
     // Arabic Calendar navigation order (Previous right of Next):
     ui.set_mode("Calendar".into());
-    let ar_prev = find_one("الشهر السابق");
-    let ar_next = find_one("الشهر التالي");
+    let ar_prev = find_one("الفترة السابقة (PgUp)");
+    let ar_next = find_one("الفترة التالية (PgDn)");
     assert!(
         ar_prev.absolute_position().x > ar_next.absolute_position().x,
         "RTL Previous ({}) must be right of Next ({})",

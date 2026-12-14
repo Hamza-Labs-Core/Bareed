@@ -36,7 +36,7 @@ global Colors {
     out property <color> muted: dark ? #c6c0d2 : #4f4b57;
     out property <color> edge: dark ? #55505f : #bcb6c8;
     out property <color> accent: dark ? #b3a2ff : #2a00e0;
-    out property <color> hover: dark ? #3c3647 : #dfd9ee;
+    out property <color> hover: dark ? #3c3647 : #d6cfe8;
     out property <color> chip: dark ? #40366a : #ddd4ff;
     out property <color> chip-ink: dark ? #ebe5ff : #22127a;
 }
@@ -56,6 +56,90 @@ component Section inherits VerticalLayout {
     if root.note != "": Text { text: root.note; color: Colors.muted; font-size: 12px; wrap: word-wrap; horizontal-alignment: Dir.start; }
     @children
 }
+export struct Tool { icon: image, hint: string }
+
+export global Toolbar {
+    in property <bool> mac;
+    public pure function lookup(name: string) -> Tool {
+        if (name == "Compose") { return { icon: @image-url("icons/compose.svg"), hint: @tr("Compose") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
+        if (name == "New folder") { return { icon: @image-url("icons/new-folder.svg"), hint: @tr("New folder") }; }
+        if (name == "Reply") { return { icon: Dir.rtl ? @image-url("icons/forward.svg") : @image-url("icons/reply.svg"), hint: @tr("Reply") + (mac ? " (Cmd+R)" : " (Ctrl+R)") }; }
+        if (name == "Reply all") { return { icon: Dir.rtl ? @image-url("icons/reply-all-rtl.svg") : @image-url("icons/reply-all.svg"), hint: @tr("Reply all") + (mac ? " (Cmd+Shift+R)" : " (Ctrl+Shift+R)") }; }
+        if (name == "Forward") { return { icon: Dir.rtl ? @image-url("icons/reply.svg") : @image-url("icons/forward.svg"), hint: @tr("Forward") + (mac ? " (Cmd+J)" : " (Ctrl+F)") }; }
+        if (name == "Categorize") { return { icon: @image-url("icons/categorize.svg"), hint: @tr("Categorize") }; }
+        if (name == "Archive") { return { icon: @image-url("icons/archive.svg"), hint: @tr("Archive") }; }
+        if (name == "Trash") { return { icon: @image-url("icons/delete.svg"), hint: @tr("Delete") + " (Del)" }; }
+        if (name == "More") { return { icon: @image-url("icons/more.svg"), hint: @tr("More") }; }
+        if (name == "Accept") { return { icon: @image-url("icons/accept.svg"), hint: @tr("Accept") }; }
+        if (name == "Tentative") { return { icon: @image-url("icons/tentative.svg"), hint: @tr("Tentative") }; }
+        if (name == "Decline") { return { icon: @image-url("icons/decline.svg"), hint: @tr("Decline") }; }
+        if (name == "Add account") { return { icon: @image-url("icons/add-account.svg"), hint: @tr("Add account") }; }
+        if (name == "Signature") { return { icon: @image-url("icons/signature.svg"), hint: @tr("Signature") }; }
+        if (name == "Automatic replies") { return { icon: @image-url("icons/autoreply.svg"), hint: @tr("Automatic replies") }; }
+        if (name == "Remove account") { return { icon: @image-url("icons/remove-account.svg"), hint: @tr("Remove account") }; }
+        if (name == "New") { return { icon: @image-url("icons/new.svg"), hint: @tr("New") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
+        if (name == "Edit") { return { icon: @image-url("icons/edit.svg"), hint: @tr("Edit") }; }
+        if (name == "Toggle") { return { icon: @image-url("icons/toggle.svg"), hint: @tr("Enable or disable rule") }; }
+        if (name == "Run on folder") { return { icon: @image-url("icons/run.svg"), hint: @tr("Run on folder") }; }
+        if (name == "Delete") { return { icon: @image-url("icons/delete.svg"), hint: @tr("Delete") + " (Del)" }; }
+        if (name == "Edit time") { return { icon: @image-url("icons/clock.svg"), hint: @tr("Edit time") }; }
+        if (name == "Cancel & edit") { return { icon: @image-url("icons/edit.svg"), hint: @tr("Cancel & edit") }; }
+        if (name == "Send now") { return { icon: Dir.rtl ? @image-url("icons/sent-rtl.svg") : @image-url("icons/sent.svg"), hint: @tr("Send now") }; }
+        if (name == "Cancel send") { return { icon: @image-url("icons/cancel.svg"), hint: @tr("Cancel send") }; }
+        if (name == "Complete") { return { icon: @image-url("icons/accept.svg"), hint: @tr("Complete") }; }
+        if (name == "New event") { return { icon: @image-url("icons/calendar.svg"), hint: @tr("New event") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
+        if (name == "Print") { return { icon: @image-url("icons/print.svg"), hint: @tr("Print") + (mac ? " (Cmd+P)" : " (Ctrl+P)") }; }
+        if (name == "Today") { return { icon: @image-url("icons/today.svg"), hint: @tr("Today") + " (T)" }; }
+        if (name == "Previous period") { return { icon: Dir.rtl ? @image-url("icons/next.svg") : @image-url("icons/previous.svg"), hint: @tr("Previous period") + " (PgUp)" }; }
+        if (name == "Next period") { return { icon: Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg"), hint: @tr("Next period") + " (PgDn)" }; }
+        if (name == "Refresh") { return { icon: @image-url("icons/refresh.svg"), hint: @tr("Refresh") + (mac ? " (Cmd+K)" : " (F5)") }; }
+        if (name == "Threads") { return { icon: @image-url("icons/threads.svg"), hint: @tr("Threads") }; }
+        if (name == "List") { return { icon: @image-url("icons/list.svg"), hint: @tr("List") }; }
+        if (name == "Filter") { return { icon: @image-url("icons/filter.svg"), hint: @tr("Filter") }; }
+        if (name == "Focused") { return { icon: @image-url("icons/focused.svg"), hint: @tr("Focused") }; }
+        if (name == "All mail") { return { icon: @image-url("icons/mail.svg"), hint: @tr("All mail") }; }
+        if (name == "Move") { return { icon: @image-url("icons/move.svg"), hint: @tr("Move") + (mac ? " (Cmd+Shift+M)" : " (Ctrl+Shift+V)") }; }
+        if (name == "Toggle star") { return { icon: @image-url("icons/flag.svg"), hint: @tr("Flag or unflag") + (mac ? " (Cmd+Shift+G)" : " (Insert)") }; }
+        if (name == "Mark read") { return { icon: @image-url("icons/read.svg"), hint: @tr("Mark read") + (mac ? " (Cmd+T)" : " (Ctrl+Q)") }; }
+        if (name == "Mark unread") { return { icon: @image-url("icons/unread.svg"), hint: @tr("Mark unread") + (mac ? " (Cmd+Shift+T)" : " (Ctrl+U)") }; }
+        if (name == "Junk") { return { icon: @image-url("icons/junk.svg"), hint: @tr("Junk") }; }
+        if (name == "Bold") { return { icon: @image-url("icons/bold.svg"), hint: @tr("Bold") }; }
+        if (name == "Italic") { return { icon: @image-url("icons/italic.svg"), hint: @tr("Italic") }; }
+        if (name == "Underline") { return { icon: @image-url("icons/underline.svg"), hint: @tr("Underline") }; }
+        if (name == "Bullets") { return { icon: @image-url("icons/list.svg"), hint: @tr("Bullets") }; }
+        if (name == "Numbers") { return { icon: @image-url("icons/numbers.svg"), hint: @tr("Numbers") }; }
+        if (name == "Small") { return { icon: @image-url("icons/small.svg"), hint: @tr("Small") }; }
+        if (name == "Large") { return { icon: @image-url("icons/large.svg"), hint: @tr("Large") }; }
+        if (name == "Clear") { return { icon: @image-url("icons/clear.svg"), hint: @tr("Clear") }; }
+        if (name == "Link") { return { icon: @image-url("icons/link.svg"), hint: @tr("Link") }; }
+        if (name == "Insert picture") { return { icon: @image-url("icons/picture.svg"), hint: @tr("Insert picture") }; }
+        if (name == "Paste picture") { return { icon: @image-url("icons/paste.svg"), hint: @tr("Paste picture") }; }
+        return { icon: @image-url("icons/more.svg"), hint: "" };
+    }
+}
+
+// A single overlay above all scroll views. A new request invalidates the old
+// owner's timer so a late leave event cannot hide the next control's tip.
+export global Tips {
+    in-out property <int> generation;
+    in-out property <string> message;
+    in-out property <length> center;
+    in-out property <length> top;
+    in-out property <length> bottom;
+    public function dismiss() { generation += 1; message = ""; }
+}
+component Tooltip inherits Rectangle {
+    in property <length> bounds-width; in property <length> bounds-height;
+    visible: Tips.message != "";
+    width: min(bounds-width - 8px, caption.preferred-width + 20px);
+    height: 30px;
+    x: clamp(Tips.center - self.width / 2, 4px, bounds-width - self.width - 4px);
+    y: clamp(Tips.bottom + self.height + 10px <= bounds-height ? Tips.bottom + 6px : Tips.top - self.height - 6px,
+             4px, bounds-height - self.height - 4px);
+    background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 5px;
+    drop-shadow-color: #0003; drop-shadow-blur: 6px; drop-shadow-offset-y: 2px;
+    caption := Label { text: Tips.message; width: parent.width - 20px; font-size: 12px; }
+}
 component Action inherits Rectangle {
     in property <string> text;
     in property <image> icon;
@@ -67,21 +151,72 @@ component Action inherits Rectangle {
     in property <length> min-btn-width: 52px;
     in property <string> hint: text;
     callback trigger;
-    accessible-role: button; accessible-label: hint; accessible-checkable: root.checkable; accessible-checked: root.checked; accessible-action-default => { root.trigger(); }
+    accessible-role: button; accessible-label: hint; accessible-checkable: root.checkable; accessible-checked: root.checked;
+    accessible-action-default => { Tips.dismiss(); root.trigger(); }
     preferred-height: 32px; preferred-width: text == "" ? 34px : max(root.min-btn-width, txt.preferred-width + 16px);
     border-radius: round ? self.height/2 : 6px;
     // Text buttons get an outline so they read as buttons; focus is a
     // thicker accent ring.
-    border-color: keys.has-focus ? Colors.accent : Colors.edge;
+    border-color: keys.has-focus ? (primary ? Colors.ink : Colors.accent) : Colors.edge;
     border-width: keys.has-focus ? 2px : (!primary && !round && text != "") ? 1px : 0;
-    background: primary ? Colors.accent : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
+    background: primary ? (hit.pressed ? Colors.accent.darker(0.18) : hit.has-hover ? Colors.accent.darker(0.09) : Colors.accent)
+        : hit.pressed ? Colors.hover.darker(0.1) : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
     forward-focus: keys;
     txt := Label { text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: 500; }
     if root.icon.width > 0: Image { width: 17px; height: 17px; source: root.icon;
         colorize: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.ink; }
-    keys := FocusScope { key-pressed(e) => { if (e.text == Key.Return || e.text == " ") { root.trigger();return accept; } return reject; } }
+    in property <bool> show-tip: root.icon.width > 0;
+    property <int> request: -1;
+    function schedule() {
+        if (show-tip && hint != "" && !hit.pressed) {
+            Tips.dismiss();
+            request = Tips.generation;
+        }
+    }
+    function cancel() { if (request == Tips.generation) { Tips.dismiss(); } }
+    Timer {
+        interval: 500ms;
+        running: root.request == Tips.generation && Tips.message == "";
+        triggered => {
+            if (root.request == Tips.generation && (hit.has-hover || keys.has-focus)) {
+                Tips.center = root.absolute-position.x + root.width / 2;
+                Tips.top = root.absolute-position.y;
+                Tips.bottom = Tips.top + root.height;
+                Tips.message = root.hint;
+            }
+        }
+    }
+    keys := FocusScope {
+        changed has-focus => { if (self.has-focus && !hit.has-hover) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { Tips.dismiss(); }
+            if (e.text == Key.Return || e.text == " ") { Tips.dismiss(); root.trigger(); return accept; }
+            return reject;
+        }
+    }
     in property <bool> preserve-focus;
-    hit := TouchArea { mouse-cursor: pointer; clicked => { if (!root.preserve-focus) { keys.focus(); } root.trigger(); } }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        changed has-hover => { if (self.has-hover) { root.schedule(); } else { root.cancel(); } }
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { Tips.dismiss(); } }
+        clicked => { if (!root.preserve-focus) { keys.focus(); } root.trigger(); }
+    }
+}
+export component IconAction inherits Action {
+    in property <string> command;
+    property <Tool> tool: Toolbar.lookup(command);
+    icon: tool.icon;
+    hint: tool.hint;
+    height: 32px;
+    width: 34px;
+}
+export component ToolbarToggle inherits IconAction {
+    // Screen readers hear the feature and its checked state, not the
+    // tooltip's verb, which flips with the state.
+    in property <string> name: self.hint;
+    accessible-label: name;
+    checkable: true;
+    checked: self.selected;
 }
 component ThreadCard inherits Rectangle {
     in property <ThreadItem> item;
@@ -258,12 +393,14 @@ export component Desktop inherits Window {
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
-    changed mode => { if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
-    changed cat-manage-open => { if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
-    changed cat-menu-open => { if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
-    changed help-open => { if (root.help-open) { root.cat-menu-open = false; } }
-    changed form => { if (root.form == "") { shortcuts.focus(); } }
+    changed tools => { Tips.dismiss(); }
+    changed mode => { Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
+    changed cat-manage-open => { Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
+    changed cat-menu-open => { Tips.dismiss(); if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
+    changed help-open => { Tips.dismiss(); if (root.help-open) { root.cat-menu-open = false; } }
+    changed form => { Tips.dismiss(); if (root.form == "") { shortcuts.focus(); } }
     changed mini-picker-open => {
+        Tips.dismiss();
         if (!root.mini-picker-open) {
             root.mini-year-focused = false;
             if (root.form == "" && !root.cat-manage-open && !root.help-open) { shortcuts.focus(); }
@@ -353,6 +490,7 @@ export component Desktop inherits Window {
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
     shortcuts := FocusScope { key-pressed(e) => {
+        if (e.text == Key.Escape) { Tips.dismiss(); }
         if (e.text == Key.Escape && root.cat-menu-open && root.form == "" && !root.help-open && !root.cat-manage-open) { root.cat-menu-open = false; return accept; }
         if (e.text == Key.Escape && root.mini-picker-open && root.mode == "Calendar" && root.form == "" && !root.help-open && !root.cat-manage-open && !search-input.has-focus) {
             root.mini-toggle-picker();
@@ -375,8 +513,8 @@ export component Desktop inherits Window {
             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 0px : 16px; padding-right: Dir.rtl ? 16px : 0px; spacing: 10px;
                 Image { width: 24px; height: 24px; source: @image-url("../../website/logo-small.svg"); }
                 Label { text: @tr("Bareed"); width: 54px; font-weight: 700; font-size: 16px; }
-                if root.has-account: Action { text: @tr("Sync"); height: 28px;
-                    hint: root.syncing ? @tr("Syncing this mailbox") : @tr("Sync this mailbox now (F9)");
+                if root.has-account: Action { text: @tr("Sync"); show-tip: true; height: 28px;
+                    hint: root.syncing ? @tr("Syncing this mailbox") : (@tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
                     trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
                 Label { text: root.sync-state; color: Colors.muted; width: 110px; font-size: 11px; vertical-alignment: center; }
                 if root.available!="": Action { text: @tr("Update"); primary:true; trigger=>{ root.cmd("Settings"); } }
@@ -406,8 +544,8 @@ export component Desktop inherits Window {
         HorizontalLayout {
             Rectangle { width: 52px; layout-order: Dir.rtl ? 6 : 0; background: Colors.rail;
                 VerticalLayout { padding: 8px; padding-top: 12px; spacing: 8px;
-                    Action { icon: @image-url("icons/compose.svg"); round: true; primary: true; height: 36px; hint: @tr("Compose"); trigger => {root.cmd("Compose");} }
-                    for name[i] in root.pages: Action { icon: root.icons[i]; hint: root.tr-action(name); round: true; selected:root.mode==name; height:34px; trigger=>{root.cmd(name);} }
+                    Action { icon: @image-url("icons/compose.svg"); round: true; primary: true; height: 36px; hint: root.mode == "Mail" || root.mode == "Drafts" ? Toolbar.lookup("Compose").hint : @tr("Compose"); trigger => {root.cmd("Compose");} }
+                    for name[i] in root.pages: Action { icon: root.icons[i]; hint: root.tr-action(name) + (i < 4 ? (Toolbar.mac ? " (Cmd+" : " (Ctrl+") + (i + 1) + ")" : ""); round: true; selected:root.mode==name; height:34px; trigger=>{root.cmd(name);} }
                     Rectangle { }
                     Action { icon:@image-url("icons/settings.svg"); round:true; hint:@tr("Settings");selected: root.mode=="Settings"; height:34px; trigger=>{root.cmd("Settings");} }
                 }
@@ -446,18 +584,21 @@ export component Desktop inherits Window {
                     Rectangle { height:42px;background:Colors.toolbar;
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 10px; padding-right: Dir.rtl ? 10px : 6px; spacing:4px;
                             Label{text:root.heading;font-weight:700;font-size:15px;horizontal-stretch:1;}
-                            // View: Show as conversations, kept for next time.
-                            if root.mode=="Mail" && root.has-account: Action{text:root.conversations ? @tr("Threads") : @tr("List");
-                                hint:root.conversations ? @tr("Showing conversations. Show individual messages") : @tr("Showing individual messages. Show as conversations");
-                                trigger=>{root.show-conversations(!root.conversations);}}
-                            if root.mode=="Mail" && root.has-account: Action{text:@tr("Filter");selected:root.filters-open;
-                                hint:root.filters-open ? @tr("Hide search filters") : @tr("Show search filters");
-                                trigger=>{root.filters-open = !root.filters-open;}}
-                            if root.is-inbox && root.search == "": Action{text:root.focused-enabled ? @tr("Focused") : @tr("All mail");
-                                selected:root.focused-enabled;
-                                hint:root.focused-enabled ? @tr("Focused Inbox is on. Turn off to show all mail together") : @tr("Focused Inbox is off. Turn on Focused and Other tabs");
-                                trigger=>{root.toggle-focused(!root.focused-enabled);}}
-                            Action{text:"↻";width:30px;hint:@tr("Refresh");trigger=>{root.cmd("Refresh");}} }
+                            if root.mode=="Mail" && root.has-account: ToolbarToggle {
+                                command: root.conversations ? "Threads" : "List";
+                                name: @tr("Conversations"); selected: root.conversations;
+                                hint: root.conversations ? @tr("Show individual messages") : @tr("Show as conversations");
+                                trigger=>{root.show-conversations(!root.conversations);} }
+                            if root.mode=="Mail" && root.has-account: ToolbarToggle {
+                                command: "Filter"; name: @tr("Search filters"); selected: root.filters-open;
+                                hint: root.filters-open ? @tr("Hide search filters") : @tr("Show search filters");
+                                trigger=>{root.filters-open = !root.filters-open;} }
+                            if root.is-inbox && root.search == "": ToolbarToggle {
+                                command: root.focused-enabled ? "Focused" : "All mail";
+                                name: @tr("Focused Inbox"); selected: root.focused-enabled;
+                                hint: root.focused-enabled ? @tr("Turn off Focused Inbox") : @tr("Turn on Focused Inbox");
+                                trigger=>{root.toggle-focused(!root.focused-enabled);} }
+                            IconAction { command: "Refresh"; trigger=>{root.cmd("Refresh");} } }
                     }
                     if root.is-inbox && root.focused-enabled && root.search == "": Rectangle { height:36px; background:Colors.toolbar;
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left:8px; padding-right:8px; spacing:4px;
@@ -589,8 +730,8 @@ export component Desktop inherits Window {
                                     Text { text: root.mini-picker-open ? "▴" : "▾"; font-size:10px; color:Colors.muted; vertical-alignment:center; }
                                 }
                             }
-                            if !root.mini-picker-open: Action { text: Dir.rtl ? "›" : "‹"; width:26px; height:26px; hint:@tr("Previous mini-calendar month"); trigger=>{root.mini-shift-month(-1);} }
-                            if !root.mini-picker-open: Action { text: Dir.rtl ? "‹" : "›"; width:26px; height:26px; hint:@tr("Next mini-calendar month"); trigger=>{root.mini-shift-month(1);} }
+                            if !root.mini-picker-open: Action { icon: Dir.rtl ? @image-url("icons/next.svg") : @image-url("icons/previous.svg"); width:26px; height:26px; hint:@tr("Previous mini-calendar month"); trigger=>{root.mini-shift-month(-1);} }
+                            if !root.mini-picker-open: Action { icon: Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg"); width:26px; height:26px; hint:@tr("Next mini-calendar month"); trigger=>{root.mini-shift-month(1);} }
                         }
                         // Mini-month 6x7 day grid
                         if !root.mini-picker-open: VerticalLayout { spacing:2px;
@@ -628,7 +769,7 @@ export component Desktop inherits Window {
                         // Year & 12-month picker (fast jumps across years)
                         if root.mini-picker-open: VerticalLayout { spacing:6px;
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:28px; spacing:3px;
-                                Action { text: Dir.rtl ? "›" : "‹"; width:24px; height:28px; hint:@tr("Previous year"); trigger=>{root.mini-shift-year(-1);} }
+                                Action { icon: Dir.rtl ? @image-url("icons/next.svg") : @image-url("icons/previous.svg"); width:24px; height:28px; hint:@tr("Previous year"); trigger=>{root.mini-shift-year(-1);} }
                                 mini-year-input := LineEdit {
                                     enabled: root.form == "" && !root.cat-manage-open;
                                     horizontal-stretch:1; height:28px;
@@ -640,7 +781,7 @@ export component Desktop inherits Window {
                                     changed has-focus => { root.mini-year-focused = self.has-focus; }
                                 }
                                 Action { text:@tr("Go"); width:32px; height:28px; hint:@tr("Jump to entered year"); trigger=>{root.mini-jump-year(root.mini-picker-year);} }
-                                Action { text: Dir.rtl ? "‹" : "›"; width:24px; height:28px; hint:@tr("Next year"); trigger=>{root.mini-shift-year(1);} }
+                                Action { icon: Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg"); width:24px; height:28px; hint:@tr("Next year"); trigger=>{root.mini-shift-year(1);} }
                             }
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:24px; spacing:2px;
                                 for jump in [
@@ -706,9 +847,6 @@ export component Desktop inherits Window {
                 }
                 // Main calendar workspace (toolbar + view switcher + Month / Day / Work week / Week / Agenda)
                 cal-main := Rectangle { layout-order: 1; horizontal-stretch:1; background:Colors.paper; border-width:1px; border-color:Colors.edge; border-radius:6px; clip:true;
-                    property <string> period-name: root.cal-view == "day" ? @tr("day")
-                        : (root.cal-view == "work-week" || root.cal-view == "week") ? @tr("week")
-                        : root.cal-view == "month" ? @tr("month") : @tr("period");
                     VerticalLayout {
                         // Top toolbar: visible range title, Print, New event (fits cleanly at 870px min-width).
                         Rectangle { height:46px; background:Colors.toolbar;
@@ -717,16 +855,16 @@ export component Desktop inherits Window {
                                     Label { text:root.cal-title; font-size:16px; font-weight:700; height:21px; }
                                     Label { text:root.cal-account; font-size:11px; color:Colors.muted; height:15px; }
                                 }
-                                Action { text:@tr("Print"); min-btn-width:48px; height:30px; hint:@tr("Print calendar (Ctrl+P)"); trigger=>{root.cmd("Print");} }
-                                Action { text:@tr("New event"); primary:true; min-btn-width:82px; height:30px; hint:@tr("New event (Ctrl+N)"); trigger=>{root.cmd("New event");} }
+                                IconAction { command:"Print"; width:28px; height:28px; trigger=>{root.cmd("Print");} }
+                                Action { text:@tr("New event"); primary:true; min-btn-width:82px; height:30px; show-tip:true; hint:Toolbar.lookup("New event").hint; trigger=>{root.cmd("New event");} }
                             }
                         }
                         // Second toolbar strip: Today, Prev/Next, and Outlook-style view switcher (fits inside 372px at 870px window).
                         Rectangle { height:36px; background:Colors.toolbar;
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; padding-left:8px; padding-right:8px; spacing:3px; alignment:start;
-                                Action { text:@tr("Today"); min-btn-width:46px; height:28px; hint:@tr("Go to today (T)"); trigger=>{root.cmd("Today");} }
-                                Action { text: Dir.rtl ? "›" : "‹"; width:24px; height:28px; hint:@tr("Previous {}", cal-main.period-name); trigger=>{root.cmd("Previous period");} }
-                                Action { text: Dir.rtl ? "‹" : "›"; width:24px; height:28px; hint:@tr("Next {}", cal-main.period-name); trigger=>{root.cmd("Next period");} }
+                                IconAction { command:"Today"; width:28px; height:28px; trigger=>{root.cmd("Today");} }
+                                IconAction { command:"Previous period"; width:28px; height:28px; trigger=>{root.cmd("Previous period");} }
+                                IconAction { command:"Next period"; width:28px; height:28px; trigger=>{root.cmd("Next period");} }
                                 Rectangle { width:4px; }
                                 for vw in [
                                     { id: "day", label: @tr("Day"), key: "1", w: 38px },
@@ -735,7 +873,7 @@ export component Desktop inherits Window {
                                     { id: "month", label: @tr("Month"), key: "4", w: 50px },
                                     { id: "agenda", label: @tr("Agenda"), key: "5", w: 56px },
                                 ]: Action {
-                                    text: vw.label;
+                                    text: vw.label; show-tip: true;
                                     height: 28px;
                                     min-btn-width: vw.w;
                                     primary: root.cal-view == vw.id;
@@ -1044,9 +1182,9 @@ export component Desktop inherits Window {
                 Rectangle { width: 224px; layout-order: Dir.rtl ? 0 : 2; background:Colors.list; border-width:1px; border-color:Colors.edge; border-radius:6px;
                     VerticalLayout {
                         Rectangle { height:48px; background:Colors.toolbar;
-                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left: Dir.rtl ? 6px : 10px; padding-right: Dir.rtl ? 10px : 6px; spacing:3px;
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 10px; padding-right: Dir.rtl ? 10px : 6px; spacing:3px;
                                 Label { text:root.agenda-title; font-size:13.5px; font-weight:700; horizontal-stretch:1; }
-                                for action in root.tools: Action { text:root.tr-action(action); visible: action != "New event"; width: action == "New event" ? 0px : self.preferred-width; trigger=>{root.cmd(action);} }
+                                for action in root.tools: IconAction { command:action; visible: action != "New event"; width: action == "New event" ? 0px : 34px; trigger=>{root.cmd(action);} }
                             }
                         }
                         ScrollView { vertical-stretch:1; content-width:self.width;
@@ -1101,9 +1239,21 @@ export component Desktop inherits Window {
             }
             if root.mode != "Calendar": Rectangle { layout-order: Dir.rtl ? 0 : 6; horizontal-stretch:1;background:Colors.paper;border-width:1px;border-color:Colors.edge;border-radius:6px;
                 if root.mode != "Settings": VerticalLayout {
-                    Rectangle {height:40px;background:Colors.toolbar;
+                    // Same height as the list header beside it, so the two line up.
+                    Rectangle {height:42px;background:Colors.toolbar;
                         if root.tools.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; padding-left:8px;padding-right:8px;spacing:3px;alignment:start;
-                            for action in root.tools: Action{text:root.tr-action(action);hint:root.tr-action(action);trigger=>{root.cmd(action);}}
+                            // Groups are split by a thin divider: answers, replies,
+                            // categorize, filing, more. Invitation answers keep their
+                            // words, like Outlook, so they are not misread.
+                            for action[i] in root.tools: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; spacing: 3px;
+                                if i > 0 && (action == "Reply" || action == "Categorize" || action == "Archive" || action == "More"
+                                    || (action == "Trash" && root.tools[i - 1] != "Archive")): Rectangle {
+                                    width: 7px; Rectangle { width: 1px; height: 20px; background: Colors.edge; } }
+                                if action == "Accept" || action == "Tentative" || action == "Decline": Action {
+                                    text: root.tr-action(action); show-tip: true; hint: Toolbar.lookup(action).hint; trigger=>{root.cmd(action);} }
+                                if action != "Accept" && action != "Tentative" && action != "Decline": IconAction {
+                                    command: action; primary: action == "Compose" || action == "New"; trigger=>{root.cmd(action);} }
+                            }
                         }
                     }
                     ScrollView{content-width:self.width;vertical-stretch:1;
@@ -1404,16 +1554,16 @@ export component Desktop inherits Window {
                         if root.form-attach: VerticalLayout {spacing:5px;
                             Label {text:@tr("Select text to format it. Preview shows the formatted message.");color:Colors.muted;font-size:12px;height:18px;}
                             FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; spacing:2px;alignment:start;height:32px;
-                                for style in ["Bold","Italic","Underline","Bullets","Numbers","Small","Large","Clear"]: Action {
-                                    preserve-focus:true; text:root.tr-action(style); min-btn-width:style == "Underline" ? 76px : 57px;
+                                for style in ["Bold","Italic","Underline","Bullets","Numbers","Small","Large","Clear"]: IconAction {
+                                    preserve-focus:true; command:style;
                                     trigger=>{root.format-text(style,writer.anchor-position-byte-offset,writer.cursor-position-byte-offset,"");}
                                 }
                             }
                             FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px;height:32px;
                                 url := LineEdit { placeholder-text:"https://";horizontal-alignment:left;accessible-label:@tr("Link address");horizontal-stretch:1;}
-                                Action {preserve-focus:true;text:@tr("Link");trigger=>{root.format-text("Link",writer.anchor-position-byte-offset,writer.cursor-position-byte-offset,url.text);}}
-                                Action {text:@tr("Insert picture");trigger=>{root.picture(false,writer.cursor-position-byte-offset);}}
-                                Action {text:@tr("Paste picture");trigger=>{root.picture(true,writer.cursor-position-byte-offset);}}
+                                IconAction {preserve-focus:true;command:"Link";trigger=>{root.format-text("Link",writer.anchor-position-byte-offset,writer.cursor-position-byte-offset,url.text);}}
+                                IconAction {preserve-focus:true;command:"Insert picture";trigger=>{root.picture(false,writer.cursor-position-byte-offset);}}
+                                IconAction {preserve-focus:true;command:"Paste picture";trigger=>{root.picture(true,writer.cursor-position-byte-offset);}}
                             }
                             Rectangle {border-width:1px;border-color:writer.has-focus ? Colors.accent : Colors.edge;border-radius:5px;height:174px;
                                 edit-scroll := ScrollView {x:6px;y:6px;width:parent.width - 12px;height:parent.height - 12px;content-width:self.width;
@@ -1507,6 +1657,7 @@ export component Desktop inherits Window {
         }
     }
 
+    Tooltip { bounds-width: root.width; bounds-height: root.height; }
     for index in [0,1,2,3,4,5,6,7]: TouchArea {
         width:index==0||index==1 ? parent.width - 14px : index==2||index==3 ? 4px : 7px;
         height:index==2||index==3 ? parent.height - 14px : index==0||index==1 ? 4px : 7px;

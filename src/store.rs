@@ -1191,7 +1191,7 @@ impl Store {
     }
     pub fn connect_account(&self, mut config: Value) -> Result<String> {
         let provider = val(&config, "/provider");
-        let identity = if provider == "outlook" {
+        let identity = if matches!(provider.as_str(), "outlook" | "proton-native") {
             val(&config, "/homeId")
         } else {
             json!([
@@ -1499,6 +1499,20 @@ impl Store {
         if msg["flagged"] == true {
             keys.push(key(&["list", account, "@star", &sort, id]));
         }
+        let mut secondary = Vec::new();
+        if msg["protonBody"] == true {
+            for (view, member) in [
+                ("5", !matches!(folder.as_str(), "3" | "4")),
+                ("10", msg["flagged"] == true),
+                ("7", msg["protonSent"] == true),
+                ("8", msg["protonDraftFolder"] == true),
+            ] {
+                if member && view != folder {
+                    secondary.push(view);
+                    keys.push(key(&["list", account, view, &sort, id]));
+                }
+            }
+        }
         for cat in msg["categories"]
             .as_array()
             .into_iter()
@@ -1509,6 +1523,9 @@ impl Store {
         }
         for t in self.tokens(&format!("{title} {sender} {address}")) {
             keys.push(key(&["search", account, &folder, &t, &sort, id]));
+            for view in &secondary {
+                keys.push(key(&["search", account, view, &t, &sort, id]));
+            }
         }
         keys.extend(self.thread_keys(account, id, msg, group));
         (keys, brief)
@@ -2237,7 +2254,7 @@ impl Store {
         for row in self.rows(key(&["account"])) {
             let config = self.unpack(&row?.1)?;
             let provider = val(&config, "/provider");
-            if !matches!(provider.as_str(), "imap" | "proton") {
+            if !matches!(provider.as_str(), "imap" | "proton" | "proton-native") {
                 continue;
             }
             let account = val(&config, "/id");
@@ -2409,7 +2426,10 @@ impl Store {
             let (is_imap_like, is_sent) = {
                 let meta = self.account_meta(&mut ctx, account);
                 (
-                    matches!(meta.provider.as_deref(), Some("imap" | "proton")),
+                    matches!(
+                        meta.provider.as_deref(),
+                        Some("imap" | "proton" | "proton-native")
+                    ),
                     meta.is_sent(&folder),
                 )
             };
@@ -3252,6 +3272,9 @@ impl Store {
             }
         }
         let (mut out, mut skip) = (vec![], skip);
+        // A single Proton record can occur in several sorted folder runs.
+        // Identical (date, id) tails are adjacent in the merge.
+        let mut previous = None;
         while !cancelled() {
             let Some(Reverse((sort, i))) = heads.pop() else {
                 break;
@@ -3264,6 +3287,12 @@ impl Store {
             }
             if after.is_some_and(|c| sort.as_slice() <= c) {
                 continue;
+            }
+            if *scope == Scope::All {
+                if previous.as_ref() == Some(&sort) {
+                    continue;
+                }
+                previous = Some(sort.clone());
             }
             let Some(bytes) = snapshot.get(&ptr)? else {
                 continue;
@@ -5008,6 +5037,35 @@ impl Store {
             self.commit(tx)
         })
     }
+    /// A body fetch can finish after a deletion or a flag edit. Update only
+    /// the existing copy, without replaying rules or touching pending actions.
+    pub fn cache_proton_body(&self, account: &str, id: &str, remote: &str, patch: &Value) -> Result<Value> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let raw = tx.get_for_update(Self::record_key(account, "Mail", id), true)?
+                .ok_or("This message is no longer available.")?;
+            let old = self.unpack(&raw)?;
+            if old["remote"] != remote || old["protonBody"] != true || !patch["body"].is_object() {
+                return Err("Proton message changed. Refresh and try again.".into());
+            }
+            let mut msg = old.clone();
+            for field in [
+                "body",
+                "html",
+                "pictureHtml",
+                "protonSignature",
+                "attachments",
+                "hasAttachments",
+            ] {
+                if let Some(value) = patch.get(field) {
+                    msg[field] = value.clone();
+                }
+            }
+            self.write_mail(&tx, account, id, Some(&old), &msg)?;
+            self.commit(tx)?;
+            Ok(msg)
+        })
+    }
     /// Keeps the files downloaded for a message (and notes on any skipped),
     /// unless the message changed remote copy in the meantime.
     pub fn set_attachments(&self, account: &str, id: &str, remote: &str, files: Value, skipped: Value) -> Result<()> {
@@ -5661,6 +5719,14 @@ impl Store {
                 msg[k] = v.clone();
             }
         }
+        // Snapshots do not tell us which drafts were edited or sent since the last cursor.
+        if patch["protonBody"] == true && old.as_ref().is_some_and(|m| m["isDraft"] == true) {
+            for field in ["body", "html", "pictureHtml", "attachments", "attachmentsSkipped", "protonSignature"] {
+                if !patch_obj.contains_key(field) {
+                    msg.as_object_mut().unwrap().remove(field);
+                }
+            }
+        }
         if patch_obj.contains_key("categories") && msg["categories"].is_array() {
             let mut merged = crate::categories::names_of(&msg);
             if let Some(previous) = &old {
@@ -5689,7 +5755,10 @@ impl Store {
         let mut ctx = WriteBatchCtx::default();
         if old.is_none() {
             if msg["inferenceClassification"].is_null()
-                && matches!(self.account_meta(&mut ctx, account).provider.as_deref(), Some("imap" | "proton"))
+                && matches!(
+                    self.account_meta(&mut ctx, account).provider.as_deref(),
+                    Some("imap" | "proton" | "proton-native")
+                )
             {
                 if seeded {
                     let sender = crate::focused::sender_address(&msg);
@@ -5723,7 +5792,12 @@ impl Store {
             let Some(bytes) = self.db.get(hit?.1)? else {
                 continue;
             };
-            let id = val(&self.unpack(&bytes)?, "/id");
+            let brief = self.unpack(&bytes)?;
+            // All Mail also indexes messages owned by other folders.
+            if brief["folder"].as_str().is_some_and(|owner| owner != folder) {
+                continue;
+            }
+            let id = val(&brief, "/id");
             self.retrying(|| self.prune_one(account, folder, seen, &id))?;
         }
         Ok(())
@@ -5755,16 +5829,25 @@ impl Store {
         self.commit(tx)
     }
     pub fn checkpoint_send(&self, account: &str, id: &str, remote: &str) -> Result<()> {
-        self.retrying(|| self.checkpoint_send_once(account, id, remote))
+        self.retrying(|| self.checkpoint_send_once(account, id, remote, "serverSchedule"))
     }
-    fn checkpoint_send_once(&self, account: &str, id: &str, remote: &str) -> Result<()> {
+    pub fn checkpoint_proton(&self, account: &str, id: &str, remote: &str) -> Result<()> {
+        self.retrying(|| self.checkpoint_send_once(account, id, remote, "protonDraft"))
+    }
+    fn checkpoint_send_once(
+        &self,
+        account: &str,
+        id: &str,
+        remote: &str,
+        field: &str,
+    ) -> Result<()> {
         let tx = self.tx();
         let k = Self::record_key(account, "drafts", id);
         let mut d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(STALE_DRAFT)?)?;
         if d["delivery"] != "sending" || remote.is_empty() {
             return Err(STALE_DRAFT.into());
         }
-        d["serverSchedule"] = json!(remote);
+        d[field] = json!(remote);
         tx.put(k, self.pack(&d))?;
         self.commit(tx)
     }

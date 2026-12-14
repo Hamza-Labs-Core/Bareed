@@ -1514,3 +1514,39 @@ msgstr "تم إلغاء الجدولة. اختر إرسال لاحقاً لإع�
 
 msgid "Bareed Setup is waiting to update. Save or cancel the open editor."
 msgstr "مثبّت بريد بانتظار التحديث. احفظ أو ألغِ المحرر المفتوح."
+
+msgid "Enable or disable rule"
+msgstr "تفعيل أو تعطيل القاعدة"
+
+msgid "Previous period"
+msgstr "الفترة السابقة"
+
+msgid "Next period"
+msgstr "الفترة التالية"
+
+msgid "Junk"
+msgstr "البريد العشوائي"
+
+msgid "Sync this mailbox now"
+msgstr "مزامنة صندوق البريد الآن"
+
+msgid "Conversations"
+msgstr "المحادثات"
+
+msgid "Show individual messages"
+msgstr "عرض الرسائل الفردية"
+
+msgid "Show as conversations"
+msgstr "عرض كمحادثات"
+
+msgid "Search filters"
+msgstr "عوامل تصفية البحث"
+
+msgid "Focused Inbox"
+msgstr "علبة الوارد المركزة"
+
+msgid "Turn off Focused Inbox"
+msgstr "إيقاف علبة الوارد المركزة"
+
+msgid "Turn on Focused Inbox"
+msgstr "تشغيل علبة الوارد المركزة"

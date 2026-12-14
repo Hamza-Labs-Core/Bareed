@@ -13,6 +13,7 @@ mod install_paths;
 mod jobs;
 mod pictures;
 mod print;
+mod proton_prompt;
 mod provider;
 mod reader;
 mod reminders;
@@ -170,7 +171,12 @@ impl WorkQueues {
                 "flush-moves" | "due" | "schedule-change" | "account" | "autoconfig" | "sync" | "refresh-organizer"
                 | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
-            Some("categories-create" | "categories-recolor" | "categories-rename" | "categories-delete" | "categories-sync" | "event-categories") => provider == "outlook",
+            Some(
+                "categories-create" | "categories-recolor" | "categories-rename"
+                | "categories-delete" | "categories-sync" | "event-categories",
+            ) => provider == "outlook",
+            Some("proton-purge" | "remove-account") => true,
+            Some("draft" | "print-message" | "print-conversation") => provider == "proton-native",
             Some("classification-override") => provider == "outlook",
             Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => provider != "local",
             _ => false,
@@ -552,7 +558,7 @@ fn workers(
                                 let _ = w.refresh(&ui);
                             } else if let Some(id) = v["draftId"]
                                 .as_str()
-                                .filter(|_| op == "send" && !ui.get_form().is_empty())
+                                .filter(|_| matches!(op.as_str(),"send"|"draft") && !ui.get_form().is_empty())
                             {
                                 w.failed_draft(id, v["revision"].as_u64());
                             }
@@ -591,9 +597,11 @@ fn workers(
                                     "sync" | "refresh-organizer" => "Sync complete.".into(),
                                     "account" => "Account connected.".into(),
                                     "remove-account" => {
+                                        let base = v["notice"].as_str().unwrap_or("Account removed from this computer.");
                                         let note = security::handoff::notice(v["kept"] == true);
-                                        format!("Account removed from this computer. {note}").trim_end().to_owned()
+                                        format!("{base} {note}").trim_end().to_owned()
                                     }
+                                    "proton-purge"=>"Deleted permanently from Proton Mail.".into(),
                                     "run" => format!("{} messages matched.", v["matched"]),
                                     "conversation" | "event-categories" => String::new(),
                                     "categories-create" => "Category created.".into(),
@@ -918,6 +926,7 @@ fn start() -> Result<()> {
     let installed = guard.is_some() && env::args_os().len() == 1;
     let ui = Desktop::new().map_err(|_| "Cannot initialize display")?;
     i18n::apply_ui_lang(&ui);
+    ui.global::<Toolbar>().set_mac(cfg!(target_os = "macos"));
     ui.set_color_presets(workspace::color_presets());
     ui.set_reminders(slint::ModelRc::new(slint::VecModel::<slint::SharedString>::default()));
     ui.on_dismiss_reminder({
@@ -2111,6 +2120,12 @@ fn main() {
     #[cfg(unix)]
     unsafe {
         libc::umask(0o077);
+    }
+    if env::args().nth(1).as_deref() == Some("--proton-prompt") {
+        if proton_prompt::run().is_err() {
+            std::process::exit(1)
+        }
+        return;
     }
     if env::args().nth(1).as_deref() == Some("--provider") {
         provider::main();

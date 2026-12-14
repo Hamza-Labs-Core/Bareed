@@ -981,6 +981,8 @@ impl Workspace {
         );
         let account = acc.id.clone();
         let label = folder.is_some_and(|f| f.2 == "label");
+        let proton_view = acc.provider == "proton-native"
+            && matches!(self.folder.as_str(), "5" | "10" | "7" | "8");
         if base != self.cursor_view {
             // Another view (a new query, scope, filter, folder or account)
             // starts on its first page: its pages start elsewhere, and a
@@ -999,7 +1001,9 @@ impl Workspace {
             query: query.to_string(),
             page: self.page,
             label,
-            conversations: self.conversations && mail,
+            // Proton's All Mail and Starred are secondary views of the same
+            // message, so they share the single-message indexes.
+            conversations: self.conversations && mail && !proton_view,
             expanded: self.expanded.clone(),
             tab,
             inbox_folder: (in_inbox && self.focused_enabled).then(|| self.folder.clone()),
@@ -2007,6 +2011,9 @@ impl Workspace {
                                 .map(|d| crate::i18n::format_mail_datetime(&d.with_timezone(&chrono::Local)))
                                 .unwrap_or_default()
                         );
+                        if let Some(signature) = v["protonSignature"].as_str() {
+                            info.push_str(&format!("  ·  {signature}"));
+                        }
                         if v["wakeAt"].is_number() {
                             info.push_str(&format!(" - {}", crate::i18n::tr1("Wakes {}", &crate::timed::display(&v["wakeAt"]))));
                         }
@@ -2526,8 +2533,17 @@ impl Workspace {
                 ))
             }
             "Unsnooze" => return Ok(Some(self.timed_job("wake", Value::Null)?)),
+            "Empty folder" | "Delete permanently" => {
+                self.dialog(ui, action, vec![], None, &["Cancel", "Permanently delete"]);
+                ui.set_status(if action=="Empty folder" {
+                    "Permanently delete every message in this folder from Proton Mail?"
+                } else { "Permanently delete this message from Proton Mail?" }.into());
+            }
             "More" => {
                 let mut actions = vec!["Toggle read", "Toggle star"];
+                if self.current().provider=="proton-native" && matches!(self.folder.as_str(),"3"|"4") {
+                    actions.extend(["Delete permanently", "Empty folder"]);
+                }
                 if self.role("inbox").as_deref() == Some(&self.folder) {
                     actions.push("Snooze");
                 } else if self.folder == "@snoozed"
@@ -2566,6 +2582,7 @@ impl Workspace {
                     .folders
                     .iter()
                     .filter(|f| f.2 != "label")
+                    .filter(|f| self.current().provider != "proton-native" || !matches!(f.2.as_str(), "all" | "starred" | "sent" | "drafts"))
                     .map(|f| f.1.as_str())
                     .collect();
                 if fs.is_empty() {
@@ -2645,6 +2662,14 @@ impl Workspace {
                 };
                 if matches!(action, "Forward" | "Reply" | "Reply all") {
                     self.draft_base["quoteSource"] = json!(id);
+                    if self.current().provider == "proton-native" && v["remote"].is_string() {
+                        self.draft_base["protonParent"] = v["remote"].clone();
+                        self.draft_base["protonAction"] = json!(match action {
+                            "Reply all" => 1,
+                            "Forward" => 2,
+                            _ => 0,
+                        });
+                    }
                 }
                 let body = signed_body(action, &body, self.current());
                 self.editor = crate::compose::Editor::open(&body, &self.draft_base);
@@ -3016,6 +3041,10 @@ impl Workspace {
             "Remove account" => {
                 return Ok(Some(json!({"op":"remove-account","account":self.picked_account})));
             }
+            "Empty folder" | "Delete permanently" => {
+                return Ok(Some(json!({"op":"proton-purge","id":self.selected_id(),
+                    "body":{"folder":self.folder,"empty":form=="Empty folder"}})));
+            }
             "Signature" => {
                 let text = crate::signature::Signature::clean(ui.get_editor_body().as_str());
                 return Ok(Some(json!({"op":"signature","account":self.settings_account,
@@ -3032,7 +3061,7 @@ impl Workspace {
                     self.dialog(
                         ui,
                         "Advanced setup",
-                        vec![choose("Account type", &[MICROSOFT, "Google", "IMAP / SMTP", "Proton Mail Bridge"])],
+                        vec![choose("Account type", &[MICROSOFT, "Google", "IMAP / SMTP", "Proton Mail Bridge", "Proton Mail"])],
                         None,
                         &["Cancel", "Continue"],
                     );
@@ -3048,7 +3077,7 @@ impl Workspace {
                         json!({"op":"account","body":{"provider":"outlook","loginHint":email}}),
                     )),
                     Preset::Proton => {
-                        self.setup_form("Proton Mail Bridge", &json!({}), false, ui);
+                        self.proton_form(ui);
                         Ok(None)
                     }
                     Preset::Imap(settings) if settings["imapHost"] == "imap.gmail.com" => {
@@ -3067,6 +3096,7 @@ impl Workspace {
             }
             "Advanced setup" => {
                 return match f(0).as_str() {
+                    "Proton Mail" => { self.proton_form(ui); Ok(None) }
                     "Google" => {
                         self.google_setup(ui);
                         Ok(None)
@@ -3081,6 +3111,15 @@ impl Workspace {
                         Ok(None)
                     }
                 };
+            }
+            "Proton Mail" => {
+                if f(0).is_empty() || self.fields[1].value.is_empty() {
+                    return Err("Enter your Proton username and password.".into());
+                }
+                return Ok(Some(
+                    json!({"op":"account","body":{"provider":"proton-native","email":f(0),
+                    "password":self.fields[1].value.as_str()}}),
+                ));
             }
             "Google" => {
                 self.setup_email = f(0);
@@ -3689,14 +3728,22 @@ impl Workspace {
                 .flatten()
                 .map(|a| Attachment {
                     name: val(a, "/name").into(),
-                    size: crate::attachments::size_label(a["size"].as_u64().unwrap_or(0)).into(),
+                    size: {
+                        let mut label =
+                            crate::attachments::size_label(a["size"].as_u64().unwrap_or(0));
+                        if let Some(status) = a["protonSignature"].as_str() {
+                            label.push_str(&format!(" - {status}"));
+                        }
+                        label.into()
+                    },
                     risky: a["risky"] == true,
                 })
                 .collect(),
         ));
         // Microsoft Graph sync keeps only that files exist; they download on request.
         ui.set_attachment_download(
-            v["hasAttachments"] == true && v["attachmentsCached"] != true && self.current().provider == "outlook",
+            v["hasAttachments"] == true && v["attachmentsCached"] != true
+                && matches!(self.current().provider.as_str(), "outlook" | "proton-native"),
         );
         let skipped: Vec<String> = v["attachmentsSkipped"]
             .as_array()
@@ -3865,6 +3912,22 @@ impl Workspace {
             Some(i) => self.open_row(i, ui),
             None => Ok(()),
         }
+    }
+    fn proton_form(&mut self, ui: &Desktop) {
+        let secret = |name: &str| Field {
+            secret: true,
+            ..field(name, String::new())
+        };
+        self.dialog(
+            ui,
+            "Proton Mail",
+            vec![
+                field("Email or username", self.setup_email.clone()),
+                secret("Password"),
+            ],
+            None,
+            &["Cancel", "Sign in"],
+        );
     }
     pub fn selected_id(&self) -> String {
         self.selected_id.clone()
@@ -4119,6 +4182,7 @@ fn newest_auto_replies(shown: &mut std::collections::HashMap<String, u64>, accou
 pub fn provider_label(provider: &str) -> &'static str {
     match provider {
         "proton" => "Proton Mail Bridge",
+        "proton-native" => "Proton Mail",
         "outlook" => "Microsoft (Outlook.com / Microsoft 365)",
         "local" => crate::i18n::tr("On this computer"),
         _ => "IMAP / SMTP",
