@@ -18,6 +18,7 @@ path = "packaging/installer.rs"
 required-features = ["installer"]
 
 [dependencies]
+i-slint-core = { version = "=1.19.1", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 url = "2.5"
 psl = "2"

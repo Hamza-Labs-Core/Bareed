@@ -643,6 +643,57 @@ fn ipc_connect_timeout_keeps_660s_for_non_grant_and_90s_for_oauth_grant() {
     );
 }
 
+fn read_source(s: &Store, config: &Value, remote: &str, export: bool, out: &mut impl Write) -> Result<bool> {
+    use base64::Engine;
+    let mut transport = Transport::open(s, config, json!({"op":"message-source","remote":remote,"export":export}))?;
+    let mut count = 0u64;
+    loop {
+        let event = checked(transport.read()?)?;
+        if event["tooLarge"] == true && !export { return Ok(false); }
+        if let Some(done) = event["done"].as_u64() {
+            if count == 0 || count != done { return Err("Incomplete message source.".into()); }
+            return Ok(true);
+        }
+        let data = event["source"].as_str().ok_or("Missing message source.")?;
+        let chunk = base64::engine::general_purpose::STANDARD.decode(data)?;
+        count += chunk.len() as u64;
+        if !export && count > crate::provider::SOURCE_LIMIT as u64 { return Ok(false); }
+        out.write_all(&chunk)?;
+    }
+}
+
+pub fn message_source(s: &std::sync::Arc<Store>, account: &str, id: &str) -> Result<crate::message_view::Source> {
+    use crate::message_view::Source;
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    let message = s.record(account, "Mail", id)?;
+    let config = s.config(account)?;
+    let remote = val(&message, "/remote");
+    if remote.trim().is_empty() || config["provider"] == "sample" {
+        return Ok(Source::new(crate::message_view::local(&message, true)?));
+    }
+    let mut bytes = Vec::new();
+    if message["size"].as_u64().is_some_and(|n| n > crate::provider::SOURCE_LIMIT as u64)
+        || !read_source(s, &config, &remote, false, &mut bytes)? {
+        return Ok(Source::remote(s.clone(), account, id, remote));
+    }
+    Ok(Source::new(bytes))
+}
+
+pub fn save_message_source(s: &Store, account: &str, id: &str, remote: &str, path: &std::path::Path) -> Result<()> {
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    if s.record(account, "Mail", id)?["remote"] != remote {
+        return Err("The message has moved. Sync and open it again.".into());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or("Missing destination folder.")?)?;
+    read_source(s, &s.config(account)?, remote, true, &mut file)?;
+    file.flush()?;
+    let _ = crate::attachments::mark_downloaded(file.path());
+    file.persist(path)?;
+    Ok(())
+}
+
 fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
     let mut t = Transport::open(s, c, req)?;
     checked(t.read()?)
@@ -2681,13 +2732,14 @@ pub fn inline_pictures(s: &Store, account: &str, id: &str, selection: Selection<
 pub fn policy_headers(s: &Store, account: &str, id: &str, selection: Selection<'_>) -> Result<Value> {
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
-    policy_headers_locked(s, account, id, Some(selection))
+    policy_headers_locked(s, account, id, Some(selection), None)
 }
 fn policy_headers_locked(
     s: &Store,
     account: &str,
     id: &str,
     selection: Option<Selection<'_>>,
+    fetched_headers: Option<(&str, &str)>,
 ) -> Result<Value> {
     let config = s.config(account)?;
     let provider = val(&config, "/provider");
@@ -2701,6 +2753,15 @@ fn policy_headers_locked(
     let remote = required(&msg, "/remote")?;
     if outdated(selection) {
         return Err("Selection changed.".into());
+    }
+    // Details already fetched the outer Header. Cache the same evidence without
+    // retrieving the encrypted body a second time, or unlocking any keys.
+    if let Some((expected, raw)) = fetched_headers {
+        if expected != remote { return Err("The message moved while reading headers.".into()); }
+        let mut patch = json!({});
+        let parsed = mail_parser::MessageParser::default().parse_headers(raw.as_bytes());
+        crate::pictures::apply_policy_headers(&mut patch, parsed.iter().flat_map(|m| m.headers_raw()));
+        return s.cache_policy_headers(account, id, &remote, &patch);
     }
     // Outlook Graph has an explicit `policy-headers` operation (`0x007D` + `0x4076`).
     // Native Proton has no header-only endpoint, so cached messages with obsolete
@@ -3214,14 +3275,21 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             call(s, &config, json!({"op":"purge","remote":remote,"folder":folder}))?;
             return sync(s, account, now);
         }
-        "message-source" | "message-details" => {
-            let message = s.record(account, "Mail", &id)?;
+        "message-details" => {
+            let mut message = s.record(account, "Mail", &id)?;
             let config = s.config(account)?;
+            if val(&message, "/remote").trim().is_empty() || config["provider"] == "sample" {
+                return crate::message_view::details_with_host(&crate::message_view::local(&message, false)?, &message, &config, None);
+            }
             let remote = required(&message, "/remote")?;
-            let response = call(s, &config, json!({"op":"message-source", "remote":remote}))?;
-            if op == "message-source" { return Ok(response); }
-            let bytes = crate::message_view::decode(&response)?;
-            return crate::message_view::details(&bytes, &message, &config);
+            let response = call(s, &config, json!({"op":"message-headers", "remote":remote}))?;
+            let headers = response["headers"].as_str().ok_or("Missing message headers.")?;
+            if config["provider"] == "proton-native" && message["policyEvidenceVersion"].as_u64()
+                != Some(crate::pictures::POLICY_EVIDENCE_VERSION) {
+                message = policy_headers_locked(s, account, &id, None, Some((&remote, headers)))?;
+            }
+            return crate::message_view::details_with_host(headers.as_bytes(), &message, &config,
+                s.trusted_auth_host(account)?.as_deref());
         }
         "download-attachments" => return download_attachments(s, account, &id),
         "open-attachment" | "save-attachment" => {

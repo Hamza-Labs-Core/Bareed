@@ -254,13 +254,37 @@ impl Graph {
         }
         Ok((Some(value), read))
     }
-    pub(super) fn source(&self, remote: &str) -> Result<Vec<u8>> {
+    pub(super) fn message_headers(&self, remote: &str) -> Result<String> {
+        let path = format!("/me/messages/{}", quote(remote));
+        let msg = self.req("GET", &path, &[("$select", "internetMessageHeaders")], None)?;
+        let mut headers = String::new();
+        for field in msg["internetMessageHeaders"].as_array().ok_or("Missing Microsoft message headers.")? {
+            let (Some(name), Some(value)) = (field["name"].as_str(), field["value"].as_str()) else { continue };
+            if name.is_empty() || !name.bytes().all(|c| c.is_ascii_graphic() && c != b':') { continue; }
+            headers.push_str(name);
+            headers.push_str(": ");
+            // A value with embedded line breaks must not inject another header.
+            for line in value.split(['\r', '\n']).filter(|s| !s.is_empty()) {
+                headers.push_str(line);
+                headers.push(' ');
+            }
+            headers.push_str("\r\n");
+        }
+        headers.push_str("\r\n");
+        Ok(headers)
+    }
+
+    pub(super) fn source(&self, io: &mut super::Io, remote: &str, export: bool) -> Result<()> {
         let path = format!("/me/messages/{}/$value", quote(remote));
         let mut response = self.call("GET", &path, &[], None)??;
         if response.status().as_u16() != 200 {
             return Err(format!("Could not download message source (HTTP {}).", response.status()).into());
         }
-        Ok(response.body_mut().with_config().limit(super::SOURCE_LIMIT as u64).read_to_vec()?)
+        if !export && response.headers().get("content-length")
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).is_some_and(|n| n > super::SOURCE_LIMIT as u64) {
+            return io.emit(&json!({"tooLarge":true}));
+        }
+        super::emit_source(io, response.body_mut().as_reader(), export)
     }
 
     pub fn copy_message(&self, remote: &str, destination: &str) -> Result<()> {

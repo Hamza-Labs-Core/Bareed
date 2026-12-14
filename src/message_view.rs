@@ -1,15 +1,87 @@
 //! Read-only message inspection. Decode, parse and paginate on the provider worker.
 use crate::{attachments, pictures, store::val, workspace::model, Desktop, Result};
-use base64::Engine;
 use serde_json::{json, Value};
 use slint::{ComponentHandle, SharedString};
 use std::sync::Arc;
 
-pub fn decode(response: &Value) -> Result<Vec<u8>> {
-    let encoded = response["source"]
-        .as_str()
-        .ok_or("Missing message source.")?;
-    Ok(base64::engine::general_purpose::STANDARD.decode(encoded)?)
+// There is no wire copy for unsynced or sample mail. Include only fields
+// actually present, without synthesizing dates, message ids or trace headers.
+pub fn local(record: &Value, with_body: bool) -> Result<Vec<u8>> {
+    use mail_builder::mime::MimePart;
+    let clean = |v: &Value| v.as_str().unwrap_or("").replace(['\r', '\n'], " ");
+    let mut headers = String::from("X-Bareed-Source: reconstructed from local record\r\n");
+    for (name, key) in [
+        ("From", "from"),
+        ("Sender", "sender"),
+        ("To", "toRecipients"),
+        ("Cc", "ccRecipients"),
+        ("Reply-To", "replyTo"),
+    ] {
+        let mut values = Vec::new();
+        for addr in record[key]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(&record[key]))
+        {
+            let email = clean(&addr["emailAddress"]["address"]);
+            let display = clean(&addr["emailAddress"]["name"]);
+            if !email.is_empty() {
+                values.push(if display.is_empty() {
+                    email
+                } else {
+                    format!(
+                        "\"{}\" <{email}>",
+                        display.replace('\\', "\\\\").replace('"', "\\\"")
+                    )
+                });
+            }
+        }
+        if !values.is_empty() {
+            headers.push_str(&format!("{name}: {}\r\n", values.join(", ")));
+        }
+    }
+    for (name, key) in [("Subject", "subject"), ("Message-ID", "internetMessageId")] {
+        let value = clean(&record[key]);
+        if !value.is_empty() {
+            headers.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    if let Ok(date) = chrono::DateTime::parse_from_rfc3339(&clean(&record["sentDateTime"])) {
+        headers.push_str(&format!("Date: {}\r\n", date.to_rfc2822()));
+    }
+    if !with_body {
+        headers.push_str("\r\n");
+        return Ok(headers.into_bytes());
+    }
+    headers.push_str("MIME-Version: 1.0\r\n");
+    let mut out = headers.into_bytes();
+    let mut parts = vec![MimePart::new(
+        "text/plain",
+        record["body"]["content"].as_str().unwrap_or(""),
+    )];
+    for file in record["attachments"].as_array().into_iter().flatten() {
+        use base64::Engine;
+        if let Some(data) = file["contentBytes"].as_str() {
+            let name = attachments::safe_name(&val(file, "/name"));
+            let kind =
+                attachments::content_type_or(file["contentType"].as_str().unwrap_or(""), &name)
+                    .to_owned();
+            parts.push(
+                MimePart::new(
+                    kind,
+                    base64::engine::general_purpose::STANDARD.decode(data)?,
+                )
+                .attachment(name),
+            );
+        }
+    }
+    if parts.len() == 1 {
+        parts.remove(0)
+    } else {
+        MimePart::new("multipart/mixed", parts)
+    }
+    .write_part(&mut out);
+    Ok(out)
 }
 
 fn addresses(list: Option<&mail_parser::Address<'_>>) -> String {
@@ -26,27 +98,36 @@ fn addresses(list: Option<&mail_parser::Address<'_>>) -> String {
         .join(", ")
 }
 
+#[cfg(test)]
 pub fn details(raw: &[u8], record: &Value, config: &Value) -> Result<Value> {
+    details_with_host(raw, record, config, config["imapHost"].as_str())
+}
+
+pub fn details_with_host(
+    raw: &[u8],
+    record: &Value,
+    config: &Value,
+    host: Option<&str>,
+) -> Result<Value> {
     let m = mail_parser::MessageParser::default()
         .parse_headers(raw)
         .ok_or("Missing message headers.")?;
     let mut evidence = json!({});
     pictures::apply_policy_headers(&mut evidence, m.headers_raw());
-    // Only Proton's outer delivery headers are receiver evidence. Its decrypted
-    // MIME entity may itself contain sender-supplied Authentication-Results.
-    let trusted = if config["provider"] == "proton-native" {
-        record
-    } else {
-        &evidence
-    };
+    // The provider supplies only the outer delivery headers, even for
+    // message/rfc822. A previously cached verdict may no longer be current.
     let policy = pictures::policy_input_from_map(
         "",
-        trusted.as_object().ok_or("Invalid message record.")?,
+        evidence.as_object().ok_or("Invalid message record.")?,
         None,
         pictures::ReceivingProvider::from_account_config(config),
         "",
     );
-    let auth = pictures::authentication_results(&policy.auth_headers, config);
+    let auth = pictures::authentication_results(
+        &policy.auth_headers,
+        pictures::ReceivingProvider::from_account_config(config),
+        host,
+    );
     // Received is prepended by each relay. Retain signed differences for clock skew.
     let mut received = m.received_all().collect::<Vec<_>>();
     received.reverse();
@@ -73,11 +154,12 @@ pub fn details(raw: &[u8], record: &Value, config: &Value) -> Result<Value> {
         "fields":[addresses(m.from()), addresses(m.sender()), addresses(m.reply_to()),
             addresses(m.to()), addresses(m.cc()), m.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
             received, m.message_id().map(|id| format!("<{id}>")).unwrap_or_default()],
-        "size":raw.len(), "auth":auth, "hops":hops
+        "size":record["size"], "auth":auth, "hops":hops
     }))
 }
 
 pub fn show_details(ui: &Desktop, result: &Value) {
+    ui.set_status(Default::default());
     let fields = result["fields"]
         .as_array()
         .into_iter()
@@ -88,8 +170,8 @@ pub fn show_details(ui: &Desktop, result: &Value) {
     ui.set_message_bytes(
         result["size"]
             .as_u64()
+            .map(|size| size.to_string())
             .unwrap_or_default()
-            .to_string()
             .into(),
     );
     ui.set_message_auth(model(
@@ -116,15 +198,73 @@ pub fn show_details(ui: &Desktop, result: &Value) {
     ui.set_message_hops(model(hops));
 }
 
+#[derive(Clone)]
+enum Export {
+    Text(SharedString),
+    Bytes(Arc<Vec<u8>>),
+    Remote(Arc<crate::store::Store>, String, String, String),
+}
+
+impl Export {
+    fn save(&self, path: &std::path::Path) -> Result<()> {
+        match self {
+            Self::Text(text) => attachments::write(path, text.as_bytes()),
+            Self::Bytes(bytes) => attachments::write(path, bytes),
+            Self::Remote(store, account, id, remote) => {
+                crate::jobs::save_message_source(store, account, id, remote, path)
+            }
+        }
+    }
+}
+
 pub struct Source {
-    bytes: Arc<Vec<u8>>,
+    export: Export,
     text: SharedString,
     offsets: Vec<usize>,
 }
 
 impl Source {
+    fn large(export: Export) -> Self {
+        Self {
+            export,
+            text: Default::default(),
+            offsets: vec![0],
+        }
+    }
+
+    pub fn remote(
+        store: Arc<crate::store::Store>,
+        account: &str,
+        id: &str,
+        remote: String,
+    ) -> Self {
+        Self::large(Export::Remote(store, account.into(), id.into(), remote))
+    }
+
     pub fn new(bytes: Vec<u8>) -> Self {
-        let text = SharedString::from(String::from_utf8_lossy(&bytes).as_ref());
+        use crate::provider::SOURCE_LIMIT;
+        if bytes.len() > SOURCE_LIMIT {
+            return Self::large(Export::Bytes(Arc::new(bytes)));
+        }
+        let (text, export) = if let Ok(valid) = std::str::from_utf8(&bytes) {
+            let text = SharedString::from(valid);
+            (text.clone(), Export::Text(text))
+        } else {
+            let mut text = SharedString::default();
+            for chunk in bytes.utf8_chunks() {
+                let replacement = if chunk.invalid().is_empty() {
+                    ""
+                } else {
+                    "�"
+                };
+                if text.len() + chunk.valid().len() + replacement.len() > SOURCE_LIMIT {
+                    return Self::large(Export::Bytes(Arc::new(bytes)));
+                }
+                text.push_str(chunk.valid());
+                text.push_str(replacement);
+            }
+            (text, Export::Bytes(Arc::new(bytes)))
+        };
         // Avoid laying out a multi-megabyte base64 attachment in one TextEdit.
         let mut offsets = vec![0];
         let mut start = 0;
@@ -142,7 +282,7 @@ impl Source {
             start = end;
         }
         Self {
-            bytes: Arc::new(bytes),
+            export,
             text,
             offsets,
         }
@@ -150,7 +290,7 @@ impl Source {
 
     pub fn show(self, ui: &Desktop) {
         let Self {
-            bytes,
+            export,
             text,
             offsets,
         } = self;
@@ -165,7 +305,19 @@ impl Source {
             }
             .into(),
         );
-        ui.set_source_text(text.clone());
+        ui.set_status(Default::default());
+        ui.set_source_too_large(pages == 0);
+        let copy = text.clone();
+        ui.on_copy_source(move || {
+            if !copy.is_empty() {
+                if let Some(context) = i_slint_core::SlintContext::current() {
+                    context.platform().set_clipboard_text(
+                        copy.as_str(),
+                        slint::platform::Clipboard::DefaultClipboard,
+                    );
+                }
+            }
+        });
         ui.on_source_page(move |page| {
             let i = page.max(0) as usize;
             if i >= pages {
@@ -185,13 +337,13 @@ impl Source {
                 .save_file();
             let mut generation = 0;
             crate::with_state(|w| generation = w.form_version);
-            let bytes = bytes.clone();
+            let export = export.clone();
             let weak = weak.clone();
             std::thread::spawn(move || {
                 let Some(file) = attachments::block_on(dialog) else {
                     return;
                 };
-                let result = attachments::write(file.path(), &bytes).map_err(|e| e.to_string());
+                let result = export.save(file.path()).map_err(|e| e.to_string());
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     crate::with_state(|w| {
                         if generation == w.form_version && ui.get_form() == "View message source" {
@@ -209,7 +361,8 @@ impl Source {
 
 pub fn clear(ui: &Desktop) {
     ui.set_source_pages(0);
-    ui.set_source_text(SharedString::default());
+    ui.set_source_too_large(false);
+    ui.on_copy_source(|| {});
     ui.on_source_page(|_| SharedString::default());
     ui.on_save_source(|_| {});
     ui.set_message_fields(Default::default());
@@ -219,13 +372,13 @@ pub fn clear(ui: &Desktop) {
 }
 
 #[test]
-fn proton_details_ignore_inner_verdicts() {
+fn proton_details_use_fresh_outer_verdicts() {
     let raw =
         b"Authentication-Results: mail.proton.me; dkim=pass\r\nFrom: sender@example.org\r\n\r\n";
     let config = json!({"provider":"proton-native"});
     assert_eq!(
-        details(raw, &json!({}), &config).unwrap()["auth"],
-        json!({})
+        details(raw, &json!({}), &config).unwrap()["auth"]["dkim"],
+        "pass"
     );
     let mut outer = json!({});
     pictures::apply_policy_headers(
@@ -234,7 +387,7 @@ fn proton_details_ignore_inner_verdicts() {
     );
     assert_eq!(
         details(raw, &outer, &config).unwrap()["auth"]["dkim"],
-        "fail"
+        "pass"
     );
 }
 
@@ -244,6 +397,6 @@ fn source_export_keeps_original_octets() {
     let file = dir.path().join("mail.eml");
     let bytes = b"Content-Type: text/plain; charset=iso-8859-1\r\n\r\ncaf\xe9";
     let source = Source::new(bytes.to_vec());
-    attachments::write(&file, &source.bytes).unwrap();
+    source.export.save(&file).unwrap();
     assert_eq!(std::fs::read(file).unwrap(), bytes);
 }

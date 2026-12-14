@@ -620,7 +620,16 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     for (i, (_, uid, raw, date)) in msgs.into_iter().filter(|m| m.0 == selected && set.contains(&m.1)).enumerate() {
                         let flags = if raw == INVOICE { current_flags(&s) } else { String::new() };
                         let n = i + 1;
-                        if upper.contains("X-GM-MSGID") && s.gmail_extension && !s.omit_gmail_id {
+                        if upper.ends_with("(UID RFC822.SIZE)") {
+                            c.say(&format!("* {n} FETCH (UID {uid} RFC822.SIZE {})",raw.len()));
+                        } else if let Some(range) = upper.split("BODY.PEEK[]<").nth(1) {
+                            let (offset,len) = range.split('>').next().unwrap().split_once('.').unwrap();
+                            let start = offset.parse::<usize>().unwrap();
+                            let data = &raw[start..start + len.parse::<usize>().unwrap()];
+                            c.say(&format!("* {n} FETCH (UID {uid} BODY[]<{start}> {{{}}}",data.len()));
+                            c.send(data);
+                            c.say(")");
+                        } else if upper.contains("X-GM-MSGID") && s.gmail_extension && !s.omit_gmail_id {
                             c.say(&format!("* {n} FETCH (UID {uid} X-GM-MSGID 9876543210123456789 FLAGS ({flags}))"));
                         } else if upper.contains("BODY.PEEK[HEADER.FIELDS") {
                             let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 2);

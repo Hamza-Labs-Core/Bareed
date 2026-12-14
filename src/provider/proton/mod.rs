@@ -409,6 +409,12 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
         _ => {}
     }
     api.channel = Some(io.clone());
+    if op == "message-headers" {
+        let remote = required(data, "/remote")?;
+        let reply = api.get(&format!("/mail/v4/messages/{}", quote(&remote)))?;
+        let headers = reply["Message"]["Header"].as_str().ok_or("Missing Proton message headers.")?;
+        return io.emit(&json!({"headers":format!("{}\r\n\r\n", headers.trim_end())}));
+    }
     let users = api.get("/core/v4/users")?;
     match op.as_str() {
         "sync" => api.sync(io, &data["cursors"]),
@@ -421,7 +427,13 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
             |_, remote, action| api.apply(remote, action),
             |_, remote| api.locate(remote),
         ),
-        "message-source" => super::emit_source(io, &api.source(&users, &required(data, "/remote")?)?),
+        "message-source" => {
+            let export = data["export"] == true;
+            match api.source(&users, &required(data, "/remote")?, export)? {
+                Some(bytes) => super::emit_source(io, bytes.as_slice(), export),
+                None => io.emit(&json!({"tooLarge":true})),
+            }
+        }
         "attachments" | "body" => {
             io.emit(&api.fetch(&users, &required(data, "/remote")?, op == "attachments")?)
         }

@@ -21,12 +21,31 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
-// Base64 keeps MIME octets intact on the newline-delimited JSON channel.
-const SOURCE_LIMIT: usize = 128 * 1024 * 1024;
-fn emit_source(io: &mut Io, bytes: &[u8]) -> Result<()> {
+pub(crate) const SOURCE_LIMIT: usize = 32 * 1024 * 1024;
+
+// Bound each IPC line independently of message size. The receiver commits
+// an export only after the final byte count has been verified.
+fn source_chunk(io: &mut Io, bytes: &[u8]) -> Result<()> {
     use base64::Engine;
-    if bytes.is_empty() || bytes.len() > SOURCE_LIMIT { return Err("Invalid message source size.".into()); }
-    io.emit(&json!({"source":base64::engine::general_purpose::STANDARD.encode(bytes)}))
+    for chunk in bytes.chunks(48 * 1024) {
+        io.emit(&json!({"source":base64::engine::general_purpose::STANDARD.encode(chunk)}))?;
+    }
+    Ok(())
+}
+
+fn emit_source(io: &mut Io, mut input: impl std::io::Read, export: bool) -> Result<()> {
+    let mut buf = vec![0; 48 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 { break; }
+        total += n as u64;
+        if !export && total > SOURCE_LIMIT as u64 {
+            return io.emit(&json!({"tooLarge":true}));
+        }
+        source_chunk(io, &buf[..n])?;
+    }
+    io.emit(&json!({"done":total}))
 }
 
 /// The provider may have delivered a message even though the call failed.
@@ -659,7 +678,8 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     g.send(&data["body"])?;
                     io.emit(&json!({"ok":true}))
                 }
-                "message-source" => emit_source(io, &g.source(&val(&data, "/remote"))?),
+                "message-headers" => io.emit(&json!({"headers":g.message_headers(&val(&data, "/remote"))?})),
+                "message-source" => g.source(io, &val(&data, "/remote"), data["export"] == true),
                 "attachments" if data["inline"] == true => io.emit(&g.inline_pictures(&val(&data, "/remote"))?),
                 "policy-headers" => io.emit(&json!({"policy": g.policy_headers(&val(&data, "/remote"))?})),
                 "schedule-state" => io.emit(&json!({"state":g.schedule_state(&val(&data,"/remote"))?})),
@@ -796,7 +816,13 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 google::with_auth(io, &mut config, env, imap::open)?
             };
             let result = match op.as_str() {
-                "message-source" => emit_source(io, &imap::source(&mut c, &val(&data, "/remote"))?),
+                "message-headers" => {
+                    let uid = imap::select_source(&mut c, &val(&data, "/remote"))?;
+                    let headers = c.fetch(&[uid], "(UID BODY.PEEK[HEADER])")?.remove(&uid)
+                        .and_then(|f| f.body).ok_or("Missing IMAP message headers.")?;
+                    io.emit(&json!({"headers":String::from_utf8_lossy(&headers)}))
+                }
+                "message-source" => imap::source(&mut c, io, &val(&data, "/remote"), data["export"] == true),
                 "copy-message" => {
                     let result = imap::apply(&config, &mut c, &val(&data, "/remote"),
                         &json!({"type":"copy","value":data["destination"]}), |_| Ok(()))?;

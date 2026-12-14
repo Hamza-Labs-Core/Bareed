@@ -55,6 +55,72 @@ enum ArchiveCase {
 }
 
 #[test]
+fn inspection_imap_details_only_fetch_headers() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState::default()));
+    let config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::store::Store::open(dir.path()).unwrap();
+    let account = db.connect_account(config).unwrap();
+    let remote = imap::remote_key("INBOX", 42, 7);
+    db.merge_remote(&account, &remote, &json!({"folder":"INBOX","size":98765}), &[]).unwrap();
+    let id = db.remote_id(&account, &remote).unwrap().unwrap();
+    let details = crate::jobs::execute(&db, &account, json!({"op":"message-details","id":id})).unwrap();
+    let log = &state.lock().unwrap().commands;
+    assert!(!log.iter().any(|s| s.contains("BODY.PEEK[]")), "details fetched the entire body");
+    assert!(log.iter().any(|s| s.contains("BODY.PEEK[HEADER]")));
+    assert_eq!(details["size"], 98765);
+    assert!(details["fields"][0].as_str().unwrap().contains("bills@"));
+}
+
+#[test]
+fn inspection_imap_large_source_checks_size_before_body() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        large_inbox: 7, body_size: Some(33 << 20), ..Default::default()
+    }));
+    let config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+    let (events, result) = run_with(json!({"op":"message-source","remote":imap::remote_key("INBOX",42,7),"config":config}), &[]);
+    result.unwrap();
+    let log = &state.lock().unwrap().commands;
+    assert!(!log.iter().any(|s| s.contains("BODY.PEEK[]")), "33 MiB preview fetched the body");
+    assert!(log.iter().any(|s| s.contains("RFC822.SIZE")));
+    assert_eq!(events[0]["tooLarge"], true);
+}
+
+#[test]
+fn inspection_imap_streamed_export_preserves_octets() {
+    let cert = cert();
+    let mut raw = INVOICE.to_vec();
+    raw.extend((0..(1 << 20)).map(|i| i as u8));
+    let state = Arc::new(Mutex::new(ImapState {
+        extra: vec![("INBOX".into(), 8, raw.clone(), INVOICE_DATE.into())], ..Default::default()
+    }));
+    let config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::store::Store::open(dir.path()).unwrap();
+    let account = db.connect_account(config).unwrap();
+    let remote = imap::remote_key("INBOX", 42, 8);
+    db.merge_remote(&account, &remote, &json!({"folder":"INBOX"}), &[]).unwrap();
+    let id = db.remote_id(&account, &remote).unwrap().unwrap();
+    let path = dir.path().join("saved.eml");
+    std::fs::write(&path, b"previous").unwrap();
+    assert!(crate::jobs::save_message_source(&db,&account,&id,"other",&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+    crate::jobs::save_message_source(&db,&account,&id,&remote,&path).unwrap();
+    assert!(std::fs::read(path).unwrap() == raw);
+    assert_eq!(state.lock().unwrap().commands.iter().filter(|s|s.contains("BODY.PEEK[]<")).count(),2);
+}
+
+#[test]
+fn inspection_literal_imap_host_cannot_authenticate() {
+    let raw = b"Authentication-Results: 127.0.0.1; dkim=pass\r\nFrom: a@b.test\r\n\r\n";
+    let config = json!({"provider":"imap","imapHost":"127.0.0.1"});
+    let details = crate::message_view::details(raw, &json!({}), &config).unwrap();
+    assert!(details["auth"]["dkim"].is_null(), "loopback received a pass chip: {}", details["auth"]);
+}
+
+#[test]
 fn ribbon_flyout_graph_details_trust_and_delay() {
     let raw = concat!(
         "Authentication-Results: spf=pass; dkim/1=fail; dmarc=pass; compauth=fail\r\n",
@@ -64,18 +130,28 @@ fn ribbon_flyout_graph_details_trust_and_delay() {
         "From: Ann <ann@example.test>\r\nSender: bob@example.test\r\nReply-To: r@example.test\r\n",
         "To: to@example.test\r\nCc: cc@example.test\r\nDate: Wed, 9 Dec 2026 08:59:00 +0000\r\n",
         "Message-ID: <a@example.test>\r\n\r\nhello");
-    let (base, _) = http_bytes(move |_| (200, vec![], raw.as_bytes().to_vec()));
+    let (base, log) = http_bytes(move |req| {
+        if req.path.ends_with("/$value") { return (200, vec![], raw.as_bytes().to_vec()); }
+        let headers = raw.lines().take_while(|line| !line.is_empty()).map(|line| {
+            let (name, value) = line.split_once(": ").unwrap();
+            json!({"name":name,"value":value})
+        }).collect::<Vec<_>>();
+        (200, vec![], json!({"internetMessageHeaders":headers}).to_string().into_bytes())
+    });
     let dir = tempfile::tempdir().unwrap();
     let db = crate::store::Store::open(dir.path()).unwrap();
     let mut config = outlook(&base, &base);
     config["homeId"] = json!("fixture");
     let account = db.connect_account(config).unwrap();
-    db.merge_remote(&account, "m", &json!({"folder":"Inbox","subject":"hello","receivedDateTime":"2026-12-09T09:00:14Z"}), &[]).unwrap();
+    db.merge_remote(&account, "m", &json!({"folder":"Inbox","size":7654321,"subject":"hello","receivedDateTime":"2026-12-09T09:00:14Z"}), &[]).unwrap();
     let id = db.remote_id(&account, "m").unwrap().unwrap();
     let details = crate::jobs::execute(&db, &account, json!({"op":"message-details","id":id})).unwrap();
+    let calls = log.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].path.contains("internetMessageHeaders"), "details used {}", calls[0].path);
     assert_eq!(details["auth"], json!({"spf":"pass","dkim":"fail","dmarc":"pass","compauth":"fail"}));
     assert_eq!(details["hops"][1]["delay"], 14);
-    assert_eq!(details["size"], raw.len());
+    assert_eq!(details["size"], 7654321);
     for needle in ["ann@", "bob@", "r@", "to@", "cc@", "a@example.test", "08:59", "09:00"] {
         assert!(details["fields"].to_string().contains(needle), "missing {needle} in {details}");
     }

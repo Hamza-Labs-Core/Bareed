@@ -7203,6 +7203,22 @@ mod view_tests {
     }
 
     #[test]
+    fn inspection_local_record() {
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let info = crate::jobs::execute(&v.store,"a",json!({"op":"message-details","id":"a"})).unwrap();
+        assert_eq!(info["fields"][0], "Ann <ann@x.test>");
+        let store = std::sync::Arc::new(v.store);
+        crate::jobs::message_source(&store,"a","a").unwrap().show(&v.ui);
+        let page = v.ui.invoke_source_page(0);
+        assert!(page.contains("X-Bareed-Source: reconstructed") && page.contains("Trip from Ann"));
+    }
+
+    #[test]
+    fn inspection_paged_only() {
+        assert!(!include_str!("ui/desktop.slint").contains("root.source-text"), "full source bound to widget");
+    }
+
+    #[test]
     fn ribbon_flyout_viewers_target_selected_message_and_clear_on_close() {
         use slint::{ComponentHandle, platform::update_timers_and_animations};
         let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
@@ -7213,21 +7229,26 @@ mod view_tests {
             v.ui.set_rtl(rtl);
             let job = v.command("View message source").unwrap().unwrap();
             assert_eq!(job, json!({"op":"message-source","id":"a"}));
+            v.ui.set_status("Working...".into());
             crate::message_view::Source::new(raw.as_bytes().to_vec()).show(&v.ui);
+            assert_eq!(v.ui.get_status().as_str(), "");
             update_timers_and_animations();
             assert_eq!(v.ui.get_source_pages(), 2);
             assert_eq!(format!("{}{}", v.ui.invoke_source_page(0), v.ui.invoke_source_page(1)), raw);
-            assert_eq!(v.ui.get_source_text(), raw.as_str());
             v.ui.invoke_copy_source();
             TEST_CLIPBOARD.with(|s| assert_eq!(s.take(), raw));
             v.ui.window().take_snapshot().unwrap();
             v.w.close_form(&v.ui);
             update_timers_and_animations();
-            assert!(v.ui.get_source_text().is_empty() && v.ui.invoke_source_page(0).is_empty());
+            assert!(v.ui.invoke_source_page(0).is_empty());
+            v.ui.invoke_copy_source();
+            TEST_CLIPBOARD.with(|s| assert!(s.take().is_empty()));
             let job = v.command("Message details").unwrap().unwrap();
             assert_eq!(job, json!({"op":"message-details","id":"a"}));
             let info = crate::message_view::details(raw.as_bytes(), &v.w.selected, &json!({})).unwrap();
+            v.ui.set_status("Working...".into());
             crate::message_view::show_details(&v.ui, &info);
+            assert_eq!(v.ui.get_status().as_str(), "");
             update_timers_and_animations();
             assert_eq!(v.ui.get_message_fields().row_data(0).unwrap(), "Ann <ann@example.test>");
             v.ui.window().take_snapshot().unwrap();

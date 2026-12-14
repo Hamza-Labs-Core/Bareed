@@ -240,25 +240,30 @@ impl Client {
         }
         Ok((kind, keys))
     }
+    fn file_bytes(&self, file: &Value, keys: &Keys, total: &mut usize) -> Result<Zeroizing<Vec<u8>>> {
+        let path = format!("/mail/v4/attachments/{}", quote(&required(file, "/ID")?));
+        let (status, data) = self.raw("GET", &path, "application/octet-stream", &[])?;
+        if status != 200 {
+            return Err("Could not download Proton attachment.".into());
+        }
+        let mut packet = B64.decode(required(file, "/KeyPackets")?)?;
+        packet.extend(data);
+        let mut msg = decrypt(Message::from_bytes(&packet[..])?, &keys.addresses)?;
+        let bytes = read(&mut msg)?;
+        *total += bytes.len();
+        if *total > 64 * 1024 * 1024 {
+            return Err("Attachments too large.".into());
+        }
+        Ok(bytes)
+    }
+
     fn files(&self, m: &Value, keys: &Keys) -> Result<Value> {
         let mut out = vec![];
         let mut total = 0;
         let mut verification = vec![];
         let mut sender_keys = None;
         for file in list(m, "Attachments")? {
-            let path = format!("/mail/v4/attachments/{}", quote(&required(file, "/ID")?));
-            let (status, data) = self.raw("GET", &path, "application/octet-stream", &[])?;
-            if status != 200 {
-                return Err("Could not download Proton attachment.".into());
-            }
-            let mut packet = B64.decode(required(file, "/KeyPackets")?)?;
-            packet.extend(data);
-            let mut msg = decrypt(Message::from_bytes(&packet[..])?, &keys.addresses)?;
-            let bytes = read(&mut msg)?;
-            total += bytes.len();
-            if total > 64 * 1024 * 1024 {
-                return Err("Attachments too large.".into());
-            }
+            let bytes = self.file_bytes(file, keys, &mut total)?;
             let mut status = "Unsigned";
             if ["EncSignature", "Signature"]
                 .iter()
@@ -293,17 +298,20 @@ impl Client {
     }
 
     // Proton may return an intact encrypted MIME entity, or separate encrypted
-    // body and file packets. Only the latter need new MIME boundaries.
-    pub(super) fn source(&self, users: &Value, id: &str) -> Result<Vec<u8>> {
+    // body and file packets. Keep the decrypted entity inside its envelope.
+    pub(super) fn source(&self, users: &Value, id: &str, export: bool) -> Result<Option<Vec<u8>>> {
         use mail_builder::mime::MimePart;
-        let keys = self.unlock(users)?;
         let response = self.get(&format!("/mail/v4/messages/{}", quote(id)))?;
         let m = &response["Message"];
-        let armored = required(m, "/Body")?;
-        let mut msg = decrypt(Message::from_string(&armored)?.0, &keys.addresses)?;
+        if !export && m["Size"].as_u64().is_some_and(|n| n > super::super::SOURCE_LIMIT as u64) {
+            return Ok(None);
+        }
+        let keys = self.unlock(users)?;
+        let armored = m["Body"].as_str().ok_or("Missing encrypted body.")?;
+        let mut msg = decrypt(Message::from_string(armored)?.0, &keys.addresses)?;
         let bytes = read(&mut msg)?;
+        if !export && bytes.len() > super::super::SOURCE_LIMIT { return Ok(None); }
         let kind = val(m, "/MIMEType").to_ascii_lowercase();
-        if kind == "message/rfc822" { return Ok(bytes.to_vec()); }
         let mut out = Vec::new();
         // Keep trace, identity and authentication headers, excluding the
         // encrypted envelope's MIME framing (including continuation lines).
@@ -319,27 +327,45 @@ impl Client {
                 out.extend_from_slice(b"\r\n");
             }
         }
-        if kind.starts_with("multipart/") {
-            out.extend_from_slice(&bytes);
-            return Ok(out);
+        // Decrypted headers belong to the inner entity. Never let them
+        // replace the envelope identity or append fabricated transport hops.
+        if kind.starts_with("multipart/") || kind == "message/rfc822" {
+            let inner = if kind == "message/rfc822" {
+                MimePart::new("message/rfc822", bytes.as_slice())
+                    .header("Content-Transfer-Encoding", mail_builder::headers::raw::Raw::new("binary"))
+            } else {
+                MimePart::raw(bytes.as_slice())
+            };
+            MimePart::new("multipart/mixed", vec![inner]).write_part(&mut out);
+            return Ok(Some(out));
         }
         let kind = if kind == "text/html" { "text/html" } else { "text/plain" };
-        let mut body = MimePart::new(kind, std::str::from_utf8(&bytes)?);
+        let mut body = match std::str::from_utf8(&bytes) {
+            Ok(text) => MimePart::new(kind, text),
+            Err(_) => MimePart::new(mail_builder::headers::content_type::ContentType::new(kind)
+                .attribute("charset","iso-8859-1"), bytes.as_slice()),
+        };
         if m["Attachments"].as_array().is_some_and(|files| !files.is_empty()) {
             let mut parts = vec![body];
-            let files = self.files(m, &keys)?;
-            for file in list(&files, "attachments")? {
-                let name = crate::attachments::safe_name(&val(file, "/name"));
-                let kind = crate::attachments::content_type_or(file["contentType"].as_str().unwrap_or(""), &name);
-                let data = B64.decode(file["contentBytes"].as_str().ok_or("Missing attachment data.")?)?;
-                let mut part = MimePart::new(kind.to_owned(), data).attachment(name);
-                if let Some(cid) = crate::pictures::inline_id(file) { part = part.cid(cid.to_owned()); }
+            // Keep raw decrypted packets for MIME encoding. Going through
+            // files() would retain a second base64 copy of every attachment.
+            let mut total = 0;
+            for file in list(m, "Attachments")? {
+                let name = crate::attachments::safe_name(&val(file, "/Name"));
+                let kind = crate::attachments::content_type_or(file["MIMEType"].as_str().unwrap_or(""), &name);
+                let mut data = self.file_bytes(file, &keys, &mut total)?;
+                if !export && total + bytes.len() > super::super::SOURCE_LIMIT { return Ok(None); }
+                let mut part = MimePart::new(kind.to_owned(), std::mem::take(&mut *data)).attachment(name);
+                let cid = file["Headers"].as_object().and_then(|h| h.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-id")).map(|(_, v)| v));
+                let metadata = json!({"contentId":cid,"isInline":file["Disposition"]=="inline"});
+                if let Some(cid) = crate::pictures::inline_id(&metadata) { part = part.cid(cid.to_owned()); }
                 parts.push(part);
             }
             body = MimePart::new("multipart/mixed", parts);
         }
         body.write_part(&mut out);
-        Ok(out)
+        Ok(Some(out))
     }
 
     pub(super) fn fetch(&self, users: &Value, id: &str, files: bool) -> Result<Value> {

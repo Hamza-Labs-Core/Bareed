@@ -458,8 +458,7 @@ fn workers(
             let mut source = None;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if op == "message-source" {
-                    let result = jobs::execute(&store, &work.account, work.request)?;
-                    source = Some(message_view::Source::new(message_view::decode(&result)?));
+                    source = Some(jobs::message_source(&store, &work.account, &store::val(&work.request, "/id"))?);
                     return Ok(Value::Null);
                 }
                 if let Some(attempt) = &work.sign_in {

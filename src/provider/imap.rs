@@ -409,6 +409,7 @@ pub struct Response {
 }
 #[derive(Default, Debug)]
 pub struct Fetched {
+    body_offset: Option<u64>,
     gmail_id: Option<u64>,
     size: Option<u64>,
     /// None when the response carried no FLAGS item at all, which is not
@@ -443,6 +444,7 @@ pub struct Imap {
     /// True after a mid-command I/O or literal protocol desync; further commands
     /// on this connection fail immediately instead of reading shifted replies.
     poisoned: bool,
+    response_limit: usize,
 }
 impl Imap {
     /// Connects with implicit TLS ("TLS") or STARTTLS. Nothing is sent in
@@ -463,7 +465,7 @@ impl Imap {
             conn: BufReader::new(stream),
             tag: 0,
             caps: HashSet::new(),
-            poisoned: false,
+            poisoned: false, response_limit: MAX_RESPONSE,
         };
         let greeting = imap.read_line()?;
         if !(greeting.starts_with(b"* OK") || greeting.starts_with(b"* PREAUTH")) {
@@ -480,7 +482,7 @@ impl Imap {
                 conn: BufReader::new(net::Stream::tls(tcp, host, tls)?),
                 tag,
                 caps: HashSet::new(),
-                poisoned: false,
+                poisoned: false, response_limit: MAX_RESPONSE,
             };
         }
         imap.capabilities()?;
@@ -556,12 +558,12 @@ impl Imap {
         loop {
             let before = line.len();
             let n = (&mut self.conn)
-                .take((MAX_RESPONSE - line.len()) as u64 + 1)
+                .take((self.response_limit - line.len()) as u64 + 1)
                 .read_until(b'\n', &mut line)?;
             if n == 0 {
                 return Err("The mail server closed the connection.".into());
             }
-            if line.len() > MAX_RESPONSE {
+            if line.len() > self.response_limit {
                 return Err("The mail server sent a response that is too large.".into());
             }
             let physical = &line[before..];
@@ -575,7 +577,7 @@ impl Imap {
             let literal = allow_literals.then(|| Self::trailing_literal(trimmed)).flatten();
             match literal {
                 Some(size) => {
-                    if size > MAX_RESPONSE - line.len() {
+                    if size > self.response_limit - line.len() {
                         return Err("The mail server sent a message that is too large.".into());
                     }
                     let start = line.len();
@@ -892,6 +894,12 @@ impl Imap {
                         }
                     }
                     "INTERNALDATE" => f.internal_date = Some(value.text()),
+                    k if k.starts_with("BODY[]<") && k.ends_with('>') => {
+                        if let Item::Str(s) = value {
+                            f.body_offset = k[7..k.len()-1].parse().ok();
+                            f.body = Some(s.clone());
+                        }
+                    }
                     k if matches!(k, "BODY[]" | "RFC822" | "BODY[HEADER]")
                         || (k.starts_with("BODY[HEADER.FIELDS") && k.ends_with(']')) =>
                     {
@@ -912,6 +920,7 @@ impl Imap {
                     entry.gmail_labels = f.gmail_labels;
                 }
                 entry.size = f.size.or(entry.size);
+                if f.body.is_some() { entry.body_offset = f.body_offset; }
                 entry.body = f.body.or(entry.body.take());
                 entry.internal_date = f.internal_date.or(entry.internal_date.take());
             }
@@ -1028,13 +1037,39 @@ pub fn open(config: &Value) -> Result<Imap> {
     }
     Ok(c)
 }
-pub(super) fn source(c: &mut Imap, remote: &str) -> Result<Vec<u8>> {
+pub(super) fn select_source(c: &mut Imap, remote: &str) -> Result<u32> {
     let (folder, validity, uid): (String, u64, u32) = serde_json::from_str(remote)?;
     if uid == 0 || c.select(&folder, true)?.validity != validity {
         return Err("The message has moved. Sync and open it again.".into());
     }
-    c.fetch(&[uid], "(UID BODY.PEEK[])")?.remove(&uid)
-        .and_then(|f| f.body).ok_or_else(|| "Message source is unavailable.".into())
+    Ok(uid)
+}
+
+pub(super) fn source(c: &mut Imap, io: &mut super::Io, remote: &str, export: bool) -> Result<()> {
+    let uid = select_source(c, remote)?;
+    // This connection is dedicated to source retrieval. Bound literals even
+    // if a server ignores partial fetches or reports an incorrect size.
+    c.response_limit = (1 << 20) + 8192;
+    let size = c.fetch(&[uid], "(UID RFC822.SIZE)")?.get(&uid)
+        .and_then(|f| f.size).ok_or("Message size is unavailable.")?;
+    if !export && size > super::SOURCE_LIMIT as u64 {
+        return io.emit(&json!({"tooLarge":true}));
+    }
+    const PART: u64 = 1024 * 1024;
+    let mut offset = 0;
+    while offset < size {
+        let n = (size - offset).min(PART);
+        let query = if size <= PART { "(UID BODY.PEEK[])".into() }
+            else { format!("(UID BODY.PEEK[]<{offset}.{n}>)") };
+        let part = c.fetch(&[uid], &query)?.remove(&uid).ok_or("Message source is unavailable.")?;
+        let bytes = part.body.ok_or("Missing source data.")?;
+        if bytes.len() as u64 != n || part.body_offset != (size > PART).then_some(offset) {
+            return Err("Incomplete message source.".into());
+        }
+        super::source_chunk(io, &bytes)?;
+        offset += n;
+    }
+    io.emit(&json!({"done":size}))
 }
 
 /// The remote identity of an IMAP message: [folder, UIDVALIDITY, UID] as
@@ -1440,6 +1475,7 @@ pub fn sync_with_options(
                 for (uid, row) in bodies.into_iter().rev().filter(|(uid,_)| batch.contains(uid)) {
                     let raw = row.body.as_ref().ok_or("Missing IMAP body")?;
                     let mut msg = mime::read(raw, received(&row));
+                    msg["size"] = json!(raw.len());
                     let state = mime::flags(row.flags.as_deref().unwrap_or_default());
                     for k in ["isRead", "flagged", "isJunk"] {
                         msg[k] = state[k].clone();

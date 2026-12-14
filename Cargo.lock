@@ -622,6 +622,7 @@ dependencies = [
  "hmac 0.12.1",
  "html5ever",
  "i-slint-backend-testing",
+ "i-slint-core",
  "iana-time-zone",
  "image",
  "jiff",

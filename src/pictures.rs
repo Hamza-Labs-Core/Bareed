@@ -1696,12 +1696,22 @@ pub fn evaluate_auth(headers: &[AuthHeader], provider: ReceivingProvider) -> Aut
     evaluate_auth_with_host(headers, provider, None)
 }
 
+pub(crate) fn normalized_auth_host(host: &str) -> Option<String> {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
 fn trusted_auth_headers<'a>(
     headers: &'a [AuthHeader],
     provider: ReceivingProvider,
     trusted_host: Option<&str>,
 ) -> Vec<&'a AuthHeader> {
-    let trusted_host = trusted_host.map(str::trim).filter(|s| !s.is_empty());
+    let normalized = trusted_host.and_then(normalized_auth_host);
+    let trusted_host = normalized.as_deref();
     let matches_provider = |h: &AuthHeader| -> bool {
         match provider {
             ReceivingProvider::Generic => {
@@ -1736,9 +1746,8 @@ fn trusted_auth_headers<'a>(
 }
 
 /// Display the receiver's actual results. Missing evidence is never a pass.
-pub(crate) fn authentication_results(headers: &[AuthHeader], config: &Value) -> Value {
-    let provider = ReceivingProvider::from_account_config(config);
-    let trusted = trusted_auth_headers(headers, provider, config["imapHost"].as_str());
+pub(crate) fn authentication_results(headers: &[AuthHeader], provider: ReceivingProvider, host: Option<&str>) -> Value {
+    let trusted = trusted_auth_headers(headers, provider, host);
     let mut results = serde_json::json!({});
     for header in trusted {
         for clause in split_clauses_raw(&header.value) {
