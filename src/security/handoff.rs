@@ -17,6 +17,8 @@ const MARKER: &str = ".bareed-session-v2";
 const PREFIX: &str = "bareed-session-";
 const LIFETIME: Duration = Duration::from_secs(86400);
 const LIMIT: Duration = Duration::from_millis(250);
+#[cfg(windows)]
+const RETRY_LIMIT: Duration = Duration::from_millis(80);
 const BATCH: usize = 256;
 type Slot = Arc<Mutex<Option<Session>>>;
 #[derive(Default)]
@@ -36,6 +38,8 @@ pub fn notice(kept: bool) -> &'static str {
 struct Sweep {
     started: Instant,
     limit: Duration,
+    #[cfg(windows)]
+    retry_spent: Duration,
     kept: bool,
 }
 impl Sweep {
@@ -43,6 +47,8 @@ impl Sweep {
         Self {
             started: Instant::now(),
             limit: LIMIT,
+            #[cfg(windows)]
+            retry_spent: Duration::ZERO,
             kept: false,
         }
     }
@@ -53,7 +59,7 @@ impl Sweep {
     // A scanner can briefly prevent the exclusive open required for deletion.
     // Retry only sharing violations, keeping the same checks and sweep budget.
     #[cfg(windows)]
-    fn retry_sharing(&self, mut open: impl FnMut() -> Result<File>) -> Result<File> {
+    fn retry_sharing(&mut self, mut open: impl FnMut() -> Result<File>) -> Result<File> {
         use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
         let mut result = open();
         for ms in [5, 10, 20, 40] {
@@ -63,11 +69,15 @@ impl Sweep {
                 .downcast_ref::<std::io::Error>()
                 .and_then(|e| e.raw_os_error())
                 != Some(ERROR_SHARING_VIOLATION as i32)
+                || self.retry_spent + delay > RETRY_LIMIT
                 || self.started.elapsed() + delay >= self.limit
             {
                 break;
             }
+            // Charge scheduler overshoot too, across all sessions in this sweep.
+            let before = Instant::now();
             std::thread::sleep(delay);
+            self.retry_spent += before.elapsed().max(delay);
             if self.expired() {
                 break;
             }
@@ -76,12 +86,6 @@ impl Sweep {
         result
     }
 
-    fn open_private(&self, path: &Path, delete: bool) -> Result<File> {
-        #[cfg(windows)]
-        return self.retry_sharing(|| read_private(path, delete));
-        #[cfg(unix)]
-        read_private(path, delete)
-    }
     fn changed(&mut self, path: &Path) {
         static REPORTED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
         let mut paths = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -470,10 +474,20 @@ enum Policy<'a> {
     Account(&'a str),
 }
 fn remove_copy(path: &Path, attachment: bool, policy: Policy, sweep: &mut Sweep) -> Result<bool> {
+    // Viewers can hold attachments indefinitely. Only retry print copies and their records.
+    #[cfg(windows)]
+    let mut open = |path: &Path, delete| {
+        if attachment {
+            read_private(path, delete)
+        } else {
+            sweep.retry_sharing(|| read_private(path, delete))
+        }
+    };
+    #[cfg(unix)]
+    let open = read_private;
     let record = path.with_extension("sha256");
     let mut bytes = [0; 72];
-    if sweep
-        .open_private(&record, false)
+    if open(&record, false)
         .and_then(|mut f| Ok(f.read_exact(&mut bytes)?))
         .is_err()
     {
@@ -492,7 +506,7 @@ fn remove_copy(path: &Path, attachment: bool, policy: Policy, sweep: &mut Sweep)
         Policy::Abandoned => crate::print::PRINT_LIFETIME,
         _ => Duration::ZERO,
     };
-    let mut file = sweep.open_private(path, true)?;
+    let mut file = open(path, true)?;
     let meta = file.metadata()?;
     if !age.is_zero() && !meta.modified()?.elapsed().is_ok_and(|d| d >= age) {
         return Ok(false);
@@ -812,7 +826,7 @@ mod tests {
                 std::time::SystemTime::now() + Duration::from_secs(if edited { 10 } else { 1 });
             file.set_modified(time).unwrap();
             drop(file);
-            let mut sweep = Sweep::new();
+            let mut sweep = policy_sweep();
             legacy_at(
                 root.path(),
                 &mut sweep,
@@ -820,7 +834,7 @@ mod tests {
             );
             assert_eq!(path.exists(), edited || created.is_none());
             assert_eq!(sweep.kept, edited);
-            let mut repeat = Sweep::new();
+            let mut repeat = policy_sweep();
             legacy_at(
                 root.path(),
                 &mut repeat,
@@ -840,11 +854,11 @@ mod tests {
         fs::remove_file(copy).unwrap();
         let other = path.join("keep");
         fs::write(&other, b"keep").unwrap();
-        session.finish(Policy::Exit, &mut Sweep::new());
+        session.finish(Policy::Exit, &mut policy_sweep());
         assert!(path.join(MARKER).exists());
         fs::remove_file(other).unwrap();
         let abandoned = abandoned_soon(&path, &root);
-        abandoned.finish(Policy::Abandoned, &mut Sweep::new());
+        abandoned.finish(Policy::Abandoned, &mut policy_sweep());
         assert!(!path.exists());
     }
 
@@ -900,6 +914,59 @@ mod tests {
             limit: Duration::MAX,
             ..Sweep::new()
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn held_attachment_never_spends_print_retry_budget() {
+        for policy in [Policy::Account("acct"), Policy::Exit] {
+            let base = tempfile::tempdir().unwrap();
+            let session = Session::new(base.path(), &base.path().join("profile")).unwrap();
+            let file = session.write("acct", "pdf", b"mail").unwrap();
+            let viewer = File::open(&file).unwrap();
+            let print = session.write("acct", "html", b"mail").unwrap();
+            let mut sweep = policy_sweep();
+            let _ = remove_copy(&file, true, policy, &mut sweep);
+            assert_eq!(sweep.retry_spent, Duration::ZERO);
+            session.finish(policy, &mut sweep);
+            assert!(file.try_exists().unwrap());
+            assert!(!print.try_exists().unwrap());
+            drop(viewer);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn held_print_preserves_sibling_cleanup_and_shares_retry_budget() {
+        for policy in [Policy::Account("acct"), Policy::Exit] {
+            let base = tempfile::tempdir().unwrap();
+            let session = Session::new(base.path(), &base.path().join("profile")).unwrap();
+            let held = session.write("acct", "html", b"held").unwrap();
+            let viewer = File::open(&held).unwrap();
+            let print = session.write("acct", "html", b"closed").unwrap();
+            let mut sweep = policy_sweep();
+            sweep.retry_spent = RETRY_LIMIT - Duration::from_millis(5);
+            assert!(remove_copy(&held, false, policy, &mut sweep).is_err());
+            let spent = sweep.retry_spent;
+            assert!(spent >= RETRY_LIMIT);
+            session.finish(policy, &mut sweep);
+            assert_eq!(sweep.retry_spent, spent);
+            assert!(held.try_exists().unwrap());
+            assert!(!print.try_exists().unwrap());
+            drop(viewer);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_file_is_not_retried() {
+        let mut attempts = 0;
+        let result = policy_sweep().retry_sharing(|| {
+            attempts += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound).into())
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
     }
 
     #[cfg(windows)]
