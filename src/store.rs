@@ -538,6 +538,12 @@ impl Signal {
     }
 }
 thread_local! {
+    #[cfg(test)]
+    static BEFORE_MAIL_LOCK: std::cell::RefCell<Option<(Vec<u8>, std::sync::mpsc::Sender<()>)>> = const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static REMOVAL_LOCKED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static ON_STORE_RETRY: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
     /// The store (by address) whose calendar signals this thread is holding
     /// back, and whether any were held. See `Store::calendar_batch`.
     static BATCH: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
@@ -1705,6 +1711,10 @@ impl Store {
                     if e.to_string().contains("Deadlock") {
                         self.deadlocks.fetch_add(1, Ordering::Relaxed);
                     }
+                    #[cfg(test)]
+                    if let Some(signal) = ON_STORE_RETRY.take() {
+                        signal.send(()).unwrap();
+                    }
                     std::thread::sleep(pause);
                     pause *= 3;
                 }
@@ -1731,6 +1741,15 @@ impl Store {
     ) -> std::result::Result<(T, Option<(String, T)>), E> {
         let Some(other) = other else { return Ok((lock(mk)?, None)) };
         let dest = Self::record_key(account, "Mail", &other);
+        #[cfg(test)]
+        let mut lock = |key: &[u8]| {
+            BEFORE_MAIL_LOCK.with_borrow_mut(|hook| {
+                if hook.as_ref().is_some_and(|(target, _)| target == key) {
+                    hook.take().unwrap().1.send(()).unwrap();
+                }
+            });
+            lock(key)
+        };
         let (ours, theirs) = if dest.as_slice() < mk {
             let theirs = lock(&dest)?;
             (lock(mk)?, theirs)
@@ -1932,6 +1951,10 @@ impl Store {
             let k = key(&["account", account]);
             let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
             tx.delete(&k)?;
+            #[cfg(test)]
+            if let Some(locked) = REMOVAL_LOCKED.take() {
+                locked();
+            }
             for family in ACCOUNT_FAMILIES {
                 for row in self.rows(key(&[family, account])) {
                     tx.delete(row?.0)?;
@@ -7171,14 +7194,18 @@ impl Store {
             let archive = pending["action"]["type"] == "move"
                 && (pending["action"]["archiveAll"] == true
                     || crate::provider::imap::archive_move(&config, &pending["action"]));
-            // A dangling remote mapping has no copy to merge. Let the normal
-            // acknowledgement below rebind the source and keep its later edits.
-            let destination = prelocked.as_ref().and_then(|(dest, row)| {
-                row.as_deref().map(|bytes| (dest.as_str(), bytes))
-            });
+            // Only merge into a verified All Mail copy. A dangling or stale
+            // mapping uses the normal rebind and duplicate cleanup below.
+            let destination = match &prelocked {
+                Some((dest, Some(bytes))) if archive => {
+                    let existing = self.unpack(bytes)?;
+                    (existing["remote"] == remote).then_some((dest.as_str(), existing))
+                }
+                _ => None,
+            };
             if let Some(bytes) = record.as_deref().filter(|_| archive && (remote.is_empty() || destination.is_some())) {
                 let msg = self.unpack(bytes)?;
-                let other = destination.map(|(dest, _)| dest);
+                let other = destination.as_ref().map(|(dest, _)| *dest);
                 let edits = self.archive_edits(&tx, account, id, k, other)?;
                 let mut markers = vec![key(&["recheck", account, id])];
                 if let Some(dest) = other {
@@ -7206,11 +7233,7 @@ impl Store {
                 let source_wake = wake(id)?;
                 let dest_wake = other.map(wake).transpose()?.flatten();
                 self.erase_mail(&tx, account, id, &msg, &mut ctx)?;
-                if let Some((dest, copy)) = destination {
-                    let existing = self.unpack(copy)?;
-                    if existing["remote"] != remote {
-                        return Err("Ambiguous All Mail identity".into());
-                    }
+                if let Some((dest, existing)) = destination {
                     let mut merged = existing.clone();
                     // Only the pre-MOVE FETCH is fresh. On replay, retain the
                     // destination's state when the source UID is already gone.
@@ -9033,7 +9056,16 @@ mod conversation_write_tests {
     }
 
     #[test]
-    fn imap_archive_ack_merges_unequal_length_ids_in_both_directions() {
+    fn imap_archive_ack_contends_in_encoded_mail_order() {
+        check_mail_pair_contention(true);
+    }
+
+    #[test]
+    fn imap_archive_settle_contends_in_encoded_mail_order() {
+        check_mail_pair_contention(false);
+    }
+
+    fn check_mail_pair_contention(ack: bool) {
         for (id, dest) in [("2", "10"), ("10", "2")] {
             let dir = tempfile::tempdir().unwrap();
             let store = Store::open(dir.path()).unwrap();
@@ -9044,15 +9076,68 @@ mod conversation_write_tests {
                 store.ingest("a", owner, m, &[]).unwrap();
                 store.bind_remote("a", remote, owner).unwrap();
             }
-            store.mail_action("a", id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
-            let receipt = store.pending("a").unwrap()[0].0.clone();
-            assert!(store.ack("a", id, &receipt, "all").unwrap());
-            assert!(store.record_if_present("a", "Mail", id).unwrap().is_none());
+            let receipt = if ack {
+                store.mail_action("a", id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+                Some(store.pending("a").unwrap()[0].0.clone())
+            } else {
+                store.recheck("a", id).unwrap();
+                None
+            };
+            let short = Store::record_key("a", "Mail", "2");
+            let long = Store::record_key("a", "Mail", "10");
+            let tx = store.tx();
+            tx.get_for_update(&short, true).unwrap();
+            std::thread::scope(|scope| {
+                let (signal, waiting) = std::sync::mpsc::channel();
+                let s = &store;
+                let worker = scope.spawn(move || {
+                    BEFORE_MAIL_LOCK.set(Some((short, signal)));
+                    match receipt {
+                        Some(k) => s.ack("a", id, &k, "all").unwrap(),
+                        None => s.settle("a", id, &json!({"folder":"All","remote":"all"})).unwrap(),
+                    }
+                });
+                // At the request for "2", a raw-ID writer already holds "10".
+                // Either transaction can be the victim, so check both results.
+                waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+                let second = tx.get_for_update(&long, true);
+                tx.commit().unwrap();
+                assert!(worker.join().unwrap());
+                assert!(second.is_ok(), "id={id}: {second:?}");
+            });
+            assert_eq!(store.deadlocks.load(Ordering::Relaxed), 0, "id={id}");
+            let (survivor, retired) = if ack { (dest, id) } else { (id, dest) };
+            assert!(store.record_if_present("a", "Mail", retired).unwrap().is_none());
             assert!(store.remote_id("a", "in").unwrap().is_none());
-            assert_eq!(store.remote_id("a", "all").unwrap().as_deref(), Some(dest));
-            assert_eq!(store.record("a", "Mail", dest).unwrap()["folder"], "All");
+            assert_eq!(store.remote_id("a", "all").unwrap().as_deref(), Some(survivor));
+            assert_eq!(store.record("a", "Mail", survivor).unwrap()["folder"], "All");
             assert!(store.pending("a").unwrap().is_empty());
             assert!(!store.has_keys("dirty", "a"));
+        }
+    }
+
+    #[test]
+    fn imap_archive_ack_rebinds_mismatched_all_mail_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut m = mail("<trip@x>", "", 10);
+        store.merge_remote("a", "in", &m, &[]).unwrap();
+        m["folder"] = json!("All");
+        store.merge_remote("a", "stale", &m, &[]).unwrap();
+        let id = store.remote_id("a", "in").unwrap().unwrap();
+        let other = store.remote_id("a", "stale").unwrap().unwrap();
+        store.bind_remote("a", "all", &other).unwrap();
+        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        let receipt = store.pending("a").unwrap()[0].0.clone();
+        assert!(store.ack("a", &id, &receipt, "all").unwrap());
+        assert_eq!(store.remote_id("a", "all").unwrap(), Some(id.clone()));
+        assert_eq!(store.record("a", "Mail", &id).unwrap()["remote"], "all");
+        assert!(store.record_if_present("a", "Mail", &other).unwrap().is_none());
+        for remote in ["in", "stale"] {
+            assert!(store.remote_id("a", remote).unwrap().is_none());
+        }
+        for family in ["pending", "pending-message", "dirty"] {
+            assert!(!store.has_keys(family, "a"));
         }
     }
 
@@ -9134,6 +9219,36 @@ mod conversation_write_tests {
     }
 
     #[test]
+    fn imap_archive_inbox_copy_waits_for_account_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save_config("a", &json!({"id":"a","provider":"imap"})).unwrap();
+        let (locked, ready) = std::sync::mpsc::channel();
+        let (retry, blocked) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let s = &store;
+            let removal = scope.spawn(move || {
+                REMOVAL_LOCKED.set(Some(Box::new(move || {
+                    locked.send(()).unwrap();
+                    // Hold the exclusive account lock through the first timeout.
+                    blocked.recv_timeout(Duration::from_secs(10)).unwrap();
+                })));
+                s.remove_account("a").unwrap();
+            });
+            ready.recv_timeout(Duration::from_secs(10)).unwrap();
+            let worker = scope.spawn(move || {
+                ON_STORE_RETRY.set(Some(retry));
+                let action = json!({"type":"move","value":"All","archiveAll":true,"inbox":"Inbox"});
+                s.archive_inbox_copy("a", "late", &mail("<trip@x>", "", 10), &action).unwrap()
+            });
+            removal.join().unwrap();
+            assert!(!worker.join().unwrap());
+        });
+        assert!(store.db.get(key(&["account", "a"])).unwrap().is_none());
+        assert_eq!(store.all_keys_for_account("a"), 0);
+    }
+
+    #[test]
     fn imap_archive_inbox_copy_respects_active_rename_and_account_removal() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -9160,9 +9275,7 @@ mod conversation_write_tests {
 
         store.remove_account("a").unwrap();
         assert!(!store.archive_inbox_copy("a", "late", &label, &action).unwrap());
-        for family in ["record", "remote", "pending", "pending-message", "dirty"] {
-            assert!(!store.has_keys(family, "a"));
-        }
+        assert_eq!(store.all_keys_for_account("a"), 0);
     }
 
     #[test]
