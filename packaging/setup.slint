@@ -72,7 +72,7 @@ export component Setup inherits Window {
             Flickable{x:51px;y:122px;width:419px;height:42px;
                 // No drag-to-pan, so a mouse drag selects text.
                 mouse-drag-pan-enabled:false;
-                viewport-width:self.width;viewport-height:max(self.height, details.preferred-height);
+                content-width:self.width;content-height:max(self.height, details.preferred-height);
                 details:=TextInput{width:parent.width;read-only:true;single-line:false;wrap:word-wrap;font-size:12px;
                     color:root.failed ? #ffd0d0 : #c2c2ca;selection-background-color:#5a43c8;selection-foreground-color:#ffffff;
                     text:root.message=="" ? "Your messages, accounts, and preferences remain in your user profile, untouched by installs or updates." : root.message;}}

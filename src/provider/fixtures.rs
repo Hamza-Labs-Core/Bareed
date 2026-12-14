@@ -124,6 +124,12 @@ pub fn serve(tls: Arc<ServerConfig>, implicit: bool, handler: impl Fn(Conn) + Se
 
 #[derive(Default)]
 pub struct ImapState {
+    pub large_inbox: u32,
+    pub work_uids: Vec<u32>,
+    pub disconnect_at_one: bool,
+    pub body_size: Option<u64>,
+    pub inbox_validity: Option<u64>,
+    pub modseq: Option<u64>,
     pub xoauth: Vec<String>,
     pub reject_all: bool,
     pub repeat_challenge: bool,
@@ -192,6 +198,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
             };
             match (cmd.as_str(), sub.as_str()) {
                 ("CAPABILITY", _) if s.gmail_extension => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE X-GM-EXT-1"),
+                ("CAPABILITY", _) if s.modseq.is_some() => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE CONDSTORE"),
                 ("CAPABILITY", _) if s.no_uidplus => c.say("* CAPABILITY IMAP4rev1 STARTTLS MOVE"),
                 ("CAPABILITY", _) if s.no_move => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS"),
                 ("CAPABILITY", _) => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE"),
@@ -239,6 +246,9 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     if s.snoozed_folder {
                         c.say(r#"* LIST (\HasNoChildren) "/" "Folders/Snoozed""#);
                     }
+                    if !s.work_uids.is_empty() {
+                        c.say(r#"* LIST () "/" "Labels/Work""#);
+                    }
                     if s.bulk_trash {
                         c.say(r#"* LIST (\Trash) "/" "Papierkorb""#);
                         c.say(r#"* LIST () "/" "Junk""#);
@@ -282,8 +292,16 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             continue;
                         }
                     }
-                    selected = rest.trim_matches('"').to_owned();
-                    let (n, v) = if selected == "INBOX" { (1, 42) } else { (0, 99) };
+                    if let Some(seq) = s.modseq {
+                        assert!(rest.ends_with(" (CONDSTORE)"));
+                        c.say(&format!("* OK [HIGHESTMODSEQ {seq}] changes"));
+                    }
+                    selected = rest.trim_end_matches(" (CONDSTORE)").trim_matches('"').to_owned();
+                    let (n, v) = match selected.as_str() {
+                        "INBOX" => (s.large_inbox.max(1), s.inbox_validity.unwrap_or(42)),
+                        "Labels/Work" => (s.work_uids.len() as u32, 99),
+                        _ => (0, 99),
+                    };
                     c.say(&format!("* {n} EXISTS"));
                     c.say(&format!("* OK [UIDVALIDITY {v}] valid"));
                     match &s.permanent_flags_override {
@@ -309,6 +327,35 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         }
                     }
                     s.expunged = true;
+                }
+                ("UID", "SEARCH") if selected=="INBOX" && s.large_inbox>0 || selected == "Labels/Work" => {
+                    let (lo,hi) = rest.split_whitespace().nth(1).unwrap().split_once(':').unwrap_or(("1","1"));
+                    if lo == "1" && s.disconnect_at_one {
+                        s.disconnect_at_one = false;
+                        c.drop_connection();
+                        return;
+                    }
+                    let ids = (lo.parse::<u32>().unwrap()..=hi.parse::<u32>().unwrap())
+                        .map(|n| if selected == "INBOX" { n } else { s.work_uids[n as usize - 1] })
+                        .map(|n| n.to_string()).collect::<Vec<_>>();
+                    assert!(ids.len()<=1024);
+                    c.say(&format!("* SEARCH {}\r\n{tag} OK completed",ids.join(" ")));
+                    continue;
+                }
+                ("UID", "FETCH") if selected=="INBOX" && s.large_inbox>0 || selected == "Labels/Work" => {
+                    let mut response = String::new();
+                    for uid in rest.split_whitespace().nth(1).unwrap().split(',') {
+                        let size = s.body_size.map(|n| format!(" RFC822.SIZE {n}")).unwrap_or_default();
+                        let body = if rest.contains("BODY.PEEK[]") {
+                            let raw = format!("X-Pm-Internal-Id: {uid}\r\nSubject: item {uid}\r\n\r\nbody");
+                            format!(" BODY[] {{{}}}\r\n{raw}", raw.len())
+                        } else {
+                            String::new()
+                        };
+                        response.push_str(&format!("* {uid} FETCH (UID {uid} FLAGS (){size}{body})\r\n"));
+                    }
+                    c.say(&format!("{response}{tag} OK completed"));
+                    continue;
                 }
                 ("UID", "SEARCH") if selected == "Papierkorb" => {
                     c.say(if s.expunged { "* SEARCH" } else { "* SEARCH 7" })
@@ -410,11 +457,14 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 ("UID", "MOVE") => {
                     s.moved_to = Some(rest.rsplit(' ').next().unwrap_or("").trim_matches('"').to_owned());
                     if !s.omit_copyuid {
-                        c.say(if selected == "Folders/Snoozed" || selected == "[Gmail]/Alle Nachrichten" {
-                            "* OK [COPYUID 42 12 7] moved"
+                        if selected == "Folders/Snoozed" && s.large_inbox > 0 {
+                            s.large_inbox += 1;
+                            c.say(&format!("* OK [COPYUID 42 12 {}] moved", s.large_inbox));
+                        } else if selected == "Folders/Snoozed" || selected == "[Gmail]/Alle Nachrichten" {
+                            c.say("* OK [COPYUID 42 12 7] moved");
                         } else {
-                            "* OK [COPYUID 99 7 12] moved"
-                        });
+                            c.say("* OK [COPYUID 99 7 12] moved");
+                        }
                     }
                     c.say("* 1 EXPUNGE");
                 }

@@ -1808,6 +1808,17 @@ fn start() -> Result<()> {
                         if ui.get_form().is_empty() && version.replace(revision) != revision {
                             let _ = w.refresh(&ui);
                         }
+                        // Never wait for the worker or read RocksDB on the UI thread.
+                        let id = &w.current().id;
+                        if w.is_syncing(id) {
+                            if let Ok(progress) = store.sync_progress.try_lock() {
+                                if let Some((folder, count)) = progress.get(id) {
+                                    let name = w.current().folders.iter().find(|f| &f.0 == folder)
+                                        .map(|f| f.1.as_str()).unwrap_or("mail");
+                                    ui.set_sync_state(format!("Syncing {name}\u{2026} {count} messages").into());
+                                }
+                            }
+                        }
                         w.auto_reply_tick(&ui);
                         if clock % 15 == 0 {
                             w.update_now_line(&ui);

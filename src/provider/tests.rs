@@ -480,9 +480,10 @@ fn graph_delta_pages_and_expired_cursor_restarts_the_folder() {
     assert_eq!(events[1], json!({"begin":"inbox"}), "the folder restarts after 410");
     assert_eq!(events[2]["message"]["flagged"], true);
     assert_eq!(events[2]["message"]["remote"], "new-message");
-    assert_eq!(events[3], json!({"removed":"gone","folder":"inbox"}));
+    assert_eq!(events[3]["value"]["full"], true);
+    assert_eq!(events[4], json!({"removed":"gone","folder":"inbox"}));
     // A full pass ends the folder (so unseen messages are pruned) before the checkpoint.
-    assert_eq!(&events[4..], [json!({"end":"inbox"}), json!({"cursor":"inbox","value":format!("{url}/v1.0/new")})]);
+    assert_eq!(&events[5..], [json!({"end":"inbox"}), json!({"cursor":"inbox","value":format!("{url}/v1.0/new")})]);
 }
 
 #[test]
@@ -2862,4 +2863,263 @@ fn folder_graph_refresh_after_scoped_conflict_verifies_before_retry() {
             .count(),
         1
     );
+}
+
+#[test]
+fn large_sync_graph_resumes_stream_after_pipe_closes() {
+    let base = Arc::new(Mutex::new(String::new()));
+    let server = base.clone();
+    let (url, log) = http(move |r| {
+        let start = r.path.strip_prefix("/v1.0/page/").map_or(150_000, |n| n.parse::<usize>().unwrap());
+        let mut page = json!({"value":(start-100..start).rev().map(|n|json!({"id":n.to_string()})).collect::<Vec<_>>()});
+        let base = server.lock().unwrap();
+        if start > 100 {
+            page["@odata.nextLink"] = json!(format!("{base}/v1.0/page/{}",start-100));
+        } else {
+            page["@odata.deltaLink"] = json!(format!("{base}/v1.0/done"));
+        }
+        (200,page.to_string())
+    });
+    *base.lock().unwrap() = url.clone();
+    let stream = |cursor: Value| {
+        let g = graph::Graph::new("live", &test_env(&url));
+        let (read,write) = std::io::pipe().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut io = Io::new(std::io::empty(), std::io::BufWriter::new(write));
+            graph::sync(&mut io,&g,&[json!({"id":"inbox","role":"inbox"})],&json!({"inbox":cursor})).map_err(|e| e.to_string())
+        });
+        (worker,BufReader::new(read).lines().map(|line| {
+            let line = line.unwrap();
+            assert!(line.len()<512);
+            serde_json::from_str::<Value>(&line).unwrap()
+        }))
+    };
+    let (worker,mut rows) = stream(Value::Null);
+    assert_eq!(rows.next().unwrap()["begin"],"inbox");
+    for n in (149900..150000).rev() {
+        assert_eq!(rows.next().unwrap()["message"]["id"], n.to_string());
+    }
+    let checkpoint = rows.next().unwrap();
+    drop(rows);
+    assert!(worker.join().unwrap().is_err());
+    assert_eq!(checkpoint["value"]["full"],true);
+    assert_eq!(checkpoint["value"]["count"],100);
+    let (worker,rows) = stream(checkpoint["value"].clone());
+    let mut remaining = 149900;
+    let mut ended = false;
+    for row in rows {
+        if row["message"].is_object() {
+            remaining -= 1;
+            assert_eq!(row["message"]["id"],remaining.to_string());
+        }
+        if row["end"]=="inbox" { ended=true; }
+    }
+    worker.join().unwrap().unwrap();
+    assert!(ended && remaining==0);
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.iter().filter(|r|r.path.contains("/delta")).count(),1);
+    assert!(requests[0].path.contains("receivedDateTime%20desc") || requests[0].path.contains("receivedDateTime+desc"));
+}
+
+#[test]
+fn large_sync_imap_starts_at_newest_and_resumes_below_checkpoint() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { large_inbox: 150_000, ..Default::default() }));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = proton(&cert,port,1);
+    let (first,result) = run_with(json!({"op":"sync","config":config}), &[json!([])]);
+    assert!(result.is_err());
+    let heads = first.iter().find_map(|v|v["heads"].as_array()).unwrap();
+    assert_eq!(heads[0]["remote"],imap::remote_key("INBOX",42,150000));
+    assert!(heads.len()<=128);
+    let checkpoint = first.iter().find(|v|v["scan"]=="INBOX").unwrap();
+    let req = json!({"op":"sync","config":config,"cursors":{"INBOX":{"scan":checkpoint["value"]}}});
+    // Simulate cached bodies and consume the entire remaining flag stream
+    // without collecting 150k messages in the test harness.
+    let (read, write) = std::io::pipe().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut io = Io::new(std::io::Cursor::new("[]\n".repeat(2400)), std::io::BufWriter::new(write));
+        let env = Env::for_tests(&req);
+        run(&mut io,req,&env).map_err(|e|e.to_string())
+    });
+    let mut remaining = 150000 - heads.len() as u64;
+    let mut ended = false;
+    for line in BufReader::new(read).lines() {
+        let line = line.unwrap();
+        assert!(line.len() < 32768);
+        let row: Value = serde_json::from_str(&line).unwrap();
+        if let Some(page) = row["heads"].as_array() {
+            assert!(page.len() <= 64);
+            for head in page {
+                assert_eq!(head["remote"],imap::remote_key("INBOX",42,remaining));
+                remaining -= 1;
+            }
+        }
+        if row["scan"] == "INBOX" { assert_eq!(row["value"]["count"],150000-remaining); }
+        if row["end"] == "INBOX" { ended = true; }
+    }
+    worker.join().unwrap().unwrap();
+    assert!(ended && remaining == 0);
+    assert!(!state.lock().unwrap().commands.iter().any(|cmd|cmd=="UID SEARCH ALL"));
+}
+
+#[test]
+fn large_sync_condstore_skips_only_unchanged_completed_scans() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { modseq: Some(900), ..Default::default() }));
+    let port = imap(cert.server.clone(), state.clone());
+    let mut c = imap::Imap::connect("127.0.0.1",port,"STARTTLS",net::pinned_tls(&cert.pem).unwrap()).unwrap();
+    c.login("user","pw").unwrap();
+    let folders = [json!({"id":"INBOX","role":"inbox"})];
+    let mut cursors = json!({});
+    for (seq, expected) in [(900,true),(900,false),(901,true)] {
+        state.lock().unwrap().modseq = Some(seq);
+        let (mut io, out) = capture(&[json!([])]);
+        imap::sync(&mut io,&json!({"provider":"imap"}),&mut c,&folders,&cursors).unwrap();
+        let rows = events(&out);
+        assert_eq!(rows.iter().any(|v| v["heads"].is_array()),expected);
+        for row in rows {
+            if row["cursor"]=="INBOX" { cursors["INBOX"]=row["value"].clone(); }
+            if row["end"]=="INBOX" { cursors["INBOX"]["scan"]=row["unchanged"].clone(); }
+        }
+    }
+}
+
+#[test]
+fn large_sync_refreshes_graph_token_on_the_interrupted_page() {
+    let (url, log) = http(|r| {
+        if r.headers.contains("Bearer old") { return (401,"{}".into()); }
+        let host = r.headers.lines().find_map(|s|s.to_lowercase().strip_prefix("host: ").map(str::to_owned)).unwrap();
+        (200,json!({"value":[],"@odata.deltaLink":format!("http://{host}/v1.0/done")}).to_string())
+    });
+    let mut g = graph::Graph::new("old",&test_env(&url));
+    let (mut io, _) = capture(&[]);
+    graph::sync_pages(&mut io,&mut g,&[json!({"id":"inbox"})],
+        &json!({"inbox":{"next":format!("{url}/v1.0/page2"),"full":true,"count":50}}),
+        |_| Ok(graph::Graph::new("new",&test_env(&url)))).unwrap();
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.len(),2);
+    assert!(requests.iter().all(|r|r.path=="/v1.0/page2"));
+}
+
+fn interrupted_store(state: &Arc<Mutex<ImapState>>, dir: &std::path::Path) -> String {
+    let cert = cert();
+    let port = imap(cert.server.clone(), state.clone());
+    let store = crate::store::Store::open(dir).unwrap();
+    let mut config = proton(&cert, port, 1025);
+    config["folders"] = json!([]);
+    let account = store.connect_account(config).unwrap();
+    assert!(crate::jobs::execute(&store, &account, json!({"op":"sync"})).is_err());
+    assert!(!state.lock().unwrap().disconnect_at_one);
+    account
+}
+
+#[test]
+fn large_sync_imap_resume_sweeps_arrivals_and_drained_move_before_pruning() {
+    let state = Arc::new(Mutex::new(ImapState {
+        large_inbox: 66, snoozed_folder: true, disconnect_at_one: true, ..Default::default()
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let a = interrupted_store(&state, dir.path());
+    let s = crate::store::Store::open(dir.path()).unwrap();
+    let scan = &s.cursors(&a).unwrap()["INBOX"]["scan"];
+    assert_eq!(scan["remaining"], 2);
+    assert_eq!(scan["before"], 3);
+    assert_eq!(scan["top"], 66);
+    let source = imap::remote_key("Folders/Snoozed", 99, 12);
+    s.merge_remote(&a, &source, &json!({"folder":"Folders/Snoozed","subject":"Moved"}), &[]).unwrap();
+    let moved = s.remote_id(&a, &source).unwrap().unwrap();
+    s.mail_action(&a, &moved, json!({"type":"move","value":"INBOX"})).unwrap();
+    s.merge_remote(&a, "stale", &json!({"folder":"INBOX","subject":"Stale"}), &[]).unwrap();
+    state.lock().unwrap().large_inbox = 131;
+    crate::jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    assert!(s.pending(&a).unwrap().is_empty());
+    assert_eq!(state.lock().unwrap().moved_to.as_deref(), Some("INBOX"));
+    assert_eq!(s.remote_id(&a, &imap::remote_key("INBOX", 42, 132)).unwrap(), Some(moved));
+    for uid in 1..=131 {
+        assert!(s.remote_id(&a, &imap::remote_key("INBOX", 42, uid)).unwrap().is_some(), "{uid}");
+    }
+    assert!(s.remote_id(&a, "stale").unwrap().is_none());
+    assert!(s.cursors(&a).unwrap()["INBOX"]["scan"].is_null());
+}
+
+#[test]
+fn large_sync_imap_validity_change_discards_interrupted_marks() {
+    let state = Arc::new(Mutex::new(ImapState {
+        large_inbox: 65, disconnect_at_one: true, ..Default::default()
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let a = interrupted_store(&state, dir.path());
+    let s = crate::store::Store::open(dir.path()).unwrap();
+    let old = imap::remote_key("INBOX", 42, 65);
+    assert!(s.remote_id(&a, &old).unwrap().is_some());
+    state.lock().unwrap().inbox_validity = Some(43);
+    crate::jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    assert!(s.remote_id(&a, &old).unwrap().is_none());
+    for uid in 1..=65 {
+        assert!(s.remote_id(&a, &imap::remote_key("INBOX", 43, uid)).unwrap().is_some());
+    }
+}
+
+#[test]
+fn large_sync_bridge_rebuilds_interrupted_membership_and_bounds_large_bodies() {
+    let state = Arc::new(Mutex::new(ImapState {
+        large_inbox: 66, work_uids: (1..=65).collect(), disconnect_at_one: true,
+        body_size: Some(5 << 20), ..Default::default()
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let a = interrupted_store(&state, dir.path());
+    let s = crate::store::Store::open(dir.path()).unwrap();
+    // Exercise a continuation written by the previous implementation.
+    s.set_cursor(&a, "Labels/Work", &json!({"validity":99,"labelRemaining":1})).unwrap();
+    s.bridge_page(&a, "Labels/Work", &json!({"validity":98,"keys":{"90":"obsolete"}}), "old").unwrap();
+    state.lock().unwrap().work_uids = (1..=66).filter(|&uid| uid != 65).collect();
+    crate::jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    for (validity, uid) in [(99, 65), (98, 90)] {
+        assert_eq!(s.bridge_keys(&a, "Labels/Work", &json!(validity), &[json!(uid)]).unwrap(), json!({}));
+    }
+    for uid in [1, 2, 65, 66] {
+        let id = s.remote_id(&a, &imap::remote_key("INBOX", 42, uid)).unwrap().unwrap();
+        let cats = s.record(&a, "Mail", &id).unwrap()["categories"].clone();
+        assert_eq!(cats, if uid == 65 { json!([]) } else { json!(["Labels/Work"]) }, "{uid}");
+    }
+    let server = state.lock().unwrap();
+    let bodies: Vec<_> = server.commands.iter().filter(|c| c.contains("BODY.PEEK[]")).collect();
+    // 64 original label digests, two uncached on retry, then all 66 mail bodies.
+    assert_eq!(bodies.len(), 132);
+    assert!(bodies.iter().all(|c| !c.contains(',')));
+}
+
+#[test]
+fn large_sync_condstore_validity_reset_prunes_flushed_move_before_unchanged_skip() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        large_inbox: 1, snoozed_folder: true, modseq: Some(900), ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), state.clone());
+    let mut config = proton(&cert, port, 1025);
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
+    config["folders"] = json!([]);
+    let dir = tempfile::tempdir().unwrap();
+    let s = crate::store::Store::open(dir.path()).unwrap();
+    let a = s.connect_account(config).unwrap();
+    crate::jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    let source = imap::remote_key("Folders/Snoozed", 99, 12);
+    s.merge_remote(&a, &source, &json!({"folder":"Folders/Snoozed","subject":"Moved"}), &[]).unwrap();
+    let id = s.remote_id(&a, &source).unwrap().unwrap();
+    s.mail_action(&a, &id, json!({"type":"move","source":"Folders/Snoozed","value":"INBOX"})).unwrap();
+    crate::jobs::flush_moves(&s, &a).unwrap();
+    let old = imap::remote_key("INBOX", 42, 2);
+    assert_eq!(s.remote_id(&a, &old).unwrap(), Some(id));
+    assert!(s.pending(&a).unwrap().is_empty());
+    state.lock().unwrap().inbox_validity = Some(43);
+    crate::jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    assert!(s.remote_id(&a, &old).unwrap().is_none());
+    assert!(s.remote_id(&a, &imap::remote_key("INBOX", 43, 2)).unwrap().is_some());
+    assert_eq!(s.cursors(&a).unwrap()["INBOX"]["scan"]["validity"], 43);
+    state.lock().unwrap().commands.clear();
+    crate::jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    assert!(!state.lock().unwrap().commands.iter().any(|cmd| cmd.starts_with("UID SEARCH")));
+    assert_eq!(s.mail(&a, "INBOX", "", 0, false, false, &|| false).unwrap().len(), 2);
 }
