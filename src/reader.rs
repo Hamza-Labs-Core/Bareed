@@ -376,38 +376,45 @@ fn read_selected(
                     fields.insert("attachmentList".into(), list);
                     // Formatting is worked out here, off the UI thread. A very long
                     // message stays plain text, read a page at a time.
-                    let pictures = fields.remove("pictureHtml").unwrap_or_else(|| {
-                        Value::String(crate::provider::mime::picture_html(
-                            fields.get("html").and_then(Value::as_str).unwrap_or("")))
-                    });
+                    let pictures = fields.remove("pictureHtml");
                     if kind == "Mail" && part == 0 {
-                        if let Value::String(html) = pictures {
-                            if html.contains("<img ") {
-                                let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
-                                    .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
-                                let folder = fields.get("folder").and_then(Value::as_str).unwrap_or("");
-                                // Fail closed: any store lookup error or missing folder metadata leaves
-                                // folder_role as None so pictures never auto-load on unresolved folders.
-                                let folder_role = store.folder_role(&account, folder).ok().flatten();
-                                let provider = store
-                                    .receiving_provider(&account)
-                                    .unwrap_or(crate::pictures::ReceivingProvider::Generic);
-                                let raw_html = fields.get("html").and_then(Value::as_str).unwrap_or("");
-                                let check_html = if raw_html.is_empty() { html.as_str() } else { raw_html };
-                                let policy = crate::pictures::policy_input_from_map(
-                                    &account,
-                                    fields,
-                                    folder_role.as_deref(),
-                                    provider,
-                                    check_html,
-                                );
-                                let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
-                                *job = Some(crate::pictures::Request {
-                                    account, id, sender, html, generation, files: files.unwrap_or_default(),
-                                    policy,
-                                    once: permission,
-                                });
-                            }
+                        let html = fields.get("html").and_then(Value::as_str).unwrap_or("");
+                        // Missing means legacy mail. A stored empty copy already
+                        // went through the sanitizer, but may predate table layout.
+                        let pictures = match pictures {
+                            None => crate::provider::mime::picture_html(html),
+                            Some(Value::String(s)) if s.is_empty() && (html.contains("<table") || html.contains("<img ")) =>
+                                crate::provider::mime::picture_html(html),
+                            Some(Value::String(s)) => s,
+                            _ => String::new(),
+                        };
+                        if pictures.contains("<img ") || crate::pictures::mail::structured(&pictures) {
+                            let check_html = if html.is_empty() { pictures.as_str() } else { html };
+                            let folder = fields.get("folder").and_then(Value::as_str).unwrap_or("");
+                            // Fail closed: any store lookup error or missing folder metadata leaves
+                            // folder_role as None so pictures never auto-load on unresolved folders.
+                            let folder_role = store.folder_role(&account, folder).ok().flatten();
+                            let provider = store
+                                .receiving_provider(&account)
+                                .unwrap_or(crate::pictures::ReceivingProvider::Generic);
+                            let policy = crate::pictures::policy_input_from_map(
+                                &account,
+                                fields,
+                                folder_role.as_deref(),
+                                provider,
+                                check_html,
+                            );
+                            let html = pictures;
+                            use sha2::{Digest, Sha256};
+                            fields.insert("pictureKey".into(), Value::String(format!("{:x}", Sha256::digest(html.as_bytes()))));
+                            let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
+                                .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+                            let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
+                            *job = Some(crate::pictures::Request {
+                                account, id, sender, html, generation, files: files.unwrap_or_default(),
+                                policy,
+                                once: permission,
+                            });
                         }
                     }
                     let html = fields.remove("html");
@@ -618,6 +625,26 @@ mod tests {
         assert_eq!(job.files[0]["contentId"], "x");
         let Data::Detail(_, record) = result else { panic!("expected message") };
         assert!(record["html"].is_null() && record["attachments"].is_null());
+    }
+
+    #[test]
+    fn an_empty_picture_copy_only_recovers_legacy_tables_or_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        for (id, html, expected) in [
+            ("plain", "<p>Text</p>", false),
+            ("styled", r#"<p style="color:#000">Text</p>"#, false),
+            ("image", r#"<img src="cid:logo">"#, true),
+            ("table", "<table><tr><td>Total</td></tr></table>", true),
+        ] {
+            store.ingest("a", id, serde_json::json!({"html":html,"pictureHtml":""}), &[]).unwrap();
+            let mut job = None;
+            read(&store, Query::Detail {
+                account: "a".into(), kind: "Mail".into(), id: id.into(),
+                index: 0, part: 0, consent: None, thread: String::new(),
+            }, 42, &mut job, || false).unwrap();
+            assert_eq!(job.is_some(), expected, "{id}");
+        }
     }
 
     #[test]

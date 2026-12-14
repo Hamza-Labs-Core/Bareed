@@ -50,7 +50,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { #[edition = "1.19"] export {Desktop, Toolbar, Tool, Row, Nav, Field, CalDay, CalBar, CalCol, CalAllDay, CalBlock, AgendaRow, MiniDay, Agenda, CalSource, Attachment, ThreadItem, BodyBlock, CategoryChip, CategoryOption, ColorPreset, KeyHelp} from "src/ui/desktop.slint"; }
+slint::slint! { #[edition = "1.19"] export {Desktop, Toolbar, Tool, Row, Nav, Field, CalDay, CalBar, CalCol, CalAllDay, CalBlock, AgendaRow, MiniDay, Agenda, CalSource, Attachment, ThreadItem, BodyBlock, BodyCell, CategoryChip, CategoryOption, ColorPreset, KeyHelp} from "src/ui/desktop.slint"; }
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -2189,8 +2189,11 @@ fn diagnostics_omit_sensitive_payloads() {
 fn main() {
     install_diagnostics();
     #[cfg(unix)]
-    unsafe {
-        libc::umask(0o077);
+    {
+        unsafe {
+            libc::umask(0o077);
+        }
+        let _ = unix::raise_nofile_limit();
     }
     if env::args().nth(1).as_deref() == Some("--proton-prompt") {
         if proton_prompt::run().is_err() {
