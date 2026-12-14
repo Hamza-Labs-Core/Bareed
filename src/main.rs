@@ -630,7 +630,9 @@ fn workers(
                             ui.set_show_undo(v["undoable"] == true);
                             let result = w.refresh(&ui);
                             let note = v["note"].as_str().filter(|s| !s.is_empty());
-                            let status = if let Some(note) = note {
+                            let status = if op == "send" && note.is_some() {
+                                submission_status(&v)
+                            } else if let Some(note) = note {
                                 note.to_owned()
                             } else {
                                 match op.as_str() {
@@ -2032,8 +2034,10 @@ pub(crate) fn background(account: &str, request: Value) -> bool {
     })
 }
 fn submission_status(v: &Value) -> String {
-    let status = if v["cancelled"] == true { "Returned to Drafts." } else { "Message submitted." };
-    match v["notice"].as_str() {
+    let status = v["note"].as_str().filter(|text| !text.is_empty()).unwrap_or(
+        if v["cancelled"] == true { "Returned to Drafts." } else { "Message submitted." }
+    );
+    match v["notice"].as_str().filter(|text| !text.is_empty()) {
         Some(note) => format!("{status} {note}"),
         None => status.into(),
     }

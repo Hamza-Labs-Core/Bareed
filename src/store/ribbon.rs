@@ -33,8 +33,13 @@ impl Store {
         self.validate_step(account, step)?;
         let destination = val(step, "/destination");
         actions.push(json!({"type":"move","value":destination}));
-        self.edit_mail(account, None, &[id.to_owned()], &json!({"type":"quick","actions":actions}), None, order)
-            .map(|(_, recorded)| recorded)
+        let mut action = json!({"type":"quick","actions":actions});
+        if step["first"] == "Reply" {
+            let folder = val(step, "/originalFolder");
+            if folder.is_empty() { return Err("The original folder is unknown.".into()); }
+            action["originalFolder"] = json!(folder);
+        }
+        self.edit_mail(account, None, &[id.to_owned()], &action, None, order).map(|(_, recorded)| recorded)
     }
 
 

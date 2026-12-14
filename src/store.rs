@@ -3142,6 +3142,12 @@ impl Store {
             let mut ctx = WriteBatchCtx::default();
             let mut covered = 0;
             for (id, old) in &locked {
+                // A send can finish after a manual move. Compare under the
+                // record lock so filing cannot overtake that move or its Undo.
+                if action["type"] == "quick" && action["originalFolder"].is_string()
+                    && old["folder"] != action["originalFolder"] {
+                    return Err("The message has moved since the reply was started.".into());
+                }
                 if let (Some((folder, _)), Some(tag)) = (conversation, &target) {
                     if old["pendingPurge"].is_string() || old["folder"] != folder || &self.group(&tx, account, id, old)? != tag {
                         continue;

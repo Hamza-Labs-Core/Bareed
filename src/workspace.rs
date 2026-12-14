@@ -2328,8 +2328,11 @@ impl Workspace {
                 return Err("Quick step destination is unavailable. Choose a new folder in Manage quick steps.".into());
             }
             if step["first"] == "Reply" {
+                let folder = val(&self.selected, "/folder");
+                if folder.is_empty() { return Err("The original folder is unavailable.".into()); }
                 self.command("Reply", ui)?;
                 self.draft_base["afterReply"] = step;
+                self.draft_base["afterReply"]["originalFolder"] = json!(folder);
                 ui.set_status("The original will move only after the reply is sent.".into());
                 return Ok(None);
             }
@@ -5934,6 +5937,10 @@ mod view_tests {
         v.w.accounts[0].quick_steps = vec![json!({"first":"Reply","destination":"deleted"})];
         assert!(v.command("Quick step 0").unwrap_err().contains("unavailable"));
         assert_eq!(v.ui.get_form(),"");
+        v.w.accounts[0].quick_steps[0]["destination"] = json!("Trash");
+        v.command("Quick step 0").unwrap();
+        assert_eq!(v.w.draft_base["afterReply"]["originalFolder"], "Inbox");
+        v.w.close_form(&v.ui);
         v.w.folder = "gmail".into();
         assert!(v.command("Sweep").unwrap_err().contains("physical"));
     }

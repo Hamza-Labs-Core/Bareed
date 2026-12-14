@@ -8738,13 +8738,26 @@ fn ribbon_delayed_reply_preserves_newer_undo_and_queue_order() {
     s.ingest("sample","m",mail("Trip"),&[]).unwrap();
     let order = store::undo_order();
     s.user_mail_action("sample","m",&json!({"type":"mark read"})).unwrap();
-    s.run_ordered_step("sample","m",&json!({"first":"Reply","destination":"Trash"}),order).unwrap();
+    let step = json!({"first":"Reply","destination":"Trash","originalFolder":"Inbox"});
+    s.run_ordered_step("sample","m",&step,order).unwrap();
     s.undo_mail("sample").unwrap();
     let msg = s.record("sample","Mail","m").unwrap();
     assert_eq!(msg["isRead"],false);
     assert_eq!(msg["folder"],"Trash");
     s.undo_mail("sample").unwrap();
     assert_eq!(s.record("sample","Mail","m").unwrap()["folder"],"Inbox");
+
+    let order = store::undo_order();
+    s.user_mail_action("sample","m",&json!({"type":"move","value":"Inbox/Sub"})).unwrap();
+    let filed = s.run_ordered_step("sample","m",&step,order);
+    let outcome = jobs::reply_step_result("draft",&json!(1),&Value::Null,&step,filed);
+    assert!(submission_status(&outcome).contains("message has moved"));
+    assert_eq!(outcome["undoable"],false);
+    assert!(outcome["movedTo"].is_null());
+    assert_eq!(s.record("sample","Mail","m").unwrap()["folder"],"Inbox/Sub");
+    s.undo_mail("sample").unwrap();
+    assert_eq!(s.record("sample","Mail","m").unwrap()["folder"],"Inbox");
+    assert!(s.undo_mail("sample").is_err());
 }
 
 #[test]
@@ -8809,8 +8822,14 @@ fn ribbon_reply_result_preserves_send_notice_and_reports_only_actual_moves() {
     let step = json!({"first":"Reply","destination":"Trash"});
     for filed in [Ok(true),Ok(false),Err("Destination removed.".into())] {
         let moved = matches!(filed,Ok(true));
-        let outcome = jobs::reply_step_result("m",&json!(1),&json!("Provider notice"),&step,filed);
-        assert_eq!(outcome["notice"],"Provider notice");
+        let expected = match &filed {
+            Ok(true) => "Reply sent and original filed.",
+            Ok(false) => "Reply sent. The original was already in the destination folder.",
+            Err(_) => "Reply sent. Could not file the original: Destination removed.",
+        };
+        let notice = "Message sent, but saving a Sent copy failed.";
+        let outcome = jobs::reply_step_result("m",&json!(1),&json!(notice),&step,filed);
+        assert_eq!(submission_status(&outcome),format!("{expected} {notice}"));
         assert_eq!(outcome["undoable"],moved);
         assert_eq!(outcome["movedTo"] == "Trash",moved);
         assert_eq!(val(&outcome,"/note").contains("original filed"),moved);
