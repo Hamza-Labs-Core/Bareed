@@ -37,13 +37,13 @@ fn metadata(m: &Value, folders: &[Value], labels: &[Value]) -> Result<Value> {
     let at =
         chrono::DateTime::from_timestamp(m["Time"].as_i64().ok_or("Missing message time.")?, 0)
             .ok_or("Invalid message date.")?;
-    Ok(
-        json!({"remote":required(m,"/ID")?,"folder":folder["id"],"subject":m["Subject"],"conversationId":m["ConversationID"],
+    let out = json!({"remote":required(m,"/ID")?,"folder":folder["id"],"subject":m["Subject"],"conversationId":m["ConversationID"],
  "from":address(&m["Sender"]),"toRecipients":recipients("ToList"),"ccRecipients":recipients("CCList"),"bccRecipients":recipients("BCCList"),
  "receivedDateTime":at.to_rfc3339(),"isRead":!yes(&m["Unread"]),"isDraft":has("8")||has("1"),
+ "isJunk":m["SpamScore"].as_i64().is_some_and(|s| s >= 100),
  "protonSent":has("7"),"protonDraftFolder":has("8"),"flagged":has("10"),"categories":categories,
- "hasAttachments":m["NumAttachments"].as_u64().unwrap_or(0)>0,"protonBody":true}),
-    )
+ "hasAttachments":m["NumAttachments"].as_u64().unwrap_or(0)>0,"protonBody":true});
+    Ok(out)
 }
 fn next_endpoint(items: &[Value], endpoints: &mut HashSet<String>) -> Result<String> {
     if items.len() >= 100 {
@@ -271,6 +271,11 @@ impl Client {
                         "attachments",
                         "attachmentsSkipped",
                         "protonSignature",
+                        "authHeaders",
+                        "authResults",
+                        "spamFlag",
+                        "exchangeScl",
+                        "policyEvidenceVersion",
                     ] {
                         msg[field] = Value::Null;
                     }
