@@ -443,13 +443,20 @@ fn read_selected(
                             let provider = store
                                 .receiving_provider(&account)
                                 .unwrap_or(crate::pictures::ReceivingProvider::Generic);
-                            let policy = crate::pictures::policy_input_from_map(
+                            let mut policy = crate::pictures::policy_input_from_map(
                                 &account,
                                 fields,
                                 folder_role.as_deref(),
                                 provider,
                                 check_html,
                             );
+                            if provider == crate::pictures::ReceivingProvider::Generic {
+                                policy.trusted_auth_host = store
+                                    .trusted_auth_host(&account)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_default();
+                            }
                             let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
                                 .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
                             let html = pictures;

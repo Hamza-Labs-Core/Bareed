@@ -613,7 +613,7 @@ mod tests {
         // 2. With ordered outer transport Header, outer headers win over inner MIME.
         let with_outer = json!({
             "Sender": {"Address": "sender@example.test"},
-            "Header": "Received: from mailin01.protonmail.ch by mail.proton.ch\r\nAuthentication-Results: mailin01.protonmail.ch; dmarc=fail (p=reject dis=reject)\r\nX-Spam-Flag: YES\r\nReceived: from mail.evil.example (198.51.100.9) by mailin01.protonmail.ch\r\n"
+            "Header": "Received: from mailin01.protonmail.ch (185.70.40.10) by mail.proton.ch\r\nAuthentication-Results: mailin01.protonmail.ch; dmarc=fail (p=reject dis=reject)\r\nX-Spam-Flag: YES\r\nReceived: from mail.evil.example (198.51.100.9) by mailin01.protonmail.ch\r\n"
         });
         let outer_patch = client.mime_body(&with_outer, raw_mime, "Unsigned").unwrap();
         assert_eq!(outer_patch["spamFlag"], "YES");

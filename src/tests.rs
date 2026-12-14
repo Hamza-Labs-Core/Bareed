@@ -17407,3 +17407,426 @@ fn imap_sync_mail_header_backfill_matches_full_mime_and_tracks_completion() {
         "backfill decision must match full MIME parse for ordinary-header boundary"
     );
 }
+
+#[test]
+fn cache_policy_headers_returns_single_boxed_policy_target_gone_when_deleted_or_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let account = s
+        .connect_account(json!({
+            "provider": "imap",
+            "email": "me@example.test",
+            "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+        }))
+        .unwrap();
+    let r1 = provider::imap::remote_key("INBOX", 42, 10);
+    s.merge_remote(
+        &account,
+        &r1,
+        &json!({
+            "remote": r1,
+            "folder": "INBOX",
+            "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
+            "html": "<p>Hi</p>",
+            "pictureHtml": "<img src=\"https://cdn.example.test/a.png\">"
+        }),
+        &[],
+    )
+    .unwrap();
+    let id = s.remote_id(&account, &r1).unwrap().unwrap();
+    // Delete the record after obtaining `id` from `remote_id`, simulating mid-sync deletion.
+    s.remove(&account, "Mail", &id).unwrap();
+    let mut patch = json!({});
+    pictures::apply_policy_headers(&mut patch, std::iter::empty());
+    let err = s
+        .cache_policy_headers(&account, &id, &r1, &patch)
+        .unwrap_err();
+    assert!(
+        err.is::<store::PolicyTargetGone>(),
+        "deleted record must return single-boxed PolicyTargetGone, got: {err}"
+    );
+
+    // Also verify moved remote key returns single-boxed PolicyTargetGone.
+    let r2 = provider::imap::remote_key("INBOX", 42, 11);
+    s.merge_remote(
+        &account,
+        &r2,
+        &json!({
+            "remote": r2,
+            "folder": "INBOX",
+            "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
+            "html": "<p>Hi</p>"
+        }),
+        &[],
+    )
+    .unwrap();
+    let id2 = s.remote_id(&account, &r2).unwrap().unwrap();
+    let err_moved = s
+        .cache_policy_headers(&account, &id2, &provider::imap::remote_key("INBOX", 42, 99), &patch)
+        .unwrap_err();
+    assert!(
+        err_moved.is::<store::PolicyTargetGone>(),
+        "moved remote must return single-boxed PolicyTargetGone, got: {err_moved}"
+    );
+}
+
+#[test]
+fn imap_policy_backfill_interrupted_sync_and_retry_budget() {
+    use crate::provider::fixtures;
+    let raw_msg = concat!(
+        "Authentication-Results: mx.example.org; dmarc=fail (p=REJECT dis=REJECT) header.from=bank.com\r\n",
+        "Received: from evil.example ([198.51.100.42]) by mx.example.org with ESMTPS;\r\n",
+        "From: Bank <alerts@bank.com>\r\n",
+        "Subject: Alert\r\n",
+        "Content-Type: text/html\r\n\r\n",
+        "<img src=\"https://evil.example/px.png\">",
+    )
+    .as_bytes();
+
+    // 1. Interrupted sync / checkpoint-resume case: if a policy-backfill pass misses headers
+    //    (persisting the outstanding remote key) and a mid-folder scan checkpoint had advanced
+    //    past that UID before interruption, the next sync must ignore the checkpoint, rescan
+    //    from the top, backfill UID 31, and only then advance picture-sync.
+    let server = std::sync::Arc::new(std::sync::Mutex::new(fixtures::ImapState {
+        headerless: true,
+        extra: vec![(
+            "INBOX".into(),
+            31,
+            raw_msg.to_vec(),
+            fixtures::INVOICE_DATE.into(),
+        )],
+        ..Default::default()
+    }));
+    let cert = fixtures::cert();
+    let port = fixtures::imap(cert.server.clone(), server.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let account = s
+        .connect_account(json!({
+            "provider": "imap",
+            "email": "me@example.org",
+            "username": "x",
+            "password": "pw",
+            "imapHost": "127.0.0.1",
+            "imapPort": port,
+            "smtpHost": "127.0.0.1",
+            "smtpPort": 1025,
+            "smtpTls": "STARTTLS",
+            "imapTls": "STARTTLS",
+            "certificate": cert.pem,
+            "testPinnedTls": true,
+            "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+        }))
+        .unwrap();
+    let r31 = provider::imap::remote_key("INBOX", 42, 31);
+    let r7 = provider::imap::remote_key("INBOX", 42, 7);
+    for remote in [&r31, &r7] {
+        s.merge_remote(
+            &account,
+            remote,
+            &json!({
+                "remote": remote,
+                "folder": "INBOX",
+                "from": {"emailAddress": {"name": "Bank", "address": "alerts@bank.com"}},
+                "html": "<img src=\"https://evil.example/px.png\">",
+                "pictureHtml": "<img src=\"https://evil.example/px.png\">",
+                "body": {"contentType": "text", "content": "Alert"}
+            }),
+            &[],
+        )
+        .unwrap();
+    }
+    // Pass 1 omits header literals -> persists r31 in pending_policy_headers & stays incomplete.
+    jobs::execute(&s, &account, json!({"op": "sync"})).unwrap();
+    assert!(
+        s.needs_picture_sync(&account).unwrap(),
+        "missing headers must keep picture-sync incomplete"
+    );
+    assert!(
+        s.pending_policy_headers(&account).unwrap().contains(&r31),
+        "policy backfill must persist outstanding missing header keys"
+    );
+    // Simulate a saved mid-folder scan checkpoint already past UID 31 (as from an interrupted pass).
+    s.set_cursor(
+        &account,
+        "INBOX",
+        &json!({
+            "validity": 42,
+            "scan": {"validity": 42, "remaining": 1, "top": 31, "before": 8, "count": 1, "labels": false}
+        }),
+    )
+    .unwrap();
+    // Pass 2 returns headers: because r31 is persisted as pending, sync strips the stale scan
+    // checkpoint, rescans UID 31 from the top, stores its headers, and completes picture-sync!
+    server.lock().unwrap().headerless = false;
+    jobs::execute(&s, &account, json!({"op": "sync"})).unwrap();
+    assert!(!s.needs_picture_sync(&account).unwrap());
+    assert!(s.pending_policy_headers(&account).unwrap().is_empty());
+    let id31 = s.remote_id(&account, &r31).unwrap().unwrap();
+    let rec31 = s.record(&account, "Mail", &id31).unwrap();
+    assert_eq!(rec31["policyEvidenceVersion"], pictures::POLICY_EVIDENCE_VERSION);
+    assert_eq!(rec31["authHeaders"].as_array().unwrap().len(), 1);
+
+    // 2. Retry budget case: a server that never returns BODY[HEADER] literals (`headerless: true`)
+    //    must keep policyBackfill active for syncs 1 and 2, then on sync 3 write empty evidence
+    //    (policyEvidenceVersion=2, allow) and advance picture-sync so it does not loop forever.
+    let budget_srv = std::sync::Arc::new(std::sync::Mutex::new(fixtures::ImapState {
+        headerless: true,
+        ..Default::default()
+    }));
+    let bport = fixtures::imap(cert.server.clone(), budget_srv);
+    let bdir = tempfile::tempdir().unwrap();
+    let bs = Store::open(bdir.path()).unwrap();
+    let bacct = bs
+        .connect_account(json!({
+            "provider": "imap",
+            "email": "budget@example.org",
+            "username": "x",
+            "password": "pw",
+            "imapHost": "127.0.0.1",
+            "imapPort": bport,
+            "smtpHost": "127.0.0.1",
+            "smtpPort": 1025,
+            "smtpTls": "STARTTLS",
+            "imapTls": "STARTTLS",
+            "certificate": cert.pem,
+            "testPinnedTls": true,
+            "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+        }))
+        .unwrap();
+    bs.merge_remote(
+        &bacct,
+        &r7,
+        &json!({
+            "remote": r7,
+            "folder": "INBOX",
+            "from": {"emailAddress": {"name": "Bills", "address": "bills@example.test"}},
+            "html": "<img src=\"https://cdn.example.test/a.png\">",
+            "pictureHtml": "<img src=\"https://cdn.example.test/a.png\">",
+            "body": {"contentType": "text", "content": "Invoice"}
+        }),
+        &[],
+    )
+    .unwrap();
+    let bid = bs.remote_id(&bacct, &r7).unwrap().unwrap();
+    for attempt in 1..=2 {
+        jobs::execute(&bs, &bacct, json!({"op": "sync"})).unwrap();
+        assert!(
+            bs.needs_picture_sync(&bacct).unwrap(),
+            "attempt {attempt} (< 3) must remain eligible for retry"
+        );
+        assert!(bs.record(&bacct, "Mail", &bid).unwrap().get("policyEvidenceVersion").is_none());
+    }
+    // Attempt 3 exhausts the budget: writes empty policyEvidenceVersion=2 (allow) & advances marker.
+    jobs::execute(&bs, &bacct, json!({"op": "sync"})).unwrap();
+    assert!(
+        !bs.needs_picture_sync(&bacct).unwrap(),
+        "attempt 3 must exhaust retry budget and advance picture-sync"
+    );
+    let final_rec = bs.record(&bacct, "Mail", &bid).unwrap();
+    assert_eq!(final_rec["policyEvidenceVersion"], pictures::POLICY_EVIDENCE_VERSION);
+    assert_eq!(final_rec["authHeaders"], json!([]));
+    assert!(final_rec["spamFlag"].is_null());
+    assert!(final_rec["exchangeScl"].is_null());
+    let pol = pictures::policy_input_from_map(
+        &bacct,
+        final_rec.as_object().unwrap(),
+        Some("inbox"),
+        pictures::ReceivingProvider::Generic,
+        final_rec["html"].as_str().unwrap(),
+    );
+    assert_eq!(pictures::decide_pictures(&pol, |_, _| false), pictures::Decision::Allow);
+}
+
+#[test]
+fn cached_proton_message_with_obsolete_evidence_displays_immediately_without_network_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    // Connect a Proton account with NO reachable server / no credentials: any blocking network
+    // call inside `reader::read` would fail or stall.
+    let a = s
+        .connect_account(json!({
+            "provider": "proton-native",
+            "homeId": "proton-nonblock",
+            "email": "me@proton.me",
+            "folders": [{"id": "0", "name": "Inbox", "role": "inbox"}]
+        }))
+        .unwrap();
+    s.merge_remote(
+        &a,
+        "p-cached",
+        &json!({
+            "remote": "p-cached",
+            "folder": "0",
+            "subject": "Cached body",
+            "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
+            "protonBody": true,
+            "policyEvidenceVersion": 1,
+            "body": {"contentType": "text", "content": "Instant cached body"},
+            "html": "<p>Instant cached body</p><img src=\"https://cdn.example.test/a.png\">",
+            "pictureHtml": "<p>Instant cached body</p><img src=\"https://cdn.example.test/a.png\">"
+        }),
+        &[],
+    )
+    .unwrap();
+    let id = s.remote_id(&a, "p-cached").unwrap().unwrap();
+    let mut job = None;
+    let outcome = reader::read(
+        &s,
+        reader::Query::Detail {
+            account: a,
+            kind: "Mail".into(),
+            id,
+            index: 0,
+            part: 0,
+            consent: None,
+            selection: 1,
+            thread: String::new(),
+        },
+        1,
+        &mut job,
+        || false,
+    )
+    .unwrap();
+    let reader::Data::Detail(_, record, _) = outcome else {
+        panic!("expected Detail outcome");
+    };
+    assert_eq!(record["body"]["content"], "Instant cached body");
+    let job = job.expect("picture job prepared immediately from cached body");
+    assert_eq!(job.policy.provider, pictures::ReceivingProvider::Proton);
+    assert!(
+        !job.policy.has_policy_evidence,
+        "obsolete v1 evidence marks has_policy_evidence=false so Worker schedules background refresh"
+    );
+    assert_eq!(
+        pictures::decide_pictures(&job.policy, |_, _| false),
+        pictures::Decision::Allow
+    );
+}
+
+#[test]
+fn shared_write_mail_boundary_clears_not_junk_override_on_source_gone_and_ack_refile() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let account = s
+        .connect_account(json!({
+            "provider": "outlook",
+            "homeId": "boundary-clear",
+            "email": "me@outlook.com",
+            "folders": [
+                {"id": "inbox", "name": "Inbox", "role": "inbox"},
+                {"id": "junkemail", "name": "Junk Email", "role": "junk"}
+            ]
+        }))
+        .unwrap();
+    // User clicks Not junk in-place (Inbox) setting local `notJunkOverride: true`,
+    // then queues a non-move action (`mark read`).
+    s.merge_remote(
+        &account,
+        "r-j1",
+        &json!({
+            "remote": "r-j1",
+            "folder": "inbox",
+            "exchangeScl": 9,
+            "policyEvidenceVersion": pictures::POLICY_EVIDENCE_VERSION,
+            "from": {"emailAddress": {"name": "Sender", "address": "s@example.test"}},
+            "html": "<img src=\"https://cdn.example.test/a.png\">"
+        }),
+        &[],
+    )
+    .unwrap();
+    let id = s.remote_id(&account, "r-j1").unwrap().unwrap();
+    s.mail_action(
+        &account,
+        &id,
+        json!({"type": "move", "value": "inbox", "report": "notJunk"}),
+    )
+    .unwrap();
+    s.mail_action(&account, &id, json!({"type": "mark read"}))
+        .unwrap();
+    assert_eq!(s.record(&account, "Mail", &id).unwrap()["notJunkOverride"], true);
+    let pending = s.pending(&account).unwrap();
+    assert_eq!(pending.len(), 1);
+    let job_key = &pending[0].0;
+
+    // Server reports source_gone with the message now residing in `junkemail`:
+    // the shared `write_mail_with` boundary MUST clear `notJunkOverride`.
+    s.source_gone(
+        &account,
+        &id,
+        job_key,
+        &json!({"gone": true, "folder": "junkemail", "remote": "r-j1-server"}),
+    )
+    .unwrap();
+    let after = s.record(&account, "Mail", &id).unwrap();
+    assert_eq!(after["folder"], "junkemail");
+    assert!(
+        after.get("notJunkOverride").is_none(),
+        "source_gone placing message in Junk must clear notJunkOverride at shared write_mail_with boundary"
+    );
+
+    // Also verify `ack_with_folder` refiling a message into Junk clears `notJunkOverride`.
+    s.mail_action(
+        &account,
+        &id,
+        json!({"type": "move", "value": "inbox", "report": "notJunk"}),
+    )
+    .unwrap();
+    assert_eq!(s.record(&account, "Mail", &id).unwrap()["notJunkOverride"], true);
+    let pending2 = s.pending(&account).unwrap();
+    let move_key = &pending2.last().unwrap().0;
+    s.ack_with_folder(&account, &id, move_key, "r-j1-refiled", Some("junkemail"))
+        .unwrap();
+    let after_ack = s.record(&account, "Mail", &id).unwrap();
+    assert_eq!(after_ack["folder"], "junkemail");
+    assert!(
+        after_ack.get("notJunkOverride").is_none(),
+        "ack_with_folder refiling into Junk must clear notJunkOverride at shared write_mail_with boundary"
+    );
+}
+
+#[test]
+fn change_junk_senders_blocked_full_bumps_picture_policy_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let account = s
+        .connect_account(json!({
+            "provider": "imap",
+            "email": "me@example.test",
+            "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+        }))
+        .unwrap();
+    // Fill blocked list to MAX_ENTRIES (5,000).
+    let full_blocked: Vec<String> = (0..5000).map(|i| format!("b{i}@spam.test")).collect();
+    let full_safe: Vec<String> = (0..5000).map(|i| format!("s{i}@safe.test")).collect();
+    s.set_junk_senders_checked(
+        &account,
+        &crate::junk::Senders {
+            blocked: full_blocked,
+            safe: full_safe,
+        },
+        None,
+    )
+    .unwrap();
+
+    // Blocking at capacity tightens permissions -> MUST bump picture_policy_epoch.
+    let epoch_before = s.picture_policy_epoch();
+    assert!(s
+        .change_junk_senders(&account, |list| list.block("overflow@spam.test"))
+        .is_err());
+    assert!(
+        s.picture_policy_epoch() > epoch_before,
+        "BLOCKED_FULL capacity error must bump picture_policy_epoch"
+    );
+
+    // Allow/safe list full changes nothing -> epoch stays unchanged.
+    let epoch_safe = s.picture_policy_epoch();
+    assert!(s
+        .change_junk_senders(&account, |list| list.trust("overflow@safe.test"))
+        .is_err());
+    assert_eq!(
+        s.picture_policy_epoch(),
+        epoch_safe,
+        "SAFE_FULL capacity error changes nothing and should not bump epoch"
+    );
+}

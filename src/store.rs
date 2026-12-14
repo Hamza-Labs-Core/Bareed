@@ -4324,17 +4324,33 @@ impl Store {
                 }
             }
         }
+        // Clear local-only `notJunkOverride` whenever a message's stored folder
+        // is a Junk folder, covering every write path (moves, source_gone, ack
+        // refiling, discard restoration, refused-action rollback, provider merges).
+        let strip_override = msg.get("notJunkOverride").is_some()
+            && self.account_meta(ctx, account).is_junk_folder(&val(msg, "/folder"));
         // This derived cache is local only. Discard it on a body replacement,
         // including partial provider patches and Proton draft invalidation.
+        let strip_cache = msg.get("readerCache").is_some()
+            && old.is_none_or(|previous| {
+                previous["html"] != msg["html"]
+                    || previous["pictureHtml"] != msg["pictureHtml"]
+                    || previous["readerCache"] != msg["readerCache"]
+            });
         let mut fresh;
-        let msg = if msg.get("readerCache").is_some() && old.is_none_or(|previous|
-            previous["html"] != msg["html"] || previous["pictureHtml"] != msg["pictureHtml"]
-                || previous["readerCache"] != msg["readerCache"])
-        {
+        let msg = if strip_override || strip_cache {
             fresh = msg.clone();
-            fresh.as_object_mut().unwrap().remove("readerCache");
+            let obj = fresh.as_object_mut().unwrap();
+            if strip_override {
+                obj.remove("notJunkOverride");
+            }
+            if strip_cache {
+                obj.remove("readerCache");
+            }
             &fresh
-        } else { msg };
+        } else {
+            msg
+        };
         tx.put(Self::record_key(account, "Mail", id), self.pack(msg))?;
         Ok(())
     }
@@ -5125,6 +5141,28 @@ impl Store {
         let cfg = self.unpack(&raw)?;
         Ok(crate::pictures::ReceivingProvider::from_account_config(&cfg))
     }
+    /// Returns the account's normalized IMAP server hostname for matching
+    /// `Authentication-Results` `authserv-id` on Generic IMAP accounts.
+    pub fn trusted_auth_host(&self, account: &str) -> Result<Option<String>> {
+        if account.is_empty() {
+            return Ok(None);
+        }
+        let Some(raw) = self.db.get(key(&["account", account]))? else {
+            return Ok(None);
+        };
+        let cfg = self.unpack(&raw)?;
+        let host = val(&cfg, "/imapHost")
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if host.is_empty()
+            || host == "localhost"
+            || host.parse::<std::net::IpAddr>().is_ok()
+        {
+            return Ok(None);
+        }
+        Ok(Some(host))
+    }
     /// The provider name of an account ("outlook", "imap", "proton", ...), if stored.
     fn provider_of(&self, account: &str) -> Option<String> {
         self.db
@@ -5880,7 +5918,12 @@ impl Store {
                 .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
                 .map(u64::from_be_bytes)
                 .unwrap_or(0);
-            change(&mut senders)?;
+            if let Err(err) = change(&mut senders) {
+                if err == crate::junk::BLOCKED_FULL {
+                    self.bump_picture_policy_epoch();
+                }
+                return Err(err.into());
+            }
             let next = current + 1;
             if let Some(raw) = pictures_raw {
                 let mut allowed: std::collections::BTreeSet<String> =
@@ -7203,12 +7246,10 @@ impl Store {
             let tx = self.tx();
             let raw = tx
                 .get_for_update(Self::record_key(account, "Mail", id), true)?
-                .ok_or_else(|| Box::new(PolicyTargetGone("This message is no longer available.")))?;
+                .ok_or(PolicyTargetGone("This message is no longer available."))?;
             let old = self.unpack(&raw)?;
             if val(&old, "/remote") != remote {
-                return Err(Box::new(PolicyTargetGone(
-                    "This message moved while checking its headers.",
-                )));
+                return Err(PolicyTargetGone("This message moved while checking its headers.").into());
             }
             let mut msg = old.clone();
             for field in ["authHeaders", "spamFlag", "exchangeScl", "policyEvidenceVersion"] {
@@ -7666,7 +7707,49 @@ impl Store {
         Ok(self.db.get(key(&["picture-sync", account]))?.as_deref() != Some(b"3"))
     }
     pub fn pictures_synced(&self, account: &str) -> Result<()> {
+        for row in self.rows(key(&["picture-sync", account])) {
+            self.db.delete(row?.0)?;
+        }
         self.db.put(key(&["picture-sync", account]), b"3")?;
+        Ok(())
+    }
+    pub fn picture_sync_retries(&self, account: &str) -> Result<u8> {
+        Ok(self
+            .db
+            .get(key(&["picture-sync", account, "retries"]))?
+            .and_then(|b| b.first().copied())
+            .unwrap_or(0))
+    }
+    pub fn set_picture_sync_retries(&self, account: &str, count: u8) -> Result<()> {
+        let k = key(&["picture-sync", account, "retries"]);
+        if count == 0 {
+            self.db.delete(k)?;
+        } else {
+            self.db.put(k, [count])?;
+        }
+        Ok(())
+    }
+    pub fn pending_policy_headers(&self, account: &str) -> Result<std::collections::HashSet<String>> {
+        let mut out = std::collections::HashSet::new();
+        for row in self.rows(key(&["picture-sync", account, "missing"])) {
+            if let Ok(remote) = String::from_utf8(row?.1.to_vec()) {
+                if !remote.is_empty() {
+                    out.insert(remote);
+                }
+            }
+        }
+        Ok(out)
+    }
+    pub fn add_pending_policy_header(&self, account: &str, remote: &str) -> Result<()> {
+        self.db.put(
+            key(&["picture-sync", account, "missing", remote]),
+            remote.as_bytes(),
+        )?;
+        Ok(())
+    }
+    pub fn clear_pending_policy_header(&self, account: &str, remote: &str) -> Result<()> {
+        self.db
+            .delete(key(&["picture-sync", account, "missing", remote]))?;
         Ok(())
     }
     #[cfg(test)]

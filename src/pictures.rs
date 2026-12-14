@@ -847,22 +847,26 @@ fn is_provider_internal_ip(family: ReceivingProvider, ip: std::net::IpAddr) -> b
     match (family, ip) {
         (ReceivingProvider::Microsoft, std::net::IpAddr::V6(v6)) => {
             let s = v6.segments();
-            // Exchange Online internal IPv6 hops: 2603:1096::/32..2603:10d6::/32, 2a01:111:f400::/46
-            (s[0] == 0x2603 && matches!(s[1], 0x1096 | 0x10a6 | 0x10b6 | 0x10c6 | 0x10d6))
+            // Exchange Online internal IPv6 hops: `2603:10x6::/32` (1006..=10f6 across
+            // NA/EU/APAC, deliberately excluding Azure VM ranges inside `2603:1000::/24`)
+            // and `2a01:111:f400::/46`.
+            (s[0] == 0x2603 && (s[1] & 0xff0f) == 0x1006)
                 || (s[0] == 0x2a01 && s[1] == 0x0111 && (s[2] & 0xfffc) == 0xf400)
         }
         (ReceivingProvider::Microsoft, std::net::IpAddr::V4(v4)) => {
-            let [a, b, _, _] = v4.octets();
-            // Exchange Online / EOP ranges: 40.92.0.0/15, 40.96.0.0/12, 40.107.0.0/16,
+            let [a, b, c, _] = v4.octets();
+            // Exchange Online / EOP ranges: 40.92.0.0/15, 40.96.0.0/12,
             // 52.100.0.0/14, 104.47.0.0/17.
             (a == 40 && (matches!(b, 92..=93) || (96..=111).contains(&b)))
                 || (a == 52 && (100..=103).contains(&b))
-                || (a == 104 && b == 47)
+                || (a == 104 && b == 47 && c < 128)
         }
         (ReceivingProvider::Proton, std::net::IpAddr::V4(v4)) => {
             let [a, b, c, _] = v4.octets();
-            // Proton AG mail-in infrastructure: 185.70.40.0/22, 185.205.70.0/24,
+            // Proton AG mail-in IPv4 infrastructure: 185.70.40.0/22, 185.205.70.0/24,
             // 176.119.200.0/24, 79.135.106.0/24.
+            // Note: Proton IPv6 internal hops are not enumerated; if encountered they
+            // fail open (treated as external boundary -> missing auth -> allow).
             (a == 185 && b == 70 && (40..=43).contains(&c))
                 || (a == 185 && b == 205 && c == 70)
                 || (a == 176 && b == 119 && c == 200)
@@ -953,9 +957,8 @@ fn is_external_received(val: &str) -> bool {
         });
         return has_external_peer;
     }
-    if same_provider_family.is_some() {
-        return false;
-    }
+    // A hop with no peer IP evidence (even with a same-family hostname) is uncertain;
+    // treat it conservatively as the external boundary rather than trusting it.
     if matches!(from_host, "" | "localhost" | "127.0.0.1" | "::1")
         || from_host.ends_with(".local")
         || from_host.ends_with(".internal")
@@ -1060,6 +1063,9 @@ pub struct PolicyInput {
     pub folder: String,
     pub folder_role: String,
     pub provider: ReceivingProvider,
+    /// For Generic IMAP accounts, the account's configured IMAP server host used to
+    /// match `Authentication-Results` `authserv-id` (exact host or registered domain).
+    pub trusted_auth_host: String,
     pub has_policy_evidence: bool,
     #[allow(dead_code)]
     pub own_sender: bool,
@@ -1255,6 +1261,7 @@ pub fn policy_input_from_map(
         folder,
         folder_role: folder_role.unwrap_or("").to_owned(),
         provider,
+        trusted_auth_host: String::new(),
         has_policy_evidence,
         own_sender: false,
         html: html.to_owned(),
@@ -1650,6 +1657,24 @@ fn auth_headers_failed(headers: &[&AuthHeader], provider: ReceivingProvider) -> 
     dmarc_actionable_fail
 }
 
+fn authserv_matches_host(id: &str, trusted_host: &str) -> bool {
+    let id = id.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = trusted_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if id.is_empty() || host.is_empty() {
+        return false;
+    }
+    if host_in_domain(&id, &host) || host_in_domain(&host, &id) {
+        return true;
+    }
+    let Some(id_reg) = psl::domain_str(&id) else {
+        return false;
+    };
+    let Some(host_reg) = psl::domain_str(&host) else {
+        return false;
+    };
+    !id_reg.is_empty() && id_reg == host_reg
+}
+
 /// Evaluates the receiving provider's authoritative `Authentication-Results`
 /// header(s) in the top trace block.
 ///
@@ -1658,12 +1683,27 @@ fn auth_headers_failed(headers: &[&AuthHeader], provider: ReceivingProvider) -> 
 /// - Proton: accepts only `Authentication-Results` above the external boundary with a
 ///   recognized Proton `authserv-id`, merging clauses across split headers sharing the
 ///   topmost `authserv-id`.
-/// - Gmail / Generic: first matching `Authentication-Results` header in the trace block wins.
+/// - Gmail: matches Google `authserv-id`s; above the boundary any conflicting trusted
+///   failure wins, and below the boundary the first matching Google trace header wins.
+/// - Generic IMAP: accepts only `Authentication-Results` whose `authserv-id` matches
+///   `trusted_host` (the account's IMAP server host or its registered domain); if no
+///   trusted host or no matching header exists, returns `Missing` (allow).
 /// - Unverified `ARC-Authentication-Results` headers are treated as missing evidence.
 pub fn evaluate_auth(headers: &[AuthHeader], provider: ReceivingProvider) -> AuthOutcome {
+    evaluate_auth_with_host(headers, provider, None)
+}
+
+pub fn evaluate_auth_with_host(
+    headers: &[AuthHeader],
+    provider: ReceivingProvider,
+    trusted_host: Option<&str>,
+) -> AuthOutcome {
+    let trusted_host = trusted_host.map(str::trim).filter(|s| !s.is_empty());
     let matches_provider = |h: &AuthHeader| -> bool {
         match provider {
-            ReceivingProvider::Generic => true,
+            ReceivingProvider::Generic => trusted_host.is_some_and(|host| {
+                parse_authserv_id(h).is_some_and(|id| authserv_matches_host(&id, host))
+            }),
             ReceivingProvider::Microsoft => {
                 h.above_boundary
                     && parse_authserv_id(h)
@@ -1677,26 +1717,37 @@ pub fn evaluate_auth(headers: &[AuthHeader], provider: ReceivingProvider) -> Aut
             known => parse_authserv_id(h).is_some_and(|id| known.matches_authserv_id(&id)),
         }
     };
-    let Some(first) = headers
+    let trusted: Vec<&AuthHeader> = headers
         .iter()
-        .find(|h| h.kind == AuthHeaderKind::Auth && matches_provider(h))
-    else {
+        .filter(|h| h.kind == AuthHeaderKind::Auth && matches_provider(h))
+        .collect();
+    let Some(&first) = trusted.first() else {
         return AuthOutcome::Missing;
     };
-    let group: Vec<&AuthHeader> = if provider == ReceivingProvider::Proton {
+    if provider == ReceivingProvider::Proton {
         let chosen_id = parse_authserv_id(first);
-        headers
-            .iter()
-            .filter(|h| {
-                h.kind == AuthHeaderKind::Auth
-                    && matches_provider(h)
-                    && parse_authserv_id(h) == chosen_id
-            })
-            .collect()
+        let group: Vec<&AuthHeader> = trusted
+            .into_iter()
+            .filter(|h| parse_authserv_id(h) == chosen_id)
+            .collect();
+        return if auth_headers_failed(&group, provider) {
+            AuthOutcome::Fail
+        } else {
+            AuthOutcome::Pass
+        };
+    }
+    // Above the external-Received boundary, every matching header was added by the
+    // receiving server's infrastructure: if several trusted results conflict, any
+    // failure wins rather than being suppressed by an earlier pass. Below the
+    // boundary (e.g. Gmail's immediate post-Received trace block), only the first
+    // matching header belongs to the receiving server.
+    let above: Vec<&AuthHeader> = trusted.iter().copied().filter(|h| h.above_boundary).collect();
+    let to_eval: &[&AuthHeader] = if !above.is_empty() {
+        &above
     } else {
-        vec![first]
+        std::slice::from_ref(&first)
     };
-    if auth_headers_failed(&group, provider) {
+    if to_eval.iter().any(|h| auth_headers_failed(&[*h], provider)) {
         AuthOutcome::Fail
     } else {
         AuthOutcome::Pass
@@ -2161,7 +2212,11 @@ pub fn decide_pictures(
     if input.picture_blocked {
         return Decision::Block(BlockReason::PictureBlocked);
     }
-    let auth = evaluate_auth(&input.auth_headers, input.provider);
+    let auth = evaluate_auth_with_host(
+        &input.auth_headers,
+        input.provider,
+        (!input.trusted_auth_host.is_empty()).then_some(input.trusted_auth_host.as_str()),
+    );
     if auth == AuthOutcome::Fail {
         return Decision::Block(BlockReason::AuthFailure);
     }
@@ -2391,11 +2446,14 @@ fn network<T: Send + 'static>(
     }
     None
 }
-// Fire-and-forget bounded background fetch for Graph policy headers (`String 0x007D`
-// + `Integer 0x4076`). Never blocks initial picture display and never bumps the global
-// policy epoch (scoped to this message's exact `(account, id, generation)` via
-// `tightened`). Skips tightening when a one-time "Download pictures" grant is active,
-// and reconciles through `install_with_banner`.
+// Fire-and-forget bounded background fetch for Outlook Graph policy headers
+// (`String 0x007D` + `Integer 0x4076`) or native Proton cached messages whose
+// `policyEvidenceVersion` is obsolete (Proton has no header-only endpoint, so
+// cached bodies display immediately and refresh bounded headers lazily).
+// Never blocks initial picture display and never bumps the global policy epoch
+// (scoped to this message's exact `(account, id, generation, picture_generation)`
+// via `tightened`). Skips tightening when a one-time "Download pictures" grant
+// is active, and reconciles through `install_with_banner`.
 #[allow(clippy::too_many_arguments)]
 fn spawn_policy_headers_fetch(
     store: Arc<Store>,
@@ -2404,6 +2462,7 @@ fn spawn_policy_headers_fetch(
     generation: u64,
     picture_epoch: Arc<AtomicU64>,
     picture_generation: u64,
+    provider: ReceivingProvider,
     account: String,
     id: String,
     sender: String,
@@ -2446,7 +2505,7 @@ fn spawn_policy_headers_fetch(
             &account,
             map,
             (!folder_role.is_empty()).then_some(folder_role.as_str()),
-            ReceivingProvider::Microsoft,
+            provider,
             &check_html,
         );
         let mut reconciled = serde_json::Map::new();
@@ -2465,9 +2524,7 @@ fn spawn_policy_headers_fetch(
         let tightened_reason: Option<BlockReason> =
             if has_one_time_grant || !still_same_picture_gen {
                 None
-            } else if evaluate_auth(&refreshed.auth_headers, ReceivingProvider::Microsoft)
-                == AuthOutcome::Fail
-            {
+            } else if evaluate_auth(&refreshed.auth_headers, provider) == AuthOutcome::Fail {
                 Some(BlockReason::AuthFailure)
             } else if !refreshed.not_junk_override
                 && has_provider_spam_flag(
@@ -2543,7 +2600,9 @@ fn spawn_policy_headers_fetch(
 }
 
 #[cfg(test)]
-static BEFORE_FINAL_CANCEL_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+static BEFORE_FINAL_CANCEL_HOOKS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<String, Box<dyn FnOnce() + Send>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 enum PermissionOp {
     Pictures(String, String, bool),
@@ -2847,14 +2906,18 @@ impl Worker {
                         policy.once = active_grant.as_ref() == Some(&current_grant);
                         policy_once = policy.once;
 
-                        // For Outlook/Graph mail synced without transport headers, fetch bounded
-                        // policy headers asynchronously in the background (never blocking initial
+                        // For Outlook/Graph mail synced without transport headers and cached native
+                        // Proton mail with obsolete policyEvidenceVersion, fetch bounded policy
+                        // headers asynchronously in the background (never blocking initial
                         // rendering). Scoped to this exact `(account, id, generation)` and skips
                         // tightening when a one-time "Download pictures" grant is active.
                         if !hard_junk
                             && !sender_blocked
                             && !own_mail_folder
-                            && policy.provider == ReceivingProvider::Microsoft
+                            && matches!(
+                                policy.provider,
+                                ReceivingProvider::Microsoft | ReceivingProvider::Proton
+                            )
                             && !policy.has_policy_evidence
                             && !stale()
                         {
@@ -2865,6 +2928,7 @@ impl Worker {
                                 generation,
                                 picture_epoch.clone(),
                                 picture_generation,
+                                policy.provider,
                                 job.account.clone(),
                                 job.id.clone(),
                                 job.sender.clone(),
@@ -3002,10 +3066,10 @@ impl Worker {
                                             }
                                             #[cfg(test)]
                                             {
-                                                let hook = BEFORE_FINAL_CANCEL_HOOK
+                                                let hook = BEFORE_FINAL_CANCEL_HOOKS
                                                     .lock()
                                                     .unwrap_or_else(|e| e.into_inner())
-                                                    .take();
+                                                    .remove(&src);
                                                 if let Some(hook) = hook {
                                                     hook();
                                                 }
@@ -3686,11 +3750,12 @@ mod tests {
             folder: "inbox".into(),
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Generic,
+            trusted_auth_host: "imap.example.org".into(),
             has_policy_evidence: true,
             html: r#"<p>Hello <a href="https://www.example.com/news">https://example.com/news</a></p><img src="https://cdn.example.com/pic.png">"#.into(),
             auth_headers: vec![AuthHeader {
                 kind: AuthHeaderKind::Auth,
-                value: "mx.example.test; spf=pass smtp.mailfrom=alice@example.com; dkim=pass; dmarc=pass".into(),
+                value: "mx.example.org; spf=pass smtp.mailfrom=alice@example.com; dkim=pass; dmarc=pass".into(),
                 above_boundary: true,
             }],
             ..Default::default()
@@ -3734,17 +3799,17 @@ mod tests {
         for (kind, header, provider) in [
             (
                 AuthHeaderKind::Auth,
-                "mx.test; spf=pass; dkim=pass; dmarc=fail (p=REJECT dis=REJECT) header.from=example.com",
+                "mx.example.org; spf=pass; dkim=pass; dmarc=fail (p=REJECT dis=REJECT) header.from=example.com",
                 ReceivingProvider::Generic,
             ),
             (
                 AuthHeaderKind::Auth,
-                "mx.test; spf=pass; dkim=pass; dmarc=fail (p=QUARANTINE dis=QUARANTINE) header.from=example.com",
+                "mx.example.org; spf=pass; dkim=pass; dmarc=fail (p=QUARANTINE dis=QUARANTINE) header.from=example.com",
                 ReceivingProvider::Generic,
             ),
             (
                 AuthHeaderKind::Auth,
-                "mx.test; spf=pass; dkim=pass; dmarc=fail header.from=example.com",
+                "mx.example.org; spf=pass; dkim=pass; dmarc=fail header.from=example.com",
                 ReceivingProvider::Generic,
             ),
             (
@@ -4484,7 +4549,15 @@ Content-Type: text/html\r\n\r\n\
         assert_eq!(input.auth_headers[1].kind, AuthHeaderKind::Arc);
         assert_eq!(input.spam_flag.as_deref(), Some("YES"));
         assert_eq!(input.exchange_scl, Some(6));
-        assert_eq!(evaluate_auth(&input.auth_headers, ReceivingProvider::Generic), AuthOutcome::Fail);
+        assert_eq!(
+            evaluate_auth_with_host(&input.auth_headers, ReceivingProvider::Generic, Some("mx.test")),
+            AuthOutcome::Fail
+        );
+        // Without a matching trusted IMAP server host, Generic IMAP ignores arbitrary A-R (allow).
+        assert_eq!(
+            evaluate_auth(&input.auth_headers, ReceivingProvider::Generic),
+            AuthOutcome::Missing
+        );
         assert!(display_name_impersonates(&input.from_name, &input.sender));
         assert!(link_domain_mismatch(&input.html));
         assert!(has_provider_spam_flag(input.spam_flag.as_deref(), input.exchange_scl, &input.labels));
@@ -4520,12 +4593,12 @@ Subject: Spoofed flags\r\n\r\nHello";
         assert_eq!(rec["spamFlag"], "YES");
         assert_eq!(rec["exchangeScl"], 9);
 
-        // Internal hop above external Received does NOT cut off provider's SCL.
+        // Internal hop (with verified provider peer IP) above external Received does NOT cut off provider's SCL.
         let mut target = json!({});
         apply_policy_headers(
             &mut target,
             [
-                ("Received", "from internal.prod.outlook.com by mailbox.prod.outlook.com"),
+                ("Received", "from internal.prod.outlook.com (2603:10b6:a03:2b9::12) by mailbox.prod.outlook.com"),
                 ("X-MS-Exchange-Organization-SCL", "8"),
                 ("Received", "from external.evil.test ([203.0.113.4]) by edge.protection.outlook.com"),
                 ("X-MS-Exchange-Organization-SCL", "-1"),
@@ -5283,13 +5356,15 @@ Subject: Spoofed flags\r\n\r\nHello";
     #[test]
     fn dmarc_disposition_and_microsoft_compauth_verdicts() {
         let eval = |value: &str, provider: ReceivingProvider| {
-            evaluate_auth(
+            let host = (provider == ReceivingProvider::Generic).then_some("imap.example.org");
+            evaluate_auth_with_host(
                 &[AuthHeader {
                     kind: AuthHeaderKind::Auth,
                     value: value.into(),
                     above_boundary: true,
                 }],
                 provider,
+                host,
             )
         };
         // Microsoft: when compauth is present, decide ONLY on compauth (fail only on compauth=fail).
@@ -5321,9 +5396,14 @@ Subject: Spoofed flags\r\n\r\nHello";
         // Gmail & Generic: block on dmarc=fail UNLESS the comment explicitly shows a none
         // policy (`dis=NONE`, or with no `dis=` present, `p=NONE` or `policy=none`).
         for provider in [ReceivingProvider::Gmail, ReceivingProvider::Generic] {
+            let auth_id = if provider == ReceivingProvider::Gmail {
+                "mx.google.com"
+            } else {
+                "mx.example.org"
+            };
             assert_eq!(
                 eval(
-                    "mx.google.com; dkim=none; spf=fail smtp.mailfrom=fwd@example.org; dmarc=fail (p=REJECT sp=REJECT dis=NONE) header.from=sender.example",
+                    &format!("{auth_id}; dkim=none; spf=fail smtp.mailfrom=fwd@example.org; dmarc=fail (p=REJECT sp=REJECT dis=NONE) header.from=sender.example"),
                     provider,
                 ),
                 AuthOutcome::Pass,
@@ -5331,7 +5411,7 @@ Subject: Spoofed flags\r\n\r\nHello";
             );
             assert_eq!(
                 eval(
-                    "mx.google.com; dmarc=fail (p=NONE sp=NONE dis=NONE) header.from=sender.example",
+                    &format!("{auth_id}; dmarc=fail (p=NONE sp=NONE dis=NONE) header.from=sender.example"),
                     provider,
                 ),
                 AuthOutcome::Pass,
@@ -5339,17 +5419,12 @@ Subject: Spoofed flags\r\n\r\nHello";
             );
             assert_eq!(
                 eval(
-                    "mx.google.com; dmarc=fail (p=NONE sp=NONE) header.from=sender.example",
+                    &format!("{auth_id}; dmarc=fail (p=NONE sp=NONE) header.from=sender.example"),
                     provider,
                 ),
                 AuthOutcome::Pass,
                 "{provider:?} p=NONE without dis= must allow"
             );
-            let auth_id = if provider == ReceivingProvider::Gmail {
-                "mx.google.com"
-            } else {
-                "mx.example.org"
-            };
             assert_eq!(
                 eval(
                     &format!("{auth_id}; dmarc=fail (policy=none) header.from=sender.example"),
@@ -5376,7 +5451,7 @@ Subject: Spoofed flags\r\n\r\nHello";
             );
             assert_eq!(
                 eval(
-                    "mx.google.com; dmarc=fail (p=QUARANTINE sp=QUARANTINE dis=QUARANTINE) header.from=bank.com",
+                    &format!("{auth_id}; dmarc=fail (p=QUARANTINE sp=QUARANTINE dis=QUARANTINE) header.from=bank.com"),
                     provider,
                 ),
                 AuthOutcome::Fail,
@@ -5384,7 +5459,7 @@ Subject: Spoofed flags\r\n\r\nHello";
             );
             assert_eq!(
                 eval(
-                    "mx.google.com; dmarc=fail (p=REJECT sp=REJECT dis=REJECT) header.from=bank.com",
+                    &format!("{auth_id}; dmarc=fail (p=REJECT sp=REJECT dis=REJECT) header.from=bank.com"),
                     provider,
                 ),
                 AuthOutcome::Fail,
@@ -5392,7 +5467,7 @@ Subject: Spoofed flags\r\n\r\nHello";
             );
             assert_eq!(
                 eval(
-                    "mx.google.com; dmarc=fail header.from=bank.com",
+                    &format!("{auth_id}; dmarc=fail header.from=bank.com"),
                     provider,
                 ),
                 AuthOutcome::Fail,
@@ -5912,6 +5987,7 @@ Subject: Spoofed flags\r\n\r\nHello";
             7,
             Arc::new(AtomicU64::new(3)),
             3,
+            ReceivingProvider::Microsoft,
             account.clone(),
             id_tighten.clone(),
             "alerts@bank.com".into(),
@@ -5947,6 +6023,7 @@ Subject: Spoofed flags\r\n\r\nHello";
             8,
             Arc::new(AtomicU64::new(4)),
             4,
+            ReceivingProvider::Microsoft,
             account.clone(),
             id_once.clone(),
             "alerts@bank.com".into(),
@@ -5975,6 +6052,7 @@ Subject: Spoofed flags\r\n\r\nHello";
             9,
             Arc::new(AtomicU64::new(5)),
             5,
+            ReceivingProvider::Microsoft,
             account.clone(),
             id_stale.clone(),
             "alerts@bank.com".into(),
@@ -6110,10 +6188,13 @@ Subject: Spoofed flags\r\n\r\nHello";
         let epoch = Arc::new(AtomicU64::new(1));
         let (paused_tx, paused_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
-        *BEFORE_FINAL_CANCEL_HOOK.lock().unwrap() = Some(Box::new(move || {
-            let _ = paused_tx.send(());
-            let _ = resume_rx.recv_timeout(Duration::from_secs(5));
-        }));
+        BEFORE_FINAL_CANCEL_HOOKS.lock().unwrap().insert(
+            "https://cdn.example.test/raced.png".into(),
+            Box::new(move || {
+                let _ = paused_tx.send(());
+                let _ = resume_rx.recv_timeout(Duration::from_secs(5));
+            }),
+        );
 
         let (done_tx, done_rx) = mpsc::channel();
         let (worker, thread) = Worker::start(
@@ -6265,5 +6346,124 @@ Subject: Spoofed flags\r\n\r\nHello";
 
         drop(worker);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn conservative_received_boundary_and_generic_imap_authserv_matching() {
+        // 1. Microsoft Exchange Online IPv6 EU (2603:10a6) & APAC (2603:1096) & pattern (2603:1006..10f6)
+        //    are internal; Azure VM / unrecognized IPv6 (2603:1020, 2603:10b5, 2001:db8) are external!
+        for internal_hop in [
+            "from DB8PR04MB1234.eurprd04.prod.outlook.com (2603:10a6:10:12::18) by AS8PR04MB5678.eurprd04.prod.outlook.com with HTTPS",
+            "from SY4PR01MB1234.ausprd01.prod.outlook.com (2603:1096:c01:44::9) by ME3PR01MB5678.ausprd01.prod.outlook.com with HTTPS",
+            "from AM0PR02MB0001.eurprd02.prod.outlook.com (2603:1006:208:1::7) by AM0PR02MB0002.eurprd02.prod.outlook.com with HTTPS",
+            "from BN8NAM11FT054.eop-nam11.prod.protection.outlook.com (104.47.127.42) by BN8PR11CA0023.outlook.office365.com",
+        ] {
+            assert!(
+                !is_external_received(internal_hop),
+                "verified Exchange internal hop must be internal: {internal_hop}"
+            );
+        }
+        for external_hop in [
+            // Azure VM range in 2603:1000::/24 (not 10x6) MUST be external!
+            "from azure-vm.prod.outlook.com (2603:1020:400:1::5) by BY5PR11MB4002.namprd11.prod.outlook.com",
+            "from other.prod.outlook.com (2603:10b5:a03:2b9::12) by BY5PR11MB4002.namprd11.prod.outlook.com",
+            // Unrecognized IPv6
+            "from mail.prod.outlook.com (2001:db8::99) by BY5PR11MB4002.namprd11.prod.outlook.com",
+            // 104.47.128.0/17 is outside Microsoft's 104.47.0.0/17!
+            "from fake.protection.outlook.com (104.47.128.1) by BN8PR11CA0023.outlook.office365.com",
+            // Same-family hostname with NO peer IP evidence -> uncertain -> external boundary!
+            "from internal.prod.outlook.com by mailbox.prod.outlook.com",
+            "from mailin01.protonmail.ch by mail.proton.ch with ESMTPS",
+        ] {
+            assert!(
+                is_external_received(external_hop),
+                "uncertain/unrecognized/missing-IP hop must be treated as external boundary: {external_hop}"
+            );
+        }
+
+        // 2. Generic IMAP: accept ONLY A-R whose authserv-id matches the account's IMAP server host
+        //    or its registered domain; ignore unrelated authserv-ids (allow), while spam flags still count.
+        let untrusted_fail = PolicyInput {
+            account: "acct".into(),
+            sender: "alice@example.com".into(),
+            folder: "INBOX".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Generic,
+            trusted_auth_host: "imap.fastmail.com".into(),
+            has_policy_evidence: true,
+            auth_headers: vec![AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "relay.unrelated.org; dmarc=fail (p=REJECT dis=REJECT)".into(),
+                above_boundary: true,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_pictures(&untrusted_fail, |_, _| false),
+            Decision::Allow,
+            "Generic IMAP must ignore A-R from unrelated authserv-id"
+        );
+        // Spam flag above boundary still blocks even when authserv-id is untrusted/ignored.
+        let mut with_spam = untrusted_fail.clone();
+        with_spam.spam_flag = Some("YES".into());
+        assert_eq!(
+            decide_pictures(&with_spam, |_, _| false),
+            Decision::Block(BlockReason::ProviderSpamFlag)
+        );
+        // Matching registered domain (`mx1.fastmail.com` matches `imap.fastmail.com`) blocks on fail.
+        let mut trusted_fail = untrusted_fail.clone();
+        trusted_fail.auth_headers = vec![AuthHeader {
+            kind: AuthHeaderKind::Auth,
+            value: "mx1.fastmail.com; dmarc=fail (p=REJECT dis=REJECT)".into(),
+            above_boundary: true,
+        }];
+        assert_eq!(
+            decide_pictures(&trusted_fail, |_, _| false),
+            Decision::Block(BlockReason::AuthFailure)
+        );
+
+        // 3. Conflicting results: an earlier pass from an untrusted source must NEVER suppress a
+        //    later trusted fail; and two conflicting trusted above-boundary headers fail.
+        let untrusted_pass_before_trusted_fail = vec![
+            AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "spoof.attacker.test; dmarc=pass".into(),
+                above_boundary: true,
+            },
+            AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "mx1.fastmail.com; dmarc=fail (p=REJECT dis=REJECT)".into(),
+                above_boundary: true,
+            },
+        ];
+        assert_eq!(
+            evaluate_auth_with_host(
+                &untrusted_pass_before_trusted_fail,
+                ReceivingProvider::Generic,
+                Some("imap.fastmail.com"),
+            ),
+            AuthOutcome::Fail
+        );
+        let conflicting_trusted = vec![
+            AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "mx1.fastmail.com; dmarc=pass".into(),
+                above_boundary: true,
+            },
+            AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "mx2.fastmail.com; dmarc=fail (p=REJECT dis=REJECT)".into(),
+                above_boundary: true,
+            },
+        ];
+        assert_eq!(
+            evaluate_auth_with_host(
+                &conflicting_trusted,
+                ReceivingProvider::Generic,
+                Some("imap.fastmail.com"),
+            ),
+            AuthOutcome::Fail,
+            "conflicting trusted above-boundary results must not suppress fail"
+        );
     }
 }
