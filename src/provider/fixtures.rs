@@ -143,6 +143,66 @@ pub struct ImapState {
     pub scan_failure: &'static str,
     /// The server acknowledges STORE but forgets the flag.
     pub forget_flags: bool,
+    /// More LIST lines after the fixture's own, such as `(\Junk) "/" "Bulk"`.
+    pub listed: Vec<String>,
+    /// Mailboxes CREATEd, in order; each is listed from then on.
+    pub created: Vec<String>,
+    /// The personal namespace (prefix, delimiter), offered with NAMESPACE.
+    pub namespace: Option<(String, String)>,
+    /// CREATE answers NO.
+    pub refuse_create: bool,
+    /// The tagged answer to CREATE instead of OK, such as `NO [ALREADYEXISTS] ...`.
+    pub create_reply: Option<String>,
+    /// Tagged answers to successive UID MOVE commands instead of OK, such
+    /// as `NO [INUSE] Mailbox busy`; each is used once.
+    pub move_replies: std::collections::VecDeque<String>,
+    /// Optional partial-success actions paired with the next `move_replies`
+    /// entry: `(relocate_server_side, untagged_lines)`. When `relocate_server_side`
+    /// is true, moves the invoice to the destination before sending `untagged_lines`
+    /// and the tagged error (simulating RFC 6851 §3.3 COPYUID/EXPUNGE/VANISHED then NO).
+    pub move_partial: std::collections::VecDeque<(bool, Vec<String>)>,
+    /// Every UID MOVE received, as its destination.
+    pub moves: Vec<String>,
+    /// A MOVE that goes through takes the invoice to its destination.
+    pub relocate: bool,
+    /// After relocating on UID MOVE, drop the connection before sending OK (lost ack).
+    pub drop_after_move: bool,
+    /// The invoice is in this folder (UID 12, or `elsewhere_uid`) instead of INBOX (UID 7).
+    pub elsewhere: Option<String>,
+    /// Optional UID override for `elsewhere` (defaults to 12).
+    pub elsewhere_uid: Option<u32>,
+    /// Optional UID assigned by the next non-INBOX UID MOVE (also updates `elsewhere_uid`).
+    pub next_move_uid: Option<u32>,
+    /// The invoice was deleted.
+    pub deleted: bool,
+    /// More messages: (folder, UID, MIME, INTERNALDATE).
+    pub extra: Vec<(String, u32, Vec<u8>, String)>,
+    /// Each FETCH answer starts with an unasked one for another message
+    /// (UID 99), as servers send for flag changes.
+    pub unsolicited: bool,
+    /// LIST answers with exactly these lines instead of the fixture's own
+    /// (with `listed` and `created`), such as none at all.
+    pub list_only: Option<Vec<String>>,
+    /// EXAMINE and SELECT of these folders answer NO.
+    pub refuse_open: Vec<String>,
+    /// FETCH of headers answers without the headers.
+    pub headerless: bool,
+    /// FETCH of headers answers without INTERNALDATE for these UIDs.
+    pub undated: Vec<u32>,
+    /// UID FETCH containing this UID drops the connection immediately (before end-of-folder).
+    pub disconnect_on_fetch_uid: Option<u32>,
+    /// The tagged answer to opening a folder of `refuse_open`, instead of
+    /// `NO [SERVERBUG] ...`.
+    pub refuse_open_reply: Option<String>,
+    /// The connection drops at a search by Message-ID.
+    pub hang_up_on_lookup: bool,
+    /// UID SEARCH HEADER Message-ID answers with a malformed/missing SEARCH line.
+    pub odd_search: bool,
+    /// Tagged answer to UID STORE instead of OK, such as `NO [NOPERM] ...`.
+    pub store_reply: Option<String>,
+    /// Runs once, before the server answers the first FETCH of whole
+    /// messages: a test acts there while a sync waits for mail.
+    pub on_body_fetch: Option<Box<dyn FnOnce() + Send>>,
     /// When true, advertises PERMANENTFLAGS (\Seen \Flagged \*) and persists custom keywords.
     pub allow_keywords: bool,
     pub refuse_store: bool,
@@ -168,8 +228,30 @@ pub struct ImapState {
     pub interrupt_expunge: bool,
     pub deleted_uids: std::collections::BTreeSet<u32>,
 }
-pub const INVOICE: &[u8] =
-    b"From: Bills <bills@example.test>\r\nSubject: Invoice-07.pdf\r\n\r\nAmount due";
+impl ImapState {
+    /// Where the invoice is and its UID there.
+    fn invoice(&self) -> Option<(&str, u32)> {
+        match (&self.elsewhere, self.deleted) {
+            (_, true) => None,
+            (Some(f), _) => Some((f.as_str(), self.elsewhere_uid.unwrap_or(12))),
+            (None, _) => Some(("INBOX", 7)),
+        }
+    }
+    /// Every message the server has: (folder, UID, MIME, INTERNALDATE).
+    pub fn messages(&self) -> Vec<(String, u32, Vec<u8>, String)> {
+        let mut out: Vec<_> = self
+            .invoice()
+            .map(|(f, uid)| (f.to_owned(), uid, INVOICE.to_vec(), INVOICE_DATE.to_owned()))
+            .into_iter()
+            .collect();
+        out.extend(self.extra.iter().cloned());
+        // RFC 3501: UIDs in any mailbox are strictly ascending with sequence numbers.
+        out.sort_by_key(|(_, uid, _, _)| *uid);
+        out
+    }
+}
+pub const INVOICE_DATE: &str = "10-Dec-2026 08:00:00 +0000";
+pub const INVOICE: &[u8] = b"From: Bills <bills@example.test>\r\nSubject: Invoice-07.pdf\r\nMessage-ID: <invoice-07@example.test>\r\n\r\nAmount due";
 /// One INBOX message (UID 7, UIDVALIDITY 42) and an empty Archive.
 pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
     serve(tls, false, move |mut c| {
@@ -192,10 +274,27 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 list.join(" ")
             };
             match (cmd.as_str(), sub.as_str()) {
-                ("CAPABILITY", _) if s.modseq.is_some() => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE CONDSTORE"),
-                ("CAPABILITY", _) if s.no_uidplus => c.say("* CAPABILITY IMAP4rev1 STARTTLS MOVE"),
-                ("CAPABILITY", _) if s.no_move => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS"),
-                ("CAPABILITY", _) => c.say("* CAPABILITY IMAP4rev1 STARTTLS UIDPLUS MOVE"),
+                ("CAPABILITY", _) => {
+                    let mut caps = vec!["IMAP4rev1", "STARTTLS"];
+                    if !s.no_uidplus {
+                        caps.push("UIDPLUS");
+                    }
+                    if !s.no_move {
+                        caps.push("MOVE");
+                    }
+                    if s.modseq.is_some() {
+                        caps.push("CONDSTORE");
+                    }
+                    if s.namespace.is_some() {
+                        caps.push("NAMESPACE");
+                    }
+                    c.say(&format!("* CAPABILITY {}", caps.join(" ")));
+                }
+                ("NAMESPACE", _) => {
+                    if let Some((prefix, delim)) = &s.namespace {
+                        c.say(&format!(r#"* NAMESPACE (("{prefix}" "{delim}")) NIL NIL"#));
+                    }
+                }
                 ("STARTTLS", _) => {
                     c.say(&format!("{tag} OK begin TLS"));
                     drop(s);
@@ -218,6 +317,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     }
                 }
                 ("LOGIN", _) => s.login_tls = Some(c.is_tls()),
+                ("LIST", _) if s.list_only.is_some() => {
+                    for line in s.list_only.clone().unwrap() {
+                        c.say(&format!("* LIST {line}"));
+                    }
+                }
                 ("CREATE", _) if rest.contains("Denied") => {
                     c.say(&format!("{tag} NO Cannot create mailbox"));
                     continue;
@@ -251,6 +355,27 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     c.say(r#"* LIST (\HasNoChildren) "/" "INBOX""#);
                     c.say(r#"* LIST (\HasNoChildren \Archive) "/" "Archive""#);
                     c.say(r#"* LIST (\Noselect) "/" "Labels""#);
+                    for line in &s.listed {
+                        c.say(&format!("* LIST {line}"));
+                    }
+                    let delim = s.namespace.as_ref().map_or("/", |n| n.1.as_str());
+                    for name in &s.created {
+                        c.say(&format!(r#"* LIST (\HasNoChildren) "{delim}" "{name}""#));
+                    }
+                }
+                ("CREATE", _) if s.refuse_create => {
+                    c.say(&format!("{tag} NO [CANNOT] Mailbox can't be created"));
+                    continue;
+                }
+                ("CREATE", _) if s.create_reply.is_some() => {
+                    c.say(&format!("{tag} {}", s.create_reply.clone().unwrap()));
+                    continue;
+                }
+                ("CREATE", _) => s.created.push(rest.trim().trim_matches('"').to_owned()),
+                ("SELECT" | "EXAMINE", _) if s.refuse_open.iter().any(|f| *f == rest.trim_matches('"')) => {
+                    let reply = s.refuse_open_reply.clone().unwrap_or_else(|| "NO [SERVERBUG] Can't open it now".into());
+                    c.say(&format!("{tag} {reply}"));
+                    continue;
                 }
                 ("SELECT", _) if !s.scan_failure.is_empty() => {
                     c.say(&format!("{tag} NO Cannot select"));
@@ -285,10 +410,18 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         c.say(&format!("* OK [HIGHESTMODSEQ {seq}] changes"));
                     }
                     selected = rest.trim_end_matches(" (CONDSTORE)").trim_matches('"').to_owned();
-                    let (n, v) = match selected.as_str() {
-                        "INBOX" => (s.large_inbox.max(1), s.inbox_validity.unwrap_or(42)),
-                        "Labels/Work" => (s.work_uids.len() as u32, 99),
-                        _ => (0, 99),
+                    let (n, v) = if selected == "INBOX" && s.large_inbox > 0 {
+                        (s.large_inbox as usize, s.inbox_validity.unwrap_or(42))
+                    } else if selected == "Labels/Work" && !s.work_uids.is_empty() {
+                        (s.work_uids.len(), 99)
+                    } else {
+                        let n = s.messages().iter().filter(|m| m.0 == selected).count();
+                        let v = if selected == "INBOX" {
+                            s.inbox_validity.unwrap_or(42)
+                        } else {
+                            99
+                        };
+                        (n, v)
                     };
                     c.say(&format!("* {n} EXISTS"));
                     c.say(&format!("* OK [UIDVALIDITY {v}] valid"));
@@ -316,8 +449,12 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     }
                     s.expunged = true;
                 }
-                ("UID", "SEARCH") if selected=="INBOX" && s.large_inbox>0 || selected == "Labels/Work" => {
-                    let (lo,hi) = rest.split_whitespace().nth(1).unwrap().split_once(':').unwrap_or(("1","1"));
+                ("UID", "SEARCH") if s.hang_up_on_lookup && rest.to_uppercase().contains("HEADER MESSAGE-ID") => return,
+                ("UID", "SEARCH") if s.odd_search && rest.to_uppercase().contains("HEADER MESSAGE-ID") => {
+                    // Answers OK with no `* SEARCH` line (incomplete/odd search answer).
+                }
+                ("UID", "SEARCH") if selected == "INBOX" && s.large_inbox > 0 || selected == "Labels/Work" => {
+                    let (lo, hi) = rest.split_whitespace().nth(1).unwrap().split_once(':').unwrap_or(("1", "1"));
                     if lo == "1" && s.disconnect_at_one {
                         s.disconnect_at_one = false;
                         c.drop_connection();
@@ -325,12 +462,13 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     }
                     let ids = (lo.parse::<u32>().unwrap()..=hi.parse::<u32>().unwrap())
                         .map(|n| if selected == "INBOX" { n } else { s.work_uids[n as usize - 1] })
-                        .map(|n| n.to_string()).collect::<Vec<_>>();
-                    assert!(ids.len()<=1024);
-                    c.say(&format!("* SEARCH {}\r\n{tag} OK completed",ids.join(" ")));
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>();
+                    assert!(ids.len() <= 1024);
+                    c.say(&format!("* SEARCH {}\r\n{tag} OK completed", ids.join(" ")));
                     continue;
                 }
-                ("UID", "FETCH") if selected=="INBOX" && s.large_inbox>0 || selected == "Labels/Work" => {
+                ("UID", "FETCH") if selected == "INBOX" && s.large_inbox > 0 || selected == "Labels/Work" => {
                     let mut response = String::new();
                     for uid in rest.split_whitespace().nth(1).unwrap().split(',') {
                         let size = s.body_size.map(|n| format!(" RFC822.SIZE {n}")).unwrap_or_default();
@@ -346,13 +484,66 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     continue;
                 }
                 ("UID", "SEARCH") if selected == "Papierkorb" => {
-                    c.say(if s.expunged { "* SEARCH" } else { "* SEARCH 7" })
+                    if !s.deleted_uids.is_empty() {
+                        let uids: Vec<String> = s.deleted_uids.iter().map(u32::to_string).collect();
+                        c.say(&format!("* SEARCH {}", uids.join(" ")).trim_end());
+                    } else {
+                        c.say(if s.expunged { "* SEARCH" } else { "* SEARCH 7" });
+                    }
                 }
-                ("UID", "SEARCH") => c.say(if selected == "INBOX" {
-                    "* SEARCH 7"
-                } else {
-                    "* SEARCH"
-                }),
+                ("UID", "SEARCH") => {
+                    let upper = rest.to_uppercase();
+                    let all = upper.contains("SEARCH ALL");
+                    let seq_range: Option<(usize, usize)> = rest
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|tok| tok.split_once(':'))
+                        .and_then(|(lo, hi)| Some((lo.parse::<usize>().ok()?, hi.parse::<usize>().ok()?)));
+                    let uid_filter: Option<Vec<u32>> = upper.find("SEARCH UID ").map(|pos| {
+                        rest[pos + "SEARCH UID ".len()..]
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .split(',')
+                            .flat_map(|part| {
+                                if let Some((a, b)) = part.split_once(':') {
+                                    let a = a.parse::<u32>().unwrap_or(0);
+                                    let b = b.parse::<u32>().unwrap_or(0);
+                                    (a..=b).collect::<Vec<_>>()
+                                } else {
+                                    part.parse::<u32>().into_iter().collect::<Vec<_>>()
+                                }
+                            })
+                            .collect()
+                    });
+                    let wanted = rest
+                        .split_once('"')
+                        .and_then(|(_, t)| t.rsplit_once('"'))
+                        .map(|(id, _)| id.to_ascii_lowercase());
+                    let uids: Vec<String> = s
+                        .messages()
+                        .into_iter()
+                        .filter(|m| m.0 == selected)
+                        .enumerate()
+                        .filter(|(idx, m)| {
+                            let seq = idx + 1;
+                            all
+                                || seq_range.is_some_and(|(lo, hi)| (lo..=hi).contains(&seq))
+                                || uid_filter.as_ref().is_some_and(|set| set.contains(&m.1))
+                                || wanted.as_ref().is_some_and(|w| {
+                                    let text = String::from_utf8_lossy(&m.2);
+                                    text.lines().any(|line| {
+                                        line.split_once(':').is_some_and(|(k, v)| {
+                                            k.eq_ignore_ascii_case("message-id")
+                                                && v.to_ascii_lowercase().contains(w.as_str())
+                                        })
+                                    })
+                                })
+                        })
+                        .map(|(_, m)| m.1.to_string())
+                        .collect();
+                    c.say(&format!("* SEARCH {}", uids.join(" ")).trim_end());
+                }
                 ("UID", "FETCH") if selected == "Papierkorb" && !s.deleted_uids.is_empty() => {
                     for (n, uid) in s.deleted_uids.iter().enumerate() {
                         if rest
@@ -367,28 +558,67 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     }
                 }
                 ("UID", "FETCH") if s.gone && selected == "Folders/Snoozed" => (),
-                ("UID", "FETCH") if selected == "Folders/Snoozed" => {
-                    c.say("* 1 FETCH (UID 12 FLAGS ())")
+                ("UID", "FETCH") if selected == "Folders/Snoozed" && s.messages().iter().all(|m| m.0 != "Folders/Snoozed") => {
+                    c.say("* 1 FETCH (UID 12 FLAGS ())");
                 }
-                ("UID", "FETCH") if selected == "INBOX" || selected == "Papierkorb" => {
-                    let flags = current_flags(&s);
-                    if s.vanish_after_store && rest.ends_with("(FLAGS)") {
+                ("UID", "FETCH") => {
+                    if s.vanish_after_store && (selected == "INBOX" || selected == "Papierkorb") && rest.ends_with("(FLAGS)") {
                         c.say(&format!("{tag} OK gone"));
                         continue;
                     }
-                    if rest.to_uppercase().contains("BODY.PEEK[]") {
-                        c.say(&format!(
-                            "* 1 FETCH (UID 7 FLAGS ({flags}) INTERNALDATE \"10-Dec-2026 08:00:00 +0000\" BODY[] {{{}}}",
-                            INVOICE.len()
-                        ));
-                        c.send(INVOICE);
-                        c.say(")");
-                    } else {
-                        c.say(&format!("* 1 FETCH (UID 7 FLAGS ({flags}))"));
+                    let set: Vec<u32> = rest.split(' ').nth(1).unwrap_or("").split(',').filter_map(|u| u.parse().ok()).collect();
+                    if s.disconnect_on_fetch_uid.is_some_and(|u| set.contains(&u)) {
+                        c.drop_connection();
+                        return;
+                    }
+                    let upper = rest.to_uppercase();
+                    if s.unsolicited {
+                        c.say("* 9 FETCH (UID 99 FLAGS ())");
+                    }
+                    if upper.contains("BODY.PEEK[]") {
+                        if let Some(hook) = s.on_body_fetch.take() {
+                            hook();
+                        }
+                    }
+                    let mut msgs = s.messages();
+                    if selected == "Papierkorb" && !s.expunged && msgs.iter().all(|m| m.0 != "Papierkorb") {
+                        msgs.push(("Papierkorb".into(), 7, INVOICE.to_vec(), INVOICE_DATE.into()));
+                    }
+                    for (i, (_, uid, raw, date)) in msgs.into_iter().filter(|m| m.0 == selected && set.contains(&m.1)).enumerate() {
+                        let flags = if raw == INVOICE { current_flags(&s) } else { String::new() };
+                        let n = i + 1;
+                        if upper.contains("BODY.PEEK[HEADER]") && s.undated.contains(&uid) {
+                            let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
+                            c.say(&format!("* {n} FETCH (UID {uid} BODY[HEADER] {{{end}}}"));
+                            c.send(&raw[..end]);
+                            c.say(")");
+                        } else if upper.contains("BODY.PEEK[HEADER]") && s.headerless {
+                            c.say(&format!("* {n} FETCH (UID {uid} INTERNALDATE \"{date}\")"));
+                        } else if upper.contains("BODY.PEEK[HEADER]") {
+                            let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
+                            let flag_part = if upper.contains("FLAGS") {
+                                format!("FLAGS ({flags}) ")
+                            } else {
+                                String::new()
+                            };
+                            c.say(&format!("* {n} FETCH (UID {uid} {flag_part}INTERNALDATE \"{date}\" BODY[HEADER] {{{end}}}"));
+                            c.send(&raw[..end]);
+                            c.say(")");
+                        } else if upper.contains("BODY.PEEK[]") {
+                            c.say(&format!("* {n} FETCH (UID {uid} FLAGS ({flags}) INTERNALDATE \"{date}\" BODY[] {{{}}}", raw.len()));
+                            c.send(&raw);
+                            c.say(")");
+                        } else {
+                            c.say(&format!("* {n} FETCH (UID {uid} FLAGS ({flags}))"));
+                        }
                     }
                 }
                 ("UID", "STORE") => {
                     s.stored.push(rest.to_owned());
+                    if let Some(reply) = s.store_reply.clone() {
+                        c.say(&format!("{tag} {reply}"));
+                        continue;
+                    }
                     if selected == "Papierkorb" && !s.deleted_uids.is_empty() {
                         for uid in rest.split_whitespace().nth(1).unwrap().split(',') {
                             s.deleted_uids.insert(uid.parse().unwrap());
@@ -426,18 +656,82 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             }
                         }
                         let flags = current_flags(&s);
-                        c.say(&format!("* 1 FETCH (UID 7 FLAGS ({flags}))"));
+                        let uid = s.invoice().map_or(7, |i| i.1);
+                        c.say(&format!("* 1 FETCH (UID {uid} FLAGS ({flags}))"));
                     }
                 }
                 ("UID", "MOVE") => {
-                    s.moved_to = Some(rest.rsplit(' ').next().unwrap_or("").trim_matches('"').to_owned());
+                    let target = rest.rsplit(' ').next().unwrap_or("").trim_matches('"').to_owned();
+                    s.moves.push(target.clone());
+                    let src_uid = if selected == "Folders/Snoozed" && s.elsewhere.is_none() {
+                        12
+                    } else {
+                        s.invoice().map_or(7, |i| i.1)
+                    };
+                    if let Some(reply) = s.move_replies.pop_front() {
+                        if let Some((relocate_first, untagged)) = s.move_partial.pop_front() {
+                            let dst_uid = if relocate_first {
+                                let dst_uid = if target == "INBOX" {
+                                    s.elsewhere_uid = None;
+                                    7
+                                } else if let Some(next) = s.next_move_uid.take() {
+                                    s.elsewhere_uid = Some(next);
+                                    next
+                                } else {
+                                    s.elsewhere_uid = Some(12);
+                                    12
+                                };
+                                if s.relocate {
+                                    s.elsewhere = Some(target.clone()).filter(|t| t != "INBOX");
+                                    if target == "INBOX" {
+                                        s.gone = true;
+                                    }
+                                }
+                                s.moved_to = Some(target.clone());
+                                dst_uid
+                            } else if target == "INBOX" {
+                                7
+                            } else {
+                                12
+                            };
+                            if untagged.is_empty() && relocate_first {
+                                let dst_validity = if target == "INBOX" { 42 } else { 99 };
+                                c.say(&format!("* OK [COPYUID {dst_validity} {src_uid} {dst_uid}] moved"));
+                            } else {
+                                for line in untagged {
+                                    c.say(&line);
+                                }
+                            }
+                        }
+                        c.say(&format!("{tag} {reply}"));
+                        continue;
+                    }
+                    let dst_uid = if target == "INBOX" {
+                        s.elsewhere_uid = None;
+                        7
+                    } else if let Some(next) = s.next_move_uid.take() {
+                        s.elsewhere_uid = Some(next);
+                        next
+                    } else {
+                        s.elsewhere_uid = Some(12);
+                        12
+                    };
+                    if s.relocate {
+                        s.elsewhere = Some(target.clone()).filter(|t| t != "INBOX");
+                    }
+                    s.moved_to = Some(target.clone());
+                    if s.drop_after_move {
+                        s.drop_after_move = false;
+                        drop(s);
+                        c.drop_connection();
+                        return;
+                    }
                     if selected == "Folders/Snoozed" && s.large_inbox > 0 {
                         s.large_inbox += 1;
                         c.say(&format!("* OK [COPYUID 42 12 {}] moved", s.large_inbox));
-                    } else if selected == "Folders/Snoozed" {
-                        c.say("* OK [COPYUID 42 12 7] moved");
                     } else {
-                        c.say("* OK [COPYUID 99 7 12] moved");
+                        let dst_validity = if target == "INBOX" { 42 } else { 99 };
+                        c.say(&format!("* OK [COPYUID {dst_validity} {src_uid} {dst_uid}] moved"));
                     }
                     c.say("* 1 EXPUNGE");
                 }
@@ -466,6 +760,11 @@ pub struct SmtpState {
     pub login_tls: Option<bool>,
     pub envelope: Vec<String>,
     pub message: Vec<u8>,
+    /// Number of DATA payloads accepted by the SMTP server.
+    pub submissions: usize,
+    /// Optional delay after receiving the DATA payload before sending the reply
+    /// (to simulate a stalled acknowledgement past the IPC deadline).
+    pub stall_after_data: Option<std::time::Duration>,
     /// Hang up after the message data instead of answering.
     pub drop_after_data: bool,
     pub reject_data: bool,
@@ -522,13 +821,21 @@ pub fn smtp(tls: Arc<ServerConfig>, state: Arc<Mutex<SmtpState>>) -> u16 {
                         }
                         body.extend_from_slice(l.as_bytes());
                     }
-                    let mut s = state.lock().unwrap();
-                    s.message = body;
-                    if s.drop_after_data {
-                        drop(s);
-                        c.drop_connection();
-                        return;
+                    let stall = {
+                        let mut s = state.lock().unwrap();
+                        s.submissions += 1;
+                        s.message = body;
+                        if s.drop_after_data {
+                            drop(s);
+                            c.drop_connection();
+                            return;
+                        }
+                        s.stall_after_data
+                    };
+                    if let Some(d) = stall {
+                        std::thread::sleep(d);
                     }
+                    let s = state.lock().unwrap();
                     c.say(if s.reject_data {
                         "554 rejected"
                     } else if s.odd_data_reply {

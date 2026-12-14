@@ -324,17 +324,24 @@ impl Graph {
     }
     pub fn folders(&self) -> Result<Vec<Value>> {
         let mut roles = std::collections::HashMap::new();
+        let mut junk_folder: Option<(String, String)> = None;
         for (name, role) in [
             ("inbox", "inbox"),
             ("deleteditems", "trash"),
-            ("junkemail", "junk"),
+            ("junkemail", crate::junk::ROLE),
             ("sentitems", "sent"),
             ("archive", "archive"),
             ("drafts", "drafts"),
         ] {
-            match self.req("GET", &format!("/me/mailFolders/{name}"), &[("$select", "id")], None) {
+            match self.req("GET", &format!("/me/mailFolders/{name}"), &[("$select", "id,displayName")], None) {
                 Ok(r) => {
-                    roles.insert(val(&r, "/id"), role);
+                    let id = val(&r, "/id");
+                    if !id.is_empty() {
+                        roles.insert(id.clone(), role);
+                        if role == crate::junk::ROLE {
+                            junk_folder = Some((id, val(&r, "/displayName")));
+                        }
+                    }
                 }
                 Err(e) if status_of(e.as_ref()) == Some(404) && role != "inbox" => {}
                 Err(e) => return Err(e),
@@ -342,6 +349,15 @@ impl Graph {
         }
         let mut out = vec![];
         self.visit("/me/mailFolders", "", &roles, &mut out)?;
+        // If Graph resolved the well-known junkemail folder to its real ID but
+        // `/me/mailFolders` didn't list it (for instance a hidden folder), keep
+        // the real folder ID rather than falling back to the synthetic alias.
+        if !out.iter().any(|f| f["role"] == crate::junk::ROLE) {
+            if let Some((id, name)) = junk_folder {
+                let name = if name.is_empty() { "Junk Email".to_owned() } else { name };
+                out.push(json!({"id":id,"name":name,"role":crate::junk::ROLE,"verified":true}));
+            }
+        }
         Ok(out)
     }
     fn visit(
@@ -376,30 +392,83 @@ impl Graph {
         }
         Ok(())
     }
-    /// Replays one queued local change; returns the message's ID afterwards.
+    /// Resolves Graph's well-known `"junkemail"` alias to the mailbox's actual
+    /// Junk Email folder ID so comparisons and stored folders use the real ID.
+    fn resolve_folder(&self, id: &str) -> Result<String> {
+        if id.eq_ignore_ascii_case("junkemail") {
+            let r = match self.req("GET", "/me/mailFolders/junkemail", &[("$select", "id")], None) {
+                Ok(r) => r,
+                Err(e) if matches!(status_of(e.as_ref()), Some(404 | 410)) => {
+                    return Err(Box::new(super::Refused(e.to_string())));
+                }
+                Err(e) => return Err(e),
+            };
+            let resolved = val(&r, "/id");
+            if resolved.is_empty() {
+                return Err("Microsoft didn't return the Junk Email folder ID.".into());
+            }
+            return Ok(resolved);
+        }
+        Ok(id.to_owned())
+    }
+    /// Replays one queued local change; returns the message's ID afterwards
+    /// (plus resolved `folder` when a move target alias resolved, or `gone`
+    /// for a conditional snooze/wake action whose source folder changed to
+    /// somewhere other than the move's destination).
     pub fn apply(&self, remote: &str, action: &Value) -> Result<Value> {
+        self.apply_with_checkpoint(remote, action, || Ok(()))
+    }
+    /// Like [`Self::apply`], invoking `before_move` after source verification
+    /// and immediately before issuing `POST .../move` for a conditional timed
+    /// move when `action["checkpoint"] == true` and `action["attempted"] != true`.
+    pub fn apply_with_checkpoint(
+        &self,
+        remote: &str,
+        action: &Value,
+        before_move: impl FnOnce() -> Result<()>,
+    ) -> Result<Value> {
         if let Some(source) = action["source"].as_str() {
             let lookup = || -> Result<Value> {
                 match self.req(
                     "GET",
                     &format!("/me/messages/{}", quote(remote)),
-                    &[("$select", "parentFolderId,isRead")],
+                    &[("$select", "id,parentFolderId,isRead")],
                     None,
                 ) {
                     Ok(m) if !val(&m, "/parentFolderId").is_empty() => {
-                        Ok(json!({"gone":true,"remote":remote,"folder":m["parentFolderId"],"isRead":m["isRead"]}))
+                        let id = Some(val(&m, "/id"))
+                            .filter(|i| !i.is_empty())
+                            .unwrap_or_else(|| remote.to_owned());
+                        Ok(json!({"gone":true,"remote":id,"folder":m["parentFolderId"],"isRead":m["isRead"]}))
                     }
                     Ok(_) => Err("Microsoft did not return the current folder.".into()),
-                    Err(e) if status_of(e.as_ref()) == Some(404) => Ok(json!({"gone":true})),
+                    Err(e) if super::outcome(e.as_ref()) == super::Outcome::Gone => Ok(json!({"gone":true})),
                     Err(e) => Err(e),
                 }
             };
+            let dest = (action["type"] == "move")
+                .then(|| val(action, "/value"))
+                .filter(|d| !d.is_empty());
+            let attempted = action["attempted"] == true;
+            let already_moved = |found: &Value| {
+                attempted
+                    && dest
+                        .as_deref()
+                        .is_some_and(|d| found["folder"].as_str() == Some(d))
+            };
             let current = lookup()?;
             if current["folder"] != source {
+                if already_moved(&current) {
+                    return Ok(json!({"remote": current["remote"]}));
+                }
                 return Ok(current);
             }
             let path = format!("/me/mailFolders/{}/messages/{}", quote(source), quote(remote));
-            let result = if action["type"] == "move" {
+            let is_move = action["type"] == "move";
+            let result = if is_move {
+                if !attempted && action["checkpoint"] == true {
+                    before_move()?;
+                }
                 self.req(
                     "POST",
                     &format!("{path}/move"),
@@ -411,21 +480,53 @@ impl Graph {
                 self.req("PATCH", &path, &[], Some(&json!({"isRead":false})))
                     .map(|_| json!({"remote":remote}))
             };
+            // Destination-not-found on a timed MOVE is a definitive refusal from
+            // the MOVE response itself: return MoveNotExecuted immediately without
+            // issuing any follow-up lookup (which could block on 429 Retry-After
+            // past the IPC deadline and leave `attempted` stuck set).
+            let definitive_move_refusal = |e: &(dyn std::error::Error + 'static)| {
+                is_move
+                    && e.downcast_ref::<Status>().is_some_and(|s| {
+                        s.0 == 404 && s.1.eq_ignore_ascii_case("ErrorFolderNotFound")
+                    })
+            };
             return match result {
-                Err(e) if status_of(e.as_ref()) == Some(404) => {
-                    let latest = lookup()?;
-                    if latest["folder"] == source {
-                        Err(e)
-                    } else {
-                        Ok(latest)
+                Err(e) if definitive_move_refusal(e.as_ref()) => {
+                    Err(Box::new(super::MoveNotExecuted(e)))
+                }
+                Err(e) if status_of(e.as_ref()) == Some(404) => match lookup() {
+                    Ok(latest) => {
+                        if latest["folder"] == source {
+                            if is_move {
+                                Err(Box::new(super::MoveNotExecuted(e)))
+                            } else {
+                                Err(e)
+                            }
+                        } else if already_moved(&latest) {
+                            Ok(json!({"remote": latest["remote"]}))
+                        } else {
+                            Ok(latest)
+                        }
                     }
+                    Err(lookup_err) => Err(lookup_err),
+                },
+                Err(e)
+                    if is_move
+                        && status_of(e.as_ref()).is_some_and(|s| (400..500).contains(&s) && s != 408) =>
+                {
+                    Err(Box::new(super::MoveNotExecuted(e)))
                 }
                 other => other,
             };
         }
-        self.apply_regular(remote, action).map(|id| json!({"remote":id}))
+        let (id, folder) = self.apply_regular(remote, action)?;
+        let mut out = json!({"remote":id});
+        if let Some(folder) = folder.filter(|f| *f != val(action, "/value")) {
+            out["folder"] = json!(folder);
+        }
+        Ok(out)
     }
-    fn apply_regular(&self, remote: &str, action: &Value) -> Result<String> {
+    fn apply_regular(&self, remote: &str, action: &Value) -> Result<(String, Option<String>)> {
         self.apply_with_budget(remote, action, std::time::Duration::from_secs(MAX_BATCH_RETRY_BUDGET_SECS))
     }
     pub(crate) fn apply_with_budget(
@@ -433,17 +534,27 @@ impl Graph {
         remote: &str,
         action: &Value,
         mut classify_budget: std::time::Duration,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<String>)> {
         let path = format!("/me/messages/{}", quote(remote));
         let value = val(action, "/value");
         let patch = match val(action, "/type").as_str() {
             "move" => {
+                let dest = self.resolve_folder(&value)?;
                 let current = self.req("GET", &path, &[("$select", "parentFolderId")], None)?;
-                if val(&current, "/parentFolderId") != value {
-                    let moved = self.req("POST", &format!("{path}/move"), &[], Some(&json!({"destinationId":value})))?;
-                    return Ok(val(&moved, "/id"));
+                if val(&current, "/parentFolderId") == dest {
+                    // Already there: a replay of a move that went through,
+                    // whose report (if any) was sent with it.
+                    return Ok((remote.to_owned(), Some(dest)));
                 }
-                return Ok(remote.to_owned());
+                let moved = self.req("POST", &format!("{path}/move"), &[], Some(&json!({"destinationId":dest})))?;
+                let id = val(&moved, "/id");
+                let folder = Some(val(&moved, "/parentFolderId")).filter(|f| !f.is_empty()).unwrap_or(dest);
+                // The user's own Junk or Not junk is also reported to
+                // Microsoft, once: only by the attempt that moved it.
+                if let Some(report) = action["report"].as_str() {
+                    self.report(&id, report);
+                }
+                return Ok((id, Some(folder)));
             }
             "categorize" => {
                 let current = self.req("GET", &path, &[("$select", "categories")], None)?;
@@ -477,12 +588,86 @@ impl Graph {
                     "PATCH", &path, &[], Some(&json!({"inferenceClassification":tab})),
                     Some(&mut classify_budget),
                 )?;
-                return Ok(remote.to_owned());
+                return Ok((remote.to_owned(), None));
             }
             _ => return Err("Unknown change.".into()),
         };
         self.req("PATCH", &path, &[], Some(&patch))?;
-        Ok(remote.to_owned())
+        Ok((remote.to_owned(), None))
+    }
+    /// Where Microsoft has a message now, for the change queue: its ID, folder
+    /// and complete server state (`remote`, `folder`, `isRead`, `flagged`,
+    /// `categories`), or `gone` only when Microsoft confirms the item itself
+    /// no longer exists (`ErrorItemNotFound` / 410). A 200 response lacking
+    /// folder, `isRead`, a valid `flag` (via `parse_flag`) or `categories`
+    /// array is `unsure`, never settled, so refused local changes cannot stay
+    /// stuck. A missing folder (`ErrorFolderNotFound`) or other unexpected 404
+    /// is `unsure`, never `gone`.
+    pub fn locate(&self, remote: &str) -> Result<Value> {
+        let path = format!("/me/messages/{}", quote(remote));
+        let mut no_sleep = std::time::Duration::ZERO;
+        match self.req_with_budget(
+            "GET",
+            &path,
+            &[("$select", "id,parentFolderId,isRead,flag,categories,inferenceClassification")],
+            None,
+            Some(&mut no_sleep),
+        ) {
+            Ok(m) => {
+                let folder = val(&m, "/parentFolderId");
+                let is_read = m["isRead"].as_bool();
+                let flagged = m.get("flag").and_then(parse_flag);
+                let categories = m["categories"].as_array();
+                if folder.is_empty() || is_read.is_none() || flagged.is_none() || categories.is_none() {
+                    return Ok(json!({"unsure":"Microsoft returned an incomplete message state."}));
+                }
+                let id = Some(val(&m, "/id")).filter(|i| !i.is_empty()).unwrap_or_else(|| remote.to_owned());
+                let mut out = json!({
+                    "remote": id,
+                    "folder": folder,
+                    "isRead": is_read.unwrap(),
+                    "flagged": flagged.unwrap(),
+                    "categories": categories.unwrap(),
+                });
+                match m.get("inferenceClassification") {
+                    None => {}
+                    Some(Value::Null) => {
+                        out["inferenceClassification"] = json!(crate::focused::FOCUSED);
+                    }
+                    Some(Value::String(s)) => {
+                        let Some(tab) = crate::focused::normalize(s) else {
+                            return Ok(json!({"unsure":"Microsoft returned an invalid inbox classification."}));
+                        };
+                        out["inferenceClassification"] = json!(tab);
+                    }
+                    Some(_) => {
+                        return Ok(json!({"unsure":"Microsoft returned an invalid inbox classification."}));
+                    }
+                }
+                Ok(out)
+            }
+            Err(e) => match e.downcast_ref::<Status>() {
+                Some(s) if s.0 == 404 && s.1.eq_ignore_ascii_case("ErrorItemNotFound") => Ok(json!({"gone":true})),
+                Some(s) if s.0 == 410 && !s.1.eq_ignore_ascii_case("ErrorFolderNotFound") => Ok(json!({"gone":true})),
+                Some(s) if s.0 == 404 || (matches!(s.0, 400 | 403) && !super::throttled(&s.1)) => {
+                    Ok(json!({"unsure":e.to_string()}))
+                }
+                _ => Err(e),
+            },
+        }
+    }
+    /// Reports a message Bareed already moved as junk or not junk, with
+    /// Graph's documented v1.0 `POST /me/messages/{id}/reportMessage`,
+    /// asking Microsoft not to move it again. The report only helps
+    /// Microsoft's filtering: the message is where the user put it either
+    /// way, so a report Microsoft refuses (some mailboxes don't take them)
+    /// fails nothing.
+    fn report(&self, id: &str, action: &str) {
+        if id.is_empty() || !matches!(action, "junk" | "notJunk") {
+            return;
+        }
+        let body = json!({"IsMessageMoveRequested":false,"ReportAction":action});
+        let _ = self.req("POST", &format!("/me/messages/{}/reportMessage", quote(id)), &[], Some(&body));
     }
     /// Replays up to `BATCH_LIMIT` (20) queued `classify` PATCHes in one
     /// Microsoft Graph JSON `$batch` call, honoring `Retry-After` on both outer
@@ -490,21 +675,38 @@ impl Graph {
     /// (`MAX_BATCH_RETRY_BUDGET_SECS`). Always returns per-item outcomes so
     /// already-finalized successes are never discarded if a later retry or
     /// chunk fails.
-    pub fn apply_batch(&self, items: &[(String, Value)]) -> Vec<std::result::Result<String, String>> {
-        self.apply_batch_with_budget(
-            items,
-            std::time::Duration::from_secs(MAX_BATCH_RETRY_BUDGET_SECS),
-        )
-    }
+    #[cfg(test)]
     pub(crate) fn apply_batch_with_budget(
         &self,
         items: &[(String, Value)],
         max_sleep: std::time::Duration,
     ) -> Vec<std::result::Result<String, String>> {
+        self.apply_batch_outcomes_with_budget(items, max_sleep)
+            .into_iter()
+            .map(|r| match r {
+                Ok(v) => Ok(val(&v, "/remote")),
+                Err(e) => Err(e.to_string()),
+            })
+            .collect()
+    }
+    /// Like [`Self::apply_batch`], preserving typed [`Status`] errors so
+    /// `queue_graph` classifies `refused`, `gone`, and `throttled` per item.
+    pub fn apply_batch_outcomes(&self, items: &[(String, Value)]) -> Vec<Result<Value>> {
+        self.apply_batch_outcomes_with_budget(
+            items,
+            std::time::Duration::from_secs(MAX_BATCH_RETRY_BUDGET_SECS),
+        )
+    }
+    fn apply_batch_outcomes_with_budget(
+        &self,
+        items: &[(String, Value)],
+        max_sleep: std::time::Duration,
+    ) -> Vec<Result<Value>> {
         if items.is_empty() {
             return vec![];
         }
-        let mut results: Vec<Option<std::result::Result<String, String>>> = vec![None; items.len()];
+        let mut results: Vec<Option<Result<Value>>> = Vec::with_capacity(items.len());
+        results.resize_with(items.len(), || None);
         let mut sleep_budget = max_sleep;
         for (chunk_start, chunk) in items.chunks(BATCH_LIMIT).enumerate() {
             let offset = chunk_start * BATCH_LIMIT;
@@ -512,7 +714,7 @@ impl Graph {
             for (local_i, (remote, action)) in chunk.iter().enumerate() {
                 let idx = offset + local_i;
                 if val(action, "/type") != "classify" {
-                    results[idx] = Some(self.apply_regular(remote, action).map_err(|e| e.to_string()));
+                    results[idx] = Some(self.apply(remote, action));
                     continue;
                 }
                 let Some(tab) = crate::focused::normalize(&val(action, "/value")) else {
@@ -545,9 +747,20 @@ impl Graph {
                 ) {
                     Ok(v) => v,
                     Err(e) => {
+                        // Only per-subrequest statuses inside a 200 `$batch` response may
+                        // produce per-message Refused or Gone; an outer error keeps throttle
+                        // handling (429/503 or throttled 400/403) and is otherwise retryable.
+                        let outer_throttle = e.downcast_ref::<Status>().and_then(|s| {
+                            let is_throttle = matches!(s.0, 429 | 503)
+                                || (matches!(s.0, 400 | 403) && super::throttled(&s.1));
+                            is_throttle.then(|| (s.0, s.1.clone()))
+                        });
                         let msg = e.to_string();
                         for (idx, _, _) in pending {
-                            results[idx] = Some(Err(msg.clone()));
+                            results[idx] = Some(match &outer_throttle {
+                                Some((code, tag)) => Err(Box::new(Status(*code, tag.clone()))),
+                                None => Err(msg.clone().into()),
+                            });
                         }
                         break;
                     }
@@ -555,7 +768,7 @@ impl Graph {
                 let Some(responses) = answer["responses"].as_array() else {
                     let msg = "Microsoft returned an incomplete batch response.".to_owned();
                     for (idx, _, _) in pending {
-                        results[idx] = Some(Err(msg.clone()));
+                        results[idx] = Some(Err(msg.clone().into()));
                     }
                     break;
                 };
@@ -574,7 +787,7 @@ impl Graph {
                     };
                     let status = resp["status"].as_u64().unwrap_or(0) as u16;
                     if (200..300).contains(&status) {
-                        results[idx] = Some(Ok(remote));
+                        results[idx] = Some(Ok(json!({"remote": remote})));
                     } else if (status == 429 || status == 503) && attempt < MAX_THROTTLE_RETRIES {
                         let header = batch_header(resp, "retry-after");
                         wait = wait.max(parse_retry_after(header.as_deref(), attempt));
@@ -582,7 +795,7 @@ impl Graph {
                         throttled.push((idx, remote, tab, status, code));
                     } else {
                         let code = val(&resp["body"], "/error/code");
-                        results[idx] = Some(Err(Status(status, code).to_string()));
+                        results[idx] = Some(Err(Box::new(Status(status, code))));
                     }
                 }
                 if !throttled.is_empty() {
@@ -598,7 +811,7 @@ impl Graph {
                             .collect();
                     } else {
                         for (idx, _, _, status, code) in throttled {
-                            results[idx] = Some(Err(Status(status, code).to_string()));
+                            results[idx] = Some(Err(Box::new(Status(status, code))));
                         }
                         pending = vec![];
                     }
@@ -1351,6 +1564,18 @@ impl Graph {
         }
     }
 }
+/// Parses Graph's `flag` field strictly: `null` means unflagged (`false`),
+/// a string `flagStatus` is `"flagged"` vs anything else, and malformed shapes
+/// (missing or non-string `flagStatus`) return `None` instead of fabricating
+/// `false`.
+fn parse_flag(flag: &Value) -> Option<bool> {
+    if flag.is_null() {
+        Some(false)
+    } else {
+        flag.get("flagStatus").and_then(Value::as_str).map(|status| status == "flagged")
+    }
+}
+
 /// A message Microsoft typed as a meeting request, carrying its event.
 pub fn is_meeting_request(m: &Value) -> bool {
     let request = val(m, "/@odata.type").ends_with("eventMessageRequest") || m["meetingMessageType"] == "meetingRequest";
@@ -1436,12 +1661,25 @@ pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value
                 }
                 html_body(&mut m);
                 extract_policy_headers(&raw_msg_headers, &mut m);
-                if m.get("flag").is_some() {
-                    m["flagged"] = json!(m["flag"]["flagStatus"] == "flagged");
+                if let Some(flagged) = m.get("flag").and_then(parse_flag) {
+                    m["flagged"] = json!(flagged);
                 }
-                if let Some(raw) = m["inferenceClassification"].as_str() {
-                    if let Some(tab) = crate::focused::normalize(raw) {
-                        m["inferenceClassification"] = json!(tab);
+                match m.get("inferenceClassification") {
+                    None => {}
+                    Some(Value::Null) => {
+                        m["inferenceClassification"] = json!(crate::focused::FOCUSED);
+                    }
+                    Some(Value::String(raw)) => {
+                        if let Some(tab) = crate::focused::normalize(raw) {
+                            m["inferenceClassification"] = json!(tab);
+                        } else if let Some(fields) = m.as_object_mut() {
+                            fields.remove("inferenceClassification");
+                        }
+                    }
+                    Some(_) => {
+                        if let Some(fields) = m.as_object_mut() {
+                            fields.remove("inferenceClassification");
+                        }
                     }
                 }
                 io.emit(&json!({"message":m,"incoming":folder["role"] == "inbox"}))?;
@@ -1535,8 +1773,7 @@ fn html_body(m: &mut Value) {
         return;
     };
     if val(m, "/body/contentType").eq_ignore_ascii_case("html") {
-        let pictures = mime::picture_html(content);
-        let html = mime::safe_html(content);
+        let (html, pictures) = mime::stored_html(content);
         m["pictureHtml"] = json!(pictures);
         m["body"] = json!({"contentType":"text","content":crate::rich::plain(&html)});
         m["html"] = json!(html);

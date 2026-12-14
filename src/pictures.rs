@@ -319,9 +319,25 @@ fn cid<'a>(files: &'a Value, src: &str) -> Option<&'a str> {
 }
 
 #[derive(Default)]
-struct Cache(VecDeque<(String, Pixels)>);
+struct Cache(VecDeque<(String, CachedImage)>);
+
+#[derive(Clone)]
+struct CachedImage {
+    pixels: Pixels,
+    // An HTTPS URL can return different content after eviction. Identify
+    // the encoded bytes once on cache fill and reuse the digest on every tick.
+    digest: [u8; 32],
+}
+
+impl CachedImage {
+    fn new(bytes: &[u8]) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        let (pixels, _) = decode(bytes).ok()?;
+        Some(Self { pixels, digest: Sha256::digest(bytes).into() })
+    }
+}
 impl Cache {
-    fn load(&mut self, files: &Value, src: &str, allowed: bool, scope: &str) -> Option<Pixels> {
+    fn load(&mut self, files: &Value, src: &str, allowed: bool, scope: &str) -> Option<CachedImage> {
         self.load_with(files, src, allowed, scope, || remote(src))
     }
     fn load_with(
@@ -331,7 +347,7 @@ impl Cache {
         allowed: bool,
         scope: &str,
         download: impl FnOnce() -> Option<Vec<u8>>,
-    ) -> Option<Pixels> {
+    ) -> Option<CachedImage> {
         use sha2::{Digest, Sha256};
         let embedded = src.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cid:"));
         let (key, data, expected) = if embedded {
@@ -362,7 +378,7 @@ impl Cache {
                 return None;
             }
         }
-        let (pixels, _) = decode(&bytes).ok()?;
+        let pixels = CachedImage::new(&bytes)?;
         if self.0.len() >= COUNT {
             self.0.pop_front();
         }
@@ -371,18 +387,19 @@ impl Cache {
     }
 }
 
+#[derive(Clone)]
 pub struct Block {
     style: mail::Style,
     text: String,
     is_markdown: bool,
     src: String,
-    pixels: Option<Pixels>,
+    pixels: Option<CachedImage>,
     font_px: i32,
     failed: bool,
     label: String,
 }
 impl Block {
-    fn resolve(&mut self, load: impl FnOnce(&str) -> Option<Pixels>) {
+    fn resolve(&mut self, load: impl FnOnce(&str) -> Option<CachedImage>) {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&self.src))) {
             Ok(pixels) => self.pixels = pixels,
             // A local (cid: or data:) picture cannot be retried over HTTPS.
@@ -402,7 +419,7 @@ impl Block {
             text,
             picture: self
                 .pixels
-                .map(slint::Image::from_rgba8)
+                .map(|image| slint::Image::from_rgba8(image.pixels))
                 .unwrap_or_default(),
             has_text: !self.text.is_empty(),
             label: self.label.into(),
@@ -472,12 +489,22 @@ pub fn references(html: &str) -> std::collections::HashSet<String> {
 
 // The sanitizer has already balanced the tree. Close and reopen its ancestors
 // at image boundaries so both halves retain their links and quote levels.
-struct Layout {
+pub(crate) struct Layout {
     blocks: Vec<Block>,
     structured: bool,
 }
 
-fn layout(html: &str) -> Option<Layout> {
+impl Layout {
+    /// Send only textual runs in the detail answer. The worker owns the
+    /// original layout and resolves all sources, including local images.
+    pub(crate) fn interim(&self) -> Option<Vec<Block>> {
+        self.structured.then(|| {
+            self.blocks.iter().filter(|b| !b.text.is_empty()).cloned().collect()
+        })
+    }
+}
+
+pub(crate) fn layout(html: &str) -> Option<Layout> {
     if html.len() <= HTML_LIMIT && mail::structured(html) {
         if let Some(blocks) = mail::layout(html) {
             return Some(Layout { blocks, structured: true });
@@ -1130,41 +1157,30 @@ pub fn policy_input_from_map(
 }
 
 pub fn is_junk_folder_name(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let normalized = lower.replace(" / ", "/");
-    const JUNK_NAMES: &[&str] = &[
-        "junk",
-        "junkemail",
-        "junk email",
-        "junk e-mail",
-        "spam",
-        "bulk mail",
-        "inbox.spam",
-        "inbox.junk",
-        "inbox/spam",
-        "inbox/junk",
-        "[gmail]/spam",
-        "[gmail]/junk",
-        "[google mail]/spam",
-        "[google mail]/junk",
-    ];
-    for &junk in JUNK_NAMES {
-        if normalized == junk
-            || normalized
-                .strip_prefix(junk)
-                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('.'))
+    let normalized = trimmed.replace(" / ", "/");
+    // Unify with `junk::junk_name` across top-level and known provider/namespace
+    // prefixes, plus Graph's well-known `"junkemail"` alias, including subfolders.
+    for prefix in ["", "INBOX.", "INBOX/", "[Gmail]/", "[Google Mail]/"] {
+        if let Some(rest) = normalized
+            .get(..prefix.len())
+            .filter(|h| h.eq_ignore_ascii_case(prefix))
+            .map(|_| &normalized[prefix.len()..])
         {
-            return true;
+            let head = rest.split(['/', '.']).next().unwrap_or("");
+            if head.eq_ignore_ascii_case("junkemail") || crate::junk::junk_name(head, "") {
+                return true;
+            }
         }
     }
     false
 }
 
 pub fn is_junk_folder(folder: &str, role: &str, provider: ReceivingProvider) -> bool {
-    if role.eq_ignore_ascii_case("junk") || role.eq_ignore_ascii_case("spam") {
+    if role.eq_ignore_ascii_case(crate::junk::ROLE) || role.eq_ignore_ascii_case("spam") {
         return true;
     }
     let trimmed = folder.trim();
@@ -1929,10 +1945,10 @@ fn version(html: &str, blocks: &[Block]) -> [u8; 32] {
     hash.update(html.as_bytes());
     for b in blocks {
         hash.update([b.failed as u8, b.pixels.is_some() as u8]);
-        if let Some(pixels) = &b.pixels {
-            hash.update(pixels.width().to_le_bytes());
-            hash.update(pixels.height().to_le_bytes());
-            hash.update(pixels.as_bytes());
+        if let Some(image) = &b.pixels {
+            hash.update(image.pixels.width().to_le_bytes());
+            hash.update(image.pixels.height().to_le_bytes());
+            hash.update(image.digest);
         }
     }
     hash.finalize().into()
@@ -1948,13 +1964,14 @@ fn install(
     if w.picture_version == Some(version) {
         return;
     }
-    let visible = structured || blocks.iter().any(|b| b.pixels.is_some() || b.failed);
-    let rows = if visible { mail::rows(blocks) } else { vec![] };
-    if rows.is_empty() {
-        w.restore_text(ui);
-    } else {
-        ui.set_body_blocks(crate::workspace::model(rows));
+    if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
+        ui.set_body_blocks(crate::workspace::model(mail::rows(blocks)));
         ui.set_text_next(false);
+    } else {
+        if structured && w.structured_text.is_none() {
+            w.install_interim(ui, blocks);
+        }
+        w.hide_pictures(ui);
     }
     w.picture_version = Some(version);
 }
@@ -1992,6 +2009,18 @@ pub(crate) fn install_with_banner(
         ui.set_junk_message(true);
     }
     install(w, ui, version, structured, blocks);
+}
+
+#[cfg(test)]
+pub(crate) fn render_granted_fixture(w: &mut crate::workspace::Workspace, ui: &Desktop, job: Request) {
+    let Layout { mut blocks, structured } = job.prepared;
+    let mut cache = Cache::default();
+    for b in &mut blocks {
+        if https(&b.src) {
+            b.resolve(|src| cache.load_with(&Value::Null, src, true, "fixture", || Some(tests::png())));
+        }
+    }
+    install(w, ui, version(&job.html, &blocks), structured, blocks);
 }
 
 #[cfg(test)]
@@ -2040,6 +2069,7 @@ pub(crate) fn render_local_with_banner(
     }
 }
 pub struct Request {
+    pub(crate) prepared: Layout,
     pub account: String,
     pub id: String,
     pub sender: String,
@@ -2092,6 +2122,7 @@ fn network<T: Send + 'static>(
 }
 enum PermissionOp {
     Pictures(String, String, bool),
+    #[cfg(test)]
     BlockSender(String, String, bool),
 }
 
@@ -2157,7 +2188,9 @@ impl Worker {
             let mut active_grant: Option<ActiveGrant> = None;
             // A failed revoke or capacity-full block must keep denying in memory for this session.
             let mut denied = std::collections::HashSet::new();
-            let mut denied_blocked_senders = std::collections::HashSet::new();
+            #[allow(unused_mut)]
+            let mut denied_blocked_senders: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
             while rx.recv().is_ok() {
                 let job = next.lock().unwrap().take();
                 // Take the replaceable job first. All changes queued before it
@@ -2194,6 +2227,7 @@ impl Worker {
                                 );
                             });
                         }
+                        #[cfg(test)]
                         PermissionOp::BlockSender(account, sender, blocked) => {
                             if blocked {
                                 if active_grant
@@ -2236,9 +2270,7 @@ impl Worker {
                     if stale() {
                         return;
                     }
-                    let Some(Layout { mut blocks, structured }) = layout(&job.html) else {
-                        return;
-                    };
+                    let Layout { mut blocks, structured } = job.prepared;
                     let has_remote = blocks.iter().any(|b| https(&b.src));
                     let mut enriched_policy: Option<Value> = None;
                     let (allowed, blocked, trusted, block_reason, is_junk_decision) = if !has_remote
@@ -2283,13 +2315,17 @@ impl Worker {
                                     report_err(e);
                                     false
                                 });
-                        let sender_blocked = denied_blocked_senders.contains(&key_pair)
-                            || store
-                                .is_blocked_sender(&job.account, &job.sender)
-                                .unwrap_or_else(|e| {
-                                    report_err(e);
-                                    true
-                                });
+                        let (junk_senders, junk_read_failed) = match store.junk_senders(&job.account)
+                        {
+                            Ok(senders) => (senders, false),
+                            Err(e) => {
+                                report_err(e);
+                                (crate::junk::Senders::default(), true)
+                            }
+                        };
+                        let sender_blocked = junk_read_failed
+                            || denied_blocked_senders.contains(&key_pair)
+                            || junk_senders.is_blocked(&job.sender);
                         let picture_blocked = denied.contains(&key_pair)
                             || store
                                 .is_picture_blocked(&job.account, &job.sender)
@@ -2378,13 +2414,20 @@ impl Worker {
                             if denied.contains(&k) || denied_blocked_senders.contains(&k) {
                                 return false;
                             }
-                            explicitly_allowed
-                                || store
-                                    .trusted_sender_non_picture(acct, addr)
-                                    .unwrap_or_else(|e| {
-                                        report_err(e);
-                                        false
-                                    })
+                            if explicitly_allowed || (!junk_read_failed && junk_senders.is_safe(addr))
+                            {
+                                return true;
+                            }
+                            store
+                                .is_correspondent(acct, addr)
+                                .unwrap_or_else(|e| {
+                                    report_err(e);
+                                    false
+                                })
+                                || store.is_contact(acct, addr).unwrap_or_else(|e| {
+                                    report_err(e);
+                                    false
+                                })
                         });
 
                         // Drop any prior grant whenever selection lifetime advances OR classification changes.
@@ -2479,8 +2522,7 @@ impl Worker {
                     }
                     let failed_pictures = blocks.iter().any(|b| b.failed);
                     completed(blocked, failed_pictures);
-                    // Hash decoded content here, never on the event loop. A CID
-                    // can gain pixels without any change to the message HTML.
+                    // A CID can gain pixels without any change to the message HTML.
                     let version = version(&job.html, &blocks);
                     let current = epoch.clone();
                     let current_pic = picture_epoch.clone();
@@ -2543,6 +2585,7 @@ impl Worker {
         let _ = self.wake.try_send(());
         Ok(())
     }
+    #[cfg(test)]
     pub fn block_sender(&self, account: String, sender: String, blocked: bool) -> Result<()> {
         let sender = sender.trim().to_lowercase();
         self.changes
@@ -2564,7 +2607,7 @@ impl Worker {
 mod tests {
     use super::*;
     use serde_json::json;
-    fn png() -> Vec<u8> {
+    pub(super) fn png() -> Vec<u8> {
         let mut output = Cursor::new(Vec::new());
         image::write_buffer_with_format(
             &mut output,
@@ -2654,17 +2697,34 @@ mod tests {
         let mut cache = Cache::default();
         let b = blocks.remove(0);
         let picture = cache.load(&files, &b.src, false, "").unwrap();
-        assert_eq!((picture.width(), picture.height()), (1, 1));
+        assert_eq!((picture.pixels.width(), picture.pixels.height()), (1, 1));
         assert!(cache.load(&files, &b.src, false, "").is_some());
         assert_eq!(cache.0.len(), 1);
         assert!(cache.load(&Value::Null, &b.src, true, "").is_none());
         assert!(inline_id(&json!({"contentId":"bad\r\nBcc: x","isInline":true})).is_none());
     }
     #[test]
+    fn picture_version_tracks_same_size_replacements_after_cache_eviction() {
+        let url = "https://example.test/logo";
+        let mut cache = Cache::default();
+        let mut block = Block::plain(String::new());
+        block.src = url.into();
+        let mut load = |reset, bytes| {
+            if reset { cache.0.clear(); }
+            block.resolve(|src| cache.load_with(&Value::Null, src, true, "a", || bytes));
+            assert!(block.has_picture());
+            version(url, std::slice::from_ref(&block))
+        };
+        let initial = load(false, Some(png()));
+        assert_eq!(load(false, None), initial);
+        assert_ne!(load(true, Some(sized_png(1, 1))), initial);
+    }
+
+    #[test]
     fn blocked_remote_sources_cannot_use_network_or_cached_pixels() {
         let mut cache = Cache::default();
         let url = "https://example.test/beacon.png";
-        let pixels = decode(&png()).unwrap().0;
+        let pixels = CachedImage::new(&png()).unwrap();
         cache.0.push_back((format!("a:{url}"), pixels));
         assert!(cache.load(&Value::Null, url, false, "a").is_none());
         assert!(cache.load(&Value::Null, url, true, "a").is_some());
@@ -2726,7 +2786,7 @@ mod tests {
     fn codec_panic_only_fails_one_picture() {
         let mut blocks = layout(r#"<img src="https://x.test/a.png"><img src="cid:b"><img src="cid:c">"#).unwrap().blocks;
         blocks[0].resolve(|_| panic!("codec"));
-        blocks[1].resolve(|_| Some(decode(&png()).unwrap().0));
+        blocks[1].resolve(|_| CachedImage::new(&png()));
         blocks[2].resolve(|_| panic!("codec"));
         // A web picture offers its retry; a local one has nothing to retry.
         assert!(blocks[0].failed && !blocks[0].has_picture());
@@ -2755,12 +2815,14 @@ mod tests {
                 tx.send((blocked, failed)).unwrap();
             },
         );
+        let html = r#"<img src="HTTPS://example.test/test">"#;
         let request = |generation| Request {
+            prepared: layout(html).unwrap(),
             account: account.clone(),
             id: "m".into(),
             sender: "a@test".into(),
             once: false,
-            html: r#"<img src="HTTPS://example.test/test">"#.into(),
+            html: html.into(),
             files: Value::Null,
             policy: PolicyInput {
                 folder: "inbox".into(),
@@ -2818,12 +2880,14 @@ mod tests {
                     .permission("a".into(), "a@test".into(), false)
                     .unwrap();
             }
+            let html = r#"<img src="https://example.test/beacon">"#;
             worker.request(Request {
+                prepared: layout(html).unwrap(),
                 account: "a".into(),
                 id: "m".into(),
                 sender: "a@test".into(),
                 once,
-                html: "<img src=\"https://example.test/beacon\">".into(),
+                html: html.into(),
                 files: Value::Null,
                 policy: PolicyInput {
                     folder: "inbox".into(),
@@ -3057,12 +3121,14 @@ mod tests {
                 let _ = tx.send((blocked, failed));
             },
         );
+        let html = r#"<img src="https://example.test/beacon.png">"#;
         let req = |generation, id: &str| Request {
+            prepared: layout(html).unwrap(),
             account: "a".into(),
             id: id.into(),
             sender: "a@test".into(),
             once: false,
-            html: r#"<img src="https://example.test/beacon.png">"#.into(),
+            html: html.into(),
             files: Value::Null,
             policy: PolicyInput {
                 folder: "inbox".into(),
@@ -3467,6 +3533,7 @@ mod tests {
         let send = |selection: u64, id: &str, folder: &str, role: &str, once: bool| {
             let html = r#"<img src="https://cdn.example.test/x.png">"#.to_owned();
             worker.request(Request {
+                prepared: layout(&html).unwrap(),
                 account: "a".into(),
                 id: id.into(),
                 sender: "s@example.test".into(),
@@ -3561,6 +3628,7 @@ mod tests {
             .unwrap();
         let html = r#"<img src="https://cdn.example.test/x.png">"#.to_owned();
         worker.request(Request {
+            prepared: layout(&html).unwrap(),
             account,
             id: "m".into(),
             sender: "overflow@example.test".into(),
@@ -3618,6 +3686,7 @@ mod tests {
                 .unwrap();
             let html = r#"<img src="https://cdn.example.test/x.png">"#.to_owned();
             worker.request(Request {
+                prepared: layout(&html).unwrap(),
                 account: account.clone(),
                 id: "m".into(),
                 sender: "bad@evil.test".into(),
@@ -3743,6 +3812,7 @@ mod tests {
                 ..Default::default()
             };
             worker.request(Request {
+                prepared: layout(&html).unwrap(),
                 account: account.clone(),
                 id: id.into(),
                 sender: sender.into(),
@@ -4188,6 +4258,7 @@ Subject: Spoofed flags\r\n\r\nHello";
         );
         let inline_html = format!("<p>Inline only<img src=\"{inline_data}\"></p>");
         worker.request(Request {
+            prepared: layout(&inline_html).unwrap(),
             account: account.clone(),
             id: "no-remote".into(),
             sender: "  MixedCase@Example.Test ".into(),
@@ -4215,6 +4286,7 @@ Subject: Spoofed flags\r\n\r\nHello";
             .block_sender(account.clone(), "  Evil@Example.Test  ".into(), true)
             .unwrap();
         worker.request(Request {
+            prepared: layout(&inline_html).unwrap(),
             account: account.clone(),
             id: "flush".into(),
             sender: "alice@example.test".into(),

@@ -4,7 +4,11 @@ use pgp::{
     composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder},
     crypto::ecc_curve::ECCCurve,
 };
-use rand::{rngs::StdRng, SeedableRng};
+use rand::{
+    rand_core::UnwrapErr,
+    rngs::{StdRng, SysRng},
+    SeedableRng,
+};
 fn challenge() -> Value {
     json!({"Code":1000,"Version":4,"Salt":"yKlc5/CvObfoiw==","Modulus":include_str!("test-modulus.asc"),"ServerEphemeral":B64.encode([7u8;256]),"SRPSession":"fixture"})
 }
@@ -34,7 +38,7 @@ pub(super) fn test_key(pass: &str) -> pgp::composed::SignedSecretKey {
         .subkeys(vec![sub])
         .build()
         .unwrap()
-        .generate(StdRng::seed_from_u64(31))
+        .generate(&mut StdRng::seed_from_u64(31))
         .unwrap()
 }
 fn config(base: &str) -> Value {
@@ -297,27 +301,22 @@ fn login_unlock_sign_and_send() {
         .primary_key
         .remove_password(&pgp::types::Password::from(&hash[29..]))
         .unwrap();
+    let mut rng = UnwrapErr(SysRng);
     let mut encrypted = pgp::composed::MessageBuilder::from_bytes("", b"verified text".to_vec())
-        .seipd_v1(
-            rand::rngs::OsRng,
-            pgp::crypto::sym::SymmetricKeyAlgorithm::AES256,
-        );
+        .seipd_v1(&mut rng, pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
     let pk = plain.to_public_key();
     // Modern address keys use an encrypted token with a detached user signature.
     let mut token = pgp::composed::MessageBuilder::from_bytes("", hash.as_bytes()[29..].to_vec())
-        .seipd_v1(
-            rand::rngs::OsRng,
-            pgp::crypto::sym::SymmetricKeyAlgorithm::AES256,
-        );
+        .seipd_v1(&mut rng, pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
     token
-        .encrypt_to_key(rand::rngs::OsRng, &pk.public_subkeys[0].key)
+        .encrypt_to_key(&mut rng, &pk.public_subkeys[0].key)
         .unwrap();
     let mut address_key = key.clone();
     address_key["Token"] = json!(token
-        .to_armored_string(rand::rngs::OsRng, Default::default())
+        .to_armored_string(&mut rng, Default::default())
         .unwrap());
     let signature = pgp::composed::DetachedSignature::sign_binary_data(
-        rand::rngs::OsRng,
+        &mut rng,
         &plain.primary_key,
         &pgp::types::Password::empty(),
         pgp::crypto::hash::HashAlgorithm::Sha256,
@@ -326,7 +325,7 @@ fn login_unlock_sign_and_send() {
     .unwrap();
     address_key["Signature"] = json!(signature.to_armored_string(Default::default()).unwrap());
     encrypted
-        .encrypt_to_key(rand::rngs::OsRng, &pk.public_subkeys[0].key)
+        .encrypt_to_key(&mut rng, &pk.public_subkeys[0].key)
         .unwrap();
     encrypted.compression(pgp::types::CompressionAlgorithm::ZIP);
     encrypted.sign(
@@ -340,7 +339,7 @@ fn login_unlock_sign_and_send() {
         pgp::crypto::hash::HashAlgorithm::Sha256,
     );
     let body = encrypted
-        .to_armored_string(rand::rngs::OsRng, Default::default())
+        .to_armored_string(&mut rng, Default::default())
         .unwrap();
     let users = user.clone();
     let (base, log) = fixtures::http(move |r| {
@@ -942,7 +941,6 @@ fn fetch_encrypted_attachments_and_signed_mime() {
         ser::Serialize,
         types::Password,
     };
-    use rand::rngs::OsRng;
     let mut key = test_key("abc");
     let private = json!({"ID":"key","Primary":1,"Active":1,"PrivateKey":key.to_armored_string(Default::default()).unwrap()});
     let users = json!({"User":{"Keys":[private]}});
@@ -952,16 +950,17 @@ fn fetch_encrypted_attachments_and_signed_mime() {
     let public = key.to_public_key();
     let armored = public.to_armored_string(Default::default()).unwrap();
     let encrypt = |bytes: &[u8]| {
+        let mut rng = UnwrapErr(SysRng);
         let mut builder = MessageBuilder::from_bytes("", bytes.to_vec())
-            .seipd_v1(OsRng, SymmetricKeyAlgorithm::AES256);
+            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
         builder
-            .encrypt_to_key(OsRng, &public.public_subkeys[0].key)
+            .encrypt_to_key(&mut rng, &public.public_subkeys[0].key)
             .unwrap();
-        builder.to_vec(OsRng).unwrap()
+        builder.to_vec(&mut rng).unwrap()
     };
     let sign = |bytes: &[u8]| {
         DetachedSignature::sign_binary_data(
-            OsRng,
+            &mut UnwrapErr(SysRng),
             &key.primary_key,
             &Password::empty(),
             HashAlgorithm::Sha256,
@@ -986,13 +985,14 @@ fn fetch_encrypted_attachments_and_signed_mime() {
         .unwrap();
     let mime = format!("Content-Type: multipart/signed; boundary=b; protocol=\"application/pgp-signature\"\r\n\r\n--b\r\n{part}\r\n--b\r\nContent-Type: application/pgp-signature\r\n\r\n  {signature}\r\n--b--\r\n");
     let body = |text: &str| {
+        let mut rng = UnwrapErr(SysRng);
         let mut builder = MessageBuilder::from_bytes("", text.as_bytes().to_vec())
-            .seipd_v1(OsRng, SymmetricKeyAlgorithm::AES256);
+            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
         builder
-            .encrypt_to_key(OsRng, &public.public_subkeys[0].key)
+            .encrypt_to_key(&mut rng, &public.public_subkeys[0].key)
             .unwrap();
         builder
-            .to_armored_string(OsRng, Default::default())
+            .to_armored_string(&mut rng, Default::default())
             .unwrap()
     };
     let valid = body(&mime);
@@ -1043,4 +1043,398 @@ fn fetch_encrypted_attachments_and_signed_mime() {
             assert!(val(&msg, "/html").contains("hello"));
         }
     }
+}
+
+#[test]
+fn junk_actions_move_to_spam_and_reconcile_refusals_and_gone() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+    let mode = std::sync::Arc::new(Mutex::new("ok".to_owned()));
+    let mode_http = mode.clone();
+    let sync_pass = AtomicUsize::new(0);
+    let (base, log) = fixtures::http(move |r| {
+        let m = mode_http.lock().unwrap().clone();
+        let mut reply = match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/core/v4/users") => json!({}),
+            ("GET", "/core/v4/labels?Type=3") | ("GET", "/core/v4/labels?Type=1") => {
+                json!({"Labels":[]})
+            }
+            ("GET", "/core/v4/events/latest") => json!({"EventID":"ev1"}),
+            ("POST", "/mail/v4/messages") if r.body.contains("\"LabelID\":\"5\"") => {
+                json!({"Messages":[{"ID":"m1","Subject":"Offer","Time":1700000000,"Sender":{"Address":"spammer@bad.test"},"LabelIDs":["0","5"]}]})
+            }
+            ("POST", "/mail/v4/messages") => json!({"Messages":[]}),
+            ("GET", "/core/v4/events/ev1") => {
+                if sync_pass.fetch_add(1, Ordering::SeqCst) == 0 {
+                    json!({"EventID":"ev2","More":0})
+                } else {
+                    json!({"EventID":"ev2","More":0})
+                }
+            }
+            ("GET", "/core/v4/events/ev2") => {
+                json!({"EventID":"ev3","More":0,"Messages":[{"ID":"m2","Action":1,"Message":{"ID":"m2","Subject":"Second Offer","Time":1700000100,"Sender":{"Address":"spammer@bad.test"},"LabelIDs":["0","5"]}}]})
+            }
+            ("PUT", "/mail/v4/messages/label") => {
+                let body: Value = serde_json::from_str(&r.body).unwrap();
+                if m == "refuse" {
+                    json!({"Responses":[{"ID":body["IDs"][0],"Response":{"Code":2000,"Error":"Cannot label spam"}}]})
+                } else if m == "gone" {
+                    return (422, json!({"Code":2501}).to_string());
+                } else {
+                    json!({"Responses":[{"ID":body["IDs"][0],"Response":{"Code":1000}}]})
+                }
+            }
+            ("GET", "/mail/v4/messages/m1") => {
+                json!({"Message":{"ID":"m1","Time":1700000000,"Subject":"Offer","Sender":{"Address":"spammer@bad.test"},"LabelIDs":["0","5"],"Unread":0}})
+            }
+            ("GET", "/mail/v4/messages/m2") => {
+                return (422, json!({"Code":2501}).to_string());
+            }
+            _ => return (404, "{}".into()),
+        };
+        reply["Code"] = json!(1000);
+        (200, reply.to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+
+    // Initial sync brings m1 into Inbox ("0") and sets Spam ("4") as role "junk".
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    assert_eq!(store.junk_folder("a").unwrap().as_deref(), Some("4"));
+    let id1 = store.remote_id("a", "m1").unwrap().unwrap();
+    assert_eq!(store.record("a", "Mail", &id1).unwrap()["folder"], "0");
+
+    // 1. Mark Junk -> moves locally to "4" (excluded from All Mail "5") and labels "4" on Proton.
+    store
+        .mail_action("a", &id1, crate::junk::move_to("4", Some("junk")))
+        .unwrap();
+    assert_eq!(store.record("a", "Mail", &id1).unwrap()["folder"], "4");
+    assert!(store
+        .mail("a", "5", "", 0, false, false, &|| false)
+        .unwrap()
+        .is_empty());
+    let cfg = store.config("a").unwrap();
+    jobs::drain_at(&store, "a", &cfg, 100).unwrap();
+    assert_eq!(store.queue_count("a", &id1).unwrap(), 0);
+    assert!(!store.has_keys("pending-message", "a"));
+    {
+        let reqs = log.lock().unwrap();
+        let last = reqs.iter().rev().find(|r| r.path == "/mail/v4/messages/label").unwrap();
+        let body: Value = serde_json::from_str(&last.body).unwrap();
+        assert_eq!(body, json!({"IDs":["m1"],"LabelID":"4"}));
+    }
+
+    // 2. Mark Not junk -> moves back to Inbox ("0") and restores All Mail ("5") membership.
+    store
+        .mail_action("a", &id1, json!({"type":"move","value":"0","report":"notJunk"}))
+        .unwrap();
+    jobs::drain_at(&store, "a", &cfg, 101).unwrap();
+    assert_eq!(store.record("a", "Mail", &id1).unwrap()["folder"], "0");
+    assert_eq!(
+        store.mail("a", "5", "", 0, false, false, &|| false).unwrap().len(),
+        1
+    );
+    {
+        let reqs = log.lock().unwrap();
+        let last = reqs.iter().rev().find(|r| r.path == "/mail/v4/messages/label").unwrap();
+        let body: Value = serde_json::from_str(&last.body).unwrap();
+        assert_eq!(body, json!({"IDs":["m1"],"LabelID":"0"}));
+    }
+
+    // 3. Block sender is refused in virtual views ("5" All Mail, "10" Starred), works from Inbox ("0").
+    for virtual_view in ["5", "10"] {
+        let err = jobs::execute(
+            &store,
+            "a",
+            json!({"op":"sender","body":{"address":"spammer@bad.test","list":"blocked","folder":virtual_view,"messages":[id1]}}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Block sender isn't available"), "{virtual_view}: {err}");
+    }
+    let blocked = jobs::execute(
+        &store,
+        "a",
+        json!({"op":"sender","body":{"address":"spammer@bad.test","list":"blocked","folder":"0","messages":[id1]}}),
+    )
+    .unwrap();
+    assert!(val(&blocked, "/status").contains("moved 1 message to Junk"));
+    assert_eq!(store.record("a", "Mail", &id1).unwrap()["folder"], "4");
+
+    // 4. Sync drains the blocked-sender move AND filters incoming m2 from blocked sender to "4".
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    let id2 = store.remote_id("a", "m2").unwrap().unwrap();
+    assert_eq!(store.record("a", "Mail", &id2).unwrap()["folder"], "4");
+    jobs::drain_at(&store, "a", &cfg, 102).unwrap();
+    assert_eq!(store.queue_count("a", &id2).unwrap(), 0);
+
+    // 5. Never block sender moves m1 out of Spam ("4") back to Inbox ("0").
+    let trusted = jobs::execute(
+        &store,
+        "a",
+        json!({"op":"sender","body":{"address":"spammer@bad.test","list":"safe","folder":"4","messages":[id1]}}),
+    )
+    .unwrap();
+    assert!(val(&trusted, "/status").contains("Moved back to the inbox"));
+    jobs::drain_at(&store, "a", &cfg, 103).unwrap();
+    assert_eq!(store.record("a", "Mail", &id1).unwrap()["folder"], "0");
+
+    // 6. Refused move on Proton reconciles via locate back to server folder ("0") and clears queue.
+    *mode.lock().unwrap() = "refuse".into();
+    store
+        .mail_action("a", &id1, crate::junk::move_to("4", Some("junk")))
+        .unwrap();
+    let err = jobs::drain_at(&store, "a", &cfg, 104).unwrap_err().to_string();
+    assert!(err.contains("refused"), "{err}");
+    assert_eq!(store.record("a", "Mail", &id1).unwrap()["folder"], "0");
+    assert_eq!(store.queue_count("a", &id1).unwrap(), 0);
+    assert!(!store.has_keys("pending-message", "a"));
+
+    // 7. Gone (422 Code 2501) on Proton reconciles via locate and deletes the missing local copy.
+    *mode.lock().unwrap() = "gone".into();
+    store
+        .mail_action("a", &id2, json!({"type":"move","value":"0","report":"notJunk"}))
+        .unwrap();
+    let gone_err = jobs::drain_at(&store, "a", &cfg, 105).unwrap_err().to_string();
+    assert!(gone_err.contains("deleted on the server first"), "{gone_err}");
+    assert!(store.mail_record("a", &id2).unwrap().is_none());
+    assert!(!store.has_keys("pending", "a"));
+    assert!(!store.has_keys("pending-message", "a"));
+    assert!(!store.has_keys("dirty", "a"));
+}
+
+#[test]
+fn folder_job_pauses_for_review_and_preserves_barrier_with_junk_and_removal() {
+    let (base, _) = fixtures::http(|r| {
+        let mut reply = match r.path.as_str() {
+            "/core/v4/users" => json!({}),
+            "/core/v4/labels?Type=3" | "/core/v4/labels?Type=1" => json!({"Labels":[]}),
+            _ => return (404, "{}".into()),
+        };
+        reply["Code"] = json!(1000);
+        (200, reply.to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let mut c = config(&base);
+    c["folders"] = json!([
+        {"id":"0","name":"Inbox","role":"inbox"},
+        {"id":"3","name":"Trash","role":"trash","verified":true},
+        {"id":"4","name":"Spam","role":"junk","verified":true}
+    ]);
+    store.save_config("a", &c).unwrap();
+    store
+        .folder_coverage("a", "0", &json!({"read":true,"move":true,"writable":true}))
+        .unwrap();
+    store
+        .folder_coverage("a", "3", &json!({"read":true,"move":true,"writable":true}))
+        .unwrap();
+    store
+        .merge_remote(
+            "a",
+            "fj1",
+            &json!({"folder":"0","remote":"fj1","subject":"Barrier","protonBody":true}),
+            &[],
+        )
+        .unwrap();
+    let id = store.remote_id("a", "fj1").unwrap().unwrap();
+
+    // Queue a folder job (move Inbox -> Trash) and then a Junk move on the same message.
+    let snap = store.folder_snapshot("a").unwrap();
+    let mut job = jobs::execute(
+        &store,
+        "a",
+        json!({"op":"folder-check","body":{"incarnation":snap["incarnation"],"revision":snap["revision"],"folder":"provider:0","offline":true}}),
+    )
+    .unwrap();
+    assert_eq!(job["phase"], "confirm");
+    job = jobs::execute(&store, "a", json!({"op":"folder-confirm","body":job})).unwrap();
+    while job["more"] == true {
+        job = jobs::execute(&store, "a", json!({"op":"folder-step","body":job})).unwrap();
+    }
+    store
+        .mail_action("a", &id, crate::junk::move_to("4", Some("junk")))
+        .unwrap();
+    assert_eq!(store.queue_count("a", &id).unwrap(), 2);
+
+    // Sync removal while a folder-job item is queued must NOT delete or mark recheck.
+    store.remove_remote("a", "0", "fj1").unwrap();
+    assert!(store.mail_record("a", &id).unwrap().is_some());
+    assert!(store.rechecks("a").unwrap().is_empty());
+
+    // Draining sends bulk to Proton's queue_with, which answers Review and pauses the job
+    // without dropping either the folder-job item or the queued Junk move.
+    let cfg = store.config("a").unwrap();
+    let err = jobs::drain_at(&store, "a", &cfg, 500).unwrap_err().to_string();
+    assert!(err.contains("Review"), "{err}");
+    assert_eq!(store.queue_count("a", &id).unwrap(), 2);
+    assert!(store.has_keys("pending-message", "a"));
+    assert!(store.has_keys("folder-job", "a"));
+    let actions = store.queued_actions("a", &id).unwrap();
+    assert!(actions[0]["job"].is_string());
+    assert_eq!(actions[1]["value"], "4");
+}
+
+#[test]
+fn discarding_failed_proton_reconciliation_keeps_targeted_lookup_and_fixes_drift() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let lookup_ok = std::sync::Arc::new(AtomicBool::new(false));
+    let lookup_ok_http = lookup_ok.clone();
+    let (base, log) = fixtures::http(move |r| {
+        let mut reply = match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/core/v4/users") => json!({}),
+            ("GET", "/core/v4/labels?Type=3") | ("GET", "/core/v4/labels?Type=1") => {
+                json!({"Labels":[]})
+            }
+            ("GET", "/core/v4/events/latest") => json!({"EventID":"ev1"}),
+            ("POST", "/mail/v4/messages") if r.body.contains("\"LabelID\":\"5\"") => {
+                json!({"Messages":[{"ID":"m1","Subject":"Inbox note","Time":1700000000,"Sender":{"Address":"friend@x.test"},"LabelIDs":["0","5"],"Unread":0}]})
+            }
+            ("POST", "/mail/v4/messages") => json!({"Messages":[]}),
+            ("GET", "/core/v4/events/ev1") => json!({"EventID":"ev2","More":0}),
+            // Incremental sync returns no message events because m1 never changed on Proton.
+            ("GET", "/core/v4/events/ev2") => json!({"EventID":"ev3","More":0,"Messages":[]}),
+            ("PUT", "/mail/v4/messages/label") => {
+                json!({"Responses":[{"ID":"m1","Response":{"Code":2000,"Error":"Cannot move to spam"}}]})
+            }
+            ("GET", "/mail/v4/messages/m1") => {
+                if !lookup_ok_http.load(Ordering::Relaxed) {
+                    return (503, "{}".into());
+                }
+                json!({"Message":{"ID":"m1","Time":1700000000,"Subject":"Inbox note","Sender":{"Address":"friend@x.test"},"LabelIDs":["0","5"],"Unread":0}})
+            }
+            _ => return (404, "{}".into()),
+        };
+        reply["Code"] = json!(1000);
+        (200, reply.to_string())
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+
+    // Initial sync brings m1 into Inbox ("0").
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    let id = store.remote_id("a", "m1").unwrap().unwrap();
+    assert_eq!(store.record("a", "Mail", &id).unwrap()["folder"], "0");
+
+    // 1. User marks m1 as Junk ("4"). Proton refuses the move AND follow-up lookup fails (503).
+    // Local copy is now drifted in Spam ("4") and marked unplaced.
+    store
+        .mail_action("a", &id, crate::junk::move_to("4", Some("junk")))
+        .unwrap();
+    let cfg = store.config("a").unwrap();
+    let err = jobs::drain_at(&store, "a", &cfg, 100).unwrap_err().to_string();
+    assert!(err.contains("refused"), "{err}");
+    assert_eq!(store.record("a", "Mail", &id).unwrap()["folder"], "4");
+    assert_eq!(store.unplaced_count("a").unwrap(), 1);
+
+    // 2. User chooses "Discard waiting changes".
+    // Must clear the user-visible unplaced state while retaining a targeted `discarded` recheck.
+    let res = jobs::execute(
+        &store,
+        "a",
+        json!({"op":"placement","body":{"message":id,"discard":true}}),
+    )
+    .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(store.unplaced_count("a").unwrap(), 0);
+    assert_eq!(store.recheck_note("a", &id).unwrap()["discarded"], true);
+    assert!(store.rechecks("a").unwrap().contains(&id));
+
+    // 3. Proton's lookup recovers, while incremental event sync returns no changes for m1.
+    // Next sync runs the targeted lookup and restores m1 from Spam ("4") back to Inbox ("0").
+    lookup_ok.store(true, Ordering::Relaxed);
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    assert_eq!(store.record("a", "Mail", &id).unwrap()["folder"], "0");
+    assert_eq!(
+        store.mail("a", "5", "", 0, false, false, &|| false).unwrap().len(),
+        1,
+        "m1 restored to All Mail too"
+    );
+    assert!(store.rechecks("a").unwrap().is_empty());
+    assert!(!store.has_keys("dirty", "a"));
+    assert!(!store.has_keys("pending", "a"));
+    assert!(!store.has_keys("pending-message", "a"));
+    assert!(
+        log.lock().unwrap().iter().any(|r| r.method == "GET" && r.path == "/mail/v4/messages/m1"),
+        "targeted Proton lookup must have run"
+    );
+}
+
+#[test]
+fn incomplete_proton_locate_keeps_recheck_and_unread_state() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let locate_stage = std::sync::Arc::new(AtomicUsize::new(0));
+    let locate_stage_http = locate_stage.clone();
+    let (base, _) = fixtures::http(move |r| {
+        let mut reply = match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/core/v4/users") => json!({}),
+            ("GET", "/core/v4/labels?Type=3") | ("GET", "/core/v4/labels?Type=1") => {
+                json!({"Labels":[]})
+            }
+            ("GET", "/core/v4/events/latest") => json!({"EventID":"ev1"}),
+            ("POST", "/mail/v4/messages") if r.body.contains("\"LabelID\":\"5\"") => {
+                json!({"Messages":[{"ID":"m1","Subject":"Unread note","Time":1700000000,"Sender":{"Address":"a@x.test"},"LabelIDs":["0","5"],"Unread":1}]})
+            }
+            ("POST", "/mail/v4/messages") => json!({"Messages":[]}),
+            ("GET", "/core/v4/events/ev1") => json!({"EventID":"ev2","More":0}),
+            ("PUT", "/mail/v4/messages/label") => {
+                json!({"Responses":[{"ID":"m1","Response":{"Code":2000,"Error":"Cannot move to spam"}}]})
+            }
+            ("GET", "/mail/v4/messages/m1") => match locate_stage_http.load(Ordering::SeqCst) {
+                // Stage 0: omits Unread -> must be treated as unsure, never settled as read.
+                0 => json!({"Message":{"ID":"m1","Time":1700000000,"LabelIDs":["0","5"]}}),
+                // Stage 1: empty LabelIDs -> must be treated as unsure, never settled to All Mail.
+                1 => json!({"Message":{"ID":"m1","Time":1700000000,"LabelIDs":[],"Unread":1}}),
+                // Stage 2: complete authoritative reply with Unread: 1 and Starred ("10").
+                _ => json!({"Message":{"ID":"m1","Time":1700000000,"LabelIDs":["0","5","10"],"Unread":1}}),
+            },
+            _ => return (404, "{}".into()),
+        };
+        reply["Code"] = json!(1000);
+        (200, reply.to_string())
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    let id = store.remote_id("a", "m1").unwrap().unwrap();
+    assert_eq!(store.record("a", "Mail", &id).unwrap()["isRead"], false);
+
+    // Move unread m1 to Spam ("4"); Proton refuses and locate returns reply missing Unread.
+    store
+        .mail_action("a", &id, crate::junk::move_to("4", Some("junk")))
+        .unwrap();
+    let cfg = store.config("a").unwrap();
+    let err = jobs::drain_at(&store, "a", &cfg, 100).unwrap_err().to_string();
+    assert!(err.contains("refused"), "{err}");
+
+    // Recheck marker and unread state must remain intact (NOT settled as read).
+    assert!(store.rechecks("a").unwrap().contains(&id), "recheck must remain after missing Unread");
+    assert_eq!(store.unplaced_count("a").unwrap(), 1);
+    let after_missing_unread = store.record("a", "Mail", &id).unwrap();
+    assert_eq!(after_missing_unread["isRead"], false, "unread message must not flip to read");
+    assert_eq!(after_missing_unread["folder"], "4", "existing local folder must remain unchanged");
+
+    // Stage 1: empty LabelIDs must also keep recheck and existing local state unchanged.
+    locate_stage.store(1, Ordering::SeqCst);
+    let _ = jobs::drain_at(&store, "a", &cfg, 10_000);
+    assert!(store.rechecks("a").unwrap().contains(&id), "recheck must remain after empty LabelIDs");
+    let after_empty_labels = store.record("a", "Mail", &id).unwrap();
+    assert_eq!(after_empty_labels["isRead"], false);
+    assert_eq!(after_empty_labels["folder"], "4");
+
+    // Stage 2: complete reply settles folder back to Inbox ("0"), preserves unread, applies flag, clears recheck.
+    locate_stage.store(2, Ordering::SeqCst);
+    jobs::drain_at(&store, "a", &cfg, 100_000).unwrap();
+    assert!(store.rechecks("a").unwrap().is_empty());
+    let settled = store.record("a", "Mail", &id).unwrap();
+    assert_eq!(settled["folder"], "0");
+    assert_eq!(settled["isRead"], false);
+    assert_eq!(settled["flagged"], true);
 }

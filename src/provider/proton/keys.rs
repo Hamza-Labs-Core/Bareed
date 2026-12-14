@@ -325,8 +325,9 @@ impl Client {
         let mut patch =
             json!({"protonSignature":status,"body":{"contentType":"text","content":body}});
         if kind == "text/html" {
-            patch["html"] = json!(mime::safe_html(&body));
-            patch["pictureHtml"] = json!(mime::picture_html(&body));
+            let (html, pictures) = mime::stored_html(&body);
+            patch["html"] = json!(html);
+            patch["pictureHtml"] = json!(pictures);
             patch["body"]["content"] = json!(crate::rich::plain(&val(&patch, "/html")));
         }
         apply_proton_headers(m, &mut patch);
@@ -469,9 +470,10 @@ mod tests {
         crypto::{hash::HashAlgorithm, sym::SymmetricKeyAlgorithm},
         ser::Serialize,
     };
-    use rand::rngs::OsRng;
+    use rand::{rand_core::UnwrapErr, rngs::SysRng};
     #[test]
     fn refuse_plain_packets_and_verify_encrypted_file_signature() {
+        let mut rng = UnwrapErr(SysRng);
         let secret = super::super::tests::test_key("test");
         let pw = Password::from("test");
         let mut plain = secret.clone();
@@ -489,7 +491,7 @@ mod tests {
         let key = unlock(&secret).unwrap();
         let public = key.to_public_key();
         let sig = DetachedSignature::sign_binary_data(
-            OsRng,
+            &mut rng,
             &key.primary_key,
             &Password::empty(),
             HashAlgorithm::Sha256,
@@ -497,10 +499,11 @@ mod tests {
         )
         .unwrap();
         let mut msg = MessageBuilder::from_bytes("", sig.to_bytes().unwrap())
-            .seipd_v1(OsRng, SymmetricKeyAlgorithm::AES256);
-        msg.encrypt_to_key(OsRng, &public.public_subkeys[0].key)
+            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
+        msg.encrypt_to_key(&mut rng, &public.public_subkeys[0].key)
             .unwrap();
-        let file = json!({"EncSignature":msg.to_armored_string(OsRng,Default::default()).unwrap()});
+        let file =
+            json!({"EncSignature":msg.to_armored_string(&mut rng, Default::default()).unwrap()});
         let parsed = attachment_signature(&file, &[key]).unwrap();
         assert!(detached(
             std::slice::from_ref(&public),
@@ -528,6 +531,7 @@ mod tests {
             packet::{Subpacket, SubpacketData},
             types::{ExpirationDuration, Timestamp},
         };
+        let mut rng = UnwrapErr(SysRng);
         let old = Timestamp::from_secs(Timestamp::now().as_secs() - 86400);
         let sub = SubkeyParamsBuilder::default()
             .key_type(KeyType::Ed25519Legacy)
@@ -544,11 +548,11 @@ mod tests {
             .subkeys(vec![sub])
             .build()
             .unwrap()
-            .generate(OsRng)
+            .generate(&mut rng)
             .unwrap();
         let mut public = key.to_public_key();
         let sig = DetachedSignature::sign_binary_data(
-            OsRng,
+            &mut rng,
             &key.secret_subkeys[0].key,
             &Password::empty(),
             HashAlgorithm::Sha256,
