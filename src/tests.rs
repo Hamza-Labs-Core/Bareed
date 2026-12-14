@@ -1467,7 +1467,7 @@ fn new_mail_notifications_name_one_message_and_sum_up_several() {
     let m = |from: &str, subject: &str| json!({"from":from,"subject":subject});
     assert_eq!(
         crate::new_mail_text(&[m("Ann Lee", "Lunch?")], "me@x.test"),
-        ("Ann Lee".to_owned(), "Lunch?".to_owned())
+        ("\u{2068}Ann Lee\u{2069}".to_owned(), "\u{2068}Lunch?\u{2069}".to_owned())
     );
     assert_eq!(
         crate::new_mail_text(&[m("", " ")], ""),
@@ -1476,7 +1476,10 @@ fn new_mail_notifications_name_one_message_and_sum_up_several() {
     let many = [m("Ann", "a"), m("Bo", "b"), m("Ann", "c"), m("Cy", "d"), m("Di", "e")];
     assert_eq!(
         crate::new_mail_text(&many, "me@x.test"),
-        ("5 new messages in me@x.test".to_owned(), "From Ann, Bo, Cy and 1 more".to_owned())
+        (
+            "5 new messages in \u{2066}me@x.test\u{2069}".to_owned(),
+            "From \u{2068}Ann\u{2069}, \u{2068}Bo\u{2069}, \u{2068}Cy\u{2069} and 1 more".to_owned()
+        )
     );
 }
 
@@ -1727,8 +1730,9 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
     assert_eq!(s.calendars(&id).unwrap().len(), 3);
     // The invitation's organizer, attendees and responses are kept and shown.
     let details = crate::calendar::details(&w1);
-    assert!(details.contains("Organizer: Ann Lee <ann@x.test>") && details.contains("Your response: No response yet"), "{details}");
-    assert!(details.contains("Bo <bo@y.test> · Accepted, optional") && details.contains("Reminder: 15 minutes before"), "{details}");
+    let clean_details = crate::bidi::strip_bidi_controls(&details);
+    assert!(clean_details.contains("Organizer: Ann Lee <ann@x.test>") && clean_details.contains("Your response: No response yet"), "{details}");
+    assert!(clean_details.contains("Bo <bo@y.test> · Accepted, optional") && clean_details.contains("Reminder: 15 minutes before"), "{details}");
     assert!(crate::calendar::is_invite(&w1));
 
     // Switching a calendar off hides its events from the month, and back on shows them.
@@ -2096,9 +2100,9 @@ fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_hidd
         !r2.swap(false, SeqCst)
     });
     let wait = std::time::Duration::from_secs(5);
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Call");
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Call\u{2069}");
     // Refused, so not recorded; it is tried again and then recorded.
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Call");
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Call\u{2069}");
     let recorded = Instant::now();
     while s.reminded(here).unwrap().is_empty() && recorded.elapsed() < wait {
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2107,14 +2111,14 @@ fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_hidd
     // A new event's reminder registers at once, not on the next poll.
     let added = Instant::now();
     add("Standup");
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Standup");
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Standup\u{2069}");
     assert!(added.elapsed() < std::time::Duration::from_secs(2), "{:?}", added.elapsed());
     // Mail traffic doesn't wake it and nothing shows twice.
     s.ingest(&account, "m1", mail("hello"), &[]).unwrap();
     assert!(rx.recv_timeout(std::time::Duration::from_millis(600)).is_err());
     // Switching the calendar back on reminds for it.
     s.show_calendar(&account, "fam", true).unwrap();
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Hidden party");
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Hidden party\u{2069}");
     let stopping = Instant::now();
     clock.stop();
     assert!(stopping.elapsed() < std::time::Duration::from_secs(2));
@@ -2380,7 +2384,7 @@ fn outlook_automatic_replies_read_and_set_exact_requests_and_failures_change_not
     assert_eq!(saved["autoReplies"]["internalReplyMessage"], "Away until Dec 28.\nAsk Ann <ann@x.test> & Bo.");
     assert_eq!(saved["autoReplies"]["scheduledEndDateTime"]["timeZone"], "Pacific Standard Time");
     // 08:00 Pacific on Dec 20 was 16:00 UTC: on at noon UTC on Dec 21.
-    assert_eq!(banner(&s), "Automatic replies are on for me@outlook.com until Dec 27, 2026 17:00 (Pacific Standard Time).");
+    assert_eq!(banner(&s), "Automatic replies are on for \u{2066}me@outlook.com\u{2069} until Dec 27, 2026 17:00 (Pacific Standard Time).");
 
     // A refused change surfaces and leaves the local copy (and the banner) as they were.
     *fail.lock().unwrap() = true;
@@ -3355,8 +3359,22 @@ fn due_work_is_coalesced_until_completion_and_retried_after_full_queue() {
 
 #[test]
 fn sent_copy_notices_report_submission_and_preserve_cancellation_warnings() {
-    assert_eq!(submission_status(&json!({"notice":"Copy failed"})), "Message submitted. Copy failed");
-    assert_eq!(submission_status(&json!({"cancelled":true,"notice":"Check Sent"})), "Returned to Drafts. Check Sent");
+    {
+        let _en = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        assert_eq!(submission_status(&json!({"notice":"Copy failed"})), "Message submitted. Copy failed");
+        assert_eq!(submission_status(&json!({"cancelled":true,"notice":"Check Sent"})), "Returned to Drafts. Check Sent");
+    }
+    {
+        let _ar = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        assert_eq!(
+            submission_status(&json!({"notice":"Copy failed"})),
+            format!("{} Copy failed", crate::i18n::tr("Message submitted."))
+        );
+        assert_eq!(
+            submission_status(&json!({"cancelled":true,"notice":"Check Sent"})),
+            format!("{} Check Sent", crate::i18n::tr("Returned to Drafts."))
+        );
+    }
 }
 
 /// An IMAP account with an inbox, an archive and a Junk folder, and no server.
@@ -7826,9 +7844,9 @@ fn print_jobs_generate_sanitized_message_and_calendar_files_without_launching_pr
     let html = std::fs::read_to_string(&path).unwrap();
     assert!(html.contains("Content-Security-Policy"));
     assert!(html.contains("Tax &lt;2026&gt; &amp; Notes"));
-    assert!(html.contains("Accountant &lt;cpa@example.test&gt;"));
-    assert!(html.contains("Me &lt;me@example.test&gt;"));
-    assert!(html.contains("Spouse &lt;spouse@example.test&gt;"));
+    assert!(html.contains("\u{2068}Accountant\u{2069} &lt;\u{2066}cpa@example.test\u{2069}&gt;"));
+    assert!(html.contains("\u{2068}Me\u{2069} &lt;\u{2066}me@example.test\u{2069}&gt;"));
+    assert!(html.contains("\u{2068}Spouse\u{2069} &lt;\u{2066}spouse@example.test\u{2069}&gt;"));
     assert!(html.contains("return_&lt;2026&gt;.pdf"));
     assert!(html.contains("<b>attached</b>"));
     assert!(!html.contains("<script>"));
@@ -17171,7 +17189,9 @@ fn unblock_sender_reports_domain_block_honestly_without_trusting() {
     .unwrap();
     let status = res["status"].as_str().unwrap();
     assert!(
-        status.contains("@spam-domain.test") && status.contains("Settings"),
+        status.contains("@spam-domain.test")
+            && status.contains("Accounts \u{2192} Junk email")
+            && status.contains("More \u{2192} Junk email options\u{2026}"),
         "Unblock sender must honestly report domain block: {status}"
     );
     assert!(

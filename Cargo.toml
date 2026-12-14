@@ -27,7 +27,7 @@ semver = "1"
 tar = {version="0.4", optional=true}
 flate2 = {version="1", optional=true}
 fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] }
-slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "raw-window-handle-06", "unstable-winit-030", "accessibility"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2", "raw-window-handle-06", "unstable-winit-030", "unstable-fontique-012", "accessibility"] }
 raw-window-handle = "0.6"
 rocksdb = { version = "0.24", default-features = false, features = ["bindgen-runtime", "lz4"] }
 uuid = { version = "1", features = ["v4"] }
@@ -79,10 +79,10 @@ tray-icon = { version = "0.28", default-features = false, features = ["libappind
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = {version="0.3.2", default-features=false, features=["NSPasteboard"]}
-objc2-foundation = {version="0.3.2", default-features=false, features=["NSArray","NSData","NSString"]}
+objc2-foundation = {version="0.3.2", default-features=false, features=["NSArray","NSData","NSLocale","NSString"]}
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi"] }
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi"] }
 
 [profile.release]
 lto = "thin"
@@ -91,6 +91,7 @@ strip = true
 
 [build-dependencies]
 embed-resource = "3.0"
+slint-build = "=1.19.1"
 
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.1"

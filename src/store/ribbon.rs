@@ -15,11 +15,11 @@ impl Store {
 
     pub(crate) fn validate_step(&self, account: &str, step: &Value) -> Result<()> {
         if !matches!(step["first"].as_str(), Some("Mark read" | "Mark unread" | "Flag" | "Reply")) {
-            return Err("Unknown quick step.".into());
+            return Err(crate::i18n::tr("Unknown quick step.").into());
         }
         let config = self.config(account)?;
         if !physical_id(&config, &val(step, "/destination")) {
-            return Err("Quick step destination is unavailable.".into());
+            return Err(crate::i18n::tr("Quick step destination is unavailable.").into());
         }
         Ok(())
     }
@@ -35,7 +35,7 @@ impl Store {
             "Mark unread" => actions.push(json!({"type":"mark unread"})),
             "Flag" => actions.push(json!({"type":"flag"})),
             "Reply" => {}
-            _ => return Err("Unknown quick step.".into()),
+            _ => return Err(crate::i18n::tr("Unknown quick step.").into()),
         }
         self.validate_step(account, step)?;
         let destination = val(step, "/destination");
@@ -43,7 +43,7 @@ impl Store {
         let mut action = json!({"type":"quick","actions":actions});
         if step["first"] == "Reply" {
             let folder = val(step, "/originalFolder");
-            if folder.is_empty() { return Err("The original folder is unknown.".into()); }
+            if folder.is_empty() { return Err(crate::i18n::tr("The original folder is unknown.").into()); }
             action["originalFolder"] = json!(folder);
         }
         self.edit_mail(account, None, &[id.to_owned()], &action, None, order).map(|(_, recorded)| recorded)
@@ -57,12 +57,12 @@ impl Store {
         let destination = val(spec, "/destination");
         let sender = val(spec, "/sender").trim().to_lowercase();
         if sender.is_empty() || source.is_empty() || destination.is_empty() || destination == source {
-            return Err("Choose a sender and a different destination.".into());
+            return Err(crate::i18n::tr("Choose a sender and a different destination.").into());
         }
         let config = self.config(account)?;
         if !physical_id(&config, &source) || !physical_id(&config, &destination) {
             if automatic { return Ok(0); }
-            return Err("Sweep folder no longer exists.".into());
+            return Err(crate::i18n::tr("Sweep folder no longer exists.").into());
         }
         let order = undo_order();
         let snapshot = self.db.snapshot();
@@ -77,11 +77,11 @@ impl Store {
             if val(&brief, "/address").trim().to_lowercase() != sender { continue; }
             candidates.push(val(&brief, "/id"));
         }
-        candidates.sort_unstable();
+        Self::sort_mail_ids_by_key(account, &mut candidates);
         candidates.dedup();
-        let scope = spec["scope"].as_str().ok_or("Missing Sweep option.")?;
+        let scope = spec["scope"].as_str().ok_or(crate::i18n::tr("Missing Sweep option."))?;
         if !matches!(scope, "Keep latest" | "Older than 10 days" | "All messages") {
-            return Err("Unknown Sweep option.".into());
+            return Err(crate::i18n::tr("Unknown Sweep option.").into());
         }
         let action = json!({"type":"move","value":destination});
         let rule = (!automatic && spec["always"] == true).then(|| json!({

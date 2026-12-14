@@ -329,7 +329,27 @@ impl Editor {
         if !list.is_empty() {
             out.push_str(&format!("</li></{list}>"))
         }
-        Ok(mime::outgoing(&out))
+        // Wrap outgoing HTML in dir="auto" when it contains any RTL script so
+        // external mail clients align Arabic/Hebrew/Persian/Urdu paragraphs
+        // right-to-left while keeping pure-LTR output compact and unchanged.
+        let wrapped = if crate::bidi::has_rtl(&self.text) {
+            if !out.contains("<ul") && !out.contains("<ol") && out.contains("<br>") {
+                out.split("<br>")
+                    .map(|p| {
+                        if p.is_empty() {
+                            "<div dir=\"auto\"><br></div>".to_owned()
+                        } else {
+                            format!("<div dir=\"auto\">{p}</div>")
+                        }
+                    })
+                    .collect::<String>()
+            } else {
+                format!("<div dir=\"auto\">{out}</div>")
+            }
+        } else {
+            out
+        };
+        Ok(mime::outgoing(&wrapped))
     }
 }
 
