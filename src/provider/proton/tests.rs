@@ -4,7 +4,11 @@ use pgp::{
     composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder},
     crypto::ecc_curve::ECCCurve,
 };
-use rand::{rngs::StdRng, SeedableRng};
+use rand::{
+    rand_core::UnwrapErr,
+    rngs::{StdRng, SysRng},
+    SeedableRng,
+};
 fn challenge() -> Value {
     json!({"Code":1000,"Version":4,"Salt":"yKlc5/CvObfoiw==","Modulus":include_str!("test-modulus.asc"),"ServerEphemeral":B64.encode([7u8;256]),"SRPSession":"fixture"})
 }
@@ -34,7 +38,7 @@ pub(super) fn test_key(pass: &str) -> pgp::composed::SignedSecretKey {
         .subkeys(vec![sub])
         .build()
         .unwrap()
-        .generate(StdRng::seed_from_u64(31))
+        .generate(&mut StdRng::seed_from_u64(31))
         .unwrap()
 }
 fn config(base: &str) -> Value {
@@ -297,27 +301,22 @@ fn login_unlock_sign_and_send() {
         .primary_key
         .remove_password(&pgp::types::Password::from(&hash[29..]))
         .unwrap();
+    let mut rng = UnwrapErr(SysRng);
     let mut encrypted = pgp::composed::MessageBuilder::from_bytes("", b"verified text".to_vec())
-        .seipd_v1(
-            rand::rngs::OsRng,
-            pgp::crypto::sym::SymmetricKeyAlgorithm::AES256,
-        );
+        .seipd_v1(&mut rng, pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
     let pk = plain.to_public_key();
     // Modern address keys use an encrypted token with a detached user signature.
     let mut token = pgp::composed::MessageBuilder::from_bytes("", hash.as_bytes()[29..].to_vec())
-        .seipd_v1(
-            rand::rngs::OsRng,
-            pgp::crypto::sym::SymmetricKeyAlgorithm::AES256,
-        );
+        .seipd_v1(&mut rng, pgp::crypto::sym::SymmetricKeyAlgorithm::AES256);
     token
-        .encrypt_to_key(rand::rngs::OsRng, &pk.public_subkeys[0].key)
+        .encrypt_to_key(&mut rng, &pk.public_subkeys[0].key)
         .unwrap();
     let mut address_key = key.clone();
     address_key["Token"] = json!(token
-        .to_armored_string(rand::rngs::OsRng, Default::default())
+        .to_armored_string(&mut rng, Default::default())
         .unwrap());
     let signature = pgp::composed::DetachedSignature::sign_binary_data(
-        rand::rngs::OsRng,
+        &mut rng,
         &plain.primary_key,
         &pgp::types::Password::empty(),
         pgp::crypto::hash::HashAlgorithm::Sha256,
@@ -326,7 +325,7 @@ fn login_unlock_sign_and_send() {
     .unwrap();
     address_key["Signature"] = json!(signature.to_armored_string(Default::default()).unwrap());
     encrypted
-        .encrypt_to_key(rand::rngs::OsRng, &pk.public_subkeys[0].key)
+        .encrypt_to_key(&mut rng, &pk.public_subkeys[0].key)
         .unwrap();
     encrypted.compression(pgp::types::CompressionAlgorithm::ZIP);
     encrypted.sign(
@@ -340,7 +339,7 @@ fn login_unlock_sign_and_send() {
         pgp::crypto::hash::HashAlgorithm::Sha256,
     );
     let body = encrypted
-        .to_armored_string(rand::rngs::OsRng, Default::default())
+        .to_armored_string(&mut rng, Default::default())
         .unwrap();
     let users = user.clone();
     let (base, log) = fixtures::http(move |r| {
@@ -942,7 +941,6 @@ fn fetch_encrypted_attachments_and_signed_mime() {
         ser::Serialize,
         types::Password,
     };
-    use rand::rngs::OsRng;
     let mut key = test_key("abc");
     let private = json!({"ID":"key","Primary":1,"Active":1,"PrivateKey":key.to_armored_string(Default::default()).unwrap()});
     let users = json!({"User":{"Keys":[private]}});
@@ -952,16 +950,17 @@ fn fetch_encrypted_attachments_and_signed_mime() {
     let public = key.to_public_key();
     let armored = public.to_armored_string(Default::default()).unwrap();
     let encrypt = |bytes: &[u8]| {
+        let mut rng = UnwrapErr(SysRng);
         let mut builder = MessageBuilder::from_bytes("", bytes.to_vec())
-            .seipd_v1(OsRng, SymmetricKeyAlgorithm::AES256);
+            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
         builder
-            .encrypt_to_key(OsRng, &public.public_subkeys[0].key)
+            .encrypt_to_key(&mut rng, &public.public_subkeys[0].key)
             .unwrap();
-        builder.to_vec(OsRng).unwrap()
+        builder.to_vec(&mut rng).unwrap()
     };
     let sign = |bytes: &[u8]| {
         DetachedSignature::sign_binary_data(
-            OsRng,
+            &mut UnwrapErr(SysRng),
             &key.primary_key,
             &Password::empty(),
             HashAlgorithm::Sha256,
@@ -986,13 +985,14 @@ fn fetch_encrypted_attachments_and_signed_mime() {
         .unwrap();
     let mime = format!("Content-Type: multipart/signed; boundary=b; protocol=\"application/pgp-signature\"\r\n\r\n--b\r\n{part}\r\n--b\r\nContent-Type: application/pgp-signature\r\n\r\n  {signature}\r\n--b--\r\n");
     let body = |text: &str| {
+        let mut rng = UnwrapErr(SysRng);
         let mut builder = MessageBuilder::from_bytes("", text.as_bytes().to_vec())
-            .seipd_v1(OsRng, SymmetricKeyAlgorithm::AES256);
+            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
         builder
-            .encrypt_to_key(OsRng, &public.public_subkeys[0].key)
+            .encrypt_to_key(&mut rng, &public.public_subkeys[0].key)
             .unwrap();
         builder
-            .to_armored_string(OsRng, Default::default())
+            .to_armored_string(&mut rng, Default::default())
             .unwrap()
     };
     let valid = body(&mime);
