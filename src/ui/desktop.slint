@@ -535,6 +535,9 @@ export component Desktop inherits Window {
     in property <string> ribbon-snooze;
     // Detail reads temporarily clear tools even though the list still has a selection.
     out property <[string]> ribbon-commands: rows.length == 0 || (tools.length > 0 && tools[0] == "Compose") ? ["Compose", "New folder", "Undo"] :
+        ribbon-snooze == "" ?
+        ["Compose", "Trash", "Archive", "Sweep", "Move", ribbon-junk ? "Not junk" : "Junk", "Report phishing", "Reply", "Quick steps",
+         ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-pinned ? "Unpin" : "Pin", "Print", "Undo"] :
         ["Compose", "Trash", "Archive", "Sweep", "Move", ribbon-junk ? "Not junk" : "Junk", "Report phishing", "Reply", "Quick steps",
          ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-pinned ? "Unpin" : "Pin", ribbon-snooze, "Print", "Undo"];
     // Reserve the trailing More button before allocating labels. Keep New mail
@@ -543,9 +546,9 @@ export component Desktop inherits Window {
     // arrow (58), other split arrows (48), group rules (35), More and margins (50).
     compose-label := Label { visible: false; text: root.caption("Compose"); font-size: 14px; font-weight: 600; }
     property <length> ribbon-overhead: max(256px, compose-label.preferred-width + 191px);
-    // The first 14 commands fit without the 7px extra separator before Print.
+    // The commands before Print fit without its 7px extra separator.
     // Never spend that saving on Print itself or on the following Undo action.
-    property <int> before-print: min(14, 1 + floor((root.width - ribbon-overhead + 7px) / 47px));
+    property <int> before-print: min(ribbon-commands.length - 2, 1 + floor((root.width - ribbon-overhead + 7px) / 47px));
     out property <int> ribbon-count: clamp(max(before-print, 1 + floor((root.width - ribbon-overhead) / 47px)), 1, ribbon-commands.length);
     property <length> compact-width: ribbon-overhead + (ribbon-commands.length - 1) * 47px;
     pure function command-at(i: int) -> string { return i < ribbon-commands.length ? ribbon-commands[i] : ""; }
@@ -900,7 +903,9 @@ export component Desktop inherits Window {
                     }
                 }
                 Rectangle { width: 4px; }
-                more := IconAction { command: "More"; enabled: root.tools.length > 0; hint: @tr("More actions");
+                more := IconAction { command: "More"; hint: @tr("More actions");
+                    // Empty folders still offer New event and Junk email options.
+                    enabled: root.rows.length > 0 || (root.tools.length > 0 && root.tools[0] == "Compose");
                     trigger => { root.open-menu("More", root.menu-start(more.absolute-position.x, more.width)); } }
             }
         }

@@ -95,6 +95,14 @@ pub fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 pub fn strings(items: &[&str]) -> ModelRc<SharedString> {
     model(items.iter().map(|s| (*s).into()).collect())
 }
+// Slint closes open flyouts when the command model changes. A refresh
+// that only changes message data should keep the existing delegates.
+fn sync_tools(ui: &Desktop, tools: &[&str]) {
+    let current = ui.get_tools();
+    if current.row_count() != tools.len() || current.iter().zip(tools).any(|(old, new)| old.as_str() != *new) {
+        ui.set_tools(strings(tools));
+    }
+}
 fn field(label: &str, value: String) -> Field {
     Field {
         label: label.into(),
@@ -878,7 +886,7 @@ impl Workspace {
         ui.set_cal_invite(false);
         ui.set_cal_can_categorize(false);
         ui.set_cat_menu_open(false);
-        ui.set_tools(strings(&["New event"]));
+        sync_tools(ui, &["New event"]);
         self.redraw_mini_days(ui);
     }
     /// Whether `self.cal_range` matches the currently requested calendar view
@@ -1579,11 +1587,11 @@ impl Workspace {
         } else if ui.get_cat_menu_open() {
             ui.set_cat_options(model(category_options(&cal_cats, &self.current().categories)));
         }
-        ui.set_tools(strings(if picked.is_some() && !expanded {
+        sync_tools(ui, if picked.is_some() && !expanded {
             &["New event", "Edit", "Delete"]
         } else {
             &["New event"]
-        }));
+        });
     }
     /// Switches the active calendar view (Day, Work week, Week, Month, Agenda).
     pub fn set_calendar_view(&mut self, view: CalendarView, ui: &Desktop) -> Result<()> {
@@ -1932,7 +1940,7 @@ impl Workspace {
             if again {
                 self.selected = Value::Null;
                 self.selected_id.clear();
-                ui.set_tools(strings(&[]));
+                sync_tools(ui, &[]);
             } else {
                 self.clear_detail(ui);
             }
@@ -1981,7 +1989,7 @@ impl Workspace {
                 self.loading.detail_asked(token);
                 ui.set_picked(i as i32);
                 if !same {
-                    ui.set_tools(strings(&[]));
+                    sync_tools(ui, &[]);
                 }
                 return Ok(());
             }
@@ -2066,7 +2074,7 @@ impl Workspace {
         ui.set_attachments(model(vec![]));
         ui.set_attachment_note("".into());
         ui.set_attachment_download(false);
-        ui.set_tools(strings(&[]));
+        sync_tools(ui, &[]);
     }
     /// The search box was edited: the rows shown are the old query's until
     /// the new search runs (after a pause in typing), so nothing acts on
@@ -2406,12 +2414,12 @@ impl Workspace {
         }
         let has = !self.selected_id.is_empty() || (self.section == "Accounts" && !self.picked_account.is_empty());
         if self.needs_mailbox() && !self.connected() {
-            ui.set_tools(strings(&[]));
+            sync_tools(ui, &[]);
             return Ok(());
         }
         self.sync_ribbon(ui);
         let invite = self.section == "Mail" && has && self.current().provider == "outlook" && confirmed_invitation(&self.selected);
-        ui.set_tools(strings(match (self.section.as_str(), has) {
+        sync_tools(ui, match (self.section.as_str(), has) {
             // Fewer mail actions for an invitation, so the answers fit the toolbar.
             ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Categorize", "Trash", "More"],
             ("Mail", true) if self.in_junk() => &["Reply", "Reply all", "Forward", "Not junk", "Trash", "More"],
@@ -2430,7 +2438,7 @@ impl Workspace {
             ("Tasks", true) => &["New", "Edit", "Complete", "Delete"],
             (_, true) => &["New", "Edit", "Delete"],
             (_, false) => &["New"],
-        }));
+        });
         Ok(())
     }
     fn cancel_sign_in(&mut self, ui: &Desktop) -> bool {
@@ -6936,10 +6944,68 @@ mod view_tests {
             }).max().unwrap();
             assert!(last < w - 12 && last > w - 90, "last ribbon pixel {last} at {w}");
         }
+        // Outside Inbox/Snoozed the same width now fits Undo as well.
+        let threshold = ui.get_ribbon_thresholds().row_data(0).unwrap();
+        ui.set_ribbon_snooze("".into());
+        let commands: Vec<_> = ui.get_ribbon_commands().iter().map(|s| s.to_string()).collect();
+        assert_eq!(&commands[13..], ["Print", "Undo"]);
+        assert_eq!(ui.get_ribbon_count(), 15);
+        assert_eq!(threshold - ui.get_ribbon_thresholds().row_data(0).unwrap(), 47.);
         ui.set_tools(strings(&[]));
         ui.invoke_open_menu("More".into(), 0.);
         assert_eq!(ui.get_flyout().row_count(),0);
         ui.hide().unwrap();
+    }
+
+    #[test]
+    fn ribbon_move_stays_open_when_sync_changes_only_message_state() {
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        v.ui.show().unwrap();
+        update_timers_and_animations();
+        v.ui.invoke_open_menu("Move".into(), 120.);
+        update_timers_and_animations();
+        let tools = v.ui.get_tools();
+        let menu = v.ui.get_flyout();
+        assert!(menu.iter().any(|item| item == "Move"));
+        // Force the detail update past its identical-record early return.
+        v.store.mail_action("a", "a", json!({"type":"flag"})).unwrap();
+        v.w.refresh(&v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert!(v.run(Lane::Detail));
+        update_timers_and_animations();
+        assert!(v.ui.get_ribbon_flagged());
+        assert!(v.ui.get_tools() == tools);
+        assert!(v.ui.get_flyout() == menu);
+        sync_tools(&v.ui, &[]);
+        update_timers_and_animations();
+        assert_eq!(v.ui.get_flyout().row_count(), 0);
+        v.ui.hide().unwrap();
+    }
+
+    #[test]
+    fn ribbon_more_does_not_dim_between_selection_and_detail() {
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        let mut v = View::new(false, &[
+            ("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "")),
+            ("b", message("Lunch", "Bo", "2026-12-10T09:00:00Z", "<b@x>", "")),
+        ]);
+        v.ui.show().unwrap();
+        v.ui.window().set_size(slint::PhysicalSize::new(900,680));
+        let ribbon = |ui: &Desktop| {
+            update_timers_and_animations();
+            let image = ui.window().take_snapshot().unwrap();
+            image.as_bytes()[39*900*4..83*900*4].to_vec()
+        };
+        let before = ribbon(&v.ui);
+        v.w.pick(1,&v.ui).unwrap();
+        assert_eq!(v.ui.get_tools().row_count(), 0);
+        assert!(ribbon(&v.ui) == before, "ribbon changed during the detail read");
+        v.ui.invoke_open_menu("More".into(), 0.);
+        assert_eq!(v.ui.get_flyout().row_count(), 0);
+        assert!(v.run(Lane::Detail));
+        assert!(ribbon(&v.ui) == before);
+        v.ui.hide().unwrap();
     }
 
     #[test]
