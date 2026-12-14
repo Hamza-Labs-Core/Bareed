@@ -311,7 +311,10 @@ export component Desktop inherits Window {
     // arrow (58), other split arrows (48), group rules (35), More and margins (50).
     compose-label := Label { visible: false; text: root.caption("Compose"); font-size: 14px; font-weight: 600; }
     property <length> ribbon-overhead: max(256px, compose-label.preferred-width + 191px);
-    out property <int> ribbon-count: clamp(1 + floor((root.width - ribbon-overhead) / 47px), 1, ribbon-commands.length);
+    // The first 14 commands fit without the 7px extra separator before Print.
+    // Never spend that saving on Print itself or on the following Undo action.
+    property <int> before-print: min(14, 1 + floor((root.width - ribbon-overhead + 7px) / 47px));
+    out property <int> ribbon-count: clamp(max(before-print, 1 + floor((root.width - ribbon-overhead) / 47px)), 1, ribbon-commands.length);
     out property <int> ribbon-labels: min(ribbon-count, 1 + max(0, floor((root.width - ribbon-overhead - (ribbon-commands.length - 1) * 47px) / 62px)));
     out property <[string]> flyout;
     changed flyout => {
