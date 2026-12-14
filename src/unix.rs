@@ -181,22 +181,27 @@ fn target_nofile_limit(
     (cur < target).then_some(target)
 }
 
-/// Returns the live soft `RLIMIT_NOFILE` limit, or `None` if unlimited or unreadable.
-pub fn current_nofile_limit() -> Option<u64> {
+/// Returns the live soft `RLIMIT_NOFILE` limit, distinguishing `RLIM_INFINITY`
+/// from a failed `getrlimit` call.
+pub fn current_nofile_limit() -> crate::store::NofileLimit {
     let mut rl = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
-        return None;
+        return crate::store::NofileLimit::Unknown;
     }
-    (rl.rlim_cur != libc::RLIM_INFINITY).then_some(u64::from(rl.rlim_cur))
+    if rl.rlim_cur == libc::RLIM_INFINITY {
+        crate::store::NofileLimit::Unlimited
+    } else {
+        crate::store::NofileLimit::Finite(u64::from(rl.rlim_cur))
+    }
 }
 
 /// Raises the soft `RLIMIT_NOFILE` limit toward the hard limit (capped at 4096,
 /// and on macOS also capped at `OPEN_MAX` and `kern.maxfilesperproc`) once per
 /// process, then returns the live soft limit.
-pub fn raise_nofile_limit() -> Option<u64> {
+pub fn raise_nofile_limit() -> crate::store::NofileLimit {
     static RAISED: std::sync::Once = std::sync::Once::new();
     RAISED.call_once(|| {
         let mut rl = libc::rlimit {

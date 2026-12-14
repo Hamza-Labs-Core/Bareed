@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
     sync::{Condvar, Mutex},
     time::Duration,
 };
@@ -495,54 +495,125 @@ pub struct Store {
     /// and when it is stored; prevents a concurrent sync from wiping it with
     /// a stale list from Microsoft Graph.
     override_versions: Mutex<std::collections::HashMap<String, u64>>,
-    /// Tracks live open `Store` instances so Unix FD budgets account for
-    /// multiple stores in one process (dropped last, after `db` closes).
-    _open_slot: OpenStoreSlot,
+    /// Holds this store's share of the process-wide RocksDB open-file budget
+    /// (dropped last, after `db` closes all SST handles).
+    _fd_lease: FdLease<'static>,
 }
 
-const MAX_OPEN_FILES_FLOOR: i32 = 32;
 const MAX_OPEN_FILES_CAP: i32 = 256;
 const NOFILE_HEADROOM: u64 = 128;
+const CONSERVATIVE_NOFILE_FALLBACK: u64 = 256;
 
-static OPEN_STORES: AtomicUsize = AtomicUsize::new(0);
-
-struct OpenStoreSlot;
-
-impl OpenStoreSlot {
-    fn acquire() -> (Self, usize) {
-        let count = OPEN_STORES.fetch_add(1, Ordering::AcqRel) + 1;
-        (Self, count)
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) enum NofileLimit {
+    /// Known finite soft `RLIMIT_NOFILE`.
+    Finite(u64),
+    /// Effectively unbounded (`RLIM_INFINITY` on Unix, or Windows).
+    Unlimited,
+    /// `getrlimit` failed; fall back to a conservative 256 soft limit (budget 128).
+    Unknown,
 }
 
-impl Drop for OpenStoreSlot {
+static FD_POOL: FdPool = FdPool::new();
+
+struct FdPool {
+    reserved: AtomicU64,
+}
+
+struct FdLease<'a> {
+    pool: &'a FdPool,
+    amount: u64,
+}
+
+impl Drop for FdLease<'_> {
     fn drop(&mut self) {
-        OPEN_STORES.fetch_sub(1, Ordering::AcqRel);
+        if self.amount > 0 {
+            self.pool.reserved.fetch_sub(self.amount, Ordering::AcqRel);
+        }
     }
 }
 
-fn effective_nofile_limit() -> Option<u64> {
+/// Aggregate RocksDB open-file budget for the process (`soft - 128`), or `None`
+/// when open files are unbounded (Windows / `RLIM_INFINITY`). If the limit
+/// cannot be read, assume a conservative 256 (budget 128).
+fn aggregate_fd_budget(limit: NofileLimit) -> Option<u64> {
+    match limit {
+        NofileLimit::Unlimited => None,
+        NofileLimit::Finite(soft) => Some(soft.saturating_sub(NOFILE_HEADROOM)),
+        NofileLimit::Unknown => Some(CONSERVATIVE_NOFILE_FALLBACK.saturating_sub(NOFILE_HEADROOM)),
+    }
+}
+
+impl FdPool {
+    const fn new() -> Self {
+        Self {
+            reserved: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    fn reserved(&self) -> u64 {
+        self.reserved.load(Ordering::Acquire)
+    }
+
+    /// Reserves `min(256, remaining)` from the process-wide aggregate budget
+    /// without ever oversubscribing, blocking, or failing. If the remaining
+    /// budget is exhausted (`0`), the store still opens with `max_open_files = 1`
+    /// while reserving `0` so the aggregate reservation never exceeds `budget`.
+    fn acquire(&self, limit: NofileLimit) -> (FdLease<'_>, i32) {
+        let Some(budget) = aggregate_fd_budget(limit) else {
+            return (
+                FdLease {
+                    pool: self,
+                    amount: 0,
+                },
+                MAX_OPEN_FILES_CAP,
+            );
+        };
+        let mut cur = self.reserved.load(Ordering::Acquire);
+        loop {
+            let remaining = budget.saturating_sub(cur);
+            let take = remaining.min(MAX_OPEN_FILES_CAP as u64);
+            if take == 0 {
+                return (
+                    FdLease {
+                        pool: self,
+                        amount: 0,
+                    },
+                    1,
+                );
+            }
+            match self.reserved.compare_exchange_weak(
+                cur,
+                cur + take,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return (
+                        FdLease {
+                            pool: self,
+                            amount: take,
+                        },
+                        take as i32,
+                    );
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+fn effective_nofile_limit() -> NofileLimit {
     #[cfg(unix)]
     {
         crate::unix::raise_nofile_limit()
     }
     #[cfg(not(unix))]
     {
-        None
+        NofileLimit::Unlimited
     }
-}
-
-/// Sizes RocksDB's `max_open_files` from the live soft `RLIMIT_NOFILE` limit
-/// and number of open `Store` instances in this process, reserving headroom
-/// for WAL/manifest/logs, sockets, provider pipes and attachments.
-fn max_open_files_for_limit(soft_limit: Option<u64>, open_stores: usize) -> i32 {
-    let Some(soft) = soft_limit else {
-        return MAX_OPEN_FILES_CAP;
-    };
-    let stores = open_stores.max(1) as u64;
-    let available = (soft / 2).min(soft.saturating_sub(NOFILE_HEADROOM));
-    let per_store = available / stores;
-    per_store.clamp(MAX_OPEN_FILES_FLOOR as u64, MAX_OPEN_FILES_CAP as u64) as i32
 }
 /// Per-transaction / per-batch cache of decrypted account metadata, deferred
 /// `tabstat` counter deltas, and sorted correspondent keys to write once at
@@ -618,7 +689,7 @@ impl Store {
         Self::open_profile(root, true)
     }
     pub fn open_profile(root: &Path, custom: bool) -> Result<Self> {
-        let (open_slot, open_stores) = OpenStoreSlot::acquire();
+        let (fd_lease, max_open_files) = FD_POOL.acquire(effective_nofile_limit());
         #[cfg(windows)]
         let _ = crate::security::windows::prefer_user_owner();
         crate::security::profile(root, custom)?;
@@ -632,11 +703,8 @@ impl Store {
         // RocksDB defaults table_cache_numshardbits to 6 (64 shards); with a
         // small max_open_files that leaves one slot per shard and thrashes SST
         // opens whenever two active files hash to the same shard. Keep the
-        // table cache unsharded and size max_open_files to the live FD budget.
-        opts.set_max_open_files(max_open_files_for_limit(
-            effective_nofile_limit(),
-            open_stores,
-        ));
+        // table cache unsharded and reserve from the process-wide FD pool.
+        opts.set_max_open_files(max_open_files);
         opts.set_table_cache_num_shard_bits(0);
         opts.set_max_total_wal_size(16 << 20);
         let mut table = BlockBasedOptions::default();
@@ -679,7 +747,7 @@ impl Store {
             category_accounts: Default::default(),
             event_locks: Default::default(),
             override_versions: Default::default(),
-            _open_slot: open_slot,
+            _fd_lease: fd_lease,
         };
         // Retire only the built-in account. Keep any user-created drafts and
         // organizer records in the encrypted profile, outside the account list.
@@ -8019,15 +8087,14 @@ mod folder_checks {
         let shard_bits = opt("table_cache_numshardbits");
         assert_ne!(max_open_files, -1, "max_open_files must remain bounded");
         assert_eq!(shard_bits, 0, "table cache must be unsharded");
-        let soft = effective_nofile_limit();
-        let ceiling = max_open_files_for_limit(soft, 1) as i64;
+        let limit = effective_nofile_limit();
         // RocksDB clips max_open_files to [20, GetMaxOpenFiles()].
-        let floor = soft.map_or(MAX_OPEN_FILES_FLOOR as i64, |limit| {
-            (MAX_OPEN_FILES_FLOOR as i64).min(limit as i64).max(20)
+        let ceiling = aggregate_fd_budget(limit).map_or(MAX_OPEN_FILES_CAP as i64, |b| {
+            (b.min(MAX_OPEN_FILES_CAP as u64) as i64).max(20)
         });
         assert!(
-            (floor..=ceiling).contains(&max_open_files),
-            "max_open_files={max_open_files} outside [{floor}, {ceiling}] for soft={soft:?}"
+            (20..=ceiling).contains(&max_open_files),
+            "max_open_files={max_open_files} outside [20, {ceiling}] for limit={limit:?}"
         );
         #[cfg(windows)]
         assert_eq!(max_open_files, MAX_OPEN_FILES_CAP as i64);
@@ -8035,25 +8102,107 @@ mod folder_checks {
         let shards = 1_i64 << shard_bits;
         let per_shard = (table_cache + shards - 1) / shards;
         assert!(
-            per_shard >= floor - 10,
+            per_shard >= 10,
             "table cache would thrash SST opens: max_open_files={max_open_files}, shard_bits={shard_bits}, per_shard={per_shard}"
         );
         drop(s);
     }
 
     #[test]
-    fn max_open_files_sizing_respects_fd_budget_and_concurrent_stores() {
-        assert_eq!(max_open_files_for_limit(None, 1), 256);
-        assert_eq!(max_open_files_for_limit(None, 4), 256);
-        assert_eq!(max_open_files_for_limit(Some(4096), 1), 256);
-        assert_eq!(max_open_files_for_limit(Some(1024), 1), 256);
-        assert_eq!(max_open_files_for_limit(Some(1024), 4), 128);
-        assert_eq!(max_open_files_for_limit(Some(256), 1), 128);
-        assert_eq!(max_open_files_for_limit(Some(256), 2), 64);
-        assert_eq!(max_open_files_for_limit(Some(256), 4), 32);
-        assert_eq!(max_open_files_for_limit(Some(128), 1), 32);
-        assert_eq!(max_open_files_for_limit(Some(64), 1), 32);
-        assert_eq!(max_open_files_for_limit(Some(0), 1), 32);
-        assert_eq!(max_open_files_for_limit(Some(256), 0), 128);
+    fn fd_pool_never_oversubscribes_and_reuses_released_budget() {
+        // Hard limit 256 -> aggregate budget 128: six overlapping stores never oversubscribe,
+        // and dropping the holder releases the budget for reuse.
+        let pool = FdPool::new();
+        let (l1, n1) = pool.acquire(NofileLimit::Finite(256));
+        assert_eq!(n1, 128);
+        assert_eq!(pool.reserved(), 128);
+        let mut extras = Vec::new();
+        for _ in 0..5 {
+            let (lease, n) = pool.acquire(NofileLimit::Finite(256));
+            assert_eq!(n, 1);
+            assert!(pool.reserved() <= 128);
+            extras.push(lease);
+        }
+        assert_eq!(pool.reserved(), 128);
+        drop(l1);
+        assert_eq!(pool.reserved(), 0);
+        let (reused, n_reused) = pool.acquire(NofileLimit::Finite(256));
+        assert_eq!(n_reused, 128);
+        assert_eq!(pool.reserved(), 128);
+        drop(extras);
+        drop(reused);
+        assert_eq!(pool.reserved(), 0);
+
+        // Soft limit 392 -> budget 264: first takes 256, second takes sub-16 remainder (8),
+        // third still opens with 1 without oversubscribing; dropping first allows full reuse.
+        let (a, na) = pool.acquire(NofileLimit::Finite(392));
+        let (b, nb) = pool.acquire(NofileLimit::Finite(392));
+        let (c, nc) = pool.acquire(NofileLimit::Finite(392));
+        assert_eq!((na, nb, nc), (256, 8, 1));
+        assert_eq!(pool.reserved(), 264);
+        drop(a);
+        assert_eq!(pool.reserved(), 8);
+        let (d, nd) = pool.acquire(NofileLimit::Finite(392));
+        assert_eq!(nd, 256);
+        assert_eq!(pool.reserved(), 264);
+        drop((b, c, d));
+        assert_eq!(pool.reserved(), 0);
+
+        // Soft limit 1024 -> budget 896: 3 * 256 + 128 = 896, then 1; release frees for reuse.
+        let (s1, n1) = pool.acquire(NofileLimit::Finite(1024));
+        let (s2, n2) = pool.acquire(NofileLimit::Finite(1024));
+        let (s3, n3) = pool.acquire(NofileLimit::Finite(1024));
+        let (s4, n4) = pool.acquire(NofileLimit::Finite(1024));
+        let (s5, n5) = pool.acquire(NofileLimit::Finite(1024));
+        assert_eq!((n1, n2, n3, n4, n5), (256, 256, 256, 128, 1));
+        assert_eq!(pool.reserved(), 896);
+        drop((s1, s2));
+        assert_eq!(pool.reserved(), 384);
+        let (s6, n6) = pool.acquire(NofileLimit::Finite(1024));
+        let (s7, n7) = pool.acquire(NofileLimit::Finite(1024));
+        assert_eq!((n6, n7), (256, 256));
+        assert_eq!(pool.reserved(), 896);
+        drop((s3, s4, s5, s6, s7));
+        assert_eq!(pool.reserved(), 0);
+
+        // Unknown limit falls back conservatively to 256 -> budget 128.
+        let (u1, nu1) = pool.acquire(NofileLimit::Unknown);
+        let (u2, nu2) = pool.acquire(NofileLimit::Unknown);
+        assert_eq!((nu1, nu2), (128, 1));
+        assert_eq!(pool.reserved(), 128);
+        drop((u1, u2));
+        assert_eq!(pool.reserved(), 0);
+
+        // Unlimited gives 256 per store without tracking against a finite cap.
+        let (inf1, ni1) = pool.acquire(NofileLimit::Unlimited);
+        let (inf2, ni2) = pool.acquire(NofileLimit::Unlimited);
+        assert_eq!((ni1, ni2), (256, 256));
+        assert_eq!(pool.reserved(), 0);
+        drop((inf1, inf2));
+
+        // Very low limits (<= 128 headroom) yield budget 0 -> still open with 1 and 0 reserved.
+        for low in [128, 64, 0] {
+            let (lease, n) = pool.acquire(NofileLimit::Finite(low));
+            assert_eq!(n, 1);
+            assert_eq!(pool.reserved(), 0);
+            drop(lease);
+        }
+
+        // Concurrent overlapping acquisitions and releases never exceed the aggregate budget.
+        let limit = NofileLimit::Finite(512); // budget = 384
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        let (lease, n) = pool.acquire(limit);
+                        assert!((1..=256).contains(&n));
+                        assert!(pool.reserved() <= 384);
+                        std::thread::yield_now();
+                        drop(lease);
+                    }
+                });
+            }
+        });
+        assert_eq!(pool.reserved(), 0);
     }
 }
