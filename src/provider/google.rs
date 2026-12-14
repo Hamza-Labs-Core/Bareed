@@ -65,17 +65,23 @@ fn token(env: &Env, params: &[(&str, &str)]) -> Result<Value> {
     Ok(reply)
 }
 
-pub fn sign_in(config: &Value, env: &Env) -> Result<Value> {
+pub(super) fn authorize(env: &Env, hint: &str, cancelled: impl Fn() -> bool) -> Result<oauth::Grant> {
     let (id, _) = client(env)?;
-    let (code, redirect, verifier) = oauth::authorize(
+    oauth::authorize(
         env,
         "Google",
         AUTH,
         &id,
         "https://mail.google.com/ openid email",
         "access_type=offline&prompt=consent",
-        &val(config, "/loginHint"),
-    )?;
+        hint,
+        cancelled,
+    )
+}
+
+pub fn sign_in(env: &Env, grant: oauth::Grant) -> Result<Value> {
+    let (id, _) = client(env)?;
+    let oauth::Grant { code, redirect, verifier } = grant;
     let reply = token(
         env,
         &[
