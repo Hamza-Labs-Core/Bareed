@@ -620,21 +620,258 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
     blocks
 }
 
+/// Schema version for stored per-message policy header evidence (`authHeaders`,
+/// `spamFlag`, `exchangeScl`). Messages missing this version fail closed until
+/// backfilled.
+pub const POLICY_EVIDENCE_VERSION: u64 = 1;
+
+const MAX_AUTH_HEADERS: usize = 16;
+const MAX_HEADER_VALUE_CHARS: usize = 2048;
+const LINK_TEXT_LIMIT: usize = 2048;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ReceivingProvider {
+    Gmail,
+    Microsoft,
+    Proton,
+    #[default]
+    Generic,
+}
+
+impl ReceivingProvider {
+    pub fn from_account_config(cfg: &Value) -> Self {
+        let provider = cfg["provider"].as_str().unwrap_or("").trim();
+        if provider.eq_ignore_ascii_case("outlook") {
+            return Self::Microsoft;
+        }
+        if provider.eq_ignore_ascii_case("proton") || provider.eq_ignore_ascii_case("proton-native")
+        {
+            return Self::Proton;
+        }
+        if cfg["google"] == true {
+            return Self::Gmail;
+        }
+        let host = cfg["imapHost"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if host == "imap.gmail.com"
+            || host.ends_with(".gmail.com")
+            || host == "imap.googlemail.com"
+            || host.ends_with(".googlemail.com")
+        {
+            return Self::Gmail;
+        }
+        Self::Generic
+    }
+
+    pub fn matches_authserv_id(self, authserv_id: &str) -> bool {
+        let id = authserv_id.trim().trim_end_matches('.').to_ascii_lowercase();
+        if id.is_empty() {
+            return false;
+        }
+        match self {
+            Self::Gmail => id == "mx.google.com" || id.ends_with(".google.com"),
+            Self::Microsoft => {
+                id == "outlook.com"
+                    || id.ends_with(".protection.outlook.com")
+                    || id.ends_with(".outlook.com")
+                    || id.ends_with(".hotmail.com")
+                    || id.ends_with(".microsoft.com")
+                    || id.ends_with(".office365.com")
+            }
+            Self::Proton => {
+                id == "protonmail.ch"
+                    || id == "proton.me"
+                    || id == "protonmail.com"
+                    || id.ends_with(".protonmail.ch")
+                    || id.ends_with(".proton.me")
+                    || id.ends_with(".protonmail.com")
+            }
+            Self::Generic => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthHeaderKind {
+    Auth,
+    Arc,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthHeader {
+    pub kind: AuthHeaderKind,
+    pub value: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthOutcome {
+    Pass,
+    Fail,
+    Missing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BlockReason {
     Junk,
     BlockedSender,
+    PictureBlocked,
     AuthFailure,
     DisplayNameImpersonation,
     LinkDomainMismatch,
     ProviderSpamFlag,
+    Unverified,
     AskBeforeDownloading,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl BlockReason {
+    /// Compact UI reason code passed to Slint so each bar shows a localized
+    /// message and only the actions that apply.
+    pub fn ui_code(self) -> &'static str {
+        match self {
+            Self::Junk => "junk",
+            Self::BlockedSender => "blocked-sender",
+            Self::PictureBlocked => "picture-blocked",
+            Self::AuthFailure
+            | Self::DisplayNameImpersonation
+            | Self::LinkDomainMismatch
+            | Self::ProviderSpamFlag => "suspicious",
+            Self::Unverified => "unverified",
+            Self::AskBeforeDownloading => "privacy",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Decision {
     Allow,
     Block(BlockReason),
+}
+
+/// Heuristic identifying a `Received:` header representing an external SMTP hop
+/// (as opposed to purely internal/loopback delivery hops inside the receiving
+/// provider's infrastructure).
+fn is_external_received(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    let Some(pos) = lower.find("from ") else {
+        // Purely internal trace header (e.g. Gmail's `by 2002:... with SMTP id ...`).
+        return false;
+    };
+    let after_from = lower[pos + 5..].trim_start();
+    let from_host = after_from
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ';'))
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    // Check if the Received header embeds a public/external IP literal in `[...]`.
+    let has_external_ip = lower.split('[').skip(1).any(|part| {
+        let Some(ip_str) = part.split(']').next() else {
+            return false;
+        };
+        let ip_str = ip_str.strip_prefix("ipv6:").unwrap_or(ip_str).trim();
+        match ip_str.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(v4)) => {
+                !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified())
+            }
+            Ok(std::net::IpAddr::V6(v6)) => {
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80)
+            }
+            Err(_) => false,
+        }
+    });
+    if has_external_ip {
+        return true;
+    }
+    if matches!(from_host, "" | "localhost" | "127.0.0.1" | "::1")
+        || from_host.ends_with(".local")
+        || from_host.ends_with(".internal")
+        || from_host.ends_with(".localhost")
+    {
+        return false;
+    }
+    // Same-provider internal relay hop (e.g., Exchange internal `*.prod.outlook.com` -> `*.prod.outlook.com`).
+    if let Some(by_pos) = after_from.find(" by ") {
+        let by_host = after_from[by_pos + 4..]
+            .trim_start()
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ';'))
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.');
+        for internal_suffix in [
+            ".prod.outlook.com",
+            ".protection.outlook.com",
+            ".google.com",
+            ".protonmail.ch",
+            ".proton.ch",
+        ] {
+            if from_host.ends_with(internal_suffix) && by_host.ends_with(internal_suffix) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Extracts only bounded policy evidence from an ordered top-down sequence of
+/// `(name, value)` headers into `target`, preserving wire order and header
+/// identity (`auth` vs `arc`) and writing explicit empty/null values when
+/// headers are absent.
+///
+/// Spam/SCL headers (`X-Spam-Flag`, `X-MS-Exchange-Organization-SCL`) are only
+/// accepted above the first external `Received` header so attacker-injected
+/// headers from earlier hops cannot spoof `NO` / `-1`.
+pub fn apply_policy_headers<'a>(
+    target: &mut Value,
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
+    let mut auth_headers = Vec::new();
+    let mut spam_flag: Option<String> = None;
+    let mut exchange_scl: Option<i64> = None;
+    let mut seen_external_received = false;
+    for (name, raw_val) in headers {
+        let val = raw_val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("Received") {
+            if is_external_received(val) {
+                seen_external_received = true;
+            }
+            continue;
+        }
+        if name.eq_ignore_ascii_case("Authentication-Results") {
+            if auth_headers.len() < MAX_AUTH_HEADERS {
+                let bounded: String = val.chars().take(MAX_HEADER_VALUE_CHARS).collect();
+                auth_headers.push(serde_json::json!({"kind": "auth", "value": bounded}));
+            }
+        } else if name.eq_ignore_ascii_case("ARC-Authentication-Results") {
+            if auth_headers.len() < MAX_AUTH_HEADERS {
+                let bounded: String = val.chars().take(MAX_HEADER_VALUE_CHARS).collect();
+                auth_headers.push(serde_json::json!({"kind": "arc", "value": bounded}));
+            }
+        } else if !seen_external_received
+            && name.eq_ignore_ascii_case("X-Spam-Flag")
+            && spam_flag.is_none()
+        {
+            spam_flag = Some(val.chars().take(64).collect());
+        } else if !seen_external_received
+            && name.eq_ignore_ascii_case("X-MS-Exchange-Organization-SCL")
+            && exchange_scl.is_none()
+        {
+            exchange_scl = val.parse::<i64>().ok();
+        }
+    }
+    target["authHeaders"] = Value::Array(auth_headers);
+    target["spamFlag"] = spam_flag.map(Value::String).unwrap_or(Value::Null);
+    target["exchangeScl"] = exchange_scl
+        .map(serde_json::Value::from)
+        .unwrap_or(Value::Null);
+    target["policyEvidenceVersion"] = serde_json::Value::from(POLICY_EVIDENCE_VERSION);
 }
 
 #[derive(Clone, Debug, Default)]
@@ -644,18 +881,22 @@ pub struct PolicyInput {
     pub from_name: String,
     pub folder: String,
     pub folder_role: String,
+    pub folder_resolved: bool,
+    pub provider: ReceivingProvider,
+    pub has_policy_evidence: bool,
     pub html: String,
     pub is_junk: bool,
-    pub auth_results: Vec<String>,
+    pub auth_headers: Vec<AuthHeader>,
     pub spam_flag: Option<String>,
     pub exchange_scl: Option<i64>,
     pub labels: Vec<String>,
     pub once: bool,
     pub sender_blocked: bool,
+    pub picture_blocked: bool,
     pub ask_before_downloading: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn policy_input_from_record(
     account: &str,
     record: &Value,
@@ -663,10 +904,17 @@ pub fn policy_input_from_record(
     html: &str,
 ) -> PolicyInput {
     match record.as_object() {
-        Some(map) => policy_input_from_map(account, map, folder_role, html),
+        Some(map) => policy_input_from_map(
+            account,
+            map,
+            Some(folder_role),
+            ReceivingProvider::Generic,
+            html,
+        ),
         None => PolicyInput {
             account: account.to_owned(),
             folder_role: folder_role.to_owned(),
+            folder_resolved: true,
             html: html.to_owned(),
             ..Default::default()
         },
@@ -676,7 +924,8 @@ pub fn policy_input_from_record(
 pub fn policy_input_from_map(
     account: &str,
     fields: &serde_json::Map<String, Value>,
-    folder_role: &str,
+    folder_role: Option<&str>,
+    provider: ReceivingProvider,
     html: &str,
 ) -> PolicyInput {
     let sender = fields
@@ -700,7 +949,7 @@ pub fn policy_input_from_map(
         .to_owned();
     let is_junk = fields.get("isJunk") == Some(&Value::Bool(true))
         || fields.get("junk") == Some(&Value::Bool(true));
-    let mut auth_results = Vec::new();
+    let mut auth_headers = Vec::new();
     let mut spam_flag: Option<String> = fields
         .get("spamFlag")
         .and_then(Value::as_str)
@@ -711,10 +960,40 @@ pub fn policy_input_from_map(
             .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
     });
 
-    if let Some(arr) = fields.get("authResults").and_then(Value::as_array) {
+    let mut has_policy_evidence = fields
+        .get("policyEvidenceVersion")
+        .and_then(Value::as_u64)
+        == Some(POLICY_EVIDENCE_VERSION);
+
+    if let Some(arr) = fields.get("authHeaders").and_then(Value::as_array) {
+        for item in arr {
+            let kind = match item.get("kind").and_then(Value::as_str) {
+                Some("arc") => AuthHeaderKind::Arc,
+                _ => AuthHeaderKind::Auth,
+            };
+            if let Some(val) = item
+                .get("value")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if auth_headers.len() < MAX_AUTH_HEADERS {
+                    auth_headers.push(AuthHeader {
+                        kind,
+                        value: val.to_owned(),
+                    });
+                }
+            }
+        }
+    } else if let Some(arr) = fields.get("authResults").and_then(Value::as_array) {
         for v in arr {
             if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                auth_results.push(s.to_owned());
+                if auth_headers.len() < MAX_AUTH_HEADERS {
+                    auth_headers.push(AuthHeader {
+                        kind: AuthHeaderKind::Auth,
+                        value: s.to_owned(),
+                    });
+                }
             }
         }
     } else if let Some(s) = fields
@@ -723,23 +1002,45 @@ pub fn policy_input_from_map(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        auth_results.push(s.to_owned());
+        auth_headers.push(AuthHeader {
+            kind: AuthHeaderKind::Auth,
+            value: s.to_owned(),
+        });
     }
 
-    let mut visit_header = |name: &str, val: &str| {
+    let mut seen_external_received = false;
+    let mut visit_header = |name: &str, val: &str, check_received: bool| {
         let val = val.trim();
         if val.is_empty() {
             return;
         }
-        if name.eq_ignore_ascii_case("Authentication-Results")
-            || name.eq_ignore_ascii_case("ARC-Authentication-Results")
-        {
-            if auth_results.len() < 16 {
-                auth_results.push(val.to_owned());
+        if check_received && name.eq_ignore_ascii_case("Received") {
+            if is_external_received(val) {
+                seen_external_received = true;
             }
-        } else if name.eq_ignore_ascii_case("X-Spam-Flag") && spam_flag.is_none() {
+            return;
+        }
+        if name.eq_ignore_ascii_case("Authentication-Results") {
+            if auth_headers.len() < MAX_AUTH_HEADERS {
+                auth_headers.push(AuthHeader {
+                    kind: AuthHeaderKind::Auth,
+                    value: val.to_owned(),
+                });
+            }
+        } else if name.eq_ignore_ascii_case("ARC-Authentication-Results") {
+            if auth_headers.len() < MAX_AUTH_HEADERS {
+                auth_headers.push(AuthHeader {
+                    kind: AuthHeaderKind::Arc,
+                    value: val.to_owned(),
+                });
+            }
+        } else if (!check_received || !seen_external_received)
+            && name.eq_ignore_ascii_case("X-Spam-Flag")
+            && spam_flag.is_none()
+        {
             spam_flag = Some(val.to_owned());
-        } else if name.eq_ignore_ascii_case("X-MS-Exchange-Organization-SCL")
+        } else if (!check_received || !seen_external_received)
+            && name.eq_ignore_ascii_case("X-MS-Exchange-Organization-SCL")
             && exchange_scl.is_none()
         {
             exchange_scl = val.parse::<i64>().ok();
@@ -750,20 +1051,22 @@ pub fn policy_input_from_map(
         .get("internetMessageHeaders")
         .and_then(Value::as_array)
     {
+        has_policy_evidence = true;
         for h in headers {
             if let (Some(n), Some(v)) = (h["name"].as_str(), h["value"].as_str()) {
-                visit_header(n, v);
+                visit_header(n, v, true);
             }
         }
     }
     if let Some(headers) = fields.get("headers").and_then(Value::as_object) {
+        has_policy_evidence = true;
         for (name, v) in headers {
             match v {
-                Value::String(s) => visit_header(name, s),
+                Value::String(s) => visit_header(name, s, false),
                 Value::Array(arr) => {
                     for item in arr {
                         if let Some(s) = item.as_str() {
-                            visit_header(name, s);
+                            visit_header(name, s, false);
                         }
                     }
                 }
@@ -788,27 +1091,66 @@ pub fn policy_input_from_map(
         sender,
         from_name,
         folder,
-        folder_role: folder_role.to_owned(),
+        folder_role: folder_role.unwrap_or("").to_owned(),
+        folder_resolved: folder_role.is_some(),
+        provider,
+        has_policy_evidence,
         html: html.to_owned(),
         is_junk,
-        auth_results,
+        auth_headers,
         spam_flag,
         exchange_scl,
         labels,
         once: false,
         sender_blocked: false,
+        picture_blocked: false,
         ask_before_downloading: false,
     }
 }
 
-pub fn is_junk_folder(folder: &str, role: &str) -> bool {
+pub fn is_junk_folder_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let normalized = lower.replace(" / ", "/");
+    const JUNK_NAMES: &[&str] = &[
+        "junk",
+        "junkemail",
+        "junk email",
+        "junk e-mail",
+        "spam",
+        "bulk mail",
+        "inbox.spam",
+        "inbox.junk",
+        "inbox/spam",
+        "inbox/junk",
+        "[gmail]/spam",
+        "[gmail]/junk",
+        "[google mail]/spam",
+        "[google mail]/junk",
+    ];
+    for &junk in JUNK_NAMES {
+        if normalized == junk
+            || normalized
+                .strip_prefix(junk)
+                .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('.'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_junk_folder(folder: &str, role: &str, provider: ReceivingProvider) -> bool {
     if role.eq_ignore_ascii_case("junk") || role.eq_ignore_ascii_case("spam") {
         return true;
     }
-    matches!(
-        folder.trim().to_ascii_lowercase().as_str(),
-        "junk" | "junkemail" | "junk email" | "spam" | "[gmail]/spam" | "[gmail]/junk"
-    )
+    let trimmed = folder.trim();
+    if provider == ReceivingProvider::Proton && trimmed == "4" {
+        return true;
+    }
+    is_junk_folder_name(trimmed)
 }
 
 fn strip_rfc822_comments(input: &str) -> String {
@@ -855,32 +1197,220 @@ fn strip_rfc822_comments(input: &str) -> String {
     out
 }
 
-/// True if any Authentication-Results or ARC-Authentication-Results header
-/// reports an explicit SPF, DKIM, or DMARC failure.
-pub fn auth_results_failed(headers: &[String]) -> bool {
-    for raw in headers {
-        let clean = strip_rfc822_comments(raw);
-        for clause in clean.split(';') {
-            let clause = clause.trim();
-            let Some((lhs, rhs)) = clause.split_once('=') else {
-                continue;
-            };
-            let method = lhs.trim().to_ascii_lowercase();
-            if !matches!(method.as_str(), "spf" | "dkim" | "dmarc") {
-                continue;
-            }
-            let result: String = rhs
-                .trim()
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .collect::<String>()
-                .to_ascii_lowercase();
-            if matches!(result.as_str(), "fail" | "hardfail") {
-                return true;
-            }
+/// Splits an RFC 8601 header value on `;` outside double-quoted strings
+/// (honoring `\"` escapes).
+fn split_clauses_quoted(input: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch == ';' && !in_quotes {
+            out.push(&input[start..idx]);
+            start = idx + 1;
         }
     }
-    false
+    out.push(&input[start..]);
+    out
+}
+
+/// Extracts the RFC 8601 `authserv-id` from an `Authentication-Results` or
+/// `ARC-Authentication-Results` header (where clause 0 is `i=<n>` and clause 1
+/// is `authserv-id`).
+fn parse_authserv_id(header: &AuthHeader) -> Option<String> {
+    let clean = strip_rfc822_comments(&header.value);
+    let mut clauses = split_clauses_quoted(&clean)
+        .into_iter()
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    let first = clauses.next()?;
+    let candidate = match header.kind {
+        AuthHeaderKind::Auth => {
+            if first.contains('=') {
+                return None;
+            }
+            first
+        }
+        AuthHeaderKind::Arc => {
+            let (k, _) = first.split_once('=')?;
+            if !k.trim().eq_ignore_ascii_case("i") {
+                return None;
+            }
+            let second = clauses.next()?;
+            if second.contains('=') {
+                return None;
+            }
+            second
+        }
+    };
+    let token = candidate
+        .split_whitespace()
+        .next()?
+        .trim_matches('"')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    (!token.is_empty()).then_some(token)
+}
+
+/// Extracts the ARC instance number (`i=<n>`) from an `ARC-Authentication-Results` header.
+fn arc_instance(header: &AuthHeader) -> Option<u32> {
+    let clean = strip_rfc822_comments(&header.value);
+    let first = split_clauses_quoted(&clean)
+        .into_iter()
+        .map(str::trim)
+        .find(|c| !c.is_empty())?;
+    let (k, v) = first.split_once('=')?;
+    if !k.trim().eq_ignore_ascii_case("i") {
+        return None;
+    }
+    v.trim().parse::<u32>().ok()
+}
+
+fn single_auth_header_failed(header: &AuthHeader) -> bool {
+    let clean = strip_rfc822_comments(&header.value);
+    let mut spf_softfail = false;
+    let mut dmarc_pass = false;
+    for clause in split_clauses_quoted(&clean) {
+        let clause = clause.trim();
+        let Some((lhs, rhs)) = clause.split_once('=') else {
+            continue;
+        };
+        // RFC 8601 allows `method/version=result` (e.g. `spf/1=fail`).
+        let method = lhs
+            .trim()
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(method.as_str(), "spf" | "dkim" | "dmarc" | "compauth") {
+            continue;
+        }
+        let result: String = rhs
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if matches!(result.as_str(), "fail" | "hardfail") {
+            return true;
+        }
+        if method == "spf" && result == "softfail" {
+            spf_softfail = true;
+        }
+        if method == "dmarc" && result == "pass" {
+            dmarc_pass = true;
+        }
+    }
+    spf_softfail && !dmarc_pass
+}
+
+/// Evaluates the receiving provider's topmost authoritative `Authentication-Results`
+/// header (matched by `authserv-id` when the receiving provider is known), falling
+/// back to the provider's highest-`i` `ARC-Authentication-Results` header only when
+/// no provider `Authentication-Results` exists. Unrelated relay hops are ignored,
+/// and missing authoritative evidence is reported explicitly.
+pub fn evaluate_auth(headers: &[AuthHeader], provider: ReceivingProvider) -> AuthOutcome {
+    let matches_provider = |h: &AuthHeader| -> bool {
+        match provider {
+            ReceivingProvider::Generic => true,
+            known => parse_authserv_id(h).is_some_and(|id| known.matches_authserv_id(&id)),
+        }
+    };
+    let chosen = headers
+        .iter()
+        .find(|h| h.kind == AuthHeaderKind::Auth && matches_provider(h))
+        .or_else(|| {
+            headers
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| h.kind == AuthHeaderKind::Arc && matches_provider(h))
+                .max_by_key(|(idx, h)| (arc_instance(h).unwrap_or(0), std::cmp::Reverse(*idx)))
+                .map(|(_, h)| h)
+        });
+    match chosen {
+        Some(h) if single_auth_header_failed(h) => AuthOutcome::Fail,
+        Some(_) => AuthOutcome::Pass,
+        None => AuthOutcome::Missing,
+    }
+}
+
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+fn strip_format_chars(s: &str) -> String {
+    s.chars().filter(|&c| !is_format_char(c)).collect()
+}
+
+fn strip_host_port(host_part: &str) -> &str {
+    if host_part.starts_with('[') {
+        if let Some(end) = host_part.find(']') {
+            let tail = &host_part[end + 1..];
+            if tail.is_empty()
+                || tail
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return &host_part[..=end];
+            }
+        }
+        return host_part;
+    }
+    if let Some((host, port)) = host_part.rsplit_once(':') {
+        if !host.contains(':')
+            && !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+        {
+            return host;
+        }
+    }
+    host_part.trim_end_matches(':')
+}
+
+fn idna_normalize_host(host: &str) -> Option<String> {
+    let cleaned = strip_format_chars(host);
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    match url::Host::parse(trimmed).ok()? {
+        url::Host::Domain(d) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            (!d.is_empty()).then_some(d)
+        }
+        url::Host::Ipv4(ip) => Some(ip.to_string()),
+        url::Host::Ipv6(ip) => Some(format!("[{ip}]")),
+    }
 }
 
 fn valid_domain_labels(domain: &str) -> bool {
@@ -902,17 +1432,26 @@ fn valid_domain_labels(domain: &str) -> bool {
         }
     }
     let tld = labels.last().unwrap();
-    tld.len() >= 2 && tld.len() <= 24 && tld.bytes().all(|b| b.is_ascii_alphabetic())
+    let alpha_tld =
+        tld.len() >= 2 && tld.len() <= 24 && tld.bytes().all(|b| b.is_ascii_alphabetic());
+    let punycode_tld = tld.starts_with("xn--") && tld.len() >= 6 && tld.len() <= 63;
+    alpha_tld || punycode_tld
 }
 
 /// True if the From display name embeds an email address that differs from the
 /// actual From address (a common phishing impersonation pattern).
 pub fn display_name_impersonates(display_name: &str, sender_address: &str) -> bool {
-    let actual = sender_address.trim().to_ascii_lowercase();
-    if display_name.trim().is_empty() {
+    let clean_name = strip_format_chars(display_name);
+    let clean_actual = strip_format_chars(sender_address);
+    let actual = clean_actual.trim().to_lowercase();
+    if clean_name.trim().is_empty() {
         return false;
     }
-    for token in display_name.split(|c: char| {
+    let norm_actual = actual
+        .split_once('@')
+        .and_then(|(al, ad)| Some(format!("{al}@{}", idna_normalize_host(ad)?)))
+        .unwrap_or(actual);
+    for token in clean_name.split(|c: char| {
         c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':' | '"' | '\'')
     }) {
         let token = token.trim_matches(|c: char| matches!(c, '.' | '!' | '?'));
@@ -922,11 +1461,17 @@ pub fn display_name_impersonates(display_name: &str, sender_address: &str) -> bo
         if local.is_empty() || domain.contains('@') {
             continue;
         }
-        let local_ok = local.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&b)
+        let local_ok = local.chars().all(|c| {
+            !c.is_control()
+                && !c.is_whitespace()
+                && (c.is_alphanumeric() || ".!#$%&'*+-/=?^_`{|}~".contains(c))
         });
-        if local_ok && valid_domain_labels(domain) {
-            if token.to_ascii_lowercase() != actual {
+        let Some(norm_domain) = idna_normalize_host(domain) else {
+            continue;
+        };
+        if local_ok && valid_domain_labels(&norm_domain) {
+            let norm_token = format!("{}@{norm_domain}", local.to_lowercase());
+            if norm_token != norm_actual {
                 return true;
             }
         }
@@ -934,52 +1479,23 @@ pub fn display_name_impersonates(display_name: &str, sender_address: &str) -> bo
     false
 }
 
+/// Computes the registrable domain (eTLD+1) after UTS #46 IDNA normalization,
+/// using Mozilla's Public Suffix List including private suffixes (e.g. `github.io`).
+/// IP literals (IPv4 and IPv6) are returned verbatim without PSL lookup.
 fn registrable_domain(host: &str) -> String {
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
-    if labels.len() <= 2 {
-        return labels.join(".");
+    let cleaned = strip_format_chars(host);
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    match url::Host::parse(trimmed) {
+        Ok(url::Host::Ipv4(ip)) => ip.to_string(),
+        Ok(url::Host::Ipv6(ip)) => format!("[{ip}]"),
+        Ok(url::Host::Domain(d)) => {
+            let ascii = d.trim_end_matches('.').to_ascii_lowercase();
+            psl::domain_str(&ascii)
+                .map(str::to_owned)
+                .unwrap_or(ascii)
+        }
+        Err(_) => trimmed.to_ascii_lowercase(),
     }
-    let last2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    let multi_part_tld = matches!(
-        last2.as_str(),
-        "co.uk"
-            | "org.uk"
-            | "ac.uk"
-            | "gov.uk"
-            | "com.au"
-            | "net.au"
-            | "org.au"
-            | "co.jp"
-            | "ne.jp"
-            | "or.jp"
-            | "co.nz"
-            | "com.br"
-            | "com.mx"
-            | "co.in"
-            | "com.cn"
-            | "co.za"
-            | "co.kr"
-            | "com.sg"
-            | "com.hk"
-            | "com.tr"
-            | "com.ar"
-            | "com.eg"
-            | "com.sa"
-            | "co.il"
-            | "com.tw"
-            | "com.ua"
-            | "com.pl"
-            | "com.my"
-            | "com.ph"
-            | "co.th"
-            | "com.vn"
-            | "co.id"
-            | "com.ng"
-            | "co.ke"
-    );
-    let take = if multi_part_tld && labels.len() >= 3 { 3 } else { 2 };
-    labels[labels.len() - take..].join(".")
 }
 
 fn is_file_extension(tld: &str) -> bool {
@@ -993,27 +1509,19 @@ fn is_file_extension(tld: &str) -> bool {
     )
 }
 
-fn is_known_tld(tld: &str) -> bool {
-    if tld.len() == 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return !matches!(tld, "rs" | "py" | "js" | "ts" | "md" | "gz" | "7z");
-    }
-    matches!(
-        tld,
-        "com" | "org" | "net" | "edu" | "gov" | "mil" | "int" | "info" | "biz"
-            | "app" | "dev" | "cloud" | "bank" | "pay" | "shop" | "site" | "online"
-            | "store" | "tech" | "mail" | "email" | "news" | "blog" | "live" | "pro"
-            | "xyz" | "top" | "vip" | "win" | "link" | "click" | "support" | "security"
-            | "test" | "example" | "invalid" | "localhost" | "aero" | "coop" | "museum"
-            | "name" | "mobi" | "jobs" | "travel" | "asia" | "cat" | "tel" | "post"
-    )
-}
-
 fn extract_hosts_from_link_text(text: &str) -> Vec<String> {
+    let cleaned = strip_format_chars(text);
     let mut hosts = Vec::new();
-    for raw in text.split_whitespace() {
+    for raw in cleaned.split_whitespace() {
         let tok = raw.trim_matches(|c: char| {
-            matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '"' | '\'' | '!' | '?')
+            matches!(c, '(' | ')' | '{' | '}' | '<' | '>' | ',' | ';' | '"' | '\'' | '!' | '?')
         });
+        // Preserve bracketed IPv6 literals `[2001:db8::1]` while trimming unmatched outer brackets.
+        let tok = if tok.starts_with('[') && tok.contains(':') && tok.contains(']') {
+            tok
+        } else {
+            tok.trim_matches(|c: char| matches!(c, '[' | ']'))
+        };
         let tok = tok.trim_end_matches('.');
         if tok.is_empty() {
             continue;
@@ -1021,16 +1529,16 @@ fn extract_hosts_from_link_text(text: &str) -> Vec<String> {
         let lower = tok.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
             if let Ok(u) = url::Url::parse(tok) {
-                if let Some(h) = u.host_str() {
-                    hosts.push(h.to_ascii_lowercase());
+                if let Some(h) = u.host_str().and_then(idna_normalize_host) {
+                    hosts.push(h);
                 }
             }
             continue;
         }
         if lower.starts_with("www.") {
             if let Ok(u) = url::Url::parse(&format!("https://{tok}")) {
-                if let Some(h) = u.host_str() {
-                    hosts.push(h.to_ascii_lowercase());
+                if let Some(h) = u.host_str().and_then(idna_normalize_host) {
+                    hosts.push(h);
                 }
             }
             continue;
@@ -1039,71 +1547,150 @@ fn extract_hosts_from_link_text(text: &str) -> Vec<String> {
             continue;
         }
         let has_path = tok.contains('/');
-        let host_part = tok
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim_end_matches(':');
-        let host_lower = host_part.to_ascii_lowercase();
-        if !valid_domain_labels(&host_lower) {
+        let raw_host_part = tok.split(['/', '?', '#']).next().unwrap_or("");
+        let host_part = strip_host_port(raw_host_part);
+        if host_part.is_empty() {
             continue;
         }
-        let tld = host_lower.rsplit('.').next().unwrap_or("");
-        if is_file_extension(tld) {
-            continue;
-        }
-        if has_path || is_known_tld(tld) {
-            hosts.push(host_lower);
+        match url::Host::parse(host_part) {
+            Ok(url::Host::Ipv4(ip)) => {
+                hosts.push(ip.to_string());
+                continue;
+            }
+            Ok(url::Host::Ipv6(ip)) => {
+                hosts.push(format!("[{ip}]"));
+                continue;
+            }
+            Ok(url::Host::Domain(d)) => {
+                let ascii_host = d.trim_end_matches('.').to_ascii_lowercase();
+                if !ascii_host.contains('.') || !valid_domain_labels(&ascii_host) {
+                    continue;
+                }
+                let tld = ascii_host.rsplit('.').next().unwrap_or("");
+                if is_file_extension(tld) {
+                    continue;
+                }
+                let known_psl = psl::suffix(ascii_host.as_bytes()).is_some_and(|s| s.is_known());
+                let reserved_test_tld =
+                    matches!(tld, "test" | "example" | "invalid" | "localhost");
+                if has_path || known_psl || reserved_test_tld {
+                    hosts.push(ascii_host);
+                }
+            }
+            Err(_) => {}
         }
     }
     hosts
 }
 
+fn push_bounded(buf: &mut String, chunk: &str, limit: usize) {
+    if buf.len() >= limit {
+        return;
+    }
+    let remaining = limit - buf.len();
+    if chunk.len() <= remaining {
+        buf.push_str(chunk);
+    } else {
+        let mut cut = remaining;
+        while cut > 0 && !chunk.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        buf.push_str(&chunk[..cut]);
+    }
+}
+
+/// Maximum number of `<a>` links inspected per message for domain mismatch.
+const MAX_LINKS_TO_CHECK: usize = 256;
+
+fn link_text_mismatches_host(href_host: &str, link_text: &str) -> bool {
+    let href_dom = registrable_domain(href_host);
+    for shown_host in extract_hosts_from_link_text(link_text) {
+        if registrable_domain(&shown_host) != href_dom {
+            return true;
+        }
+    }
+    false
+}
+
 /// True if any HTML `<a>` tag's visible text displays a URL or domain whose
 /// registrable domain does not match the `href` target domain.
 pub fn link_domain_mismatch(html: &str) -> bool {
-    if !html.to_ascii_lowercase().contains("<a") {
+    let bounded = if html.len() > HTML_LIMIT {
+        let mut cut = HTML_LIMIT;
+        while cut > 0 && !html.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        &html[..cut]
+    } else {
+        html
+    };
+    if !bounded
+        .as_bytes()
+        .windows(2)
+        .any(|w| w[0] == b'<' && matches!(w[1], b'a' | b'A'))
+    {
         return false;
     }
     let mut current_href_host: Option<String> = None;
     let mut link_text = String::new();
+    let mut links_checked = 0usize;
     let mut mismatch = false;
-    tokens(html, |token| {
-        if mismatch {
+    tokens(bounded, |token| {
+        if mismatch || links_checked >= MAX_LINKS_TO_CHECK {
             return;
         }
         match token {
             Token::TagToken(tag) if &*tag.name == "a" => {
                 if tag.kind == StartTag {
+                    // Flush any unclosed prior `<a>` before starting the next.
+                    if let Some(prev_host) = current_href_host.take() {
+                        links_checked += 1;
+                        if link_text_mismatches_host(&prev_host, &link_text) {
+                            mismatch = true;
+                            return;
+                        }
+                        if links_checked >= MAX_LINKS_TO_CHECK {
+                            link_text.clear();
+                            return;
+                        }
+                    }
                     current_href_host = tag
                         .attrs
                         .iter()
                         .find(|a| &*a.name.local == "href")
-                        .and_then(|a| url::Url::parse(&a.value).ok())
+                        .and_then(|a| url::Url::parse(&strip_format_chars(&a.value)).ok())
                         .filter(|u| matches!(u.scheme(), "http" | "https"))
-                        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()));
+                        .and_then(|u| u.host_str().and_then(idna_normalize_host));
                     link_text.clear();
                 } else {
                     if let Some(href_host) = current_href_host.take() {
-                        let href_dom = registrable_domain(&href_host);
-                        for shown_host in extract_hosts_from_link_text(&link_text) {
-                            if registrable_domain(&shown_host) != href_dom {
-                                mismatch = true;
-                                break;
-                            }
+                        links_checked += 1;
+                        if link_text_mismatches_host(&href_host, &link_text) {
+                            mismatch = true;
                         }
                     }
                     link_text.clear();
                 }
             }
+            Token::TagToken(tag)
+                if current_href_host.is_some()
+                    && matches!(&*tag.name, "br" | "p" | "div" | "td" | "li" | "tr") =>
+            {
+                push_bounded(&mut link_text, " ", LINK_TEXT_LIMIT);
+            }
             Token::CharacterTokens(t) if current_href_host.is_some() => {
-                if link_text.len() < 2048 {
-                    link_text.push_str(&t);
-                }
+                push_bounded(&mut link_text, &t, LINK_TEXT_LIMIT);
             }
             _ => {}
         }
     });
+    if !mismatch && links_checked < MAX_LINKS_TO_CHECK {
+        if let Some(href_host) = current_href_host.take() {
+            if link_text_mismatches_host(&href_host, &link_text) {
+                mismatch = true;
+            }
+        }
+    }
     mismatch
 }
 
@@ -1125,7 +1712,7 @@ pub fn has_provider_spam_flag(
     labels.iter().any(|l| {
         matches!(
             l.trim().to_ascii_lowercase().as_str(),
-            "\\junk" | "$junk" | "junk" | "spam"
+            "\\junk" | "\\spam" | "$junk" | "junk" | "spam"
         )
     })
 }
@@ -1133,23 +1720,30 @@ pub fn has_provider_spam_flag(
 /// Evaluates whether remote HTTPS pictures should load automatically or be
 /// blocked for this message.
 ///
-/// `trusted_sender` is the extension hook for trusted-sender sources (explicitly
-/// allowed senders, user contacts, sent-to correspondents, and future synced
-/// safe-senders lists).
+/// Hard blocks (Junk and Blocked Sender) are always enforced before one-time
+/// consent. Missing folder classification or missing policy evidence fails
+/// closed. `trusted_sender` is the extension hook for trusted-sender sources
+/// (explicitly allowed senders, user contacts, sent-to correspondents, and
+/// future synced safe-senders lists).
 pub fn decide_pictures(
     input: &PolicyInput,
     trusted_sender: impl FnOnce(&str, &str) -> bool,
 ) -> Decision {
-    if input.once {
-        return Decision::Allow;
-    }
-    if input.is_junk || is_junk_folder(&input.folder, &input.folder_role) {
+    // Hard blocks cannot be bypassed by one-time consent.
+    if input.is_junk || is_junk_folder(&input.folder, &input.folder_role, input.provider) {
         return Decision::Block(BlockReason::Junk);
     }
     if input.sender_blocked {
         return Decision::Block(BlockReason::BlockedSender);
     }
-    if auth_results_failed(&input.auth_results) {
+    if input.once {
+        return Decision::Allow;
+    }
+    if input.picture_blocked {
+        return Decision::Block(BlockReason::PictureBlocked);
+    }
+    let auth = evaluate_auth(&input.auth_headers, input.provider);
+    if auth == AuthOutcome::Fail {
         return Decision::Block(BlockReason::AuthFailure);
     }
     if display_name_impersonates(&input.from_name, &input.sender) {
@@ -1165,11 +1759,23 @@ pub fn decide_pictures(
     ) {
         return Decision::Block(BlockReason::ProviderSpamFlag);
     }
-    if input.ask_before_downloading {
+    // Fail closed if folder classification or policy headers could not be resolved.
+    if !input.folder_resolved || !input.has_policy_evidence {
+        return Decision::Block(BlockReason::Unverified);
+    }
+    // Known receiving providers (Gmail, Microsoft, Proton) stamp Authentication-Results;
+    // missing provider auth evidence fails closed for untrusted senders.
+    let needs_provider_auth =
+        auth == AuthOutcome::Missing && input.provider != ReceivingProvider::Generic;
+    if needs_provider_auth || input.ask_before_downloading {
         if trusted_sender(&input.account, &input.sender) {
             return Decision::Allow;
         }
-        return Decision::Block(BlockReason::AskBeforeDownloading);
+        return Decision::Block(if needs_provider_auth {
+            BlockReason::Unverified
+        } else {
+            BlockReason::AskBeforeDownloading
+        });
     }
     Decision::Allow
 }
@@ -1223,9 +1829,24 @@ fn network<T: Send + 'static>(
     }
     None
 }
+enum PermissionOp {
+    Pictures(String, String, bool),
+    BlockSender(String, String, bool),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ActiveGrant {
+    account: String,
+    id: String,
+    sender: String,
+    folder: String,
+    folder_role: String,
+    base_decision: Decision,
+}
+
 #[derive(Clone)]
 pub struct Worker {
-    changes: mpsc::Sender<(String, String, bool)>,
+    changes: mpsc::Sender<PermissionOp>,
     pending: Arc<Mutex<Option<Request>>>,
     wake: mpsc::SyncSender<()>,
 }
@@ -1246,41 +1867,84 @@ impl Worker {
     ) -> (Self, std::thread::JoinHandle<()>) {
         let pending = Arc::new(Mutex::new(None::<Request>));
         let next = pending.clone();
-        let (changes, permissions) = mpsc::channel::<(String, String, bool)>();
+        let (changes, permissions) = mpsc::channel::<PermissionOp>();
         let (wake, rx) = mpsc::sync_channel(1);
         let thread = std::thread::spawn(move || {
             let mut cache = Cache::default();
-            // Remember a message grant for this session only. Bind it to the
-            // sender and mailbox as well as the local message identifier.
-            let mut grants = VecDeque::new();
-            // A failed revoke must not reload the old grant from disk for this session.
+            // One-time grant applies ONLY to the currently viewed message while its
+            // classification stays unchanged; navigation or reclassification drops it.
+            let mut active_grant: Option<ActiveGrant> = None;
+            // A failed revoke or capacity-full block must keep denying in memory for this session.
             let mut denied = std::collections::HashSet::new();
+            let mut denied_blocked_senders = std::collections::HashSet::new();
             while rx.recv().is_ok() {
                 let job = next.lock().unwrap().take();
                 // Take the replaceable job first. All changes queued before it
                 // must be committed even if navigation has already cancelled it.
-                for (account, sender, allow) in permissions.try_iter() {
-                    if !allow {
-                        grants.retain(|(a, _, s)| a != &account || s != &sender);
-                    }
-                    let result = store.picture_permission(&account, &sender, Some(allow));
-                    let key = (account, sender);
-                    let error = match result {
-                        Ok(saved) if saved == allow => {
-                            denied.remove(&key);
-                            continue;
+                for op in permissions.try_iter() {
+                    match op {
+                        PermissionOp::Pictures(account, sender, allow) => {
+                            if !allow {
+                                if active_grant
+                                    .as_ref()
+                                    .is_some_and(|g| g.account == account && g.sender == sender)
+                                {
+                                    active_grant = None;
+                                }
+                            }
+                            let result = store.picture_permission(&account, &sender, Some(allow));
+                            let key = (account, sender);
+                            let error = match result {
+                                Ok(saved) if saved == allow => {
+                                    denied.remove(&key);
+                                    continue;
+                                }
+                                Ok(_) => {
+                                    "Check the sender address or the 1024-sender limit.".to_owned()
+                                }
+                                Err(e) => e.to_string(),
+                            };
+                            if !allow {
+                                denied.insert(key);
+                            }
+                            let _ = ui.upgrade_in_event_loop(move |ui| {
+                                ui.set_status(
+                                    format!("Could not save picture permission. {error}").into(),
+                                );
+                            });
                         }
-                        Ok(_) => "Check the sender address or the 1024-sender limit.".to_owned(),
-                        Err(e) => e.to_string(),
-                    };
-                    if !allow {
-                        denied.insert(key);
+                        PermissionOp::BlockSender(account, sender, blocked) => {
+                            if blocked {
+                                if active_grant
+                                    .as_ref()
+                                    .is_some_and(|g| g.account == account && g.sender == sender)
+                                {
+                                    active_grant = None;
+                                }
+                            }
+                            let result = store.set_blocked_sender(&account, &sender, blocked);
+                            let key = (account, sender);
+                            let error = match result {
+                                Ok(saved) if saved == blocked => {
+                                    denied_blocked_senders.remove(&key);
+                                    continue;
+                                }
+                                Ok(_) => "Could not update blocked senders list.".to_owned(),
+                                Err(e) => e.to_string(),
+                            };
+                            if blocked {
+                                denied_blocked_senders.insert(key);
+                            }
+                            let _ = ui.upgrade_in_event_loop(move |ui| {
+                                ui.set_status(
+                                    format!("Could not update blocked senders. {error}").into(),
+                                );
+                            });
+                        }
                     }
-                    let _ = ui.upgrade_in_event_loop(move |ui| {
-                        ui.set_status(format!("Could not save picture permission. {error}").into());
-                    });
                 }
                 let Some(mut job) = job else { continue };
+                job.sender = job.sender.trim().to_lowercase();
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let generation = job.generation;
                     let stale = || epoch.load(Ordering::Acquire) != generation;
@@ -1290,66 +1954,169 @@ impl Worker {
                     let Some(mut blocks) = layout(&job.html) else {
                         return;
                     };
-                    let scope = (job.account.clone(), job.id.clone(), job.sender.clone());
-                    if job.once && !grants.contains(&scope) {
-                        if grants.len() >= 128 {
-                            grants.pop_front();
-                        }
-                        grants.push_back(scope.clone());
-                    }
-                    let mut read_error = None::<String>;
-                    let mut report_err = |e: Box<dyn std::error::Error>| {
-                        if read_error.is_none() {
-                            read_error = Some(format!("Could not read picture permission. {e}"));
-                        }
-                    };
-                    let explicitly_allowed = !denied.contains(&(job.account.clone(), job.sender.clone()))
-                        && store
-                            .pictures_allowed(&job.account, &job.sender, false)
-                            .unwrap_or_else(|e| {
-                                report_err(e);
-                                false
-                            });
-                    let sender_blocked = denied.contains(&(job.account.clone(), job.sender.clone()))
-                        || store
-                            .is_blocked_sender(&job.account, &job.sender)
-                            .unwrap_or_else(|e| {
-                                report_err(e);
-                                true
-                            })
-                        || store
-                            .is_picture_blocked(&job.account, &job.sender)
-                            .unwrap_or_else(|e| {
-                                report_err(e);
-                                true
-                            });
-                    let ask_before = store.ask_before_pictures().unwrap_or_else(|e| {
-                        report_err(e);
-                        true
-                    });
-                    let mut policy = job.policy.clone();
-                    policy.account = job.account.clone();
-                    policy.sender = job.sender.clone();
-                    if policy.html.is_empty() {
-                        policy.html = job.html.clone();
-                    }
-                    policy.once = grants.contains(&scope);
-                    policy.sender_blocked = sender_blocked;
-                    policy.ask_before_downloading = ask_before;
-                    let decision = decide_pictures(&policy, |acct, addr| {
-                        !denied.contains(&(acct.to_owned(), addr.to_owned()))
-                            && store.trusted_sender(acct, addr).unwrap_or_else(|e| {
-                                report_err(e);
-                                false
-                            })
-                    });
-                    if let Some(error) = read_error {
-                        let _ = ui.upgrade_in_event_loop(move |ui| ui.set_status(error.into()));
-                    }
-                    let allowed = matches!(decision, Decision::Allow);
                     let has_remote = blocks.iter().any(|b| https(&b.src));
-                    let blocked = !allowed && has_remote;
-                    let trusted = explicitly_allowed && allowed && has_remote;
+                    let (allowed, blocked, trusted, block_reason, is_junk_decision) = if !has_remote
+                    {
+                        // Short-circuit before any policy or DB lookups when the message has no
+                        // remote HTTPS images (only inline cid:/data: images may still decode).
+                        if active_grant
+                            .as_ref()
+                            .is_some_and(|g| g.account != job.account || g.id != job.id)
+                        {
+                            active_grant = None;
+                        }
+                        let junk = job.policy.is_junk
+                            || is_junk_folder(
+                                &job.policy.folder,
+                                &job.policy.folder_role,
+                                job.policy.provider,
+                            );
+                        (
+                            false,
+                            false,
+                            false,
+                            if junk { BlockReason::Junk.ui_code() } else { "" },
+                            junk,
+                        )
+                    } else {
+                        let mut read_error = None::<String>;
+                        let mut report_err = |e: Box<dyn std::error::Error>| {
+                            if read_error.is_none() {
+                                read_error =
+                                    Some(format!("Could not read picture permission. {e}"));
+                            }
+                        };
+                        let key_pair = (job.account.clone(), job.sender.clone());
+                        let explicitly_allowed = !denied.contains(&key_pair)
+                            && !denied_blocked_senders.contains(&key_pair)
+                            && store
+                                .pictures_allowed(&job.account, &job.sender, false)
+                                .unwrap_or_else(|e| {
+                                    report_err(e);
+                                    false
+                                });
+                        let sender_blocked = denied_blocked_senders.contains(&key_pair)
+                            || store
+                                .is_blocked_sender(&job.account, &job.sender)
+                                .unwrap_or_else(|e| {
+                                    report_err(e);
+                                    true
+                                });
+                        let picture_blocked = denied.contains(&key_pair)
+                            || store
+                                .is_picture_blocked(&job.account, &job.sender)
+                                .unwrap_or_else(|e| {
+                                    report_err(e);
+                                    true
+                                });
+                        let ask_before = store.ask_before_pictures().unwrap_or_else(|e| {
+                            report_err(e);
+                            true
+                        });
+                        let mut policy = job.policy.clone();
+                        policy.account = job.account.clone();
+                        policy.sender = job.sender.clone();
+                        if policy.html.is_empty() {
+                            policy.html = job.html.clone();
+                        }
+                        policy.once = false;
+                        policy.sender_blocked = sender_blocked;
+                        policy.picture_blocked = picture_blocked;
+                        policy.ask_before_downloading = ask_before;
+
+                        // For Outlook/Graph mail synced without transport headers, fetch bounded
+                        // policy headers (`String 0x007D` + `Integer 0x4076`) on demand off the UI
+                        // thread before allowing remote images; failures remain unverified (fail closed).
+                        let hard_junk = policy.is_junk
+                            || is_junk_folder(&policy.folder, &policy.folder_role, policy.provider);
+                        if !hard_junk
+                            && !sender_blocked
+                            && policy.provider == ReceivingProvider::Microsoft
+                            && !policy.has_policy_evidence
+                            && !stale()
+                        {
+                            let (store, account, id) =
+                                (store.clone(), job.account.clone(), job.id.clone());
+                            let selection = epoch.clone();
+                            if let Some(updated) = network(stale, move || {
+                                crate::jobs::policy_headers(
+                                    &store,
+                                    &account,
+                                    &id,
+                                    (&selection, generation),
+                                )
+                                .ok()
+                            }) {
+                                if let Some(map) = updated.as_object() {
+                                    let refreshed = policy_input_from_map(
+                                        &policy.account,
+                                        map,
+                                        policy.folder_resolved.then_some(policy.folder_role.as_str()),
+                                        policy.provider,
+                                        &policy.html,
+                                    );
+                                    policy.auth_headers = refreshed.auth_headers;
+                                    policy.spam_flag = refreshed.spam_flag;
+                                    policy.exchange_scl = refreshed.exchange_scl;
+                                    policy.has_policy_evidence = refreshed.has_policy_evidence;
+                                }
+                            }
+                        }
+
+                        let base_decision = decide_pictures(&policy, |acct, addr| {
+                            let k = (acct.to_owned(), addr.to_owned());
+                            if denied.contains(&k) || denied_blocked_senders.contains(&k) {
+                                return false;
+                            }
+                            explicitly_allowed
+                                || store
+                                    .trusted_sender_non_picture(acct, addr)
+                                    .unwrap_or_else(|e| {
+                                        report_err(e);
+                                        false
+                                    })
+                        });
+
+                        // Drop any prior grant whenever the viewed message OR its classification changes.
+                        let current_grant = ActiveGrant {
+                            account: job.account.clone(),
+                            id: job.id.clone(),
+                            sender: job.sender.clone(),
+                            folder: policy.folder.clone(),
+                            folder_role: policy.folder_role.clone(),
+                            base_decision,
+                        };
+                        let hard_blocked = matches!(
+                            base_decision,
+                            Decision::Block(BlockReason::Junk | BlockReason::BlockedSender)
+                        );
+                        if active_grant.as_ref() != Some(&current_grant) {
+                            active_grant = None;
+                        }
+                        if job.once && !hard_blocked {
+                            active_grant = Some(current_grant.clone());
+                        }
+                        policy.once = active_grant.as_ref() == Some(&current_grant);
+
+                        let decision = if policy.once && !hard_blocked {
+                            Decision::Allow
+                        } else {
+                            base_decision
+                        };
+                        if let Some(error) = read_error {
+                            let _ = ui.upgrade_in_event_loop(move |ui| ui.set_status(error.into()));
+                        }
+                        let allowed = matches!(decision, Decision::Allow);
+                        let blocked = !allowed;
+                        let block_reason = match decision {
+                            Decision::Block(r) if blocked || r == BlockReason::Junk => r.ui_code(),
+                            _ => "",
+                        };
+                        let is_junk_decision =
+                            matches!(decision, Decision::Block(BlockReason::Junk));
+                        let trusted = explicitly_allowed && allowed;
+                        (allowed, blocked, trusted, block_reason, is_junk_decision)
+                    };
                     // Old Outlook attachment caches may predate Content-ID.
                     if blocks.iter().any(|b| {
                         b.src
@@ -1417,6 +2184,10 @@ impl Worker {
                             ui.set_trusted_pictures(trusted);
                             ui.set_known_sender(!job.sender.is_empty());
                             ui.set_picture_sender(job.sender.into());
+                            ui.set_picture_block_reason(block_reason.into());
+                            if is_junk_decision {
+                                ui.set_junk_message(true);
+                            }
                             if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
                                 ui.set_body_blocks(crate::workspace::model(
                                     blocks.into_iter().map(Block::display).collect(),
@@ -1444,14 +2215,26 @@ impl Worker {
         )
     }
     pub fn permission(&self, account: String, sender: String, allow: bool) -> Result<()> {
+        let sender = sender.trim().to_lowercase();
         self.changes
-            .send((account, sender, allow))
+            .send(PermissionOp::Pictures(account, sender, allow))
             .map_err(|_| "Picture worker unavailable.")?;
         let _ = self.wake.try_send(());
         Ok(())
     }
+    pub fn block_sender(&self, account: String, sender: String, blocked: bool) -> Result<()> {
+        let sender = sender.trim().to_lowercase();
+        self.changes
+            .send(PermissionOp::BlockSender(account, sender, blocked))
+            .map_err(|_| "Picture worker unavailable.")?;
+        let _ = self.wake.try_send(());
+        Ok(())
+    }
+    pub fn cancel(&self) {
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     pub fn request(&self, job: Request) {
-        *self.pending.lock().unwrap() = Some(job);
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(job);
         let _ = self.wake.try_send(());
     }
 }
@@ -1658,7 +2441,13 @@ mod tests {
             once: false,
             html: r#"<img src="HTTPS://example.test/test">"#.into(),
             files: Value::Null,
-            policy: PolicyInput::default(),
+            policy: PolicyInput {
+                folder: "inbox".into(),
+                folder_role: "inbox".into(),
+                folder_resolved: true,
+                has_policy_evidence: true,
+                ..Default::default()
+            },
             generation,
         };
         worker
@@ -1713,7 +2502,13 @@ mod tests {
                 once,
                 html: "<img src=\"https://example.test/beacon\">".into(),
                 files: Value::Null,
-                policy: PolicyInput::default(),
+                policy: PolicyInput {
+                    folder: "inbox".into(),
+                    folder_role: "inbox".into(),
+                    folder_resolved: true,
+                    has_policy_evidence: true,
+                    ..Default::default()
+                },
                 generation: 0,
             });
             assert_eq!(
@@ -1924,7 +2719,13 @@ mod tests {
             once: false,
             html: r#"<img src="https://example.test/beacon.png">"#.into(),
             files: Value::Null,
-            policy: PolicyInput::default(),
+            policy: PolicyInput {
+                folder: "inbox".into(),
+                folder_role: "inbox".into(),
+                folder_resolved: true,
+                has_policy_evidence: true,
+                ..Default::default()
+            },
             generation,
         };
         // A newer Detail generation supersedes the earlier picture request.
@@ -1962,28 +2763,34 @@ mod tests {
             from_name: "Alice Smith".into(),
             folder: "inbox".into(),
             folder_role: "inbox".into(),
+            folder_resolved: true,
+            provider: ReceivingProvider::Generic,
+            has_policy_evidence: true,
             html: r#"<p>Hello <a href="https://www.example.com/news">https://example.com/news</a></p><img src="https://cdn.example.com/pic.png">"#.into(),
-            auth_results: vec![
-                "mx.example.test; spf=pass smtp.mailfrom=alice@example.com; dkim=pass; dmarc=pass".into(),
-            ],
+            auth_headers: vec![AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "mx.example.test; spf=pass smtp.mailfrom=alice@example.com; dkim=pass; dmarc=pass".into(),
+            }],
             ..Default::default()
         };
 
         // 1. Normal Inbox message loads automatically by default.
         assert_eq!(decide_pictures(&base(), |_, _| false), Decision::Allow);
 
-        // 2. Junk folder or classified as junk always blocks (even if trusted).
-        for (folder, role, is_junk) in [
-            ("junkemail", "junk", false),
-            ("4", "junk", false),
-            ("Spam", "spam", false),
-            ("[Gmail]/Spam", "", false),
-            ("inbox", "inbox", true),
+        // 2. Junk folder or classified as junk always blocks (even if trusted or once=true).
+        for (folder, role, is_junk, provider) in [
+            ("junkemail", "junk", false, ReceivingProvider::Microsoft),
+            ("4", "", false, ReceivingProvider::Proton),
+            ("Spam", "spam", false, ReceivingProvider::Generic),
+            ("[Gmail]/Spam", "", false, ReceivingProvider::Gmail),
+            ("inbox", "inbox", true, ReceivingProvider::Generic),
         ] {
             let mut p = base();
             p.folder = folder.into();
             p.folder_role = role.into();
             p.is_junk = is_junk;
+            p.provider = provider;
+            p.once = true;
             assert_eq!(
                 decide_pictures(&p, |_, _| true),
                 Decision::Block(BlockReason::Junk),
@@ -1991,23 +2798,24 @@ mod tests {
             );
         }
 
-        // 3. Blocked sender always blocks (even if trusted).
+        // 3. Blocked sender is a hard block (even if trusted or once=true).
         let mut p = base();
         p.sender_blocked = true;
+        p.once = true;
         assert_eq!(
             decide_pictures(&p, |_, _| true),
             Decision::Block(BlockReason::BlockedSender)
         );
 
         // 4. SPF / DKIM / DMARC failure in Authentication-Results or ARC blocks.
-        for header in [
-            "mx.test; spf=fail (sender IP) smtp.mailfrom=alice@example.com; dkim=pass; dmarc=pass",
-            "mx.test; spf=hardfail; dkim=pass; dmarc=pass",
-            "mx.test; spf=pass; dkim=fail header.i=@example.com; dmarc=pass",
-            "i=1; mx.test; spf=pass; dkim=pass; dmarc=fail (p=REJECT) header.from=example.com",
+        for (kind, header) in [
+            (AuthHeaderKind::Auth, "mx.test; spf=fail (sender IP) smtp.mailfrom=alice@example.com; dkim=pass; dmarc=pass"),
+            (AuthHeaderKind::Auth, "mx.test; spf=hardfail; dkim=pass; dmarc=pass"),
+            (AuthHeaderKind::Auth, "mx.test; spf=pass; dkim=fail header.i=@example.com; dmarc=pass"),
+            (AuthHeaderKind::Arc, "i=1; mx.test; spf=pass; dkim=pass; dmarc=fail (p=REJECT) header.from=example.com"),
         ] {
             let mut p = base();
-            p.auth_results = vec![header.into()];
+            p.auth_headers = vec![AuthHeader { kind, value: header.into() }];
             assert_eq!(
                 decide_pictures(&p, |_, _| true),
                 Decision::Block(BlockReason::AuthFailure),
@@ -2088,11 +2896,330 @@ mod tests {
             Decision::Allow
         );
 
-        // 9. Explicit one-time consent allows downloading for that message.
-        let mut once = base();
-        once.folder_role = "junk".into();
-        once.once = true;
-        assert_eq!(decide_pictures(&once, |_, _| false), Decision::Allow);
+        // 9. Explicit one-time consent allows downloading for suspicious or privacy-blocked
+        //    messages, but never for hard blocks (Junk / BlockedSender).
+        let mut once_suspicious = base();
+        once_suspicious.spam_flag = Some("YES".into());
+        once_suspicious.once = true;
+        assert_eq!(decide_pictures(&once_suspicious, |_, _| false), Decision::Allow);
+
+        // 10. UI reason codes map cleanly for Outlook-style InfoBar variants.
+        assert_eq!(BlockReason::Junk.ui_code(), "junk");
+        assert_eq!(BlockReason::BlockedSender.ui_code(), "blocked-sender");
+        assert_eq!(BlockReason::PictureBlocked.ui_code(), "picture-blocked");
+        assert_eq!(BlockReason::AuthFailure.ui_code(), "suspicious");
+        assert_eq!(BlockReason::DisplayNameImpersonation.ui_code(), "suspicious");
+        assert_eq!(BlockReason::LinkDomainMismatch.ui_code(), "suspicious");
+        assert_eq!(BlockReason::ProviderSpamFlag.ui_code(), "suspicious");
+        assert_eq!(BlockReason::Unverified.ui_code(), "unverified");
+        assert_eq!(BlockReason::AskBeforeDownloading.ui_code(), "privacy");
+    }
+
+    #[test]
+    fn authserv_id_matching_header_order_and_missing_evidence() {
+        // Gmail ignores unrelated relay hops and forged non-Google headers.
+        let gmail_pass_with_bad_hop = vec![
+            AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "mx.google.com; spf=pass; dkim=pass; dmarc=pass".into(),
+            },
+            AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "relay.unrelated.org; dkim=fail; spf=fail".into(),
+            },
+        ];
+        assert_eq!(
+            evaluate_auth(&gmail_pass_with_bad_hop, ReceivingProvider::Gmail),
+            AuthOutcome::Pass
+        );
+
+        // Forged passing header above Gmail's own failing header cannot bypass DMARC fail.
+        let gmail_forged_above = vec![
+            AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "spoof.attacker.test; spf=pass; dkim=pass; dmarc=pass".into(),
+            },
+            AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "mx.google.com; spf=pass; dkim=pass; dmarc=fail (p=REJECT)".into(),
+            },
+        ];
+        assert_eq!(
+            evaluate_auth(&gmail_forged_above, ReceivingProvider::Gmail),
+            AuthOutcome::Fail
+        );
+
+        // Microsoft & Proton authserv-id matching + ARC fallback.
+        let ms_arc = vec![AuthHeader {
+            kind: AuthHeaderKind::Arc,
+            value: "i=1; mx.microsoft.com 1; spf=pass; dkim=fail; dmarc=pass".into(),
+        }];
+        assert_eq!(
+            evaluate_auth(&ms_arc, ReceivingProvider::Microsoft),
+            AuthOutcome::Fail
+        );
+        let proton_pass = vec![AuthHeader {
+            kind: AuthHeaderKind::Auth,
+            value: "mailin01.protonmail.ch; spf=pass; dkim=pass; dmarc=pass".into(),
+        }];
+        assert_eq!(
+            evaluate_auth(&proton_pass, ReceivingProvider::Proton),
+            AuthOutcome::Pass
+        );
+
+        // Missing provider auth on known provider fails closed for untrusted senders, allows trusted.
+        let missing_gmail = PolicyInput {
+            account: "acct".into(),
+            sender: "stranger@example.com".into(),
+            folder: "inbox".into(),
+            folder_role: "inbox".into(),
+            folder_resolved: true,
+            provider: ReceivingProvider::Gmail,
+            has_policy_evidence: true,
+            auth_headers: vec![AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "unrelated.hop.test; spf=pass; dkim=pass; dmarc=pass".into(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_auth(&missing_gmail.auth_headers, ReceivingProvider::Gmail),
+            AuthOutcome::Missing
+        );
+        assert_eq!(
+            decide_pictures(&missing_gmail, |_, _| false),
+            Decision::Block(BlockReason::Unverified)
+        );
+        assert_eq!(
+            decide_pictures(&missing_gmail, |_, _| true),
+            Decision::Allow
+        );
+
+        // Missing policyEvidenceVersion or unresolved folder role fails closed.
+        let mut unresolved = missing_gmail.clone();
+        unresolved.provider = ReceivingProvider::Generic;
+        unresolved.folder_resolved = false;
+        assert_eq!(
+            decide_pictures(&unresolved, |_, _| true),
+            Decision::Block(BlockReason::Unverified)
+        );
+        let mut no_evidence = missing_gmail;
+        no_evidence.provider = ReceivingProvider::Generic;
+        no_evidence.has_policy_evidence = false;
+        assert_eq!(
+            decide_pictures(&no_evidence, |_, _| true),
+            Decision::Block(BlockReason::Unverified)
+        );
+    }
+
+    #[test]
+    fn psl_private_suffixes_idna_and_bounded_link_text() {
+        // Private PSL suffix: bank.github.io != attacker.github.io, sub.bank.github.io == bank.github.io.
+        assert!(link_domain_mismatch(
+            r#"<a href="https://attacker.github.io/login">https://bank.github.io/login</a>"#
+        ));
+        assert!(link_domain_mismatch(
+            r#"<a href="https://attacker.github.io/login">bank.github.io</a>"#
+        ));
+        assert!(!link_domain_mismatch(
+            r#"<a href="https://sub.bank.github.io/docs">https://bank.github.io/home</a>"#
+        ));
+
+        // IDNA: Cyrillic homoglyph 'а' (U+0430) vs ASCII 'a' is caught as a mismatch.
+        assert!(link_domain_mismatch(
+            "<a href=\"https://b\u{0430}nk.com/login\">https://bank.com/login</a>"
+        ));
+        assert!(link_domain_mismatch(
+            "<a href=\"https://evil.com/login\">b\u{0430}nk.com</a>"
+        ));
+
+        // IDNA: equivalent Unicode and punycode normalize to the same domain.
+        assert!(!link_domain_mismatch(
+            "<a href=\"https://xn--bcher-kva.de/order\">https://b\u{00fc}cher.de/order</a>"
+        ));
+        assert!(link_domain_mismatch(
+            "<a href=\"https://evil.de/order\">https://xn--bcher-kva.de/order</a>"
+        ));
+
+        // Link-text byte limit enforced on appended bytes even across multi-byte UTF-8 boundaries.
+        let mut buf = "a".repeat(LINK_TEXT_LIMIT - 2);
+        push_bounded(&mut buf, "éééééé", LINK_TEXT_LIMIT);
+        assert!(buf.len() <= LINK_TEXT_LIMIT);
+        assert!(buf.ends_with('é'));
+        let huge = format!(
+            "<a href=\"https://evil.test\">{} https://bank.com</a>",
+            "ü".repeat(2000)
+        );
+        // Bounded cleanly without panic; the tail past 2048 bytes is truncated.
+        let _ = link_domain_mismatch(&huge);
+    }
+
+    #[test]
+    fn worker_drops_grants_on_navigation_reclassification_and_hard_blocks_junk() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        store.set_ask_before_pictures(true).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (worker, thread) = Worker::start(
+            store,
+            Default::default(),
+            Arc::new(AtomicU64::new(0)),
+            |_| {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                Some(png())
+            },
+            move |blocked, failed| tx.send((blocked, failed)).unwrap(),
+        );
+        let send = |id: &str, folder: &str, role: &str, once: bool| {
+            let html = r#"<img src="https://cdn.example.test/x.png">"#.to_owned();
+            worker.request(Request {
+                account: "a".into(),
+                id: id.into(),
+                sender: "s@example.test".into(),
+                once,
+                html: html.clone(),
+                files: Value::Null,
+                policy: PolicyInput {
+                    folder: folder.into(),
+                    folder_role: role.into(),
+                    folder_resolved: true,
+                    has_policy_evidence: true,
+                    html,
+                    ..Default::default()
+                },
+                generation: 0,
+            });
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+
+        // Grant once on message m1 in Inbox -> allowed.
+        assert_eq!(send("m1", "inbox", "inbox", true), (false, false));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+
+        // Navigating to m2 and back to m1 drops m1's one-time grant.
+        assert_eq!(send("m2", "inbox", "inbox", false), (true, false));
+        assert_eq!(send("m1", "inbox", "inbox", false), (true, false));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+
+        // Re-grant m1, then move m1 into Junk -> grant dropped and Junk stays hard-blocked even with once=true.
+        assert_eq!(send("m1", "inbox", "inbox", true), (false, false));
+        assert_eq!(send("m1", "junkemail", "junk", false), (true, false));
+        assert_eq!(send("m1", "junkemail", "junk", true), (true, false));
+        // Moving back to Inbox does not resurrect the dropped grant.
+        assert_eq!(send("m1", "inbox", "inbox", false), (true, false));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+
+        drop(worker);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn blocked_picture_capacity_returns_error_and_keeps_in_memory_denial() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let account = store
+            .connect_account(json!({"provider":"imap","email":"me@test","folders":[{"id":"inbox","name":"Inbox","role":"inbox"}]}))
+            .unwrap();
+        for i in 0..1024 {
+            assert!(!store
+                .picture_permission(&account, &format!("s{i}@example.test"), Some(false))
+                .unwrap());
+        }
+        // 1,025th blocked sender must return distinct PictureLimitReached error.
+        let err = store
+            .picture_permission(&account, "overflow@example.test", Some(false))
+            .unwrap_err();
+        assert!(err.is::<crate::store::PictureLimitReached>(), "{err}");
+
+        // Worker retains in-memory denial for the overflow sender.
+        let (tx, rx) = mpsc::channel();
+        let (worker, thread) = Worker::start(
+            store,
+            Default::default(),
+            Arc::new(AtomicU64::new(0)),
+            |_| panic!("overflow blocked sender must never reach HTTP"),
+            move |blocked, failed| tx.send((blocked, failed)).unwrap(),
+        );
+        worker
+            .permission(account.clone(), "overflow@example.test".into(), false)
+            .unwrap();
+        let html = r#"<img src="https://cdn.example.test/x.png">"#.to_owned();
+        worker.request(Request {
+            account,
+            id: "m".into(),
+            sender: "overflow@example.test".into(),
+            once: false,
+            html: html.clone(),
+            files: Value::Null,
+            policy: PolicyInput {
+                folder: "inbox".into(),
+                folder_role: "inbox".into(),
+                folder_resolved: true,
+                has_policy_evidence: true,
+                html,
+                ..Default::default()
+            },
+            generation: 0,
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (true, false));
+        drop(worker);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn privacy_toggle_publishes_synchronously_and_block_sender_survives_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let account;
+        {
+            let store = Arc::new(Store::open(tmp.path()).unwrap());
+            account = store
+                .connect_account(json!({"provider":"imap","email":"me@test","folders":[{"id":"inbox","name":"Inbox","role":"inbox"}]}))
+                .unwrap();
+            // Synchronous publish takes effect before any background DB write.
+            assert!(!store.ask_before_pictures().unwrap());
+            store.publish_ask_before_pictures(true);
+            assert!(store.ask_before_pictures().unwrap());
+
+            // Worker::block_sender persists to RocksDB and revokes prior picture allow.
+            store.pictures_allowed(&account, "bad@evil.test", true).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let (worker, thread) = Worker::start(
+                store.clone(),
+                Default::default(),
+                Arc::new(AtomicU64::new(0)),
+                |_| Some(png()),
+                move |blocked, failed| tx.send((blocked, failed)).unwrap(),
+            );
+            worker
+                .block_sender(account.clone(), "bad@evil.test".into(), true)
+                .unwrap();
+            let html = r#"<img src="https://cdn.example.test/x.png">"#.to_owned();
+            worker.request(Request {
+                account: account.clone(),
+                id: "m".into(),
+                sender: "bad@evil.test".into(),
+                once: true,
+                html: html.clone(),
+                files: Value::Null,
+                policy: PolicyInput {
+                    folder: "inbox".into(),
+                    folder_role: "inbox".into(),
+                    folder_resolved: true,
+                    has_policy_evidence: true,
+                    html,
+                    ..Default::default()
+                },
+                generation: 0,
+            });
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (true, false));
+            drop(worker);
+            thread.join().unwrap();
+        }
+        // Reopen Store to verify blocked sender survived restart and prior allow was revoked.
+        let reopened = Store::open(tmp.path()).unwrap();
+        assert!(reopened.is_blocked_sender(&account, "bad@evil.test").unwrap());
+        assert!(!reopened.pictures_allowed(&account, "bad@evil.test", false).unwrap());
     }
 
     #[test]
@@ -2101,8 +3228,7 @@ mod tests {
         let store = Arc::new(Store::open(tmp.path()).unwrap());
         let account = store
             .connect_account(json!({
-                "provider": "outlook",
-                "homeId": "policy-test",
+                "provider": "imap",
                 "email": "me@example.test",
                 "folders": [
                     {"id": "inbox", "name": "Inbox", "role": "inbox"},
@@ -2117,6 +3243,11 @@ mod tests {
         assert!(store.ask_before_pictures().unwrap());
         store.set_ask_before_pictures(false).unwrap();
         assert!(!store.ask_before_pictures().unwrap());
+
+        // folder_role returns Some for known folders and None for unknown opaque IDs.
+        assert_eq!(store.folder_role(&account, "inbox").unwrap().as_deref(), Some("inbox"));
+        assert_eq!(store.folder_role(&account, "junkemail").unwrap().as_deref(), Some("junk"));
+        assert_eq!(store.folder_role(&account, "AQMkOpaqueUnknown").unwrap(), None);
 
         // Contacts (account + local), sent-to correspondents, allowed senders, and safe-senders hook.
         assert!(!store.trusted_sender(&account, "stranger@example.test").unwrap());
@@ -2160,10 +3291,6 @@ mod tests {
         assert!(store.is_blocked_sender(&account, "blocked@evil.test").unwrap());
 
         // End-to-end Worker verification:
-        // - Inbox default loads automatically (download called once).
-        // - Junk never calls download.
-        // - Blocked sender never calls download.
-        // - Global ask-before-pictures ON blocks stranger, allows contact & sent-to.
         static DOWNLOADS: AtomicU64 = AtomicU64::new(0);
         let (tx, rx) = mpsc::channel();
         let (worker, thread) = Worker::start(
@@ -2178,15 +3305,18 @@ mod tests {
         );
         let send_msg = |id: &str, sender: &str, folder: &str, role: &str| {
             let html = r#"<img src="https://cdn.example.test/hero.png">"#.to_owned();
-            let mut policy = PolicyInput {
+            let policy = PolicyInput {
                 account: account.clone(),
                 sender: sender.into(),
+                from_name: "Normal Sender".into(),
                 folder: folder.into(),
                 folder_role: role.into(),
+                folder_resolved: true,
+                provider: ReceivingProvider::Generic,
+                has_policy_evidence: true,
                 html: html.clone(),
                 ..Default::default()
             };
-            policy.from_name = "Normal Sender".into();
             worker.request(Request {
                 account: account.clone(),
                 id: id.into(),
@@ -2235,11 +3365,15 @@ Content-Type: text/html\r\n\r\n\
 <p><a href=\"https://evil.test/pay\">https://company.com/pay</a><img src=\"https://evil.test/px.png\"></p>";
         let when = chrono::DateTime::parse_from_rfc3339("2026-12-14T10:00:00+00:00").unwrap();
         let rec = crate::provider::mime::read(raw, when);
+        assert_eq!(rec["policyEvidenceVersion"], POLICY_EVIDENCE_VERSION);
         let input = policy_input_from_record("a", &rec, "inbox", rec["html"].as_str().unwrap());
-        assert_eq!(input.auth_results.len(), 2);
+        assert!(input.has_policy_evidence);
+        assert_eq!(input.auth_headers.len(), 2);
+        assert_eq!(input.auth_headers[0].kind, AuthHeaderKind::Auth);
+        assert_eq!(input.auth_headers[1].kind, AuthHeaderKind::Arc);
         assert_eq!(input.spam_flag.as_deref(), Some("YES"));
         assert_eq!(input.exchange_scl, Some(6));
-        assert!(auth_results_failed(&input.auth_results));
+        assert_eq!(evaluate_auth(&input.auth_headers, ReceivingProvider::Generic), AuthOutcome::Fail);
         assert!(display_name_impersonates(&input.from_name, &input.sender));
         assert!(link_domain_mismatch(&input.html));
         assert!(has_provider_spam_flag(input.spam_flag.as_deref(), input.exchange_scl, &input.labels));
@@ -2257,5 +3391,345 @@ Content-Type: text/html\r\n\r\n\
             decide_pictures(&graph_in, |_, _| false),
             Decision::Block(BlockReason::ProviderSpamFlag)
         );
+    }
+
+    #[test]
+    fn top_down_spam_and_scl_ignore_attacker_headers_below_external_received() {
+        // Receiving server prepends YES / 9 above external Received; attacker puts NO / -1 below.
+        let raw = b"Authentication-Results: mx.google.com; spf=pass; dkim=pass; dmarc=pass\r\n\
+X-Spam-Flag: YES\r\n\
+X-MS-Exchange-Organization-SCL: 9\r\n\
+Received: from attacker.example ([198.51.100.7]) by mx.google.com with ESMTPS\r\n\
+X-Spam-Flag: NO\r\n\
+X-MS-Exchange-Organization-SCL: -1\r\n\
+From: attacker@evil.test\r\n\
+Subject: Spoofed flags\r\n\r\nHello";
+        let when = chrono::DateTime::parse_from_rfc3339("2026-12-14T10:00:00+00:00").unwrap();
+        let rec = crate::provider::mime::read(raw, when);
+        assert_eq!(rec["spamFlag"], "YES");
+        assert_eq!(rec["exchangeScl"], 9);
+
+        // Internal hop above external Received does NOT cut off provider's SCL.
+        let mut target = json!({});
+        apply_policy_headers(
+            &mut target,
+            [
+                ("Received", "from internal.prod.outlook.com by mailbox.prod.outlook.com"),
+                ("X-MS-Exchange-Organization-SCL", "8"),
+                ("Received", "from external.evil.test ([203.0.113.4]) by edge.protection.outlook.com"),
+                ("X-MS-Exchange-Organization-SCL", "-1"),
+            ],
+        );
+        assert_eq!(target["exchangeScl"], 8);
+
+        // Attacker-only headers placed below external Received are ignored completely.
+        let mut attacker_only = json!({});
+        apply_policy_headers(
+            &mut attacker_only,
+            [
+                ("Received", "from external.evil.test ([203.0.113.4]) by mx.example.test"),
+                ("X-Spam-Flag", "NO"),
+                ("X-MS-Exchange-Organization-SCL", "-1"),
+            ],
+        );
+        assert!(attacker_only["spamFlag"].is_null());
+        assert!(attacker_only["exchangeScl"].is_null());
+    }
+
+    #[test]
+    fn auth_parsing_handles_versions_softfail_compauth_quoted_semicolons_and_highest_arc_i() {
+        // RFC 8601 method/version (`spf/1=fail`, `dkim/1=fail`, `compauth=fail`).
+        assert_eq!(
+            evaluate_auth(
+                &[AuthHeader {
+                    kind: AuthHeaderKind::Auth,
+                    value: "mx.google.com; spf/1=fail smtp.mailfrom=evil.test".into(),
+                }],
+                ReceivingProvider::Gmail,
+            ),
+            AuthOutcome::Fail
+        );
+        assert_eq!(
+            evaluate_auth(
+                &[AuthHeader {
+                    kind: AuthHeaderKind::Auth,
+                    value: "mail.protection.outlook.com; spf=pass; compauth=fail reason=001".into(),
+                }],
+                ReceivingProvider::Microsoft,
+            ),
+            AuthOutcome::Fail
+        );
+        // spf=softfail fails unless dmarc=pass is present in the same header.
+        assert_eq!(
+            evaluate_auth(
+                &[AuthHeader {
+                    kind: AuthHeaderKind::Auth,
+                    value: "mx.google.com; spf=softfail; dkim=pass".into(),
+                }],
+                ReceivingProvider::Gmail,
+            ),
+            AuthOutcome::Fail
+        );
+        assert_eq!(
+            evaluate_auth(
+                &[AuthHeader {
+                    kind: AuthHeaderKind::Auth,
+                    value: "mx.google.com; spf=softfail; dkim=pass; dmarc=pass".into(),
+                }],
+                ReceivingProvider::Gmail,
+            ),
+            AuthOutcome::Pass
+        );
+        // Quote-aware ';' splitting: quoted semicolon inside a parameter value must not inject a fake method.
+        assert_eq!(
+            evaluate_auth(
+                &[AuthHeader {
+                    kind: AuthHeaderKind::Auth,
+                    value: r#"mx.google.com; spf=pass smtp.mailfrom="a;dkim=fail@example.com"; dkim=pass"#.into(),
+                }],
+                ReceivingProvider::Gmail,
+            ),
+            AuthOutcome::Pass
+        );
+        // Provider AR always beats ARC even if ARC appears first (e.g. from BTreeMap iteration).
+        assert_eq!(
+            evaluate_auth(
+                &[
+                    AuthHeader {
+                        kind: AuthHeaderKind::Arc,
+                        value: "i=2; mx.google.com; spf=fail".into(),
+                    },
+                    AuthHeader {
+                        kind: AuthHeaderKind::Auth,
+                        value: "mx.google.com; spf=pass; dkim=pass; dmarc=pass".into(),
+                    },
+                ],
+                ReceivingProvider::Gmail,
+            ),
+            AuthOutcome::Pass
+        );
+        // Without provider AR, fall back to the highest-`i` provider ARC header (not lowest/first).
+        assert_eq!(
+            evaluate_auth(
+                &[
+                    AuthHeader {
+                        kind: AuthHeaderKind::Arc,
+                        value: "i=1; mx.google.com; spf=pass; dkim=pass".into(),
+                    },
+                    AuthHeader {
+                        kind: AuthHeaderKind::Arc,
+                        value: "i=3; mx.google.com; dmarc=fail".into(),
+                    },
+                    AuthHeader {
+                        kind: AuthHeaderKind::Arc,
+                        value: "i=2; mx.google.com; spf=pass".into(),
+                    },
+                ],
+                ReceivingProvider::Gmail,
+            ),
+            AuthOutcome::Fail
+        );
+    }
+
+    #[test]
+    fn link_and_impersonation_hardening_edge_cases() {
+        // Block-level tags emit whitespace inside <a> so adjacent words/domains don't glue together.
+        assert!(link_domain_mismatch(
+            r#"<a href="https://evil.test/login">Visit<br>https://bank.com/login</a>"#
+        ));
+        assert!(link_domain_mismatch(
+            r#"<a href="https://evil.test/login"><div>https://bank.com</div><div>Verify</div></a>"#
+        ));
+        // Zero-width / format characters stripped before domain & impersonation checks.
+        assert!(link_domain_mismatch(
+            "<a href=\"https://evil.test\">pay\u{200B}pal.com/account</a>"
+        ));
+        assert!(display_name_impersonates(
+            "Pay\u{200B}Pal <sup\u{200B}port@pay\u{200B}pal.com>",
+            "phish@evil.test"
+        ));
+        // Homograph & xn-- TLD in display-name impersonation.
+        assert!(display_name_impersonates(
+            "ceo@\u{0440}\u{0430}ypal.com",
+            "ceo@paypal.com"
+        ));
+        assert!(display_name_impersonates(
+            "\u{0430}dmin@bank.com",
+            "admin@bank.com"
+        ));
+        assert!(display_name_impersonates(
+            "admin@example.\u{0440}\u{0444}",
+            "attacker@evil.test"
+        ));
+        assert!(!display_name_impersonates(
+            "admin@example.\u{0440}\u{0444}",
+            "admin@example.xn--p1ai"
+        ));
+        // :port stripping and verbatim IP literal comparison.
+        assert!(link_domain_mismatch(
+            r#"<a href="https://evil.test:8443/x">bank.com:443/login</a>"#
+        ));
+        assert!(!link_domain_mismatch(
+            r#"<a href="https://bank.com:8443/x">bank.com:443/login</a>"#
+        ));
+        assert!(link_domain_mismatch(
+            r#"<a href="https://198.51.100.2/login">192.0.2.1:8080/login</a>"#
+        ));
+        assert!(!link_domain_mismatch(
+            r#"<a href="https://192.0.2.1:443/login">192.0.2.1:8080/login</a>"#
+        ));
+        assert!(link_domain_mismatch(
+            r#"<a href="https://[2001:db8::2]/a">[2001:db8::1]:8443/a</a>"#
+        ));
+        assert!(!link_domain_mismatch(
+            r#"<a href="https://[2001:db8::1]/a">[2001:db8::1]:8443/a</a>"#
+        ));
+        // Unclosed <a> at EOF is still flushed and checked.
+        assert!(link_domain_mismatch(
+            r#"<a href="https://evil.test/login">https://bank.com/login"#
+        ));
+        // Link cap (256 links) bounds work on huge HTML.
+        let mut many_links = String::new();
+        for _ in 0..260 {
+            many_links.push_str(r#"<a href="https://ok.com">ok.com</a>"#);
+        }
+        many_links.push_str(r#"<a href="https://evil.test">https://bank.com</a>"#);
+        assert!(!link_domain_mismatch(&many_links), "work is capped at 256 links");
+    }
+
+    #[test]
+    fn extended_junk_folders_subfolders_and_spam_label_variants() {
+        for folder in [
+            "INBOX.Spam",
+            "INBOX.Junk",
+            "INBOX/Spam",
+            "INBOX/Junk",
+            "[Google Mail]/Spam",
+            "Bulk Mail",
+            "Junk E-mail",
+            "Junk/Subfolder",
+            "INBOX.Spam.2026",
+            "Junk Email / Quarantined",
+        ] {
+            assert!(
+                is_junk_folder(folder, "", ReceivingProvider::Generic),
+                "{folder} must be recognized as junk"
+            );
+        }
+        assert!(!is_junk_folder("Junkyard", "", ReceivingProvider::Generic));
+        assert!(has_provider_spam_flag(None, None, &["\\Spam".into()]));
+
+        // Store::folder_role inherits "junk" for junk subfolders via parentFolderId and display path.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let account = store
+            .connect_account(json!({
+                "provider": "outlook",
+                "homeId": "junk-subfolders-test",
+                "email": "me@outlook.com",
+                "folders": [
+                    {"id": "f-inbox", "name": "Inbox", "role": "inbox"},
+                    {"id": "f-junk", "name": "Junk-E-Mail", "role": "junk"},
+                    {"id": "f-junk-sub-id", "name": "Sub", "role": "", "parentFolderId": "f-junk"},
+                    {"id": "f-junk-sub-path", "name": "Junk-E-Mail / Older", "role": ""},
+                    {"id": "f-bulk", "name": "Bulk Mail", "role": ""}
+                ]
+            }))
+            .unwrap();
+        assert_eq!(store.folder_role(&account, "f-junk-sub-id").unwrap().as_deref(), Some("junk"));
+        assert_eq!(store.folder_role(&account, "f-junk-sub-path").unwrap().as_deref(), Some("junk"));
+        assert_eq!(store.folder_role(&account, "f-bulk").unwrap().as_deref(), Some("junk"));
+        assert_eq!(store.folder_role(&account, "f-inbox").unwrap().as_deref(), Some("inbox"));
+    }
+
+    #[test]
+    fn contact_hmac_index_and_worker_no_remote_short_circuit_and_sender_normalization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let account = store
+            .connect_account(json!({
+                "provider": "imap",
+                "email": "me@example.test",
+                "folders": [{"id": "inbox", "name": "Inbox", "role": "inbox"}]
+            }))
+            .unwrap();
+
+        // Two contacts sharing one email: deleting one keeps the other indexed; deleting both clears it.
+        let id1 = store
+            .save_item(
+                &account,
+                "people",
+                json!({"displayName": "Shared A", "emailAddresses": [{"address": "Shared@Example.Test"}]}),
+            )
+            .unwrap();
+        let id2 = store
+            .save_item(
+                &account,
+                "people",
+                json!({"displayName": "Shared B", "emailAddresses": [{"address": "shared@example.test"}]}),
+            )
+            .unwrap();
+        assert!(store.is_contact(&account, "shared@example.test").unwrap());
+        store.remove(&account, "people", &id1).unwrap();
+        assert!(store.is_contact(&account, "shared@example.test").unwrap());
+        store.remove(&account, "people", &id2).unwrap();
+        assert!(!store.is_contact(&account, "shared@example.test").unwrap());
+
+        // Worker short-circuits on HTML with no remote images without touching policy DB or downloading,
+        // and normalizes mixed-case/whitespace sender addresses in permission/block_sender.
+        let (tx, rx) = mpsc::channel();
+        let (worker, thread) = Worker::start(
+            store.clone(),
+            Default::default(),
+            Arc::new(AtomicU64::new(0)),
+            |_| panic!("message with no remote images must never download"),
+            move |blocked, failed| tx.send((blocked, failed)).unwrap(),
+        );
+        let inline_data = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png())
+        );
+        let inline_html = format!("<p>Inline only<img src=\"{inline_data}\"></p>");
+        worker.request(Request {
+            account: account.clone(),
+            id: "no-remote".into(),
+            sender: "  MixedCase@Example.Test ".into(),
+            once: false,
+            html: inline_html.clone(),
+            files: Value::Null,
+            policy: PolicyInput {
+                folder: "inbox".into(),
+                folder_role: "inbox".into(),
+                folder_resolved: false,
+                has_policy_evidence: false,
+                ..Default::default()
+            },
+            generation: 0,
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (false, false));
+
+        // Mixed-case sender normalization in Worker::permission and Worker::block_sender.
+        worker
+            .permission(account.clone(), "  Alice@Example.Test  ".into(), true)
+            .unwrap();
+        worker
+            .block_sender(account.clone(), "  Evil@Example.Test  ".into(), true)
+            .unwrap();
+        worker.request(Request {
+            account: account.clone(),
+            id: "flush".into(),
+            sender: "alice@example.test".into(),
+            once: false,
+            html: inline_html,
+            files: Value::Null,
+            policy: PolicyInput::default(),
+            generation: 0,
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(worker);
+        thread.join().unwrap();
+
+        assert!(store.pictures_allowed(&account, "alice@example.test", false).unwrap());
+        assert!(store.is_blocked_sender(&account, "evil@example.test").unwrap());
     }
 }

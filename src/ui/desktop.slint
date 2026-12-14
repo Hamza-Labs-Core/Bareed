@@ -290,12 +290,35 @@ export component InfoBar inherits Rectangle {
     property <length> pad: 8px;
     property <length> gap: 4px;
     property <length> icon-size: 14px;
-    property <length> max-a1: max(76px, min(168px, root.width * 0.28));
-    property <length> max-a2: max(92px, min(190px, root.width * 0.32));
-    property <length> a1-w: root.has-a1 ? a1.width : 0px;
-    property <length> a2-w: root.has-a2 ? a2.width : 0px;
-    property <length> actions-w: root.a1-w + root.a2-w + (root.has-a1 && root.has-a2 ? root.gap : 0px);
+    property <length> pair-gap: (root.has-a1 && root.has-a2) ? root.gap : 0px;
+    property <length> min-msg-w: min(80px, max(0px, root.width * 0.28));
+    property <length> actions-budget: max(
+        0px,
+        root.width - 2 * root.pad - root.icon-size - 7px
+            - ((root.has-a1 || root.has-a2) ? 8px : 0px)
+            - root.min-msg-w
+    );
+    property <length> net-budget: max(0px, root.actions-budget - root.pair-gap);
+    property <length> nat-a1: root.has-a1 ? min(168px, a1-measure.preferred-width + 8px) : 0px;
+    property <length> nat-a2: root.has-a2 ? min(180px, a2-measure.preferred-width + 8px) : 0px;
+    property <length> sum-nat: root.nat-a1 + root.nat-a2;
+    property <length> a1-w: root.has-a1
+        ? (root.sum-nat > root.net-budget && root.sum-nat > 0px
+            ? root.net-budget * (root.nat-a1 / root.sum-nat)
+            : root.nat-a1)
+        : 0px;
+    property <length> a2-w: root.has-a2
+        ? (root.sum-nat > root.net-budget && root.sum-nat > 0px
+            ? max(0px, root.net-budget - root.a1-w)
+            : root.nat-a2)
+        : 0px;
+    property <length> actions-w: root.a1-w + root.a2-w + root.pair-gap;
+    property <length> a2-pos-x: root.rtl ? root.pad : root.width - root.pad - root.a2-w;
+    property <length> a1-pos-x: root.rtl
+        ? root.pad + root.a2-w + root.pair-gap
+        : root.width - root.pad - root.a2-w - root.pair-gap - root.a1-w;
     height: 30px;
+    clip: true;
     border-radius: 5px;
     border-width: 1px;
     border-color: root.emphasized ? Colors.accent.transparentize(Colors.dark ? 0.5 : 0.65) : Colors.edge;
@@ -306,13 +329,15 @@ export component InfoBar inherits Rectangle {
     out property <length> icon-width: glyph.width;
     out property <length> message-x: msg.x;
     out property <length> message-width: msg.width;
-    out property <length> action1-x: a1.x;
-    out property <length> action1-width: a1.width;
-    out property <length> action2-x: a2.x;
-    out property <length> action2-width: a2.width;
+    out property <length> action1-x: root.a1-pos-x;
+    out property <length> action1-width: root.a1-w;
+    out property <length> action2-x: root.a2-pos-x;
+    out property <length> action2-width: root.a2-w;
     out property <length> bar-height: self.height;
-    out property <string> action1-label: a1.accessible-label;
-    out property <string> action2-label: a2.accessible-label;
+    out property <string> action1-label: root.has-a1 ? (root.action1-hint != "" ? root.action1-hint : root.action1-text) : "";
+    out property <string> action2-label: root.has-a2 ? (root.action2-hint != "" ? root.action2-hint : root.action2-text) : "";
+    a1-measure := Text { visible: false; width: 0px; height: 0px; text: root.action1-text; font-size: 11.5px; font-weight: 600; }
+    a2-measure := Text { visible: false; width: 0px; height: 0px; text: root.action2-text; font-size: 11.5px; font-weight: 600; }
     glyph := Image {
         width: root.icon-size;
         height: root.icon-size;
@@ -338,26 +363,51 @@ export component InfoBar inherits Rectangle {
         horizontal-alignment: root.rtl ? right : left;
         overflow: elide;
     }
-    a1 := InfoLink {
-        visible: root.has-a1;
+    property <int> msg-tip-request: -1;
+    function schedule-msg-tip() {
+        if (root.message != "") {
+            Tips.dismiss();
+            msg-tip-request = Tips.generation;
+        }
+    }
+    function cancel-msg-tip() { if (msg-tip-request == Tips.generation) { Tips.dismiss(); } }
+    Timer {
+        interval: 500ms;
+        running: root.msg-tip-request == Tips.generation && Tips.message == "";
+        triggered => {
+            if (root.msg-tip-request == Tips.generation && msg-hit.has-hover) {
+                Tips.center = msg.absolute-position.x + msg.width / 2;
+                Tips.top = root.absolute-position.y;
+                Tips.bottom = Tips.top + root.height;
+                Tips.message = root.message;
+            }
+        }
+    }
+    msg-hit := TouchArea {
+        x: msg.x;
+        y: 0px;
+        width: msg.width;
+        height: parent.height;
+        changed has-hover => { if (self.has-hover) { root.schedule-msg-tip(); } else { root.cancel-msg-tip(); } }
+    }
+    if root.has-a1: InfoLink {
         text: root.action1-text;
         hint: root.action1-hint;
         emphasized: root.emphasized;
-        max-link-width: root.max-a1;
+        max-link-width: root.a1-w;
+        width: root.a1-w;
         y: 4px;
-        x: root.rtl
-            ? root.pad + root.a2-w + (root.has-a2 ? root.gap : 0px)
-            : root.width - root.pad - root.a2-w - (root.has-a2 ? root.gap : 0px) - self.width;
+        x: root.a1-pos-x;
         trigger => { root.action1(); }
     }
-    a2 := InfoLink {
-        visible: root.has-a2;
+    if root.has-a2: InfoLink {
         text: root.action2-text;
         hint: root.action2-hint;
         emphasized: root.emphasized;
-        max-link-width: root.max-a2;
+        max-link-width: root.a2-w;
+        width: root.a2-w;
         y: 4px;
-        x: root.rtl ? root.pad : root.width - root.pad - self.width;
+        x: root.a2-pos-x;
         trigger => { root.action2(); }
     }
 }
@@ -400,6 +450,8 @@ export component Desktop inherits Window {
     in property <bool> trusted-pictures;
     in property <bool> known-sender;
     in property <string> picture-sender;
+    in property <string> picture-block-reason;
+    in property <bool> junk-message;
     in property <bool> ask-before-pictures;
     in property <bool> rtl;
     callback toggle-ask-pictures(bool);
@@ -1378,27 +1430,92 @@ export component Desktop inherits Window {
                                     action1-hint: @tr("Download attachments");
                                     action1 => { root.cmd("Download attachments"); }
                                 }
-                                if root.attachment-note != "": InfoBar {
-                                    icon: @image-url("icons/attach.svg");
-                                    message: root.attachment-note;
-                                    rtl: root.rtl;
+                                if root.attachment-note != "": Rectangle {
+                                    border-radius: 5px;
+                                    border-width: 1px;
+                                    border-color: Colors.edge;
+                                    background: Colors.list;
+                                    accessible-role: text;
+                                    accessible-label: root.attachment-note;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        padding-top: 6px;
+                                        padding-bottom: 6px;
+                                        spacing: 7px;
+                                        if !root.rtl: Rectangle {
+                                            width: 14px;
+                                            Image { width: 14px; height: 14px; y: 1px; source: @image-url("icons/attach.svg"); colorize: Colors.accent; }
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: root.attachment-note;
+                                            font-size: 11.5px;
+                                            color: Colors.body;
+                                            horizontal-alignment: root.rtl ? right : left;
+                                            wrap: word-wrap;
+                                        }
+                                        if root.rtl: Rectangle {
+                                            width: 14px;
+                                            Image { width: 14px; height: 14px; y: 1px; source: @image-url("icons/attach.svg"); colorize: Colors.accent; }
+                                        }
+                                    }
                                 }
                             }
-                            if root.focus-open && root.trusted-pictures: InfoBar {
+                            if root.focus-open && root.trusted-pictures && !root.junk-message: InfoBar {
                                 message: @tr("Pictures from this sender are allowed");
                                 rtl: root.rtl;
                                 action1-text: @tr("Block pictures");
                                 action1-hint: @tr("Block pictures from this sender");
                                 action1 => { root.cmd("Block pictures"); }
                             }
-                            if root.focus-open && root.blocked-pictures: InfoBar {
-                                message: @tr("Pictures blocked for your privacy");
+                            if root.focus-open && (root.junk-message || (root.blocked-pictures && root.picture-block-reason == "junk")): InfoBar {
+                                icon: @image-url("icons/junk.svg");
+                                emphasized: true;
+                                message: @tr("This message was identified as junk. Pictures and links are disabled.");
+                                rtl: root.rtl;
+                                action1-text: @tr("Not junk");
+                                action1-hint: @tr("Move this message out of Junk to Inbox");
+                                action1 => { root.cmd("Not junk"); }
+                            }
+                            if root.focus-open && !root.junk-message && root.blocked-pictures && root.picture-block-reason == "blocked-sender": InfoBar {
+                                icon: @image-url("icons/junk.svg");
+                                emphasized: true;
+                                message: @tr("This sender is blocked. Pictures were blocked to help protect your privacy.");
+                                rtl: root.rtl;
+                                action1-text: root.known-sender ? @tr("Unblock sender") : "";
+                                action1-hint: root.picture-sender != ""
+                                    ? @tr("Unblock {}", root.picture-sender)
+                                    : @tr("Unblock this sender");
+                                action1 => { root.cmd("Unblock sender"); }
+                            }
+                            if root.focus-open && !root.junk-message && root.blocked-pictures && root.picture-block-reason == "suspicious": InfoBar {
+                                emphasized: true;
+                                message: @tr("This message may be suspicious. Pictures were blocked to help protect your privacy.");
                                 rtl: root.rtl;
                                 action1-text: @tr("Download pictures");
                                 action1-hint: @tr("Download pictures for this message");
-                                action2-text: root.known-sender
-                                    ? (root.picture-sender != "" ? @tr("Always allow from {}", root.picture-sender) : @tr("Always allow from this sender"))
-                                    : "";
+                                action1 => { root.cmd("Download pictures"); }
+                            }
+                            if root.focus-open && !root.junk-message && root.blocked-pictures && root.picture-block-reason == "unverified": InfoBar {
+                                message: @tr("Pictures were blocked until this message can be verified.");
+                                rtl: root.rtl;
+                                action1-text: @tr("Download pictures");
+                                action1-hint: @tr("Download pictures for this message");
+                                action1 => { root.cmd("Download pictures"); }
+                            }
+                            if root.focus-open && !root.junk-message && root.blocked-pictures
+                                && root.picture-block-reason != "junk"
+                                && root.picture-block-reason != "blocked-sender"
+                                && root.picture-block-reason != "suspicious"
+                                && root.picture-block-reason != "unverified": InfoBar {
+                                message: root.picture-block-reason == "picture-blocked"
+                                    ? @tr("Pictures from this sender are blocked.")
+                                    : @tr("Pictures blocked for your privacy");
+                                rtl: root.rtl;
+                                action1-text: @tr("Download pictures");
+                                action1-hint: @tr("Download pictures for this message");
+                                action2-text: root.known-sender ? @tr("Always allow sender") : "";
                                 action2-hint: root.picture-sender != ""
                                     ? @tr("Always allow pictures from {}", root.picture-sender)
                                     : @tr("Always allow pictures from this sender");
@@ -1407,9 +1524,9 @@ export component Desktop inherits Window {
                             }
                             if root.focus-open && root.body-blocks.length > 0: VerticalLayout {spacing:6px;
                                 for block in root.body-blocks: VerticalLayout {spacing:4px;
-                                    if block.has-text: StyledText { text:block.text;default-color:Colors.body;link-color:Colors.accent;default-font-size:14px;selectable:true;
+                                    if block.has-text: StyledText { text:block.text;default-color:Colors.body;link-color:root.junk-message ? Colors.muted : Colors.accent;default-font-size:14px;selectable:true;
                                         accessible-role:text;accessible-label:block.label;
-                                        link-clicked(url)=>{root.open-link(url);} }
+                                        link-clicked(url)=>{ if (!root.junk-message) { root.open-link(url); } } }
                                     if block.failed: InfoBar {
                                         message: @tr("Picture unavailable");
                                         rtl: root.rtl;
@@ -1422,8 +1539,8 @@ export component Desktop inherits Window {
                                 }
                             }
                             if root.focus-open && root.body-blocks.length == 0 && !root.rich: Text{text:root.body;color:Colors.body;font-size:14px;wrap:word-wrap;}
-                            if root.focus-open && root.body-blocks.length == 0 && root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:Colors.accent;default-font-size:14px;selectable:true;
-                                accessible-role:text;accessible-label:root.body;link-clicked(url)=>{root.open-link(url);}}
+                            if root.focus-open && root.body-blocks.length == 0 && root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:root.junk-message ? Colors.muted : Colors.accent;default-font-size:14px;selectable:true;
+                                accessible-role:text;accessible-label:root.body;link-clicked(url)=>{ if (!root.junk-message) { root.open-link(url); } }}
                             if root.needs-mailbox && !root.has-account: HorizontalLayout { alignment:start; spacing:8px;
                                 Action { text:"Add account"; primary:true; height:36px; trigger=>{root.cmd("Add account");} }
                             }
@@ -1490,25 +1607,31 @@ export component Desktop inherits Window {
                                         return reject;
                                     }
                                 }
-                                HorizontalLayout { padding-left: 6px; padding-right: 10px; spacing: 8px; alignment: start;
-                                    Rectangle {
-                                        y: 8px;
-                                        width: 16px;
-                                        height: 16px;
-                                        border-radius: 4px;
-                                        border-width: 1.5px;
-                                        border-color: root.ask-before-pictures ? Colors.accent : Colors.muted;
-                                        background: root.ask-before-pictures ? Colors.accent : transparent;
-                                        if root.ask-before-pictures: Text {
-                                            text: "✓";
-                                            color: Colors.dark ? #1d1633 : white;
-                                            font-size: 11px;
-                                            font-weight: 700;
-                                            horizontal-alignment: center;
-                                            vertical-alignment: center;
-                                        }
+                                Rectangle {
+                                    x: root.rtl ? parent.width - 6px - self.width : 6px;
+                                    y: 8px;
+                                    width: 16px;
+                                    height: 16px;
+                                    border-radius: 4px;
+                                    border-width: 1.5px;
+                                    border-color: root.ask-before-pictures ? Colors.accent : Colors.muted;
+                                    background: root.ask-before-pictures ? Colors.accent : transparent;
+                                    if root.ask-before-pictures: Text {
+                                        text: "✓";
+                                        color: Colors.dark ? #1d1633 : white;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
                                     }
-                                    Label { text: @tr("Ask before downloading pictures"); font-weight: 500; }
+                                }
+                                Label {
+                                    x: root.rtl ? 10px : 30px;
+                                    width: max(0px, parent.width - 40px);
+                                    height: parent.height;
+                                    text: @tr("Ask before downloading pictures");
+                                    font-weight: 500;
+                                    horizontal-alignment: root.rtl ? right : left;
                                 }
                                 ask-hit := TouchArea {
                                     mouse-cursor: pointer;

@@ -1893,6 +1893,8 @@ impl Workspace {
         ui.set_trusted_pictures(false);
         ui.set_known_sender(false);
         ui.set_picture_sender("".into());
+        ui.set_picture_block_reason("".into());
+        ui.set_junk_message(false);
         ui.set_text_previous(false);
         ui.set_text_next(false);
         ui.set_attachments(model(vec![]));
@@ -1942,6 +1944,8 @@ impl Workspace {
         ui.set_trusted_pictures(false);
         ui.set_known_sender(false);
         ui.set_picture_sender("".into());
+        ui.set_picture_block_reason("".into());
+        ui.set_junk_message(false);
         ui.set_text_previous(false);
         ui.set_text_next(false);
         ui.set_picked(-1);
@@ -2022,6 +2026,34 @@ impl Workspace {
                             }
                         }
                         body = val(&v, "/body/content");
+                        let msg_folder = val(&v, "/folder");
+                        let folder_role = self
+                            .current()
+                            .folders
+                            .iter()
+                            .find(|f| f.0 == msg_folder)
+                            .map(|f| f.2.as_str())
+                            .unwrap_or("");
+                        let provider = if self.current().provider == "proton-native" {
+                            crate::pictures::ReceivingProvider::Proton
+                        } else {
+                            crate::pictures::ReceivingProvider::Generic
+                        };
+                        let is_junk = v["isJunk"] == true
+                            || v["junk"] == true
+                            || crate::pictures::is_junk_folder(&msg_folder, folder_role, provider)
+                            || v["gmailLabels"].as_array().is_some_and(|arr| {
+                                arr.iter().any(|l| {
+                                    l.as_str().is_some_and(|s| {
+                                        s.eq_ignore_ascii_case("\\junk")
+                                            || s.eq_ignore_ascii_case("$junk")
+                                    })
+                                })
+                            });
+                        ui.set_junk_message(is_junk);
+                        if is_junk {
+                            ui.set_picture_block_reason("junk".into());
+                        }
                         self.show_attachments(&v, ui);
                         let formatted = val(&v, "/richBody");
                         if !formatted.is_empty() {
@@ -2291,6 +2323,42 @@ impl Workspace {
                     self.open_row(i, ui)?;
                     self.consent = None;
                 }
+            }
+            "Block sender" | "Unblock sender" if self.section == "Mail" => {
+                if id.is_empty() {
+                    return Err("Select an item first.".into());
+                }
+                let sender = val(&v, "/from/emailAddress/address").trim().to_lowercase();
+                if sender.is_empty() {
+                    return Err("This message has no sender address.".into());
+                }
+                let block = action == "Block sender";
+                self.reader
+                    .block_sender(self.current().id.clone(), sender.clone(), block)?;
+                if let Some(i) = self.picked_row() {
+                    self.open_row(i, ui)?;
+                }
+                ui.set_status(
+                    if block {
+                        format!("Blocked sender {sender}.")
+                    } else {
+                        format!("Unblocked sender {sender}.")
+                    }
+                    .into(),
+                );
+            }
+            "Not junk" if self.section == "Mail" => {
+                if id.is_empty() {
+                    return Err("Select an item first.".into());
+                }
+                let inbox = self
+                    .role("inbox")
+                    .ok_or("Inbox folder is not available for this account.")?;
+                return Ok(Some(json!({
+                    "op": "mail",
+                    "id": id,
+                    "body": {"type": "move", "value": inbox, "notJunk": true}
+                })));
             }
             "Next text" | "Previous text" => {
                 self.text_part = if action == "Next text" {
@@ -2565,6 +2633,32 @@ impl Workspace {
                     actions.push("Unsnooze");
                 }
                 actions.push("Move");
+                if self.selected.is_object() {
+                    let msg_folder = val(&self.selected, "/folder");
+                    let role = self
+                        .current()
+                        .folders
+                        .iter()
+                        .find(|f| f.0 == msg_folder)
+                        .map(|f| f.2.as_str())
+                        .unwrap_or("");
+                    let provider = if self.current().provider == "proton-native" {
+                        crate::pictures::ReceivingProvider::Proton
+                    } else {
+                        crate::pictures::ReceivingProvider::Generic
+                    };
+                    if self.selected["isJunk"] == true
+                        || crate::pictures::is_junk_folder(&msg_folder, role, provider)
+                    {
+                        actions.push("Not junk");
+                    }
+                    if !val(&self.selected, "/from/emailAddress/address")
+                        .trim()
+                        .is_empty()
+                    {
+                        actions.push("Block sender");
+                    }
+                }
                 if inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected) {
                     let row = self.picked_row().and_then(|i| self.entries.get(i));
                     if inbox_move_direction(self.focused_enabled && ui.get_search().trim().is_empty(), &self.inbox_tab, row) == crate::focused::OTHER {
@@ -3774,6 +3868,10 @@ impl Workspace {
         }
         Ok(())
     }
+    /// Cancels any in-flight or queued picture load (called when Privacy is tightened).
+    pub fn cancel_pending_pictures(&self) {
+        self.reader.cancel_pictures();
+    }
     /// The list row picked, by its message and kind.
     fn picked_row(&self) -> Option<usize> {
         self.entries
@@ -4460,7 +4558,8 @@ const ROW_ACTIONS: &[&str] = &[
 /// message): they need its detail, not the one shown before it.
 const DETAIL_ACTIONS: &[&str] = &[
     "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
-    "Download attachments", "Categorize", "Download pictures", "Always allow pictures", "Block pictures", "Edit time", "Send now",
+    "Download attachments", "Categorize", "Download pictures", "Always allow pictures", "Block pictures",
+    "Block sender", "Unblock sender", "Not junk", "Edit time", "Send now",
     "Cancel send", "Cancel & edit",
     "Print",
     "Move to Focused", "Move to Other", "Always move to Focused", "Always move to Other",

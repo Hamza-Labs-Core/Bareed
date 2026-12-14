@@ -990,7 +990,13 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
             top = top.max(u64::from(last));
             count += ids.len() as u64;
             let chunk = ids.as_slice();
-            let fetched = c.fetch(chunk, "(RFC822.SIZE FLAGS)")?;
+            let has_gm_labels = c.has("X-GM-EXT-1");
+            let head_items = if has_gm_labels {
+                "(RFC822.SIZE FLAGS X-GM-LABELS)"
+            } else {
+                "(RFC822.SIZE FLAGS)"
+            };
+            let fetched = c.fetch(chunk, head_items)?;
             if !chunk.iter().all(|uid| fetched.get(uid).is_some_and(|row| row.flags.is_some())) {
                 return Err("Incomplete IMAP flag list".into());
             }
@@ -1000,6 +1006,9 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                     let mut head = mime::flags(row.flags.as_deref().unwrap_or_default());
                     head["remote"] = json!(remote_key(&fid, validity, *uid as u64));
                     head["folder"] = json!(fid);
+                    if has_gm_labels {
+                        head["gmailLabels"] = json!(row.gmail_labels.as_deref().unwrap_or(&[]));
+                    }
                     if proton {
                         head.as_object_mut().unwrap().remove("categories");
                     } else if no_keywords {
@@ -1021,7 +1030,7 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
             // Bound aggregate literals, not just the number of UIDs. A large
             // message travels alone. Servers omitting SIZE get small batches.
             for batch in body_batches(&uids, &fetched) {
-                let items = if c.has("X-GM-EXT-1") {
+                let items = if has_gm_labels {
                     "(BODY.PEEK[] FLAGS INTERNALDATE X-GM-LABELS)"
                 } else {
                     "(BODY.PEEK[] FLAGS INTERNALDATE)"
@@ -1032,14 +1041,11 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                     let raw = row.body.as_ref().ok_or("Missing IMAP body")?;
                     let mut msg = mime::read(raw, received(&row));
                     let state = mime::flags(row.flags.as_deref().unwrap_or_default());
-                    for k in ["isRead", "flagged"] {
+                    for k in ["isRead", "flagged", "isJunk"] {
                         msg[k] = state[k].clone();
                     }
-                    if state["isJunk"] == true {
-                        msg["isJunk"] = json!(true);
-                    }
-                    if let Some(gm) = row.gmail_labels.as_ref().filter(|l| !l.is_empty()) {
-                        msg["gmailLabels"] = json!(gm);
+                    if has_gm_labels {
+                        msg["gmailLabels"] = json!(row.gmail_labels.as_deref().unwrap_or(&[]));
                     }
                     if !proton {
                         if no_keywords {
@@ -1281,9 +1287,17 @@ mod tests {
         assert_eq!(f[&7].body.as_deref(), Some(&b"hello"[..]));
         assert_eq!(received(&f[&7]).to_rfc3339(), "2026-12-10T08:00:00+00:00");
         // A UID alone confirms no flags; "FLAGS ()" confirms there are none.
-        let g = Imap::fetches(&[b"1 FETCH (UID 7)".to_vec(), b"2 FETCH (UID 8 FLAGS ())".to_vec()]).unwrap();
+        let g = Imap::fetches(&[
+            b"1 FETCH (UID 7)".to_vec(),
+            b"2 FETCH (UID 8 FLAGS () X-GM-LABELS ())".to_vec(),
+            b"3 FETCH (UID 9 FLAGS (\\Seen) X-GM-LABELS (\\Inbox \\Junk))".to_vec(),
+        ])
+        .unwrap();
         assert_eq!(g[&7].flags, None);
+        assert_eq!(g[&7].gmail_labels, None);
         assert_eq!(g[&8].flags.as_deref(), Some(&[][..]));
+        assert_eq!(g[&8].gmail_labels.as_deref(), Some(&[][..]));
+        assert_eq!(g[&9].gmail_labels.as_deref().unwrap(), ["\\Inbox", "\\Junk"]);
         let items = Parser::new(br#"LIST (\HasNoChildren \Sent) "/" {4}
 Sent"#).all().unwrap();
         assert_eq!(items[3], Item::Str(b"Sent".to_vec()));

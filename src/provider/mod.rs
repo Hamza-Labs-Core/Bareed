@@ -419,7 +419,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             }
             let token = val(&config, "/oauth/accessToken");
             // Sending and downloading files may move tens of megabytes.
-            let mut g = if op == "attachments" && data["inline"] == true {
+            let mut g = if (op == "attachments" && data["inline"] == true) || op == "policy-headers" {
                 // One background picture worker serves the whole reading pane.
                 graph::Graph::with_timeout(&token, env, 10)
             } else if matches!(op.as_str(), "send" | "attachments") {
@@ -445,6 +445,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"ok":true}))
                 }
                 "attachments" if data["inline"] == true => io.emit(&g.inline_pictures(&val(&data, "/remote"))?),
+                "policy-headers" => io.emit(&json!({"policy": g.policy_headers(&val(&data, "/remote"))?})),
                 "schedule-state" => io.emit(&json!({"state":g.schedule_state(&val(&data,"/remote"))?})),
                 "cancel-schedule" => {
                     let deadline = data["deadline"].as_i64().ok_or("Missing cancellation deadline")?;

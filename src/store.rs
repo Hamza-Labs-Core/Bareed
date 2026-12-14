@@ -128,6 +128,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "cat-rename",
     "categories",
     "calendars",
+    "contact",
     "conv",
     "convstat",
     "correspondent",
@@ -503,7 +504,21 @@ pub struct Store {
     /// and when it is stored; prevents a concurrent sync from wiping it with
     /// a stale list from Microsoft Graph.
     override_versions: Mutex<std::collections::HashMap<String, u64>>,
+    /// Live in-memory mirror of `settings/ask-before-pictures`, published
+    /// synchronously from the UI thread before background persistence finishes.
+    ask_before_pictures: std::sync::atomic::AtomicBool,
+    /// True once `settings/contact-index-done` has been verified or backfilled.
+    contact_index_ready: std::sync::atomic::AtomicBool,
 }
+/// Error returned when a per-account picture block/allow list reaches its 1,024-sender cap.
+#[derive(Debug)]
+pub struct PictureLimitReached;
+impl std::fmt::Display for PictureLimitReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The 1,024-sender picture list limit has been reached.")
+    }
+}
+impl std::error::Error for PictureLimitReached {}
 /// Per-transaction / per-batch cache of decrypted account metadata, deferred
 /// `tabstat` counter deltas, and sorted correspondent keys to write once at
 /// the end of the transaction after all record locks are held.
@@ -610,6 +625,10 @@ impl Store {
             }
         };
         let search_key = Sha256::digest(Zeroizing::new(bytes).as_slice()).into();
+        let ask_pictures = db
+            .get(key(&["settings", "ask-before-pictures"]))?
+            .as_deref()
+            == Some(b"1");
         let mut store = Self {
             kept_at_startup: false,
             db,
@@ -631,6 +650,8 @@ impl Store {
             category_accounts: Default::default(),
             event_locks: Default::default(),
             override_versions: Default::default(),
+            ask_before_pictures: std::sync::atomic::AtomicBool::new(ask_pictures),
+            contact_index_ready: std::sync::atomic::AtomicBool::new(false),
         };
         // Retire only the built-in account. Keep any user-created drafts and
         // organizer records in the encrypted profile, outside the account list.
@@ -659,6 +680,7 @@ impl Store {
         let focused_indexed = key(&["settings", "focused-index"]);
         if store.db.get(&focused_indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
             store.db.put(key(&["settings", "focused-correspondents-done"]), b"1")?;
+            store.db.put(key(&["settings", "outlook-correspondents-done"]), b"1")?;
             store.db.put(focused_indexed, b"1")?;
         }
         // Clean up expired print files from earlier runs at startup (Store::open runs off the UI thread).
@@ -861,7 +883,7 @@ impl Store {
         if self.db.get(&marker)?.as_deref() != Some(b"reseed") {
             return Ok(false);
         }
-        let finished = self.seed_legacy_correspondents_in(size, max_chunks)?;
+        let finished = self.seed_legacy_correspondents_in(size, max_chunks, false)?;
         if finished {
             self.finish_correspondent_seed(Some(&marker))?;
         }
@@ -871,6 +893,7 @@ impl Store {
         self.retrying(|| {
             let tx = self.tx();
             tx.put(key(&["settings", "focused-correspondents-done"]), b"1")?;
+            tx.put(key(&["settings", "outlook-correspondents-done"]), b"1")?;
             if let Some(marker) = migration {
                 tx.put(marker, b"1")?;
             }
@@ -1129,6 +1152,9 @@ impl Store {
             let id = latest_id();
             item["id"] = json!(id);
             tx.put(Self::record_key("sample", kind, &id), self.pack(&item))?;
+            if kind == "people" {
+                self.update_contact_index_tx(&tx, "sample", &id, None, Some(&item))?;
+            }
         }
         self.commit(tx)
     }
@@ -1358,12 +1384,15 @@ impl Store {
                 if item["categories"].is_array() {
                     item["categories"] = json!(crate::categories::names_of(&item));
                 }
-                let unchanged = if let Some(old) = tx.get_for_update(&k, true)? {
-                    let old_val = self.unpack(&old)?;
+                let old_val = tx
+                    .get_for_update(&k, true)?
+                    .map(|old| self.unpack(&old))
+                    .transpose()?;
+                let unchanged = if let Some(old_val) = &old_val {
                     if kind == "calendar" && tx.get(key(&["cal-dirty", account, id]))?.is_some() {
-                        item["categories"] = json!(crate::categories::names_of(&old_val));
+                        item["categories"] = json!(crate::categories::names_of(old_val));
                     }
-                    old_val == item
+                    *old_val == item
                 } else {
                     false
                 };
@@ -1372,8 +1401,21 @@ impl Store {
                     return Ok(());
                 }
                 tx.put(k, self.pack(&item))?;
+                if kind == "people" {
+                    self.update_contact_index_tx(&tx, account, id, old_val.as_ref(), Some(&item))?;
+                }
             } else {
+                let old_val = if kind == "people" {
+                    tx.get_for_update(&k, true)?
+                        .map(|old| self.unpack(&old))
+                        .transpose()?
+                } else {
+                    None
+                };
                 tx.delete(k)?;
+                if kind == "people" {
+                    self.update_contact_index_tx(&tx, account, id, old_val.as_ref(), None)?;
+                }
             }
             self.commit(tx)?;
             self.changed(kind);
@@ -1766,6 +1808,93 @@ impl Store {
     /// Domain-separated HMAC tag for `correspondent` keys.
     fn correspondent_tag(&self, addr: &str) -> String {
         self.keyed_tag(b"correspondent", addr)
+    }
+    /// Domain-separated HMAC tag for `contact` address index keys.
+    fn contact_tag(&self, addr: &str) -> String {
+        self.keyed_tag(b"contact", addr)
+    }
+    fn contact_emails(v: &Value) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for e in v["emailAddresses"].as_array().into_iter().flatten() {
+            let addr = val(e, "/address").trim().to_lowercase();
+            if !addr.is_empty() && addr.len() <= 320 && !addr.chars().any(char::is_control) {
+                out.insert(addr);
+            }
+        }
+        let direct = val(v, "/email").trim().to_lowercase();
+        if !direct.is_empty() && direct.len() <= 320 && !direct.chars().any(char::is_control) {
+            out.insert(direct);
+        }
+        out
+    }
+    /// Maintains the keyed HMAC index `contact/<scope>/<tag>/<id>` inside the
+    /// same transaction as the `record/<scope>/people/<id>` write/delete.
+    fn update_contact_index_tx(
+        &self,
+        tx: &Tx,
+        scope: &str,
+        id: &str,
+        old: Option<&Value>,
+        new: Option<&Value>,
+    ) -> Result<()> {
+        let old_emails = old.map(Self::contact_emails).unwrap_or_default();
+        let new_emails = new.map(Self::contact_emails).unwrap_or_default();
+        let mut ops: Vec<(Vec<u8>, bool)> = Vec::new();
+        for addr in old_emails.difference(&new_emails) {
+            ops.push((key(&["contact", scope, &self.contact_tag(addr), id]), false));
+        }
+        for addr in &new_emails {
+            ops.push((key(&["contact", scope, &self.contact_tag(addr), id]), true));
+        }
+        ops.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, present) in ops {
+            if present {
+                tx.put(k, b"1")?;
+            } else {
+                tx.delete(k)?;
+            }
+        }
+        Ok(())
+    }
+    /// One-time backfill of `contact/<scope>/<tag>/<id>` for profiles created
+    /// before the contact address index existed.
+    fn ensure_contact_index(&self) -> Result<()> {
+        if self.contact_index_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let done = key(&["settings", "contact-index-done"]);
+        if self.db.get(&done)?.is_some() {
+            self.contact_index_ready.store(true, Ordering::Release);
+            return Ok(());
+        }
+        let mut keys_to_put: Vec<Vec<u8>> = Vec::new();
+        for row in self.rows(key(&["record"])) {
+            let (k, raw) = row?;
+            let parts = split_key(&k);
+            if parts.len() != 4 || parts[2] != b"people" {
+                continue;
+            }
+            let scope = String::from_utf8_lossy(parts[1]);
+            let id = String::from_utf8_lossy(parts[3]);
+            if let Ok(v) = self.unpack(&raw) {
+                for addr in Self::contact_emails(&v) {
+                    keys_to_put.push(key(&["contact", &scope, &self.contact_tag(&addr), &id]));
+                }
+            }
+        }
+        keys_to_put.sort();
+        keys_to_put.dedup();
+        self.retrying(|| {
+            let tx = self.tx();
+            for k in &keys_to_put {
+                tx.put(k, b"1")?;
+            }
+            tx.put(&done, b"1")?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        self.contact_index_ready.store(true, Ordering::Release);
+        Ok(())
     }
     /// Domain-separated HMAC tag for Focused Inbox `override` keys.
     fn override_tag(&self, addr: &str) -> String {
@@ -2170,8 +2299,11 @@ impl Store {
         let done = key(&["settings", "focused-index"]);
         self.complete_focused_tag_migration_in(size, usize::MAX)?;
         if self.db.get(key(&["settings", "focused-correspondents-done"]))?.is_none() {
-            self.seed_legacy_correspondents_in(size, usize::MAX)?;
+            self.seed_legacy_correspondents_in(size, usize::MAX, false)?;
             self.finish_correspondent_seed(None)?;
+        } else if self.db.get(key(&["settings", "outlook-correspondents-done"]))?.is_none() {
+            self.seed_legacy_correspondents_in(size, usize::MAX, true)?;
+            self.db.put(key(&["settings", "outlook-correspondents-done"]), b"1")?;
         }
         // Sync may have deferred messages even on an already indexed profile.
         let (mut indexed, mut first_error) = self.index_focused_set_aside()?;
@@ -2256,17 +2388,27 @@ impl Store {
         }
         Ok(indexed)
     }
-    /// Seeds `correspondent` keys from legacy Sent messages of IMAP/Proton
-    /// accounts so local Focused Inbox classification recognizes prior
-    /// correspondence during migration without rewriting any message records.
+    /// Seeds `correspondent` keys from legacy Sent messages of IMAP, Proton,
+    /// and Outlook accounts so Focused Inbox classification and picture sender
+    /// trust recognize prior correspondence without rewriting message records.
     /// Returns `true` when all chunks finished, or `false` if stopped after
     /// `max_chunks`.
-    fn seed_legacy_correspondents_in(&self, size: usize, max_chunks: usize) -> Result<bool> {
+    fn seed_legacy_correspondents_in(
+        &self,
+        size: usize,
+        max_chunks: usize,
+        outlook_only: bool,
+    ) -> Result<bool> {
         let mut targets = vec![];
         for row in self.rows(key(&["account"])) {
             let config = self.unpack(&row?.1)?;
             let provider = val(&config, "/provider");
-            if !matches!(provider.as_str(), "imap" | "proton" | "proton-native") {
+            let eligible = if outlook_only {
+                provider == "outlook"
+            } else {
+                matches!(provider.as_str(), "imap" | "proton" | "proton-native" | "outlook")
+            };
+            if !eligible {
                 continue;
             }
             let account = val(&config, "/id");
@@ -3597,36 +3739,103 @@ impl Store {
     /// untrusted senders. Defaults to `false` (normal Inbox mail loads pictures
     /// automatically unless the message is junk, blocked, or suspicious).
     pub fn ask_before_pictures(&self) -> Result<bool> {
-        Ok(self
-            .db
-            .get(key(&["settings", "ask-before-pictures"]))?
-            .as_deref()
-            == Some(b"1"))
+        Ok(self.ask_before_pictures.load(Ordering::Acquire))
+    }
+    /// Publishes the Privacy toggle synchronously to shared state on the UI
+    /// thread (no disk I/O) so mail opened immediately after sees the change.
+    pub fn publish_ask_before_pictures(&self, ask: bool) {
+        self.ask_before_pictures.store(ask, Ordering::Release);
     }
     pub fn set_ask_before_pictures(&self, ask: bool) -> Result<()> {
+        self.ask_before_pictures.store(ask, Ordering::Release);
         self.db.put(
             key(&["settings", "ask-before-pictures"]),
             if ask { b"1" } else { b"0" },
         )?;
         Ok(())
     }
-    /// Returns the normalized folder role (e.g. "inbox", "junk", "spam", "sent")
-    /// for `folder` in `account`, or an empty string if unknown.
-    pub fn folder_role(&self, account: &str, folder: &str) -> Result<String> {
+    /// Returns `Ok(Some(role))` when `folder` is found in `account`'s folder
+    /// metadata (with `role` normalized to lowercase, inheriting `"junk"` for
+    /// known junk folder names and junk subfolders), or `Ok(None)` when the
+    /// folder or account cannot be resolved.
+    pub fn folder_role(&self, account: &str, folder: &str) -> Result<Option<String>> {
         if account.is_empty() || folder.is_empty() {
-            return Ok(String::new());
+            return Ok(None);
         }
         let Some(raw) = self.db.get(key(&["account", account]))? else {
-            return Ok(String::new());
+            return Ok(None);
         };
         let cfg = self.unpack(&raw)?;
-        Ok(cfg["folders"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|f| val(f, "/id") == folder)
-            .map(|f| val(f, "/role").to_lowercase())
-            .unwrap_or_default())
+        let Some(folders) = cfg["folders"].as_array() else {
+            return Ok(None);
+        };
+        let Some(entry) = folders.iter().find(|f| val(f, "/id") == folder) else {
+            return Ok(None);
+        };
+        let role = val(entry, "/role").to_lowercase();
+        if !role.is_empty() {
+            return Ok(Some(role));
+        }
+        let name = val(entry, "/name");
+        if crate::pictures::is_junk_folder_name(&name)
+            || crate::pictures::is_junk_folder_name(folder)
+        {
+            return Ok(Some("junk".to_owned()));
+        }
+        // Inherit `"junk"` from any ancestor folder via `parentFolderId` chain.
+        let mut parent_id = val(entry, "/parentFolderId");
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(folder.to_owned());
+        while !parent_id.is_empty() && visited.insert(parent_id.clone()) {
+            let Some(parent) = folders.iter().find(|f| val(f, "/id") == parent_id) else {
+                break;
+            };
+            let prole = val(parent, "/role").to_lowercase();
+            if prole == "junk"
+                || prole == "spam"
+                || crate::pictures::is_junk_folder_name(&val(parent, "/name"))
+            {
+                return Ok(Some("junk".to_owned()));
+            }
+            parent_id = val(parent, "/parentFolderId");
+        }
+        // Inherit `"junk"` from any junk-role ancestor prefix (Graph child folders
+        // format `name` as `"<parent> / <child>"`; IMAP uses `"/"` or `"."`).
+        let norm_name = name.trim().to_ascii_lowercase().replace(" / ", "/");
+        let norm_id = folder.trim().to_ascii_lowercase().replace(" / ", "/");
+        for other in folders {
+            let orole = val(other, "/role").to_lowercase();
+            if orole != "junk" && orole != "spam" {
+                continue;
+            }
+            for ancestor in [val(other, "/name"), val(other, "/id")] {
+                let prefix = ancestor.trim().to_ascii_lowercase().replace(" / ", "/");
+                if prefix.is_empty() {
+                    continue;
+                }
+                for candidate in [&norm_name, &norm_id] {
+                    if candidate
+                        .strip_prefix(&prefix)
+                        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('.'))
+                    {
+                        return Ok(Some("junk".to_owned()));
+                    }
+                }
+            }
+        }
+        Ok(Some(String::new()))
+    }
+    /// Identifies the receiving mail provider for `account` so authentication
+    /// headers can be matched to the provider's own `authserv-id`.
+    pub fn receiving_provider(&self, account: &str) -> Result<crate::pictures::ReceivingProvider> {
+        if account.is_empty() {
+            return Ok(crate::pictures::ReceivingProvider::Generic);
+        }
+        let Some(raw) = self.db.get(key(&["account", account]))? else {
+            return Ok(crate::pictures::ReceivingProvider::Generic);
+        };
+        let cfg = self.unpack(&raw)?;
+        Ok(crate::pictures::ReceivingProvider::from_account_config(&cfg))
     }
     /// The provider name of an account ("outlook", "imap", "proton", ...), if stored.
     fn provider_of(&self, account: &str) -> Option<String> {
@@ -3914,31 +4123,22 @@ impl Store {
         Ok(self.db.get(key(&["correspondent", account, &self.correspondent_tag(&addr)]))?.is_some())
     }
     /// True if `address` appears in the address book (`people`) for `account`
-    /// or in the local profile address book.
+    /// or in the local profile address book, via the O(1) keyed HMAC index.
     pub fn is_contact(&self, account: &str, address: &str) -> Result<bool> {
         let addr = address.trim().to_lowercase();
         if addr.is_empty() || addr.len() > 320 || addr.chars().any(char::is_control) {
             return Ok(false);
         }
+        self.ensure_contact_index()?;
+        let tag = self.contact_tag(&addr);
         let scopes: &[&str] = if account == crate::calendar::LOCAL || account.is_empty() {
             &[crate::calendar::LOCAL]
         } else {
             &[account, crate::calendar::LOCAL]
         };
         for scope in scopes {
-            for hit in self.rows(key(&["record", scope, "people"])) {
-                let v = self.unpack(&hit?.1)?;
-                if v["emailAddresses"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|e| val(e, "/address").trim().eq_ignore_ascii_case(&addr))
-                {
-                    return Ok(true);
-                }
-                if val(&v, "/email").trim().eq_ignore_ascii_case(&addr) {
-                    return Ok(true);
-                }
+            if self.rows(key(&["contact", scope, &tag])).next().transpose()?.is_some() {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -4056,7 +4256,7 @@ impl Store {
         let list: std::collections::BTreeSet<String> = serde_json::from_value(self.unpack(&raw)?)?;
         Ok(list.contains(&sender))
     }
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn set_address_list_member(
         &self,
         family: &str,
@@ -4084,7 +4284,7 @@ impl Store {
             let mut list = unpack(tx.get_for_update(&k, true)?)?;
             if present {
                 if list.len() >= limit && !list.contains(&sender) {
-                    return Ok(false);
+                    return Err(PictureLimitReached.into());
                 }
                 list.insert(sender.clone());
             } else {
@@ -4096,13 +4296,56 @@ impl Store {
         })
     }
     /// True if `sender` is on `account`'s blocked-senders list.
+    ///
+    /// Integration note: `blocked-senders` and `safe-senders` are the per-account
+    /// picture-policy hooks; when `t3/junk-email-controls` lands with its
+    /// `junk-senders` / Outlook safe-senders sync, unify both lists here (and in
+    /// `is_safe_sender` / `trusted_sender`) so one source of truth governs both
+    /// junk filtering and remote picture loading.
     pub fn is_blocked_sender(&self, account: &str, sender: &str) -> Result<bool> {
         self.address_list_contains("blocked-senders", account, sender)
     }
     /// Adds or removes `sender` on `account`'s blocked-senders list.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Blocking a sender also revokes any prior explicit picture allow in strict
+    /// sorted key order (`account` < `blocked-senders` < `pictures`).
     pub fn set_blocked_sender(&self, account: &str, sender: &str, blocked: bool) -> Result<bool> {
-        self.set_address_list_member("blocked-senders", account, sender, blocked, 2048)
+        let sender = sender.trim().to_lowercase();
+        if sender.is_empty() || sender.len() > 320 || sender.chars().any(char::is_control) {
+            return Ok(false);
+        }
+        let k_blocked = key(&["blocked-senders", account]);
+        let k_allow = key(&["pictures", account]);
+        let unpack = |raw: Option<Vec<u8>>| -> Result<std::collections::BTreeSet<String>> {
+            match raw {
+                Some(raw) => Ok(serde_json::from_value(self.unpack(&raw)?)?),
+                None => Ok(Default::default()),
+            }
+        };
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Err("This mailbox is no longer available.".into());
+            }
+            let mut list = unpack(tx.get_for_update(&k_blocked, true)?)?;
+            let mut allowed = unpack(tx.get_for_update(&k_allow, true)?)?;
+            if blocked {
+                let revoked = allowed.remove(&sender);
+                if list.len() >= 2048 && !list.contains(&sender) {
+                    if revoked {
+                        tx.put(&k_allow, self.pack(&json!(allowed)))?;
+                        self.commit(tx)?;
+                    }
+                    return Err(PictureLimitReached.into());
+                }
+                list.insert(sender.clone());
+            } else {
+                list.remove(&sender);
+            }
+            tx.put(&k_blocked, self.pack(&json!(list)))?;
+            tx.put(&k_allow, self.pack(&json!(allowed)))?;
+            self.commit(tx)?;
+            Ok(blocked)
+        })
     }
     /// True if the user explicitly chose "Block pictures" for `sender`.
     pub fn is_picture_blocked(&self, account: &str, sender: &str) -> Result<bool> {
@@ -4120,7 +4363,9 @@ impl Store {
     /// Hook deciding whether `address` is a trusted sender for `account`.
     /// Checks explicitly allowed picture senders, addresses the user has sent
     /// mail to, the user's contacts/address book, and synced safe senders.
-    /// Future safe-senders sync can plug directly into this method.
+    /// Future safe-senders sync (`t3/junk-email-controls`) can plug directly
+    /// into this method and `is_safe_sender`.
+    #[allow(dead_code)]
     pub fn trusted_sender(&self, account: &str, address: &str) -> Result<bool> {
         let addr = address.trim().to_lowercase();
         if addr.is_empty() || addr.len() > 320 || addr.chars().any(char::is_control) {
@@ -4128,6 +4373,15 @@ impl Store {
         }
         if self.pictures_allowed(account, &addr, false)? {
             return Ok(true);
+        }
+        self.trusted_sender_non_picture(account, &addr)
+    }
+    /// Same as [`Self::trusted_sender`] without re-reading/decrypting the
+    /// `"pictures"` allow-list (used when the caller already checked it).
+    pub fn trusted_sender_non_picture(&self, account: &str, address: &str) -> Result<bool> {
+        let addr = address.trim().to_lowercase();
+        if addr.is_empty() || addr.len() > 320 || addr.chars().any(char::is_control) {
+            return Ok(false);
         }
         if self.is_correspondent(account, &addr)? {
             return Ok(true);
@@ -4180,10 +4434,15 @@ impl Store {
                 allowed.insert(sender.clone());
                 blocked.remove(&sender);
             } else {
-                allowed.remove(&sender);
-                if blocked.len() < 1024 {
-                    blocked.insert(sender.clone());
+                let revoked = allowed.remove(&sender);
+                if blocked.len() >= 1024 && !blocked.contains(&sender) {
+                    if revoked {
+                        tx.put(&k_allow, self.pack(&json!(allowed)))?;
+                        self.commit(tx)?;
+                    }
+                    return Err(PictureLimitReached.into());
                 }
+                blocked.insert(sender.clone());
             }
             tx.put(&k_allow, self.pack(&json!(allowed)))?;
             tx.put(&k_block, self.pack(&json!(blocked)))?;
@@ -5113,7 +5372,19 @@ impl Store {
             "mark unread" => ("isRead", json!(false)),
             "flag" => ("flagged", json!(true)),
             "unflag" => ("flagged", json!(false)),
-            "move" => ("folder", action["value"].clone()),
+            "move" => {
+                if action["notJunk"] == true {
+                    msg["isJunk"] = json!(false);
+                    if let Some(arr) = msg.get_mut("gmailLabels").and_then(Value::as_array_mut) {
+                        arr.retain(|v| {
+                            !v.as_str().is_some_and(|s| {
+                                s.eq_ignore_ascii_case("\\junk") || s.eq_ignore_ascii_case("$junk")
+                            })
+                        });
+                    }
+                }
+                ("folder", action["value"].clone())
+            }
             "categorize" => {
                 let name = val(action, "/value");
                 let mut cats = crate::categories::names_of(msg);
@@ -5218,7 +5489,42 @@ impl Store {
                 "protonSignature",
                 "attachments",
                 "hasAttachments",
+                "authHeaders",
+                "authResults",
+                "spamFlag",
+                "exchangeScl",
+                "policyEvidenceVersion",
             ] {
+                if let Some(value) = patch.get(field) {
+                    msg[field] = value.clone();
+                }
+            }
+            self.write_mail(&tx, account, id, Some(&old), &msg)?;
+            self.commit(tx)?;
+            Ok(msg)
+        })
+    }
+    /// Persists bounded picture-policy evidence (`authHeaders`, `spamFlag`,
+    /// `exchangeScl`, `policyEvidenceVersion`) fetched on demand for a message,
+    /// without replaying rules or touching pending actions.
+    pub fn cache_policy_headers(
+        &self,
+        account: &str,
+        id: &str,
+        remote: &str,
+        patch: &Value,
+    ) -> Result<Value> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let raw = tx
+                .get_for_update(Self::record_key(account, "Mail", id), true)?
+                .ok_or("This message is no longer available.")?;
+            let old = self.unpack(&raw)?;
+            if val(&old, "/remote") != remote {
+                return Err("This message moved while checking its headers.".into());
+            }
+            let mut msg = old.clone();
+            for field in ["authHeaders", "spamFlag", "exchangeScl", "policyEvidenceVersion"] {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
                 }
@@ -5268,7 +5574,7 @@ impl Store {
             let k = Self::record_key(account, kind, &id);
             let tx = self.tx();
             Self::mark_organizer_edit(&tx, account, kind)?;
-            if let Some(data) = tx.get_for_update(&k, true)? {
+            let old_item = if let Some(data) = tx.get_for_update(&k, true)? {
                 let old = self.unpack(&data)?;
                 if kind == "calendar" && tx.get(key(&["cal-dirty", account, &id]))?.is_some() {
                     item["categories"] = json!(crate::categories::names_of(&old));
@@ -5294,11 +5600,15 @@ impl Store {
                         }
                     }
                 }
+                Some(old)
             } else if kind == "drafts" && item["id"].is_string() {
                 return Err("Draft no longer exists.".into());
-            } else if kind == "drafts" {
-                item["revision"] = json!(1);
-            }
+            } else {
+                if kind == "drafts" {
+                    item["revision"] = json!(1);
+                }
+                None
+            };
             item["id"] = json!(id);
             if kind == "drafts" {
                 self.index_send(&tx, account, &id, &item, claim)?;
@@ -5307,6 +5617,9 @@ impl Store {
                 item["delivery"] = json!("sending");
             }
             tx.put(k, self.pack(&item))?;
+            if kind == "people" {
+                self.update_contact_index_tx(&tx, account, &id, old_item.as_ref(), Some(&item))?;
+            }
             self.commit(tx)?;
             self.changed(kind);
             Ok(item)
@@ -5331,6 +5644,9 @@ impl Store {
                 return Err("Submission is in progress".into());
             }
             tx.delete(k)?;
+            if kind == "people" {
+                self.update_contact_index_tx(&tx, account, id, Some(&stored), None)?;
+            }
             self.commit(tx)?;
             self.changed(kind);
             Ok(())
@@ -5412,6 +5728,7 @@ impl Store {
             "focused-index-at",
             "focused-index-scanned",
             "focused-correspondents-done",
+            "outlook-correspondents-done",
         ] {
             self.db.delete(key(&["settings", setting]))?;
         }
@@ -5640,10 +5957,10 @@ impl Store {
             .transpose()?)
     }
     pub fn needs_picture_sync(&self, account: &str) -> Result<bool> {
-        Ok(self.db.get(key(&["picture-sync", account]))?.is_none())
+        Ok(self.db.get(key(&["picture-sync", account]))?.as_deref() != Some(b"2"))
     }
     pub fn pictures_synced(&self, account: &str) -> Result<()> {
-        self.db.put(key(&["picture-sync", account]), b"1")?;
+        self.db.put(key(&["picture-sync", account]), b"2")?;
         Ok(())
     }
     pub fn cursors(&self, account: &str) -> Result<Value> {
@@ -5917,7 +6234,19 @@ impl Store {
         }
         // Snapshots do not tell us which drafts were edited or sent since the last cursor.
         if patch["protonBody"] == true && old.as_ref().is_some_and(|m| m["isDraft"] == true) {
-            for field in ["body", "html", "pictureHtml", "attachments", "attachmentsSkipped", "protonSignature"] {
+            for field in [
+                "body",
+                "html",
+                "pictureHtml",
+                "attachments",
+                "attachmentsSkipped",
+                "protonSignature",
+                "authHeaders",
+                "authResults",
+                "spamFlag",
+                "exchangeScl",
+                "policyEvidenceVersion",
+            ] {
                 if !patch_obj.contains_key(field) {
                     msg.as_object_mut().unwrap().remove(field);
                 }

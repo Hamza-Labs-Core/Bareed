@@ -327,15 +327,21 @@ fn proton_body_locked(
     record: &mut Value,
     selection: Option<Selection<'_>>,
 ) -> Result<()> {
-    if record["protonBody"] != true || record["body"].is_object() {
+    let has_body = record["body"].is_object();
+    let has_policy = record["policyEvidenceVersion"].as_u64()
+        == Some(crate::pictures::POLICY_EVIDENCE_VERSION);
+    if record["protonBody"] != true || (has_body && has_policy) {
         return Ok(());
     }
     let remote = required(record, "/remote")?;
     if outdated(selection) {
         return Err("Selection changed.".into());
     }
-    let mut transport =
-        Transport::open(s, &s.config(account)?, json!({"op":"body","remote":remote}))?;
+    let mut transport = match Transport::open(s, &s.config(account)?, json!({"op":"body","remote":remote})) {
+        Ok(t) => t,
+        Err(_) if has_body => return Ok(()),
+        Err(e) => return Err(e),
+    };
     #[cfg(not(test))]
     let _stop = selection
         .map(|current| {
@@ -345,7 +351,11 @@ fn proton_body_locked(
             })
         })
         .transpose()?;
-    let patch = checked(transport.read()?)?;
+    let patch = match transport.read().and_then(checked) {
+        Ok(p) => p,
+        Err(_) if has_body => return Ok(()),
+        Err(e) => return Err(e),
+    };
     if outdated(selection) {
         return Err("Selection changed.".into());
     }
@@ -1377,8 +1387,12 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
                     let mut patch = h.clone();
                     if bridge || recover_images {
                         let old = s.record(account, "Mail", &id)?;
-                        if recover_images && !old["pictureHtml"].is_string() {
-                            // Legacy HTML and MIME parts lost both src and Content-ID.
+                        if recover_images
+                            && (!old["pictureHtml"].is_string()
+                                || old["policyEvidenceVersion"].as_u64()
+                                    != Some(crate::pictures::POLICY_EVIDENCE_VERSION))
+                        {
+                            // Legacy HTML/MIME parts lost image sources or lack policy headers.
                             need.push(remote);
                             continue;
                         }
@@ -1701,6 +1715,57 @@ pub fn inline_pictures(s: &Store, account: &str, id: &str, selection: Selection<
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     inline_locked(s, account, id, Some(selection))
+}
+/// Fetches bounded picture-policy headers (`String 0x007D` transport headers,
+/// `Integer 0x4076` SCL, `internetMessageHeaders`) on demand for an Outlook/Graph
+/// message whose cached record lacks current policy evidence, and persists only
+/// the bounded evidence back to RocksDB.
+pub fn policy_headers(s: &Store, account: &str, id: &str, selection: Selection<'_>) -> Result<Value> {
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    policy_headers_locked(s, account, id, Some(selection))
+}
+fn policy_headers_locked(
+    s: &Store,
+    account: &str,
+    id: &str,
+    selection: Option<Selection<'_>>,
+) -> Result<Value> {
+    let config = s.config(account)?;
+    if config["provider"] != "outlook" {
+        return Ok(Value::Null);
+    }
+    let msg = s.record(account, "Mail", id)?;
+    if msg["policyEvidenceVersion"].as_u64() == Some(crate::pictures::POLICY_EVIDENCE_VERSION) {
+        return Ok(msg);
+    }
+    let remote = required(&msg, "/remote")?;
+    if outdated(selection) {
+        return Err("Selection changed.".into());
+    }
+    let mut transport = Transport::open(
+        s,
+        &config,
+        json!({"op": "policy-headers", "remote": remote}),
+    )?;
+    #[cfg(not(test))]
+    let _stop = selection
+        .map(|current| {
+            let child = transport.child.clone();
+            watch_selection(current, move || {
+                let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+            })
+        })
+        .transpose()?;
+    let found = checked(transport.read()?)?;
+    if outdated(selection) {
+        return Err("Selection changed.".into());
+    }
+    let policy = &found["policy"];
+    if !policy.is_object() {
+        return Err("Microsoft did not return message policy headers.".into());
+    }
+    s.cache_policy_headers(account, id, &remote, policy)
 }
 fn inline_locked(s: &Store, account: &str, id: &str, selection: Option<Selection<'_>>) -> Result<Value> {
     let config = s.config(account)?;

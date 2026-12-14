@@ -329,37 +329,7 @@ impl Client {
             patch["pictureHtml"] = json!(mime::picture_html(&body));
             patch["body"]["content"] = json!(crate::rich::plain(&val(&patch, "/html")));
         }
-        if let Some(headers) = m["ParsedHeaders"].as_object() {
-            let mut auth = vec![];
-            for (k, v) in headers {
-                let vals: Vec<&str> = match v {
-                    Value::String(s) => vec![s.as_str()],
-                    Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
-                    _ => vec![],
-                };
-                if k.eq_ignore_ascii_case("Authentication-Results")
-                    || k.eq_ignore_ascii_case("ARC-Authentication-Results")
-                {
-                    for s in vals {
-                        let s = s.trim();
-                        if !s.is_empty() && auth.len() < 16 {
-                            auth.push(s.chars().take(2048).collect::<String>());
-                        }
-                    }
-                } else if k.eq_ignore_ascii_case("X-Spam-Flag") {
-                    if let Some(s) = vals.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                        patch["spamFlag"] = json!(s.chars().take(64).collect::<String>());
-                    }
-                } else if k.eq_ignore_ascii_case("X-MS-Exchange-Organization-SCL") {
-                    if let Some(scl) = vals.first().and_then(|s| s.trim().parse::<i64>().ok()) {
-                        patch["exchangeScl"] = json!(scl);
-                    }
-                }
-            }
-            if !auth.is_empty() {
-                patch["authResults"] = json!(auth);
-            }
-        }
+        apply_proton_headers(m, &mut patch);
         Ok(patch)
     }
 
@@ -413,8 +383,52 @@ impl Client {
             crate::attachments::ensure_ids(files);
             patch["hasAttachments"] = json!(!files.is_empty());
         }
+        if m["ParsedHeaders"].is_object() || m["Header"].is_string() {
+            apply_proton_headers(m, &mut patch);
+        }
         Ok(patch)
     }
+}
+
+fn apply_proton_headers(m: &Value, patch: &mut Value) {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    // Prefer raw RFC 5322 `Header` when present so top-to-bottom wire order is preserved.
+    if let Some(raw_header) = m["Header"].as_str().filter(|s| !s.trim().is_empty()) {
+        let mut raw = raw_header.as_bytes().to_vec();
+        raw.extend_from_slice(b"\r\n\r\n");
+        if let Some(parsed) = mail_parser::MessageParser::default().parse_headers(&raw) {
+            for h in parsed.headers() {
+                if let Some(val) = parsed
+                    .raw_message()
+                    .get(h.offset_start as usize..h.offset_end as usize)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                {
+                    pairs.push((h.name.as_str().to_owned(), val.to_owned()));
+                }
+            }
+        }
+    }
+    if pairs.is_empty() {
+        if let Some(headers) = m["ParsedHeaders"].as_object() {
+            for (k, v) in headers {
+                match v {
+                    Value::String(s) => pairs.push((k.clone(), s.clone())),
+                    Value::Array(a) => {
+                        for item in a {
+                            if let Some(s) = item.as_str() {
+                                pairs.push((k.clone(), s.to_owned()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    crate::pictures::apply_policy_headers(
+        patch,
+        pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+    );
 }
 
 fn attachment_signature(file: &Value, addresses: &[SignedSecretKey]) -> Result<DetachedSignature> {
@@ -564,5 +578,35 @@ mod tests {
         assert!(!detached(std::slice::from_ref(&public), &sig, b"file"));
         public.public_subkeys[0].signatures = vec![original, sig.signature.clone()];
         assert!(!detached(&[public], &sig, b"file"));
+    }
+
+    #[test]
+    fn proton_mime_body_and_parsed_headers_extract_bounded_policy_evidence() {
+        let client = Client::new(&json!({"provider": "proton-native", "session": {}}), &crate::provider::Env::default());
+        let raw_mime = b"Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>PGP/MIME<img src=\"https://cdn.example.test/a.png\"></p>\r\n--b1--\r\n";
+        let m = json!({
+            "Sender": {"Address": "sender@example.test"},
+            "ParsedHeaders": {
+                "ARC-Authentication-Results": "i=1; mailin01.protonmail.ch; spf=fail",
+                "Authentication-Results": "mailin01.protonmail.ch; spf=pass; dkim=pass; dmarc=pass",
+                "X-Spam-Flag": "YES"
+            }
+        });
+        let patch = client.mime_body(&m, raw_mime, "Unsigned").unwrap();
+        assert_eq!(patch["policyEvidenceVersion"], crate::pictures::POLICY_EVIDENCE_VERSION);
+        assert_eq!(patch["spamFlag"], "YES");
+        assert_eq!(patch["authHeaders"].as_array().unwrap().len(), 2);
+        // Even though BTreeMap puts ARC ahead of AR, evaluate_auth prefers AR over ARC.
+        let policy = crate::pictures::policy_input_from_map(
+            "acct",
+            patch.as_object().unwrap(),
+            Some("inbox"),
+            crate::pictures::ReceivingProvider::Proton,
+            "",
+        );
+        assert_eq!(
+            crate::pictures::evaluate_auth(&policy.auth_headers, crate::pictures::ReceivingProvider::Proton),
+            crate::pictures::AuthOutcome::Pass
+        );
     }
 }

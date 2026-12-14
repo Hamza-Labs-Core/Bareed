@@ -197,6 +197,20 @@ impl Reader {
             None => Ok(()),
         }
     }
+    pub fn block_sender(&self, account: String, sender: String, blocked: bool) -> Result<()> {
+        self.generations.next(Lane::Detail);
+        match &self.pictures {
+            Some(pictures) => pictures.block_sender(account, sender, blocked),
+            None => Ok(()),
+        }
+    }
+    /// Cancels any in-flight or queued picture load (e.g. when privacy is tightened).
+    pub fn cancel_pictures(&self) {
+        self.generations.next(Lane::Detail);
+        if let Some(pictures) = &self.pictures {
+            pictures.cancel();
+        }
+    }
     /// Asks for a read; returns its generation, which the answer carries
     /// back to the workspace.
     pub fn request(&self, q: Query) -> u64 {
@@ -372,13 +386,19 @@ fn read_selected(
                                 let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
                                     .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
                                 let folder = fields.get("folder").and_then(Value::as_str).unwrap_or("");
-                                let folder_role = store.folder_role(&account, folder).unwrap_or_default();
+                                // Fail closed: any store lookup error or missing folder metadata leaves
+                                // folder_role as None so pictures never auto-load on unresolved folders.
+                                let folder_role = store.folder_role(&account, folder).ok().flatten();
+                                let provider = store
+                                    .receiving_provider(&account)
+                                    .unwrap_or(crate::pictures::ReceivingProvider::Generic);
                                 let raw_html = fields.get("html").and_then(Value::as_str).unwrap_or("");
                                 let check_html = if raw_html.is_empty() { html.as_str() } else { raw_html };
                                 let policy = crate::pictures::policy_input_from_map(
                                     &account,
                                     fields,
-                                    &folder_role,
+                                    folder_role.as_deref(),
+                                    provider,
                                     check_html,
                                 );
                                 let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
