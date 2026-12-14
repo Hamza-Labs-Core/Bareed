@@ -216,7 +216,6 @@ fn close_hint(ui: &Desktop) {
         "Choose Cancel to close the sign-in form before closing Bareed.");
 }
 
-#[cfg(any(windows, test))]
 fn setup_hint(ui: &Desktop) {
     form_hint(ui, "Bareed Setup is waiting to update. Save or cancel the open editor.",
         "Bareed Setup is waiting to update. Finish sign-in or choose Cancel.");
