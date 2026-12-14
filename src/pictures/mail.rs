@@ -700,6 +700,83 @@ mod tests {
     }
 
     #[test]
+    fn review_border_is_not_inherited() {
+        let html = r#"<table style="border:1px solid #cccccc"><tr><td><p>Hello</p><p><a href="https://example.test/x">Read more</a></p></td></tr></table>"#;
+        let blocks = layout(&picture_html(html)).unwrap();
+        let borders:Vec<_> = blocks.iter().map(|b| (b.style.border,b.style.button)).collect();
+        assert_eq!(borders, [(0,false),(0,false)]);
+    }
+
+    #[test]
+    fn review_cell_height_once() {
+        let html = r#"<table><tr><td height="300"><p>One</p><p>Two</p></td></tr></table>"#;
+        let output=rows(layout(&picture_html(html)).unwrap());
+        assert_eq!(output.iter().map(|row|row.cells.row_data(0).unwrap().cell_height).sum::<i32>(),300);
+    }
+
+    #[test]
+    fn review_cell_backdrop_once() {
+        let html = r#"<table><tr><td background="cid:bg"><h1>T</h1><p>S</p></td></tr></table>"#;
+        let output=rows(layout(&picture_html(html)).unwrap());
+        assert_eq!(output.len(),1,"each paragraph gets a separate background box");
+        assert_eq!(output[0].cells.row_count(),2);
+    }
+
+    #[test]
+    fn review_background_preserves_color() {
+        let html = r##"<table><tr><td bgcolor="#123456" background="https://example.test/bg.png">Hi</td></tr></table>"##;
+        let blocks=layout(&picture_html(html)).unwrap();
+        assert_eq!(blocks.last().unwrap().style.bg,Some(0x123456));
+    }
+
+    #[test]
+    fn review_css_prelude() {
+        for prefix in ["@import url(https://fonts.googleapis.com/css?family=Roboto:400,700);",r#"@charset "UTF-8";"#] {
+            let css=format!("<style>{prefix} .hide{{display:none}}</style>");
+            assert_eq!(classes(&css).get("hide").map(String::as_str),Some("display:none"),"{prefix}");
+        }
+    }
+
+    #[test]
+    fn review_media_rules() {
+        let html = "<style>.dark{display:none}@media (prefers-color-scheme:dark){.light{display:none !important}.dark{display:block !important}}@media (width<=600px){.desktop{display:none}}@media screen and (min-width:5000px){.normal{display:none}}</style><table><tr><td><p class='light'>Light logo</p><p class='dark'>Dark logo</p><p class='desktop'>Desktop</p><p class='normal'>Normal</p><p>End</p></td></tr></table>";
+        let blocks=layout(&picture_html(html)).unwrap();
+        assert_eq!(blocks.iter().map(|b|b.label.as_str()).collect::<Vec<_>>(),["Light logo","Desktop","Normal","End"]);
+    }
+
+    #[test]
+    fn review_comment_wrapped_style() {
+        let rules=classes("<style><!-- .hide{display:none} --></style>");
+        assert_eq!(rules.get("hide").map(String::as_str),Some("display:none"));
+    }
+
+    #[test]
+    fn review_forward_recovers_only_surviving_images() {
+        let reader=picture_html(r#"<table background="cid:bg"><tr><td><img src="cid:logo"></td></tr></table>"#);
+        let outgoing=crate::provider::mime::outgoing(&reader);
+        assert_eq!(super::super::references(&reader),super::super::references(&outgoing));
+    }
+
+    #[test]
+    fn review_failed_background_has_retry() {
+        let html = r#"<table background="https://example.test/bg"><tr><td>Hi</td></tr></table>"#;
+        let mut blocks=layout(&picture_html(html)).unwrap();
+        blocks[0].failed=true;
+        let had_failure=blocks.iter().any(|b|b.failed);
+        let output=rows(blocks);
+        assert!(had_failure && output.len()==1 && !output[0].cells.row_data(0).unwrap().failed,
+            "a background retry belongs to the message notice, not a second cell");
+    }
+
+    #[test]
+    fn review_rtl_column_and_mirrored_cells() {
+        let html=r#"<table dir="rtl" width="400"><tr><td>First</td><td>Second</td></tr></table>"#;
+        let output=rows(layout(&picture_html(html)).unwrap());
+        let row=&output[0];
+        assert_eq!((row.placement,row.cells.row_data(0).unwrap().label.to_string()),(2,"Second".to_string()));
+    }
+
+    #[test]
     fn fidelity_safe_links() {
         let blocks = fixture("14-weekly");
         let link = blocks
