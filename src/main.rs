@@ -1106,6 +1106,8 @@ fn start() -> Result<()> {
     let send = WorkQueues { local, provider, toggles, sign_in };
     QUEUES.with(|q| *q.borrow_mut() = Some(send.clone()));
     let (theme_tx, theme_rx) = mpsc::channel::<String>();
+    let live_store: Arc<Mutex<Option<Arc<store::Store>>>> = Arc::new(Mutex::new(None));
+    let startup_store = live_store.clone();
     ui.set_status(i18n::tr("Opening mailbox...").into());
     let weak = ui.as_weak();
     let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1130,6 +1132,7 @@ fn start() -> Result<()> {
             let cal_view = store.calendar_view()?;
             let language = store.language()?;
             let hijri = store.hijri_dates()?;
+            let ask_pictures = store.ask_before_pictures()?;
             #[cfg(windows)]
             let dark = windows_dark();
             #[cfg(unix)]
@@ -1141,7 +1144,7 @@ fn start() -> Result<()> {
                 local_categories,
                 theme,
                 dark,
-                (sync, conversations, focused, cal_view, language, hijri),
+                (sync, conversations, focused, cal_view, language, hijri, ask_pictures),
             ))
         })()
         .map_err(|e| startup_message(e.as_ref()));
@@ -1154,8 +1157,9 @@ fn start() -> Result<()> {
                 local_categories,
                 theme,
                 system_dark,
-                (sync, conversations, focused, cal_view, language, hijri),
+                (sync, conversations, focused, cal_view, language, hijri, ask_pictures),
             )) => {
+                *startup_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store.clone());
                 update::bind(&ui, installed, resolved_root);
                 SYSTEM_DARK.with(|c| c.set(system_dark));
                 ui.set_sync_minutes(sync);
@@ -1164,6 +1168,7 @@ fn start() -> Result<()> {
                 ui.set_cal_view(cal_view.as_str().into());
                 ui.set_language_mode(language.clone().into());
                 ui.set_hijri_dates(hijri);
+                ui.set_ask_before_pictures(ask_pictures);
                 ui.set_search_indexing(!store.search_v2_ready());
                 let resolved_lang = i18n::resolve_lang_with_pref(cli_lang_for_open.as_deref(), &language);
                 if resolved_lang != i18n::current_lang() {
@@ -1290,6 +1295,11 @@ fn start() -> Result<()> {
                                     settings_store.set_language(v)
                                 } else if let Some(on) = mode.strip_prefix("hijri:") {
                                     settings_store.set_hijri_dates(on == "1")
+                                } else if let Some(rest) = mode.strip_prefix("ask-pictures:") {
+                                    let mut parts = rest.splitn(2, ':');
+                                    let on = parts.next() == Some("1");
+                                    let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                    settings_store.persist_ask_before_pictures(on, rev)
                                 } else {
                                     settings_store.set_theme(&mode)
                                 };
@@ -1397,6 +1407,27 @@ fn start() -> Result<()> {
                 if !workspace_available(&ui) { return; }
                 ui.set_sync_minutes(n);
                 let _ = theme_tx.send(format!("sync:{n}"));
+            }
+        }
+    });
+    ui.on_toggle_ask_pictures({
+        let theme_tx = theme_tx.clone();
+        let live_store = live_store.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                ui.set_ask_before_pictures(on);
+                let rev = live_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|store| store.publish_ask_before_pictures(on))
+                    .unwrap_or(0);
+                if on {
+                    with_state(|w| w.cancel_pending_pictures());
+                }
+                let _ = theme_tx.send(format!("ask-pictures:{}:{rev}", u8::from(on)));
             }
         }
     });

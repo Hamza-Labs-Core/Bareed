@@ -3317,3 +3317,92 @@ msgstr "تحقّق من عنوان المرسِل أو من حدّ 1024 مرسِ
 
 msgid "Could not read picture permission. {}"
 msgstr "تعذّر قراءة إذن الصور. {}"
+
+# --- v0.6.29 Picture Policy & Compact InfoBar strings ---
+
+msgid "This message has attachments on the server"
+msgstr "تحتوي هذه الرسالة على مرفقات على الخادم"
+
+msgid "Pictures from this sender are allowed"
+msgstr "الصور من هذا المرسِل مسموح بها"
+
+msgid "Block pictures"
+msgstr "حظر الصور"
+
+msgid "This message was identified as junk. Pictures and links are disabled."
+msgstr "صُنّفت هذه الرسالة كبريد عشوائي. عُطّلت الصور والروابط."
+
+msgid "Move this message out of Junk to Inbox"
+msgstr "نقل هذه الرسالة من البريد العشوائي إلى البريد الوارد"
+
+msgid "This sender is blocked. Pictures were blocked to help protect your privacy."
+msgstr "هذا المرسِل محظور. حُظرت الصور للمساعدة في حماية خصوصيتك."
+
+msgid "Unblock sender"
+msgstr "إلغاء حظر المرسِل"
+
+msgid "Unblock {}"
+msgstr "إلغاء حظر {}"
+
+msgid "Unblock this sender"
+msgstr "إلغاء حظر هذا المرسِل"
+
+msgid "This message may be suspicious. Pictures were blocked to help protect your privacy."
+msgstr "قد تكون هذه الرسالة مريبة. حُظرت الصور للمساعدة في حماية خصوصيتك."
+
+msgid "Download pictures"
+msgstr "تنزيل الصور"
+
+msgid "Download pictures for this message"
+msgstr "تنزيل الصور لهذه الرسالة"
+
+msgid "Pictures from this sender are blocked."
+msgstr "الصور من هذا المرسِل محظورة."
+
+msgid "Pictures blocked for your privacy"
+msgstr "حُظرت الصور لحماية خصوصيتك"
+
+msgid "Always allow sender"
+msgstr "السماح للمرسِل دائمًا"
+
+msgid "Always allow pictures from {}"
+msgstr "السماح بالصور دائمًا من {}"
+
+msgid "Always allow pictures from this sender"
+msgstr "السماح بالصور دائمًا من هذا المرسِل"
+
+msgid "Some pictures couldn't be downloaded"
+msgstr "تعذّر تنزيل بعض الصور"
+
+msgid "Retry"
+msgstr "إعادة المحاولة"
+
+msgid "Retry downloading HTTPS pictures"
+msgstr "إعادة محاولة تنزيل صور HTTPS"
+
+msgid "Image unavailable"
+msgstr "الصورة غير متوفرة"
+
+msgid "Privacy"
+msgstr "الخصوصية"
+
+msgid "Normal inbox mail shows pictures automatically. Junk, blocked senders, and suspicious messages are always blocked. Turn this on to ask before downloading pictures from senders you have not trusted."
+msgstr "يعرض البريد الوارد العادي الصور تلقائيًا، بينما تُحظر صور البريد العشوائي والمرسِلين المحظورين والرسائل المريبة دائمًا. شغّل هذا الخيار للسؤال قبل تنزيل الصور من مرسِلين لم تثق بهم بعد."
+
+msgid "Ask before downloading pictures"
+msgstr "السؤال قبل تنزيل الصور"
+
+msgid "The 1,024-sender picture list limit has been reached."
+msgstr "تم بلوغ الحد الأقصى لقائمة صور المرسِلين (1,024 مرسِلًا)."
+
+msgid "The mail provider did not return message policy headers."
+msgstr "لم يُرجع مزوّد البريد ترويسات سياسة الرسالة."
+
+msgid "Unblocked {}."
+msgstr "أُلغي حظر {}."
+
+msgid "{} is blocked by the domain entry {}. Remove it in Accounts → Junk email or More → Junk email options…"
+msgstr "{} محظور عبر إدخال النطاق {}. أزِله من الحسابات ← البريد العشوائي أو المزيد ← خيارات البريد العشوائي…"
+
+msgid "{} is still blocked. Remove it in Accounts → Junk email or More → Junk email options…"
+msgstr "{} لا يزال محظورًا. أزِله من الحسابات ← البريد العشوائي أو المزيد ← خيارات البريد العشوائي…"

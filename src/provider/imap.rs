@@ -414,6 +414,7 @@ pub struct Fetched {
     /// None when the response carried no FLAGS item at all, which is not
     /// the same answer as an explicit empty "FLAGS ()".
     pub flags: Option<Vec<String>>,
+    pub gmail_labels: Option<Vec<String>>,
     pub body: Option<Vec<u8>>,
     pub internal_date: Option<String>,
 }
@@ -885,8 +886,15 @@ impl Imap {
                             f.flags = Some(l.iter().map(Item::text).collect());
                         }
                     }
+                    "X-GM-LABELS" => {
+                        if let Item::List(l) = value {
+                            f.gmail_labels = Some(l.iter().map(Item::text).collect());
+                        }
+                    }
                     "INTERNALDATE" => f.internal_date = Some(value.text()),
-                    "BODY[]" | "RFC822" | "BODY[HEADER]" => {
+                    k if matches!(k, "BODY[]" | "RFC822" | "BODY[HEADER]")
+                        || (k.starts_with("BODY[HEADER.FIELDS") && k.ends_with(']')) =>
+                    {
                         if let Item::Str(s) = value {
                             f.body = Some(s.clone());
                         }
@@ -899,6 +907,9 @@ impl Imap {
                 entry.gmail_id = f.gmail_id.or(entry.gmail_id);
                 if f.flags.is_some() {
                     entry.flags = f.flags;
+                }
+                if f.gmail_labels.is_some() {
+                    entry.gmail_labels = f.gmail_labels;
                 }
                 entry.size = f.size.or(entry.size);
                 entry.body = f.body.or(entry.body.take());
@@ -1142,7 +1153,22 @@ fn body_batches<'a>(mut rest: &'a [u32], sizes: &'a BTreeMap<u32, Fetched>) -> i
 }
 
 /// Streams every folder to the desktop process, asking which bodies it lacks.
+#[cfg(test)]
 pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursors: &Value) -> Result<()> {
+    sync_with_options(io, config, c, folders, cursors, false)
+}
+
+/// Streams every folder to the desktop process. When `policy_backfill` is true,
+/// unchanged-MODSEQ folders are still scanned so cached messages lacking current
+/// picture-policy header evidence are backfilled before the marker advances.
+pub fn sync_with_options(
+    io: &mut Io,
+    config: &Value,
+    c: &mut Imap,
+    folders: &[Value],
+    cursors: &Value,
+    policy_backfill: bool,
+) -> Result<()> {
     let proton = config["provider"] == "proton";
     let mut labels = Sha256::new();
     // Bridge exposes each label as another mailbox. Ask the parent for
@@ -1244,8 +1270,17 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         let scan = &previous["scan"];
         // Old checkpoints lack a high-water UID. Bridge must also reapply
         // rebuilt labels to messages above the interrupted mail window.
-        let resume = scan["validity"] == validity && scan["remaining"].is_u64()
-            && scan["top"].is_u64() && scan["labels"] == labels;
+        // During policy backfill, drop checkpoints predating the current
+        // POLICY_EVIDENCE_VERSION once so cached messages above the checkpoint
+        // are not skipped, while keeping compatible v2 checkpoints on later
+        // interruptions.
+        let policy_checkpoint_ok = !policy_backfill
+            || scan["policy"].as_u64() == Some(crate::pictures::POLICY_EVIDENCE_VERSION);
+        let resume = scan["validity"] == validity
+            && scan["remaining"].is_u64()
+            && scan["top"].is_u64()
+            && scan["labels"] == labels
+            && policy_checkpoint_ok;
         let mut high = meta.exists.ok_or("Missing IMAP EXISTS count")?;
         // A completed, uninterrupted pass can be skipped if the server
         // confirms no flag, append or expunge changes. Bridge labels have
@@ -1253,7 +1288,7 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         let unchanged = if !proton && !resume && meta.modseq.is_some() {
             json!({"validity":validity,"modseq":meta.modseq,"exists":high,"keywords":keywords})
         } else { Value::Null };
-        if !unchanged.is_null() && scan == &unchanged && cached.is_some() {
+        if !policy_backfill && !unchanged.is_null() && scan == &unchanged && cached.is_some() {
             continue;
         }
         let old_top = scan["top"].as_u64().unwrap_or_default();
@@ -1292,7 +1327,13 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
             top = top.max(u64::from(last));
             count += ids.len() as u64;
             let chunk = ids.as_slice();
-            let fetched = c.fetch(chunk, "(RFC822.SIZE FLAGS)")?;
+            let has_gm_labels = c.has("X-GM-EXT-1");
+            let head_items = if has_gm_labels {
+                "(RFC822.SIZE FLAGS X-GM-LABELS)"
+            } else {
+                "(RFC822.SIZE FLAGS)"
+            };
+            let fetched = c.fetch(chunk, head_items)?;
             if !chunk.iter().all(|uid| fetched.get(uid).is_some_and(|row| row.flags.is_some())) {
                 return Err("Incomplete IMAP flag list".into());
             }
@@ -1305,6 +1346,9 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                     }
                     head["remote"] = json!(remote_key(&fid, validity, *uid as u64));
                     head["folder"] = json!(fid);
+                    if has_gm_labels {
+                        head["gmailLabels"] = json!(row.gmail_labels.as_deref().unwrap_or(&[]));
+                    }
                     if proton {
                         head.as_object_mut().unwrap().remove("categories");
                     } else if no_keywords {
@@ -1315,25 +1359,84 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                 .collect();
             io.emit(&json!({"heads":heads}))?;
             let needed = io.receive()?;
-            let uids: Vec<u32> = needed
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|r| serde_json::from_str::<Value>(r.as_str()?).ok())
-                .filter(|r| r[0] == json!(fid) && r[1].as_u64() == Some(validity))
-                .filter_map(|r| r[2].as_u64().map(|u| u as u32))
-                .collect();
+            let parse_uids = |arr: Option<&Vec<Value>>| -> Vec<u32> {
+                arr.into_iter()
+                    .flatten()
+                    .filter_map(|r| serde_json::from_str::<Value>(r.as_str()?).ok())
+                    .filter(|r| r[0] == json!(fid) && r[1].as_u64() == Some(validity))
+                    .filter_map(|r| r[2].as_u64().map(|u| u as u32))
+                    .collect()
+            };
+            let (uids, header_uids) = match &needed {
+                Value::Array(arr) => (parse_uids(Some(arr)), Vec::new()),
+                Value::Object(obj) => (
+                    parse_uids(obj.get("bodies").and_then(Value::as_array)),
+                    parse_uids(obj.get("headers").and_then(Value::as_array)),
+                ),
+                _ => (Vec::new(), Vec::new()),
+            };
+            // Backfill policy evidence using full header-only `BODY.PEEK[HEADER]`
+            // (never `BODY.PEEK[]`) so ordinary headers stay intact and preserve the
+            // exact same external-Received trace boundary as a full MIME parse.
+            const POLICY_HEADER_FETCH: &str = "(BODY.PEEK[HEADER])";
+            for batch in header_uids.chunks(64) {
+                let rows = c.fetch(batch, POLICY_HEADER_FETCH)?;
+                for &uid in batch.iter().rev() {
+                    // Distinguish a valid empty `BODY[HEADER] {0}` literal (`Some(b"")`)
+                    // from a missing FETCH row or missing header literal (`None`): omit
+                    // emitting `policy` on missing rows/literals so sync keeps the
+                    // backfill marker eligible for retry unless the message is gone.
+                    let Some(raw) = rows.get(&uid).and_then(|row| row.body.as_deref()) else {
+                        continue;
+                    };
+                    let mut patch = json!({
+                        "remote": remote_key(&fid, validity, uid as u64),
+                        "folder": fid,
+                    });
+                    let mut pairs: Vec<(String, String)> = Vec::new();
+                    if !raw.is_empty() {
+                        let mut buf = raw.to_vec();
+                        if !buf.ends_with(b"\r\n\r\n") {
+                            buf.extend_from_slice(b"\r\n\r\n");
+                        }
+                        if let Some(parsed) = mail_parser::MessageParser::default().parse_headers(&buf) {
+                            for h in parsed.headers() {
+                                if let Some(val) = parsed
+                                    .raw_message()
+                                    .get(h.offset_start as usize..h.offset_end as usize)
+                                    .and_then(|b| std::str::from_utf8(b).ok())
+                                {
+                                    pairs.push((h.name.as_str().to_owned(), val.to_owned()));
+                                }
+                            }
+                        }
+                    }
+                    crate::pictures::apply_policy_headers(
+                        &mut patch,
+                        pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+                    );
+                    io.emit(&json!({"policy": patch}))?;
+                }
+            }
             // Bound aggregate literals, not just the number of UIDs. A large
             // message travels alone. Servers omitting SIZE get small batches.
             for batch in body_batches(&uids, &fetched) {
-                let bodies=c.fetch(batch, "(BODY.PEEK[] FLAGS INTERNALDATE)")?;
+                let items = if has_gm_labels {
+                    "(BODY.PEEK[] FLAGS INTERNALDATE X-GM-LABELS)"
+                } else {
+                    "(BODY.PEEK[] FLAGS INTERNALDATE)"
+                };
+                let bodies = c.fetch(batch, items)?;
                 if !batch.iter().all(|id|bodies.contains_key(id)) {return Err("Incomplete IMAP body list".into());}
                 for (uid, row) in bodies.into_iter().rev().filter(|(uid,_)| batch.contains(uid)) {
                     let raw = row.body.as_ref().ok_or("Missing IMAP body")?;
                     let mut msg = mime::read(raw, received(&row));
                     let state = mime::flags(row.flags.as_deref().unwrap_or_default());
-                    for k in ["isRead", "flagged"] {
+                    for k in ["isRead", "flagged", "isJunk"] {
                         msg[k] = state[k].clone();
+                    }
+                    if has_gm_labels {
+                        msg["gmailLabels"] = json!(row.gmail_labels.as_deref().unwrap_or(&[]));
                     }
                     if keywords {
                         msg["pinned"] = json!(row.flags.iter().flatten().any(|f| f.eq_ignore_ascii_case(PIN_KEYWORD)));
@@ -1355,7 +1458,8 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
             }
             if tail == 0 {
                 io.emit(&json!({"scan":fid,"value":{"validity":validity,"remaining":high,
-                    "top":top,"before":before,"count":count,"labels":labels}}))?;
+                    "top":top,"before":before,"count":count,"labels":labels,
+                    "policy":crate::pictures::POLICY_EVIDENCE_VERSION}}))?;
             }
         }
         let rights = if !proton && cached.is_some() && previous["rights"]["validity"] == validity {
@@ -1976,7 +2080,38 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     if kind == "move" {
         // A coalesced undo may already be in the destination. Verify the
         // source UID first so an external move still triggers reconciliation.
+        let is_not_junk = action["report"] == "notJunk" || action["notJunk"] == true;
+        let clear_junk_keywords = |c: &mut Imap| -> Result<()> {
+            if !is_not_junk || meta.readonly {
+                return Ok(());
+            }
+            // Clear server-side junk keywords (e.g. $Junk, Junk, Spam) before
+            // moving so the message does not come back marked as junk on sync.
+            let any_keyword = allows_arbitrary_keywords(&meta.permanent_flags);
+            for kw in existing_flags
+                .iter()
+                .filter(|f| crate::pictures::is_junk_label(f))
+            {
+                let supported = any_keyword
+                    || meta
+                        .permanent_flags
+                        .iter()
+                        .any(|pf| pf.eq_ignore_ascii_case(kw));
+                if !supported {
+                    continue;
+                }
+                match c.store(uid, false, kw) {
+                    Ok(_) => {}
+                    Err(e)
+                        if no_of(e.as_ref())
+                            .is_some_and(|r| r.keyword_denied() || r.vanished()) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        };
         if folder == value {
+            clear_junk_keywords(c)?;
             return Ok(json!({"remote":remote}));
         }
         // A move to Junk on a server without a Junk folder creates it first
@@ -1991,6 +2126,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
                     value = format!("{prefix}{value}");
                 }
                 if folder == value {
+                    clear_junk_keywords(c)?;
                     return Ok(json!({"remote":remote}));
                 }
                 if !listed.iter().any(|(_, _, name)| *name == value) {
@@ -2004,6 +2140,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         if !c.has("MOVE") || !c.has("UIDPLUS") {
             return Err(Box::new(super::Refused(NO_MOVE.into())));
         }
+        clear_junk_keywords(c)?;
         if timed && action["attempted"] != true && action["checkpoint"] == true {
             emit(&json!({"prepared": true}))?;
         }
@@ -2203,9 +2340,17 @@ mod tests {
         assert_eq!(f[&7].body.as_deref(), Some(&b"hello"[..]));
         assert_eq!(received(&f[&7]).to_rfc3339(), "2026-12-10T08:00:00+00:00");
         // A UID alone confirms no flags; "FLAGS ()" confirms there are none.
-        let g = Imap::fetches(&[b"1 FETCH (UID 7)".to_vec(), b"2 FETCH (UID 8 FLAGS ())".to_vec()]).unwrap();
+        let g = Imap::fetches(&[
+            b"1 FETCH (UID 7)".to_vec(),
+            b"2 FETCH (UID 8 FLAGS () X-GM-LABELS ())".to_vec(),
+            b"3 FETCH (UID 9 FLAGS (\\Seen) X-GM-LABELS (\\Inbox \\Junk))".to_vec(),
+        ])
+        .unwrap();
         assert_eq!(g[&7].flags, None);
+        assert_eq!(g[&7].gmail_labels, None);
         assert_eq!(g[&8].flags.as_deref(), Some(&[][..]));
+        assert_eq!(g[&8].gmail_labels.as_deref(), Some(&[][..]));
+        assert_eq!(g[&9].gmail_labels.as_deref().unwrap(), ["\\Inbox", "\\Junk"]);
         let items = Parser::new(br#"LIST (\HasNoChildren \Sent) "/" {4}
 Sent"#).all().unwrap();
         assert_eq!(items[3], Item::Str(b"Sent".to_vec()));

@@ -1000,8 +1000,8 @@ fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> V
     }
 
     // Pattern 2: JSON result messages (`"message": "..."` / `format!(...)` / `var`,
-    // `"note": ...`, `"error": ...`, and `["note"] = json!(...)`).
-    for key in ["\"message\":", "\"note\":", "\"error\":"] {
+    // `"note": ...`, `"status": ...`, `"error": ...`, and `["note"|"message"|"status"] = json!(...)`).
+    for key in ["\"message\":", "\"note\":", "\"status\":", "\"error\":"] {
         let mut pos = 0usize;
         while let Some(rel_pos) = src[pos..].find(key) {
             let val_start = skip_ws(src, pos + rel_pos + key.len());
@@ -1019,7 +1019,7 @@ fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> V
                         "{rel}: JSON {key} must route through i18n::tr*: {lit:?}"
                     ));
                 }
-            } else if matches!(key, "\"note\":" | "\"message\":") {
+            } else if matches!(key, "\"note\":" | "\"message\":" | "\"status\":") {
                 // Inspect `"note": var` / `"message": var` by tracing `let var = ...`.
                 let mut end = val_start;
                 let bytes = src.as_bytes();
@@ -1051,6 +1051,8 @@ fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> V
         "[\"note\"] = serde_json::json!(",
         "[\"message\"] = json!(",
         "[\"message\"] = serde_json::json!(",
+        "[\"status\"] = json!(",
+        "[\"status\"] = serde_json::json!(",
     ] {
         let mut pos = 0usize;
         while let Some(rel_pos) = src[pos..].find(pat) {
@@ -1082,6 +1084,26 @@ fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> V
                     "{rel}: struct `message: format!(...)` must route through i18n::tr*: {:?}",
                     &src[val_start..end]
                 ));
+            }
+        }
+    }
+
+    // Pattern 4: Display `f.write_str("...")` returning user-visible sentences
+    // (such as typed error structs whose Display text surfaces in `set_status`).
+    {
+        let mut pos = 0usize;
+        while let Some(rel_pos) = src[pos..].find("f.write_str(") {
+            let arg_start = pos + rel_pos + "f.write_str(".len();
+            pos = arg_start;
+            let arg = extract_call_arg(src, arg_start);
+            let trimmed = arg.trim();
+            if let Some((lit, _)) = parse_code_string(trimmed, 0) {
+                let quoted = format!("\"{lit}\"");
+                if looks_like_user_sentence(&lit) && !is_allowed(&quoted) {
+                    violations.push(format!(
+                        "{rel}: Display f.write_str(...) must route through i18n::tr*: {lit:?}"
+                    ));
+                }
             }
         }
     }
@@ -1118,6 +1140,37 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         "expected >=100 @tr() calls in desktop.slint, found {}",
         slint_keys.len()
     );
+    // 1a-bis. Every InfoBar user-facing string property in desktop.slint must use @tr(...)
+    // rather than a bare non-empty string literal.
+    {
+        let mut slint_literal_violations = Vec::new();
+        for prop in ["message:", "action1-text:", "action1-hint:", "action2-text:", "action2-hint:"] {
+            let mut pos = 0usize;
+            while let Some(rel_pos) = slint_src[pos..].find(prop) {
+                let before = pos + rel_pos;
+                let prev_is_ident = before > 0
+                    && (slint_src.as_bytes()[before - 1].is_ascii_alphanumeric()
+                        || matches!(slint_src.as_bytes()[before - 1], b'_' | b'-'));
+                let val_start = skip_ws(&slint_src, before + prop.len());
+                pos = val_start;
+                if prev_is_ident {
+                    continue;
+                }
+                if let Some((lit, _)) = parse_code_string(&slint_src, val_start) {
+                    if !lit.is_empty() {
+                        slint_literal_violations.push(format!(
+                            "src/ui/desktop.slint: InfoBar `{prop}` bare literal must use @tr(...): {lit:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            slint_literal_violations.is_empty(),
+            "Untranslated InfoBar literals in desktop.slint:\n{}",
+            slint_literal_violations.join("\n")
+        );
+    }
     let mut missing = Vec::new();
     let mut bad_placeholders = Vec::new();
     for k in &slint_keys {
@@ -1363,6 +1416,8 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         "\"Missing discard confirmation\"",
         "\"Invalid job count\"",
         "\"Missing archive destination\"",
+        "\"Remote mapping changed\"",
+        "\"Folder job changed\"",
     ];
     let workspace_key_allowlist = [
         // Canonical option key passed to `choose_value`, which translates it for display.
@@ -1805,11 +1860,12 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
         acct_btn.size().width
     );
 
-    // Settings Language section renders Follow system / English / العربية and Hijri toggle.
-    ui.window().set_size(slint::LogicalSize::new(1280., 980.));
+    // Settings Privacy, Language, and Hijri sections render cleanly in Arabic.
+    ui.window().set_size(slint::LogicalSize::new(1280., 1200.));
     ui.set_mode("Settings".into());
     ui.set_language_mode("ar".into());
     ui.set_hijri_dates(true);
+    let _privacy_toggle = find_one("السؤال قبل تنزيل الصور");
     let _ar_choice = find_one("العربية");
     let _en_choice = find_one("English");
     let _hijri_on = find_one("تشغيل");
@@ -3430,6 +3486,7 @@ fn v0623_uses_layout_interim_bidi_stripping_and_retranslate_clear_structured_tex
                 index: 0,
                 part: 0,
                 consent: None,
+                selection: 0,
                 thread: String::new(),
             },
             1,
@@ -4082,6 +4139,29 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
     assert!(
         found.iter().any(|v| v.contains("`error`") && v.contains("set_status(")),
         "scanner must catch locally built `error` format! variable passed to set_status, got: {found:?}"
+    );
+    let bad_json_status = r#"
+        fn unblock(address: &str) -> serde_json::Value {
+            let status = format!("Unblocked {address}.");
+            serde_json::json!({"ok": true, "status": status})
+        }
+    "#;
+    let found = scan_untranslated_user_strings("fixture.rs", bad_json_status, &[]);
+    assert!(
+        found.iter().any(|v| v.contains("`status`") && v.contains("\"status\":")),
+        "scanner must catch JSON \"status\": var holding untranslated format!, got: {found:?}"
+    );
+    let bad_display = r#"
+        impl std::fmt::Display for MyLimit {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("The 1,024-sender picture list limit has been reached.")
+            }
+        }
+    "#;
+    let found = scan_untranslated_user_strings("fixture.rs", bad_display, &[]);
+    assert!(
+        found.iter().any(|v| v.contains("f.write_str(")),
+        "scanner must catch untranslated Display f.write_str(...) sentence, got: {found:?}"
     );
     let bad_err_note = r#"
         fn err_note() -> Result<(), Box<dyn std::error::Error>> {
@@ -4832,6 +4912,9 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
         html: html.into(),
         files: json!([]),
         generation: 1,
+        picture_generation: 0,
+        selection: 0,
+        policy: Default::default(),
     };
     pictures::render_granted_fixture(&mut w, &ui, job);
     let has_decoded_picture = |ui: &crate::Desktop| -> bool {
@@ -4868,6 +4951,9 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
         html: html.into(),
         files: json!([]),
         generation: 2,
+        picture_generation: 0,
+        selection: 0,
+        policy: Default::default(),
     };
     pictures::render_granted_fixture(&mut w, &ui, job_en);
     assert!(has_decoded_picture(&ui), "re-rendered decoded pictures must be installed");
@@ -5025,4 +5111,121 @@ fn review_round_1cd2a73_retranslate_clears_stale_blocks_on_oversized_html() {
         w.picture_version.is_none(),
         "changing sender must invalidate picture_version during retranslate"
     );
+}
+
+#[test]
+fn v0_6_29_picture_policy_i18n_and_unblock_wording() {
+    use crate::jobs;
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store::Store::open(tmp.path()).unwrap();
+    let account = s
+        .connect_account(json!({
+            "provider": "imap",
+            "email": "me@example.test",
+            "folders": [
+                {"id": "INBOX", "name": "Inbox", "role": "inbox"},
+                {"id": "Junk", "name": "Junk", "role": "junk"}
+            ]
+        }))
+        .unwrap();
+
+    // Domain-blocked sender: Unblock sender must point to Accounts → Junk email / More → Junk email options…
+    // in BOTH English and Arabic (never "Settings → Junk").
+    s.change_junk_senders(&account, |list| {
+        list.blocked.push("@blocked-domain.test".into());
+        list.blocked.push("bob@blocked-domain.test".into());
+        Ok(())
+    })
+    .unwrap();
+
+    {
+        let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+        let res = jobs::execute(
+            &s,
+            &account,
+            json!({
+                "op": "sender",
+                "body": {
+                    "address": "bob@blocked-domain.test",
+                    "list": "unblock",
+                    "folder": "INBOX",
+                    "messages": []
+                }
+            }),
+        )
+        .unwrap();
+        let status = res["status"].as_str().unwrap();
+        assert!(
+            status.contains("bob@blocked-domain.test")
+                && status.contains("@blocked-domain.test")
+                && status.contains("Accounts \u{2192} Junk email")
+                && status.contains("More \u{2192} Junk email options\u{2026}"),
+            "English domain-blocked unblock message must name the actual Junk email locations: {status}"
+        );
+        assert!(
+            !status.contains("Settings"),
+            "English unblock message must not reference nonexistent Settings → Junk: {status}"
+        );
+    }
+
+    {
+        let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+        let res = jobs::execute(
+            &s,
+            &account,
+            json!({
+                "op": "sender",
+                "body": {
+                    "address": "bob@blocked-domain.test",
+                    "list": "unblock",
+                    "folder": "INBOX",
+                    "messages": []
+                }
+            }),
+        )
+        .unwrap();
+        let status = res["status"].as_str().unwrap();
+        assert!(
+            status.contains("bob@blocked-domain.test")
+                && status.contains("@blocked-domain.test")
+                && status.contains("الحسابات \u{2190} البريد العشوائي")
+                && status.contains("المزيد \u{2190} خيارات البريد العشوائي\u{2026}"),
+            "Arabic domain-blocked unblock message must name the actual Arabic Junk email locations: {status}"
+        );
+        assert!(
+            !status.contains("Settings") && !status.contains("الإعدادات"),
+            "Arabic unblock message must not reference Settings: {status}"
+        );
+
+        // Plain unblock translates cleanly in Arabic.
+        s.change_junk_senders(&account, |list| {
+            list.blocked.push("carol@clean.test".into());
+            Ok(())
+        })
+        .unwrap();
+        let unblocked = jobs::execute(
+            &s,
+            &account,
+            json!({
+                "op": "sender",
+                "body": {
+                    "address": "carol@clean.test",
+                    "list": "unblock",
+                    "folder": "INBOX",
+                    "messages": []
+                }
+            }),
+        )
+        .unwrap();
+        let ustatus = unblocked["status"].as_str().unwrap();
+        assert!(
+            ustatus.contains("أُلغي حظر") && ustatus.contains("carol@clean.test"),
+            "Arabic plain unblock status must be localized: {ustatus}"
+        );
+
+        // PictureLimitReached Display translates in Arabic.
+        let limit_msg = store::PictureLimitReached.to_string();
+        assert_ne!(limit_msg, "The 1,024-sender picture list limit has been reached.");
+        assert!(limit_msg.contains("1,024"), "Arabic limit message: {limit_msg}");
+    }
 }

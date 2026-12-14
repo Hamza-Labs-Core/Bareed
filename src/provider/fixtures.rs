@@ -622,6 +622,47 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         let n = i + 1;
                         if upper.contains("X-GM-MSGID") && s.gmail_extension && !s.omit_gmail_id {
                             c.say(&format!("* {n} FETCH (UID {uid} X-GM-MSGID 9876543210123456789 FLAGS ({flags}))"));
+                        } else if upper.contains("BODY.PEEK[HEADER.FIELDS") {
+                            let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 2);
+                            let fields_spec = upper
+                                .split("BODY.PEEK[HEADER.FIELDS (")
+                                .nth(1)
+                                .and_then(|s| s.split(')').next())
+                                .unwrap_or("");
+                            let wanted: Vec<&str> = fields_spec.split_whitespace().collect();
+                            let mut filtered = Vec::new();
+                            let mut keep = false;
+                            for line in raw[..end].split(|&b| b == b'\n') {
+                                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                                if line.is_empty() {
+                                    continue;
+                                }
+                                if matches!(line[0], b' ' | b'\t') {
+                                    if keep {
+                                        filtered.extend_from_slice(line);
+                                        filtered.extend_from_slice(b"\r\n");
+                                    }
+                                } else {
+                                    let name = line
+                                        .split(|&b| b == b':')
+                                        .next()
+                                        .and_then(|n| std::str::from_utf8(n).ok())
+                                        .unwrap_or("")
+                                        .trim();
+                                    keep = wanted.iter().any(|w| w.eq_ignore_ascii_case(name));
+                                    if keep {
+                                        filtered.extend_from_slice(line);
+                                        filtered.extend_from_slice(b"\r\n");
+                                    }
+                                }
+                            }
+                            filtered.extend_from_slice(b"\r\n");
+                            c.say(&format!(
+                                "* {n} FETCH (UID {uid} BODY[HEADER.FIELDS ({fields_spec})] {{{}}}",
+                                filtered.len()
+                            ));
+                            c.send(&filtered);
+                            c.say(")");
                         } else if upper.contains("BODY.PEEK[HEADER]") && s.undated.contains(&uid) {
                             let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
                             c.say(&format!("* {n} FETCH (UID {uid} BODY[HEADER] {{{end}}}"));
@@ -629,6 +670,14 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             c.say(")");
                         } else if upper.contains("BODY.PEEK[HEADER]") && s.headerless {
                             c.say(&format!("* {n} FETCH (UID {uid} INTERNALDATE \"{date}\")"));
+                        } else if upper.contains("BODY.PEEK[HEADER]")
+                            && !upper.contains("INTERNALDATE")
+                            && !upper.contains("FLAGS")
+                        {
+                            let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
+                            c.say(&format!("* {n} FETCH (UID {uid} BODY[HEADER] {{{end}}}"));
+                            c.send(&raw[..end]);
+                            c.say(")");
                         } else if upper.contains("BODY.PEEK[HEADER]") {
                             let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
                             let flag_part = if upper.contains("FLAGS") {

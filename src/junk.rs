@@ -176,6 +176,21 @@ impl Senders {
     pub fn is_blocked(&self, address: &str) -> bool {
         self.verdict(address) == Some(true)
     }
+    /// If `address` is blocked by a domain entry (e.g. `@example.com`) rather than
+    /// an exact address entry, returns that matching domain entry.
+    pub fn blocking_domain(&self, address: &str) -> Option<&str> {
+        if !self.is_blocked(address) {
+            return None;
+        }
+        let a = normalize_address(address)?;
+        if self.blocked.iter().any(|e| e == &a) {
+            return None;
+        }
+        self.blocked
+            .iter()
+            .find(|e| e.starts_with('@') && covers(e, &a))
+            .map(String::as_str)
+    }
     /// Blocks one address: it joins the blocked senders and leaves the safe
     /// ones. A safe domain entry stays; the address entry beats it.
     pub fn block(&mut self, address: &str) -> Result<(), &'static str> {
