@@ -6423,7 +6423,7 @@ mod view_tests {
             crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
             assert!(v.ui.get_body_blocks().row_count() > 0, "{name}");
             v.ui.set_dark(name.contains("dark"));
-            v.ui.window().set_size(slint::PhysicalSize::new(if shipping || weekly { 1500 } else { 1280 }, 800));
+            v.ui.window().set_size(slint::PhysicalSize::new(if shipping || weekly { 1500 } else { 1280 }, if weekly { 1120 } else { 800 }));
             v.ui.show().unwrap();
             let buf = v.ui.window().take_snapshot().unwrap();
             if let Some(out) = &out { image::save_buffer(std::path::Path::new(out).join(format!("{name}.png")), buf.as_bytes(), buf.width(), buf.height(), image::ColorType::Rgba8).unwrap(); }
@@ -6445,6 +6445,36 @@ mod view_tests {
                     let (l,r) = extent(color);
                     (r-l+1-width).abs() <= 2
                 };
+                let pixel = |x: usize, y: usize| {
+                    let i = (y * buf.width() as usize + x) * 4;
+                    let px = &buf.as_bytes()[i..i+3];
+                    u32::from_be_bytes([0, px[0], px[1], px[2]])
+                };
+                let bands = |rgb: u32, left: usize, right: usize| {
+                    let mut spans: Vec<(usize,usize)> = vec![];
+                    for y in 205..buf.height() as usize {
+                        if (left..right).any(|x| pixel(x,y)==rgb) {
+                            match spans.last_mut() {
+                                Some((_,last)) if *last+1==y => *last=y,
+                                _=>spans.push((y,y)),
+                            }
+                        }
+                    }
+                    spans
+                };
+                let hero = bands(0xef9844,800,1300);
+                let hero_h = hero.last().map_or(0, |last| last.1-hero[0].0+1);
+                let expected = if shipping {144} else {152};
+                if hero_h.abs_diff(expected)>2 {
+                    failures.push(format!("{name} image height {hero_h}, expected {expected}"));
+                }
+                let icons = bands(0x13c6bc,930,1180);
+                if let Some(&(y,_))=icons.first() {
+                    let x = extent(0x13c6bc).0 as usize;
+                    if pixel(x,y)!=0xffffff || pixel(1039,y)!=0xffffff && weekly {
+                        failures.push(format!("{name} social row background is not transparent"));
+                    }
+                }
                 if shipping {
                     let (left,right) = extent(0xecedef);
                     let center = (left+right)/2;
@@ -6458,6 +6488,12 @@ mod view_tests {
                         if !check_width(color,600) { failures.push(format!("band {color:x} {:?}, expected 600px", extent(color))); }
                     }
                     if extent(0xffcc66).1<0 { failures.push("missing scalloped background".into()); }
+                    let panel=bands(0x784120,800,1300);
+                    let footer=bands(0x363636,800,810);
+                    if let (Some(&(_,end)),Some(&(start,_)))=(panel.last(),footer.first()) {
+                        let space=start.saturating_sub(end+1);
+                        if space<60 {failures.push(format!("social row with cellpadding and 24px spacer measured {space}, expected >=60"));}
+                    }
                     v.ui.set_trusted_pictures(true);
                     let allowed = v.ui.window().take_snapshot().unwrap();
                     if buf.as_bytes()!=allowed.as_bytes() { failures.push("allowed sender changed reading pane".into()); }
@@ -6466,10 +6502,33 @@ mod view_tests {
                     let small = v.ui.window().take_snapshot().unwrap();
                     let span = |rgb: u32| small.as_bytes().chunks_exact(4)
                         .filter(|px| px[..3] == rgb.to_be_bytes()[1..]).count();
-                    if span(0xef9844) == 0 || span(0xef9844) >= 600*72/2 {
+                    if span(0xef9844) == 0 || span(0xef9844) >= 600*144/2 {
                         failures.push("hero did not scale down in narrow pane".into());
                     }
                 } else {
+                    let cards=bands(0x0050e0,845,855);
+                    let pills=bands(0x002a73,1010,1100);
+                    let badges=bands(0x192b39,920,1190);
+                    if cards.len()!=2 || cards[1].0-cards[0].1-1<12 {
+                        failures.push(format!("expected >=12px card gap, got {cards:?}"));
+                    }
+                    if pills.len()!=2 || cards.is_empty() || pills[0].0<cards[0].0+22 {
+                        failures.push(format!("expected 24px pill inset, got cards {cards:?}, pills {pills:?}"));
+                    }
+                    if badges.len()!=1 || badges[0].1-badges[0].0+1!=36 || pixel(1056,badges[0].0+18)!=0xffffff
+                        || pixel(948,badges[0].0+18)!=0x192b39 || pixel(1164,badges[0].0+18)!=0x192b39 {
+                        failures.push(format!("expected two separate 108x36 badges with a gap, got {badges:?}"));
+                    }
+                    let lines=bands(0x344863,920,1190);
+                    if lines.len()!=2 || (lines[1].0-lines[0].0).abs_diff(32)>2 {
+                        failures.push(format!("expected 32px leading, got {lines:?}"));
+                    }
+                    let (xl,xr)=extent(0x13c6bc);
+                    if (xr-xl+1-160).abs()>2 { failures.push(format!("icon group with cellspacing measured {}, expected 160",xr-xl+1)); }
+                    let heading=bands(0x0050e0,930,1180);
+                    if hero.is_empty() || heading.is_empty() || hero[0].0<heading[0].1+16 {
+                        failures.push(format!("missing heading margin, heading {heading:?}, banner {hero:?}"));
+                    }
                     if !check_width(0xf4e6c9,520) {
                         failures.push(format!("weekly {:?}, expected 520px", extent(0xf4e6c9)));
                     }
