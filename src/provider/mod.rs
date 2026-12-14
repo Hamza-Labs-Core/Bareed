@@ -489,6 +489,10 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 }
                 "list-organizer" => g.list_organizer(io, &data),
                 "organizer" => io.emit(&g.organizer(&data)?),
+                "report-phishing" => {
+                    g.report_phishing(&val(&data, "/message"))?;
+                    io.emit(&json!({"reported":true}))
+                }
                 "rsvp" => io.emit(&g.respond(&data)?),
                 "meeting" => io.emit(&g.meeting(&val(&data, "/message"))?),
                 "classification-override" => {

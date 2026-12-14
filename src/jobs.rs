@@ -1971,6 +1971,16 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
             return run_at(s, account, json!({"op":"send","body":draft,"replacement":true}), now);
         }
+        "report-phishing" => {
+            let config = s.config(account)?;
+            if config["provider"] != "outlook" {
+                return Err("This provider does not support Microsoft phishing reports.".into());
+            }
+            let mail = s.record(account, "Mail", &id)?;
+            let result = call(s, &config, json!({"op":"report-phishing","message":required(&mail, "/remote")?}))?;
+            if result["reported"] != true { return Err("Microsoft did not confirm the report.".into()); }
+            return Ok(result);
+        }
         "undo-mail" => return Ok(json!({"ok":true, "messages":s.undo_mail(account)?})),
         "mail" => {
             let recorded = s.user_mail_action(account, &id, b)?;

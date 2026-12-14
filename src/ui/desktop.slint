@@ -100,6 +100,7 @@ export global Toolbar {
         if (name == "Undo") { return { icon: @image-url("icons/undo.svg"), hint: @tr("Undo") }; }
         if (name == "Snooze" || name == "Unsnooze") { return { icon: @image-url("icons/clock.svg"), hint: @tr("Snooze") }; }
         if (name == "Not junk") { return { icon: @image-url("icons/junk.svg"), hint: @tr("Not junk") }; }
+        if (name == "Report phishing") { return { icon: @image-url("icons/phishing.svg"), hint: @tr("Report phishing") }; }
         if (name == "Junk") { return { icon: @image-url("icons/junk.svg"), hint: "Junk" }; }
         if (name == "Bold") { return { icon: @image-url("icons/bold.svg"), hint: "Bold" }; }
         if (name == "Italic") { return { icon: @image-url("icons/italic.svg"), hint: "Italic" }; }
@@ -276,7 +277,7 @@ export component Desktop inherits Window {
     in property <bool> ribbon-purge;
     in property <string> ribbon-snooze;
     out property <[string]> ribbon-commands: tools.length == 0 || tools[0] == "Compose" ? ["Compose", "New folder", "Undo"] :
-        ["Compose", "Trash", "Archive", "Move", ribbon-junk ? "Not junk" : "Junk", "Reply",
+        ["Compose", "Trash", "Archive", "Move", ribbon-junk ? "Not junk" : "Junk", "Report phishing", "Reply",
          ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-pinned ? "Unpin" : "Pin", ribbon-snooze, "Print", "Undo"];
     // Reserve the trailing More button before allocating labels. Keep New mail
     // legible while compacting the other commands, then spill the suffix.
@@ -296,6 +297,7 @@ export component Desktop inherits Window {
         if (name == "Trash") { return @tr("Delete"); }
         if (name == "Archive") { return @tr("Archive"); }
         if (name == "Move") { return @tr("Move to"); }
+        if (name == "Report phishing") { return @tr("Report phishing"); }
         if (name == "Junk") { return @tr("Report junk"); }
         if (name == "Not junk") { return @tr("Not junk"); }
         if (name == "Reply") { return @tr("Reply"); }
@@ -522,7 +524,7 @@ export component Desktop inherits Window {
                             width: i < root.ribbon-labels ? (self.split ? 112px : 128px) : 40px;
                             text: i < root.ribbon-labels ? root.caption(name) : "";
                             icon: Toolbar.lookup(name).icon;
-                            tint: name == "Trash" || name == "Toggle star" || name == "Junk" ? (Colors.dark ? #ff9288 : #af2933)
+                            tint: name == "Trash" || name == "Toggle star" || name == "Junk" || name == "Report phishing" ? (Colors.dark ? #ff9288 : #af2933)
                                 : name == "Archive" || name == "Not junk" ? (Colors.dark ? #74e0af : #10754a)
                                 : name == "Reply" || name == "Categorize" ? Colors.accent : (Colors.dark ? #8acaff : #1261a4);
                             hint: name == "Junk" || name == "Unsnooze" ? root.caption(name) : Toolbar.lookup(name).hint;
@@ -530,7 +532,7 @@ export component Desktop inherits Window {
                         }
                         if main.split: Action {
                             width: 24px; height: 32px; primary: main.primary; show-tip: true;
-                            text: "?"; hint: root.caption(name) + " " + @tr("options");
+                            text: "\u{2304}"; hint: root.caption(name) + " " + @tr("options");
                             trigger => { root.open-menu(name, main.absolute-position.x); }
                         }
                     }

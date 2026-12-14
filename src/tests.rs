@@ -8542,3 +8542,22 @@ fn large_sync_graph_410_drops_prior_moves_and_keeps_mid_scan_receipts() {
     assert!(s.remote_id(&a, "moved-during-rebuild").unwrap().is_some());
     assert_eq!(s.cursors(&a).unwrap()["Inbox"], format!("{url}/v1.0/complete"));
 }
+
+#[test]
+fn ribbon_phishing_uses_graph_report_without_moving() {
+    let (url, _) = crate::provider::fixtures::http(|req| {
+        let payload: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        if req.method == "POST" && req.path == "/v1.0/me/messages/m1/reportMessage"
+            && payload == json!({"ReportAction":"phish","IsMessageMoveRequested":false}) {
+            (200, json!({"id":"m1"}).to_string())
+        } else {
+            (400, "{}".into())
+        }
+    });
+    let env = crate::provider::Env {
+        graph: format!("{url}/v1.0"), authority: url, https_only: false, browser: |_| Ok(()),
+    };
+    let g = crate::provider::graph::Graph::new("tok", &env);
+    g.report_phishing("m1").unwrap();
+    assert!(g.report_phishing("rejected").is_err());
+}

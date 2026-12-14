@@ -2486,6 +2486,25 @@ impl Workspace {
                 };
                 self.refresh(ui)?;
             }
+            "Report phishing" => {
+                if id.is_empty() { return Err("Select a message first.".into()); }
+                let microsoft = self.current().provider == "outlook";
+                let job = if microsoft {
+                    json!({"op":"report-phishing","id":id})
+                } else {
+                    let junk = self.role("junk").or_else(|| self.role("spam"))
+                        .ok_or("Report phishing in your provider's webmail. No Junk folder is available.")?;
+                    if self.folder == junk { return Err("Report phishing in your provider's webmail.".into()); }
+                    json!({"op":"mail","id":id,"body":{"type":"move","value":junk}})
+                };
+                self.dialog(ui, "Report phishing", vec![], None, &["Cancel", if microsoft { "Report" } else { "Move to Junk" }]);
+                self.draft_base = job;
+                ui.set_status(if microsoft {
+                    "Report this message to Microsoft as phishing? It will stay in this folder. Reports cannot be undone."
+                } else {
+                    "This provider requires webmail to report phishing. Move this message to Junk without sending a report?"
+                }.into());
+            }
             "Undo" => return Ok(Some(json!({"op":"undo-mail"}))),
             "Junk" | "Not junk" => {
                 let target = self.list_target().ok_or("Select an item first.")?;
@@ -2921,6 +2940,13 @@ impl Workspace {
         let f = |i| self.form_value(i);
         let id = self.selected_id.clone();
         let mut body = match form.as_str() {
+            "Report phishing" => {
+                if !matches!((action, self.draft_base["op"].as_str()),
+                    ("Report", Some("report-phishing")) | ("Move to Junk", Some("mail"))) {
+                    return Err("Confirm the action first.".into());
+                }
+                return Ok(Some(self.draft_base.clone()));
+            }
             "Edit time" | "Snooze" => {
                 let at = chosen_time(&f(0), &f(1))?;
                 if form == "Snooze" {
@@ -4426,7 +4452,7 @@ const ROW_ACTIONS: &[&str] = &[
 /// Actions on the item the reading pane shows (for mail, the focused
 /// message): they need its detail, not the one shown before it.
 const DETAIL_ACTIONS: &[&str] = &[
-    "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
+    "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
     "Download attachments", "Categorize", "Download pictures", "Always allow pictures", "Block pictures", "Edit time", "Send now",
     "Cancel send", "Cancel & edit",
     "Print",
@@ -5517,15 +5543,29 @@ mod view_tests {
     }
 
     #[test]
+    fn ribbon_phishing_needs_confirmation_and_keeps_the_original_target() {
+        let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        assert!(v.command("Report phishing").is_err());
+        v.w.accounts[0].provider = "outlook".into();
+        assert_eq!(v.command("Report phishing").unwrap(), None);
+        assert_eq!(v.w.submit("Cancel", &v.ui).unwrap(), None);
+        v.run(Lane::List);
+        v.run(Lane::Detail);
+        v.command("Report phishing").unwrap();
+        v.w.selected_id = "other".into();
+        assert_eq!(v.w.submit("Report", &v.ui).unwrap(), Some(json!({"op":"report-phishing","id":"a"})));
+    }
+
+    #[test]
     fn ribbon_order_collapse_and_render() {
         use slint::ComponentHandle;
         let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
         let ui = &v.ui;
         ui.show().unwrap();
         let commands: Vec<_> = ui.get_ribbon_commands().iter().map(|s| s.to_string()).collect();
-        assert_eq!(commands, ["Compose", "Trash", "Archive", "Move", "Junk", "Reply", "Mark read",
+        assert_eq!(commands, ["Compose", "Trash", "Archive", "Move", "Junk", "Report phishing", "Reply", "Mark read",
                               "Categorize", "Toggle star", "Pin", "Snooze", "Print", "Undo"]);
-        for (size, width, count, labels) in [("wide", 2048, 13, 13), ("medium", 1200, 13, 2), ("narrow", 870, 10, 1)] {
+        for (size, width, count, labels) in [("wide", 2240, 14, 14), ("medium", 1360, 14, 3), ("narrow", 870, 10, 1)] {
             ui.window().set_size(slint::PhysicalSize::new(width, 680));
             for dark in [false, true] {
                 ui.set_dark(dark);

@@ -249,6 +249,18 @@ impl Graph {
         }
         Ok((Some(value), read))
     }
+    pub fn report_phishing(&self, remote: &str) -> Result<()> {
+        if remote.is_empty() { return Err("No Microsoft message ID.".into()); }
+        // Keep the message in place. Reporting and moving are separate
+        // operations and a submitted report cannot be undone.
+        let result = self.req("POST", &format!("/me/messages/{}/reportMessage", quote(remote)), &[],
+            Some(&json!({"ReportAction":"phish", "IsMessageMoveRequested":false})))?;
+        if result["id"].as_str().is_none_or(str::is_empty) {
+            return Err("Microsoft did not confirm the report.".into());
+        }
+        Ok(())
+    }
+
     pub fn req(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value> {
         self.req_with_budget(method, path, query, body, None)
     }

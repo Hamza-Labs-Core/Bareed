@@ -171,7 +171,7 @@ impl WorkQueues {
                 "categories-create" | "categories-recolor" | "categories-rename"
                 | "categories-delete" | "categories-sync" | "event-categories",
             ) => provider == "outlook",
-            Some("proton-purge" | "remove-account") => true,
+            Some("proton-purge" | "remove-account" | "report-phishing") => true,
             Some("draft" | "print-message" | "print-conversation") => provider == "proton-native",
             Some("classification-override") => provider == "outlook",
             Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => provider != "local",
@@ -600,6 +600,7 @@ fn workers(
                                     }
                                     "proton-purge"=>"Deleted permanently from Proton Mail.".into(),
                                     "run" => format!("{} messages matched.", v["matched"]),
+                                    "report-phishing" => "Phishing reported to Microsoft.".into(),
                                     "undo-mail" => "Action undone.".into(),
                                     "conversation" if v["undoable"] == true => "Saved.".into(),
                                     "conversation" | "event-categories" => String::new(),
