@@ -362,24 +362,29 @@ fn read_selected(
                     fields.insert("attachmentList".into(), list);
                     // Formatting is worked out here, off the UI thread. A very long
                     // message stays plain text, read a page at a time.
-                    // Old records can have an empty picture copy but still retain table structure.
-                    let pictures = fields.remove("pictureHtml").filter(|v| v != "").unwrap_or_else(|| {
-                        Value::String(crate::provider::mime::picture_html(
-                            fields.get("html").and_then(Value::as_str).unwrap_or("")))
-                    });
+                    let pictures = fields.remove("pictureHtml");
                     if kind == "Mail" && part == 0 {
-                        if let Value::String(html) = pictures {
-                            if html.contains("<img ") || crate::pictures::mail::structured(&html) {
-                                use sha2::{Digest, Sha256};
-                                fields.insert("pictureKey".into(), Value::String(format!("{:x}", Sha256::digest(html.as_bytes()))));
-                                let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
-                                    .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
-                                let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
-                                *job = Some(crate::pictures::Request {
-                                    account, id, sender, html, generation, files: files.unwrap_or_default(),
-                                    once: permission,
-                                });
-                            }
+                        let html = fields.get("html").and_then(Value::as_str).unwrap_or("");
+                        // Missing means legacy mail. A stored empty copy already
+                        // went through the sanitizer, but may predate table layout.
+                        let pictures = match pictures {
+                            None => crate::provider::mime::picture_html(html),
+                            Some(Value::String(s)) if s.is_empty() && (html.contains("<table") || html.contains("<img ")) =>
+                                crate::provider::mime::picture_html(html),
+                            Some(Value::String(s)) => s,
+                            _ => String::new(),
+                        };
+                        if pictures.contains("<img ") || crate::pictures::mail::structured(&pictures) {
+                            let html = pictures;
+                            use sha2::{Digest, Sha256};
+                            fields.insert("pictureKey".into(), Value::String(format!("{:x}", Sha256::digest(html.as_bytes()))));
+                            let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
+                                .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+                            let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
+                            *job = Some(crate::pictures::Request {
+                                account, id, sender, html, generation, files: files.unwrap_or_default(),
+                                once: permission,
+                            });
                         }
                     }
                     let html = fields.remove("html");
@@ -590,6 +595,26 @@ mod tests {
         assert_eq!(job.files[0]["contentId"], "x");
         let Data::Detail(_, record) = result else { panic!("expected message") };
         assert!(record["html"].is_null() && record["attachments"].is_null());
+    }
+
+    #[test]
+    fn an_empty_picture_copy_only_recovers_legacy_tables_or_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        for (id, html, expected) in [
+            ("plain", "<p>Text</p>", false),
+            ("styled", r#"<p style="color:#000">Text</p>"#, false),
+            ("image", r#"<img src="cid:logo">"#, true),
+            ("table", "<table><tr><td>Total</td></tr></table>", true),
+        ] {
+            store.ingest("a", id, serde_json::json!({"html":html,"pictureHtml":""}), &[]).unwrap();
+            let mut job = None;
+            read(&store, Query::Detail {
+                account: "a".into(), kind: "Mail".into(), id: id.into(),
+                index: 0, part: 0, consent: None, thread: String::new(),
+            }, 42, &mut job, || false).unwrap();
+            assert_eq!(job.is_some(), expected, "{id}");
+        }
     }
 
     #[test]

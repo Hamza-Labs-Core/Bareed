@@ -66,25 +66,32 @@ fn declarations(css: &str) -> String {
 // Reduce simple class rules to the same allowlist as inline styles. Never
 // retain selector text, imports, URLs, arbitrary strings, or the style element.
 pub(crate) fn classes(html: &str) -> HashMap<String, String> {
+    const CSS_LIMIT: usize = 32 * 1024;
     let mut css = String::new();
     let mut inside = false;
+    let mut remaining = CSS_LIMIT;
     tokens(html, |t| match t {
         Token::TagToken(t) if &*t.name == "style" => inside = t.kind == StartTag,
-        Token::CharacterTokens(t) if inside && css.len() < 32768 => css.push_str(&t),
+        Token::CharacterTokens(t) if inside && remaining > 0 => {
+            css.push_str(&t[..t.floor_char_boundary(remaining)]);
+            remaining = remaining.saturating_sub(t.len());
+        }
         _ => (),
     });
-    css.split('}')
+    css.split_inclusive('}')
         .filter_map(|rule| {
-            let (selector, body) = rule.split_once('{')?;
+            let (selector, body) = rule.strip_suffix('}')?.split_once('{')?;
             let class = selector.trim().strip_prefix('.')?;
-            if class.len() > 64
+            if class.is_empty()
+                || class.len() > 64
                 || !class
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
             {
                 return None;
             }
-            Some((class.to_owned(), declarations(body)))
+            let supported = declarations(body);
+            (!supported.is_empty()).then(|| (class.to_owned(), supported))
         })
         .take(128)
         .collect()
@@ -255,7 +262,7 @@ impl Flow {
             self.html.push_str(&format!("</{name}>"))
         }
         self.bytes += self.html.len();
-        if self.bytes > super::HTML_LIMIT * 2 || self.blocks.len() >= 128 {
+        if self.bytes > super::HTML_LIMIT * 2 {
             return None;
         }
         let label = crate::rich::plain(&self.html);
@@ -285,6 +292,11 @@ impl Flow {
                 style,
                 ..Block::plain(String::new())
             });
+        }
+        // Enough for a 35 x 4 newsletter with pictures, still bounded
+        // independently of the aggregate text and image decode limits.
+        if self.blocks.len() > 256 {
+            return None;
         }
         self.html.clear();
         for (_, open, _, _) in &self.stack {
@@ -435,7 +447,11 @@ fn cell(b: Block, share: f32) -> crate::BodyCell {
 pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
     let mut out = vec![];
     let mut previous_bg = None;
-    let mut blocks = blocks.into_iter().peekable();
+    // Discard invisible images before counting columns or assigning gaps.
+    let mut blocks = blocks
+        .into_iter()
+        .filter(|b| !b.text.is_empty() || b.pixels.is_some() || b.failed)
+        .peekable();
     while let Some(b) = blocks.next() {
         let row = b.style.row;
         let mut group = vec![b];
@@ -490,6 +506,44 @@ mod tests {
             std::fs::read_to_string(format!("docs/design/rendering/fixtures/{name}.html")).unwrap();
         let safe = picture_html(&html);
         layout(&safe).unwrap_or_else(|| panic!("{name}: {safe}"))
+    }
+
+    #[test]
+    fn class_budget_counts_only_usable_rules_and_stops_at_a_utf8_boundary() {
+        let resets = ".reset{margin:0}".repeat(128);
+        let html = format!(
+            "<style>.{{color:white}}{resets}.a{{float:left}}.b{{}}.ok{{color:black}}.ok{{display:block}}</style>"
+        );
+        let rules = classes(&html);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules["ok"], "color:#000000");
+        assert_eq!(attribute(&rules, "class", "a b"), None);
+
+        let prefix = ".ok{color:black}";
+        let fill = " ".repeat(32767 - prefix.len());
+        let html = format!("<style>{prefix}{fill}\u{e9}{{}}.late{{color:white}}</style>");
+        assert_eq!(classes(&html), rules);
+        assert!(classes(&format!(
+            "<style>{}.late{{color:white}}</style>",
+            " ".repeat(40000)
+        ))
+        .is_empty());
+    }
+
+    #[test]
+    fn invisible_images_have_no_cell_or_spacing_but_retries_survive() {
+        let html = r#"<table><tr><td><img src="https://example.test/pixel"></td><td>Only</td></tr></table>
+            <div style="background:#123456;padding:20px"><img src="cid:missing"></div><p>Next</p>"#;
+        let visible = rows(layout(html).unwrap());
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].cells.row_count(), 1);
+        assert_eq!(visible[0].cells.row_data(0).unwrap().share, 1.);
+        assert_eq!(visible[1].gap, 6);
+        let mut retry = layout(html).unwrap().remove(0);
+        assert!(retry.src.starts_with("https:"));
+        retry.failed = true;
+        assert!(rows(vec![retry])[0].cells.row_data(0).unwrap().failed);
+        assert_eq!(rows(fixture("11-privacy")).len(), 2);
     }
 
     #[test]

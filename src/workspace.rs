@@ -407,6 +407,8 @@ pub struct Workspace {
     thread: Vec<Value>,
     thread_tag: String,
     thread_open: std::collections::HashSet<String>,
+    /// A row pick can reset expansion before the same message arrives again.
+    shown_thread_open: std::collections::HashSet<String>,
     focus: String,
     focus_open: bool,
     /// The account the open signature or automatic replies form is for.
@@ -520,6 +522,7 @@ impl Workspace {
             thread: vec![],
             thread_tag: String::new(),
             thread_open: Default::default(),
+            shown_thread_open: Default::default(),
             focus: String::new(),
             focus_open: true,
             settings_account: String::new(),
@@ -1947,18 +1950,31 @@ impl Workspace {
         }
         Ok(())
     }
+    /// Return to the selected message's text without discarding its page state.
+    pub(crate) fn restore_text(&self, ui: &Desktop) {
+        if ui.get_body_blocks().row_count() > 0 {
+            ui.set_body_blocks(model(vec![]));
+        }
+        ui.set_text_next(!ui.get_rich() && self.selected["moreText"] == true);
+    }
+
     pub fn show_detail(&mut self, i: usize, v: Value, ui: &Desktop) -> Result<()> {
         // Each successful read still settles its generation. Compare the projected
         // record (including pending category edits) before touching any delegates.
         let mut v = v;
         let same_mail = self.kind() == "Mail" && v.is_object() && self.selected.is_object()
+            && !self.selected_id.is_empty() && self.entries.get(i).is_some()
             && self.detail_account == self.current().id && v["id"] == self.selected_id;
         if same_mail {
             v["categories"] = json!(self.overlay_pending(categories::names_of(&v)));
             if v == self.selected && ui.get_picked() == i as i32 && ui.get_tools().row_count() != 0
                 && self.entries.get(i).is_some_and(|e| e.conversation == self.thread_tag)
             {
-                if ui.get_focus_open() != self.focus_open { ui.set_focus_open(self.focus_open); }
+                if self.thread_open != self.shown_thread_open {
+                    self.show_thread(&self.thread_tag.clone(), &v, ui);
+                } else if ui.get_focus_open() != self.focus_open {
+                    ui.set_focus_open(self.focus_open);
+                }
                 return Ok(());
             }
         }
@@ -2271,14 +2287,14 @@ impl Workspace {
                 }
                 if let Some(i) = self.picked_row() {
                     let sender = val(&v, "/from/emailAddress/address").trim().to_lowercase();
-                    if action == "Block pictures" {
-                        self.picture_version = None;
-                        ui.set_body_blocks(model(vec![]));
-                    }
                     if action == "Download pictures" {
                         self.consent = Some((id, sender));
                     } else {
                         self.reader.picture_permission(self.current().id.clone(), sender, action == "Always allow pictures")?;
+                        if action == "Block pictures" {
+                            self.picture_version = None;
+                            self.restore_text(ui);
+                        }
                     }
                     self.open_row(i, ui)?;
                     self.consent = None;
@@ -3825,6 +3841,7 @@ impl Workspace {
         self.thread.clear();
         self.thread_tag.clear();
         self.thread_open.clear();
+        self.shown_thread_open.clear();
         self.focus.clear();
         self.focus_open = true;
         ui.set_thread_before(model(vec![]));
@@ -3839,6 +3856,7 @@ impl Workspace {
             self.thread_open.clear();
             self.focus_open = true;
         }
+        self.shown_thread_open.clone_from(&self.thread_open);
         self.thread_tag = tag.to_owned();
         let id = val(shown, "/id");
         let at = items.iter().position(|m| val(m, "/id") == id);
@@ -5916,6 +5934,33 @@ mod view_tests {
     }
 
     #[test]
+    fn picking_the_focused_child_collapses_previously_open_thread_cards() {
+        let mut v = View::new(true, &[
+            ("m2", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<m2@x>", "")),
+            ("m3", message("Re: Trip", "Bo", "2026-12-10T09:00:00Z", "<m3@x>", "<m2@x>")),
+        ]);
+        v.w.pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::List) && v.run(Lane::Detail));
+        assert_eq!(v.rows(), ["m3", "m3", "m2"]);
+        v.w.pick(2, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        // Focus m3 through the thread, leaving m2 expanded below it.
+        v.w.thread_pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected_id, "m3");
+        assert!(v.ui.get_thread_after().row_data(0).unwrap().open);
+        let body = v.ui.get_body_blocks();
+        v.w.pick(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert!(v.w.thread_open.is_empty());
+        assert!(!v.ui.get_thread_after().row_data(0).unwrap().open);
+        assert!(v.ui.get_body_blocks() == body);
+        v.w.thread_pick(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected_id, "m2");
+    }
+
+    #[test]
     fn a_detail_that_fails_leaves_nothing_of_the_item_before_it() {
         let mut v = View::new(true, &[
             ("a1", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a1@x>", "")),
@@ -5942,6 +5987,31 @@ mod view_tests {
         assert!(v.tools().is_empty());
         assert_eq!(v.command("Reply"), Err("Select an item first.".into()));
         assert!(v.w.attachment_job(0, None).is_none());
+    }
+
+    #[test]
+    fn blocking_or_losing_the_last_picture_restores_plain_text_paging() {
+        let mut mail = message("Long", "Ann", "2026-12-10T09:00:00Z", "<a@x>", "");
+        mail["body"]["content"] = json!("x".repeat(9000));
+        let mut v = View::new(false, &[("a", mail)]);
+        assert!(v.ui.get_text_next() && !v.ui.get_rich());
+        for action in ["empty layout", "Block pictures"] {
+            v.ui.set_body_blocks(model(vec![crate::BodyBlock::default()]));
+            v.ui.set_text_next(false);
+            v.w.picture_version = Some([1; 32]);
+            if action == "Block pictures" {
+                v.command(action).unwrap();
+                assert!(v.w.picture_version.is_none());
+            } else {
+                let html = r#"<img width="1" src="https://example.test/pixel">"#;
+                crate::pictures::render_local(&mut v.w, &v.ui, html);
+                assert!(v.ui.get_blocked_pictures());
+            }
+            assert_eq!(v.ui.get_body_blocks().row_count(), 0);
+            assert!(v.ui.get_text_next());
+        }
+        assert!(v.run(Lane::Detail));
+        assert!(v.ui.get_text_next());
     }
 
     #[test]
