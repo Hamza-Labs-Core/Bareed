@@ -222,6 +222,13 @@ pub struct ImapState {
     pub stored: Vec<String>,
     pub commands: Vec<String>,
     pub bulk_trash: bool,
+    pub archive_list: Option<Vec<&'static str>>,
+    pub omit_copyuid: bool,
+    pub gmail_extension: bool,
+    pub omit_gmail_id: bool,
+    pub inbox_gone: bool,
+    pub archive_missing: bool,
+    pub disconnect_archive_search_once: bool,
     pub no_uidplus: bool,
     pub no_move: bool,
     pub expunged: bool,
@@ -284,6 +291,9 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     }
                     if s.modseq.is_some() {
                         caps.push("CONDSTORE");
+                    }
+                    if s.gmail_extension {
+                        caps.push("X-GM-EXT-1");
                     }
                     if s.namespace.is_some() {
                         caps.push("NAMESPACE");
@@ -353,7 +363,13 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         c.say(r#"* LIST () "/" "Labels/Work""#);
                     }
                     c.say(r#"* LIST (\HasNoChildren) "/" "INBOX""#);
-                    c.say(r#"* LIST (\HasNoChildren \Archive) "/" "Archive""#);
+                    if let Some(rows) = &s.archive_list {
+                        for row in rows {
+                            c.say(row);
+                        }
+                    } else {
+                        c.say(r#"* LIST (\HasNoChildren \Archive) "/" "Archive""#);
+                    }
                     c.say(r#"* LIST (\Noselect) "/" "Labels""#);
                     for line in &s.listed {
                         c.say(&format!("* LIST {line}"));
@@ -491,6 +507,16 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         c.say(if s.expunged { "* SEARCH" } else { "* SEARCH 7" });
                     }
                 }
+                ("UID", "SEARCH") if selected == "[Gmail]/Alle Nachrichten" && s.disconnect_archive_search_once => {
+                    s.disconnect_archive_search_once = false;
+                    c.drop_connection();
+                    return;
+                }
+                ("UID", "SEARCH") if selected == "[Gmail]/Alle Nachrichten" && !s.archive_missing => {
+                    c.say("* SEARCH 12")
+                }
+                ("UID", "SEARCH") if selected == "INBOX" && !s.inbox_gone
+                    && (rest.contains("X-GM-MSGID") || rest.contains("<same@example.test>")) => c.say("* SEARCH 7"),
                 ("UID", "SEARCH") => {
                     let upper = rest.to_uppercase();
                     let all = upper.contains("SEARCH ALL");
@@ -557,6 +583,13 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         }
                     }
                 }
+                ("UID", "FETCH") if s.inbox_gone && selected == "INBOX" => (),
+                ("UID", "FETCH") if s.gmail_extension && rest == "FETCH 18 (UID X-GM-MSGID)" => {
+                    c.say("* 1 FETCH (UID 18 X-GM-MSGID 9876543210123456789)")
+                }
+                ("UID", "FETCH") if selected == "[Gmail]/Alle Nachrichten" => {
+                    c.say(&format!("* 1 FETCH (UID 12 FLAGS ({}))", current_flags(&s)))
+                }
                 ("UID", "FETCH") if s.gone && selected == "Folders/Snoozed" => (),
                 ("UID", "FETCH") if selected == "Folders/Snoozed" && s.messages().iter().all(|m| m.0 != "Folders/Snoozed") => {
                     c.say("* 1 FETCH (UID 12 FLAGS ())");
@@ -587,7 +620,9 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     for (i, (_, uid, raw, date)) in msgs.into_iter().filter(|m| m.0 == selected && set.contains(&m.1)).enumerate() {
                         let flags = if raw == INVOICE { current_flags(&s) } else { String::new() };
                         let n = i + 1;
-                        if upper.contains("BODY.PEEK[HEADER]") && s.undated.contains(&uid) {
+                        if upper.contains("X-GM-MSGID") && s.gmail_extension && !s.omit_gmail_id {
+                            c.say(&format!("* {n} FETCH (UID {uid} X-GM-MSGID 9876543210123456789 FLAGS ({flags}))"));
+                        } else if upper.contains("BODY.PEEK[HEADER]") && s.undated.contains(&uid) {
                             let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
                             c.say(&format!("* {n} FETCH (UID {uid} BODY[HEADER] {{{end}}}"));
                             c.send(&raw[..end]);
@@ -656,14 +691,14 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             }
                         }
                         let flags = current_flags(&s);
-                        let uid = s.invoice().map_or(7, |i| i.1);
+                        let uid = if selected == "[Gmail]/Alle Nachrichten" { 12 } else { s.invoice().map_or(7, |i| i.1) };
                         c.say(&format!("* 1 FETCH (UID {uid} FLAGS ({flags}))"));
                     }
                 }
                 ("UID", "MOVE") => {
                     let target = rest.rsplit(' ').next().unwrap_or("").trim_matches('"').to_owned();
                     s.moves.push(target.clone());
-                    let src_uid = if selected == "Folders/Snoozed" && s.elsewhere.is_none() {
+                    let src_uid = if selected == "[Gmail]/Alle Nachrichten" || (selected == "Folders/Snoozed" && s.elsewhere.is_none()) {
                         12
                     } else {
                         s.invoice().map_or(7, |i| i.1)
@@ -726,10 +761,12 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         c.drop_connection();
                         return;
                     }
-                    if selected == "Folders/Snoozed" && s.large_inbox > 0 {
+                    if s.disconnect_archive_search_once && selected == "INBOX" {
+                        s.inbox_gone = true;
+                    } else if selected == "Folders/Snoozed" && s.large_inbox > 0 {
                         s.large_inbox += 1;
                         c.say(&format!("* OK [COPYUID 42 12 {}] moved", s.large_inbox));
-                    } else {
+                    } else if !s.omit_copyuid {
                         let dst_validity = if target == "INBOX" { 42 } else { 99 };
                         c.say(&format!("* OK [COPYUID {dst_validity} {src_uid} {dst_uid}] moved"));
                     }

@@ -409,6 +409,7 @@ pub struct Response {
 }
 #[derive(Default, Debug)]
 pub struct Fetched {
+    gmail_id: Option<u64>,
     size: Option<u64>,
     /// None when the response carried no FLAGS item at all, which is not
     /// the same answer as an explicit empty "FLAGS ()".
@@ -877,6 +878,7 @@ impl Imap {
                 let [key, value] = pair else { continue };
                 match key.text().to_ascii_uppercase().as_str() {
                     "UID" => uid = value.number(),
+                    "X-GM-MSGID" => f.gmail_id = value.number(),
                     "RFC822.SIZE" => f.size = value.number(),
                     "FLAGS" => {
                         if let Item::List(l) = value {
@@ -894,6 +896,7 @@ impl Imap {
             }
             if let Some(uid) = uid {
                 let entry: &mut Fetched = out.entry(uid as u32).or_default();
+                entry.gmail_id = f.gmail_id.or(entry.gmail_id);
                 if f.flags.is_some() {
                     entry.flags = f.flags;
                 }
@@ -1051,6 +1054,11 @@ pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
             .unwrap_or("")
             .to_owned();
         let lower = name.to_lowercase();
+        // RFC 6154 allows read-only virtual All mailboxes. Only Gmail's
+        // label model makes moving to All an Inbox removal.
+        if config["provider"] == "imap" && c.has("X-GM-EXT-1") && role.is_empty() && flags.iter().any(|f| f.eq_ignore_ascii_case(r"\All")) {
+            role = "all".into();
+        }
         if role.is_empty() && ["inbox", "archive", "trash", "drafts", "sent"].contains(&lower.as_str()) {
             role = lower.clone();
         }
@@ -1483,6 +1491,40 @@ fn known_folders(config: &Value) -> Vec<String> {
     }
     out
 }
+/// Never choose between multiple copies of the same Message-ID.
+fn find_copy(c: &mut Imap, target: &str, meta: Mailbox, gmail_id: Option<u64>, action: &Value) -> Result<Value> {
+    let ids = if let Some(id) = gmail_id {
+        c.search(&[Arg::Raw(&format!("UID SEARCH X-GM-MSGID {id}"))])?
+    } else if let Some(mid) = action["messageId"].as_str().filter(|s| !s.is_empty()) {
+        c.search(&[Arg::Raw("UID SEARCH HEADER Message-ID"), Arg::Str(mid.as_bytes())])?
+    } else {
+        return Ok(json!({"gone":true}));
+    };
+    let [uid] = ids.as_slice() else { return Ok(json!({"gone":true})) };
+    Ok(json!({"remote":remote_key(target, meta.validity, (*uid).into())}))
+}
+
+/// MOVE already succeeded (or the source vanished before a replay).
+/// An interrupted lookup must leave the receipt and later edits queued.
+/// On retry, a missing source UID leads straight back to this lookup.
+fn archived(c: &mut Imap, target: &str, gmail_id: Option<u64>, action: &Value) -> Result<Value> {
+    let result = match c.select(target, true) {
+        Ok(meta) => find_copy(c, target, meta, gmail_id, action),
+        Err(e) if no_of(e.as_ref()).is_some_and(|n| !n.bad && n.is_final()) => Ok(json!({"gone":true})),
+        Err(e) => Err(e),
+    };
+    // A failed SEARCH cannot establish that the earlier MOVE was refused.
+    result.map_err(|e| e.to_string().into())
+}
+
+/// Older queued moves may predate the explicit All Mail marker.
+pub(crate) fn archive_move(config: &Value, action: &Value) -> bool {
+    config["provider"] == "imap" && action["type"] == "move"
+        && (action["archiveAll"] == true || config["folders"].as_array().is_some_and(|folders| {
+            folders.iter().any(|f| f["role"] == "all" && f["id"].is_string() && f["id"] == action["value"])
+        }))
+}
+
 fn locate_checked(config: &Value, c: &mut Imap, remote: &str, message: &Value) -> Result<Value> {
     let unsure = |why: &str| Ok(json!({"unsure":why}));
     let r: Value = serde_json::from_str(remote).map_err(|_| "Invalid remote message key.")?;
@@ -1844,6 +1886,22 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     );
     let kind = val(action, "/type");
     let mut value = val(action, "/value");
+    if kind == "find inbox" && config["provider"] == "imap" {
+        let inbox = crate::timed::folder(config, "role", "inbox").ok_or("No Inbox for this account.")?;
+        let gmail_id = if c.has("X-GM-EXT-1") {
+            match c.select(&folder, true) {
+                Ok(meta) if meta.validity == validity => c.fetch(&[uid], "(UID X-GM-MSGID)")?.get(&uid).and_then(|f| f.gmail_id),
+                Ok(_) => None,
+                // A deleted or renamed label no longer supplies a Gmail ID.
+                Err(e) if no_of(e.as_ref()).is_some_and(|n| !n.bad) => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        let meta = c.select(&inbox, true)?;
+        return find_copy(c, &inbox, meta, gmail_id, action);
+    }
     if kind == "classify" {
         return Ok(json!({"remote":remote}));
     }
@@ -1856,6 +1914,10 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     // folder: if it is gone or moved, the queue reconciles it instead of
     // leaving an empty folder behind.
     let timed = action["source"].is_string();
+    let archive = archive_move(config, action);
+    if archive && action["inbox"].is_string() && action["inbox"] != folder {
+        return Ok(json!({"remote":remote}));
+    }
     if timed && action["source"] != folder {
         return locate_timed(config, c, action, Some(&folder), false);
     }
@@ -1868,6 +1930,9 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         }
     } else {
         match c.select(&folder, false) {
+            Err(e) if archive && has_code(e.as_ref(), "NONEXISTENT") => {
+                return archived(c, &value, None, action);
+            }
             Err(e) if timed && has_code(e.as_ref(), "NONEXISTENT") => {
                 return locate_timed(config, c, action, Some(&folder), true);
             }
@@ -1889,9 +1954,13 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     let fetched = if meta.validity != validity {
         BTreeMap::new()
     } else {
-        c.fetch(&[uid], "(UID FLAGS)")?
+        let items = if archive && c.has("X-GM-EXT-1") { "(UID FLAGS X-GM-MSGID)" } else { "(UID FLAGS)" };
+        c.fetch(&[uid], items)?
     };
     let Some(current) = fetched.get(&uid) else {
+        if archive {
+            return archived(c, &value, None, action);
+        }
         if timed {
             return locate_timed(config, c, action, Some(&folder), false);
         }
@@ -1904,6 +1973,8 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         return Ok(json!({"copied":true}));
     }
     if kind == "move" {
+        // A coalesced undo may already be in the destination. Verify the
+        // source UID first so an external move still triggers reconciliation.
         if folder == value {
             return Ok(json!({"remote":remote}));
         }
@@ -1988,10 +2059,17 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
             Err(e) => return Err(wrap_move_err(e)),
             Ok(moved) => moved,
         };
-        let Some((v, new)) = moved else {
-            return Err("Move was submitted without a destination UID. Check the destination folder.".into());
+        let mut ack = match moved {
+            Some((v, new)) => json!({"remote":remote_key(&value, v, new)}),
+            None if archive => archived(c, &value, current.gmail_id, action)?,
+            None => return Err("Move was submitted without a destination UID. Check the destination folder.".into()),
         };
-        return Ok(json!({"remote":remote_key(&value, v, new)}));
+        if archive {
+            if let Some(flags) = &current.flags {
+                ack["flags"] = mime::flags(flags);
+            }
+        }
+        return Ok(ack);
     }
     if matches!(kind.as_str(), "categorize" | "uncategorize" | "pin" | "unpin") {
         if meta.readonly || !allows_arbitrary_keywords(&meta.permanent_flags) {
