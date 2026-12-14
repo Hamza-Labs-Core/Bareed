@@ -1492,8 +1492,7 @@ fn html_body(m: &mut Value) {
         return;
     };
     if val(m, "/body/contentType").eq_ignore_ascii_case("html") {
-        let pictures = mime::picture_html(content);
-        let html = mime::safe_html(content);
+        let (html, pictures) = mime::stored_html(content);
         m["pictureHtml"] = json!(pictures);
         m["body"] = json!({"contentType":"text","content":crate::rich::plain(&html)});
         m["html"] = json!(html);

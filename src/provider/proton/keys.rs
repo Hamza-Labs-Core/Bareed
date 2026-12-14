@@ -325,8 +325,9 @@ impl Client {
         let mut patch =
             json!({"protonSignature":status,"body":{"contentType":"text","content":body}});
         if kind == "text/html" {
-            patch["html"] = json!(mime::safe_html(&body));
-            patch["pictureHtml"] = json!(mime::picture_html(&body));
+            let (html, pictures) = mime::stored_html(&body);
+            patch["html"] = json!(html);
+            patch["pictureHtml"] = json!(pictures);
             patch["body"]["content"] = json!(crate::rich::plain(&val(&patch, "/html")));
         }
         Ok(patch)
