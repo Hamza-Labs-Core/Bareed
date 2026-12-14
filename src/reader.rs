@@ -59,7 +59,7 @@ pub enum Query {
 }
 pub enum Data {
     List(Vec<Entry>, Vec<Account>, Vec<crate::categories::Category>, (u64, u64), bool),
-    Detail(usize, Value),
+    Detail(usize, Value, Option<Vec<crate::pictures::Block>>),
     Month(String, crate::calendar::Month, Vec<Account>, Vec<crate::categories::Category>),
     CalendarRange(
         String,
@@ -243,7 +243,15 @@ pub(crate) fn answer(w: &mut crate::workspace::Workspace, ui: &Desktop, lane: La
         (_, Ok(Data::CalendarRange(account, view, anchor, range, accounts, local))) => {
             w.present_calendar(generation, &account, view, anchor, range, accounts, local, ui)
         }
-        (_, Ok(Data::Detail(i, value))) => w.detail_arrived(generation, i, value, ui),
+        (_, Ok(Data::Detail(i, value, interim))) => {
+            let result = w.detail_arrived(generation, i, value, ui);
+            if result.is_ok() {
+                if let Some(blocks) = interim {
+                    w.install_interim(ui, blocks);
+                }
+            }
+            result
+        }
         (Lane::List, Err(error)) => {
             w.list_failed(generation, error, ui);
             Ok(())
@@ -312,6 +320,7 @@ fn read_selected(
             consent,
             thread,
         } => {
+            let mut interim = None;
             let mut record = store.record(&account, &kind, &id)?;
             if kind == "Mail" {
                 crate::jobs::proton_body(
@@ -372,16 +381,25 @@ fn read_selected(
                     // Formatting is worked out here, off the UI thread. A very long
                     // message stays plain text, read a page at a time.
                     let pictures = fields.remove("pictureHtml");
+                    let cached = fields.remove("readerCache");
                     if kind == "Mail" && part == 0 {
                         let html = fields.get("html").and_then(Value::as_str).unwrap_or("");
-                        // Missing means legacy mail. A stored empty copy already
-                        // went through the sanitizer, but may predate table layout.
                         let pictures = match pictures {
-                            None => crate::provider::mime::picture_html(html),
-                            Some(Value::String(s)) if s.is_empty() && (html.contains("<table") || html.contains("<img ")) =>
-                                crate::provider::mime::picture_html(html),
-                            Some(Value::String(s)) => s,
-                            _ => String::new(),
+                            Some(Value::String(s)) if !s.is_empty() => s,
+                            _ if html.is_empty() => String::new(),
+                            Some(_) if !html.contains("<table") && !html.contains("<img ") => String::new(),
+                            _ => match cached {
+                                Some(Value::Bool(true)) => html.to_owned(),
+                                Some(Value::String(s)) => s,
+                                _ => {
+                                    let recovered = crate::provider::mime::picture_html(html);
+                                    // A failed cache write must not prevent reading mail.
+                                    if !cancelled() {
+                                        let _ = store.cache_reader_html(&account, &id, html, &recovered);
+                                    }
+                                    recovered
+                                }
+                            },
                         };
                         if pictures.contains("<img ") || crate::pictures::mail::structured(&pictures) {
                             let html = pictures;
@@ -390,10 +408,16 @@ fn read_selected(
                             let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
                                 .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
                             let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
-                            *job = Some(crate::pictures::Request {
-                                account, id, sender, html, generation, files: files.unwrap_or_default(),
-                                once: permission,
-                            });
+                            // Install the text in the same event-loop turn as the
+                            // detail. Never wait for permission I/O or a decoder.
+                            if let Some(prepared) = crate::pictures::layout(&html) {
+                                interim = prepared.interim();
+                                *job = Some(crate::pictures::Request {
+                                    prepared,
+                                    account, id, sender, html, generation, files: files.unwrap_or_default(),
+                                    once: permission,
+                                });
+                            }
                         }
                     }
                     let html = fields.remove("html");
@@ -427,7 +451,7 @@ fn read_selected(
                     }
                 }
             }
-            Ok(Data::Detail(index, record))
+            Ok(Data::Detail(index, record, interim))
         }
         Query::List {
             account,
@@ -612,7 +636,7 @@ mod tests {
         assert!(!job.html.contains("onerror"));
         assert!(crate::pictures::references(&job.html).contains("x"));
         assert_eq!(job.files[0]["contentId"], "x");
-        let Data::Detail(_, record) = result else { panic!("expected message") };
+        let Data::Detail(_, record, _) = result else { panic!("expected message") };
         assert!(record["html"].is_null() && record["attachments"].is_null());
     }
 
@@ -634,6 +658,42 @@ mod tests {
             }, 42, &mut job, || false).unwrap();
             assert_eq!(job.is_some(), expected, "{id}");
         }
+    }
+
+    #[test]
+    fn legacy_layout_cache_survives_refresh_but_not_a_body_replacement() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let html = "<table><tr><td>Receipt</td></tr></table>";
+        store.merge_remote("a", "remote", &json!({"html":html,"pictureHtml":"","folder":"Inbox"}), &[]).unwrap();
+        let id = store.remote_id("a", "remote").unwrap().unwrap();
+        let open = || {
+            let mut job = None;
+            let result = read(&store, Query::Detail {
+                account: "a".into(), kind: "Mail".into(), id: id.clone(),
+                index: 0, part: 0, consent: None, thread: String::new(),
+            }, 42, &mut job, || false).unwrap();
+            let Data::Detail(_, record, _) = result else { panic!("expected detail") };
+            assert!(record.get("readerCache").is_none());
+            job.map(|j| j.html)
+        };
+        let revision = store.revision.load(Ordering::Acquire);
+        let recovered = open().unwrap();
+        assert!(recovered.contains("Receipt"));
+        let saved = store.record("a", "Mail", &id).unwrap();
+        assert_eq!(saved["readerCache"], recovered);
+        let first = store.raw_mail_record("a", &id).unwrap();
+        assert_eq!(open(), Some(recovered.clone()));
+        assert_eq!(store.raw_mail_record("a", &id).unwrap(), first);
+        assert_eq!(store.revision.load(Ordering::Acquire), revision);
+        store.merge_remote("a", "remote", &json!({"html":"<p>New</p>","pictureHtml":""}), &[]).unwrap();
+        store.cache_reader_html("a", &id, html, &recovered).unwrap();
+        assert!(store.record("a", "Mail", &id).unwrap().get("readerCache").is_none());
+        assert!(open().is_none());
+        store.remove("a", "Mail", &id).unwrap();
+        store.cache_reader_html("a", &id, html, &recovered).unwrap();
+        assert!(store.record_if_present("a", "Mail", &id).unwrap().is_none());
     }
 
     #[test]

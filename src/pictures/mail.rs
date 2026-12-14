@@ -124,6 +124,7 @@ pub(super) struct Style {
     pub bg: Option<u32>,
     pub fg: Option<u32>,
     pub vertical: i32,
+    authored_padding: bool,
     pub horizontal: i32,
     pub width: i32,
     pub height: i32,
@@ -160,6 +161,7 @@ impl Style {
             "padding" => {
                 let mut dims = value.split_ascii_whitespace();
                 self.vertical = dims.next().and_then(number).unwrap_or(0).min(32);
+                self.authored_padding = self.vertical != 0;
                 self.horizontal = dims
                     .next()
                     .and_then(number)
@@ -412,6 +414,26 @@ pub(crate) fn structured(html: &str) -> bool {
     .iter()
     .any(|s| html.contains(s))
 }
+/// A width on an ordinary div, or styling on an inline span that does
+/// not create a run, needs no second copy. Inspect actual emitted runs so
+/// unsupported and over-budget layouts use the ordinary rich body.
+pub(crate) fn uses_layout(html: &str) -> bool {
+    structured(html)
+        && layout(html).is_some_and(|blocks| {
+            blocks.iter().any(|b| {
+                let style = b.style;
+                style.row != 0
+                    || style.bg.is_some()
+                    || style.fg.is_some()
+                    || style.align != 0
+                    || style.horizontal != 0
+                    || style.authored_padding
+                    || style.row_rtl
+                    || b.font_px != 14
+            })
+        })
+}
+
 pub(crate) fn layout(html: &str) -> Option<Vec<Block>> {
     let mut flow = Flow::default();
     let mut ok = Some(());

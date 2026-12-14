@@ -2663,6 +2663,126 @@ fn html_tables_preserve_explicit_left_align_and_reverse_rtl_columns_and_align_im
 }
 
 #[test]
+fn v0623_uses_layout_interim_bidi_stripping_and_retranslate_clear_structured_text() {
+    use crate::{provider, reader};
+    use slint::Model;
+    i_slint_backend_testing::init_no_event_loop();
+
+    // 1. uses_layout recognizes explicit align="left" (align=3) and RTL tables,
+    //    while rejecting decorative width-only divs even with document dir="ltr".
+    let left_p = provider::mime::picture_html(r#"<p align="left">Explicit left</p>"#);
+    assert!(!left_p.is_empty() && pictures::mail::uses_layout(&left_p), "explicit align=left must use layout");
+    let left_ar = provider::mime::picture_html(r#"<div dir="rtl" style="text-align:left">مرحبا</div>"#);
+    assert!(!left_ar.is_empty() && pictures::mail::uses_layout(&left_ar), "explicit text-align:left in RTL must use layout");
+    let rtl_table = provider::mime::picture_html(r#"<table dir="rtl"><tr><td>أ</td><td>ب</td></tr></table>"#);
+    assert!(!rtl_table.is_empty() && pictures::mail::uses_layout(&rtl_table), "RTL table must use layout");
+    assert!(
+        provider::mime::picture_html(r#"<body dir="ltr"><div width="600">Hello</div></body>"#).is_empty(),
+        "plain width-only div with inherited dir=ltr needs no second copy"
+    );
+
+    // 2. Interim blocks strip bidi controls (U+202E RLO) and preserve RTL column order & explicit left align.
+    let hostile_html = provider::mime::picture_html(
+        "<table dir=\"rtl\"><tr><td align=\"left\">Left \u{202E}evil</td><td>12345</td></tr></table><img src=\"https://example.test/hero\">",
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let s = std::sync::Arc::new(store::Store::open(tmp.path()).unwrap());
+    s.save_config(
+        "a",
+        &json!({
+            "id": "a",
+            "email": "me@example.test",
+            "provider": "imap",
+            "folders": [{"id": "Inbox", "name": "Inbox", "role": "inbox"}]
+        }),
+    )
+    .unwrap();
+    s.ingest(
+        "a",
+        "m1",
+        json!({
+            "folder": "Inbox",
+            "subject": "RTL Interim",
+            "from": {"emailAddress": {"name": "Sender", "address": "s@example.test"}},
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "html": provider::mime::safe_html(&hostile_html),
+            "pictureHtml": hostile_html,
+            "body": {"content": "fallback"}
+        }),
+        &[],
+    )
+    .unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = workspace::Workspace::new(reader::Reader::manual(), s.accounts().unwrap()).unwrap();
+    let neutral_table = provider::mime::picture_html("<table><tr><td>12345</td></tr></table>");
+
+    // Start in English: install interim blocks from reader::read, verify RLO stripped + RTL columns reversed.
+    {
+        let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+        let entries = s.mail_from("a", "Inbox", "", store::Start::Page(0), false, false, None, &|| false).unwrap();
+        w.present(entries, s.accounts().unwrap(), vec![], (0, 0), &ui).unwrap();
+        let mut job = None;
+        let data = reader::read(
+            &s,
+            reader::Query::Detail {
+                account: "a".into(),
+                kind: "Mail".into(),
+                id: "m1".into(),
+                index: 0,
+                part: 0,
+                consent: None,
+                thread: String::new(),
+            },
+            1,
+            &mut job,
+            || false,
+        )
+        .unwrap();
+        let reader::Data::Detail(idx, rec, interim) = data else { panic!("expected detail") };
+        let interim = interim.expect("structured table must produce interim blocks");
+        w.show_detail(idx, rec, &ui).unwrap();
+        w.install_interim(&ui, interim);
+        assert!(w.structured_text.is_some(), "install_interim must populate structured_text");
+        let rows = ui.get_body_blocks();
+        assert_eq!(rows.row_count(), 1);
+        let row0 = rows.row_data(0).unwrap();
+        assert_eq!(row0.cells.row_count(), 2);
+        let c0 = row0.cells.row_data(0).unwrap();
+        let c1 = row0.cells.row_data(1).unwrap();
+        assert_eq!(c0.label.as_str(), "12345", "RTL interim row must reverse columns");
+        assert!(c1.label.as_str().contains("Left"), "first DOM cell must appear on visual right");
+        assert!(!c1.label.as_str().contains('\u{202E}'), "interim block must strip RLO");
+        assert_eq!(c1.align, 3, "interim block must keep explicit align=left (3)");
+
+        // Defense-in-depth: direct Block::display also strips RLO.
+        let direct = pictures::Block::plain_with_rtl("Hi\u{202E}there".into(), false).display();
+        assert!(!direct.label.as_str().contains('\u{202E}'));
+
+        // Install a neutral-digits interim table in English -> rtl == false.
+        w.structured_text = None;
+        let en_neutral = pictures::layout(&neutral_table).unwrap().interim().unwrap();
+        w.install_interim(&ui, en_neutral);
+        assert!(!ui.get_body_blocks().row_data(0).unwrap().cells.row_data(0).unwrap().rtl);
+    }
+
+    // 3. Switching to Arabic and calling retranslate clears structured_text while keeping selected_id,
+    //    so newly installed interim blocks reflect Arabic RTL direction.
+    {
+        let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+        assert_eq!(w.selected_id(), "m1");
+        w.retranslate(&ui).unwrap();
+        assert_eq!(w.selected_id(), "m1", "retranslate must keep open message selected");
+        assert!(w.structured_text.is_none(), "retranslate must clear cached structured_text");
+        let ar_neutral = pictures::layout(&neutral_table).unwrap().interim().unwrap();
+        w.install_interim(&ui, ar_neutral);
+        assert!(
+            ui.get_body_blocks().row_data(0).unwrap().cells.row_data(0).unwrap().rtl,
+            "neutral interim block re-rendered after Arabic switch must adopt rtl=true"
+        );
+    }
+}
+
+#[test]
 fn oauth_sign_in_page_translates_and_sets_rtl_in_arabic() {
     use crate::provider::oauth::{sign_in_page, Outcome};
     {

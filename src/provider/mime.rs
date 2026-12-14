@@ -29,10 +29,19 @@ pub fn picture_html(html: &str) -> String {
     }
     let cleaned = clean(html, true, true);
     // Escaping can grow the copy; past the limit the layout would drop every picture.
-    if cleaned.len() > crate::pictures::HTML_LIMIT || !(cleaned.contains("<img ") || crate::pictures::mail::structured(&cleaned)) {
+    if cleaned.len() > crate::pictures::HTML_LIMIT || !(cleaned.contains("<img ") || crate::pictures::mail::uses_layout(&cleaned)) {
         return String::new();
     }
     cleaned
+}
+
+/// Keep the regular sanitized HTML as the single source for a plain
+/// table. The reader can reuse it after checking the legacy copy once.
+pub(crate) fn stored_html(html: &str) -> (String, String) {
+    let safe = safe_html(html);
+    let pictures = picture_html(html);
+    let extra = if pictures == safe { String::new() } else { pictures };
+    (safe, extra)
 }
 
 /// Extracts the document-level `dir` attribute from `<body>` (preferred) or
@@ -367,13 +376,12 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
             "html":"","importance":"normal","toRecipients":[],"ccRecipients":[],"replyTo":[],"from":{}});
     };
     let body = m.body_text(0).map(|t| t.to_string()).unwrap_or_default();
-    let mut pictures = String::new();
-    let html = if m.html_body_count() > 0
+    let (html, pictures) = if m.html_body_count() > 0
         && m.html_part(0).is_some_and(|p| p.is_content_type("text", "html"))
     {
-        m.body_html(0).map(|h| { pictures = picture_html(&h); safe_html(&h) }).unwrap_or_default()
+        m.body_html(0).map(|h| stored_html(&h)).unwrap_or_default()
     } else {
-        String::new()
+        Default::default()
     };
     let attachments: Vec<Value> = m
         .attachments()
@@ -779,6 +787,72 @@ mod picture_tests {
             .unwrap()
             .contains("cid:logo@bareed"));
     }
+    #[test]
+    fn reader_copy_requires_renderable_layout_or_an_image() {
+        assert!(picture_html(r#"<div width="600">Hello</div>"#).is_empty());
+        assert!(picture_html(r#"<span style="color:#123456">Inline</span>"#).is_empty());
+        let table = format!("<table>{}</table>", "<tr><td>Line</td></tr>".repeat(270));
+        assert!(picture_html(&table).is_empty());
+        assert!(picture_html(&format!(r#"{table}<img src="cid:logo">"#)).contains("cid:logo"));
+        let (html, extra) = stored_html("<table><tr><td>Amount</td></tr></table>");
+        assert!(html.contains("Amount") && extra.is_empty());
+        assert!(!stored_html(r#"<div style="text-align:center">Heading</div>"#).1.is_empty());
+        assert!(!stored_html(r#"<div style="padding:2px 0">Small gap</div>"#).1.is_empty());
+    }
+
+    #[test]
+    fn reader_corpus_encrypted_mail_bytes() {
+        use crate::store::Store;
+        // The screenshot set deliberately exercises supported layout. Add
+        // plain, decorative and oversized mail to exercise the other paths.
+        let mut paths = std::fs::read_dir("docs/design/rendering/fixtures").unwrap()
+            .map(|p| p.unwrap().path()).collect::<Vec<_>>();
+        paths.sort();
+        let mut corpus: Vec<_> = paths.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect();
+        let originals = corpus.len();
+        let row = "<tr><td>Green tea</td><td>2</td><td>$8.00</td><td>Paid</td></tr>";
+        corpus.extend([
+            format!("<table>{}</table>", row.repeat(35)),
+            format!("<table>{}</table>", row.repeat(70)),
+            format!(r#"<div width="600">{}</div>"#, "<p>Weekday sessions start at noon.</p>".repeat(40)),
+            format!(r#"<span style="color:#334455">{}</span>"#, "Northbound trains use track 2. ".repeat(40)),
+        ]);
+        let measure = |baseline: bool| {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Store::open(tmp.path()).unwrap();
+            let (mut bytes, mut original_bytes) = (0usize, 0usize);
+            for (i, html) in corpus.iter().enumerate() {
+                let id = format!("fixture-{i}");
+                let raw = format!("Subject: Dispatch {i}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}");
+                let mut msg = read(raw.as_bytes(), DateTime::parse_from_rfc3339("2026-12-10T08:00:00Z").unwrap());
+                msg["folder"] = json!("Inbox");
+                if baseline {
+                    // The 0.6.21 rule stored every structured candidate.
+                    let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
+                    let copy = clean(&parsed.body_html(0).unwrap(), true, true);
+                    msg["pictureHtml"] = json!(if copy.contains("<img ") || crate::pictures::mail::structured(&copy) { copy } else { String::new() });
+                }
+                store.ingest("a", &id, msg, &[]).unwrap();
+                if !baseline {
+                    // Include the first-read legacy cache marker, when needed.
+                    let mut job = None;
+                    crate::reader::read(&store, crate::reader::Query::Detail {
+                        account:"a".into(), kind:"Mail".into(), id:id.clone(), index:i,
+                        part:0, consent:None, thread:String::new(),
+                    }, 1, &mut job, || false).unwrap();
+                }
+                bytes += store.raw_mail_record("a", &id).unwrap().unwrap().len();
+                if i + 1 == originals { original_bytes = bytes; }
+            }
+            (original_bytes, bytes)
+        };
+        let before = measure(true);
+        let after = measure(false);
+        println!("Reader storage: {originals} originals {} -> {}, {} total {} -> {} encrypted bytes",
+            before.0, after.0, corpus.len(), before.1, after.1);
+        assert!(after.1 < before.1);
+    }
+
     #[test]
     fn only_inert_reader_copy_preserves_remote_sources() {
         let html = r#"<style>url(evil)</style><script>alert(1)</script><img src="https://host.test/a?b=1&amp;c=2" onerror="alert(2)" srcset="evil"><img src="cid:abc"><img src="data:image/svg+xml,evil"><img src="//evil"><a href="javascript:evil">X</a><font size="5" style="url(evil)">big</font>"#;
