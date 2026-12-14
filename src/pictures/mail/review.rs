@@ -178,7 +178,9 @@ fn rereview_padding() {
         blocks(r#"<table><tr><td style="padding-top:20px"><p>One</p><p>Two</p></td></tr></table>"#);
     assert_eq!(b.iter().map(|b| b.style.before).collect::<Vec<_>>(), [0, 0]);
     let r = rows(b);
-    assert_eq!(r[0].inset_y, 20);
+    let line = r[0].lines.row_data(0).unwrap();
+    assert_eq!(line.cells.row_data(0).unwrap().pad_y, 20);
+    assert_eq!(r[0].inset_y, 0, "unframed inset");
 }
 
 #[test]
@@ -190,7 +192,7 @@ fn rereview_order() {
         b.iter()
             .map(|b| (b.style.before, b.style.vertical))
             .collect::<Vec<_>>(),
-        [(5, 10), (5, 10), (0, 30)]
+        [(5, 10), (5, 10), (0, 60)]
     );
 }
 
@@ -299,8 +301,15 @@ fn neon_hidden_only() {
     );
     assert_eq!(
         b.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(),
-        ["Desktop"]
+        ["", "Desktop"]
     );
+    let s = b[0].style;
+    assert!(s.spacer && s.cell_width == 600 && s.cell_height == 60 && s.bg == Some(0xff0000));
+    let b = blocks(
+        r##"<table><tr><td bgcolor="#ff0000" style="padding:20px"><div style="display:none">Mobile</div></td></tr><tr><td>Desktop</td></tr></table>"##,
+    );
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].label, "Desktop");
 }
 
 #[test]
@@ -375,4 +384,78 @@ fn neon_repeat_override() {
         r#"<table style="background:url(cid:outer) no-repeat"><tr><td style="background:url(cid:inner) repeat">Body</td></tr></table>"#,
     );
     assert_eq!(b.last().unwrap().style.repeat, 0);
+}
+
+#[test]
+fn third_button_placement() {
+    let results=["ltr","rtl"].map(|dir|{
+        let r=rows(blocks(&format!(r#"<table dir="{dir}" align="center" width="600"><tr><td><a href="https://example.test" style="display:inline-block;background:#0050e0;padding:8px">Go</a></td></tr></table>"#)));
+        (r[0].column,r[0].placement,r[0].lines.row_data(0).unwrap().placement)
+    });
+    assert_eq!(results, [(600, 1, 0), (600, 1, 2)]);
+}
+
+#[test]
+fn third_wrapper_edges() {
+    let r = rows(blocks(
+        r##"<div style="padding:20px;margin:10px"><table width="100%"><tr><td bgcolor="#ff0000">A</td><td bgcolor="#0000ff">B</td></tr></table></div>"##,
+    ));
+    let line = r[0].lines.row_data(0).unwrap();
+    let a = line.cells.row_data(0).unwrap();
+    let b = line.cells.row_data(1).unwrap();
+    assert_eq!(
+        (a.pad_right, b.pad_x, a.right, b.left, a.pad_y, b.pad_y),
+        (0, 0, 0, 0, 20, 20)
+    );
+    assert_eq!((a.pad_x, b.pad_right, a.left, b.right), (20, 20, 10, 10));
+}
+
+#[test]
+fn third_frame_layers() {
+    let r = rows(blocks(
+        r#"<table><tr><td height="300" background="cid:a"><table><tr><td background="cid:b" height="120" style="padding:30px"><table><tr><td>T</td></tr></table></td></tr></table></td></tr></table>"#,
+    ));
+    let inner = r[0].lines.row_data(0).unwrap().cells.row_data(0).unwrap();
+    assert_eq!(
+        (
+            r[0].cells.row_data(0).unwrap().cell_height,
+            inner.cell_height,
+            inner.pad_y
+        ),
+        (300, 120, 30)
+    );
+}
+
+#[test]
+fn third_collapse() {
+    let r = rows(edge_blocks(
+        r#"<div style="margin-bottom:20px">A</div><div style="margin-top:20px">B</div>"#,
+    ));
+    let gap =
+        r[0].cells.row_data(0).unwrap().after + r[1].cells.row_data(0).unwrap().before + r[1].gap;
+    assert_eq!(gap, 20);
+}
+
+#[test]
+fn third_spacer_limit() {
+    let html = format!(
+        "<table>{}<tr><td>End</td></tr></table>",
+        "<tr><td height='2'></td></tr>".repeat(520)
+    );
+    let b = layout(&picture_html(&html)).expect("excess spacers discarded the layout");
+    assert_eq!(b.len(), 513);
+    assert_eq!(b.last().unwrap().label, "End");
+}
+
+#[test]
+fn third_frame_sibling() {
+    let r = rows(blocks(
+        r#"<table width="100%"><tr><td width="50%" height="200" background="cid:bg"><table><tr><td>Feature</td></tr></table></td><td>Text</td></tr></table>"#,
+    ));
+    assert_eq!(r.len(), 1);
+    let line = r[0].lines.row_data(0).unwrap();
+    assert_eq!(line.cells.row_count(), 2);
+    let first = line.cells.row_data(0).unwrap();
+    assert_eq!((first.share, first.cell_height), (0.5, 200));
+    assert_eq!(line.cells.row_data(1).unwrap().label, "Text");
 }

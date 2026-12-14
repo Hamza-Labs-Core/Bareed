@@ -6734,7 +6734,7 @@ mod view_tests {
             let shipping = name == "13-shipping";
             let weekly = name == "14-weekly";
             let columns = matches!(name, "05-receipt" | "10-columns");
-            if out.is_none() && !shipping && !weekly && !columns && name != "15-nested" {
+            if out.is_none() && !shipping && !weekly && !columns && !matches!(name, "15-nested" | "16-frames") {
                 continue;
             }
             let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
@@ -6749,8 +6749,8 @@ mod view_tests {
             assert!(v.ui.get_body_blocks().row_count() > 0, "{name}");
             v.ui.set_dark(name.contains("dark"));
             v.ui.window().set_size(slint::PhysicalSize::new(
-                if shipping || weekly { 1500 } else { 1280 },
-                if weekly { 1120 } else { 800 },
+                if shipping || weekly || name=="16-frames" { 1500 } else { 1280 },
+                if weekly || name=="16-frames" { 1120 } else { 800 },
             ));
             v.ui.show().unwrap();
             let buf = v.ui.window().take_snapshot().unwrap();
@@ -6763,6 +6763,34 @@ mod view_tests {
                     image::ColorType::Rgba8,
                 )
                 .unwrap();
+            }
+            if name=="16-frames" {
+                let bounds=|color:[u8;3]| {
+                    let mut b=(1500,1120,0,0);
+                    for (i,px) in buf.as_bytes().chunks_exact(4).enumerate(){
+                        let (x,y)=(i%1500,i/1500);
+                        if x>630 && y>204 && px[..3]==color { b=(b.0.min(x),b.1.min(y),b.2.max(x),b.3.max(y)); }
+                    }
+                    b
+                };
+                let outer=bounds([0x14,0x2d,0x54]);
+                let inner=bounds([0x78,0x41,0x20]);
+                let title=bounds([0xfe,0xf3,0xdb]);
+                let trim=bounds([0xff,0xcc,0x66]);
+                if outer.3+1!=outer.1+300 || inner.3+1!=inner.1+120 || title.0!=inner.0+30 || title.1!=inner.1+30 || trim.1!=inner.1 {
+                    failures.push(format!("nested surfaces outer {outer:?}, inner {inner:?}, title {title:?}, trim {trim:?}"));
+                }
+                let feature=bounds([0xef,0x98,0x44]);
+                let side=bounds([0xcc,0xea,0xdb]);
+                if feature.0!=outer.0 || feature.2+1!=side.0 || feature.1!=side.1 || side.3+1!=side.1+200 || side.2!=outer.2 {
+                    failures.push(format!("framed column {feature:?} and sibling {side:?}"));
+                }
+                let sized=bounds([0xdc,0x87,0x7a]);
+                if sized.3+1!=sized.1+28 || sized.2+1!=sized.0+520 || bounds([0xcc,0,0x11]).2!=0 {
+                    failures.push(format!("hidden-only cell bounds {sized:?}"));
+                }
+                let button=bounds([0,0x50,0xe0]);
+                if button.0!=outer.0 { failures.push(format!("button at {} instead of {}",button.0,outer.0)); }
             }
             if name == "15-nested" {
                 let lines = |rgb: [u8; 3]| {
