@@ -1849,6 +1849,197 @@ fn corrupt_record_in_reindex_never_fails_search_and_eventually_quarantines() {
         .map(|e| e.id)
         .collect();
     assert_eq!(after, vec!["m1", "m3"]);
+
+    // Rewriting a quarantined record via `write_mail_with` heals it and clears `unindexable`.
+    s.ingest_many("a", vec![("m2".into(), msg("Project alpha healed", "2026-03-09T10:00:00Z"))]).unwrap();
+    assert!(!s.is_unindexable_for_test("a", "m2").unwrap(), "rewriting m2 must clear unindexable marker");
+    let healed: Vec<String> = s
+        .search_mail("a", &store::Scope::Folder("Inbox".into()), &search::parse("healed").unwrap(), 0, &|| false)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(healed, vec!["m2"]);
+}
+
+#[test]
+fn transient_lock_contention_never_quarantines_readable_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store::Store::open(tmp.path()).unwrap();
+    s.ingest(
+        "a",
+        "m1",
+        json!({
+            "folder": "Inbox",
+            "subject": "تقرير أحمد",
+            "from": {"emailAddress": {"name": "Sender", "address": "s@example.test"}},
+            "receivedDateTime": "2026-03-10T10:00:00Z",
+            "isRead": false,
+            "categories": [],
+            "body": {"content": "details"}
+        }),
+        &[],
+    )
+    .unwrap();
+    s.simulate_v1_search_index().unwrap();
+
+    // Simulate sustained lock contention across many indexing passes (> MAX_REINDEX_ATTEMPTS).
+    *s.fail_index_id.lock().unwrap() = Some("m1".into());
+    for _ in 0..8 {
+        s.index_search_in(4, &|| false).unwrap();
+    }
+    assert!(!s.search_v2_ready(), "readable message under contention must not let v2 complete without it");
+    assert!(
+        !s.is_unindexable_for_test("a", "m1").unwrap(),
+        "transient lock contention must never quarantine a readable record"
+    );
+    let hits: Vec<String> = s
+        .search_mail("a", &store::Scope::Folder("Inbox".into()), &search::parse("احمد").unwrap(), 0, &|| false)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(hits, vec!["m1"]);
+
+    // Once contention clears, the record indexes cleanly and v2 completes.
+    *s.fail_index_id.lock().unwrap() = None;
+    s.index_search_in(4, &|| false).unwrap();
+    assert!(s.search_v2_ready());
+    assert!(!s.is_unindexable_for_test("a", "m1").unwrap());
+    let hits_after: Vec<String> = s
+        .search_mail("a", &store::Scope::Folder("Inbox".into()), &search::parse("احمد").unwrap(), 0, &|| false)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(hits_after, vec!["m1"]);
+}
+
+#[test]
+fn woken_message_dedups_across_v1_and_remainder_and_legacy_corrupt_merge_skips_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store::Store::open(tmp.path()).unwrap();
+
+    // 1. Woken message: arrived Mar 01, woke Mar 20 (sorts ahead of Mar 10 message).
+    let woke_at = chrono::DateTime::parse_from_rfc3339("2026-03-20T10:00:00Z")
+        .unwrap()
+        .timestamp_micros();
+    s.ingest(
+        "a",
+        "m_woke",
+        json!({
+            "folder": "Inbox",
+            "subject": "تقرير أحمد",
+            "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
+            "toRecipients": [{"emailAddress": {"name": "Bob", "address": "bob@example.test"}}],
+            "receivedDateTime": "2026-03-01T10:00:00Z",
+            "wokeAt": woke_at,
+            "isRead": false,
+            "hasAttachments": true,
+            "categories": [],
+            "body": {"content": "woken mail"},
+            "internetMessageId": "<woke@example.test>"
+        }),
+        &[],
+    )
+    .unwrap();
+    s.ingest(
+        "a",
+        "m_mid",
+        json!({
+            "folder": "Inbox",
+            "subject": "تقرير عام",
+            "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
+            "toRecipients": [{"emailAddress": {"name": "Bob", "address": "bob@example.test"}}],
+            "receivedDateTime": "2026-03-10T10:00:00Z",
+            "isRead": false,
+            "hasAttachments": true,
+            "categories": [],
+            "body": {"content": "mid mail"}
+        }),
+        &[],
+    )
+    .unwrap();
+    // Strip `wokeAt` from `brief` to simulate a legacy summary that predates `brief["wokeAt"]`.
+    s.strip_brief_fields_for_test("a", "m_woke", &["wokeAt"]).unwrap();
+    s.simulate_v1_search_index().unwrap();
+
+    // Query matches BOTH the v1 posting (`تقرير`) AND the unmigrated remainder scan (`تقرير`).
+    let f = search::parse("تقرير").unwrap();
+    let page1 = s
+        .search_mail("a", &store::Scope::Folder("Inbox".into()), &f, 0, &|| false)
+        .unwrap();
+    let ids1: Vec<&str> = page1.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids1, vec!["m_woke", "m_mid"], "woken message must appear once at its wokeAt position");
+    // Resuming after `m_woke`'s cursor must never show `m_woke` again on a subsequent page.
+    let cursor = page1[0].cursor.as_ref().unwrap();
+    let after = s
+        .search_mail("a", &store::Scope::Folder("Inbox".into()), &f, cursor, &|| false)
+        .unwrap();
+    let ids_after: Vec<&str> = after.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids_after, vec!["m_mid"], "woken message must not duplicate past its cursor");
+
+    // 2. Legacy brief missing `to` and `attach` + corrupt full Mail record must not fail
+    // `to:` or `has:attachment` searches during the final merge.
+    s.ingest(
+        "a",
+        "m_corrupt",
+        json!({
+            "folder": "Inbox",
+            "subject": "تقرير تالف",
+            "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
+            "toRecipients": [{"emailAddress": {"name": "Bob", "address": "bob@example.test"}}],
+            "receivedDateTime": "2026-03-15T10:00:00Z",
+            "isRead": false,
+            "hasAttachments": true,
+            "categories": [],
+            "body": {"content": "corrupt"}
+        }),
+        &[],
+    )
+    .unwrap();
+    s.strip_brief_fields_for_test("a", "m_corrupt", &["to", "attach"]).unwrap();
+    s.corrupt_mail_record_for_test("a", "m_corrupt").unwrap();
+
+    let to_hits: Vec<String> = s
+        .search_mail("a", &store::Scope::Folder("Inbox".into()), &search::parse("to:bob").unwrap(), 0, &|| false)
+        .expect("to: search must skip corrupt legacy record instead of failing")
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(to_hits, vec!["m_woke", "m_mid"]);
+
+    let att_hits: Vec<String> = s
+        .search_mail("a", &store::Scope::Folder("Inbox".into()), &search::parse("has:attachment").unwrap(), 0, &|| false)
+        .expect("has:attachment search must skip corrupt legacy record instead of failing")
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(att_hits, vec!["m_woke", "m_mid"]);
+
+    // 3. Merging a conversation containing a woken member succeeds cleanly without taking a late record lock.
+    s.ingest(
+        "a",
+        "m_reply",
+        json!({
+            "folder": "Inbox",
+            "subject": "Re: تقرير أحمد",
+            "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
+            "receivedDateTime": "2026-03-21T10:00:00Z",
+            "isRead": false,
+            "categories": [],
+            "body": {"content": "reply"},
+            "internetMessageId": "<reply@example.test>",
+            "inReplyTo": "<woke@example.test>"
+        }),
+        &[],
+    )
+    .unwrap();
+    let convs = s.conversations("a", "Inbox", 0, "", &|| false).unwrap();
+    assert!(
+        convs.iter().any(|c| c.count == 2),
+        "reply to woken message must merge into a 2-message conversation cleanly: {convs:?}"
+    );
 }
 
 #[test]

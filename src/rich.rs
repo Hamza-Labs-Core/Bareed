@@ -48,7 +48,9 @@ enum Style {
 
 struct Frame {
     style: Style,
-    href: std::rc::Rc<str>,
+    /// Validated link destination and pre-normalized bare target (`None` for
+    /// non-links or unsupported/rejected hrefs), computed once when `<a>` opens.
+    link: Option<std::rc::Rc<(String, String)>>,
     text: String,
 }
 
@@ -268,20 +270,21 @@ impl Writer {
                     cell.push_str("  ·  ");
                 }
                 if name == "th" {
-                    self.open(Style::Strong, std::rc::Rc::from(""));
+                    self.open(Style::Strong, None);
                 }
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "dt" => {
                 self.flush();
-                self.open(Style::Strong, std::rc::Rc::from(""));
+                self.open(Style::Strong, None);
             }
-            "b" | "strong" => self.open(Style::Strong, std::rc::Rc::from("")),
-            "i" | "em" => self.open(Style::Emphasis, std::rc::Rc::from("")),
-            "s" => self.open(Style::Strike, std::rc::Rc::from("")),
-            "u" => self.open(Style::Underline, std::rc::Rc::from("")),
+            "b" | "strong" => self.open(Style::Strong, None),
+            "i" | "em" => self.open(Style::Emphasis, None),
+            "s" => self.open(Style::Strike, None),
+            "u" => self.open(Style::Underline, None),
             "a" => {
-                let href: std::rc::Rc<str> = attribute(attrs, "href").unwrap_or_default().into();
-                self.open(Style::Link, href);
+                let link = attribute(attrs, "href")
+                    .and_then(|raw| url(&raw).map(|u| std::rc::Rc::new((u, bare_target(&raw)))));
+                self.open(Style::Link, link);
             }
             _ if BLOCKS.contains(&name) => self.flush(),
             _ => {}
@@ -411,12 +414,18 @@ impl Writer {
 
     /// Roughly how much output there is, written and pending.
     fn size(&self) -> usize {
-        self.written + self.line.len() + self.frames.iter().map(|f| f.text.len() + f.href.len()).sum::<usize>()
+        self.written
+            + self.line.len()
+            + self
+                .frames
+                .iter()
+                .map(|f| f.text.len() + f.link.as_ref().map_or(0, |l| l.0.len()))
+                .sum::<usize>()
     }
 
-    fn open(&mut self, style: Style, href: std::rc::Rc<str>) {
+    fn open(&mut self, style: Style, link: Option<std::rc::Rc<(String, String)>>) {
         if self.frames.len() < MAX_SPANS {
-            self.frames.push(Frame { style, href, text: String::new() });
+            self.frames.push(Frame { style, link, text: String::new() });
         }
     }
 
@@ -434,8 +443,8 @@ impl Writer {
         let trail = if frame.text.ends_with(' ') { " " } else { "" };
         let span = match frame.style {
             // Plain text keeps where a link goes, unless the label already says it.
-            Style::Link if self.plain => match url(&frame.href) {
-                Some(url) if !same_target(inner, &frame.href) => format!("{inner} ({url})"),
+            Style::Link if self.plain => match frame.link.as_deref() {
+                Some((url, bare_href)) if bare_target(inner) != *bare_href => format!("{inner} ({url})"),
                 _ => inner.to_owned(),
             },
             _ if self.plain => inner.to_owned(),
@@ -443,8 +452,8 @@ impl Writer {
             Style::Emphasis => format!("*{inner}*"),
             Style::Strike => format!("~~{inner}~~"),
             Style::Underline => format!("<u>{inner}</u>"),
-            Style::Link => match url(&frame.href) {
-                Some(url) => format!("[{inner}]({url})"),
+            Style::Link => match frame.link.as_deref() {
+                Some((url, _)) => format!("[{inner}]({url})"),
                 None => inner.to_owned(),
             },
         };
@@ -465,12 +474,12 @@ impl Writer {
     fn around_open_spans(&mut self, f: impl FnOnce(&mut Self)) {
         let mut reopen = vec![];
         while let Some(frame) = self.frames.pop() {
-            reopen.push((frame.style, std::rc::Rc::clone(&frame.href)));
+            reopen.push((frame.style, frame.link.clone()));
             self.close(frame);
         }
         f(self);
-        for (style, href) in reopen.into_iter().rev() {
-            self.open(style, href);
+        for (style, link) in reopen.into_iter().rev() {
+            self.open(style, link);
         }
     }
 
@@ -580,8 +589,10 @@ pub(crate) fn attribute(attrs: &str, name: &str) -> Option<String> {
 /// A link target StyledText can hold: http, https or mailto, with the
 /// characters that would end a markdown link destination percent-encoded.
 fn url(href: &str) -> Option<String> {
-    let lower = href.to_ascii_lowercase();
-    if !["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
+    let ok = href.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || href.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || href.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:"));
+    if !ok {
         return None;
     }
     let mut out = String::new();
@@ -600,15 +611,18 @@ fn url(href: &str) -> Option<String> {
     Some(out)
 }
 
-/// Whether a link's label already shows where it goes ("example.com" for
-/// "https://example.com/", "ann@x.test" for "mailto:ann@x.test").
-fn same_target(label: &str, href: &str) -> bool {
-    let bare = |s: &str| {
-        let s = s.trim().to_ascii_lowercase();
-        let s = ["mailto:", "https://", "http://"].iter().fold(s, |s, p| s.strip_prefix(p).map(str::to_owned).unwrap_or(s));
-        s.strip_prefix("www.").map(str::to_owned).unwrap_or(s).trim_end_matches('/').to_owned()
-    };
-    bare(label) == bare(href)
+/// Normalizes a link label or target for `same_target` comparison
+/// ("example.com" for "https://example.com/", "ann@x.test" for "mailto:ann@x.test").
+fn bare_target(s: &str) -> String {
+    let s = s.trim().to_ascii_lowercase();
+    let s = ["mailto:", "https://", "http://"]
+        .iter()
+        .fold(s, |s, p| s.strip_prefix(p).map(str::to_owned).unwrap_or(s));
+    s.strip_prefix("www.")
+        .map(str::to_owned)
+        .unwrap_or(s)
+        .trim_end_matches('/')
+        .to_owned()
 }
 
 fn decode(text: &str) -> String {
@@ -790,6 +804,17 @@ mod tests {
             "hr plain length={}",
             hr_plain.len()
         );
+        // Huge unsupported href wrapping tens of thousands of `<br>` lines must be
+        // rejected once on `<a>` open instead of re-lowercased on every span close.
+        let unsupported_href = format!(
+            r#"<a href="javascript:{}">{}</a>"#,
+            "A".repeat(50_000),
+            "x<br>".repeat(50_000)
+        );
+        assert_eq!(markdown(&unsupported_href), None);
+        let unsup_plain = super::plain(&unsupported_href);
+        assert!(unsup_plain.starts_with("x\nx"), "text preserved without unsupported href");
+        assert!(!unsup_plain.contains("javascript:"));
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
     }
 

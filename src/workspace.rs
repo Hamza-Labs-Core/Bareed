@@ -1956,6 +1956,7 @@ impl Workspace {
             self.selected_id.clear();
             self.loading.detail_settled();
             ui.set_search_error(error.into());
+            ui.set_search_incomplete(false);
             self.show_day(ui);
             return;
         }
@@ -1964,6 +1965,7 @@ impl Workspace {
         ui.set_has_next(false);
         ui.set_has_prev(self.page > 0);
         ui.set_search_error(error.into());
+        ui.set_search_incomplete(false);
         self.clear_thread(ui);
         self.loading.detail_settled();
         let _ = self.show_detail(0, Value::Null, ui);

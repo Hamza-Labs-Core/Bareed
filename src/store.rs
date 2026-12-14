@@ -1581,6 +1581,9 @@ impl Store {
         brief["to"] = json!(recipients(msg));
         brief["attach"] = json!(msg["hasAttachments"] == true);
         brief["folder"] = json!(folder);
+        if let Some(woke) = msg["wokeAt"].as_i64() {
+            brief["wokeAt"] = json!(woke);
+        }
         if msg["pendingPurge"].is_string() {
             brief["preview"] = json!("Waiting to delete");
         }
@@ -1971,23 +1974,30 @@ impl Store {
             };
             let summary = key(&["brief", account, id]);
             // Members are chronological, but a wake promotes the thread.
-            // Only read the full record when the ordinary thread key is absent.
+            // Never take a late record(Mail) lock after holding alias/thread
+            // locks: read the committed record unlocked to learn the promoted
+            // timestamp, then lock the promoted thread key at the thread tier.
             let ordinary = key(&["thread", account, folder, sort, &child, id]);
-            let (old_thread, new_thread, list_sort) = if tx.get_for_update(&ordinary, true)?.is_some() {
-                (ordinary, key(&["thread", account, folder, sort, &to, id]), sort.clone())
+            let (old_thread, new_thread, list_sort, has_old) = if tx.get_for_update(&ordinary, true)?.is_some() {
+                (ordinary, key(&["thread", account, folder, sort, &to, id]), sort.clone(), true)
             } else {
-                let bytes = tx.get_for_update(Self::record_key(account, "Mail", id), true)?
+                let bytes = tx.get(Self::record_key(account, "Mail", id))?
                     .ok_or("Missing conversation member")?;
                 let msg = self.unpack(&bytes)?;
                 let promoted = sort_key(list_stamp(&msg));
+                let old = key(&["thread", account, folder, &promoted, &child, id]);
+                let present = tx.get_for_update(&old, true)?.is_some();
                 (
-                    key(&["thread", account, folder, &promoted, &child, id]),
+                    old,
                     key(&["thread", account, folder, &promoted, &to, id]),
                     promoted,
+                    present,
                 )
             };
-            tx.delete(old_thread)?;
-            tx.put(new_thread, &summary)?;
+            if has_old {
+                tx.delete(old_thread)?;
+                tx.put(new_thread, &summary)?;
+            }
             for (old, new) in [
                 (key(&["members", account, &child, sort, id, folder]), key(&["members", account, &to, sort, id, folder])),
                 (key(&["conv", account, folder, &child, sort, id]), key(&["conv", account, folder, &to, sort, id])),
@@ -2113,6 +2123,9 @@ impl Store {
         let mut indexed = self.index_set_aside(cancelled)?;
         let done = key(&["settings", marker]);
         if self.db.get(&done)?.is_some() {
+            if marker == "search-index-v2" && self.rows(key(&["reindex"])).next().is_none() {
+                self.search_v2_ready.store(true, Ordering::Release);
+            }
             if indexed {
                 self.revision.fetch_add(1, Ordering::Release);
             }
@@ -2223,9 +2236,20 @@ impl Store {
         self.revision.fetch_add(1, Ordering::Release);
         Ok(indexed)
     }
+    /// Confirms whether a stored Mail record is permanently unreadable (invalid
+    /// ciphertext or corrupt JSON) vs merely failed due to lock contention or
+    /// another transient error.
+    fn is_unreadable_mail(&self, account: &str, id: &str) -> Result<bool> {
+        let Some(raw) = self.db.get(Self::record_key(account, "Mail", id))? else {
+            return Ok(false);
+        };
+        Ok(self.unpack(&raw).is_err())
+    }
     /// Indexes a batch, retrying lock conflicts; if it still fails, each
     /// message on its own, setting aside those that fail (only while the
-    /// record still exists under the account's lifecycle read lock).
+    /// record still exists under the account's lifecycle read lock). Only
+    /// confirmed unreadable records count toward quarantine; transient/lock
+    /// failures stay in `reindex` without exhausting the retry cap.
     fn index_resilient(&self, batch: &[(String, String)]) -> Result<()> {
         if self.retrying(|| self.index_batch(batch)).is_ok() {
             return Ok(());
@@ -2236,22 +2260,27 @@ impl Store {
                 let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
                 if self.db.get(Self::record_key(&item.0, "Mail", &item.1))?.is_some() {
                     let rk = key(&["reindex", &item.0, &item.1]);
-                    let prev = self.db.get(&rk)?.and_then(|v| v.first().copied()).unwrap_or(0);
-                    let next = prev.saturating_add(1);
-                    if next >= MAX_REINDEX_ATTEMPTS {
-                        self.db.delete(&rk)?;
-                        self.db.put(key(&["unindexable", &item.0, &item.1]), b"1")?;
+                    if self.is_unreadable_mail(&item.0, &item.1)? {
+                        let prev = self.db.get(&rk)?.and_then(|v| v.first().copied()).unwrap_or(0);
+                        let next = prev.saturating_add(1);
+                        if next >= MAX_REINDEX_ATTEMPTS {
+                            self.db.delete(&rk)?;
+                            self.db.put(key(&["unindexable", &item.0, &item.1]), b"1")?;
+                        } else {
+                            self.db.put(&rk, [next])?;
+                        }
                     } else {
-                        self.db.put(&rk, [next])?;
+                        self.db.put(&rk, b"")?;
                     }
                 }
             }
         }
         Ok(())
     }
-    /// Tries the messages an earlier run set aside again. Records that keep
-    /// failing past `MAX_REINDEX_ATTEMPTS` (e.g. permanently corrupted records)
-    /// are quarantined under `unindexable` so migration can complete.
+    /// Tries the messages an earlier run set aside again. Only records
+    /// confirmed unreadable (decrypt/unpack failure) count toward
+    /// `MAX_REINDEX_ATTEMPTS` and quarantine under `unindexable`; readable
+    /// records that fail due to sustained lock contention remain in `reindex`.
     fn index_set_aside(&self, cancelled: &dyn Fn() -> bool) -> Result<bool> {
         let keys: Vec<(Box<[u8]>, Box<[u8]>)> = self
             .rows(key(&["reindex"]))
@@ -2269,7 +2298,9 @@ impl Store {
             if self.retrying(|| self.index_batch(std::slice::from_ref(&item))).is_ok() {
                 self.db.delete(&k)?;
                 indexed = true;
-            } else {
+            } else if self.db.get(Self::record_key(&item.0, "Mail", &item.1))?.is_none() {
+                self.db.delete(&k)?;
+            } else if self.is_unreadable_mail(&item.0, &item.1)? {
                 let prev = val_bytes.first().copied().unwrap_or(1);
                 let next = prev.saturating_add(1);
                 if next >= MAX_REINDEX_ATTEMPTS {
@@ -3137,6 +3168,7 @@ impl Store {
         let encoded = self.pack(&brief);
         let summary_key = key(&["brief", account, id]);
         tx.put(&summary_key, encoded)?;
+        tx.delete(key(&["unindexable", account, id]))?;
         for k in keys {
             tx.put(k, &summary_key)?;
         }
@@ -3517,6 +3549,40 @@ impl Store {
         // heap rather than falling back to a full folder scan.
         let mut incomplete = false;
         if !v2_ready {
+            // Map woken message IDs to their promoted list sort key from the
+            // tiny `woke` index so synthetic deferred/unmigrated candidates
+            // sort identically to real postings even for legacy summaries that
+            // predate `brief["wokeAt"]`.
+            let mut woke_sort: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+            {
+                let wp = key(&["woke", account]);
+                let mut wopts = ReadOptions::default();
+                if let Some(end) = prefix_end(&wp) {
+                    wopts.set_iterate_upper_bound(end);
+                }
+                for row in snapshot.iterator_opt(IteratorMode::From(&wp, Direction::Forward), wopts) {
+                    if cancelled() {
+                        return Ok((vec![], false));
+                    }
+                    let (wk, _) = row?;
+                    if let [_, _, sort_b, id_b] = split_key(&wk).as_slice() {
+                        woke_sort.insert(
+                            String::from_utf8_lossy(id_b).into_owned(),
+                            String::from_utf8_lossy(sort_b).into_owned(),
+                        );
+                    }
+                }
+            }
+            let brief_sort = |v: &Value, id: &str| -> String {
+                if let Some(s) = woke_sort.get(id) {
+                    return s.clone();
+                }
+                let received = DateTime::parse_from_rfc3339(&val(v, "/date"))
+                    .map(|d| d.timestamp_micros())
+                    .unwrap_or(0);
+                let stamp = v["wokeAt"].as_i64().map_or(received, |t| t.max(received));
+                sort_key(stamp)
+            };
             let reindex_prefix = key(&["reindex", account]);
             let mut opts = ReadOptions::default();
             if let Some(end) = prefix_end(&reindex_prefix) {
@@ -3541,10 +3607,7 @@ impl Store {
                 let Ok(v) = self.unpack(&raw) else {
                     continue;
                 };
-                let brief_stamp = DateTime::parse_from_rfc3339(&val(&v, "/date"))
-                    .map(|d| d.timestamp_micros())
-                    .unwrap_or(0);
-                let mut sort = sort_key(brief_stamp);
+                let mut sort = brief_sort(&v, &id);
                 let read_full = || -> Option<Value> {
                     snapshot
                         .get(Self::record_key(account, "Mail", &id))
@@ -3640,7 +3703,9 @@ impl Store {
                         let started = std::time::Instant::now();
                         let mut scanned = 0usize;
                         let mut unmigrated: Vec<(Vec<u8>, Box<[u8]>, Box<[u8]>)> = Vec::new();
-                        for row in snapshot.iterator_opt(IteratorMode::From(&begin, Direction::Forward), opts) {
+                        // Iterate `[begin, acct_end)` in reverse so the newest
+                        // message IDs are covered first during a long backfill.
+                        for row in snapshot.iterator_opt(IteratorMode::End, opts) {
                             if cancelled() {
                                 return Ok((vec![], false));
                             }
@@ -3680,14 +3745,11 @@ impl Store {
                             if !self.matches(filter, &v, from, until, &whole)? {
                                 continue;
                             }
-                            let brief_stamp = DateTime::parse_from_rfc3339(&val(&v, "/date"))
-                                .map(|d| d.timestamp_micros())
-                                .unwrap_or(0);
-                            let mut stamp = brief_stamp;
+                            let mut sort = brief_sort(&v, &id);
                             if let Scope::Folder(f) = scope {
                                 if val(&v, "/folder") != *f {
                                     let Some(m) = whole(&id)? else { continue };
-                                    stamp = list_stamp(&m);
+                                    sort = sort_key(list_stamp(&m));
                                     let folder = val(&m, "/folder");
                                     let in_view = folder == *f
                                         || (m["protonBody"] == true
@@ -3703,7 +3765,6 @@ impl Store {
                                     }
                                 }
                             }
-                            let sort = sort_key(stamp);
                             let uk = key(&["unmigrated", account, &sort, &id]);
                             let t = tail(&uk);
                             unmigrated.push((t, uk.into_boxed_slice(), k));
@@ -3724,8 +3785,10 @@ impl Store {
         }
         let (mut out, mut skip) = (vec![], skip);
         // A single Proton record can occur in several sorted folder runs.
-        // Identical (date, id) tails are adjacent in the merge.
+        // Identical (date, id) tails are adjacent in the merge; `seen_ids`
+        // also prevents duplicate entries if two runs ever disagree on sort.
         let mut previous = None;
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         while !cancelled() {
             let Some(Reverse((sort, i))) = heads.pop() else {
                 break;
@@ -3746,13 +3809,22 @@ impl Store {
             let Some(bytes) = snapshot.get(&ptr)? else {
                 continue;
             };
-            let v = self.unpack(&bytes)?;
+            let Ok(v) = self.unpack(&bytes) else {
+                continue;
+            };
+            let entry_id = val(&v, "/id");
+            if !entry_id.is_empty() && !seen_ids.insert(entry_id) {
+                continue;
+            }
             // Older summaries are completed from the whole message, read
-            // through the same snapshot as the index: a message deleted
-            // meanwhile is still found as the snapshot has it, and one the
-            // snapshot lacks is skipped, never failing the search.
+            // through the same snapshot as the index: a message deleted or
+            // corrupted meanwhile is skipped (while real DB errors still
+            // propagate), never failing the search.
             let whole = |id: &str| -> Result<Option<Value>> {
-                snapshot.get(Self::record_key(account, "Mail", id))?.map(|b| self.unpack(&b)).transpose()
+                let Some(raw) = snapshot.get(Self::record_key(account, "Mail", id))? else {
+                    return Ok(None);
+                };
+                Ok(self.unpack(&raw).ok())
             };
             if !self.matches(filter, &v, from, until, &whole)? {
                 continue;
@@ -5730,6 +5802,20 @@ impl Store {
     #[cfg(test)]
     pub fn is_unindexable_for_test(&self, account: &str, id: &str) -> Result<bool> {
         Ok(self.db.get(key(&["unindexable", account, id]))?.is_some())
+    }
+    #[cfg(test)]
+    pub fn strip_brief_fields_for_test(&self, account: &str, id: &str, fields: &[&str]) -> Result<()> {
+        let bk = key(&["brief", account, id]);
+        if let Some(raw) = self.db.get(&bk)? {
+            let mut v = self.unpack(&raw)?;
+            if let Some(obj) = v.as_object_mut() {
+                for f in fields {
+                    obj.remove(*f);
+                }
+            }
+            self.db.put(bk, self.pack(&v))?;
+        }
+        Ok(())
     }
     #[cfg(test)]
     pub fn search_candidate_namespaces(

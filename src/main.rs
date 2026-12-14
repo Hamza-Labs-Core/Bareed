@@ -1104,9 +1104,12 @@ fn start() -> Result<()> {
                             }
                         }
                     }
+                    let v2_ready = indexer.search_v2_ready();
                     let _ = indexer_ui.upgrade_in_event_loop(move |ui| {
                         ui.set_search_indexing(false);
-                        ui.set_search_incomplete(false);
+                        if v2_ready {
+                            ui.set_search_incomplete(false);
+                        }
                     });
                     let mut pause = Duration::from_secs(2);
                     for attempt in 1..=4 {
