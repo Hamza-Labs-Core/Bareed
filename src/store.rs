@@ -763,6 +763,11 @@ pub struct Store {
     /// Per-query item cap for the bounded unmigrated-remainder scan during v2 backfill.
     #[cfg(test)]
     pub unmigrated_scan_cap: std::sync::atomic::AtomicUsize,
+    /// Count of `brief` rows unpacked by the pending-purge brief migration,
+    /// used to prove `Store::open` does not scan briefs and resumed / empty-store
+    /// runs skip already-covered or empty work.
+    #[cfg(test)]
+    pub pending_purge_briefs_unpacked: std::sync::atomic::AtomicUsize,
     pub inline_cache: Mutex<crate::jobs::InlineCache>,
     /// Per account, bumped when a change to automatic replies starts and
     /// when it is stored; see `store_auto_replies`.
@@ -1146,6 +1151,8 @@ impl Store {
             fail_index_id: Mutex::new(None),
             #[cfg(test)]
             unmigrated_scan_cap: std::sync::atomic::AtomicUsize::new(UNMIGRATED_SCAN_MAX_ITEMS),
+            #[cfg(test)]
+            pending_purge_briefs_unpacked: std::sync::atomic::AtomicUsize::new(0),
             inline_cache: Default::default(),
             folder_dispatch: Default::default(),
             folder_events: Default::default(),
@@ -1203,6 +1210,8 @@ impl Store {
                 fail_index_id,
                 #[cfg(test)]
                 unmigrated_scan_cap,
+                #[cfg(test)]
+                pending_purge_briefs_unpacked,
                 inline_cache,
                 folder_dispatch,
                 folder_events,
@@ -1252,6 +1261,8 @@ impl Store {
                 fail_index_id,
                 #[cfg(test)]
                 unmigrated_scan_cap,
+                #[cfg(test)]
+                pending_purge_briefs_unpacked,
                 inline_cache,
                 folder_dispatch,
                 folder_events,
@@ -1766,6 +1777,8 @@ impl Store {
                 }
                 scanned += 1;
                 last_key = Some(k.to_vec());
+                #[cfg(test)]
+                self.pending_purge_briefs_unpacked.fetch_add(1, Ordering::Relaxed);
                 let Ok(brief) = self.unpack(&raw) else { continue };
                 if brief["pendingPurge"] != true && brief["preview"] == "Waiting to delete" {
                     let parts = split_key(&k);
@@ -13569,5 +13582,205 @@ mod folder_checks {
             .is_err()
         );
         assert_eq!(TEST_POOL.snapshot(), (0, 0));
+    }
+
+    #[test]
+    fn pending_purge_store_open_does_not_scan_legacy_briefs() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = Store::open(dir.path()).unwrap();
+            s.save_config(
+                "u",
+                &json!({
+                    "id": "u",
+                    "email": "u@example.test",
+                    "provider": "imap",
+                    "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+                }),
+            )
+            .unwrap();
+            let messages: Vec<(String, Value)> = (0..1000)
+                .map(|i| {
+                    let id = format!("m{i:04}");
+                    let msg = json!({
+                        "folder": "INBOX",
+                        "subject": format!("Purging {i}"),
+                        "from": {"emailAddress": {"name": "Ann", "address": "ann@example.test"}},
+                        "receivedDateTime": "2026-12-10T10:00:00Z",
+                        "body": {"content": format!("Body {i}")},
+                        "pendingPurge": format!("job-{i}")
+                    });
+                    (id, msg)
+                })
+                .collect();
+            s.ingest_many("u", messages).unwrap();
+            let tx = s.tx();
+            for i in 0..1000 {
+                let id = format!("m{i:04}");
+                let bk = key(&["brief", "u", &id]);
+                let mut brief = s.unpack(&s.db.get(&bk).unwrap().unwrap()).unwrap();
+                if let Some(obj) = brief.as_object_mut() {
+                    obj.remove("pendingPurge");
+                    obj.insert("preview".into(), json!("Waiting to delete"));
+                }
+                tx.put(&bk, s.pack(&brief)).unwrap();
+            }
+            tx.delete(key(&["settings", "pending-purge-briefs-v1"])).unwrap();
+            tx.delete(key(&["settings", "pending-purge-briefs-v1-at"])).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let reopened = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.pending_purge_briefs_unpacked.load(Ordering::Relaxed),
+            0,
+            "Store::open must not unpack briefs for pending-purge migration"
+        );
+        assert!(
+            !reopened.pending_purge_briefs_migrated().unwrap(),
+            "Store::open must leave pending-purge marker unset when briefs exist"
+        );
+
+        assert!(reopened.migrate_pending_purge_briefs(&|| false).unwrap());
+        assert_eq!(
+            reopened.pending_purge_briefs_unpacked.load(Ordering::Relaxed),
+            1000,
+            "background pass must unpack all 1000 legacy briefs"
+        );
+        assert!(reopened.pending_purge_briefs_migrated().unwrap());
+    }
+
+    #[test]
+    fn pending_purge_migration_resumes_from_checkpoint() {
+        let _ar = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = Store::open(dir.path()).unwrap();
+            s.save_config(
+                "u",
+                &json!({
+                    "id": "u",
+                    "email": "u@example.test",
+                    "provider": "imap",
+                    "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+                }),
+            )
+            .unwrap();
+            for (idx, (id, purging)) in [("n1", false), ("p1", true), ("p2", true), ("p3", true)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut msg = json!({
+                    "folder": "INBOX",
+                    "subject": format!("Subject {id}"),
+                    "from": {"emailAddress": {"name": "Ann", "address": "ann@example.test"}},
+                    "receivedDateTime": format!("2026-12-10T10:0{idx}:00Z"),
+                    "body": {"content": format!("Body {id}")}
+                });
+                if purging {
+                    msg["pendingPurge"] = json!(format!("job-{idx}"));
+                }
+                s.ingest("u", id, msg, &[]).unwrap();
+                if purging {
+                    s.simulate_legacy_pending_purge_brief("u", id).unwrap();
+                }
+            }
+        }
+
+        let reopened = Store::open(dir.path()).unwrap();
+        assert_eq!(reopened.pending_purge_briefs_unpacked.load(Ordering::Relaxed), 0);
+        // Key order is n1 < p1 < p2 < p3, so batch_size=2 processes n1 and p1 and checkpoints at p1.
+        assert!(
+            !reopened.migrate_pending_purge_briefs_in(2, 1, &|| false).unwrap(),
+            "first bounded batch must pause after checkpointing p1"
+        );
+        assert!(!reopened.pending_purge_briefs_migrated().unwrap());
+        assert_eq!(reopened.pending_purge_briefs_unpacked.load(Ordering::Relaxed), 2);
+
+        let after_first = reopened.mail("u", "INBOX", "", 0, false, false, &|| false).unwrap();
+        let preview_of = |entries: &[Entry], id: &str| {
+            entries.iter().find(|e| e.id == id).unwrap().preview.clone()
+        };
+        assert_eq!(
+            preview_of(&after_first, "p1"),
+            crate::i18n::tr("Waiting to delete"),
+            "p1 must be migrated after the first batch"
+        );
+        assert_eq!(
+            preview_of(&after_first, "p2"),
+            "Waiting to delete",
+            "p2 must still be legacy before resuming"
+        );
+        assert_eq!(
+            preview_of(&after_first, "p3"),
+            "Waiting to delete",
+            "p3 must still be legacy before resuming"
+        );
+
+        // Rewrite ONLY p1's brief back to legacy via direct db.put (keeping marker/checkpoint untouched).
+        let bk_p1 = key(&["brief", "u", "p1"]);
+        let mut p1_brief = reopened.unpack(&reopened.db.get(&bk_p1).unwrap().unwrap()).unwrap();
+        p1_brief.as_object_mut().unwrap().remove("pendingPurge");
+        p1_brief["preview"] = json!("Waiting to delete");
+        reopened.db.put(&bk_p1, reopened.pack(&p1_brief)).unwrap();
+
+        // Resuming to completion must start strictly after checkpoint p1, leaving p1 untouched
+        // while migrating p2 and p3 and writing the completion marker.
+        assert!(reopened.migrate_pending_purge_briefs(&|| false).unwrap());
+        assert!(reopened.pending_purge_briefs_migrated().unwrap());
+
+        let after_done = reopened.mail("u", "INBOX", "", 0, false, false, &|| false).unwrap();
+        assert_eq!(
+            preview_of(&after_done, "p1"),
+            "Waiting to delete",
+            "p1 must remain legacy, proving the migration resumed after the checkpoint"
+        );
+        let raw_p1 = reopened.unpack(&reopened.db.get(&bk_p1).unwrap().unwrap()).unwrap();
+        assert_ne!(
+            raw_p1["pendingPurge"],
+            json!(true),
+            "p1 raw brief must not be re-migrated after checkpoint resume"
+        );
+        assert_eq!(
+            preview_of(&after_done, "p2"),
+            crate::i18n::tr("Waiting to delete"),
+            "p2 must be migrated on resume"
+        );
+        assert_eq!(
+            preview_of(&after_done, "p3"),
+            crate::i18n::tr("Waiting to delete"),
+            "p3 must be migrated on resume"
+        );
+        assert_eq!(
+            reopened.pending_purge_briefs_unpacked.load(Ordering::Relaxed),
+            4,
+            "resumed run must only unpack the remaining 2 briefs after checkpoint"
+        );
+    }
+
+    #[test]
+    fn pending_purge_empty_store_fast_path_skips_background_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert!(
+            store.pending_purge_briefs_migrated().unwrap(),
+            "new empty profile must receive the pending-purge marker immediately in Store::open"
+        );
+        assert_eq!(
+            store.pending_purge_briefs_unpacked.load(Ordering::Relaxed),
+            0,
+            "empty profile must unpack 0 briefs in Store::open"
+        );
+        // Passing cancelled=true proves the background pass returns immediately on the marker
+        // without ever starting the scan loop.
+        assert!(
+            store.migrate_pending_purge_briefs(&|| true).unwrap(),
+            "background pass must short-circuit on the pre-set marker without starting"
+        );
+        assert_eq!(
+            store.pending_purge_briefs_unpacked.load(Ordering::Relaxed),
+            0,
+            "background pass on an empty profile must unpack 0 briefs"
+        );
     }
 }
