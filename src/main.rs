@@ -203,12 +203,23 @@ impl WorkQueues {
             .is_ok()
     }
 }
-fn close_hint(ui: &Desktop) {
+fn form_hint(ui: &Desktop, editor: &str, sign_in: &str) {
     if ui.get_sign_in_status().is_empty() {
-        ui.set_status("Save or cancel the open editor before closing Bareed.".into());
+        ui.set_status(editor.into());
     } else {
-        ui.set_sign_in_status("Choose Cancel to close the sign-in form before closing Bareed.".into());
+        ui.set_sign_in_status(sign_in.into());
     }
+}
+
+fn close_hint(ui: &Desktop) {
+    form_hint(ui, "Save or cancel the open editor before closing Bareed.",
+        "Choose Cancel to close the sign-in form before closing Bareed.");
+}
+
+#[cfg(any(windows, test))]
+fn setup_hint(ui: &Desktop) {
+    form_hint(ui, "Bareed Setup is waiting to update. Save or cancel the open editor.",
+        "Bareed Setup is waiting to update. Finish sign-in or choose Cancel.");
 }
 
 fn workspace_available(ui: &Desktop) -> bool {
@@ -1977,7 +1988,7 @@ fn watch_for_setup(ui: &Desktop, closing: Arc<std::sync::atomic::AtomicBool>) {
                 if idle && setup_waiting(&request) {
                     let _ = slint::quit_event_loop();
                 } else if !idle && tell && setup_waiting(&request) {
-                    ui.set_status("Bareed Setup is waiting to update. Save or cancel the open editor.".into());
+                    setup_hint(&ui);
                 }
             });
         }

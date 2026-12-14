@@ -5993,6 +5993,8 @@ mod view_tests {
         v.w.finish_sign_in(v.w.form_version, Err("Google did not share a verified email address.".into()), &v.ui);
         v.ui.set_status("Unrelated update".into());
         assert!(v.ui.get_sign_in_status().contains("verified email"));
+        crate::setup_hint(&v.ui);
+        assert!(v.ui.get_sign_in_status().contains("Bareed Setup"));
         crate::close_hint(&v.ui);
         assert!(v.ui.get_sign_in_status().contains("Cancel"));
         assert_eq!(v.ui.get_form(), "Google");

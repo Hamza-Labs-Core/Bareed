@@ -102,9 +102,27 @@ impl Drop for Transport<'_> {
         }
     }
 }
+/// Guard the JSON grant from before process creation through the first
+/// write, including early returns from pipe and Windows job setup.
+struct ProviderRequest<'a>(&'a mut Value);
+impl Drop for ProviderRequest<'_> {
+    fn drop(&mut self) {
+        if let Some(Value::Object(grant)) = self.0.get_mut("grant") {
+            for field in grant.values_mut() {
+                if let Value::String(secret) = field {
+                    zeroize::Zeroize::zeroize(secret);
+                }
+            }
+        }
+    }
+}
+
 impl<'a> Transport<'a> {
+    fn open(store: &'a Store, config: &Value, mut request: Value) -> Result<Self> {
+        Self::open_request(store, config, ProviderRequest(&mut request))
+    }
     #[cfg(not(test))]
-    fn open(store: &'a Store, config: &Value, request: Value) -> Result<Self> {
+    fn open_request(store: &'a Store, config: &Value, request: ProviderRequest<'_>) -> Result<Self> {
         let exe = std::env::current_exe()?;
         #[cfg(windows)]
         let job = provider_job()?;
@@ -143,11 +161,11 @@ impl<'a> Transport<'a> {
             #[cfg(windows)]
             _job: job,
         };
-        io.start(config, request)?;
+        io.start(config, request.0)?;
         Ok(io)
     }
     #[cfg(test)]
-    fn open(store: &'a Store, config: &Value, request: Value) -> Result<Self> {
+    fn open_request(store: &'a Store, config: &Value, request: ProviderRequest<'_>) -> Result<Self> {
         if config["testOffline"] == true {
             return Err("Offline fixture".into());
         }
@@ -169,10 +187,10 @@ impl<'a> Transport<'a> {
             input: Box::new(to_worker),
             reader: Box::new(BufReader::new(from_worker)),
         };
-        io.start(config, request)?;
+        io.start(config, request.0)?;
         Ok(io)
     }
-    fn start(&mut self, config: &Value, mut request: Value) -> Result<()> {
+    fn start(&mut self, config: &Value, request: &mut Value) -> Result<()> {
         let mut config = config.clone();
         // Callers may hold a copy from before an earlier job rotated the
         // tokens; always hand over the sign-in the store holds now.
@@ -184,15 +202,7 @@ impl<'a> Transport<'a> {
         self.refresh = config["oauth"]["refreshToken"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
         request["coordinateRefresh"] = json!(!self.account.is_empty() && self.refresh.is_some());
         request["config"] = config;
-        let result = self.write(&request);
-        if let Some(grant) = request.get_mut("grant") {
-            for key in ["code", "verifier"] {
-                if let Some(Value::String(secret)) = grant.get_mut(key) {
-                    zeroize::Zeroize::zeroize(secret);
-                }
-            }
-        }
-        result
+        self.write(request)
     }
     fn write(&mut self, v: &Value) -> Result<()> {
         serde_json::to_writer(&mut self.input, v)?;
@@ -441,6 +451,16 @@ fn sign_in_reply(
         }
     }
     Err("The mail provider closed before confirming sign-in.".into())
+}
+
+#[test]
+fn handoff_grant_is_wiped_when_provider_cannot_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let mut request = json!({"op":"connect","grant":{"code":"abc","verifier":"xyz","redirect":"http://localhost"}});
+    let config = json!({"testOffline":true});
+    assert!(Transport::open_request(&store, &config, ProviderRequest(&mut request)).is_err());
+    assert_eq!(request["grant"], json!({"code":"","verifier":"","redirect":""}));
 }
 
 #[test]

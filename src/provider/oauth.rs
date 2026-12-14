@@ -28,8 +28,8 @@ pub(crate) const EXPIRED: &str = "Microsoft sign-in expired. Reconnect this acco
 
 const URL64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-fn random(n: usize) -> Result<Vec<u8>> {
-    let mut b = vec![0u8; n];
+fn random(n: usize) -> Result<Zeroizing<Vec<u8>>> {
+    let mut b = Zeroizing::new(vec![0u8; n]);
     getrandom::fill(&mut b).map_err(|e| e.to_string())?;
     Ok(b)
 }
@@ -38,7 +38,7 @@ pub(super) fn enc(s: &str) -> String {
 }
 /// PKCE verifier and its S256 challenge.
 pub fn pkce() -> Result<(Zeroizing<String>, String)> {
-    let verifier = Zeroizing::new(URL64.encode(random(32)?));
+    let verifier = Zeroizing::new(URL64.encode(random(32)?.as_slice()));
     let challenge = URL64.encode(Sha256::digest(verifier.as_bytes()));
     Ok((verifier, challenge))
 }
@@ -147,6 +147,7 @@ fn wait_for_code(provider: &str, listeners: &[TcpListener], state: &str, deadlin
     use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, WouldBlock};
     // Browsers may open several sockets before deciding which one to use.
     // Poll a bounded set, including both localhost address families, fairly.
+    const HEADER_LIMIT: usize = 16 * 1024;
     let mut pending = std::collections::VecDeque::new();
     loop {
         check()?;
@@ -168,15 +169,17 @@ fn wait_for_code(provider: &str, listeners: &[TcpListener], state: &str, deadlin
                 if pending.len() == 32 {
                     pending.pop_front();
                 }
-                pending.push_back((stream, Vec::new(), Instant::now()));
+                // Preallocate the bound so growing a request cannot leave a
+                // partial authorization code in a freed allocation.
+                let request = Zeroizing::new(Vec::with_capacity(HEADER_LIMIT));
+                pending.push_back((stream, request, Instant::now()));
             }
         }
         'socket: for _ in 0..pending.len() {
             let (mut stream, mut request, mut last_read) = pending.pop_front().unwrap();
-            let mut buf = [0u8; 2048];
+            let mut buf = Zeroizing::new([0u8; 2048]);
             // Drain available data before judging a socket idle. A browser
             // can reuse an old speculative connection for the real redirect.
-            const HEADER_LIMIT: usize = 16 * 1024;
             while request.len() < HEADER_LIMIT {
                 let capacity = buf.len().min(HEADER_LIMIT - request.len());
                 match stream.read(&mut buf[..capacity]) {
@@ -203,11 +206,36 @@ fn wait_for_code(provider: &str, listeners: &[TcpListener], state: &str, deadlin
                 continue;
             }
             check()?;
-            if let Some(result) = redirect(provider, &mut stream, &request, state) {
+            let result = redirect(provider, &mut stream, &request, state);
+            if request.len() == HEADER_LIMIT && !request.ends_with(b"\r\n\r\n") {
+                drain_headers(&mut stream);
+            }
+            if let Some(result) = result {
                 return result;
             }
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Let the browser receive the response even if oversized cookies left
+/// unread data on the socket. Bound both the time and bytes discarded.
+fn drain_headers(stream: &mut TcpStream) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    if stream.set_read_timeout(Some(Duration::from_millis(20))).is_err() {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let mut buf = Zeroizing::new([0u8; 4096]);
+    for _ in 0..16 {
+        if Instant::now() >= deadline {
+            break;
+        }
+        match stream.read(&mut buf[..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) if buf[..n].ends_with(b"\r\n\r\n") => break,
+            Ok(_) => {}
+        }
     }
 }
 
@@ -322,16 +350,16 @@ fn ipv6_unavailable(e: &std::io::Error) -> bool {
         return true;
     }
     #[cfg(windows)]
-    const FAMILY_UNSUPPORTED: i32 = 10047; // WSAEAFNOSUPPORT
+    const UNSUPPORTED: [i32; 2] = [10047, 10043]; // WSAEAFNOSUPPORT, WSAEPROTONOSUPPORT
     #[cfg(unix)]
-    const FAMILY_UNSUPPORTED: i32 = libc::EAFNOSUPPORT;
-    e.raw_os_error() == Some(FAMILY_UNSUPPORTED)
+    const UNSUPPORTED: [i32; 2] = [libc::EAFNOSUPPORT, libc::EPROTONOSUPPORT];
+    e.raw_os_error().is_some_and(|code| UNSUPPORTED.contains(&code))
 }
 
 pub(super) fn authorize(env: &Env, provider: &str, endpoint: &str, client: &str, scopes: &str,
     options: &str, hint: &str, cancelled: impl Fn() -> bool) -> Result<Grant> {
     let (verifier, challenge) = pkce()?;
-    let state = URL64.encode(random(16)?);
+    let state = URL64.encode(random(16)?.as_slice());
     let microsoft = provider == "Microsoft";
     let listeners = loopback(microsoft, |port| TcpListener::bind(("::1", port)))?;
     let port = listeners[0].local_addr()?.port();
@@ -545,6 +573,13 @@ pub mod tests {
         browser.write_all(&request).unwrap();
         let end = Instant::now() + Duration::from_secs(3);
         assert_eq!(wait_for_code("Google", &[listener], "current", end, || Ok(())).unwrap(), "large");
+        browser.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reply = String::new();
+        browser.read_to_string(&mut reply).unwrap();
+        let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        assert!(headers.lines().any(|line| line == format!("Content-Length: {}", body.len())));
+        assert!(body.contains("Sign-in received") && body.ends_with("</html>"));
     }
 
     #[test]
@@ -569,6 +604,12 @@ pub mod tests {
         let pair = loopback(true, |_| Err(AddrNotAvailable.into())).unwrap();
         assert_eq!(pair.len(), 1);
         assert!(pair[0].local_addr().unwrap().is_ipv4());
+        #[cfg(windows)]
+        let unsupported = 10043;
+        #[cfg(unix)]
+        let unsupported = libc::EPROTONOSUPPORT;
+        let pair = loopback(true, |_| Err(std::io::Error::from_raw_os_error(unsupported))).unwrap();
+        assert_eq!(pair.len(), 1);
     }
 
     #[test]
