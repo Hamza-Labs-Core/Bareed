@@ -3680,8 +3680,9 @@ impl Store {
         }
         Ok(())
     }
-    /// Allocate queue sequences before taking any dirty locks. Archive merges
-    /// replace both counts atomically instead of incrementing one of them.
+    /// Write correspondents, tabstat deltas, recheck notes and queued actions
+    /// with their sequence numbers. Return dirty-count increments without
+    /// writing dirty keys so callers can combine them with resets in key order.
     fn flush_batch_writes(&self, tx: &Tx, ctx: &mut WriteBatchCtx) -> Result<std::collections::BTreeMap<Vec<u8>, u64>> {
         let mut dirty_adds = std::collections::BTreeMap::new();
         for k in &ctx.correspondents {
@@ -3711,7 +3712,8 @@ impl Store {
                 // wakes its targeted lookup immediately so it settles before
                 // replaying the action.
                 let marker = key(&["recheck", account, id]);
-                // Every recheck writer holds the same Mail record lock, so tx.get is safe here.
+                // Every recheck writer holds this Mail lock through commit,
+                // protecting both the read and the conditional marker update.
                 if let Some(bytes) = tx.get(&marker)? {
                     let existing = self.unpack(&bytes)?;
                     if existing["discarded"] == true {
@@ -6156,6 +6158,12 @@ impl Store {
     ) -> Result<bool> {
         self.retrying(|| {
             let tx = self.tx();
+            // A label lookup may finish after account removal. Hold both
+            // shared locks through commit, before taking Mail and remote locks.
+            if tx.get_for_update(key(&["account", account]), false)?.is_none() {
+                return Ok(false);
+            }
+            let migration = self.active_rename(&tx, account)?;
             let rk = key(&["remote", account, remote]);
             let mapping = tx.get(&rk)?;
             let id = mapping.clone().map(String::from_utf8).transpose()?.unwrap_or_else(uid);
@@ -6181,6 +6189,7 @@ impl Store {
             }
             let mut ctx = WriteBatchCtx::default();
             self.apply_with(&tx, account, &id, &mut msg, action, &mut ctx)?;
+            self.rename_synced_item(&tx, account, &id, &mut msg, migration.as_ref(), Some(&mut ctx))?;
             tx.put(rk, id.as_bytes())?;
             self.write_mail_with(&tx, account, &id, old.as_ref(), &msg, &mut ctx)?;
             self.flush_batch_ctx(&tx, &mut ctx)?;
@@ -7162,10 +7171,14 @@ impl Store {
             let archive = pending["action"]["type"] == "move"
                 && (pending["action"]["archiveAll"] == true
                     || crate::provider::imap::archive_move(&config, &pending["action"]));
-            if let Some(bytes) = record.as_deref().filter(|_| archive && (remote.is_empty() || prelocked.is_some())) {
+            // A dangling remote mapping has no copy to merge. Let the normal
+            // acknowledgement below rebind the source and keep its later edits.
+            let destination = prelocked.as_ref().and_then(|(dest, row)| {
+                row.as_deref().map(|bytes| (dest.as_str(), bytes))
+            });
+            if let Some(bytes) = record.as_deref().filter(|_| archive && (remote.is_empty() || destination.is_some())) {
                 let msg = self.unpack(bytes)?;
-                let other = prelocked.as_ref().map(|(dest, _)| dest.as_str());
-                let copy = prelocked.as_ref().and_then(|(_, row)| row.as_deref());
+                let other = destination.map(|(dest, _)| dest);
                 let edits = self.archive_edits(&tx, account, id, k, other)?;
                 let mut markers = vec![key(&["recheck", account, id])];
                 if let Some(dest) = other {
@@ -7193,8 +7206,8 @@ impl Store {
                 let source_wake = wake(id)?;
                 let dest_wake = other.map(wake).transpose()?.flatten();
                 self.erase_mail(&tx, account, id, &msg, &mut ctx)?;
-                if let Some(dest) = other {
-                    let existing = self.unpack(copy.ok_or("Missing All Mail copy")?)?;
+                if let Some((dest, copy)) = destination {
+                    let existing = self.unpack(copy)?;
                     if existing["remote"] != remote {
                         return Err("Ambiguous All Mail identity".into());
                     }
@@ -8996,6 +9009,54 @@ mod conversation_write_tests {
     }
 
     #[test]
+    fn imap_archive_ack_rebinds_dangling_all_mail_mapping_and_keeps_later_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.merge_remote("a", "in", &mail("<trip@x>", "", 10), &[]).unwrap();
+        let id = store.remote_id("a", "in").unwrap().unwrap();
+        store.bind_remote("a", "all", "missing").unwrap();
+        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        store.mail_action("a", &id, json!({"type":"flag"})).unwrap();
+        let pending = store.pending("a").unwrap();
+        assert!(store.ack("a", &id, &pending[0].0, "all").unwrap());
+        assert_eq!(store.remote_id("a", "all").unwrap().as_ref(), Some(&id));
+        assert!(store.remote_id("a", "in").unwrap().is_none());
+        let row = store.record("a", "Mail", &id).unwrap();
+        assert_eq!(row["remote"], "all");
+        assert_eq!(row["folder"], "All");
+        assert_eq!(row["flagged"], true);
+        assert_eq!(store.pending("a").unwrap(), pending[1..]);
+        assert!(store.ack("a", &id, &pending[1].0, "all").unwrap());
+        for family in ["pending", "pending-message", "dirty"] {
+            assert!(!store.has_keys(family, "a"));
+        }
+    }
+
+    #[test]
+    fn imap_archive_ack_merges_unequal_length_ids_in_both_directions() {
+        for (id, dest) in [("2", "10"), ("10", "2")] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            for (owner, remote, folder) in [(id, "in", "Inbox"), (dest, "all", "All")] {
+                let mut m = mail("<trip@x>", "", 10);
+                m["remote"] = json!(remote);
+                m["folder"] = json!(folder);
+                store.ingest("a", owner, m, &[]).unwrap();
+                store.bind_remote("a", remote, owner).unwrap();
+            }
+            store.mail_action("a", id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+            let receipt = store.pending("a").unwrap()[0].0.clone();
+            assert!(store.ack("a", id, &receipt, "all").unwrap());
+            assert!(store.record_if_present("a", "Mail", id).unwrap().is_none());
+            assert!(store.remote_id("a", "in").unwrap().is_none());
+            assert_eq!(store.remote_id("a", "all").unwrap().as_deref(), Some(dest));
+            assert_eq!(store.record("a", "Mail", dest).unwrap()["folder"], "All");
+            assert!(store.pending("a").unwrap().is_empty());
+            assert!(!store.has_keys("dirty", "a"));
+        }
+    }
+
+    #[test]
     fn imap_archive_ack_drops_orphan_receipt_without_retiring_destination() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -9073,9 +9134,42 @@ mod conversation_write_tests {
     }
 
     #[test]
+    fn imap_archive_inbox_copy_respects_active_rename_and_account_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save_config("a", &json!({"id":"a","provider":"imap"})).unwrap();
+        store.save_category_rename_migration("a", &CategoryRenameMigration {
+            old_id: "old".into(), old_name: "Old".into(), new_name: "New".into(),
+            color: "preset0".into(), new_id: None, delete_attempted: false, restoring: false,
+            remote_attempted: false, remote_created: false, remote_deleted: false,
+            master_updated: true, messages_done: false, events_done: false,
+            affected_messages: 0, cursor: None,
+        }).unwrap();
+        let mut label = mail("<trip@x>", "", 10);
+        label["folder"] = json!("Work");
+        label["categories"] = json!(["Old"]);
+        let action = json!({"type":"move","value":"All","archiveAll":true,"inbox":"Inbox"});
+        assert!(store.archive_inbox_copy("a", "in", &label, &action).unwrap());
+        let id = store.remote_id("a", "in").unwrap().unwrap();
+        assert_eq!(store.record("a", "Mail", &id).unwrap()["categories"], json!(["New"]));
+        let pending = store.pending("a").unwrap();
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending[0].1["action"], action);
+        assert_eq!(pending[1].1["action"], json!({"type":"uncategorize","value":"Old"}));
+        assert_eq!(pending[2].1["action"], json!({"type":"categorize","value":"New"}));
+
+        store.remove_account("a").unwrap();
+        assert!(!store.archive_inbox_copy("a", "late", &label, &action).unwrap());
+        for family in ["record", "remote", "pending", "pending-message", "dirty"] {
+            assert!(!store.has_keys(family, "a"));
+        }
+    }
+
+    #[test]
     fn imap_archive_new_inbox_copy_has_its_own_edit_and_no_label_timer() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
+        store.save_config("a", &json!({"provider":"imap"})).unwrap();
         let mut label = mail("<trip@x>", "", 10);
         label["folder"] = json!("Work");
         label["wakeAt"] = json!(12345);
