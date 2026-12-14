@@ -15342,3 +15342,208 @@ fn large_sync_graph_410_drops_prior_moves_and_keeps_mid_scan_receipts() {
     assert!(s.remote_id(&a, "moved-during-rebuild").unwrap().is_some());
     assert_eq!(s.cursors(&a).unwrap()["Inbox"], format!("{url}/v1.0/complete"));
 }
+
+#[test]
+fn discard_unplaced_imap_invalidates_condstore_unchanged_and_prunes_phantom_with_modseq_unchanged() {
+    use crate::provider::fixtures;
+    const NO_MSGID_SPAM: &[u8] = b"From: Spammer <spam@evil.test>\r\nSubject: Offer\r\n\r\nBuy now";
+    let server = std::sync::Arc::new(std::sync::Mutex::new(fixtures::ImapState {
+        modseq: Some(900),
+        listed: vec![r#"(\Junk) "/" "Junk""#.into()],
+        extra: vec![(
+            "INBOX".into(),
+            20,
+            NO_MSGID_SPAM.to_vec(),
+            fixtures::INVOICE_DATE.into(),
+        )],
+        ..Default::default()
+    }));
+    let cert = fixtures::cert();
+    let port = fixtures::imap(cert.server.clone(), server.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let config = json!({
+        "provider":"imap","email":"condstore@example.test","username":"x","password":"pw",
+        "imapHost":"127.0.0.1","imapPort":port,"smtpHost":"127.0.0.1","smtpPort":1025,
+        "smtpTls":"STARTTLS","imapTls":"STARTTLS","certificate":cert.pem,"testPinnedTls":true,"folders":[]
+    });
+    let id = store.connect_account(config).unwrap();
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    let spam_id = store
+        .remote_id(&id, &crate::provider::imap::remote_key("INBOX", 42, 20))
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.cursors(&id).unwrap()["INBOX"]["scan"]["modseq"], 900);
+
+    // Block sender so the message moves to Junk locally and queues a server move.
+    jobs::execute(
+        &store,
+        &id,
+        json!({"op":"sender","body":{"address":"spam@evil.test","list":"blocked","folder":"INBOX","messages":[spam_id]}}),
+    )
+    .unwrap();
+
+    // Server executes the move to Junk and drops the connection before
+    // acknowledging (lost ack), leaving the message gone from INBOX and
+    // present in Junk as UID 30 with MODSEQ bumped to 901 and no Message-ID.
+    server.lock().unwrap().drop_after_move = true;
+    assert!(jobs::execute(&store, &id, json!({"op":"sync"})).is_err());
+    {
+        let mut s = server.lock().unwrap();
+        s.modseq = Some(901);
+        s.extra = vec![(
+            "Junk".into(),
+            30,
+            NO_MSGID_SPAM.to_vec(),
+            fixtures::INVOICE_DATE.into(),
+        )];
+    }
+    // Next sync finds source UID 20 gone, reconciles (unplaced: no Message-ID),
+    // completes INBOX CONDSTORE scan at MODSEQ 901 while spam_id stays
+    // protected, and imports the Junk copy.
+    let synced = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!(synced["unplaced"], 1);
+    assert_eq!(store.cursors(&id).unwrap()["INBOX"]["scan"]["modseq"], 901);
+    let junk_copy = store
+        .remote_id(&id, &crate::provider::imap::remote_key("Junk", 99, 30))
+        .unwrap()
+        .expect("Junk copy imported");
+    assert_ne!(junk_copy, spam_id);
+    assert!(store.record(&id, "Mail", &spam_id).is_ok());
+
+    // Discarding restores spam_id to INBOX, clears recheck/dirty, and MUST
+    // invalidate INBOX's completed CONDSTORE scan.
+    jobs::execute(
+        &store,
+        &id,
+        json!({"op":"placement","body":{"message":spam_id,"discard":true}}),
+    )
+    .unwrap();
+    assert_eq!(val(&store.record(&id, "Mail", &spam_id).unwrap(), "/folder"), "INBOX");
+    assert!(store.rechecks(&id).unwrap().is_empty());
+    assert!(store.cursors(&id).unwrap()["INBOX"]["scan"].is_null());
+
+    // Keep MODSEQ unchanged at 901: next sync must rescan INBOX and prune the
+    // phantom duplicate instead of skipping INBOX via CONDSTORE.
+    assert_eq!(server.lock().unwrap().modseq, Some(901));
+    let done = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!(done["unplaced"], 0);
+    assert!(store.record(&id, "Mail", &spam_id).is_err(), "phantom duplicate pruned");
+    assert_eq!(
+        store.mail(&id, "INBOX", "", 0, false, false, &|| false).unwrap().len(),
+        1,
+        "only the real invoice remains in INBOX"
+    );
+    assert_eq!(
+        store.mail(&id, "Junk", "", 0, false, false, &|| false).unwrap().len(),
+        1,
+        "server Junk copy remains in Junk"
+    );
+    assert_eq!(store.cursors(&id).unwrap()["INBOX"]["scan"]["modseq"], 901);
+}
+
+#[test]
+fn discard_unplaced_imap_beats_concurrent_checkpoint_and_unchanged_writes() {
+    use crate::provider::fixtures;
+    const NO_MSGID_SPAM: &[u8] = b"From: Spammer <spam@evil.test>\r\nSubject: Offer\r\n\r\nBuy now";
+    const NEW_MAIL: &[u8] = b"From: Friend <friend@example.test>\r\nSubject: Fresh\r\nMessage-ID: <fresh@example.test>\r\n\r\nHello";
+    let server = std::sync::Arc::new(std::sync::Mutex::new(fixtures::ImapState {
+        modseq: Some(900),
+        listed: vec![r#"(\Junk) "/" "Junk""#.into()],
+        extra: vec![(
+            "INBOX".into(),
+            20,
+            NO_MSGID_SPAM.to_vec(),
+            fixtures::INVOICE_DATE.into(),
+        )],
+        ..Default::default()
+    }));
+    let cert = fixtures::cert();
+    let port = fixtures::imap(cert.server.clone(), server.clone());
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let config = json!({
+        "provider":"imap","email":"race@example.test","username":"x","password":"pw",
+        "imapHost":"127.0.0.1","imapPort":port,"smtpHost":"127.0.0.1","smtpPort":1025,
+        "smtpTls":"STARTTLS","imapTls":"STARTTLS","certificate":cert.pem,"testPinnedTls":true,"folders":[]
+    });
+    let id = store.connect_account(config).unwrap();
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    let spam_id = store
+        .remote_id(&id, &crate::provider::imap::remote_key("INBOX", 42, 20))
+        .unwrap()
+        .unwrap();
+
+    // Move to Junk locally with a lost ack so spam_id becomes unplaced.
+    store.mail_action(&id, &spam_id, json!({"type":"move","value":"Junk"})).unwrap();
+    server.lock().unwrap().drop_after_move = true;
+    assert!(jobs::execute(&store, &id, json!({"op":"sync"})).is_err());
+    {
+        let mut s = server.lock().unwrap();
+        s.modseq = Some(901);
+        s.extra = vec![(
+            "Junk".into(),
+            30,
+            NO_MSGID_SPAM.to_vec(),
+            fixtures::INVOICE_DATE.into(),
+        )];
+    }
+    let synced = jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert_eq!(synced["unplaced"], 1);
+
+    // Pause an INBOX scan mid-flight (after cursors_with_scan_gens and before
+    // INBOX emits its checkpoint / end unchanged marker) while discard runs.
+    let (reached, wait) = std::sync::mpsc::channel();
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    {
+        let mut s = server.lock().unwrap();
+        s.modseq = Some(902);
+        s.extra.push((
+            "INBOX".into(),
+            25,
+            NEW_MAIL.to_vec(),
+            fixtures::INVOICE_DATE.into(),
+        ));
+        s.on_body_fetch = Some(Box::new(move || {
+            reached.send(()).unwrap();
+            gate.recv().unwrap();
+        }));
+    }
+    std::thread::scope(|scope| {
+        let sync = scope.spawn(|| jobs::execute(&store, &id, json!({"op":"sync"})).map_err(|e| e.to_string()));
+        wait.recv_timeout(std::time::Duration::from_secs(60))
+            .expect("sync reached INBOX body fetch");
+        jobs::execute(
+            &store,
+            &id,
+            json!({"op":"placement","body":{"message":spam_id,"discard":true}}),
+        )
+        .unwrap();
+        go.send(()).unwrap();
+        sync.join().unwrap().unwrap();
+    });
+
+    // The in-flight sync's checkpoint and end-of-scan `unchanged` writes must
+    // NOT overwrite discard's invalidation.
+    assert!(
+        store.cursors(&id).unwrap()["INBOX"]["scan"].is_null(),
+        "stale concurrent unchanged write must be rejected"
+    );
+
+    // With MODSEQ still unchanged at 902, the next sync rescans INBOX and prunes
+    // the phantom duplicate.
+    assert_eq!(server.lock().unwrap().modseq, Some(902));
+    jobs::execute(&store, &id, json!({"op":"sync"})).unwrap();
+    assert!(store.record(&id, "Mail", &spam_id).is_err(), "phantom duplicate pruned");
+    assert_eq!(
+        store.mail(&id, "INBOX", "", 0, false, false, &|| false).unwrap().len(),
+        2,
+        "invoice and fresh mail remain in INBOX"
+    );
+    assert_eq!(
+        store.mail(&id, "Junk", "", 0, false, false, &|| false).unwrap().len(),
+        1,
+        "server Junk copy remains in Junk"
+    );
+    assert_eq!(store.cursors(&id).unwrap()["INBOX"]["scan"]["modseq"], 902);
+}

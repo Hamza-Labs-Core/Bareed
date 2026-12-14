@@ -1723,7 +1723,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         pending: Vec::with_capacity(128),
     };
     let mut fresh = vec![];
-    let mut cursors = s.cursors(account)?;
+    let (mut cursors, scan_gens) = s.cursors_with_scan_gens(account)?;
     if refresh_rights && config["provider"] == "imap" {
         for cursor in cursors
             .as_object_mut()
@@ -1789,7 +1789,12 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             s.store_synced_categories(account, &cats, cat_version)?;
         } else if let Some(fid) = event["scan"].as_str() {
             snapshot.flush()?;
-            s.set_scan(account, fid, &event["value"])?;
+            s.set_scan_if_gen(
+                account,
+                fid,
+                &event["value"],
+                scan_gens.get(fid).copied().unwrap_or(0),
+            )?;
             snapshot.progress(event["value"]["count"].as_u64().unwrap_or_default());
         } else if let Some(fid) = event["cursor"].as_str() {
             snapshot.flush()?;
@@ -1842,7 +1847,12 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                     if restarted && config["provider"] == "outlook" {
                         s.set_cursor(account, fid, &Value::Null)?;
                     } else if saved["scan"].is_object() {
-                        s.set_scan(account, fid, &Value::Null)?;
+                        s.set_scan_if_gen(
+                            account,
+                            fid,
+                            &Value::Null,
+                            scan_gens.get(fid).copied().unwrap_or(0),
+                        )?;
                     }
                     // A new snapshot supersedes all earlier MOVE receipts.
                     // Resumes retain theirs, and later receipts mark this pass.
@@ -1927,7 +1937,12 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             snapshot.flush()?;
             s.prune_snapshot(account, fid, fid)?;
             if config["provider"] != "outlook" {
-                s.set_scan(account, fid, &event["unchanged"])?;
+                s.set_scan_if_gen(
+                    account,
+                    fid,
+                    &event["unchanged"],
+                    scan_gens.get(fid).copied().unwrap_or(0),
+                )?;
                 s.clear_seen(account, fid)?;
             }
             if event["coverage"].is_object() { s.folder_coverage(account,fid,&event["coverage"])?; }

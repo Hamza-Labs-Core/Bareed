@@ -6363,7 +6363,13 @@ impl Store {
         self.db.put(key(&["picture-sync", account]), b"1")?;
         Ok(())
     }
-    pub fn cursors(&self, account: &str) -> Result<Value> {
+    /// Reads saved cursors alongside each folder's `sync-scan` invalidation
+    /// generation so a concurrent `discard_unplaced` invalidation cannot be
+    /// overwritten by an in-flight sync's checkpoint or CONDSTORE `unchanged` write.
+    pub fn cursors_with_scan_gens(
+        &self,
+        account: &str,
+    ) -> Result<(Value, std::collections::HashMap<String, u64>)> {
         let is_outlook = self.provider_of(account).as_deref() == Some("outlook");
         let mut cursors = json!({});
         for row in self.rows(key(&["cursor", account])) {
@@ -6379,21 +6385,75 @@ impl Store {
                 cursors[val(&item, "/folder")] = item["value"].clone();
             }
         }
+        let mut scan_gens = std::collections::HashMap::new();
         for row in self.rows(key(&["sync-scan", account])) {
             let item = self.unpack(&row?.1)?;
-            cursors[val(&item, "/folder")]["scan"] = item["value"].clone();
+            let folder = val(&item, "/folder");
+            if let Some(gen) = item["gen"].as_u64() {
+                scan_gens.insert(folder.clone(), gen);
+            }
+            if !item["value"].is_null() {
+                cursors[&folder]["scan"] = item["value"].clone();
+            }
         }
-        Ok(cursors)
+        Ok((cursors, scan_gens))
+    }
+    #[cfg(test)]
+    pub fn cursors(&self, account: &str) -> Result<Value> {
+        Ok(self.cursors_with_scan_gens(account)?.0)
     }
     // Keep IMAP traversal separate from the keyword/ACL cursor, which
     // foreground actions can replace independently of a running sync.
-    pub fn set_scan(&self, account: &str, folder: &str, value: &Value) -> Result<()> {
+    // Conditional on `expected_gen` so a concurrent discard_unplaced
+    // invalidation cannot be overwritten by an in-flight checkpoint or
+    // CONDSTORE `unchanged` write.
+    pub fn set_scan_if_gen(
+        &self,
+        account: &str,
+        folder: &str,
+        value: &Value,
+        expected_gen: u64,
+    ) -> Result<bool> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let k = key(&["sync-scan", account, folder]);
+            let current_gen = tx
+                .get_for_update(&k, true)?
+                .map(|b| self.unpack(&b))
+                .transpose()?
+                .and_then(|item| item["gen"].as_u64())
+                .unwrap_or(0);
+            if current_gen != expected_gen {
+                return Ok(false);
+            }
+            if value.is_null() && current_gen == 0 {
+                tx.delete(&k)?;
+            } else {
+                tx.put(
+                    &k,
+                    self.pack(&json!({"folder": folder, "value": value, "gen": current_gen})),
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+    /// Clears a folder's saved IMAP scan checkpoint / CONDSTORE `unchanged`
+    /// state and bumps its generation so any concurrent in-flight sync cannot
+    /// write back a stale checkpoint or `unchanged` marker over it.
+    fn invalidate_scan(&self, tx: &Tx, account: &str, folder: &str) -> Result<()> {
         let k = key(&["sync-scan", account, folder]);
-        if value.is_null() {
-            self.db.delete(k)?;
-        } else {
-            self.db.put(k, self.pack(&json!({"folder":folder,"value":value})))?;
-        }
+        let current_gen = tx
+            .get_for_update(&k, true)?
+            .map(|b| self.unpack(&b))
+            .transpose()?
+            .and_then(|item| item["gen"].as_u64())
+            .unwrap_or(0);
+        let next_gen = current_gen.saturating_add(1);
+        tx.put(
+            &k,
+            self.pack(&json!({"folder": folder, "value": Value::Null, "gen": next_gen})),
+        )?;
         Ok(())
     }
     pub fn set_cursor(&self, account: &str, folder: &str, value: &Value) -> Result<()> {
@@ -7331,6 +7391,7 @@ impl Store {
                 }
             }
             let mut ctx = WriteBatchCtx::default();
+            let mut invalidate_folder: Option<String> = None;
             if kept_folder > 0 {
                 tx.delete(&marker)?;
             } else if matches!(provider.as_str(), "outlook" | "proton-native") {
@@ -7357,48 +7418,58 @@ impl Store {
             } else {
                 tx.delete(&marker)?;
                 let folders_list = config["folders"].as_array().filter(|list| !list.is_empty());
-                if let (Some(bytes), Some(list)) = (record, folders_list) {
+                if let Some(bytes) = record {
                     let old = self.unpack(&bytes)?;
-                    let synced: std::collections::HashSet<String> = list
-                        .iter()
-                        .filter(|f| f["synthetic"] != true && f["role"] != "label")
-                        .map(|f| val(f, "/id"))
-                        .collect();
                     let current_folder = val(&old, "/folder");
-                    let known: std::collections::HashSet<String> = config["knownFolders"]
-                        .as_object()
-                        .into_iter()
-                        .flatten()
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    let is_unsynced_local = list.iter().any(|f| {
-                        val(f, "/id") == current_folder && (f["synthetic"] == true || f["role"] == "label")
-                    });
-                    let confirmed = confirmed_folder(&val(&old, "/remote"));
-                    let restore_to = confirmed
-                        .as_deref()
-                        .filter(|f| synced.contains(*f) || (is_unsynced_local && known.contains(*f)));
-                    if let Some(folder) = restore_to {
-                        if current_folder != folder {
-                            let mut msg = old.clone();
-                            msg["folder"] = json!(folder);
-                            tx.delete(Self::record_key(account, "wake", id))?;
-                            if let Some(fields) = msg.as_object_mut() {
-                                fields.remove("wakeAt");
-                                fields.remove("wokeAt");
+                    if let Some(list) = folders_list {
+                        let synced: std::collections::HashSet<String> = list
+                            .iter()
+                            .filter(|f| f["synthetic"] != true && f["role"] != "label")
+                            .map(|f| val(f, "/id"))
+                            .collect();
+                        let known: std::collections::HashSet<String> = config["knownFolders"]
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        let is_unsynced_local = list.iter().any(|f| {
+                            val(f, "/id") == current_folder && (f["synthetic"] == true || f["role"] == "label")
+                        });
+                        let confirmed = confirmed_folder(&val(&old, "/remote"));
+                        let restore_to = confirmed
+                            .as_deref()
+                            .filter(|f| synced.contains(*f) || (is_unsynced_local && known.contains(*f)));
+                        if let Some(folder) = restore_to {
+                            if current_folder != folder {
+                                let mut msg = old.clone();
+                                msg["folder"] = json!(folder);
+                                tx.delete(Self::record_key(account, "wake", id))?;
+                                if let Some(fields) = msg.as_object_mut() {
+                                    fields.remove("wakeAt");
+                                    fields.remove("wokeAt");
+                                }
+                                self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
+                                tx.put(Self::move_mark_for(&provider, account, &msg, id), b"")?;
                             }
-                            self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
-                            tx.put(Self::move_mark_for(&provider, account, &msg, id), b"")?;
+                            invalidate_folder = Some(folder.to_owned());
+                        } else if is_unsynced_local {
+                            self.forget_with(&tx, account, id, &old, &mut ctx)?;
+                        } else if !current_folder.is_empty() {
+                            invalidate_folder = Some(current_folder);
                         }
-                    } else if is_unsynced_local {
-                        self.forget_with(&tx, account, id, &old, &mut ctx)?;
+                        // Otherwise current_folder is either synced or merely missing from
+                        // config["folders"] (e.g. a transient short LIST): never forget it.
+                    } else if !current_folder.is_empty() {
+                        invalidate_folder = Some(current_folder);
                     }
-                    // Otherwise current_folder is either synced or merely missing from
-                    // config["folders"] (e.g. a transient short LIST): never forget it.
                 }
             }
             self.flush_batch_ctx(&tx, &mut ctx)?;
             self.set_dirty(&tx, account, id, kept_folder)?;
+            if let Some(folder) = invalidate_folder.as_deref() {
+                self.invalidate_scan(&tx, account, folder)?;
+            }
             self.commit(tx)?;
             Ok(Some(dropped))
         })
