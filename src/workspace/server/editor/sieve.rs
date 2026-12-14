@@ -473,3 +473,11 @@ fn neon_initial(){
     Script::parse(&source).unwrap();
     assert!(source.contains("text:\r\nline1\r\nline2\r\n.\r\n"));
 }
+
+#[cfg(test)]
+#[test]
+fn neon_prefill(){
+    let s=initial(&json!({"subjectContains":["Cost ${x}"]}));
+    let updated=insert(&s,0,"set","variables").unwrap();
+    assert_eq!(outcome(&json!({"script":updated}),&json!({"ruleHeaders":[["Subject","Cost 5"]]})),Ok(false),"{updated}");
+}

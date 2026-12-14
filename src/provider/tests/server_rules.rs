@@ -444,7 +444,7 @@ fn neon_protocol(case:&'static str)->Result<Value>{
         let(url,_)=http(|_|review_token());
         config["provider"]=json!("imap");
         config["oauth"]=json!({"tokenEndpoint":format!("{url}/token"),"accessToken":"expired","expiresAt":1,"refreshToken":"r1"});
-        config["clientId"]=json!("fixture");
+        config["clientId"]=json!("fixture");config["testPinnedTls"]=json!(true);
     }
     request(config,json!({"kind":"list"}))
 }

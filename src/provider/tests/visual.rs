@@ -242,7 +242,7 @@ fn neon_eval(script:&str,m:Value)->std::result::Result<bool,&'static str>{
 #[test] fn neon_percent(){assert_eq!(check_rule(r#"spamtest :percent :is "100""#,read_review("X-Spam-Score: 10")),Ok(true))}
 #[test] fn neon_modifiers(){
     let errors=[("lowerfirst","FOO","fOO"),("upperfirst","foo","Foo"),("quotewildcard","*?",r#"\\*\\?"#),("quoteregex","a.b",r#"a\\.b"#)].into_iter().filter(|(tag,x,y)|{
-        neon_eval(&format!(r#"set :{tag} "x" "{x}"; if string :is "${{x}}" "{y}" {{ keep; }}"#),json!({}))!=Ok(true)
+        neon_eval(&format!(r#"set :{tag} "x" "{x}"; if string :comparator "i;octet" :is "${{x}}" "{y}" {{ keep; }}"#),json!({}))!=Ok(true)
     }).collect::<Vec<_>>();
     assert!(errors.is_empty(),"{errors:?}");
 }

@@ -7011,7 +7011,7 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert!(bad.is_empty(),"{bad:?}");
     }
     #[test] fn neon_last(){
-        let src=neon_edit(r#"if header :index 1 "From" "x" {keep;}"#,"Last","On").unwrap();
+        let src=neon_edit(r#"if header "From" "x" {keep;}"#,"Last","On").unwrap();
         assert!(src.contains("require \"index\""),"{src}");
     }
     #[test] fn neon_seed(){
