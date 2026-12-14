@@ -284,7 +284,7 @@ fn handoff_google_exchange_error_reaches_desktop_without_saving() {
     let store = crate::store::Store::open(tmp.path()).unwrap();
     let config = json!({"provider":"imap","google":true,"testEnv":{"authority":url}});
     let mut finishing = false;
-    let error = crate::jobs::browser_connect(&store, config, &Default::default(), || finishing = true).unwrap_err();
+    let error = crate::jobs::browser_connect(&store, config, &Default::default(), |_| finishing = true).unwrap_err();
     assert!(finishing && error.to_string().contains("verified email"), "{error}");
     assert!(store.accounts().unwrap().is_empty());
 }
@@ -309,7 +309,7 @@ fn microsoft_sign_in_uses_pkce_and_the_loopback_redirect() {
     config.as_object_mut().unwrap().remove("oauth");
     let tmp = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(tmp.path()).unwrap();
-    let added = crate::jobs::browser_connect(&store, config, &Default::default(), || {}).unwrap();
+    let added = crate::jobs::browser_connect(&store, config, &Default::default(), |_| {}).unwrap();
     let account = &store.config(added["account"].as_str().unwrap()).unwrap();
     assert!(account.get("grant").is_none());
     assert_eq!(account["email"], "me@outlook.com");

@@ -395,9 +395,10 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
         return result;
     }
     let mut config = data["config"].clone();
+    let supplied = data.get_mut("grant").map(Value::take);
     let grant = |config: &Value| -> Result<oauth::Grant> {
-        match data.get("grant") {
-            Some(grant) => Ok(serde_json::from_value(grant.clone())?),
+        match supplied {
+            Some(grant) => Ok(serde_json::from_value(grant)?),
             None => oauth::browser_grant(config, env, || false),
         }
     };

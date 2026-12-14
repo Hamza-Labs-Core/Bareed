@@ -32,7 +32,10 @@ fn browser_exchange_ignores_wrong_state_and_binds_pkce() {
                 > 0
         );
         *EXPECTED.lock().unwrap() = Some((redirect.clone(), p["code_challenge"].clone()));
-        *CALLBACK.lock().unwrap() = Some(std::thread::spawn(move || {
+        // Hold the slot before spawning. The callback may finish before
+        // spawn returns its handle to this browser-launch thread.
+        let mut slot = CALLBACK.lock().unwrap();
+        *slot = Some(std::thread::spawn(move || {
             let agent = net::http(5, false);
             let url = &p["redirect_uri"];
             let wrong = agent

@@ -184,7 +184,15 @@ impl<'a> Transport<'a> {
         self.refresh = config["oauth"]["refreshToken"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
         request["coordinateRefresh"] = json!(!self.account.is_empty() && self.refresh.is_some());
         request["config"] = config;
-        self.write(&request)
+        let result = self.write(&request);
+        if let Some(grant) = request.get_mut("grant") {
+            for key in ["code", "verifier"] {
+                if let Some(Value::String(secret)) = grant.get_mut(key) {
+                    zeroize::Zeroize::zeroize(secret);
+                }
+            }
+        }
+        result
     }
     fn write(&mut self, v: &Value) -> Result<()> {
         serde_json::to_writer(&mut self.input, v)?;
@@ -370,7 +378,7 @@ impl SignIn {
 /// The desktop owns the listener and launches the browser outside the
 /// provider's Windows kill-on-close job. Only the short-lived grant crosses
 /// the pipe. Exchange, identity checks and folder discovery stay isolated.
-pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, finishing: impl FnOnce()) -> Result<Value> {
+pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progress: impl FnMut(u64)) -> Result<Value> {
     if config["provider"] == "outlook" {
         config["clientId"] = json!(microsoft_client_id()?);
     }
@@ -382,16 +390,24 @@ pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, finishing
     if attempt.cancelled() {
         return Err("Sign-in was cancelled.".into());
     }
-    finishing();
+    progress(0);
     let mut transport = Transport::open(s, &config, json!({"op":"connect","grant":grant}))?;
+    drop(grant);
     // Connect has one terminal reply. Keep ownership of the transport here
     // so timeout or cancellation drops it and reaps a blocked provider.
     let reader = std::mem::replace(&mut transport.reader, Box::new(std::io::empty()));
-    let event = sign_in_reply(reader, attempt, std::time::Duration::from_secs(12))?;
+    // Allow time after code redemption for a recursive Graph folder walk
+    // or a large Gmail label listing.
+    let event = sign_in_reply(reader, attempt, std::time::Duration::from_secs(90), progress)?;
     attempt.save(s, checked(event)?)
 }
 
-fn sign_in_reply(mut reader: Box<dyn BufRead + Send>, attempt: &SignIn, timeout: std::time::Duration) -> Result<Value> {
+fn sign_in_reply(
+    mut reader: Box<dyn BufRead + Send>,
+    attempt: &SignIn,
+    timeout: std::time::Duration,
+    mut progress: impl FnMut(u64),
+) -> Result<Value> {
     use std::{sync::mpsc, time::{Duration, Instant}};
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new().name("sign-in-reply".into()).spawn(move || {
@@ -399,12 +415,18 @@ fn sign_in_reply(mut reader: Box<dyn BufRead + Send>, attempt: &SignIn, timeout:
         let _ = tx.send(reader.read_line(&mut line).map(|_| line));
     })?;
     let start = Instant::now();
+    let mut last_update = 0;
     loop {
         if attempt.cancelled() {
             return Err("Sign-in was cancelled.".into());
         }
         if start.elapsed() >= timeout {
             return Err("Mailbox setup timed out after browser sign-in. Check your connection and try again.".into());
+        }
+        let elapsed = start.elapsed().as_secs();
+        if elapsed > last_update {
+            progress(elapsed);
+            last_update = elapsed;
         }
         match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(line) => {
@@ -422,11 +444,38 @@ fn sign_in_reply(mut reader: Box<dyn BufRead + Send>, attempt: &SignIn, timeout:
 }
 
 #[test]
+fn handoff_saving_wins_against_late_cancel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let attempt = SignIn::default();
+    let account = json!({"account":{"provider":"imap","email":"saved@example.test","username":"saved@example.test"}});
+    let added = attempt.save(&store, account).unwrap();
+    assert!(!attempt.cancel());
+    assert!(!attempt.cancelled());
+    assert_eq!(store.accounts().unwrap()[0].id, added["account"].as_str().unwrap());
+}
+
+#[test]
+fn handoff_cancel_during_provider_wait() {
+    use std::time::{Duration, Instant};
+    let (read, _write) = std::io::pipe().unwrap();
+    let attempt = SignIn::default();
+    let mut cancelled = None;
+    let error = sign_in_reply(Box::new(BufReader::new(read)), &attempt, Duration::from_secs(4), |seconds| {
+        assert!(seconds >= 1);
+        cancelled = Some(Instant::now());
+        assert!(attempt.cancel());
+    }).unwrap_err();
+    assert!(error.to_string().contains("cancelled"));
+    assert!(cancelled.unwrap().elapsed() < Duration::from_secs(1));
+}
+
+#[test]
 fn handoff_stalled_provider_is_bounded_and_cancel_prevents_commit() {
     use std::time::Duration;
     let (read, _write) = std::io::pipe().unwrap();
     let attempt = SignIn::default();
-    let err = sign_in_reply(Box::new(BufReader::new(read)), &attempt, Duration::from_millis(50)).unwrap_err();
+    let err = sign_in_reply(Box::new(BufReader::new(read)), &attempt, Duration::from_millis(50), |_| {}).unwrap_err();
     assert!(err.to_string().contains("timed out"));
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path()).unwrap();
@@ -1807,7 +1856,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         "account" => {
             let mut c = b.clone();
             if c["provider"] == "outlook" || c["google"] == true {
-                return browser_connect(s, c, &SignIn::default(), || {});
+                return browser_connect(s, c, &SignIn::default(), |_| {});
             }
             if c["provider"] == "proton" {
                 let path = required(&c, "/certificateFile")?;

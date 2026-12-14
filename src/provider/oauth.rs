@@ -6,6 +6,7 @@ use base64::Engine;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -35,8 +36,8 @@ pub(super) fn enc(s: &str) -> String {
     utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
 }
 /// PKCE verifier and its S256 challenge.
-pub fn pkce() -> Result<(String, String)> {
-    let verifier = URL64.encode(random(32)?);
+pub fn pkce() -> Result<(Zeroizing<String>, String)> {
+    let verifier = Zeroizing::new(URL64.encode(random(32)?));
     let challenge = URL64.encode(Sha256::digest(verifier.as_bytes()));
     Ok((verifier, challenge))
 }
@@ -125,18 +126,24 @@ q{{font-style:italic}}small{{display:block;margin-top:22px;color:var(--body);fon
 }
 fn page(provider: &str, stream: &mut TcpStream, status: &str, outcome: Outcome, reason: &str) {
     let body = sign_in_page(provider, outcome, reason);
-    let _ = write!(
-        stream,
+    // Keep the whole response together and bound the time spent on a
+    // browser that stops reading, including stale tabs.
+    let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
 Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:\r\n\
 Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
+    if stream.set_write_timeout(Some(Duration::from_millis(100))).is_ok()
+        && stream.set_nonblocking(false).is_ok()
+    {
+        let _ = stream.write_all(response.as_bytes());
+    }
 }
 /// Waits for the browser's redirect carrying `code` and the expected `state`.
 fn wait_for_code(provider: &str, listeners: &[TcpListener], state: &str, deadline: Instant,
     mut check: impl FnMut() -> Result<()>) -> Result<String> {
-    use std::io::ErrorKind::WouldBlock;
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, WouldBlock};
     // Browsers may open several sockets before deciding which one to use.
     // Poll a bounded set, including both localhost address families, fairly.
     let mut pending = std::collections::VecDeque::new();
@@ -146,35 +153,52 @@ fn wait_for_code(provider: &str, listeners: &[TcpListener], state: &str, deadlin
             return Err(format!("{provider} sign-in did not complete in time. Try again.").into());
         }
         for listener in listeners {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(true)?;
-                    if pending.len() == 32 {
-                        pending.pop_front();
-                    }
-                    pending.push_back((stream, Vec::new(), Instant::now()));
+            // Bound work per listener so a busy address never starves the other.
+            for _ in 0..8 {
+                let stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(e) if e.kind() == WouldBlock => break,
+                    Err(e) if matches!(e.kind(), ConnectionAborted | ConnectionReset | Interrupted) => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if stream.set_nonblocking(true).is_err() {
+                    continue;
                 }
-                Err(e) if e.kind() == WouldBlock => {}
-                Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {}
-                Err(e) => return Err(e.into()),
+                if pending.len() == 32 {
+                    pending.pop_front();
+                }
+                pending.push_back((stream, Vec::new(), Instant::now()));
             }
         }
-        for _ in 0..pending.len() {
-            let (mut stream, mut request, started) = pending.pop_front().unwrap();
-            if started.elapsed() > Duration::from_secs(5) {
-                continue;
-            }
+        'socket: for _ in 0..pending.len() {
+            let (mut stream, mut request, mut last_read) = pending.pop_front().unwrap();
             let mut buf = [0u8; 2048];
-            match stream.read(&mut buf) {
-                Ok(0) => continue,
-                Ok(n) => request.extend_from_slice(&buf[..n]),
-                Err(e) if e.kind() == WouldBlock => {}
-                Err(_) => continue,
-            }
-            if !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                if request.len() < 16384 {
-                    pending.push_back((stream, request, started));
+            // Drain available data before judging a socket idle. A browser
+            // can reuse an old speculative connection for the real redirect.
+            const HEADER_LIMIT: usize = 16 * 1024;
+            while request.len() < HEADER_LIMIT {
+                let capacity = buf.len().min(HEADER_LIMIT - request.len());
+                match stream.read(&mut buf[..capacity]) {
+                    Ok(0) => continue 'socket,
+                    Ok(n) => {
+                        last_read = Instant::now();
+                        let overlap = request.len().saturating_sub(3);
+                        request.extend_from_slice(&buf[..n]);
+                        if request[overlap..].windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(e) if matches!(e.kind(), WouldBlock | Interrupted) => {
+                        if e.kind() == Interrupted || last_read.elapsed() < Duration::from_secs(5) {
+                            pending.push_back((stream, request, last_read));
+                        }
+                        continue 'socket;
+                    }
+                    Err(_) => continue 'socket,
                 }
+            }
+            // Oversized cookies are fine, but never redeem a truncated code.
+            if !request.windows(2).any(|w| w == b"\r\n") {
                 continue;
             }
             check()?;
@@ -256,9 +280,9 @@ fn client_id(config: &Value) -> Result<String> {
 /// Passed only on the private provider pipe, never saved in account settings.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Grant {
-    pub(super) code: String,
+    pub(super) code: Zeroizing<String>,
     pub(super) redirect: String,
-    pub(super) verifier: String,
+    pub(super) verifier: Zeroizing<String>,
 }
 
 pub fn browser_grant(config: &Value, env: &Env, cancelled: impl Fn() -> bool) -> Result<Grant> {
@@ -270,22 +294,47 @@ pub fn browser_grant(config: &Value, env: &Env, cancelled: impl Fn() -> bool) ->
         &client_id(config)?, SIGN_IN_SCOPES, "response_mode=query&prompt=select_account", &hint, cancelled)
 }
 
+fn loopback(microsoft: bool, mut bind_v6: impl FnMut(u16) -> std::io::Result<TcpListener>) -> Result<Vec<TcpListener>> {
+    // Microsoft requires localhost, so a port already owned on ::1 is
+    // unsuitable even when binding its IPv4 counterpart succeeded.
+    let mut v4 = TcpListener::bind(("127.0.0.1", 0))?;
+    if !microsoft {
+        return Ok(vec![v4]);
+    }
+    let mut retries = 7;
+    loop {
+        match bind_v6(v4.local_addr()?.port()) {
+            Ok(v6) => return Ok(vec![v4, v6]),
+            Err(e) if ipv6_unavailable(&e) => return Ok(vec![v4]),
+            Err(e) if retries == 0 => return Err(format!("Could not listen on both localhost addresses for Microsoft sign-in. {e}").into()),
+            Err(_) => {
+                // Hold the old socket until the OS has allocated a different port.
+                v4 = TcpListener::bind(("127.0.0.1", 0))?;
+                retries -= 1;
+            }
+        }
+    }
+}
+
+fn ipv6_unavailable(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::AddrNotAvailable {
+        return true;
+    }
+    #[cfg(windows)]
+    const FAMILY_UNSUPPORTED: i32 = 10047; // WSAEAFNOSUPPORT
+    #[cfg(unix)]
+    const FAMILY_UNSUPPORTED: i32 = libc::EAFNOSUPPORT;
+    e.raw_os_error() == Some(FAMILY_UNSUPPORTED)
+}
+
 pub(super) fn authorize(env: &Env, provider: &str, endpoint: &str, client: &str, scopes: &str,
     options: &str, hint: &str, cancelled: impl Fn() -> bool) -> Result<Grant> {
     let (verifier, challenge) = pkce()?;
     let state = URL64.encode(random(16)?);
-    let v4 = TcpListener::bind(("127.0.0.1", 0))?;
-    let port = v4.local_addr()?.port();
-    let mut listeners = vec![v4];
-    let host = if provider == "Microsoft" {
-        // Browsers may resolve localhost to ::1 first.
-        if let Ok(v6) = TcpListener::bind(("::1", port)) {
-            listeners.push(v6);
-        }
-        "localhost"
-    } else {
-        "127.0.0.1"
-    };
+    let microsoft = provider == "Microsoft";
+    let listeners = loopback(microsoft, |port| TcpListener::bind(("::1", port)))?;
+    let port = listeners[0].local_addr()?.port();
+    let host = if microsoft { "localhost" } else { "127.0.0.1" };
     for l in &listeners {
         l.set_nonblocking(true)?;
     }
@@ -325,7 +374,7 @@ pub(super) fn authorize(env: &Env, provider: &str, endpoint: &str, client: &str,
         }
         Ok(())
     })?;
-    Ok(Grant { code, redirect, verifier })
+    Ok(Grant { code: Zeroizing::new(code), redirect, verifier })
 }
 /// Runs the browser sign-in and returns the account config with the
 /// address, a stable identity and the tokens filled in.
@@ -449,6 +498,79 @@ pub mod tests {
     }
 
     #[test]
+    fn handoff_redirect_split_over_reads_after_favicon_and_stale_tab() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _idle = TcpStream::connect(addr).unwrap();
+        let mut favicon = TcpStream::connect(addr).unwrap();
+        let mut stale = TcpStream::connect(addr).unwrap();
+        favicon.write_all(b"GET /favicon.ico HTTP/1.1\r\n\r\n").unwrap();
+        stale.write_all(b"GET /?state=old&code=stale HTTP/1.1\r\n\r\n").unwrap();
+        let mut browser = TcpStream::connect(addr).unwrap();
+        browser.write_all(b"GET /?state=current&code=par").unwrap();
+        let mut polls = 0;
+        let end = Instant::now() + Duration::from_secs(3);
+        let code = wait_for_code("Google", &[listener], "current", end, || {
+            polls += 1;
+            // Leave idle polling passes between fragments.
+            if polls == 8 {
+                browser.write_all(b"tial HTTP/1.1\r\nHost: localhost\r\n")?;
+            }
+            if polls == 10 {
+                browser.write_all(b"\r\n")?;
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(code, "partial");
+        for mut socket in [favicon, stale] {
+            let mut reply = String::new();
+            socket.read_to_string(&mut reply).unwrap();
+            let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("HTTP/1.1 404"));
+            assert!(headers.lines().any(|line| line == format!("Content-Length: {}", body.len())));
+            assert!(body.ends_with("</html>"));
+        }
+    }
+
+    #[test]
+    fn handoff_large_cookie_preserves_complete_request_line() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut request = b"GET /?state=current&code=large HTTP/1.1\r\nCookie: ".to_vec();
+        request.resize(20 * 1024, b'x');
+        request.extend_from_slice(b"\r\n\r\n");
+        browser.write_all(&request).unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        assert_eq!(wait_for_code("Google", &[listener], "current", end, || Ok(())).unwrap(), "large");
+    }
+
+    #[test]
+    fn handoff_microsoft_retries_an_ipv6_port_collision() {
+        if TcpListener::bind(("::1", 0)).is_err() { return; }
+        let mut occupied = None;
+        let pair = loopback(true, |port| {
+            if occupied.is_none() {
+                occupied = Some(TcpListener::bind(("::1", port))?);
+            }
+            TcpListener::bind(("::1", port))
+        }).unwrap();
+        assert_ne!(occupied.unwrap().local_addr().unwrap().port(), pair[0].local_addr().unwrap().port());
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0].local_addr().unwrap().port(), pair[1].local_addr().unwrap().port());
+    }
+
+    #[test]
+    fn handoff_only_uses_ipv4_alone_when_ipv6_is_unavailable() {
+        use std::io::ErrorKind::{AddrInUse, AddrNotAvailable};
+        assert!(loopback(true, |_| Err(AddrInUse.into())).is_err());
+        let pair = loopback(true, |_| Err(AddrNotAvailable.into())).unwrap();
+        assert_eq!(pair.len(), 1);
+        assert!(pair[0].local_addr().unwrap().is_ipv4());
+    }
+
+    #[test]
     fn handoff_ipv6_redirect_passes_idle_ipv4_listener() {
         let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
         let Ok(v6) = TcpListener::bind(("::1", v4.local_addr().unwrap().port())) else { return };
@@ -474,7 +596,7 @@ pub mod tests {
             ..Env::default()
         };
         let grant = browser_grant(&json!({"google":true}), &env, || false).unwrap();
-        assert_eq!(grant.code, "ok");
+        assert_eq!(grant.code.as_str(), "ok");
     }
 
     pub fn pending_browser(attempt: crate::jobs::SignIn) -> (std::net::SocketAddr, std::thread::JoinHandle<std::result::Result<String, String>>) {
@@ -515,7 +637,7 @@ pub mod tests {
         assert_eq!(URL64.encode(Sha256::digest(v.as_bytes())), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
         let (a, b) = pkce().unwrap();
         assert_eq!(a.len(), 43);
-        assert_ne!(a, b);
+        assert_ne!(a.as_str(), b);
     }
     #[test]
     fn empty_tokens_are_absent() {

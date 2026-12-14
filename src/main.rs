@@ -203,6 +203,14 @@ impl WorkQueues {
             .is_ok()
     }
 }
+fn close_hint(ui: &Desktop) {
+    if ui.get_sign_in_status().is_empty() {
+        ui.set_status("Save or cancel the open editor before closing Bareed.".into());
+    } else {
+        ui.set_sign_in_status("Choose Cancel to close the sign-in form before closing Bareed.".into());
+    }
+}
+
 fn workspace_available(ui: &Desktop) -> bool {
     ui.get_form().is_empty() && !ui.get_cat_manage_open()
 }
@@ -425,10 +433,10 @@ fn workers(
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if let Some(attempt) = &work.sign_in {
                     let form = work.form;
-                    return jobs::browser_connect(&store, work.request["body"].take(), attempt, || {
+                    return jobs::browser_connect(&store, work.request["body"].take(), attempt, |seconds| {
                         let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
                             if w.form_version == form && w.sign_in.is_some() {
-                                ui.set_sign_in_status("Browser sign-in received. Checking your mailbox...".into());
+                                ui.set_sign_in_status(format!("Browser sign-in received. Checking your mailbox... {seconds}s").into());
                             }
                         }));
                     });
@@ -1417,7 +1425,8 @@ fn start() -> Result<()> {
         move |s| {
             if let Some(ui) = weak.upgrade() {
                 with_state(|w| {
-                    if !ui.get_cat_manage_open() && (!ui.get_busy() || s == "Cancel" || (w.sign_in.is_some() && s == "Sign in with Google")) {
+                    let retry = w.sign_in.is_some() && matches!(s.as_str(), "Sign in with Google" | "Continue");
+                    if !ui.get_cat_manage_open() && (!ui.get_busy() || s == "Cancel" || retry) {
                         let result = w.submit(&s, &ui);
                         dispatch(&send, w, &ui, result);
                     }
@@ -1898,7 +1907,7 @@ fn start() -> Result<()> {
         move || {
             if let Some(ui) = weak.upgrade() {
                 if !ui.get_form().is_empty() && !ui.get_busy() {
-                    ui.set_status("Save or cancel the open editor before closing Bareed.".into());
+                    close_hint(&ui);
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
             }

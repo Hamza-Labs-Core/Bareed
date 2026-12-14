@@ -2928,6 +2928,13 @@ impl Workspace {
         Ok(None)
     }
     pub fn submit(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        // Retire the old browser before re-reading the editable address or
+        // provider. A retry can now lead to a different setup flow.
+        if self.sign_in.is_some() && matches!(action, "Sign in with Google" | "Continue")
+            && !self.cancel_sign_in(ui)
+        {
+            return Ok(None);
+        }
         if self.sign_in.is_none() {
             ui.set_sign_in_status("".into());
         }
@@ -5959,6 +5966,25 @@ mod view_tests {
     }
 
     #[test]
+    fn handoff_microsoft_continue_retires_busy_attempt_in_both_forms() {
+        let mut v = View::new(false, &[]);
+        for advanced in [false, true] {
+            v.command("Add account").unwrap();
+            v.w.fields[0].value = "me@outlook.com".into();
+            if advanced {
+                v.w.submit("Advanced setup", &v.ui).unwrap();
+            }
+            assert!(v.w.begin_sign_in(&v.ui));
+            v.ui.set_busy(true);
+            let first = v.w.sign_in.clone().unwrap();
+            let job = v.w.submit("Continue", &v.ui).unwrap().unwrap();
+            assert_eq!(job["body"]["provider"], "outlook");
+            assert!(first.cancelled());
+            v.w.submit("Cancel", &v.ui).unwrap();
+        }
+    }
+
+    #[test]
     fn handoff_view_changes_cannot_hide_errors_or_success() {
         let mut v = View::new(false, &[]);
         v.w.google_setup(&v.ui);
@@ -5967,6 +5993,8 @@ mod view_tests {
         v.w.finish_sign_in(v.w.form_version, Err("Google did not share a verified email address.".into()), &v.ui);
         v.ui.set_status("Unrelated update".into());
         assert!(v.ui.get_sign_in_status().contains("verified email"));
+        crate::close_hint(&v.ui);
+        assert!(v.ui.get_sign_in_status().contains("Cancel"));
         assert_eq!(v.ui.get_form(), "Google");
         assert!(!v.ui.get_busy());
         assert!(v.w.begin_sign_in(&v.ui));
