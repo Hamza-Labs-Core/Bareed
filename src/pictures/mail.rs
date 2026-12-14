@@ -119,6 +119,7 @@ pub(crate) fn attribute(
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct Style {
     pub size: i32,
+    /// 0 = auto (unspecified), 1 = center, 2 = right, 3 = explicit left.
     pub align: i32,
     pub bg: Option<u32>,
     pub fg: Option<u32>,
@@ -130,16 +131,26 @@ pub(super) struct Style {
     pub row: usize,
     pub cell: usize,
     pub button: bool,
+    /// Inherited explicit HTML `dir` attribute (`Some(true)` = RTL, `Some(false)` = LTR).
+    pub dir: Option<bool>,
+    /// True when the enclosing `<table>`/`<tr>` direction is RTL.
+    pub row_rtl: bool,
 }
 
 impl Style {
     fn set(&mut self, key: &str, value: &str) {
         match key {
             "align" | "text-align" => {
-                self.align = match value {
+                self.align = match value.trim().to_ascii_lowercase().as_str() {
                     "center" => 1,
                     "right" => 2,
+                    "left" => 3,
                     _ => 0,
+                }
+            }
+            "dir" => {
+                if let Some(d) = crate::bidi::parse_html_dir(value) {
+                    self.dir = Some(d == "rtl");
                 }
             }
             "color" => self.fg = color(value),
@@ -198,6 +209,9 @@ impl Style {
                     }
                 }
             }
+        }
+        if matches!(name, "table" | "tr") {
+            self.row_rtl = self.dir.unwrap_or(false);
         }
         self.button = name == "a"
             && self.bg.is_some()
@@ -275,7 +289,9 @@ impl Flow {
             if self.lines > crate::rich::MAX_LINES {
                 return None;
             }
-            let rtl = crate::bidi::is_rtl_paragraph(&label, crate::i18n::is_rtl());
+            let rtl = style
+                .dir
+                .unwrap_or_else(|| crate::bidi::is_rtl_paragraph(&label, crate::i18n::is_rtl()));
             self.blocks.push(Block {
                 style,
                 font_px: if style.size == 0 { 14 } else { style.size },
@@ -289,9 +305,11 @@ impl Flow {
             });
         }
         if let Some((src, style)) = image {
+            let rtl = style.dir.unwrap_or_else(crate::i18n::is_rtl);
             self.blocks.push(Block {
                 src: src.to_owned(),
                 style,
+                rtl,
                 ..Block::plain(String::new())
             });
         }
@@ -394,7 +412,7 @@ pub(crate) fn structured(html: &str) -> bool {
     .iter()
     .any(|s| html.contains(s))
 }
-pub(super) fn layout(html: &str) -> Option<Vec<Block>> {
+pub(crate) fn layout(html: &str) -> Option<Vec<Block>> {
     let mut flow = Flow::default();
     let mut ok = Some(());
     tokens(html, |t| {
@@ -466,6 +484,7 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
         let count = group.len();
         let specified: i32 = group.iter().map(|b| b.style.percent).sum();
         let auto = group.iter().filter(|b| b.style.percent == 0).count();
+        let row_rtl = simple && group.first().is_some_and(|b| b.style.row_rtl);
         let mut cells = vec![];
         for b in group {
             let share = if !simple {
@@ -480,9 +499,12 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
                 1. / count as f32
             };
             let bg = b.style.bg;
-            let row_rtl = b.rtl;
+            let cell_rtl = b.rtl;
             cells.push(cell(b, share));
             if !simple || cells.len() == count {
+                if row_rtl {
+                    cells.reverse();
+                }
                 out.push(crate::BodyBlock {
                     gap: if out.is_empty() || (bg.is_some() && bg == previous_bg) {
                         0
@@ -490,7 +512,7 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
                         6
                     },
                     cells: crate::workspace::model(std::mem::take(&mut cells)),
-                    rtl: row_rtl,
+                    rtl: if simple { row_rtl || cell_rtl } else { cell_rtl },
                     ..Default::default()
                 });
                 previous_bg = bg;

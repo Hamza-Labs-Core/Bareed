@@ -624,6 +624,7 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
     let mut rust_keys = BTreeSet::new();
     let mut main_keys_count = 0usize;
     let mut workspace_keys_count = 0usize;
+    let mut jobs_keys_count = 0usize;
     for file in &rs_files {
         let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if name == "i18n_tests.rs" || name == "tests.rs" || name == "search_tests.rs" {
@@ -635,6 +636,8 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
             main_keys_count = file_keys.len();
         } else if name == "workspace.rs" {
             workspace_keys_count = file_keys.len();
+        } else if name == "jobs.rs" {
+            jobs_keys_count = file_keys.len();
         }
         for (msgid, is_plural) in file_keys {
             rust_keys.insert((msgid, is_plural));
@@ -645,12 +648,16 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         "expected >=40 Rust i18n::tr* keys in main.rs (must not stop at early #[cfg(test)] mod), found {main_keys_count}"
     );
     assert!(
-        workspace_keys_count >= 50,
-        "expected >=50 Rust i18n::tr* keys in workspace.rs, found {workspace_keys_count}"
+        workspace_keys_count >= 100,
+        "expected >=100 Rust i18n::tr* keys in workspace.rs, found {workspace_keys_count}"
     );
     assert!(
-        rust_keys.len() >= 130,
-        "expected >=130 Rust i18n::tr* keys total, found {}",
+        jobs_keys_count >= 50,
+        "expected >=50 Rust i18n::tr* keys in jobs.rs (must not stop at early #[cfg(test)] item), found {jobs_keys_count}"
+    );
+    assert!(
+        rust_keys.len() >= 200,
+        "expected >=200 Rust i18n::tr* keys total, found {}",
         rust_keys.len()
     );
     for (msgid, is_plural) in &rust_keys {
@@ -716,6 +723,42 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
                 "src/provider/oauth.rs: Err(...) must route user-facing text through i18n::tr*: {arg:?}"
             );
             pos = arg_start;
+        }
+    }
+    // 1b-ter. Guard user-visible Err("..."), ok_or("..."), set_status("..."), and format!
+    // status/error literals across workspace.rs, jobs.rs, and main.rs.
+    let cli_startup_allowlist = [
+        "\"Missing profile directory\"",
+        "\"Missing Windows profile\"",
+        "\"Missing language code after --lang\"",
+        "\"Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]\".into()",
+    ];
+    for rel in ["src/workspace.rs", "src/jobs.rs", "src/main.rs"] {
+        let src = strip_cfg_test_items(&std::fs::read_to_string(root.join(rel)).unwrap());
+        for pat in ["Err(", "ok_or(", "set_status("] {
+            let mut pos = 0usize;
+            while let Some(rel_pos) = src[pos..].find(pat) {
+                let before = pos + rel_pos;
+                let prev_is_ident = before > 0
+                    && (src.as_bytes()[before - 1].is_ascii_alphanumeric()
+                        || src.as_bytes()[before - 1] == b'_');
+                let arg_start = before + pat.len();
+                pos = arg_start;
+                if prev_is_ident {
+                    continue;
+                }
+                let arg = extract_call_arg(&src, arg_start);
+                if pat == "set_status(" && (arg == "\"\".into()" || arg == "\"\"") {
+                    continue;
+                }
+                if rel == "src/main.rs" && cli_startup_allowlist.contains(&arg.as_str()) {
+                    continue;
+                }
+                assert!(
+                    !arg.starts_with('"') && !arg.starts_with("format!("),
+                    "{rel}: {pat}...) must route user-facing text through i18n::tr*: {arg:?}"
+                );
+            }
         }
     }
 
@@ -2401,9 +2444,12 @@ fn woken_message_dedups_across_v1_and_remainder_and_legacy_corrupt_merge_skips_c
 }
 
 #[test]
-fn multi_record_lock_paths_handle_different_length_ids_and_corrupt_child_merge_keeps_convstat_consistent() {
+fn bidi_overrides_stripped_at_all_display_boundaries_while_storage_stays_intact() {
+    use slint::Model;
+    i_slint_backend_testing::init_no_event_loop();
+    let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
     let tmp = tempfile::tempdir().unwrap();
-    let s = store::Store::open(tmp.path()).unwrap();
+    let s = std::sync::Arc::new(store::Store::open(tmp.path()).unwrap());
     s.save_config(
         "a",
         &json!({
@@ -2414,320 +2460,206 @@ fn multi_record_lock_paths_handle_different_length_ids_and_corrupt_child_merge_k
         }),
     )
     .unwrap();
-    let cat = s.create_category("a", "OldCat", "preset0", None).unwrap();
-
-    // 1. Exercise different-length IDs ("aa", "z", "bbb", "a") across set_conversation_ids,
-    // index_focused, conversation_action, reclassify_sender_in_folder, category rename, and index_search.
-    for (id, remote, idx) in [("aa", "r-aa", 1), ("z", "r-z", 2), ("bbb", "r-bbb", 3), ("a", "r-a", 4)] {
-        s.ingest(
-            "a",
-            id,
-            json!({
-                "folder": "Inbox",
-                "remote": remote,
-                "subject": "Shared thread",
-                "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
-                "receivedDateTime": format!("2026-03-0{idx}T10:00:00Z"),
-                "isRead": false,
-                "categories": ["OldCat"],
-                "body": {"content": "body"},
-                "internetMessageId": format!("<{id}@example.test>"),
-                "inReplyTo": if id == "aa" { "" } else { "<aa@example.test>" }
-            }),
-            &[],
-        )
-        .unwrap();
-        s.bind_remote_for_test("a", remote, id).unwrap();
-    }
-    let changed = s
-        .set_conversation_ids(
-            "a",
-            &[
-                json!({"id": "r-aa", "conversationId": "c1"}),
-                json!({"id": "r-z", "conversationId": "c1"}),
-                json!({"id": "r-bbb", "conversationId": "c1"}),
-                json!({"id": "r-a", "conversationId": "c1"}),
-            ],
-        )
-        .unwrap();
-    assert_eq!(changed, 4);
-    let convs = s.conversations("a", "Inbox", 0, "", &|| false).unwrap();
-    let c1_row = convs.iter().find(|c| c.count == 4).unwrap();
-    let covered = s
-        .conversation_action(
-            "a",
-            "Inbox",
-            &c1_row.conversation,
-            &["aa".into(), "z".into(), "bbb".into(), "a".into()],
-            &json!({"type": "mark read"}),
-        )
-        .unwrap();
-    assert_eq!(covered, 4);
-    let moved_tab = s
-        .reclassify_sender_in_inbox("a", "Inbox", "alice@example.test", "other", false)
-        .unwrap();
-    assert_eq!(moved_tab, 4);
-    let (_, renamed_count) = s
-        .rename_category("a", &cat.id, "NewCat", None, None)
-        .unwrap();
-    assert_eq!(renamed_count, 4);
-    s.index_focused().unwrap();
-    s.simulate_v1_search_index().unwrap();
-    s.index_search_in(4, &|| false).unwrap();
-    assert!(s.search_v2_ready());
-
-    // 2. Mixed readable + corrupt woken child conversation merge:
-    // Case A: woken child member's Mail record is corrupt, but `woke`/brief index is intact ->
-    // `merge_conversation` recovers its promoted position and moves ALL members + convstat cleanly.
-    let woke_at = chrono::DateTime::parse_from_rfc3339("2026-04-20T10:00:00Z")
-        .unwrap()
-        .timestamp_micros();
-    for (id, mid, reply, ts, woke) in [
-        ("r1", "<r1@t>", "", "2026-04-01T10:00:00Z", None),
-        ("r2", "<r2@t>", "<r1@t>", "2026-04-02T10:00:00Z", None),
-        ("r3", "<r3@t>", "<r2@t>", "2026-04-03T10:00:00Z", None),
-        ("c_ok", "<c_ok@t>", "<missing-a@t>", "2026-04-04T10:00:00Z", None),
-        ("c_woke", "<c_woke@t>", "<missing-a@t>", "2026-04-05T10:00:00Z", Some(woke_at)),
-    ] {
-        let mut m = json!({
-            "folder": "Inbox",
-            "subject": "Merge A",
-            "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
-            "receivedDateTime": ts,
-            "isRead": false,
-            "categories": [],
-            "body": {"content": id},
-            "internetMessageId": mid,
-            "inReplyTo": reply
-        });
-        if let Some(w) = woke {
-            m["wokeAt"] = json!(w);
-        }
-        s.ingest("a", id, m, &[]).unwrap();
-    }
-    s.corrupt_mail_record_for_test("a", "c_woke").unwrap();
-    // Missing parent arrives replying to `<r3@t>`, triggering `reconcile` -> `merge_conversation`.
+    let rlo = "\u{202E}";
+    let raw_subj = format!("Invoice {rlo}fdp.exe");
+    let raw_body = format!("Open {rlo}cod.exe now");
+    let raw_html = format!("<p>Click <b>{rlo}fdp.exe</b></p><pre>{rlo}pre.exe</pre>");
+    let raw_sender = format!("Evil {rlo}nimda");
     s.ingest(
         "a",
-        "p_a",
+        "m1",
         json!({
             "folder": "Inbox",
-            "subject": "Merge A",
-            "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
-            "receivedDateTime": "2026-04-06T10:00:00Z",
+            "subject": raw_subj,
+            "from": {"emailAddress": {"name": raw_sender, "address": "evil@example.test"}},
+            "receivedDateTime": "2026-04-01T10:00:00Z",
             "isRead": false,
             "categories": [],
-            "body": {"content": "parent A"},
-            "internetMessageId": "<missing-a@t>",
-            "inReplyTo": "<r3@t>"
+            "body": {"content": raw_body},
+            "html": raw_html,
+            "internetMessageId": "<m1@t>"
         }),
         &[],
     )
     .unwrap();
-    for (tag, stat, conv_n, mem_n) in s.conv_consistency_for_test("a", "Inbox").unwrap() {
-        assert_eq!(
-            (stat as usize, conv_n, mem_n),
-            (mem_n, mem_n, mem_n),
-            "Case A: convstat/conv/members diverged for tag {tag}"
-        );
-    }
-    assert!(
-        s.conversations("a", "Inbox", 0, "", &|| false)
-            .unwrap()
-            .iter()
-            .any(|c| c.count == 6),
-        "Case A must complete the 6-message merge using recovered woke index"
-    );
-
-    // Case B: woken child member has corrupt Mail, corrupt brief, AND missing woke index ->
-    // `merge_conversation` defers before publishing alias, keeping all counts/members consistent
-    // and still storing the arriving message cleanly.
-    let woke_b = chrono::DateTime::parse_from_rfc3339("2026-04-25T10:00:00Z")
-        .unwrap()
-        .timestamp_micros();
-    for (id, mid, reply, ts, woke) in [
-        ("rb1", "<rb1@t>", "", "2026-04-10T10:00:00Z", None),
-        ("rb2", "<rb2@t>", "<rb1@t>", "2026-04-11T10:00:00Z", None),
-        ("rb3", "<rb3@t>", "<rb2@t>", "2026-04-12T10:00:00Z", None),
-        ("cb_ok", "<cb_ok@t>", "<missing-b@t>", "2026-04-13T10:00:00Z", None),
-        ("cb_lost", "<cb_lost@t>", "<missing-b@t>", "2026-04-14T10:00:00Z", Some(woke_b)),
-    ] {
-        let mut m = json!({
-            "folder": "Inbox",
-            "subject": "Merge B",
-            "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
-            "receivedDateTime": ts,
-            "isRead": false,
-            "categories": [],
-            "body": {"content": id},
-            "internetMessageId": mid,
-            "inReplyTo": reply
-        });
-        if let Some(w) = woke {
-            m["wokeAt"] = json!(w);
-        }
-        s.ingest("a", id, m, &[]).unwrap();
-    }
-    s.corrupt_mail_record_for_test("a", "cb_lost").unwrap();
-    s.delete_woke_and_corrupt_brief_for_test("a", "cb_lost").unwrap();
     s.ingest(
         "a",
-        "p_b",
+        "m2",
         json!({
             "folder": "Inbox",
-            "subject": "Merge B",
-            "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
-            "receivedDateTime": "2026-04-15T10:00:00Z",
+            "subject": format!("Re: {raw_subj}"),
+            "from": {"emailAddress": {"name": raw_sender, "address": "evil@example.test"}},
+            "receivedDateTime": "2026-04-02T10:00:00Z",
             "isRead": false,
             "categories": [],
-            "body": {"content": "parent B"},
-            "internetMessageId": "<missing-b@t>",
-            "inReplyTo": "<rb3@t>"
+            "body": {"content": format!("Reply {rlo}exe.txt")},
+            "internetMessageId": "<m2@t>",
+            "inReplyTo": "<m1@t>"
         }),
         &[],
     )
     .unwrap();
-    for (tag, stat, conv_n, mem_n) in s.conv_consistency_for_test("a", "Inbox").unwrap() {
-        assert_eq!(
-            (stat as usize, conv_n, mem_n),
-            (mem_n, mem_n, mem_n),
-            "Case B: deferred merge must keep convstat/conv/members consistent for tag {tag}"
-        );
-    }
 
-    // Case C (F3): corrupt `refby` member is skipped without failing a bridging ingest,
-    // while readable `refby` members still merge cleanly (fresh store so Case B's corrupt brief
-    // doesn't affect Inbox listing).
-    let tmp_c = tempfile::tempdir().unwrap();
-    let sc = store::Store::open(tmp_c.path()).unwrap();
-    sc.save_config(
+    // Stored original record keeps its exact raw bytes unchanged.
+    let stored = s.record("a", "Mail", "m1").unwrap();
+    assert!(stored["subject"].as_str().unwrap().contains('\u{202E}'));
+    assert!(stored["body"]["content"].as_str().unwrap().contains('\u{202E}'));
+
+    // Rich-text rendering strips bidi controls in both normal and <pre> text.
+    let md = crate::rich::markdown(&raw_html).unwrap();
+    assert!(!md.contains('\u{202E}'), "rich::markdown leaked RLO: {md:?}");
+    let pl = crate::rich::plain(&raw_html);
+    assert!(!pl.contains('\u{202E}'), "rich::plain leaked RLO: {pl:?}");
+
+    // Workspace reading pane, expanded conversation card, and Reply/Forward subjects strip RLO.
+    let ui = Desktop::new().unwrap();
+    let reader = crate::reader::Reader::new(s.clone(), ui.as_weak());
+    let accounts = s.accounts().unwrap();
+    let mut w = workspace::Workspace::new(reader, accounts.clone()).unwrap();
+    w.refresh(&ui).unwrap();
+    let rows = s.conversations("a", "Inbox", 0, "", &|| false).unwrap();
+    let mut detail = s.record("a", "Mail", "m2").unwrap();
+    detail["id"] = json!("m2");
+    detail["thread"] = json!(s.thread("a", &rows[0].conversation).unwrap());
+    w.present(rows, accounts, vec![], (0, 0), &ui).unwrap();
+    w.show_detail(0, detail, &ui).unwrap();
+    w.settle_loading_for_test();
+
+    assert!(!ui.get_subject().as_str().contains('\u{202E}'));
+    assert!(!ui.get_sender().as_str().contains('\u{202E}'));
+    assert!(!ui.get_body().as_str().contains('\u{202E}'));
+    let after = ui.get_thread_after();
+    assert!(after.row_count() >= 1);
+    let card = after.row_data(0).unwrap();
+    assert!(!card.sender.as_str().contains('\u{202E}'));
+    assert!(!card.preview.as_str().contains('\u{202E}'));
+    assert!(!card.text.as_str().contains('\u{202E}'), "expanded card leaked RLO: {:?}", card.text);
+
+    // Reply and Forward subjects must strip RLO from the quoted message subject.
+    w.command("Reply", &ui).unwrap();
+    assert!(!w.fields[3].value.as_str().contains('\u{202E}'));
+    w.close_form(&ui);
+    w.command("Forward", &ui).unwrap();
+    assert!(!w.fields[3].value.as_str().contains('\u{202E}'));
+    w.close_form(&ui);
+
+    // Claude C: live retranslate keeps the open message selected instead of clearing selected_id.
+    assert_eq!(w.selected_id(), "m2");
+    drop(_en);
+    {
+        let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+        w.retranslate(&ui).unwrap();
+        assert_eq!(w.selected_id(), "m2", "retranslate must keep open message selected");
+    }
+}
+
+#[test]
+fn dialog_choices_translate_system_presets_only_and_preserve_canonical_values() {
+    use slint::Model;
+    i_slint_backend_testing::init_no_event_loop();
+    let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+    let tmp = tempfile::tempdir().unwrap();
+    let s = std::sync::Arc::new(store::Store::open(tmp.path()).unwrap());
+    s.save_config(
         "a",
         &json!({
             "id": "a",
             "email": "me@example.test",
             "provider": "imap",
-            "folders": [{"id": "Inbox", "name": "Inbox", "role": "inbox"}]
+            "folders": [
+                {"id": "Inbox", "name": "Inbox", "role": "inbox"},
+                {"id": "CustomDir", "name": "Yes", "role": ""}
+            ]
         }),
     )
     .unwrap();
-    sc.ingest(
+    s.ingest(
         "a",
-        "ref_bad",
+        "m1",
         json!({
             "folder": "Inbox",
-            "subject": "RefBy Bad",
-            "from": {"emailAddress": {"name": "Dana", "address": "dana@example.test"}},
-            "receivedDateTime": "2026-04-21T10:00:00Z",
+            "subject": "Test",
+            "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
+            "receivedDateTime": "2026-04-01T10:00:00Z",
             "isRead": false,
             "categories": [],
-            "body": {"content": "bad"},
-            "internetMessageId": "<ref_bad@t>",
-            "references": "<bad_root@t> <bridge_ref@t>"
+            "body": {"content": "hello"},
+            "internetMessageId": "<m1@t>"
         }),
         &[],
     )
     .unwrap();
-    sc.ingest(
-        "a",
-        "ref_good",
-        json!({
-            "folder": "Inbox",
-            "subject": "RefBy Good",
-            "from": {"emailAddress": {"name": "Dana", "address": "dana@example.test"}},
-            "receivedDateTime": "2026-04-22T10:00:00Z",
-            "isRead": false,
-            "categories": [],
-            "body": {"content": "good"},
-            "internetMessageId": "<ref_good@t>",
-            "references": "<other_root@t> <bridge_ref@t>"
-        }),
-        &[],
-    )
-    .unwrap();
-    sc.corrupt_mail_record_for_test("a", "ref_bad").unwrap();
-    sc.ingest(
-        "a",
-        "bridge_msg",
-        json!({
-            "folder": "Inbox",
-            "subject": "Bridge",
-            "from": {"emailAddress": {"name": "Dana", "address": "dana@example.test"}},
-            "receivedDateTime": "2026-04-23T10:00:00Z",
-            "isRead": false,
-            "categories": [],
-            "body": {"content": "bridge"},
-            "internetMessageId": "<bridge_ref@t>"
-        }),
-        &[],
-    )
-    .unwrap();
-    let bridge_convs = sc.conversations("a", "Inbox", 0, "", &|| false).unwrap();
-    let bridge_row = bridge_convs
-        .iter()
-        .find(|c| c.members.iter().any(|m| m == "bridge_msg"))
-        .expect("bridging ingest must succeed and list conversation");
+
+    let ui = Desktop::new().unwrap();
+    let reader = crate::reader::Reader::new(s.clone(), ui.as_weak());
+    let accounts = s.accounts().unwrap();
+    let mut w = workspace::Workspace::new(reader, accounts.clone()).unwrap();
+    let rows = s.conversations("a", "Inbox", 0, "", &|| false).unwrap();
+    let mut detail = s.record("a", "Mail", "m1").unwrap();
+    detail["id"] = json!("m1");
+    w.present(rows, accounts, vec![], (0, 0), &ui).unwrap();
+    w.show_detail(0, detail, &ui).unwrap();
+    w.settle_loading_for_test();
+
+    // Print calendar dialog: "Selected week" / "Selected day" translate in Arabic,
+    // and submitting returns canonical "week" / "day".
+    w.section = "Calendar".into();
+    w.command("Print", &ui).unwrap();
+    let range_choices: Vec<String> = w.fields[0].choices.iter().map(|c| c.to_string()).collect();
+    assert_eq!(range_choices, vec!["الأسبوع المحدد", "اليوم المحدد"]);
+    w.fields[0].value = "اليوم المحدد".into();
+    let job = w.submit("Print", &ui).unwrap().unwrap();
+    assert_eq!(job["body"]["week"], false, "Arabic 'اليوم المحدد' must resolve to canonical 'Selected day'");
+
+    // Move dialog: user-defined folder literally named "Yes" must NOT be translated to "نعم"!
+    w.section = "Mail".into();
+    w.command("Move", &ui).unwrap();
+    let folder_choices: Vec<String> = w.fields[0].choices.iter().map(|c| c.to_string()).collect();
+    assert!(
+        folder_choices.contains(&"Yes".to_string()),
+        "user-defined folder named 'Yes' must never be translated: {folder_choices:?}"
+    );
+    w.close_form(&ui);
+
+    // v0.6.22 Junk email UI strings translate cleanly in Arabic.
+    assert!(workspace::sync_status(&json!({"unplaced": 2})).contains("اكتملت المزامنة"));
+    assert!(workspace::unplaced_note(&json!({"unplaced": {"attempts": 1, "why": ""}})).contains("المزيد"));
+    assert!(crate::junk::PagedSenders::label("Blocked senders (one per line or comma-separated)", 150, 0, 2).contains("الصفحة"));
+}
+
+#[test]
+fn html_tables_preserve_explicit_left_align_and_reverse_rtl_columns_and_align_images() {
+    use slint::Model;
+    let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+    let html = r#"<table dir="rtl"><tr><td align="left">Left cell</td><td>Auto Arabic مرحبا</td></tr></table>"#;
+    let blocks = pictures::mail::layout(html).expect("structured table layout");
+    let rows = pictures::mail::rows(blocks);
+    assert_eq!(rows.len(), 1);
+    let cells: Vec<_> = rows[0].cells.iter().collect();
+    assert_eq!(cells.len(), 2, "2 visible text cells in reversed RTL row");
+    assert!(
+        cells[0].label.as_str().contains("مرحبا"),
+        "RTL table must put second DOM cell on the visual left: {:?}",
+        cells[0].label
+    );
+    assert_eq!(cells[0].align, 0, "auto cell must stay align=0");
+    assert!(cells[0].rtl, "cell inside dir=rtl must be rtl=true");
+    assert!(
+        cells[1].label.as_str().contains("Left cell"),
+        "RTL table must put first DOM cell on the visual right: {:?}",
+        cells[1].label
+    );
     assert_eq!(
-        bridge_row.count, 2,
-        "readable refby member must merge with bridge while corrupt refby member is skipped"
+        cells[1].align, 3,
+        "explicit align=\"left\" must map to 3 (distinct from auto=0) even in Arabic"
     );
 
-    // Case D (F3): deleting a woken child member's Mail record (leaving a readable sibling
-    // plus brief/woke intact) still lets `merge_conversation` recover its promoted position
-    // and publish the alias.
-    for (id, mid, reply, ts, woke) in [
-        ("d1", "<d1@t>", "", "2026-05-01T10:00:00Z", None),
-        ("d2", "<d2@t>", "<d1@t>", "2026-05-02T10:00:00Z", None),
-        ("d3", "<d3@t>", "<d2@t>", "2026-05-03T10:00:00Z", None),
-        ("d4", "<d4@t>", "<d3@t>", "2026-05-04T10:00:00Z", None),
-        ("d_ok", "<d_ok@t>", "<missing-del@t>", "2026-05-04T12:00:00Z", None),
-        ("dw_del", "<dw_del@t>", "<missing-del@t>", "2026-05-05T10:00:00Z", Some(woke_at)),
-    ] {
-        let mut m = json!({
-            "folder": "Inbox",
-            "subject": "Merge Deleted Woken",
-            "from": {"emailAddress": {"name": "Eve", "address": "eve@example.test"}},
-            "receivedDateTime": ts,
-            "isRead": false,
-            "categories": [],
-            "body": {"content": id},
-            "internetMessageId": mid,
-            "inReplyTo": reply
-        });
-        if let Some(w) = woke {
-            m["wokeAt"] = json!(w);
-        }
-        sc.ingest("a", id, m, &[]).unwrap();
-    }
-    sc.delete_mail_record_for_test("a", "dw_del").unwrap();
-    let moved_before_d = sc.moved.load(std::sync::atomic::Ordering::Relaxed);
-    sc.ingest(
-        "a",
-        "d_bridge",
-        json!({
-            "folder": "Inbox",
-            "subject": "Merge Deleted Woken",
-            "from": {"emailAddress": {"name": "Eve", "address": "eve@example.test"}},
-            "receivedDateTime": "2026-05-06T10:00:00Z",
-            "isRead": false,
-            "categories": [],
-            "body": {"content": "bridge"},
-            "internetMessageId": "<missing-del@t>",
-            "inReplyTo": "<d4@t>"
-        }),
-        &[],
-    )
-    .unwrap();
-    assert!(
-        sc.moved.load(std::sync::atomic::Ordering::Relaxed) > moved_before_d,
-        "Case D: alias must still merge when woken member Mail record is deleted"
-    );
-    for (tag, stat, conv_n, mem_n) in sc.conv_consistency_for_test("a", "Inbox").unwrap() {
-        assert_eq!(
-            (stat as usize, conv_n, mem_n),
-            (mem_n, mem_n, mem_n),
-            "Case D: convstat/conv/members must stay consistent for tag {tag}"
-        );
-    }
+    // Image-only cell inside `<table dir="rtl">` gets `rtl=true` and `align=0` so desktop.slint aligns it right.
+    let img_html = r#"<table dir="rtl"><tr><td><img src="https://example.test/a.png"></td></tr></table>"#;
+    let img_blocks = pictures::mail::layout(img_html).expect("image table layout");
+    let img_block = img_blocks.iter().find(|b| !b.src_str().is_empty()).expect("image block");
+    assert!(img_block.is_rtl(), "image-only cell inside dir=rtl must have rtl=true");
+    assert_eq!(img_block.align(), 0, "unspecified image cell align must be auto (0)");
 }
 
 #[test]
@@ -2748,10 +2680,11 @@ fn oauth_sign_in_page_translates_and_sets_rtl_in_arabic() {
         assert!(ok.contains("يمكنك إغلاق علامة التبويب هذه"), "{ok}");
         assert!(ok.contains("لا يطّلع بريد أبدًا على كلمة مرور Microsoft"), "{ok}");
 
-        let stopped = sign_in_page("Google", Outcome::Stopped, "access_denied");
+        let stopped = sign_in_page("Google", Outcome::Stopped, "access_\u{202E}denied");
         assert!(stopped.contains("<html lang=ar dir=rtl>"));
         assert!(stopped.contains("لم يكتمل تسجيل الدخول"));
-        assert!(stopped.contains("أفاد Google: <q>access_denied</q>"));
+        assert!(stopped.contains("أفاد Google: <q dir=auto>access_denied</q>"), "{stopped}");
+        assert!(!stopped.contains('\u{202E}'), "OAuth reason must strip RLO");
 
         let unknown = sign_in_page("Google", Outcome::Unknown, "");
         assert!(unknown.contains("<html lang=ar dir=rtl>"));

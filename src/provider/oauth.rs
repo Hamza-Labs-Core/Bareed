@@ -87,9 +87,9 @@ pub(crate) fn sign_in_page(provider: &str, outcome: Outcome, reason: &str) -> St
                 crate::i18n::tr("Nothing was changed. Close this tab, go back to Bareed and try again.").to_owned()
             } else {
                 crate::i18n::tr2(
-                    "{} said: <q>{}</q><br>Nothing was changed. Close this tab, go back to Bareed and try again.",
+                    "{} said: <q dir=auto>{}</q><br>Nothing was changed. Close this tab, go back to Bareed and try again.",
                     &provider,
-                    &escape(reason),
+                    &escape(&crate::bidi::strip_bidi_controls(reason)),
                 )
             },
         ),
@@ -270,12 +270,12 @@ fn redirect(provider: &str, stream: &mut TcpStream, request: &[u8], state: &str)
         .filter(|r| !r.trim().is_empty())
         .or(get("error").filter(|r| !r.trim().is_empty()))
         .unwrap_or_default();
-    let reason = reason.lines().next().unwrap_or("");
-    page(provider, stream, "200 OK", Outcome::Stopped, reason);
+    let reason = crate::bidi::strip_bidi_controls(reason.lines().next().unwrap_or(""));
+    page(provider, stream, "200 OK", Outcome::Stopped, &reason);
     let reason = if reason.is_empty() {
         crate::i18n::tr("Sign-in was cancelled.")
     } else {
-        reason
+        reason.as_str()
     };
     Some(Err(
         crate::i18n::tr2("{} sign-in did not complete: {}", &provider, &reason).into(),
@@ -299,7 +299,7 @@ pub(super) fn exchange(env: &Env, endpoint: &str, provider: &str, expired: &str,
             return Err(expired.into());
         }
         let detail = val(&body, "/error_description");
-        let detail = detail.lines().next().unwrap_or("");
+        let detail = crate::bidi::strip_bidi_controls(detail.lines().next().unwrap_or(""));
         return Err(crate::i18n::tr_fmt(
             "{} sign-in failed (HTTP {}). {}",
             &[&provider, &status, &detail],

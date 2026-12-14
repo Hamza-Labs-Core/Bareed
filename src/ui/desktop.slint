@@ -7,7 +7,7 @@ export struct Row { title: string, subtitle: string, meta: string, unread: bool,
 // One message of the conversation in the reading pane, other than the one shown in full.
 export struct ThreadItem { sender: string, info: string, preview: string, text: string, open: bool, unread: bool }
 export struct Nav { name: string, icon-index: int }
-export struct Field { label: string, value: string, secret: bool, choices:[string] }
+export struct Field { label: string, value: string, secret: bool, multiline: bool, choices:[string], choice-keys:[string] }
 export struct CalDay { label: string, hijri: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
 export struct CalCol { label: string, sublabel: string, hijri: string, date-label: string, today: bool, selected: bool }
@@ -108,6 +108,10 @@ export global Toolbar {
         if (name == "Mark read") { return { icon: @image-url("icons/read.svg"), hint: @tr("Mark read") + (mac ? " (Cmd+T)" : " (Ctrl+Q)") }; }
         if (name == "Mark unread") { return { icon: @image-url("icons/unread.svg"), hint: @tr("Mark unread") + (mac ? " (Cmd+Shift+T)" : " (Ctrl+U)") }; }
         if (name == "Junk") { return { icon: @image-url("icons/junk.svg"), hint: @tr("Junk") }; }
+        if (name == "Not junk") { return { icon: @image-url("icons/not-junk.svg"), hint: @tr("Not junk") }; }
+        if (name == "Block sender") { return { icon: @image-url("icons/block-sender.svg"), hint: @tr("Block sender") }; }
+        if (name == "Junk email") { return { icon: @image-url("icons/junk-options.svg"), hint: @tr("Junk email") }; }
+        if (name == "Junk email options…" || name == "Junk email options") { return { icon: @image-url("icons/junk-options.svg"), hint: @tr("Junk email options") }; }
         if (name == "Bold") { return { icon: @image-url("icons/bold.svg"), hint: @tr("Bold") }; }
         if (name == "Italic") { return { icon: @image-url("icons/italic.svg"), hint: @tr("Italic") }; }
         if (name == "Underline") { return { icon: @image-url("icons/underline.svg"), hint: @tr("Underline") }; }
@@ -469,6 +473,8 @@ export component Desktop inherits Window {
         if (id == "Send") { return @tr("Send"); }
         if (id == "Schedule") { return @tr("Schedule"); }
         if (id == "Back") { return @tr("Back"); }
+        if (id == "Previous") { return @tr("Previous"); }
+        if (id == "Next") { return @tr("Next"); }
         if (id == "Continue") { return @tr("Continue"); }
         if (id == "Connect") { return @tr("Connect"); }
         if (id == "Create") { return @tr("Create"); }
@@ -476,6 +482,11 @@ export component Desktop inherits Window {
         if (id == "Move") { return @tr("Move"); }
         if (id == "Snooze") { return @tr("Snooze"); }
         if (id == "Print") { return @tr("Print"); }
+        if (id == "Junk") { return @tr("Junk"); }
+        if (id == "Not junk") { return @tr("Not junk"); }
+        if (id == "Block sender") { return @tr("Block sender"); }
+        if (id == "Junk email") { return @tr("Junk email"); }
+        if (id == "Junk email options…") { return @tr("Junk email options…"); }
         if (id == "Mark read") { return @tr("Mark read"); }
         if (id == "Mark unread") { return @tr("Mark unread"); }
         if (id == "Star") { return @tr("Star"); }
@@ -1275,8 +1286,8 @@ export component Desktop inherits Window {
                             // categorize, filing, more. Invitation answers keep their
                             // words, like Outlook, so they are not misread.
                             for action[i] in root.tools: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; spacing: 3px;
-                                if i > 0 && (action == "Reply" || action == "Categorize" || action == "Archive" || action == "More"
-                                    || (action == "Trash" && root.tools[i - 1] != "Archive")): Rectangle {
+                                if i > 0 && (action == "Reply" || action == "Categorize" || action == "Archive" || action == "Not junk" || action == "More"
+                                    || (action == "Trash" && root.tools[i - 1] != "Archive" && root.tools[i - 1] != "Not junk")): Rectangle {
                                     width: 7px; Rectangle { width: 1px; height: 20px; background: Colors.edge; } }
                                 if action == "Accept" || action == "Tentative" || action == "Decline": Action {
                                     text: root.tr-action(action); show-tip: true; hint: Toolbar.lookup(action).hint; trigger=>{root.cmd(action);} }
@@ -1360,7 +1371,7 @@ export component Desktop inherits Window {
                                             padding-bottom: cell.pad-y * 1px;
                                             if cell.has-text: StyledText {
                                                 text:cell.text; default-color:Colors.dark ? cell.dark : cell.light;
-                                                horizontal-alignment:cell.button || cell.align == 1 ? center : (cell.align == 2 || (cell.align == 0 && cell.rtl)) ? right : left;
+                                                horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : cell.align == 3 ? left : (cell.rtl ? right : left);
                                                 link-color:cell.tinted ? self.default-color : Colors.accent;
                                                 default-font-size:cell.font-px * 1px; selectable:true;
                                                 accessible-role:text;accessible-label:cell.label;
@@ -1369,7 +1380,7 @@ export component Desktop inherits Window {
                                             if cell.failed: Action {text:@tr("Picture unavailable. Retry HTTPS pictures");trigger=>{root.cmd("Download pictures");}}
                                             if cell.picture.width > 0: Image {
                                                 source:cell.picture; image-fit:contain;
-                                                horizontal-alignment:cell.align == 1 ? center : cell.align == 2 ? right : left;
+                                                horizontal-alignment:cell.align == 1 ? center : cell.align == 2 ? right : cell.align == 3 ? left : (cell.rtl ? right : left);
                                                 height:min(cell.image-width * 1px,self.width) * cell.picture.height / max(1,cell.picture.width);
                                             }
                                         }
@@ -1603,7 +1614,8 @@ export component Desktop inherits Window {
                     VerticalLayout{spacing:8px;alignment:start;
                         for field[i] in root.fields: VerticalLayout{spacing:3px;
                             Label{text:field.label;color:Colors.body;height:20px;}
-                            if field.choices.length==0: LineEdit{text:field.value;horizontal-alignment:field.secret ? left : Dir.start;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
+                            if field.choices.length==0 && !field.multiline: LineEdit{text:field.value;horizontal-alignment:field.secret ? left : Dir.start;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
+                            if field.choices.length==0 && field.multiline: TextEdit{preferred-height:120px;horizontal-alignment:Dir.start;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
                             if field.choices.length>0: ComboBox {
                                 model: field.choices;
                                 accessible-label: field.label;

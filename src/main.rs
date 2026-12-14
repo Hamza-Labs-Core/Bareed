@@ -12,6 +12,7 @@ mod i18n;
 mod i18n_tests;
 mod install_paths;
 mod jobs;
+mod junk;
 mod pictures;
 mod print;
 mod proton_prompt;
@@ -259,13 +260,19 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             }
             let form = w.form_version;
             let writes = matches!(request["op"].as_str(), Some("send" | "draft" | "schedule-change"));
+            let saving_junk = request["op"] == "junk-senders";
+            let account = request["account"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| w.current().id.clone());
+            if saving_junk && w.junk_saving.contains(&account) {
+                ui.set_status(i18n::tr("Wait for the previous Junk email settings save to finish.").into());
+                return;
+            }
             let work = Work {
                 sign_in: w.sign_in.clone().filter(|_| browser),
                 // A request may name another mailbox (Accounts page actions).
-                account: request["account"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| w.current().id.clone()),
+                account: account.clone(),
                 view: w.view_version,
                 form,
                 category_toggle: category_toggle.clone(),
@@ -294,6 +301,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 }
                 if writes {
                     w.writes_pending += 1;
+                }
+                if saving_junk {
+                    w.junk_saving.insert(account);
                 }
                 if syncs {
                     w.sync_started(&sync_account, ui);
@@ -482,7 +492,7 @@ fn workers(
                 }
                 jobs::execute(&store, &work.account, work.request)
             }))
-            .unwrap_or_else(|_| Err("Background task failed unexpectedly.".into()));
+            .unwrap_or_else(|_| Err(i18n::tr("Background task failed unexpectedly.").into()));
             let resume = (op == "sync" || op.starts_with("categories-"))
                 && store.category_rename_migration(&work.account).ok().flatten().is_some();
             let reconnect = result.as_ref().ok().and_then(|v| reconnect_target(&op, v));
@@ -519,6 +529,9 @@ fn workers(
                             w.invitation_checks.remove(&checked_message);
                         }
                         return;
+                    }
+                    if op == "junk-senders" {
+                        w.junk_saving.remove(&account);
                     }
                     // The banner follows the saved or read setting at once.
                     if let Ok(v) = &result {
@@ -559,6 +572,16 @@ fn workers(
                     if op == "sync" {
                         if let Ok(v) = &result {
                             announce(&ui, w, &account, &v["newMail"]);
+                            // A background sync tells how many messages wait to
+                            // be placed only when that changes, and only where
+                            // the line is free; it's told again otherwise.
+                            let quiet_view = view == u64::MAX && w.current().id == account && ui.get_form().is_empty();
+                            if view != u64::MAX || quiet_view {
+                                let line = workspace::unplaced_changed(&mut w.unplaced_shown, &account, v);
+                                if let Some(line) = line.filter(|_| quiet_view) {
+                                    ui.set_status(line.into());
+                                }
+                            }
                         }
                     }
                     let fresh_failure = failing.as_ref().is_none_or(|ids| {
@@ -582,7 +605,7 @@ fn workers(
                         return;
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
-                    let other_account = matches!(op.as_str(), "remove-account" | "signature" | "auto-replies" | "auto-replies-read");
+                    let other_account = matches!(op.as_str(), "remove-account" | "signature" | "auto-replies" | "auto-replies-read" | "junk-senders");
                     if (w.current().id != account && !other_account)
                         || w.view_version != view
                         || w.form_version != form
@@ -668,7 +691,8 @@ fn workers(
                                     "schedule-change" if v["sent"] == true => i18n::tr("Message already sent. Check Sent.").to_owned(),
                                     "send" | "schedule-change" => submission_status(&v),
                                     "draft" => i18n::tr("Draft saved.").to_owned(),
-                                    "sync" | "refresh-organizer" => i18n::tr("Sync complete.").to_owned(),
+                                    "sync" => workspace::sync_status(&v),
+                                    "refresh-organizer" => i18n::tr("Sync complete.").to_owned(),
                                     "account" => i18n::tr("Account connected.").to_owned(),
                                     "remove-account" => {
                                         let base = v["notice"]
@@ -705,6 +729,7 @@ fn workers(
                                     },
                                     "calendar-visibility" => String::new(),
                                     "signature" => i18n::tr("Signature saved.").to_owned(),
+                                    "junk-senders" | "sender" | "placement" => i18n::tr_str(&store::val(&v, "/status")),
                                     "auto-replies" => match v["autoReplies"]["status"].as_str() {
                                         Some("disabled") => i18n::tr("Automatic replies are off.").to_owned(),
                                         _ => i18n::tr("Automatic replies saved.").to_owned(),
@@ -1445,7 +1470,7 @@ fn start() -> Result<()> {
             let i = i.max(0) as usize;
             with_state(|w| {
                 if action == "Open" {
-                    let job = w.attachment_job(i, None).ok_or("Select an attachment.");
+                    let job = w.attachment_job(i, None).ok_or(i18n::tr("Select an attachment."));
                     dispatch(&send, w, &ui, job.map(Some).map_err(Into::into));
                     return;
                 }
@@ -2104,7 +2129,7 @@ fn start() -> Result<()> {
                 Ok(icon) => *slot.borrow_mut() = Some(icon),
                 Err(_) if attempts.get() < 50 => return,
                 Err(error) => {
-                    ui.set_status(format!("Tray unavailable: {error}").into())
+                    ui.set_status(i18n::tr1("Tray unavailable: {}", &error).into())
                 }
             }
             if let Some(timer) = timer.upgrade() {
@@ -2332,6 +2357,7 @@ fn main() {
         return;
     }
     if env::args().nth(1).as_deref() == Some("--provider") {
+        i18n::set_lang(i18n::resolve_lang(None));
         provider::main();
     }
     let result = start();

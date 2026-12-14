@@ -323,9 +323,12 @@ where
     let has_html_text = !cleaned.trim().is_empty()
         && (!crate::rich::plain(&cleaned).trim().is_empty() || plain.trim().is_empty());
     if has_html_text {
-        out.push_str(&cleaned);
+        out.push_str(&crate::bidi::strip_bidi_controls(&cleaned));
     } else {
-        out.push_str(&format!("<pre class=\"body-plain\" dir=\"auto\">{}</pre>", escape_html(&plain)));
+        out.push_str(&format!(
+            "<pre class=\"body-plain\" dir=\"auto\">{}</pre>",
+            escape_html(&crate::bidi::strip_bidi_controls(&plain))
+        ));
     }
     out.push_str("\n</div>\n");
     out

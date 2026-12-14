@@ -1811,8 +1811,8 @@ msgstr "لم يكتمل تسجيل الدخول"
 msgid "Nothing was changed. Close this tab, go back to Bareed and try again."
 msgstr "لم يتغير شيء. أغلق علامة التبويب هذه وعُد إلى بريد وحاول مرة أخرى."
 
-msgid "{} said: <q>{}</q><br>Nothing was changed. Close this tab, go back to Bareed and try again."
-msgstr "أفاد {}: <q>{}</q><br>لم يتغير شيء. أغلق علامة التبويب هذه وعُد إلى بريد وحاول مرة أخرى."
+msgid "{} said: <q dir=auto>{}</q><br>Nothing was changed. Close this tab, go back to Bareed and try again."
+msgstr "أفاد {}: <q dir=auto>{}</q><br>لم يتغير شيء. أغلق علامة التبويب هذه وعُد إلى بريد وحاول مرة أخرى."
 
 msgid "This page isn't part of the current sign-in"
 msgstr "هذه الصفحة ليست جزءًا من عملية تسجيل الدخول الحالية"
@@ -1855,3 +1855,532 @@ msgstr "لم تمنح Google إذن الوصول إلى Gmail. سجّل الدخ
 
 msgid "Google did not share a verified email address."
 msgstr "لم تشارك Google عنوان بريد إلكتروني موثّقًا."
+
+# --- Junk Email, Dialog Choices & Runtime Status / Error Messages ---
+msgid "Junk email"
+msgstr "البريد العشوائي"
+
+msgid "Junk email for {}"
+msgstr "البريد العشوائي لـ {}"
+
+msgid "Junk email options"
+msgstr "خيارات البريد العشوائي"
+
+msgid "Junk email options…"
+msgstr "خيارات البريد العشوائي…"
+
+msgid "Junk email settings saved."
+msgstr "تم حفظ إعدادات البريد العشوائي."
+
+msgid "Not junk"
+msgstr "ليس عشوائيًا"
+
+msgid "Block sender"
+msgstr "حظر المرسِل"
+
+msgid "Never block sender"
+msgstr "عدم حظر المرسِل أبدًا"
+
+msgid "Retry placing"
+msgstr "إعادة محاولة تحديد الموقع"
+
+msgid "Discard waiting changes"
+msgstr "تجاهل التغييرات المنتظرة"
+
+msgid "Empty folder"
+msgstr "إفراغ المجلد"
+
+msgid "Unsnooze"
+msgstr "إلغاء التأجيل"
+
+msgid "Print conversation"
+msgstr "طباعة المحادثة"
+
+msgid "Blocked senders (one per line or comma-separated)"
+msgstr "المرسِلون المحظورون (عنوان واحد في كل سطر أو مفصولة بفواصل)"
+
+msgid "Safe senders (one per line or comma-separated)"
+msgstr "المرسِلون الموثوقون (عنوان واحد في كل سطر أو مفصولة بفواصل)"
+
+msgid "{} (page {} of {}, {} total)"
+msgstr "{} (الصفحة {} من {}، الإجمالي {})"
+
+msgid "{} ({}–{} of {}, page {} of {})"
+msgstr "{} ({}–{} من {}، الصفحة {} من {})"
+
+msgid "Bareed moves mail from blocked senders to Junk Email after each sync, and never moves mail from safe senders there. Outlook's own blocked and safe senders lists aren't available to apps; manage them in Outlook on the web under Settings > Mail > Junk email."
+msgstr "ينقل بريد رسائل المرسِلين المحظورين إلى البريد العشوائي بعد كل مزامنة، ولا ينقل رسائل المرسِلين الموثوقين إليه أبدًا. قوائم المرسِلين المحظورين والموثوقين الخاصة بـ Outlook غير متاحة للتطبيقات؛ يمكنك إدارتها في Outlook على الويب ضمن الإعدادات > البريد > البريد العشوائي."
+
+msgid "Bareed moves mail from blocked senders to Junk after each sync, and never moves mail from safe senders there. Enter one address per line or separate with commas. An entry like @example.com covers a whole domain; an address listed on its own beats its domain's entry."
+msgstr "ينقل بريد رسائل المرسِلين المحظورين إلى البريد العشوائي بعد كل مزامنة، ولا ينقل رسائل المرسِلين الموثوقين إليه أبدًا. أدخل عنوانًا واحدًا في كل سطر أو افصل بينها بفواصل. إدخال مثل @example.com يشمل النطاق كاملًا؛ والعنوان المدرج بمفرده يغلب إدخال نطاقه."
+
+msgid "This message has no sender address Bareed can block or trust."
+msgstr "لا تحتوي هذه الرسالة على عنوان مرسِل يمكن لبريد حظره أو الوثوق به."
+
+msgid "The blocked senders list is full (5,000 entries). Remove some under Accounts → Junk email or More → Junk email options…, or block a whole domain."
+msgstr "قائمة المرسِلين المحظورين ممتلئة (5,000 إدخال). أزل بعضها من الحسابات ← البريد العشوائي أو المزيد ← خيارات البريد العشوائي…، أو احظر نطاقًا كاملًا."
+
+msgid "The safe senders list is full (5,000 entries). Remove some under Accounts → Junk email or More → Junk email options…, or trust a whole domain."
+msgstr "قائمة المرسِلين الموثوقين ممتلئة (5,000 إدخال). أزل بعضها من الحسابات ← البريد العشوائي أو المزيد ← خيارات البريد العشوائي…، أو ثِق بنطاق كامل."
+
+msgid "Blocked {}."
+msgstr "تم حظر {}."
+
+msgid "Blocked {addr} and moved {} message to Junk."
+msgid_plural "Blocked {addr} and moved {} messages to Junk."
+msgstr[0] "تم حظر {addr} ولم تُنقل أي رسائل إلى البريد العشوائي."
+msgstr[1] "تم حظر {addr} ونُقلت رسالة واحدة إلى البريد العشوائي."
+msgstr[2] "تم حظر {addr} ونُقلت رسالتان إلى البريد العشوائي."
+msgstr[3] "تم حظر {addr} ونُقلت {} رسائل إلى البريد العشوائي."
+msgstr[4] "تم حظر {addr} ونُقلت {} رسالة إلى البريد العشوائي."
+msgstr[5] "تم حظر {addr} ونُقلت {} رسالة إلى البريد العشوائي."
+
+msgid "Bareed won't move mail from {} to Junk."
+msgstr "لن ينقل بريد الرسائل من {} إلى البريد العشوائي."
+
+msgid "Bareed won't move mail from {} to Junk. Moved back to the inbox."
+msgstr "لن ينقل بريد الرسائل من {} إلى البريد العشوائي. أُعيدت إلى البريد الوارد."
+
+msgid "Sync complete. {} message couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them."
+msgid_plural "Sync complete. {} messages couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them."
+msgstr[0] "اكتملت المزامنة."
+msgstr[1] "اكتملت المزامنة. تعذّر التحقق من وجود رسالة واحدة على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
+msgstr[2] "اكتملت المزامنة. تعذّر التحقق من وجود رسالتين على الخادم؛ وتنتظر تغييراتهما. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
+msgstr[3] "اكتملت المزامنة. تعذّر التحقق من وجود {} رسائل على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
+msgstr[4] "اكتملت المزامنة. تعذّر التحقق من وجود {} رسالة على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
+msgstr[5] "اكتملت المزامنة. تعذّر التحقق من وجود {} رسالة على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
+
+msgid "Every message the change queue was looking for on the server is settled."
+msgstr "تمت تسوية جميع الرسائل التي كانت قائمة انتظار التغييرات تبحث عنها على الخادم."
+
+msgid "{} message couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them."
+msgid_plural "{} messages couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them."
+msgstr[0] "لا توجد رسائل منتظرة."
+msgstr[1] "تعذّر التحقق من وجود رسالة واحدة على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
+msgstr[2] "تعذّر التحقق من وجود رسالتين على الخادم؛ وتنتظر تغييراتهما. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
+msgstr[3] "تعذّر التحقق من وجود {} رسائل على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
+msgstr[4] "تعذّر التحقق من وجود {} رسالة على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
+msgstr[5] "تعذّر التحقق من وجود {} رسالة على الخادم؛ وتنتظر تغييراتها. افتحها ثم اختر المزيد لإعادة المحاولة أو تجاهلها."
+
+msgid "Not found on the server for certain; changes wait. More: Retry placing or Discard waiting changes"
+msgstr "تعذّر التحقق من وجودها على الخادم؛ التغييرات منتظرة. المزيد: إعادة محاولة تحديد الموقع أو تجاهل التغييرات المنتظرة"
+
+msgid "Not found on the server for certain ({}); changes wait. More: Retry placing or Discard waiting changes"
+msgstr "تعذّر التحقق من وجودها على الخادم ({})؛ التغييرات منتظرة. المزيد: إعادة محاولة تحديد الموقع أو تجاهل التغييرات المنتظرة"
+
+msgid "Discarded {} waiting change. The next sync shows the message as the server has it."
+msgid_plural "Discarded {} waiting changes. The next sync shows the message as the server has it."
+msgstr[0] "لم تُتجاهل أي تغييرات منتظرة."
+msgstr[1] "تم تجاهل تغيير واحد منتظر. ستعرض المزامنة التالية الرسالة كما هي على الخادم."
+msgstr[2] "تم تجاهل تغييرين منتظرين. ستعرض المزامنة التالية الرسالة كما هي على الخادم."
+msgstr[3] "تم تجاهل {} تغييرات منتظرة. ستعرض المزامنة التالية الرسالة كما هي على الخادم."
+msgstr[4] "تم تجاهل {} تغييرًا منتظرًا. ستعرض المزامنة التالية الرسالة كما هي على الخادم."
+msgstr[5] "تم تجاهل {} تغيير منتظر. ستعرض المزامنة التالية الرسالة كما هي على الخادم."
+
+msgid "Bareed looks for this message on the server again at the next sync."
+msgstr "سيبحث بريد عن هذه الرسالة على الخادم مجددًا في المزامنة التالية."
+
+msgid "Yes"
+msgstr "نعم"
+
+msgid "No"
+msgstr "لا"
+
+msgid "Selected week"
+msgstr "الأسبوع المحدد"
+
+msgid "Selected day"
+msgstr "اليوم المحدد"
+
+msgid "Tomorrow 08:00"
+msgstr "غدًا 08:00"
+
+msgid "Monday 08:00"
+msgstr "الإثنين 08:00"
+
+msgid "Custom"
+msgstr "مخصص"
+
+msgid "On during a time range"
+msgstr "قيد التشغيل خلال فترة محددة"
+
+msgid "My contacts only"
+msgstr "جهات اتصالي فقط"
+
+msgid "Everyone outside"
+msgstr "الجميع من الخارج"
+
+msgid "subject"
+msgstr "الموضوع"
+
+msgid "sender"
+msgstr "المرسِل"
+
+msgid "to"
+msgstr "إلى"
+
+msgid "cc"
+msgstr "نسخة"
+
+msgid "body"
+msgstr "المحتوى"
+
+msgid "category"
+msgstr "الفئة"
+
+msgid "importance"
+msgstr "الأهمية"
+
+msgid "attachments"
+msgstr "المرفقات"
+
+msgid "wildcard"
+msgstr "حرف بدل"
+
+msgid "contains"
+msgstr "يحتوي على"
+
+msgid "equals"
+msgstr "يطابق"
+
+msgid "starts with"
+msgstr "يبدأ بـ"
+
+msgid "ends with"
+msgstr "ينتهي بـ"
+
+msgid "mark read"
+msgstr "تعيين كمقروء"
+
+msgid "flag"
+msgstr "إضافة علم"
+
+msgid "unflag"
+msgstr "إزالة العلم"
+
+msgid "mark unread"
+msgstr "تعيين كغير مقروء"
+
+msgid "move"
+msgstr "نقل"
+
+msgid "categorize"
+msgstr "تصنيف"
+
+msgid "Day: {} · Week: {} – {}"
+msgstr "اليوم: {} · الأسبوع: {} – {}"
+
+msgid "Not included: {}"
+msgstr "غير مشمول: {}"
+
+msgid "Tray unavailable: {}"
+msgstr "أيقونة شريط النظام غير متوفرة: {}"
+
+msgid "A category rename is still in progress."
+msgstr "ما زالت إعادة تسمية فئة قيد التنفيذ."
+
+msgid "A category with that name already exists."
+msgstr "توجد فئة بهذا الاسم بالفعل."
+
+msgid "A different category already exists with that name."
+msgstr "توجد فئة أخرى بهذا الاسم بالفعل."
+
+msgid "Account not found"
+msgstr "الحساب غير موجود"
+
+msgid "Add an email account before writing messages."
+msgstr "أضف حساب بريد إلكتروني قبل كتابة الرسائل."
+
+msgid "Answering meeting invitations needs a Microsoft account."
+msgstr "يتطلب الرد على دعوات الاجتماعات حساب Microsoft."
+
+msgid "Automatic replies must end after they start."
+msgstr "يجب أن تنتهي الردود التلقائية بعد وقت بدئها."
+
+msgid "Background task failed unexpectedly."
+msgstr "فشلت المهمة في الخلفية بشكل غير متوقع."
+
+msgid "Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first."
+msgstr "حظر المرسِل غير متوفر في عرض المميّز بنجمة أو التسميات (بما في ذلك كل البريد). افتح مجلد الرسالة أولًا."
+
+msgid "Category not found."
+msgstr "الفئة غير موجودة."
+
+msgid "Check delivery in Scheduled before editing or resending."
+msgstr "تحقق من حالة التسليم في المجدول قبل التعديل أو إعادة الإرسال."
+
+msgid "Check the recipients and subject."
+msgstr "تحقق من المستلمين والموضوع."
+
+msgid "Conversation too large to print. Select at most 500 messages."
+msgstr "المحادثة كبيرة جدًا للطباعة. حدد 500 رسالة على الأكثر."
+
+msgid "Could not verify cancellation. Check Outlook."
+msgstr "تعذّر التحقق من الإلغاء. تحقق من Outlook."
+
+msgid "Download this message's attachments before forwarding it."
+msgstr "نزّل مرفقات هذه الرسالة قبل إعادة توجيهها."
+
+msgid "End must follow start."
+msgstr "يجب أن يكون وقت الانتهاء بعد وقت البدء."
+
+msgid "Enter a recipient."
+msgstr "أدخل مستلمًا."
+
+msgid "Enter an existing folder name"
+msgstr "أدخل اسم مجلد موجود"
+
+msgid "Enter the incoming (IMAP) server."
+msgstr "أدخل خادم البريد الوارد (IMAP)."
+
+msgid "Enter the outgoing (SMTP) server."
+msgstr "أدخل خادم البريد الصادر (SMTP)."
+
+msgid "Enter the time zone of the start and end times."
+msgstr "أدخل المنطقة الزمنية لوقتَي البدء والانتهاء."
+
+msgid "Enter your Proton username and password."
+msgstr "أدخل اسم مستخدم Proton وكلمة المرور."
+
+msgid "Enter your email address."
+msgstr "أدخل عنوان بريدك الإلكتروني."
+
+msgid "Enter your full email address, like name@example.com."
+msgstr "أدخل عنوان بريدك الإلكتروني الكامل، مثل name@example.com."
+
+msgid "Enter your password."
+msgstr "أدخل كلمة المرور."
+
+msgid "Enter {}."
+msgstr "أدخل {}."
+
+msgid "Focused Inbox actions apply only to Inbox messages."
+msgstr "تنطبق إجراءات البريد المركّز على رسائل البريد الوارد فقط."
+
+msgid "Folder already exists."
+msgstr "المجلد موجود بالفعل."
+
+msgid "Folder is no longer available"
+msgstr "لم يعد المجلد متوفرًا"
+
+msgid "Invalid conversation message ID."
+msgstr "معرّف رسالة المحادثة غير صالح."
+
+msgid "Invalid draft"
+msgstr "مسودة غير صالحة"
+
+msgid "Invalid refresh request"
+msgstr "طلب تحديث غير صالح"
+
+msgid "Invalid scheduled time"
+msgstr "وقت جدولة غير صالح"
+
+msgid "Inviting people needs a Microsoft account. This calendar can't send invitations."
+msgstr "تتطلب دعوة الأشخاص حساب Microsoft. لا يمكن لهذا التقويم إرسال الدعوات."
+
+msgid "Malformed attachment list."
+msgstr "قائمة المرفقات غير صالحة."
+
+msgid "Malformed draft."
+msgstr "المسودة تالفة أو غير صالحة."
+
+msgid "Microsoft didn't return the automatic replies setting."
+msgstr "لم يُرجع Microsoft إعداد الردود التلقائية."
+
+msgid "Microsoft didn't return the category list."
+msgstr "لم يُرجع Microsoft قائمة الفئات."
+
+msgid "Microsoft refused the rename and restore. The category list was refreshed. Existing assignments were kept."
+msgstr "رفض Microsoft إعادة التسمية والاستعادة. تم تحديث قائمة الفئات والاحتفاظ بالتعيينات الحالية."
+
+msgid "Microsoft refused the rename. Adopted the server copy of {}."
+msgstr "رفض Microsoft إعادة التسمية. تم اعتماد نسخة الخادم من {}."
+
+msgid "Microsoft refused the rename. The original category was restored."
+msgstr "رفض Microsoft إعادة التسمية. تمت استعادة الفئة الأصلية."
+
+msgid "Missing Bridge UIDs"
+msgstr "معرّفات Bridge مفقودة"
+
+msgid "Missing condition"
+msgstr "الشرط مفقود"
+
+msgid "Missing provider input"
+msgstr "مدخلات المزوّد مفقودة"
+
+msgid "Missing provider output"
+msgstr "مخرجات المزوّد مفقودة"
+
+msgid "Missing the conversation's messages"
+msgstr "رسائل المحادثة مفقودة"
+
+msgid "Missing the conversation's messages."
+msgstr "رسائل المحادثة مفقودة."
+
+msgid "No Inbox for this account."
+msgstr "لا يوجد مجلد بريد وارد لهذا الحساب."
+
+msgid "No category rename in progress."
+msgstr "لا توجد عملية إعادة تسمية فئة قيد التنفيذ."
+
+msgid "No folders available"
+msgstr "لا توجد مجلدات متوفرة"
+
+msgid "Not a native Proton mailbox."
+msgstr "ليس صندوق بريد Proton أصليًا."
+
+msgid "Not junk moves mail out of the Junk folder. Open Junk first."
+msgstr "خيار ليس عشوائيًا ينقل البريد من مجلد البريد العشوائي. افتح البريد العشوائي أولًا."
+
+msgid "Only messages can be printed here."
+msgstr "يمكن طباعة الرسائل فقط هنا."
+
+msgid "Only messages have attachments."
+msgstr "الرسائل فقط تحتوي على مرفقات."
+
+msgid "Pick a calendar for the event."
+msgstr "اختر تقويمًا للحدث."
+
+msgid "Print is available for messages and the calendar."
+msgstr "الطباعة متوفرة للرسائل والتقويم."
+
+msgid "Provider unavailable"
+msgstr "المزوّد غير متوفر"
+
+msgid "Recurring series need the existing calendar editor."
+msgstr "تتطلب السلاسل المتكررة محرر التقويم الحالي."
+
+msgid "Scheduled mail is still being processed. Try the change again shortly."
+msgstr "ما زال البريد المجدول قيد المعالجة. أعد المحاولة بعد قليل."
+
+msgid "Select a meeting invitation first."
+msgstr "حدد دعوة اجتماع أولًا."
+
+msgid "Select a message to print first."
+msgstr "حدد رسالة للطباعة أولًا."
+
+msgid "Select a public Bridge PEM certificate."
+msgstr "اختر شهادة Bridge العامة بصيغة PEM."
+
+msgid "Select an account first."
+msgstr "حدد حسابًا أولًا."
+
+msgid "Select an attachment."
+msgstr "حدد مرفقًا."
+
+msgid "Select an item first."
+msgstr "حدد عنصرًا أولًا."
+
+msgid "Select only the public Bridge certificate."
+msgstr "اختر شهادة Bridge العامة فقط."
+
+msgid "Selection changed."
+msgstr "تغيّر التحديد."
+
+msgid "That calendar is no longer available."
+msgstr "لم يعد هذا التقويم متوفرًا."
+
+msgid "That time doesn't exist in your time zone."
+msgstr "هذا الوقت غير موجود في منطقتك الزمنية."
+
+msgid "The end date is before the start date."
+msgstr "تاريخ الانتهاء يسبق تاريخ البدء."
+
+msgid "The event ends before it starts."
+msgstr "ينتهي الحدث قبل وقت بدئه."
+
+msgid "The mail provider connection is closed."
+msgstr "اتصال مزوّد البريد مغلق."
+
+msgid "The mail provider process ended before confirming the operation."
+msgstr "انتهت عملية مزوّد البريد قبل تأكيد العملية."
+
+msgid "The mail provider sent an oversized IPC response."
+msgstr "أرسل مزوّد البريد استجابة أكبر من الحد المسموح."
+
+msgid "The mail provider took too long to respond."
+msgstr "استغرق مزوّد البريد وقتًا طويلًا للاستجابة."
+
+msgid "The provider returned an incomplete attachment list."
+msgstr "أرجع المزوّد قائمة مرفقات غير مكتملة."
+
+msgid "This draft exceeds the native editor's current size limit."
+msgstr "تتجاوز هذه المسودة الحد الأقصى الحالي لحجم المحرر المدمج."
+
+msgid "This draft is locked by its delivery status."
+msgstr "هذه المسودة مقفلة بسبب حالة تسليمها."
+
+msgid "This is an expanded occurrence of a recurring series. Manage the series in your calendar provider."
+msgstr "هذا تكرار موسّع من سلسلة متكررة. أدر السلسلة من خلال مزوّد التقويم."
+
+msgid "This mailbox already has a sync in progress."
+msgstr "توجد مزامنة قيد التنفيذ بالفعل لصندوق البريد هذا."
+
+msgid "This mailbox has no Junk folder."
+msgstr "لا يحتوي صندوق البريد هذا على مجلد للبريد العشوائي."
+
+msgid "This mailbox has no inbox."
+msgstr "لا يحتوي صندوق البريد هذا على بريد وارد."
+
+msgid "This mailbox has no matching destination folder"
+msgstr "لا يحتوي صندوق البريد هذا على مجلد وجهة مطابق"
+
+msgid "This message has no attachments to download."
+msgstr "لا تحتوي هذه الرسالة على مرفقات للتنزيل."
+
+msgid "This message has no sender address."
+msgstr "لا تحتوي هذه الرسالة على عنوان مرسِل."
+
+msgid "This message is already in Junk."
+msgstr "هذه الرسالة موجودة بالفعل في البريد العشوائي."
+
+msgid "This message isn't waiting to be found on the server."
+msgstr "لا تنتظر هذه الرسالة التحقق من وجودها على الخادم."
+
+msgid "Unexpected token refresh request."
+msgstr "طلب تحديث رمز غير متوقع."
+
+msgid "Unknown category change."
+msgstr "تغيير فئة غير معروف."
+
+msgid "Unknown collection."
+msgstr "مجموعة غير معروفة."
+
+msgid "Unknown inbox tab."
+msgstr "علامة تبويب بريد وارد غير معروفة."
+
+msgid "Unknown meeting response."
+msgstr "رد اجتماع غير معروف."
+
+msgid "Unknown operation."
+msgstr "عملية غير معروفة."
+
+msgid "Unknown sender list."
+msgstr "قائمة مرسِلين غير معروفة."
+
+msgid "Unsupported collection."
+msgstr "مجموعة غير مدعومة."
+
+msgid "Wait for the draft to finish saving."
+msgstr "انتظر حتى يكتمل حفظ المسودة."
+
+msgid "Wait for the files to finish attaching."
+msgstr "انتظر حتى يكتمل إرفاق الملفات."
+
+msgid "Wait for the previous Junk email settings save to finish."
+msgstr "انتظر حتى يكتمل حفظ إعدادات البريد العشوائي السابق."
+
+msgid "Wait for this mailbox to finish its current work, then try again."
+msgstr "انتظر حتى ينتهي صندوق البريد من عمله الحالي، ثم حاول مرة أخرى."
+
+msgid "Write the automatic reply."
+msgstr "اكتب نص الرد التلقائي."
+
+msgid "You can't add events to that calendar."
+msgstr "لا يمكنك إضافة أحداث إلى هذا التقويم."
+
+msgid "Wait for the list to finish loading."
+msgstr "انتظر حتى يكتمل تحميل القائمة."
+
+msgid "Wait for the item to finish loading."
+msgstr "انتظر حتى يكتمل تحميل العنصر."

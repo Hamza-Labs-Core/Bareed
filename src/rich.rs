@@ -353,7 +353,7 @@ impl Writer {
             let mut lines = text.split('\n');
             let plain = self.plain;
             let line_text = |line: &str| {
-                let line = line.replace('\t', "    ");
+                let line = crate::bidi::strip_bidi_controls(line).replace('\t', "    ");
                 if plain { line } else { escape(&line) }
             };
             if let Some(first) = lines.next() {
@@ -387,6 +387,9 @@ impl Writer {
         for c in text.chars() {
             if out.len().saturating_sub(start_len) >= budget {
                 break;
+            }
+            if crate::bidi::is_bidi_control(c) {
+                continue;
             }
             if c.is_whitespace() && c != '\u{a0}' {
                 if !space {

@@ -428,9 +428,9 @@ impl Block {
     pub fn from_json(b: &Value) -> Self {
         Self {
             style: Default::default(),
-            text: b["text"].as_str().unwrap_or("").to_owned(),
+            text: crate::bidi::strip_bidi_controls(b["text"].as_str().unwrap_or("")),
             is_markdown: b["isMarkdown"].as_bool().unwrap_or(false),
-            label: b["label"].as_str().unwrap_or("").to_owned(),
+            label: crate::bidi::strip_bidi_controls(b["label"].as_str().unwrap_or("")),
             font_px: b["fontPx"].as_i64().unwrap_or(14) as i32,
             failed: false,
             src: String::new(),
@@ -457,6 +457,14 @@ impl Block {
     #[cfg(test)]
     pub fn has_picture(&self) -> bool {
         self.pixels.is_some()
+    }
+    #[cfg(test)]
+    pub fn src_str(&self) -> &str {
+        &self.src
+    }
+    #[cfg(test)]
+    pub fn align(&self) -> i32 {
+        self.style.align
     }
 }
 
