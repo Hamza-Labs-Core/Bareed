@@ -2569,6 +2569,19 @@ impl Workspace {
                 }.into());
             }
             "Undo" => return Ok(Some(json!({"op":"undo-mail"}))),
+            "Tomorrow 08:00" | "Monday 08:00" => {
+                return Ok(Some(self.timed_job("snooze", json!(chosen_time(action, "")?))?));
+            }
+            "Block sender" => {
+                let address = val(&v, "/from/emailAddress/address");
+                if address.is_empty() { return Err("Select a sender first.".into()); }
+                let folder = self.role("junk").or_else(|| self.role("spam")).ok_or("This mailbox has no Junk folder.")?;
+                self.dialog(ui, action, vec![], None, &["Cancel", "Block"]);
+                self.draft_base = json!({"op":"rule","body":{"name":format!("Block {address}"), "enabled":true,
+                    "mode":"all","stop":true,"exceptions":[],"conditions":[{"field":"sender","op":"equals","value":address}],
+                    "actions":[{"type":"move","value":folder}]}});
+                ui.set_status(format!("Move future Inbox mail from {address} to Junk using a local rule?").into());
+            }
             "Junk" | "Not junk" => {
                 let target = self.list_target().ok_or("Select an item first.")?;
                 let destination = if action == "Junk" {
@@ -3082,6 +3095,7 @@ impl Workspace {
         let f = |i| self.form_value(i);
         let id = self.selected_id.clone();
         let mut body = match form.as_str() {
+            "Block sender" if action == "Block" => return Ok(Some(self.draft_base.clone())),
             "Manage quick steps" => {
                 let step = self.current().quick_steps.iter().find(|step| step["name"] == f(0)).cloned().ok_or("Step no longer available.")?;
                 if action == "Delete" { return Ok(Some(json!({"op":"remove-step","id":step["id"]}))); }
@@ -4645,7 +4659,7 @@ fn follow_up(action: &str, today: NaiveDate, custom: Option<NaiveDate>) -> Resul
 
 /// Actions on the picked list row: they need the rows of the view shown.
 const ROW_ACTIONS: &[&str] = &[
-    "Recent 1", "Recent 2", "Recent 3",
+    "Tomorrow 08:00", "Monday 08:00", "Recent 1", "Recent 2", "Recent 3",
     "Empty folder", "Delete permanently", "Ignore conversation",
     "Flag custom", "Flag today", "Flag tomorrow", "Flag this week", "Flag next week", "Flag no date", "Mark complete", "Clear flag",
     "Pin", "Unpin", "Junk", "Not junk", "Archive", "Trash", "Toggle read", "Toggle star", "Mark read", "Mark unread", "Move", "More", "Delete",
@@ -4654,7 +4668,7 @@ const ROW_ACTIONS: &[&str] = &[
 /// Actions on the item the reading pane shows (for mail, the focused
 /// message): they need its detail, not the one shown before it.
 const DETAIL_ACTIONS: &[&str] = &[
-    "Sweep", "Reply with meeting", "Forward as attachment", "Copy to", "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
+    "Block sender", "Sweep", "Reply with meeting", "Forward as attachment", "Copy to", "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
     "Download attachments", "Categorize", "Download pictures", "Always allow pictures", "Block pictures", "Edit time", "Send now",
     "Cancel send", "Cancel & edit",
     "Print",

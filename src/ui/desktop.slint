@@ -163,6 +163,7 @@ component Action inherits Rectangle {
         : hit.pressed ? Colors.hover.darker(0.1) : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
     forward-focus: keys;
     in property <bool> ribbon;
+    in property <bool> menu-indicator;
     in property <color> tint: Colors.ink;
     if root.ribbon: HorizontalLayout {
         alignment: center; spacing: 6px;
@@ -170,6 +171,7 @@ component Action inherits Rectangle {
             colorize: root.primary ? (Colors.dark ? #1d1633 : white) : root.tint; }
         if root.text != "": Label { text: root.text; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body;
             font-weight: root.primary ? 600 : 400; }
+        if root.menu-indicator: Image { source: @image-url("icons/drop.svg"); width: 10px; height: 10px; colorize: Colors.body; }
     }
     txt := Label { visible: !root.ribbon; text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: 500; }
     if !root.ribbon && root.icon.width > 0: Image { width: 17px; height: 17px; source: root.icon;
@@ -295,6 +297,8 @@ export component Desktop inherits Window {
     function open-menu(name: string, pos: length) {
         anchor = pos;
         if (name == "Compose") { flyout = ["New event", "New contact", "New task"]; }
+        else if (name == "Junk" || name == "Not junk") { flyout = [name, "Block sender"]; }
+        else if (name == "Snooze") { flyout = ["Tomorrow 08:00", "Monday 08:00", "Snooze"]; }
         else if (name == "Quick steps") { flyout = ["Manage quick steps"]; }
         else if (name == "Move") { flyout = [ribbon-recents.length > 0 ? "Recent 1" : "", ribbon-recents.length > 1 ? "Recent 2" : "",
             ribbon-recents.length > 2 ? "Recent 3" : "", "Move", ribbon-copy ? "Copy to" : ""]; }
@@ -315,6 +319,9 @@ export component Desktop inherits Window {
         if (name == "Move") { return @tr("Move to"); }
         if (name == "Quick steps") { return @tr("Quick steps"); }
         if (name == "Manage quick steps") { return @tr("Manage quick steps"); }
+        if (name == "Tomorrow 08:00") { return @tr("Tomorrow 08:00"); }
+        if (name == "Monday 08:00") { return @tr("Monday 08:00"); }
+        if (name == "Block sender") { return @tr("Block sender"); }
         if (name == "Sweep") { return @tr("Sweep"); }
         if (name == "Report phishing") { return @tr("Report phishing"); }
         if (name == "Junk") { return @tr("Report junk"); }
@@ -550,6 +557,8 @@ export component Desktop inherits Window {
                     if i < root.ribbon-count && name != "": HorizontalLayout {
                         main := Action {
                             property <bool> split: name == "Compose" || name == "Reply" || name == "Toggle star" || name == "Trash";
+                            menu-indicator: name == "Move" || name == "Quick steps" || name == "Categorize" || name == "Snooze"
+                                || name == "Junk" || name == "Not junk";
                             ribbon: true; primary: name == "Compose"; height: 32px;
                             width: i < root.ribbon-labels ? (self.split ? 112px : 128px) : 40px;
                             text: i < root.ribbon-labels ? root.caption(name) : "";
@@ -559,13 +568,13 @@ export component Desktop inherits Window {
                                 : name == "Reply" || name == "Categorize" ? Colors.accent : (Colors.dark ? #8acaff : #1261a4);
                             hint: name == "Junk" || name == "Unsnooze" ? root.caption(name) : Toolbar.lookup(name).hint;
                             trigger => {
-                                if (name == "Move" || name == "Quick steps") { root.open-menu(name, main.absolute-position.x); }
+                                if (main.menu-indicator && name != "Categorize") { root.open-menu(name, main.absolute-position.x); }
                                 else { root.cmd(name); }
                             }
                         }
                         if main.split: Action {
                             width: 24px; height: 32px; primary: main.primary; show-tip: true;
-                            text: "\u{2304}"; hint: root.caption(name) + " " + @tr("options");
+                            icon: @image-url("icons/drop.svg"); hint: root.caption(name) + " " + @tr("options");
                             trigger => { root.open-menu(name, main.absolute-position.x); }
                         }
                     }
@@ -1459,9 +1468,9 @@ export component Desktop inherits Window {
                 }
                 for item[j] in root.flyout: VerticalLayout {
                     if item != "" && (root.flyout[0] != "Compose" || j >= root.ribbon-count): Action {
-                        text: item == "Move" ? @tr("Other folder...") : root.caption(item); height: 32px;
+                        text: item == "Move" ? @tr("Other folder...") : item == "Snooze" && root.flyout[0] != "Compose" ? @tr("Custom...") : root.caption(item); height: 32px;
                         trigger => {
-                            if (item == "Toggle star") { root.open-menu(item, root.anchor); }
+                            if (item == "Toggle star" || (item == "Snooze" && root.flyout[0] == "Compose")) { root.open-menu(item, root.anchor); }
                             else { root.cmd(item); root.flyout = []; }
                         }
                     }
