@@ -2924,17 +2924,27 @@ impl Workspace {
             "Pin" | "Unpin" | "Archive" | "Trash" | "Toggle read" | "Toggle star" | "Mark read" | "Mark unread" => {
                 // The picked list row, whichever message the reading pane shows.
                 let target = self.list_target().ok_or("Select an item first.")?;
+                let source = self.picked_row().map(|i| self.entries[i].folder.as_str())
+                    .filter(|f| !f.is_empty()).unwrap_or(&self.folder);
                 let change = match action {
                     "Pin" | "Unpin" => json!({"type":action.to_lowercase()}),
                     "Toggle read" => json!({"type":if target.unread{"mark read"}else{"mark unread"}}),
                     "Mark read" => json!({"type":"mark read"}),
                     "Mark unread" => json!({"type":"mark unread"}),
                     "Toggle star" => json!({"type":if target.flagged{"unflag"}else{"flag"}}),
-                    _ => {
-                        json!({"type":"move","value":self.role(if action=="Trash"{"trash"}else{"archive"}).ok_or("This mailbox has no matching destination folder")?})
-                    }
+                    "Archive" => match archive_action(self.current(), source)? {
+                        Some(change) => change,
+                        None => {
+                            ui.set_status("This message is already in All Mail.".into());
+                            return Ok(None);
+                        }
+                    },
+                    _ => json!({"type":"move","value":self.role("trash").ok_or("This mailbox has no matching destination folder")?}),
                 };
-                return Ok(Some(target.job(&self.folder, change)));
+                if change["lookupInbox"] == true {
+                    return Ok(Some(json!({"op":"archive-inbox","messages":target.messages})));
+                }
+                return Ok(Some(target.job(source, change)));
             }
             "Junk" | "Not junk" | "Block sender" | "Unblock sender" | "Never block sender" => return self.junk_command(action),
             "Retry placing" | "Discard waiting changes" => {
@@ -3526,7 +3536,7 @@ impl Workspace {
                 }
                 if form == "Move" {
                     let row = self.list_target().ok_or("Select an item first.")?;
-                    return Ok(Some(row.job(&self.folder, json!({"type":"move","value":target}))));
+                    return Ok(Some(row.job(&self.folder, move_action(self.current(), &target))));
                 }
                 return Ok(Some(
                     json!({"op":"run","body":{"folder":target,"apply":true}}),
@@ -3753,14 +3763,9 @@ impl Workspace {
             "New rule" | "Edit rule" => {
                 let mut change = json!({"type":f(4)});
                 if f(4) == "move" {
-                    change["value"] = json!(
-                        self.current()
-                            .folders
-                            .iter()
-                            .find(|v| v.1 == f(5))
-                            .ok_or("Enter an existing folder name")?
-                            .0
-                    );
+                    let target = self.current().folders.iter().find(|v| v.1 == f(5))
+                        .ok_or("Enter an existing folder name")?;
+                    change = move_action(self.current(), &target.0);
                 }
                 if f(4) == "categorize" {
                     change["value"] = json!(f(5));
@@ -5078,6 +5083,36 @@ fn format_rule(v: &Value) -> String {
     }
     lines.join("\n")
 }
+fn move_action(account: &Account, dest: &str) -> Value {
+    let mut action = json!({"type":"move","value":dest});
+    if account.provider == "imap" && account.folders.iter().any(|f| f.0 == dest && f.2 == "all") {
+        action["archiveAll"] = json!(true);
+    }
+    action
+}
+
+pub(crate) fn archive_action(account: &Account, source: &str) -> Result<Option<Value>> {
+    let by_role = |role: &str| account.folders.iter().find(|f| f.2 == role).map(|f| &f.0);
+    if let Some(dest) = by_role("archive") {
+        return Ok(Some(json!({"type":"move","value":dest})));
+    }
+    if account.provider == "imap" {
+        if let Some(dest) = by_role("all") {
+            if source == dest {
+                return Ok(None);
+            }
+            let inbox = by_role("inbox").ok_or("No Inbox for this account.")?;
+            if source != inbox {
+                return Ok(Some(json!({"lookupInbox":true})));
+            }
+            let mut action = move_action(account, dest);
+            action["inbox"] = json!(inbox);
+            return Ok(Some(action));
+        }
+    }
+    Err("This mailbox has no matching destination folder".into())
+}
+
 /// What the toolbar's folder actions (read, star, archive, delete, move)
 /// act on: the list row picked. Clicking another message of a conversation
 /// in the reading pane changes which message replies answer, never this.
@@ -7153,6 +7188,95 @@ mod view_tests {
             assert_eq!(v.w.section, section);
             assert!(!v.ui.get_form().is_empty());
             v.w.close_form(&v.ui);
+        }
+    }
+
+    #[test]
+    fn imap_archive_rule_uses_the_all_mail_role() {
+        let mut v = View::new(false, &[]);
+        v.w.accounts[0].folders.push(("Alle".into(), "Alle Nachrichten".into(), "all".into(), false));
+        v.ui.set_form("New rule".into());
+        v.w.fields = ["File trips", "subject", "equals", "Trip", "move", "Alle Nachrichten"]
+            .into_iter().map(|value| field("", value.into())).collect();
+        let request = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(request["body"]["actions"][0], json!({"type":"move","value":"Alle","archiveAll":true}));
+    }
+
+    #[test]
+    fn imap_archive_from_builtin_starred_resolves_each_copy_to_inbox() {
+        use crate::provider::{fixtures, imap::remote_key};
+        let inbox = "INBOX";
+        let all = "[Gmail]/Alle Nachrichten";
+        let starred = "[Gmail]/Starred";
+        for picked in [inbox, all, starred] {
+            let cert = fixtures::cert();
+            let state = std::sync::Arc::new(std::sync::Mutex::new(fixtures::ImapState::default()));
+            let port = fixtures::imap(cert.server, state.clone());
+            let mut v = View::new(false, &[]);
+            v.store.save_config("a", &json!({
+                "id":"a","provider":"imap","email":"me@x.test","username":"local","password":"fixture",
+                "imapHost":"127.0.0.1","imapPort":port,"imapTls":"STARTTLS",
+                "smtpHost":"127.0.0.1","smtpPort":1,"smtpTls":"STARTTLS",
+                "certificate":cert.pem,"testPinnedTls":true,
+                "folders":[{"id":inbox,"name":"Inbox","role":"inbox"},
+                    {"id":all,"name":all,"role":"all","virtual":true},
+                    {"id":starred,"name":starred,"virtual":true}]
+            })).unwrap();
+            for (folder, validity, uid) in [(inbox, 42, 7), (all, 99, 12), (starred, 99, 18)] {
+                let mut m = message("Trip", "Ann", "2026-12-09T09:00:00Z", "<same@example.test>", "");
+                m["folder"] = json!(folder);
+                m["flagged"] = json!(true);
+                v.store.merge_remote("a", &remote_key(folder, validity, uid), &m, &[]).unwrap();
+            }
+            v.w.accounts = v.store.accounts().unwrap();
+            v.w.folder = "@star".into();
+            v.w.refresh(&v.ui).unwrap();
+            assert!(v.run(Lane::List));
+            assert_eq!(v.rows().len(), 3);
+            let index = v.rows().iter().position(|id| v.store.record("a", "Mail", id).unwrap()["folder"] == picked).unwrap();
+            v.w.pick(index, &v.ui).unwrap();
+            let req = v.command("Archive").unwrap().unwrap();
+            let result = crate::jobs::execute(&v.store, "a", req).unwrap();
+            assert_eq!(result["messages"], 1, "{picked}");
+            let commands = state.lock().unwrap().commands.clone();
+            assert_eq!(commands.iter().any(|cmd| cmd.starts_with("UID SEARCH")), picked != inbox);
+            if picked == inbox {
+                assert!(commands.is_empty());
+            }
+            let inbox_id = v.store.remote_id("a", &remote_key(inbox, 42, 7)).unwrap().unwrap();
+            let pending = v.store.pending("a").unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].1["message"], inbox_id);
+            assert_eq!(pending[0].1["action"]["value"], all);
+        }
+    }
+
+    #[test]
+    fn imap_archive_uses_each_all_folders_search_result_even_before_detail_loads() {
+        let mut archived = message("Trip", "Ann", "2026-12-08T09:00:00Z", "<old@x>", "");
+        archived["folder"] = json!("Alle");
+        let mut v = View::new(false, &[
+            ("new", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<new@x>", "")),
+            ("old", archived),
+        ]);
+        let folders = json!([{"id":"Inbox","name":"Inbox","role":"inbox"},
+            {"id":"Alle","name":"Alle Nachrichten","role":"all","virtual":true}]);
+        v.store.change_folders("a", Some(&folders), None).unwrap();
+        v.w.accounts = v.store.accounts().unwrap();
+        v.ui.set_search_scope("All folders".into());
+        v.ui.set_search("Trip".into());
+        for open in ["Alle", "Inbox"] {
+            v.w.folder = open.into();
+            v.w.search(&v.ui).unwrap();
+            assert!(v.run(Lane::List));
+            assert_eq!(v.rows(), ["new", "old"]);
+            v.w.pick(0, &v.ui).unwrap();
+            let change = json!({"type":"move","value":"Alle","archiveAll":true,"inbox":"Inbox"});
+            assert_eq!(v.command("Archive"), Ok(Some(json!({"op":"mail","id":"new","body":change}))));
+            assert_eq!(move_action(v.w.current(), "Alle"), json!({"type":"move","value":"Alle","archiveAll":true}));
+            v.w.pick(1, &v.ui).unwrap();
+            assert_eq!(v.command("Archive"), Ok(None));
+            assert_eq!(v.ui.get_status(), "This message is already in All Mail.");
         }
     }
 

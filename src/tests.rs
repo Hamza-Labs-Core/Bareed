@@ -13077,6 +13077,48 @@ fn folder_rights_fixture(s: &Store, a: &str) {
     }
 }
 #[test]
+fn imap_archive_defers_undo_until_destination_folder_job_settles() {
+    use crate::provider::imap::remote_key;
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = "imap";
+    folder_fixture(&s, a);
+    folder_rights_fixture(&s, a);
+    let source = remote_key("Inbox", 42, 7);
+    let target = remote_key("foo", 42, 12);
+    let mut m = mail("Thread");
+    s.merge_remote(a, &source, &m, &[]).unwrap();
+    m["folder"] = json!("foo");
+    s.merge_remote(a, &target, &m, &[]).unwrap();
+    let id = s.remote_id(a, &source).unwrap().unwrap();
+    let dest = s.remote_id(a, &target).unwrap().unwrap();
+    s.mail_action(a, &id, json!({"type":"move","value":"foo","archiveAll":true,"inbox":"Inbox"})).unwrap();
+    s.mail_action(a, &id, json!({"type":"move","value":"Inbox"})).unwrap();
+    let j = folder_op(&s, a, "folder-check", &folder_body(&s, a, "foo"));
+    let j = folder_op(&s, a, "folder-confirm", &j);
+    assert_eq!(s.folder_command(a, &j, "folder-step").unwrap()["queued"], 1);
+    let before = s.pending(a).unwrap();
+    assert_eq!(before.len(), 3);
+    assert_eq!(before[2].1["action"]["type"], "move");
+    s.ack(a, &id, &before[0].0, &target).unwrap();
+    let pending = s.pending(a).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0], before[2]);
+    assert!(pending[1].0 > pending[0].0);
+    assert_eq!(pending[1].1["message"], dest);
+    assert_eq!(pending[1].1["action"], before[1].1["action"]);
+    assert_eq!(s.record(a, "Mail", &dest).unwrap()["folder"], "Inbox");
+    assert!(s.begin_delivery(a, &pending[0].1, 100).unwrap().is_some());
+    let moved = remote_key("Trash", 42, 123);
+    s.settle_folder(a, &pending[0].0, &pending[0].1, &json!({"remote":moved})).unwrap();
+    assert_eq!(s.record(a, "Mail", &dest).unwrap()["remote"], moved);
+    s.ack(a, &dest, &pending[1].0, &source).unwrap();
+    for family in ["dirty", "pending", "pending-message"] {
+        assert!(!s.has_keys(family, a));
+    }
+}
+
+#[test]
 fn folder_recovery_exact_receipts_and_purge_protection() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(dir.path()).unwrap();
