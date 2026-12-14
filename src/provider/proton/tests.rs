@@ -1268,3 +1268,90 @@ fn folder_job_pauses_for_review_and_preserves_barrier_with_junk_and_removal() {
     assert!(actions[0]["job"].is_string());
     assert_eq!(actions[1]["value"], "4");
 }
+
+#[test]
+fn discarding_failed_proton_reconciliation_keeps_targeted_lookup_and_fixes_drift() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let lookup_ok = std::sync::Arc::new(AtomicBool::new(false));
+    let lookup_ok_http = lookup_ok.clone();
+    let (base, log) = fixtures::http(move |r| {
+        let mut reply = match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/core/v4/users") => json!({}),
+            ("GET", "/core/v4/labels?Type=3") | ("GET", "/core/v4/labels?Type=1") => {
+                json!({"Labels":[]})
+            }
+            ("GET", "/core/v4/events/latest") => json!({"EventID":"ev1"}),
+            ("POST", "/mail/v4/messages") if r.body.contains("\"LabelID\":\"5\"") => {
+                json!({"Messages":[{"ID":"m1","Subject":"Inbox note","Time":1700000000,"Sender":{"Address":"friend@x.test"},"LabelIDs":["0","5"],"Unread":0}]})
+            }
+            ("POST", "/mail/v4/messages") => json!({"Messages":[]}),
+            ("GET", "/core/v4/events/ev1") => json!({"EventID":"ev2","More":0}),
+            // Incremental sync returns no message events because m1 never changed on Proton.
+            ("GET", "/core/v4/events/ev2") => json!({"EventID":"ev3","More":0,"Messages":[]}),
+            ("PUT", "/mail/v4/messages/label") => {
+                json!({"Responses":[{"ID":"m1","Response":{"Code":2000,"Error":"Cannot move to spam"}}]})
+            }
+            ("GET", "/mail/v4/messages/m1") => {
+                if !lookup_ok_http.load(Ordering::Relaxed) {
+                    return (503, "{}".into());
+                }
+                json!({"Message":{"ID":"m1","Time":1700000000,"Subject":"Inbox note","Sender":{"Address":"friend@x.test"},"LabelIDs":["0","5"],"Unread":0}})
+            }
+            _ => return (404, "{}".into()),
+        };
+        reply["Code"] = json!(1000);
+        (200, reply.to_string())
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+
+    // Initial sync brings m1 into Inbox ("0").
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    let id = store.remote_id("a", "m1").unwrap().unwrap();
+    assert_eq!(store.record("a", "Mail", &id).unwrap()["folder"], "0");
+
+    // 1. User marks m1 as Junk ("4"). Proton refuses the move AND follow-up lookup fails (503).
+    // Local copy is now drifted in Spam ("4") and marked unplaced.
+    store
+        .mail_action("a", &id, crate::junk::move_to("4", Some("junk")))
+        .unwrap();
+    let cfg = store.config("a").unwrap();
+    let err = jobs::drain_at(&store, "a", &cfg, 100).unwrap_err().to_string();
+    assert!(err.contains("refused"), "{err}");
+    assert_eq!(store.record("a", "Mail", &id).unwrap()["folder"], "4");
+    assert_eq!(store.unplaced_count("a").unwrap(), 1);
+
+    // 2. User chooses "Discard waiting changes".
+    // Must clear the user-visible unplaced state while retaining a targeted `discarded` recheck.
+    let res = jobs::execute(
+        &store,
+        "a",
+        json!({"op":"placement","body":{"message":id,"discard":true}}),
+    )
+    .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(store.unplaced_count("a").unwrap(), 0);
+    assert_eq!(store.recheck_note("a", &id).unwrap()["discarded"], true);
+    assert!(store.rechecks("a").unwrap().contains(&id));
+
+    // 3. Proton's lookup recovers, while incremental event sync returns no changes for m1.
+    // Next sync runs the targeted lookup and restores m1 from Spam ("4") back to Inbox ("0").
+    lookup_ok.store(true, Ordering::Relaxed);
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    assert_eq!(store.record("a", "Mail", &id).unwrap()["folder"], "0");
+    assert_eq!(
+        store.mail("a", "5", "", 0, false, false, &|| false).unwrap().len(),
+        1,
+        "m1 restored to All Mail too"
+    );
+    assert!(store.rechecks("a").unwrap().is_empty());
+    assert!(!store.has_keys("dirty", "a"));
+    assert!(!store.has_keys("pending", "a"));
+    assert!(!store.has_keys("pending-message", "a"));
+    assert!(
+        log.lock().unwrap().iter().any(|r| r.method == "GET" && r.path == "/mail/v4/messages/m1"),
+        "targeted Proton lookup must have run"
+    );
+}

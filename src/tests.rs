@@ -14701,6 +14701,173 @@ fn junk_move_and_folder_batch_concurrent_reconciliation_no_deadlock_and_consiste
     assert_eq!(imap_moves, vec!["Papierkorb".to_owned(), "Junk".to_owned()]);
 }
 
+#[test]
+fn legacy_v1_queue_index_migration_rebuilds_pending_message_and_preserves_dirty() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = "acct-v1";
+    let id = {
+        let s = Store::open(dir.path()).unwrap();
+        s.save_config(
+            a,
+            &json!({
+                "id": a,
+                "provider": "imap",
+                "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+            }),
+        )
+        .unwrap();
+        let remote = crate::provider::imap::remote_key("INBOX", 11, 1);
+        let mut m = mail("Two edits on v1 profile");
+        m["folder"] = json!("INBOX");
+        m["remote"] = json!(remote);
+        s.merge_remote(a, &remote, &m, &[]).unwrap();
+        let id = s.remote_id(a, &remote).unwrap().unwrap();
+        s.mail_action(a, &id, json!({"type":"mark read"})).unwrap();
+        s.mail_action(a, &id, json!({"type":"flag"})).unwrap();
+        assert_eq!(s.queue_count(a, &id).unwrap(), 2);
+
+        // Simulate a profile written by commit 9b73709: old marker "1",
+        // old `queued` index intact, and no `pending-message` keys.
+        s.downgrade_queue_index_to_v1().unwrap();
+        assert_eq!(s.queue_index_marker().unwrap().as_deref(), Some(&b"1"[..]));
+        assert!(s.has_keys("queued", a));
+        assert!(!s.has_keys("pending-message", a));
+        id
+    };
+
+    // Reopening upgrades v1 -> v2, rebuilds `pending-message`, and cleans up `queued`.
+    let s = Store::open(dir.path()).unwrap();
+    assert_eq!(s.queue_index_marker().unwrap().as_deref(), Some(&b"2"[..]));
+    assert!(s.has_keys("pending-message", a));
+    assert!(!s.has_keys("queued", a));
+    assert_eq!(s.queued_actions(a, &id).unwrap().len(), 2);
+
+    // Acking the first edit must NOT clear `dirty` while the second edit is still pending.
+    let pending = s.pending_after(a, None).unwrap();
+    assert_eq!(pending.len(), 2);
+    let remote = val(&s.record(a, "Mail", &id).unwrap(), "/remote");
+    assert_eq!(
+        s.ack_with_folder_outcome(a, &id, &pending[0].0, &remote, None, None).unwrap(),
+        crate::store::AckOutcome::Applied
+    );
+    assert_eq!(s.queue_count(a, &id).unwrap(), 1, "dirty must stay 1 while second edit waits");
+    assert!(s.has_keys("dirty", a));
+    assert_eq!(s.queued_actions(a, &id).unwrap().len(), 1);
+
+    // Acking the second edit clears `dirty`, `pending`, and `pending-message`.
+    assert_eq!(
+        s.ack_with_folder_outcome(a, &id, &pending[1].0, &remote, None, None).unwrap(),
+        crate::store::AckOutcome::Applied
+    );
+    assert_eq!(s.queue_count(a, &id).unwrap(), 0);
+    for fam in ["dirty", "pending", "pending-message", "queued"] {
+        assert!(!s.has_keys(fam, a), "{fam} should be empty");
+    }
+}
+
+#[test]
+fn folder_job_skips_recheck_message_so_reconciliation_can_settle_deletion() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let locate_gone = Arc::new(AtomicBool::new(false));
+    let locate_gone_http = locate_gone.clone();
+    let r1_gets = Arc::new(AtomicUsize::new(0));
+    let r1_gets_http = r1_gets.clone();
+    let (url, _) = graph_fixture(move |method, path, _, body, _| match (method, path) {
+        ("POST", "/v1.0/me/messages/r1/move") => graph_error(403, "ErrorAccessDenied"),
+        ("GET", "/v1.0/me/messages/r1") => {
+            if locate_gone_http.load(Ordering::Relaxed) {
+                graph_error(404, "ErrorItemNotFound")
+            } else if r1_gets_http.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Preflight GET before POST /move sees r1 still in Junk.
+                (200, json!({"id": "r1", "parentFolderId": "junk-id"}))
+            } else {
+                // Follow-up reconciliation GET fails transiently so `recheck` stays.
+                graph_error(503, "ErrorServerBusy")
+            }
+        }
+        ("GET", "/v1.0/me/mailFolders/deleteditems") => (200, json!({"id": "trash-id"})),
+        ("POST", "/v1.0/$batch") => {
+            let responses: Vec<_> = body["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    json!({
+                        "id": r["id"],
+                        "status": 201,
+                        "body": {"id": "r2-in-trash", "parentFolderId": "trash-id"}
+                    })
+                })
+                .collect();
+            (200, json!({"responses": responses}))
+        }
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = outlook_account(&s, &url);
+    s.change_folders(
+        &a,
+        Some(&json!([
+            {"id": "inbox-id", "name": "Inbox", "role": "inbox"},
+            {"id": "trash-id", "name": "Deleted Items", "role": "trash", "verified": true},
+            {"id": "junk-id", "name": "Junk Email", "role": "junk", "verified": true}
+        ])),
+        None,
+    )
+    .unwrap();
+    for f in ["inbox-id", "trash-id", "junk-id"] {
+        s.folder_coverage(&a, f, &json!({"read": true, "move": true, "writable": true}))
+            .unwrap();
+    }
+
+    let mut m1 = mail("Refused move message");
+    m1["folder"] = json!("junk-id");
+    s.merge_remote(&a, "r1", &m1, &[]).unwrap();
+    let id1 = s.remote_id(&a, "r1").unwrap().unwrap();
+
+    let mut m2 = mail("Clean sibling in Inbox");
+    m2["folder"] = json!("inbox-id");
+    s.merge_remote(&a, "r2", &m2, &[]).unwrap();
+    let id2 = s.remote_id(&a, "r2").unwrap().unwrap();
+
+    // 1. Move m1 from Junk to Inbox; Graph refuses the move and follow-up locate returns 503.
+    // This leaves m1 in inbox-id carrying `recheck` with NO `dirty` count.
+    s.mail_action(&a, &id1, json!({"type":"move","value":"inbox-id"})).unwrap();
+    let cfg = s.config(&a).unwrap();
+    let _ = jobs::drain_at(&s, &a, &cfg, 100);
+    assert_eq!(s.record(&a, "Mail", &id1).unwrap()["folder"], "inbox-id");
+    assert_eq!(s.queue_count(&a, &id1).unwrap(), 0, "refused move cleared dirty");
+    assert!(s.rechecks(&a).unwrap().contains(&id1), "m1 carries recheck");
+
+    // 2. Run an offline folder operation on Inbox (move to Trash).
+    // m1 must be skipped under the record lock because it carries `recheck`;
+    // clean sibling m2 is committed normally.
+    let mut job = folder_op(&s, &a, "folder-check", &folder_body(&s, &a, "inbox-id"));
+    assert_eq!(job["phase"], "confirm");
+    job = folder_op(&s, &a, "folder-confirm", &job);
+    while job["more"] == true {
+        job = folder_op(&s, &a, "folder-step", &job);
+    }
+    assert_eq!(job["skipped"], 1, "m1 with recheck must be skipped by folder apply");
+    assert_eq!(job["committed"], 1, "clean m2 is committed");
+    assert_eq!(job["queued"], 1);
+    assert_eq!(s.queue_count(&a, &id1).unwrap(), 0, "no folder job queued on recheck message");
+    assert_eq!(s.queue_count(&a, &id2).unwrap(), 1);
+
+    // 3. Server now confirms m1 was deleted (404 ErrorItemNotFound).
+    // Reconciliation settles m1's deletion cleanly without being blocked by any folder job,
+    // and m2's folder job settles to Trash in the same drain.
+    locate_gone.store(true, Ordering::Relaxed);
+    let _ = jobs::drain_at(&s, &a, &cfg, 10_000);
+    assert!(s.mail_record(&a, &id1).unwrap().is_none(), "deleted m1 settled cleanly");
+    assert_eq!(s.record(&a, "Mail", &id2).unwrap()["folder"], "trash-id");
+    for fam in ["recheck", "pending", "pending-message", "dirty", "folder-job", "folder-target"] {
+        assert!(!s.has_keys(fam, &a), "{fam} should be empty after reconciliation and drain");
+    }
+}
+
 mod toolbar {
     use slint::ComponentHandle;
     use std::time::Duration;

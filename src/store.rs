@@ -1061,12 +1061,18 @@ impl Store {
         self.db.put(key(&["settings", "junk-filtered-hmac"]), value.as_bytes())?;
         Ok(())
     }
-    /// Profiles from before the per-message queue index list each queued
-    /// change under its message once, so a message's changes are found
-    /// without reading the whole queue.
+    /// Schema version for `settings/queue-index`:
+    /// - v1 (`"1"`): legacy `queued/<account>/<message>/<seq>` index (commit 9b73709)
+    /// - v2 (`"2"`): unified `pending-message/<account>/<message>/<seq>` index
+    const QUEUE_INDEX_VERSION: &'static [u8] = b"2";
+
+    /// Profiles from before the unified `pending-message` queue index (including
+    /// v1 profiles that wrote `settings/queue-index = "1"` for the old `queued`
+    /// family) list each queued change under its message once, so a message's
+    /// changes are found without reading the whole queue.
     fn index_queue(&self) -> Result<()> {
         let done = key(&["settings", "queue-index"]);
-        if self.db.get(&done)?.is_some() {
+        if self.db.get(&done)?.as_deref() == Some(Self::QUEUE_INDEX_VERSION) {
             return Ok(());
         }
         for row in self.rows(key(&["pending"])) {
@@ -1084,7 +1090,10 @@ impl Store {
                 self.db.put(index, &k)?;
             }
         }
-        self.db.put(done, b"1")?;
+        for row in self.rows(key(&["queued"])) {
+            self.db.delete(row?.0)?;
+        }
+        self.db.put(done, Self::QUEUE_INDEX_VERSION)?;
         Ok(())
     }
     /// Bareed 0.6.1 and earlier did not keep Outlook's conversation IDs.
@@ -6968,6 +6977,31 @@ impl Store {
         self.db.delete(key(&["settings", "queue-index"]))?;
         Ok(())
     }
+    /// Makes the profile look like a v1 queue-index profile (commit 9b73709):
+    /// `settings/queue-index = "1"`, legacy `queued` index populated, no
+    /// `pending-message` keys.
+    #[cfg(test)]
+    pub fn downgrade_queue_index_to_v1(&self) -> Result<()> {
+        for row in self.rows(key(&["pending-message"])) {
+            self.db.delete(row?.0)?;
+        }
+        for row in self.rows(key(&["pending"])) {
+            let (k, v) = row?;
+            let parts = split_key(&k);
+            let (Some(account), Some(seq)) = (parts.get(1), parts.get(2)) else { continue };
+            let id = val(&self.unpack(&v)?, "/message");
+            self.db.put(
+                key(&["queued", std::str::from_utf8(account)?, &id, std::str::from_utf8(seq)?]),
+                &k,
+            )?;
+        }
+        self.db.put(key(&["settings", "queue-index"]), b"1")?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn queue_index_marker(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self.db.get(key(&["settings", "queue-index"]))?)
+    }
     /// How many changes of message `id` wait for the server, by its count.
     #[cfg(test)]
     pub fn queue_count(&self, account: &str, id: &str) -> Result<u64> {
@@ -7247,11 +7281,13 @@ impl Store {
             let mut ctx = WriteBatchCtx::default();
             if kept_folder > 0 {
                 tx.delete(&marker)?;
-            } else if provider == "outlook" {
+            } else if matches!(provider.as_str(), "outlook" | "proton-native") {
                 // Keep a targeted recheck marker instead of resetting account-wide
-                // delta cursors: the next sync runs GET /me/messages/{remote} to
-                // settle authoritative folder/flags (or forget on 404/410) while
-                // preserving the remote identity so blocked-sender rules never refire.
+                // delta/event cursors: the next sync runs a targeted message lookup
+                // (GET /me/messages/{remote} on Graph, GET /mail/v4/messages/{remote}
+                // on native Proton) to settle authoritative folder/flags (or forget
+                // on 404/410/2501) while preserving the remote identity so
+                // blocked-sender rules never refire.
                 let has_remote = record
                     .as_ref()
                     .map(|b| self.unpack(b))
@@ -7480,8 +7516,9 @@ impl Store {
                     .iter()
                     .any(|(_, job)| kinds.contains(&val(job, "/action/type").as_str()))
             };
-            if val(&config, "/provider") == "outlook" {
-                let need_tab = note["classify"] == true || is_inbox_folder(&config, &folder);
+            if matches!(val(&config, "/provider").as_str(), "outlook" | "proton-native") {
+                let need_tab = val(&config, "/provider") == "outlook"
+                    && (note["classify"] == true || is_inbox_folder(&config, &folder));
                 let has_tab = place["inferenceClassification"]
                     .as_str()
                     .and_then(crate::focused::normalize)
@@ -9572,7 +9609,10 @@ impl Store {
                 || val(&old, "/localEdit") != t.edit
                 || old["pendingPurge"].is_string()
                 || j.mode == "read" && old["isRead"] == true
-                || a != "sample" && (t.remote.is_empty() || tx.get(key(&["dirty", a, id]))?.is_some())
+                || a != "sample"
+                    && (t.remote.is_empty()
+                        || tx.get(key(&["dirty", a, id]))?.is_some()
+                        || tx.get(key(&["recheck", a, id]))?.is_some())
             {
                 j.skipped += 1;
                 t.result = "skipped".into();
