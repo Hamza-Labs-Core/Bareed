@@ -9,6 +9,7 @@ pub mod imap;
 pub mod mime;
 pub mod net;
 pub mod oauth;
+mod proton;
 pub mod smtp;
 #[cfg(test)]
 pub mod fixtures;
@@ -18,6 +19,7 @@ mod tests;
 use crate::{store::val, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
+use std::sync::{Arc, Mutex};
 
 /// The provider may have delivered a message even though the call failed.
 #[derive(Debug)]
@@ -161,17 +163,18 @@ fn failure(e: &(dyn std::error::Error + 'static)) -> Value {
 pub const MAX_IPC_LINE: usize = 256 * 1024 * 1024;
 
 /// Newline-delimited JSON to and from the desktop process.
+#[derive(Clone)]
 pub struct Io {
+    input: Arc<Mutex<Box<dyn BufRead + Send>>>,
+    output: Arc<Mutex<Box<dyn Write + Send>>>,
     coordinate_refresh: bool,
-    input: Box<dyn BufRead + Send>,
-    output: Box<dyn Write + Send>,
 }
 impl Io {
     pub fn new(input: impl BufRead + Send + 'static, output: impl Write + Send + 'static) -> Self {
         Self {
+            input: Arc::new(Mutex::new(Box::new(input))),
+            output: Arc::new(Mutex::new(Box::new(output))),
             coordinate_refresh: false,
-            input: Box::new(input),
-            output: Box::new(output),
         }
     }
     /// Ask the desktop to serialize exchanges for this mailbox. A sibling
@@ -200,17 +203,21 @@ impl Io {
         }
     }
     pub fn emit(&mut self, v: &Value) -> Result<()> {
-        serde_json::to_writer(&mut self.output, v)?;
-        self.output.write_all(b"\n")?;
-        self.output.flush()?;
+        let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        serde_json::to_writer(&mut *output, v)?;
+        output.write_all(b"\n")?;
+        output.flush()?;
         Ok(())
     }
     pub fn receive(&mut self) -> Result<Value> {
         use std::io::Read;
-        let mut buf = Vec::new();
-        let n = (&mut self.input)
-            .take((MAX_IPC_LINE + 1) as u64)
-            .read_until(b'\n', &mut buf)?;
+        let mut buf = zeroize::Zeroizing::new(Vec::new());
+        let n = {
+            let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+            (&mut *input)
+                .take((MAX_IPC_LINE + 1) as u64)
+                .read_until(b'\n', &mut buf)?
+        };
         if n == 0 {
             return Err("Bareed closed the provider connection.".into());
         }
@@ -335,6 +342,50 @@ fn bulk_error(items: &[Value], e: &(dyn std::error::Error + 'static)) -> Vec<Val
     items.iter().map(|item| json!({
         "sequence": item["sequence"], "error": message, "review": review, "status": graph::status_of(e)
     })).collect()
+}
+/// The per-message change queue for providers without folder batches (Proton).
+pub(crate) fn queue_with(
+    io: &mut Io,
+    mut apply: impl FnMut(&mut Io, &str, &Value) -> Result<Value>,
+    mut locate: impl FnMut(&mut Io, &str) -> Result<Value>,
+) -> Result<()> {
+    io.emit(&json!({"ready":true}))?;
+    loop {
+        let job = io.receive()?;
+        if job.is_null() {
+            break;
+        }
+        if job.get("bulk").is_some() {
+            // Whole-folder jobs pause for review instead of guessing.
+            let items = bulk_items(&job)?;
+            let e: Box<dyn std::error::Error> = "Review: folder actions are not available for this account yet".into();
+            io.emit(&json!({"results": bulk_error(&items, e.as_ref())}))?;
+            continue;
+        }
+        if let Some(items) = job["batch"].as_array() {
+            let list: Vec<Value> = items
+                .iter()
+                .map(|j| match apply(io, &val(j, "/remote"), &j["action"]) {
+                    Ok(reply) => reply,
+                    Err(e) => failure(e.as_ref()),
+                })
+                .collect();
+            io.emit(&json!({"results": list}))?;
+            continue;
+        }
+        // Report each failure and keep going, so one bad message cannot
+        // reorder or block later changes.
+        let result = if job["reconcile"] == true {
+            locate(io, &val(&job, "/remote"))
+        } else {
+            apply(io, &val(&job, "/remote"), &job["action"])
+        };
+        match result {
+            Ok(reply) => io.emit(&reply)?,
+            Err(e) => io.emit(&failure(e.as_ref()))?,
+        }
+    }
+    io.emit(&json!({"ok":true}))
 }
 /// Runs the IMAP change queue. Each job is a bulk folder batch (`bulk`), a
 /// regular batch (`batch`), a change to replay (`remote`, `action`), or a
@@ -539,11 +590,16 @@ fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env)
     io.emit(&json!({"ok":true}))
 }
 
-pub fn run(io: &mut Io, data: Value, env: &Env) -> Result<()> {
+pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
     io.coordinate_refresh = data["coordinateRefresh"] == true;
     let op = val(&data, "/op");
     if op == "autoconfig" {
         return io.emit(&autoconfig::lookup(&val(&data, "/email"))?);
+    }
+    if data["config"]["provider"] == "proton-native" {
+        let result = proton::run(io, &data, env);
+        proton::wipe(&mut data["config"]);
+        return result;
     }
     let mut config = data["config"].clone();
     match val(&config, "/provider").as_str() {

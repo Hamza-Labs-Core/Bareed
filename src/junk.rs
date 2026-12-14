@@ -398,7 +398,11 @@ pub fn ensure_folder(provider: &str, folders: &mut Value) {
         f["role"] = json!(ROLE);
         return;
     }
-    let (id, name) = if provider == "outlook" { ("junkemail", "Junk Email") } else { ("Junk", "Junk") };
+    let (id, name) = match provider {
+        "outlook" => ("junkemail", "Junk Email"),
+        "proton-native" => ("4", "Spam"),
+        _ => ("Junk", "Junk"),
+    };
     // A folder of that name (or another top-level junk/spam name) the provider
     // listed is the one, whatever its role was.
     if let Some(f) = list
@@ -416,7 +420,7 @@ pub fn ensure_folder(provider: &str, folders: &mut Value) {
         return;
     }
     let mut folder = json!({"id":id,"name":name,"role":ROLE});
-    if provider != "outlook" {
+    if !matches!(provider, "outlook" | "proton-native") {
         folder["synthetic"] = json!(true);
     }
     list.push(folder);
@@ -576,6 +580,10 @@ mod tests {
         let mut none = json!([{"id":"INBOX","name":"INBOX","role":"inbox"}]);
         ensure_folder("proton", &mut none);
         assert_eq!(none[1], json!({"id":"Junk","name":"Junk","role":"junk","synthetic":true}));
+        let mut proton_native = json!([{"id":"0","name":"Inbox","role":"inbox"}]);
+        ensure_folder("proton-native", &mut proton_native);
+        assert_eq!(proton_native[1], json!({"id":"4","name":"Spam","role":"junk"}));
+        assert_eq!(synthetic(&json!({"provider":"proton-native","folders":[]})), None);
         assert_eq!(synthetic(&json!({"provider":"imap","folders":[]})).as_deref(), Some("Junk"));
         assert_eq!(synthetic(&json!({"provider":"imap","folders":listed})), None);
         assert_eq!(synthetic(&json!({"provider":"outlook","folders":[]})), None);

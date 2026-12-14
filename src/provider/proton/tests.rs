@@ -1,0 +1,1270 @@
+use super::*;
+use crate::{jobs, provider::fixtures, store::Store};
+use pgp::{
+    composed::{EncryptionCaps, KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder},
+    crypto::ecc_curve::ECCCurve,
+};
+use rand::{rngs::StdRng, SeedableRng};
+fn challenge() -> Value {
+    json!({"Code":1000,"Version":4,"Salt":"yKlc5/CvObfoiw==","Modulus":include_str!("test-modulus.asc"),"ServerEphemeral":B64.encode([7u8;256]),"SRPSession":"fixture"})
+}
+#[test]
+fn srp_vector() {
+    let info = challenge();
+    let (_, client, server) = srp::proof(&info, "abc123", &[42; 256]).unwrap();
+    assert_eq!(client, CLIENT);
+    assert_eq!(server, SERVER);
+    let mut invalid = info;
+    invalid["Modulus"] = json!(include_str!("test-modulus.asc").replace("W2z5", "W2z6"));
+    assert!(srp::proof(&invalid, "abc123", &[42; 256]).is_err());
+}
+pub(super) fn test_key(pass: &str) -> pgp::composed::SignedSecretKey {
+    let sub = SubkeyParamsBuilder::default()
+        .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
+        .can_encrypt(EncryptionCaps::All)
+        .passphrase(Some(pass.into()))
+        .build()
+        .unwrap();
+    SecretKeyParamsBuilder::default()
+        .key_type(KeyType::Ed25519Legacy)
+        .can_certify(true)
+        .can_sign(true)
+        .primary_user_id("Test <test@example.test>".into())
+        .passphrase(Some(pass.into()))
+        .subkeys(vec![sub])
+        .build()
+        .unwrap()
+        .generate(StdRng::seed_from_u64(31))
+        .unwrap()
+}
+fn config(base: &str) -> Value {
+    json!({"provider":"proton-native","email":"test@example.test","homeId":"user","id":"a","testEnv":{"proton":base},"oauth":{"uid":"uid","accessToken":"old","refreshToken":"first","keyPass":"abc"}})
+}
+fn api(c: &Value) -> Client {
+    Client::new(
+        c,
+        &Env {
+            https_only: false,
+            ..Default::default()
+        },
+    )
+}
+#[test]
+fn refused_and_verification() {
+    for code in [5003, 9001] {
+        let (base, log) = fixtures::http(move |_| {
+            (
+                422,
+                json!({"Code":code,"Details":{"HumanVerificationToken":"abc"}}).to_string(),
+            )
+        });
+        let err = api(&config(&base))
+            .get("/auth/v4/info")
+            .unwrap_err()
+            .to_string();
+        assert!(if code == 5003 {
+            err == REFUSED
+        } else {
+            err.contains("Incomplete Proton")
+        });
+        let log = log.lock().unwrap();
+        let headers = log[0].headers.to_lowercase();
+        assert!(
+            headers.contains("x-pm-appversion: bareed_")
+                && headers.contains("bareed/")
+                && headers.contains("https://bareed.hamzalabs.dev")
+        );
+    }
+}
+#[test]
+fn rotate_once_and_revoke() {
+    let barrier = std::sync::Barrier::new(2);
+    let (base, requests) = fixtures::http(move |r| {
+        let result = match r.path.as_str() {
+            "/core/v4/users" if r.headers.contains("Bearer old") => {
+                barrier.wait();
+                return (401, "{}".into());
+            }
+            "/core/v4/users" => json!({"Code":1000}),
+            "/auth/v4/refresh" => {
+                assert!(
+                    r.headers.to_lowercase().contains("x-pm-uid: uid")
+                        && !r.headers.to_lowercase().contains("authorization:")
+                );
+                json!({"Code":1000,"UID":"uid","AccessToken":"new","RefreshToken":"second"})
+            }
+            "/auth/v4" => json!({"Code":1000}),
+            "/core/v4/labels?Type=1" | "/core/v4/labels?Type=3" => json!({"Code":1000,"Labels":[]}),
+            "/core/v4/labels" => json!({"Code":1000}),
+            _ => return (404, "{}".into()),
+        };
+        (200, result.to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+    std::thread::scope(|scope| {
+        for name in ["One", "Two"] {
+            let s = &store;
+            scope.spawn(move || {
+                jobs::execute(s, "a", json!({"op":"folder","body":{"name":name}})).unwrap();
+            });
+        }
+    });
+    assert_eq!(
+        store.config("a").unwrap()["oauth"]["refreshToken"],
+        "second"
+    );
+    assert!(!store
+        .merge_credentials(
+            "a",
+            &json!({"oauth":{"refreshToken":"stale"}}),
+            Some("first")
+        )
+        .unwrap());
+    jobs::execute(&store, "a", json!({"op":"remove-account"})).unwrap();
+    assert!(store.config("a").is_err());
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.path == "/auth/v4/refresh")
+            .count(),
+        1
+    );
+    assert!(requests
+        .iter()
+        .any(|r| r.method == "DELETE" && r.headers.contains("Bearer new")));
+}
+#[test]
+fn folders_and_incremental_events() {
+    let (base, log) = fixtures::http(|r| {
+        let mut reply = match r.path.as_str() {
+            "/core/v4/users" => json!({}),
+            "/core/v4/labels?Type=3" => json!({"Labels":[{"ID":"work","Name":"Work"}]}),
+            "/core/v4/labels?Type=1" => json!({"Labels":[{"ID":"tag","Name":"Blue"}]}),
+            "/core/v4/events/latest" => json!({"EventID":"one"}),
+            "/mail/v4/messages"
+                if r.body.contains("\"LabelID\":\"5\"") && !r.body.contains("EndID") =>
+            {
+                let messages = (0..100)
+                    .map(
+                        |i| json!({"ID":format!("m{i}"),"Time":1700000000,"LabelIDs":["work","5"]}),
+                    )
+                    .collect::<Vec<_>>();
+                json!({"Messages":messages})
+            }
+            "/mail/v4/messages" if r.body.contains("\"LabelID\":\"5\"") => {
+                json!({"Messages":[{"ID":"msg","Subject":"secret","Time":1700000000,"LabelIDs":["work","tag","5","10"]}]})
+            }
+            "/mail/v4/messages" => json!({"Messages":[]}),
+            "/core/v4/events/one" => json!({"EventID":"two","More":1}),
+            "/core/v4/events/two" => json!({"EventID":"three","More":0}),
+            "/core/v4/events/three" => {
+                json!({"EventID":"four","Messages":[{"Action":0,"ID":"msg"}]})
+            }
+            _ => return (404, "{}".into()),
+        };
+        reply["Code"] = json!(1000);
+        (200, reply.to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    let id = store.remote_id("a", "msg").unwrap().unwrap();
+    let msg = store.record("a", "Mail", &id).unwrap();
+    assert_eq!(msg["folder"], "work");
+    assert_eq!(msg["categories"], json!(["Blue"]));
+    assert_eq!(msg["flagged"], true);
+    for folder in ["5", "10"] {
+        assert_eq!(
+            store
+                .mail("a", folder, "secret", 0, false, false, &|| false)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    let patch = json!({"body":{"content":"fresh"},"protonSignature":"Signature verified"});
+    store.cache_proton_body("a", &id, "msg", &patch).unwrap();
+    assert_eq!(
+        store.record("a", "Mail", &id).unwrap()["body"]["content"],
+        "fresh"
+    );
+    assert_eq!(store.cursors("a").unwrap()["proton"], "three");
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    assert!(store.remote_id("a", "msg").unwrap().is_none());
+    assert!(store.cache_proton_body("a", &id, "msg", &patch).is_err());
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path.ends_with("/latest"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn actions_and_empty_respect_folder_membership() {
+    let (base, log) = fixtures::http(|r| {
+        let headers = r.headers.to_ascii_lowercase();
+        assert!(headers.contains("x-pm-appversion: bareed_"));
+        let result = match r.path.as_str() {
+            "/core/v4/labels?Type=1" => json!({"Code":1000,"Labels":[{"Name":"Blue","ID":"tag"}]}),
+            "/mail/v4/messages" => {
+                assert_eq!(r.method, "POST");
+                assert!(headers.contains("x-http-method-override: get"));
+                json!({"Code":1000,"Messages":[{"ID":"trash","LabelIDs":["3"]},{"ID":"moved","LabelIDs":["0"]}]})
+            }
+            "/mail/v4/messages/read"
+            | "/mail/v4/messages/unread"
+            | "/mail/v4/messages/label"
+            | "/mail/v4/messages/unlabel"
+            | "/mail/v4/messages/delete"
+                if r.method == "PUT" =>
+            {
+                json!({"Code":1000})
+            }
+            _ => return (404, "{}".into()),
+        };
+        (200, result.to_string())
+    });
+    let api = api(&config(&base));
+    for (action, value, route, label) in [
+        ("mark read", "", "read", ""),
+        ("mark unread", "", "unread", ""),
+        ("flag", "", "label", "10"),
+        ("unflag", "", "unlabel", "10"),
+        ("move", "3", "label", "3"),
+        ("delete", "", "label", "3"),
+        ("categorize", "Blue", "label", "tag"),
+        ("uncategorize", "Blue", "unlabel", "tag"),
+    ] {
+        api.apply("m", &json!({"type":action,"value":value}))
+            .unwrap();
+        let log = log.lock().unwrap();
+        let req = log.last().unwrap();
+        assert_eq!(req.method, "PUT");
+        assert_eq!(req.path, format!("/mail/v4/messages/{route}"));
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["IDs"], json!(["m"]));
+        assert_eq!(val(&body, "/LabelID"), label);
+    }
+    assert!(api.purge("0", None).is_err());
+    assert!(api.purge("3", Some("moved")).is_err());
+    api.purge("3", None).unwrap();
+    let log = log.lock().unwrap();
+    let deletes = log
+        .iter()
+        .filter(|r| r.path.ends_with("/delete"))
+        .collect::<Vec<_>>();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&deletes[0].body).unwrap()["CurrentLabelID"],
+        "3"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&deletes[0].body).unwrap()["IDs"],
+        json!(["trash"])
+    );
+}
+const CLIENT:&str="6QPZujeP7F4td6FhNih+HGkL5JNXrzIIfd/qiOlNVayydgRr5xC+QCPeqDpyAx0lkRvM6AkQfNi3ty+JovWs6Hmy+c9SoKkXB/DKObdKVHj0SSFCLrFMTl9/e4DJy4ENcqg0r7imXbUUp3f3YpDnhHeGHCtb+RYa9eqQ6CPOfKNvUFGvUIGEAsFN9MPTbAPp2FurXBE5+8wEYSfC4vW9gnhoMtNcIUA+2zqwMV2KEd8zApcYIOWEFnktzRCwa2k60pfIXOsb8jZyvv/auXFoo+oohgdN4OWPafHnypH0dPCOlDvz5emrOoj+8bT0+7zdcKwH09dtCyp3gf0g8jqGNw==";
+const SERVER:&str="xnPjKuGkZO2pnu5yFiCM1aGzFjpHPA8AfF75JBTs1xkhPMz4FWuUn9/5XzjO/DPvOtHmW2rZJXrLDDEyxWViNnrAsxPq/IpbsvHFTACRHMMF3hqKDt5QD5ovPcZuERwL4b4JibLdabnvr6Ghyhin33KScI8EDxCZi3T/ub2FefqMtNB80vU/ix8A594WbyJuPpLyIAHiSXW2OF3aYZvOfi67qcyWaHSIiRsqgW9eUFwSn4Y66PJLva8o0Ti3k2u/qXttY3DsB4FBO8sGaxrsgcNu/ctABGJVMN2eYSfwn8gKevF9/92KKScjNZi93px01NLOhKpkLRCsiAuM1EGfXw==";
+#[test]
+fn login_unlock_sign_and_send() {
+    let hash = srp::hash("mailbox", &[0; 16]).unwrap();
+    let secret = test_key(&hash[29..]);
+    let armored = secret.to_armored_string(Default::default()).unwrap();
+    let public = secret
+        .to_public_key()
+        .to_armored_string(Default::default())
+        .unwrap();
+    let key = json!({"ID":"key","Primary":1,"Active":1,"PrivateKey":armored});
+    let user = json!({"User":{"ID":"user","Keys":[key]}});
+    let mut plain = secret;
+    plain
+        .primary_key
+        .remove_password(&pgp::types::Password::from(&hash[29..]))
+        .unwrap();
+    let mut encrypted = pgp::composed::MessageBuilder::from_bytes("", b"verified text".to_vec())
+        .seipd_v1(
+            rand::rngs::OsRng,
+            pgp::crypto::sym::SymmetricKeyAlgorithm::AES256,
+        );
+    let pk = plain.to_public_key();
+    // Modern address keys use an encrypted token with a detached user signature.
+    let mut token = pgp::composed::MessageBuilder::from_bytes("", hash.as_bytes()[29..].to_vec())
+        .seipd_v1(
+            rand::rngs::OsRng,
+            pgp::crypto::sym::SymmetricKeyAlgorithm::AES256,
+        );
+    token
+        .encrypt_to_key(rand::rngs::OsRng, &pk.public_subkeys[0].key)
+        .unwrap();
+    let mut address_key = key.clone();
+    address_key["Token"] = json!(token
+        .to_armored_string(rand::rngs::OsRng, Default::default())
+        .unwrap());
+    let signature = pgp::composed::DetachedSignature::sign_binary_data(
+        rand::rngs::OsRng,
+        &plain.primary_key,
+        &pgp::types::Password::empty(),
+        pgp::crypto::hash::HashAlgorithm::Sha256,
+        &hash.as_bytes()[29..],
+    )
+    .unwrap();
+    address_key["Signature"] = json!(signature.to_armored_string(Default::default()).unwrap());
+    encrypted
+        .encrypt_to_key(rand::rngs::OsRng, &pk.public_subkeys[0].key)
+        .unwrap();
+    encrypted.compression(pgp::types::CompressionAlgorithm::ZIP);
+    encrypted.sign(
+        &plain.primary_key,
+        pgp::types::Password::empty(),
+        pgp::crypto::hash::HashAlgorithm::Sha256,
+    );
+    encrypted.sign(
+        &plain.primary_key,
+        pgp::types::Password::empty(),
+        pgp::crypto::hash::HashAlgorithm::Sha256,
+    );
+    let body = encrypted
+        .to_armored_string(rand::rngs::OsRng, Default::default())
+        .unwrap();
+    let users = user.clone();
+    let (base, log) = fixtures::http(move |r| {
+        let mut result = match r.path.as_str() {
+            "/auth/v4/info" => challenge(),
+            "/auth/v4" => {
+                let data: Value = serde_json::from_str(&r.body).unwrap();
+                assert_eq!(data["ClientProof"], CLIENT);
+
+                json!({"UID":"uid","ServerProof":SERVER,"AccessToken":"access","RefreshToken":"refresh","PasswordMode":2,"2FA":{"Enabled":1}})
+            }
+            "/auth/v4/2fa" => {
+                assert!(r.body.contains("654321"));
+                json!({})
+            }
+            "/core/v4/users" => user.clone(),
+            "/core/v4/keys/salts" => {
+                json!({"KeySalts":[{"ID":"key","KeySalt":B64.encode([0;16])}]})
+            }
+            "/core/v4/addresses" => {
+                json!({"Addresses":[{"ID":"address","Send":1,"Status":1,"Email":"test@example.test","Keys":[address_key]}]})
+            }
+            "/core/v4/labels?Type=1" | "/core/v4/labels?Type=3" => json!({"Labels":[]}),
+            "/mail/v4/messages/m" => {
+                json!({"Message":{"Sender":{"Address":"rotated@example.test"},"Body":body}})
+            }
+            "/mail/v4/messages" => {
+                let draft: Value = serde_json::from_str(&r.body).unwrap();
+                assert_eq!(draft["Message"]["AddressID"], "address");
+                assert!(draft["AttachmentKeyPackets"].is_object());
+                json!({"Message":{"ID":"draft"}})
+            }
+            "/mail/v4/attachments" => {
+                assert!(
+                    r.body.contains("KeyPackets")
+                        && r.body.contains("DataPacket")
+                        && r.body.contains("Signature")
+                );
+                assert!(!r.body.contains("private attachment"));
+                assert!(r
+                    .body
+                    .contains("name=\"Disposition\"\r\n\r\nattachment\r\n"));
+                json!({"Attachment":{"ID":"file"}})
+            }
+            "/mail/v4/messages/draft" if r.method == "PUT" => {
+                json!({"Message":{"ID":"draft","Attachments":[{"ID":"old"}]}})
+            }
+            "/mail/v4/attachments/old?MessageID=draft" if r.method == "DELETE" => json!({}),
+            "/mail/v4/messages/draft" if r.body.contains("lost@example.test") => {
+                return (0, String::new())
+            }
+            "/mail/v4/messages/draft" if r.body.contains("reject@example.test") => {
+                return (422, json!({"Code":2001}).to_string())
+            }
+            "/mail/v4/messages/draft" => {
+                let request: Value = serde_json::from_str(&r.body).unwrap();
+                for p in request["Packages"].as_array().unwrap() {
+                    if p["Type"] == 4 {
+                        let data = B64.decode(val(p, "/Body")).unwrap();
+                        let key = B64.decode(val(p, "/BodyKey/Key")).unwrap();
+                        let clear = pgp::composed::Message::from_bytes(&data[..])
+                            .unwrap()
+                            .decrypt_with_session_key(pgp::composed::PlainSessionKey::V3_4 {
+                                sym_alg: pgp::crypto::sym::SymmetricKeyAlgorithm::AES256,
+                                key: key.into(),
+                            })
+                            .unwrap();
+                        assert!(!clear.is_signed());
+                    }
+                }
+                json!({"Sent":{"ID":"sent"}})
+            }
+            p if p.starts_with("/core/v4/keys?Email=keyless") => {
+                json!({"RecipientType":1,"Keys":[]})
+            }
+            p if p.starts_with("/core/v4/keys?Email=inline") => {
+                json!({"RecipientType":2,"Keys":[{"Flags":3,"PublicKey":public}]})
+            }
+            p if p.starts_with("/core/v4/keys?Email=rotated") => {
+                json!({"RecipientType":1,"Keys":[{"Flags":1,"PublicKey":public}]})
+            }
+            p if p.starts_with("/core/v4/keys?Email=outside") => {
+                json!({"RecipientType":2,"Keys":[]})
+            }
+            p if p.starts_with("/core/v4/keys?Email=") => {
+                json!({"RecipientType":1,"Keys":[{"Flags":3,"PublicKey":public}]})
+            }
+            _ => return (404, "{}".into()),
+        };
+        result["Code"] = json!(1000);
+        (200, result.to_string())
+    });
+    let c = json!({"testEnv":{"proton":base},"email":"test","password":"abc123"});
+    let mut api = api(&c);
+    api.prompt = Some(|kind, _| {
+        Ok(Zeroizing::new(
+            match kind {
+                "totp" => "654321",
+                "mailbox" => "mailbox",
+                _ => panic!(),
+            }
+            .into(),
+        ))
+    });
+    let saved = api.login(&c).unwrap();
+    assert!(!saved.to_string().contains("mailbox") && !saved.to_string().contains("abc123"));
+    let m = api.fetch(&users, "m", false).unwrap();
+    assert_eq!(m["protonSignature"], "Signature verified");
+    assert_eq!(m["body"]["content"], "verified text");
+    assert!(api.lookup("rotated@example.test", true).is_err());
+    let draft = json!({"to":"test@example.test","subject":"Subject","body":"private message","protonDraft":"draft"});
+    assert_eq!(
+        api.submit(&users, &draft, false).unwrap()["protonDraft"],
+        "draft"
+    );
+    for email in ["test@example.test", "outside@example.test"] {
+        api.submit(
+            &users,
+            &json!({"to":email,"subject":"Subject","body":"private message","attachments":[
+                {"name":"test.txt","contentType":"text/plain","contentBytes":B64.encode("private attachment")}
+            ]}),
+            true,
+        )
+        .unwrap();
+    }
+    let err = api
+        .submit(
+            &users,
+            &json!({"to":"lost@example.test","body":"check delivery"}),
+            true,
+        )
+        .unwrap_err();
+    assert!(err.is::<Uncertain>());
+    let rejected = api
+        .submit(&users, &json!({"to":"reject@example.test"}), true)
+        .unwrap_err();
+    assert!(rejected.is::<crate::provider::smtp::Permanent>());
+    assert!(api
+        .submit(&users, &json!({"to":"keyless@example.test"}), true)
+        .is_err());
+    api.submit(&users,&json!({"to":"outside@example.test, inline@example.test, TEST@example.test","cc":"test@example.test","body":"text","html":"<b>text</b>","attachments":[{"name":"test.txt","contentBytes":B64.encode("private attachment"),"isInline":true}]}),true).unwrap();
+    let last: Value = serde_json::from_str(&log.lock().unwrap().last().unwrap().body).unwrap();
+    let mixed = last["Packages"].as_array().unwrap();
+    assert_eq!(mixed.len(), 3);
+    assert_eq!(
+        mixed
+            .iter()
+            .map(|p| p["Type"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 4, 8]
+    );
+    assert_eq!(mixed[2]["MIMEType"], "text/plain");
+    assert!(mixed[2].get("BodyKey").is_none());
+    assert!(mixed[0]["Addresses"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()["AttachmentKeyPackets"]["file"]
+        .is_string());
+    assert!(mixed[1]["AttachmentKeys"]["file"]["Key"].is_string());
+    let recipient = &mixed[2]["Addresses"]["inline@example.test"];
+    assert!(recipient["AttachmentKeyPackets"]["file"].is_string());
+    let mut packet = B64.decode(val(recipient, "/BodyKeyPacket")).unwrap();
+    packet.extend(B64.decode(val(&mixed[2], "/Body")).unwrap());
+    let mut msg = pgp::composed::Message::from_bytes(&packet[..])
+        .unwrap()
+        .decrypt(&pgp::types::Password::from(&hash[29..]), &plain)
+        .unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut msg, &mut text).unwrap();
+    assert_eq!(text, "text");
+    msg.verify(&pk.primary_key).unwrap();
+    assert_eq!(mixed[0]["Addresses"].as_object().unwrap().len(), 1);
+    assert_ne!(mixed[0]["Body"], mixed[1]["Body"]);
+    let requests = log.clone();
+    let log = log.lock().unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|r| r.path.ends_with("/draft") && r.body.contains("lost@example.test"))
+            .count(),
+        1
+    );
+    let pkgs: Vec<_> = log
+        .iter()
+        .filter(|r| {
+            r.path.ends_with("/draft")
+                && r.method == "POST"
+                && !r.body.contains("lost@example.test")
+                && !r.body.contains("reject@example.test")
+                && !r.body.contains("inline@example.test")
+        })
+        .map(|r| serde_json::from_str::<Value>(&r.body).unwrap()["Packages"][0].clone())
+        .collect();
+    assert_eq!(pkgs.len(), 2);
+    assert!(pkgs[0]["BodyKey"].is_null());
+    assert!(pkgs[0]["Addresses"]["test@example.test"]["AttachmentKeyPackets"]["file"].is_string());
+    assert!(pkgs[1]["AttachmentKeys"]["file"]["Key"].is_string());
+    assert_eq!(pkgs[1]["Addresses"]["outside@example.test"]["Type"], 4);
+    assert!(pkgs[1]["BodyKey"]["Key"].is_string());
+    let mut bytes = B64
+        .decode(
+            pkgs[0]["Addresses"]["test@example.test"]["BodyKeyPacket"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    bytes.extend(B64.decode(pkgs[0]["Body"].as_str().unwrap()).unwrap());
+    let mut clear = pgp::composed::Message::from_bytes(&bytes[..])
+        .unwrap()
+        .decrypt(&pgp::types::Password::from(&hash[29..]), &plain)
+        .unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut clear, &mut text).unwrap();
+    assert_eq!(text, "private message");
+    clear.verify(&pk.primary_key).unwrap();
+    drop(log);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let mut account = config(&base);
+    account["oauth"] = saved["oauth"].clone();
+    store.save_config("a", &account).unwrap();
+    let before = requests.lock().unwrap().len();
+    let result = jobs::execute(
+        &store,
+        "a",
+        json!({"op":"send","body":{"to":"reject@example.test","body":"attempt","subject":"first"}}),
+    )
+    .unwrap();
+    assert_ne!(result["uncertain"], true);
+    let id = required(&result, "/draftId").unwrap();
+    let mut saved = store.record("a", "drafts", &id).unwrap();
+    assert_eq!(saved["protonDraft"], "draft");
+    saved["to"] = json!("outside@example.test");
+    let result = jobs::execute(&store, "a", json!({"op":"send","body":saved})).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(
+        requests.lock().unwrap()[before..]
+            .iter()
+            .filter(|r| r.method == "POST" && r.path == "/mail/v4/messages")
+            .count(),
+        1
+    );
+}
+
+// ProtonMail/go-srp srp_test.go TestSRPauth, math/rand seed 42.
+#[test]
+fn official_go_srp_vector() {
+    let mut info = challenge();
+    info["ServerEphemeral"]=json!("l13IQSVFBEV0ZZREuRQ4ZgP6OpGiIfIjbSDYQG3Yp39FkT2B/k3n1ZhwqrAdy+qvPPFq/le0b7UDtayoX4aOTJihoRvifas8Hr3icd9nAHqd0TUBbkZkT6Iy6UpzmirCXQtEhvGQIdOLuwvy+vZWh24G2ahBM75dAqwkP961EJMh67/I5PA5hJdQZjdPT5luCyVa7BS1d9ZdmuR0/VCjUOdJbYjgtIH7BQoZs+KacjhUN8gybu+fsycvTK3eC+9mCN2Y6GdsuCMuR3pFB0RF9eKae7cA6RbJfF1bjm0nNfWLXzgKguKBOeF3GEAsnCgK68q82/pq9etiUDizUlUBcA==");
+    let a=B64.decode("sZJW0Jr9ysC6dIn/J+1va1fjqD8CFsHUDkFE8/1HiUlhEI5lFzhuBSuOgiYjyQU/J15wKeGydFtawi3copbncXAcHKEA2ge2LGlfiC3N2gDhhygQDL79/hJXW0ngw3uu88TG4wztipcWBmJ4WkZDqjyQPO1CihBRp4IbiK6vCxuOx6LPeVV8h6IuzgSsGt0TrI9tVOrrHP5PjD7W6D6EutxM42+9S57ngY50TuWCb57aj+EpGfn0HbQCvHXTYT8IWAebcODLGoQ1hYhMFNbADFulOw2fnwx6YZtCdk2b199Snd0JupI+NNnJCVLyhBRbn+hytEufu5cbv2Sxln+MUw==").unwrap().try_into().unwrap();
+    let (_, client, server) = srp::proof(&info, "abc123", &a).unwrap();
+    assert_eq!(client,"Qb+1+jEqHRqpJ3nEJX2FEj0kXgCIWHngO0eT4R2Idkwke/ceCIUmQa0RfTYU53ybO1AVergtb7N0W/3bathdHT9FAHhy0vDGQDg/yPnuUneqV76NuU+pQHnO83gcjmZjDq/zvRRSD7dtIORRK97xhdR9W9bG5XRGr2c9Zev40YVcXgUiNUG/0zHSKQfEhUpMKxdauKtGC+dZnZzU6xaU0qvulYEsraawurRf0b1VXwohM6KE52Fj5xlS2FWZ3Mg0WIOC5KW5ziI6QirEUDK2pH/Rxvu4HcW9aMuppUmHk9Bm6kdg99o3vl0G7OgmEI7y6iyEYmXqH44XGORJ2sDMxQ==");
+    assert_eq!(server,"SLCSIClioSAtozauZZzcJuVPyY+MjnxfJSgEe9y6RafgjlPqnhQTZclRKPGsEhxVyWan7PIzhL+frPyZNaE1QaV5zbqz1yf9RXpGyTjZwU3FuVCJpkhp6iiCK3Wd2SemxawFXC06dgAdJ7I3HKvfkXeMANOUUh5ofjnJtXg42OGp4x1lKoFcH+IbB/CvRNQCmRTyhOiBJmZyUFwxHXLT/h+PlD0XSehcyybIIBIsscQ7ZPVPxQw4BqlqoYzTjjXPJxLxeQUQm2g9bPzT+izuR0VOPDtjt+dXrWny90k2nzS0Bs2YvNIqbJn1aQwFZr42p/O1I9n5S3mYtMgGk/7b1g==");
+}
+
+#[test]
+fn verification_replays_only_challenged_request() {
+    for (path, method) in [
+        ("/auth/v4/info", "captcha"),
+        ("/mail/v4/messages/draft", "email"),
+    ] {
+        let (base, requests) = fixtures::http(move |r| {
+            if r.path == "/core/v4/users/code" {
+                assert!(r.body.contains("dest@example.test"));
+                return (200, json!({"Code":1000}).to_string());
+            }
+            assert_eq!(r.path, path);
+            let headers = r.headers.to_lowercase();
+            if !headers.contains("x-pm-human-verification-token:") {
+                return (422,json!({"Code":9001,"Details":{"HumanVerificationMethods":[method],"HumanVerificationToken":"challenge","WebUrl":"https://verify.proton.me/challenge"}}).to_string());
+            }
+            assert!(headers.contains(&format!("x-pm-human-verification-token-type: {method}")));
+            assert!(headers.contains(if method == "captcha" {
+                "token: solved"
+            } else {
+                "token: dest@example.test:123456"
+            }));
+            (200, json!({"Code":1000}).to_string())
+        });
+        let mut client = api(&config(&base));
+        client.prompt = Some(|kind, _| {
+            Ok(Zeroizing::new(
+                match kind {
+                    "captcha" => "solved",
+                    "address" => "dest@example.test",
+                    "email" => "123456",
+                    _ => panic!(),
+                }
+                .into(),
+            ))
+        });
+        client.request("POST", path, json!({"test":1})).unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests.first().unwrap().body,
+            requests.last().unwrap().body
+        );
+    }
+    for bad in [
+        "http://verify.proton.me",
+        "https://verify.proton.me.attacker.test",
+        "https://verify.proton.me@attacker.test",
+        "https://verify.proton.me:9443/",
+    ] {
+        assert!(!crate::proton_prompt::allowed(bad))
+    }
+}
+
+#[test]
+fn forged_server_proof_is_rejected_before_credentials() {
+    let (base, log) = fixtures::http(|r| {
+        (
+            200,
+            if r.path.ends_with("info") {
+                challenge()
+            } else {
+                json!({"Code":1000,"ServerProof":"forged"})
+            }
+            .to_string(),
+        )
+    });
+    let mut c = config(&base);
+    c["password"] = json!("abc123");
+    assert!(api(&c)
+        .login(&c)
+        .unwrap_err()
+        .to_string()
+        .contains("server proof"));
+    assert_eq!(log.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn expired_revoke_and_mid_operation_refresh() {
+    for op in ["revoke", "folder"] {
+        let (base, log) = fixtures::http(|r| {
+            if r.path == "/auth/v4/refresh" {
+                assert!(r.headers.to_lowercase().contains("x-pm-uid: uid"));
+                return (
+                    200,
+                    json!({"Code":1000,"UID":"uid","AccessToken":"new","RefreshToken":"second"})
+                        .to_string(),
+                );
+            }
+            if r.path != "/core/v4/users" && r.headers.contains("Bearer old") {
+                return (401, "{}".into());
+            }
+            (200, json!({"Code":1000,"Labels":[]}).to_string())
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        store.save_config("a", &config(&base)).unwrap();
+        let req = if op == "revoke" {
+            json!({"op":"remove-account"})
+        } else {
+            json!({"op":"folder","body":{"name":"work"}})
+        };
+        let answer = jobs::execute(&store, "a", req).unwrap();
+        assert!(answer["notice"].is_null());
+        let log = log.lock().unwrap();
+        assert_eq!(
+            log.iter().filter(|r| r.path.ends_with("refresh")).count(),
+            1
+        );
+        assert!(log.last().unwrap().headers.contains("Bearer new"));
+    }
+}
+#[test]
+fn local_draft_survives_offline_and_removal_warns() {
+    let (base, _) = fixtures::http(|_| (503, "{}".into()));
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+    let saved =
+        jobs::execute(&store, "a", json!({"op":"draft","body":{"body":"offline"}})).unwrap();
+    assert!(
+        saved["draftId"].is_string() && saved["revision"].is_number(),
+        "{saved}"
+    );
+    let again=jobs::execute(&store,"a",json!({"op":"draft","body":{"id":saved["draftId"],"revision":saved["revision"],"body":"edited"}})).unwrap();
+    assert_eq!(again["draftId"], saved["draftId"]);
+    assert!(
+        jobs::execute(&store, "a", json!({"op":"remove-account"})).unwrap()["notice"].is_string()
+    );
+}
+
+#[test]
+fn partial_events_reload_metadata_and_remove_missing_messages() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let changed = AtomicBool::new(false);
+    let (base, _) = fixtures::http(move |r| {
+        let mut payload = match r.path.as_str() {
+            "/core/v4/users" => json!({}),
+            "/core/v4/labels?Type=3" if changed.load(Ordering::Relaxed) => {
+                json!({"Labels":[{"ID":"new","Name":"Work"}]})
+            }
+            "/core/v4/labels?Type=1" | "/core/v4/labels?Type=3" => json!({"Labels":[]}),
+            "/core/v4/events/start" => {
+                changed.store(true, Ordering::Relaxed);
+                json!({"EventID":"end","Labels":[{"ID":"new"}],"Messages":[{"ID":"one","Action":2,"Message":{"Time":1,"LabelIDs":["0"]}},{"ID":"two","Action":3,"Message":{"LabelIDsAdded":["new"]}},{"ID":"gone","Action":3}]})
+            }
+            "/mail/v4/messages/gone" => return (422, json!({"Code":2501}).to_string()),
+            "/mail/v4/messages/one" | "/mail/v4/messages/two" => {
+                json!({"Message":{"ID":r.path.rsplit('/').next(),"Time":1700000000,"Subject":"kept","Sender":{"Address":"sender@test.example"},"ConversationID":"conversation","LabelIDs":["new","7","0"],"NumAttachments":2}})
+            }
+            _ => return (404, "{}".into()),
+        };
+        payload["Code"] = json!(1000);
+        (200, payload.to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+    store.set_cursor("a", "proton", &json!("start")).unwrap();
+    store
+        .merge_remote(
+            "a",
+            "gone",
+            &json!({"folder":"0","remote":"gone","subject":"old","protonBody":true}),
+            &[],
+        )
+        .unwrap();
+    for id in ["one", "two"] {
+        seed_cached(&store, id, false);
+    }
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    for remote in ["one", "two"] {
+        let id = store.remote_id("a", remote).unwrap().unwrap();
+        let m = store.record("a", "Mail", &id).unwrap();
+        assert_eq!(m["folder"], "new");
+        check_cache(&m, remote == "two");
+        assert_eq!(m["subject"], "kept");
+        assert_eq!(m["conversationId"], "conversation");
+        assert_eq!(m["hasAttachments"], true);
+        assert_eq!(m["protonSent"], true);
+    }
+    assert!(store.remote_id("a", "gone").unwrap().is_none());
+}
+
+#[test]
+fn refresh_rebuild_retries_stale_page_and_prunes_deleted_folder() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pages = AtomicUsize::new(0);
+    let (base, log) = fixtures::http(move |r| {
+        let mut v = match r.path.as_str() {
+            "/core/v4/users" => json!({}),
+            "/core/v4/events/before" => json!({"Refresh":1}),
+            "/core/v4/events/latest" => json!({"EventID":"now"}),
+            "/core/v4/events/now" => json!({"EventID":"after","Messages":[{"ID":"m2","Action":0}]}),
+            "/core/v4/labels?Type=3" | "/core/v4/labels?Type=1" => json!({"Labels":[]}),
+            "/mail/v4/messages" if r.body.contains("\"LabelID\":\"5\"") => {
+                let query: Value = serde_json::from_str(&r.body).unwrap();
+                let headers = r.headers.to_ascii_lowercase();
+                assert_eq!(r.method, "POST");
+                assert!(headers.contains("x-http-method-override: get"));
+                assert!(headers.contains(concat!("x-pm-appversion: bareed_", env!("CARGO_PKG_VERSION"))));
+                assert_eq!(query["Sort"], "ID");
+                assert!(query.get("Page").is_none());
+                match pages.fetch_add(1, Ordering::SeqCst) {
+                    0 => json!({"Stale":1}),
+                    1 => {
+                        json!({"Messages":(0..100).map(|i|json!({"ID":format!("m{i}"),"LabelIDs":["5","0"],"Time":123456})).collect::<Vec<_>>()})
+                    }
+                    _ => {
+                        assert_eq!(query["EndID"], "m99");
+                        // m2 disappeared after the first page. The boundary is inclusive.
+                        json!({"Messages":[{"ID":"m99","LabelIDs":["5","0"],"Time":123456},{"ID":"m100","LabelIDs":["5","0"],"Time":123456}]})
+                    }
+                }
+            }
+            "/mail/v4/messages" => json!({"Messages":[]}),
+            _ => return (404, "{}".into()),
+        };
+        v["Code"] = json!(1000);
+        (200, v.to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let mut c = config(&base);
+    c["folders"] = json!([{"id":"deleted","name":"Old"}]);
+    store.save_config("a", &c).unwrap();
+    store.set_cursor("a", "proton", &json!("before")).unwrap();
+    store
+        .merge_remote(
+            "a",
+            "old",
+            &json!({"folder":"deleted","remote":"old","protonBody":true}),
+            &[],
+        )
+        .unwrap();
+    seed_cached(&store, "m0", true);
+    seed_cached(&store, "m1", false);
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    for remote in ["m0", "m1"] {
+        let id = store.remote_id("a", remote).unwrap().unwrap();
+        check_cache(&store.record("a", "Mail", &id).unwrap(), remote == "m1");
+    }
+    assert!(store.remote_id("a", "old").unwrap().is_none());
+    assert!(store.remote_id("a", "m2").unwrap().is_none());
+    assert!(store.remote_id("a", "m100").unwrap().is_some());
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path.ends_with("Type=3"))
+            .count(),
+        2
+    );
+}
+
+fn seed_cached(store: &Store, id: &str, draft: bool) {
+    store
+        .merge_remote(
+            "a",
+            id,
+            &json!({"remote":id,"folder":"8","isDraft":draft,"protonBody":true,
+        "body":{"content":"old"},"html":"old","pictureHtml":"old","attachments":[{"name":"old"}],
+        "attachmentsSkipped":true,"protonSignature":"old"}),
+            &[],
+        )
+        .unwrap();
+}
+
+fn check_cache(msg: &Value, present: bool) {
+    for field in [
+        "body",
+        "html",
+        "pictureHtml",
+        "attachments",
+        "attachmentsSkipped",
+        "protonSignature",
+    ] {
+        assert_eq!(!msg[field].is_null(), present, "{field}");
+    }
+}
+
+#[test]
+fn choose_embedded_captcha() {
+    let mut client = api(&config("http://127.0.0.1:1"));
+    client.prompt = Some(|kind, input| match kind {
+        "choose" => {
+            assert_eq!(input, "captcha,email,sms");
+            Ok(Zeroizing::new("captcha".into()))
+        }
+        "captcha" => {
+            assert!(matches!(
+                input,
+                "https://verify.proton.me/?methods=captcha&token=a%26b&embed=true"
+                    | "https://verify.proton.me/challenge?id=123&embed=true"
+            ));
+            Ok(Zeroizing::new("answer".into()))
+        }
+        _ => panic!(),
+    });
+    for web in [
+        Value::Null,
+        json!("https://verify.proton.me/challenge?embed=false&id=123"),
+    ] {
+        let (method,token) = client.verify_human(&json!({"HumanVerificationToken":"a&b","HumanVerificationMethods":["email","sms","captcha"],"WebUrl":web})).unwrap();
+        assert_eq!(method, "captcha");
+        assert_eq!(&*token, "answer");
+    }
+}
+
+#[test]
+fn reader_waits_for_lifecycle_and_cancels_before_io() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    };
+    use std::time::Duration;
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let lock = jobs::account_lock(tmp.path(), "a");
+    let removing = lock.write().unwrap();
+    let epoch = Arc::new(AtomicU64::new(1));
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut record = json!({"protonBody":true,"remote":"m"});
+            tx.send(None).unwrap();
+            let err = jobs::proton_body(&store, "a", &mut record, Some((&epoch, 1))).unwrap_err();
+            tx.send(Some(err.to_string())).unwrap();
+        });
+        assert_eq!(rx.recv().unwrap(), None);
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        epoch.store(2, Ordering::Release);
+        drop(removing);
+        assert_eq!(rx.recv().unwrap().as_deref(), Some("Selection changed."));
+    });
+}
+
+#[test]
+fn fetch_encrypted_attachments_and_signed_mime() {
+    use pgp::{
+        composed::{DetachedSignature, MessageBuilder},
+        crypto::{hash::HashAlgorithm, sym::SymmetricKeyAlgorithm},
+        packet::PacketParser,
+        ser::Serialize,
+        types::Password,
+    };
+    use rand::rngs::OsRng;
+    let mut key = test_key("abc");
+    let private = json!({"ID":"key","Primary":1,"Active":1,"PrivateKey":key.to_armored_string(Default::default()).unwrap()});
+    let users = json!({"User":{"Keys":[private]}});
+    key.primary_key
+        .remove_password(&Password::from("abc"))
+        .unwrap();
+    let public = key.to_public_key();
+    let armored = public.to_armored_string(Default::default()).unwrap();
+    let encrypt = |bytes: &[u8]| {
+        let mut builder = MessageBuilder::from_bytes("", bytes.to_vec())
+            .seipd_v1(OsRng, SymmetricKeyAlgorithm::AES256);
+        builder
+            .encrypt_to_key(OsRng, &public.public_subkeys[0].key)
+            .unwrap();
+        builder.to_vec(OsRng).unwrap()
+    };
+    let sign = |bytes: &[u8]| {
+        DetachedSignature::sign_binary_data(
+            OsRng,
+            &key.primary_key,
+            &Password::empty(),
+            HashAlgorithm::Sha256,
+            bytes,
+        )
+        .unwrap()
+    };
+    let bytes = b"attachment";
+    let raw = encrypt(bytes);
+    let packet = PacketParser::new(&raw[..])
+        .next()
+        .unwrap()
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    let data = raw.strip_prefix(&packet[..]).unwrap().to_vec();
+    let file = json!({"Name":"file.txt","ID":"file","MIMEType":"text/plain","KeyPackets":B64.encode(&packet),
+        "EncSignature":B64.encode(encrypt(&sign(bytes).to_bytes().unwrap()))});
+    let part = "Content-Type: text/plain\r\n\r\nverified text";
+    let signature = sign(part.as_bytes())
+        .to_armored_string(Default::default())
+        .unwrap();
+    let mime = format!("Content-Type: multipart/signed; boundary=b; protocol=\"application/pgp-signature\"\r\n\r\n--b\r\n{part}\r\n--b\r\nContent-Type: application/pgp-signature\r\n\r\n  {signature}\r\n--b--\r\n");
+    let body = |text: &str| {
+        let mut builder = MessageBuilder::from_bytes("", text.as_bytes().to_vec())
+            .seipd_v1(OsRng, SymmetricKeyAlgorithm::AES256);
+        builder
+            .encrypt_to_key(OsRng, &public.public_subkeys[0].key)
+            .unwrap();
+        builder
+            .to_armored_string(OsRng, Default::default())
+            .unwrap()
+    };
+    let valid = body(&mime);
+    let invalid = body(&mime.replace("verified text", "changed text"));
+    let unsigned = body("<b>hello</b>");
+    let (base, _) = fixtures::http_bytes(move |r| {
+        let mut result = match r.path.as_str() {
+            "/core/v4/addresses" => {
+                json!({"Addresses":[{"ID":"a","Email":"test@example.test","Status":1,"Send":1,"Keys":[private]}]})
+            }
+            "/mail/v4/attachments/file" => return (200, vec![], data.clone()),
+            "/mail/v4/messages/files" => {
+                json!({"Message":{"Sender":{"Address":"test@example.test"},"Attachments":[file]}})
+            }
+            "/mail/v4/messages/good" | "/mail/v4/messages/bad" | "/mail/v4/messages/unsigned" => {
+                let (content, kind) = if r.path.ends_with("good") {
+                    (&valid, "multipart/signed")
+                } else if r.path.ends_with("bad") {
+                    (&invalid, "multipart/signed")
+                } else {
+                    (&unsigned, "Text/HTML")
+                };
+                json!({"Message":{"Sender":{"Address":"test@example.test"},"Body":content,"MIMEType":kind}})
+            }
+            p if p.starts_with("/core/v4/keys?Email=test") => {
+                json!({"RecipientType":1,"Keys":[{"Flags":3,"PublicKey":"broken"},{"Flags":3,"PublicKey":armored}]})
+            }
+            _ => return (404, vec![], vec![]),
+        };
+        result["Code"] = json!(1000);
+        (200, vec![], serde_json::to_vec(&result).unwrap())
+    });
+    let client = api(&config(&base));
+    let files = client.fetch(&users, "files", true).unwrap();
+    assert_eq!(
+        files["attachments"][0]["protonSignature"],
+        "Signature verified"
+    );
+    assert_eq!(files["attachments"][0]["contentBytes"], B64.encode(bytes));
+    for (id, status) in [
+        ("good", "Signature verified"),
+        ("bad", "Invalid signature"),
+        ("unsigned", "Unsigned"),
+    ] {
+        let msg = client.fetch(&users, id, false).unwrap();
+        assert_eq!(msg["protonSignature"], status, "{id}");
+        if id == "unsigned" {
+            assert!(val(&msg, "/html").contains("hello"));
+        }
+    }
+}
+
+#[test]
+fn junk_actions_move_to_spam_and_reconcile_refusals_and_gone() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
+    let mode = std::sync::Arc::new(Mutex::new("ok".to_owned()));
+    let mode_http = mode.clone();
+    let sync_pass = AtomicUsize::new(0);
+    let (base, log) = fixtures::http(move |r| {
+        let m = mode_http.lock().unwrap().clone();
+        let mut reply = match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/core/v4/users") => json!({}),
+            ("GET", "/core/v4/labels?Type=3") | ("GET", "/core/v4/labels?Type=1") => {
+                json!({"Labels":[]})
+            }
+            ("GET", "/core/v4/events/latest") => json!({"EventID":"ev1"}),
+            ("POST", "/mail/v4/messages") if r.body.contains("\"LabelID\":\"5\"") => {
+                json!({"Messages":[{"ID":"m1","Subject":"Offer","Time":1700000000,"Sender":{"Address":"spammer@bad.test"},"LabelIDs":["0","5"]}]})
+            }
+            ("POST", "/mail/v4/messages") => json!({"Messages":[]}),
+            ("GET", "/core/v4/events/ev1") => {
+                if sync_pass.fetch_add(1, Ordering::SeqCst) == 0 {
+                    json!({"EventID":"ev2","More":0})
+                } else {
+                    json!({"EventID":"ev2","More":0})
+                }
+            }
+            ("GET", "/core/v4/events/ev2") => {
+                json!({"EventID":"ev3","More":0,"Messages":[{"ID":"m2","Action":1,"Message":{"ID":"m2","Subject":"Second Offer","Time":1700000100,"Sender":{"Address":"spammer@bad.test"},"LabelIDs":["0","5"]}}]})
+            }
+            ("PUT", "/mail/v4/messages/label") => {
+                let body: Value = serde_json::from_str(&r.body).unwrap();
+                if m == "refuse" {
+                    json!({"Responses":[{"ID":body["IDs"][0],"Response":{"Code":2000,"Error":"Cannot label spam"}}]})
+                } else if m == "gone" {
+                    return (422, json!({"Code":2501}).to_string());
+                } else {
+                    json!({"Responses":[{"ID":body["IDs"][0],"Response":{"Code":1000}}]})
+                }
+            }
+            ("GET", "/mail/v4/messages/m1") => {
+                json!({"Message":{"ID":"m1","Time":1700000000,"Subject":"Offer","Sender":{"Address":"spammer@bad.test"},"LabelIDs":["0","5"],"Unread":0}})
+            }
+            ("GET", "/mail/v4/messages/m2") => {
+                return (422, json!({"Code":2501}).to_string());
+            }
+            _ => return (404, "{}".into()),
+        };
+        reply["Code"] = json!(1000);
+        (200, reply.to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+
+    // Initial sync brings m1 into Inbox ("0") and sets Spam ("4") as role "junk".
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    assert_eq!(store.junk_folder("a").unwrap().as_deref(), Some("4"));
+    let id1 = store.remote_id("a", "m1").unwrap().unwrap();
+    assert_eq!(store.record("a", "Mail", &id1).unwrap()["folder"], "0");
+
+    // 1. Mark Junk -> moves locally to "4" (excluded from All Mail "5") and labels "4" on Proton.
+    store
+        .mail_action("a", &id1, crate::junk::move_to("4", Some("junk")))
+        .unwrap();
+    assert_eq!(store.record("a", "Mail", &id1).unwrap()["folder"], "4");
+    assert!(store
+        .mail("a", "5", "", 0, false, false, &|| false)
+        .unwrap()
+        .is_empty());
+    let cfg = store.config("a").unwrap();
+    jobs::drain_at(&store, "a", &cfg, 100).unwrap();
+    assert_eq!(store.queue_count("a", &id1).unwrap(), 0);
+    assert!(!store.has_keys("pending-message", "a"));
+    {
+        let reqs = log.lock().unwrap();
+        let last = reqs.iter().rev().find(|r| r.path == "/mail/v4/messages/label").unwrap();
+        let body: Value = serde_json::from_str(&last.body).unwrap();
+        assert_eq!(body, json!({"IDs":["m1"],"LabelID":"4"}));
+    }
+
+    // 2. Mark Not junk -> moves back to Inbox ("0") and restores All Mail ("5") membership.
+    store
+        .mail_action("a", &id1, json!({"type":"move","value":"0","report":"notJunk"}))
+        .unwrap();
+    jobs::drain_at(&store, "a", &cfg, 101).unwrap();
+    assert_eq!(store.record("a", "Mail", &id1).unwrap()["folder"], "0");
+    assert_eq!(
+        store.mail("a", "5", "", 0, false, false, &|| false).unwrap().len(),
+        1
+    );
+    {
+        let reqs = log.lock().unwrap();
+        let last = reqs.iter().rev().find(|r| r.path == "/mail/v4/messages/label").unwrap();
+        let body: Value = serde_json::from_str(&last.body).unwrap();
+        assert_eq!(body, json!({"IDs":["m1"],"LabelID":"0"}));
+    }
+
+    // 3. Block sender is refused in virtual views ("5" All Mail, "10" Starred), works from Inbox ("0").
+    for virtual_view in ["5", "10"] {
+        let err = jobs::execute(
+            &store,
+            "a",
+            json!({"op":"sender","body":{"address":"spammer@bad.test","list":"blocked","folder":virtual_view,"messages":[id1]}}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Block sender isn't available"), "{virtual_view}: {err}");
+    }
+    let blocked = jobs::execute(
+        &store,
+        "a",
+        json!({"op":"sender","body":{"address":"spammer@bad.test","list":"blocked","folder":"0","messages":[id1]}}),
+    )
+    .unwrap();
+    assert!(val(&blocked, "/status").contains("moved 1 message to Junk"));
+    assert_eq!(store.record("a", "Mail", &id1).unwrap()["folder"], "4");
+
+    // 4. Sync drains the blocked-sender move AND filters incoming m2 from blocked sender to "4".
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    let id2 = store.remote_id("a", "m2").unwrap().unwrap();
+    assert_eq!(store.record("a", "Mail", &id2).unwrap()["folder"], "4");
+    jobs::drain_at(&store, "a", &cfg, 102).unwrap();
+    assert_eq!(store.queue_count("a", &id2).unwrap(), 0);
+
+    // 5. Never block sender moves m1 out of Spam ("4") back to Inbox ("0").
+    let trusted = jobs::execute(
+        &store,
+        "a",
+        json!({"op":"sender","body":{"address":"spammer@bad.test","list":"safe","folder":"4","messages":[id1]}}),
+    )
+    .unwrap();
+    assert!(val(&trusted, "/status").contains("Moved back to the inbox"));
+    jobs::drain_at(&store, "a", &cfg, 103).unwrap();
+    assert_eq!(store.record("a", "Mail", &id1).unwrap()["folder"], "0");
+
+    // 6. Refused move on Proton reconciles via locate back to server folder ("0") and clears queue.
+    *mode.lock().unwrap() = "refuse".into();
+    store
+        .mail_action("a", &id1, crate::junk::move_to("4", Some("junk")))
+        .unwrap();
+    let err = jobs::drain_at(&store, "a", &cfg, 104).unwrap_err().to_string();
+    assert!(err.contains("refused"), "{err}");
+    assert_eq!(store.record("a", "Mail", &id1).unwrap()["folder"], "0");
+    assert_eq!(store.queue_count("a", &id1).unwrap(), 0);
+    assert!(!store.has_keys("pending-message", "a"));
+
+    // 7. Gone (422 Code 2501) on Proton reconciles via locate and deletes the missing local copy.
+    *mode.lock().unwrap() = "gone".into();
+    store
+        .mail_action("a", &id2, json!({"type":"move","value":"0","report":"notJunk"}))
+        .unwrap();
+    let gone_err = jobs::drain_at(&store, "a", &cfg, 105).unwrap_err().to_string();
+    assert!(gone_err.contains("deleted on the server first"), "{gone_err}");
+    assert!(store.mail_record("a", &id2).unwrap().is_none());
+    assert!(!store.has_keys("pending", "a"));
+    assert!(!store.has_keys("pending-message", "a"));
+    assert!(!store.has_keys("dirty", "a"));
+}
+
+#[test]
+fn folder_job_pauses_for_review_and_preserves_barrier_with_junk_and_removal() {
+    let (base, _) = fixtures::http(|r| {
+        let mut reply = match r.path.as_str() {
+            "/core/v4/users" => json!({}),
+            "/core/v4/labels?Type=3" | "/core/v4/labels?Type=1" => json!({"Labels":[]}),
+            _ => return (404, "{}".into()),
+        };
+        reply["Code"] = json!(1000);
+        (200, reply.to_string())
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let mut c = config(&base);
+    c["folders"] = json!([
+        {"id":"0","name":"Inbox","role":"inbox"},
+        {"id":"3","name":"Trash","role":"trash","verified":true},
+        {"id":"4","name":"Spam","role":"junk","verified":true}
+    ]);
+    store.save_config("a", &c).unwrap();
+    store
+        .folder_coverage("a", "0", &json!({"read":true,"move":true,"writable":true}))
+        .unwrap();
+    store
+        .folder_coverage("a", "3", &json!({"read":true,"move":true,"writable":true}))
+        .unwrap();
+    store
+        .merge_remote(
+            "a",
+            "fj1",
+            &json!({"folder":"0","remote":"fj1","subject":"Barrier","protonBody":true}),
+            &[],
+        )
+        .unwrap();
+    let id = store.remote_id("a", "fj1").unwrap().unwrap();
+
+    // Queue a folder job (move Inbox -> Trash) and then a Junk move on the same message.
+    let snap = store.folder_snapshot("a").unwrap();
+    let mut job = jobs::execute(
+        &store,
+        "a",
+        json!({"op":"folder-check","body":{"incarnation":snap["incarnation"],"revision":snap["revision"],"folder":"provider:0","offline":true}}),
+    )
+    .unwrap();
+    assert_eq!(job["phase"], "confirm");
+    job = jobs::execute(&store, "a", json!({"op":"folder-confirm","body":job})).unwrap();
+    while job["more"] == true {
+        job = jobs::execute(&store, "a", json!({"op":"folder-step","body":job})).unwrap();
+    }
+    store
+        .mail_action("a", &id, crate::junk::move_to("4", Some("junk")))
+        .unwrap();
+    assert_eq!(store.queue_count("a", &id).unwrap(), 2);
+
+    // Sync removal while a folder-job item is queued must NOT delete or mark recheck.
+    store.remove_remote("a", "0", "fj1").unwrap();
+    assert!(store.mail_record("a", &id).unwrap().is_some());
+    assert!(store.rechecks("a").unwrap().is_empty());
+
+    // Draining sends bulk to Proton's queue_with, which answers Review and pauses the job
+    // without dropping either the folder-job item or the queued Junk move.
+    let cfg = store.config("a").unwrap();
+    let err = jobs::drain_at(&store, "a", &cfg, 500).unwrap_err().to_string();
+    assert!(err.contains("Review"), "{err}");
+    assert_eq!(store.queue_count("a", &id).unwrap(), 2);
+    assert!(store.has_keys("pending-message", "a"));
+    assert!(store.has_keys("folder-job", "a"));
+    let actions = store.queued_actions("a", &id).unwrap();
+    assert!(actions[0]["job"].is_string());
+    assert_eq!(actions[1]["value"], "4");
+}

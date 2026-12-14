@@ -64,7 +64,7 @@ const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(600);
 const IPC_INLINE_TIMEOUT: Duration = Duration::from_secs(30);
 
 enum IpcLine {
-    Line(Vec<u8>),
+    Line(zeroize::Zeroizing<Vec<u8>>),
     Eof,
     Oversized,
     Err(std::io::Error),
@@ -79,7 +79,7 @@ fn spawn_ipc_reader(mut reader: Box<dyn BufRead + Send>) -> mpsc::Receiver<IpcLi
     std::thread::spawn(move || {
         use std::io::Read;
         loop {
-            let mut buf = Vec::new();
+            let mut buf = zeroize::Zeroizing::new(Vec::new());
             let item = match (&mut reader)
                 .take((crate::provider::MAX_IPC_LINE + 1) as u64)
                 .read_until(b'\n', &mut buf)
@@ -282,6 +282,19 @@ impl<'a> Transport<'a> {
                 }
             };
             let event: Value = serde_json::from_slice(&buf)?;
+            if event["refreshProton"] == true {
+                let next = match refresh_proton(self.store, &self.account, self.refresh.as_deref())
+                {
+                    Ok(next) => next,
+                    Err(e) => {
+                        self.write(&json!({"error":e.to_string()}))?;
+                        continue;
+                    }
+                };
+                self.refresh = next["refreshToken"].as_str().map(str::to_owned);
+                self.write(&next)?;
+                continue;
+            }
             if event["beginRefresh"] == true {
                 if refresh_guard.is_some() || self.account.is_empty() {
                     return Err("Unexpected token refresh request.".into());
@@ -306,6 +319,7 @@ impl<'a> Transport<'a> {
                     }
                 }
                 refresh_guard = None;
+                if event["ok"] == true { return Ok(event); }
                 continue;
             }
             return Ok(event);
@@ -331,6 +345,73 @@ pub fn microsoft_client_id() -> Result<String> {
         return Err("Microsoft sign-in isn't available in this build of Bareed yet.".into());
     }
     Ok(id.to_owned())
+}
+// Only hold a lock during rotation. Other workers can still read mail.
+fn refresh_proton(s: &Store, account: &str, previous: Option<&str>) -> Result<Value> {
+    use std::sync::{Arc, LazyLock, Mutex, Weak};
+    type Locks = std::collections::HashMap<(std::path::PathBuf, String), Weak<Mutex<()>>>;
+    static LOCKS: LazyLock<Mutex<Locks>> = LazyLock::new(Default::default);
+    let lock = {
+        let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, v| v.strong_count() > 0);
+        let entry = locks
+            .entry((s.root.clone(), account.to_owned()))
+            .or_default();
+        let lock = entry.upgrade().unwrap_or_default();
+        *entry = Arc::downgrade(&lock);
+        lock
+    };
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let c = s.config(account)?;
+    if c["provider"] != "proton-native" {
+        return Err("Invalid refresh request".into());
+    }
+    if c["oauth"]["refreshToken"].as_str() == previous {
+        call(s, &c, json!({"op":"refresh"}))?;
+    }
+    Ok(s.config(account)?["oauth"].take())
+}
+pub(crate) fn proton_body(
+    s: &Store,
+    account: &str,
+    record: &mut Value,
+    selection: Option<Selection<'_>>,
+) -> Result<()> {
+    let lock = account_lock(&s.root, account);
+    let _guard = lock.read().unwrap_or_else(|e| e.into_inner());
+    proton_body_locked(s, account, record, selection)
+}
+
+fn proton_body_locked(
+    s: &Store,
+    account: &str,
+    record: &mut Value,
+    selection: Option<Selection<'_>>,
+) -> Result<()> {
+    if record["protonBody"] != true || record["body"].is_object() {
+        return Ok(());
+    }
+    let remote = required(record, "/remote")?;
+    if outdated(selection) {
+        return Err("Selection changed.".into());
+    }
+    let mut transport =
+        Transport::open(s, &s.config(account)?, json!({"op":"body","remote":remote}))?;
+    #[cfg(not(test))]
+    let _stop = selection
+        .map(|current| {
+            let child = transport.child.clone();
+            watch_selection(current, move || {
+                let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+            })
+        })
+        .transpose()?;
+    let patch = checked(transport.read()?)?;
+    if outdated(selection) {
+        return Err("Selection changed.".into());
+    }
+    *record = s.cache_proton_body(account, &required(record, "/id")?, &remote, &patch)?;
+    Ok(())
 }
 fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
     let mut t = Transport::open(s, c, req)?;
@@ -1614,6 +1695,12 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     }
     let mut begun = HashSet::new();
     let mut labels = Value::Null;
+    let mut proton_folders: HashSet<String> = config["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| val(f, "/id"))
+        .collect();
     let mut bridge_label_folders = label_folder_ids(&config["folders"]);
     let recover_images = config["provider"] != "outlook" && s.needs_picture_sync(account)?;
     let mut t = Transport::open(
@@ -1627,17 +1714,51 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             break;
         }
         if event["folders"].is_array() {
+            proton_folders.extend(
+                event["folders"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|f| val(f, "/id")),
+            );
             bridge_label_folders = label_folder_ids(&event["folders"]);
             s.change_folders(account, Some(&event["folders"]), None)?;
             junk = s.junk_folder(account)?;
         } else if let Some(list) = event["masterCategories"].as_array() {
-            let cats: Vec<crate::categories::Category> =
-                list.iter().filter_map(crate::categories::from_graph).collect();
+            let cats: Vec<crate::categories::Category> = list
+                .iter()
+                .filter_map(|item| {
+                    let mut c = crate::categories::from_graph(item)?;
+                    if config["provider"] == "proton-native" {
+                        let color = val(item, "/color");
+                        if color.len() == 7
+                            && color.starts_with('#')
+                            && color[1..].bytes().all(|b| b.is_ascii_hexdigit())
+                        {
+                            c.color = color;
+                        }
+                    }
+                    Some(c)
+                })
+                .collect();
             s.store_synced_categories(account, &cats, cat_version)?;
         } else if let Some(fid) = event["cursor"].as_str() {
             s.set_cursor(account, fid, &event["value"])?;
             if config["provider"]=="outlook" && event["value"].is_string() && begun.contains(fid) {
                 s.folder_coverage(account,fid,&json!({"read":true,"move":true,"purge":true,"writable":true}))?;
+            }
+        } else if event["protonSnapshotComplete"] == true && config["provider"] == "proton-native" {
+            for old in proton_folders.drain() {
+                s.prune(account, &old, &HashSet::new())?;
+            }
+        } else if let Some(folder) = event["protonSnapshot"].as_str() {
+            proton_folders.remove(folder);
+            let ids = serde_json::from_value(event["seen"].clone())?;
+            s.prune(account, folder, &ids)?;
+        } else if let Some(remote) = event["protonRemoved"].as_str() {
+            if let Some(id) = s.remote_id(account, remote)? {
+                let msg = s.record(account, "Mail", &id)?;
+                s.remove_remote(account, &required(&msg, "/folder")?, remote)?;
             }
         } else if let Some(remote) = event["removed"].as_str() {
             s.remove_remote(account, &required(&event, "/folder")?, remote)?;
@@ -1765,9 +1886,12 @@ fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|f| f["id"] == requested_folder && f["role"] == "label"))
+                .any(|f| {
+                    f["id"] == requested_folder
+                        && matches!(val(f, "/role").as_str(), "label" | "starred" | "all")
+                }))
     {
-        return Err("Block sender isn't available in Starred or label views. Open the message's folder first.".into());
+        return Err("Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first.".into());
     }
     let (senders, version) =
         s.change_junk_senders(account, |list| if block { list.block(&address) } else { list.trust(&address) })?;
@@ -2119,8 +2243,15 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
         if let Some(source) = draft["forwardSource"]
             .as_str()
             .or_else(|| draft["quoteSource"].as_str())
+            .map(str::to_owned)
+            .as_deref()
         {
             let mut original = s.record(account, "Mail", source)?;
+            proton_body_locked(s, account, &mut original, None)?;
+            if original["protonBody"] == true {
+                draft["protonParent"] = original["remote"].clone();
+                draft["protonAction"] = json!(if forward { 2 } else if draft["replyMethod"] == "replyAll" { 1 } else { 0 });
+            }
             if forward && original["hasAttachments"] == true && !original["attachments"].is_array()
             {
                 return Err(NOT_DOWNLOADED.into());
@@ -2193,7 +2324,7 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
 
 const NOT_DOWNLOADED: &str = "Download this message's attachments before forwarding it.";
 
-/// Fetches the files of a Microsoft Graph message on demand. IMAP mail
+/// Fetches Graph or native Proton files on demand. IMAP mail
 /// already arrives with its files.
 fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
     let message = s.record(account, "Mail", id)?;
@@ -2201,14 +2332,14 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
         return Ok(json!({"message":"Attachments are already on this computer."}));
     }
     let config = s.config(account)?;
-    if config["provider"] != "outlook" {
+    if !matches!(config["provider"].as_str(), Some("outlook" | "proton-native")) {
         return Err("This message has no attachments to download.".into());
     }
     let remote = required(&message, "/remote")?;
     let mut found = call(s, &config, json!({"op":"attachments","remote":remote}))?;
     // Taken out of the answer, not copied: the files may total 100 MB.
     let Some(Value::Array(mut files)) = found.get_mut("attachments").map(Value::take) else {
-        return Err("Microsoft returned an incomplete attachment list.".into());
+        return Err("The provider returned an incomplete attachment list.".into());
     };
     crate::attachments::ensure_ids(&mut files);
     let count = files.len();
@@ -2221,6 +2352,10 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
         1 => "Downloaded 1 attachment.".to_owned(),
         n => format!("Downloaded {n} attachments."),
     };
+    for status in found["verification"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        note.push(' ');
+        note.push_str(status);
+    }
     for skip in &skipped {
         note.push(' ');
         note.push_str(skip.as_str().unwrap_or(""));
@@ -2335,6 +2470,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 .map_err(|_| "Wait for this mailbox to finish syncing, then try again.")?;
             let config = s.config(account)?;
             let kept = s.remove_account(account)?;
+            if config["provider"] == "proton-native" && call(s, &config, json!({"op":"revoke"})).is_err() {
+                return Ok(json!({"kept": kept, "notice":"Mailbox removed. Revoke Bareed’s session in Proton account settings."}));
+            }
             // Revocation is best effort and must not delay the removal response.
             if config["google"] == true {
                 let _ = std::thread::Builder::new().name("google-revoke".into()).spawn(move || crate::provider::google::revoke(&config));
@@ -2351,6 +2489,20 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         }
         "refresh-organizer" => refresh_organizer(s, account, &kind)?,
         "sync" => return sync(s, account, now),
+        "proton-purge" => {
+            let config = s.config(account)?;
+            if config["provider"] != "proton-native" {
+                return Err("Not a native Proton mailbox.".into());
+            }
+            let folder = required(b, "/folder")?;
+            let remote = if b["empty"] == true {
+                None
+            } else {
+                Some(required(&s.record(account, "Mail", &required(&req, "/id")?)?, "/remote")?)
+            };
+            call(s, &config, json!({"op":"purge","remote":remote,"folder":folder}))?;
+            return sync(s, account, now);
+        }
         "download-attachments" => return download_attachments(s, account, &id),
         "open-attachment" | "save-attachment" => {
             if !matches!(kind.as_str(), "Mail" | "drafts") {
@@ -2529,7 +2681,8 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             if !matches!(kind.as_str(), "Mail" | "drafts") {
                 return Err("Only messages can be printed here.".into());
             }
-            let record = s.record(account, &kind, &id)?;
+            let mut record = s.record(account, &kind, &id)?;
+            proton_body_locked(s, account, &mut record, None)?;
             let html = crate::print::render_message(&record, kind == "drafts");
             let path = crate::print::write_document(&s.root, account, &html)?;
             let note = crate::print::launch(&path)?;
@@ -2553,7 +2706,11 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let count = members.len();
             let html = crate::print::render_conversation_in(
                 &chrono::Local,
-                members.into_iter().map(|mid| s.record(account, "Mail", mid)),
+                members.into_iter().map(|mid| {
+                    let mut m = s.record(account, "Mail", mid)?;
+                    proton_body_locked(s, account, &mut m, None)?;
+                    Ok(m)
+                }),
                 crate::print::MAX_CONVERSATION_BYTES,
             )?;
             let path = crate::print::write_document(&s.root, account, &html)?;
@@ -3134,6 +3291,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         draft["quoteHtml"] = saved["quoteHtml"].clone();
                         draft["quoteText"] = saved["quoteText"].clone();
                     }
+                    draft["protonDraft"] = saved["protonDraft"].clone();
                     base = saved["attachments"].as_array().cloned().unwrap_or_default();
                     // Graph-only related files were fetched after the form was opened.
                     // Restore those hidden parts on retry, even if the source is gone.
@@ -3195,6 +3353,19 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let id = required(&draft, "/id")?;
             let revision = draft["revision"].clone();
             if op == "draft" {
+                if config["provider"] == "proton-native" {
+                    let saved = match call(s, &config, json!({"op":"draft","body":draft})) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Ok(
+                                json!({"draftId":id,"revision":revision,"error":format!("Draft saved locally. Proton sync failed. {e}")}),
+                            )
+                        }
+                    };
+                    draft["protonDraft"] = saved["protonDraft"].clone();
+                    let saved = s.store_item(account, "drafts", draft, false)?;
+                    return Ok(json!({"id":id,"revision":saved["revision"]}));
+                }
                 return Ok(json!({"id":id,"revision":revision}));
             }
 
@@ -3211,7 +3382,11 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         .read()
                         .and_then(|event| {
                             if let Some(remote) = event["prepared"].as_str() {
-                                s.checkpoint_send(account, &id, remote)?;
+                                if config["provider"] == "proton-native" {
+                                    s.checkpoint_proton(account, &id, remote)?;
+                                } else {
+                                    s.checkpoint_send(account, &id, remote)?;
+                                }
                                 t.write(&json!({"continue":true}))?;
                                 t.read()
                             } else {

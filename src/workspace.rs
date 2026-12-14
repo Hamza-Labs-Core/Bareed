@@ -644,7 +644,7 @@ impl Workspace {
             }
             _ => {
                 if action == "Block sender" && self.in_virtual_folder() {
-                    return Err("Block sender isn't available in Starred or label views. Open the message's folder first.".into());
+                    return Err("Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first.".into());
                 }
                 let address = crate::junk::sender(&self.selected);
                 if address.is_empty() {
@@ -1032,6 +1032,8 @@ impl Workspace {
         );
         let account = acc.id.clone();
         let label = folder.is_some_and(|f| f.2 == "label");
+        let proton_view = acc.provider == "proton-native"
+            && matches!(self.folder.as_str(), "5" | "10" | "7" | "8");
         if base != self.cursor_view {
             // Another view (a new query, scope, filter, folder or account)
             // starts on its first page: its pages start elsewhere, and a
@@ -1050,7 +1052,9 @@ impl Workspace {
             query: query.to_string(),
             page: self.page,
             label,
-            conversations: self.conversations && mail,
+            // Proton's All Mail and Starred are secondary views of the same
+            // message, so they share the single-message indexes.
+            conversations: self.conversations && mail && !proton_view,
             expanded: self.expanded.clone(),
             tab,
             inbox_folder: (in_inbox && self.focused_enabled).then(|| self.folder.clone()),
@@ -2059,6 +2063,9 @@ impl Workspace {
                             info.push_str("   ·   ");
                             info.push_str(&unplaced);
                         }
+                        if let Some(signature) = v["protonSignature"].as_str() {
+                            info.push_str(&format!("  ·  {signature}"));
+                        }
                         if v["wakeAt"].is_number() {
                             info.push_str(&format!(" - Wakes {}", crate::timed::display(&v["wakeAt"])));
                         }
@@ -2568,12 +2575,21 @@ impl Workspace {
                 ))
             }
             "Unsnooze" => return Ok(Some(self.timed_job("wake", Value::Null)?)),
+            "Empty folder" | "Delete permanently" => {
+                self.dialog(ui, action, vec![], None, &["Cancel", "Permanently delete"]);
+                ui.set_status(if action=="Empty folder" {
+                    "Permanently delete every message in this folder from Proton Mail?"
+                } else { "Permanently delete this message from Proton Mail?" }.into());
+            }
             "More" => {
                 let mut actions = more_actions(
                     self.in_junk(),
                     self.in_virtual_folder(),
                     self.kind() == "Mail" && !unplaced_note(&self.selected).is_empty(),
                 );
+                if self.current().provider == "proton-native" && matches!(self.folder.as_str(), "3" | "4") {
+                    actions.splice(2..2, ["Delete permanently", "Empty folder"]);
+                }
                 let timed = if self.role("inbox").as_deref() == Some(&self.folder) {
                     Some("Snooze")
                 } else if self.folder == "@snoozed"
@@ -2624,6 +2640,7 @@ impl Workspace {
                     .folders
                     .iter()
                     .filter(|f| f.2 != "label")
+                    .filter(|f| self.current().provider != "proton-native" || !matches!(f.2.as_str(), "all" | "starred" | "sent" | "drafts"))
                     .map(|f| f.1.as_str())
                     .collect();
                 if fs.is_empty() {
@@ -2703,6 +2720,14 @@ impl Workspace {
                 };
                 if matches!(action, "Forward" | "Reply" | "Reply all") {
                     self.draft_base["quoteSource"] = json!(id);
+                    if self.current().provider == "proton-native" && v["remote"].is_string() {
+                        self.draft_base["protonParent"] = v["remote"].clone();
+                        self.draft_base["protonAction"] = json!(match action {
+                            "Reply all" => 1,
+                            "Forward" => 2,
+                            _ => 0,
+                        });
+                    }
                 }
                 let body = signed_body(action, &body, self.current());
                 self.editor = crate::compose::Editor::open(&body, &self.draft_base);
@@ -3074,6 +3099,10 @@ impl Workspace {
             "Remove account" => {
                 return Ok(Some(json!({"op":"remove-account","account":self.picked_account})));
             }
+            "Empty folder" | "Delete permanently" => {
+                return Ok(Some(json!({"op":"proton-purge","id":self.selected_id(),
+                    "body":{"folder":self.folder,"empty":form=="Empty folder"}})));
+            }
             "Signature" => {
                 let text = crate::signature::Signature::clean(ui.get_editor_body().as_str());
                 return Ok(Some(json!({"op":"signature","account":self.settings_account,
@@ -3115,7 +3144,7 @@ impl Workspace {
                     self.dialog(
                         ui,
                         "Advanced setup",
-                        vec![choose("Account type", &[MICROSOFT, "Google", "IMAP / SMTP", "Proton Mail Bridge"])],
+                        vec![choose("Account type", &[MICROSOFT, "Google", "IMAP / SMTP", "Proton Mail Bridge", "Proton Mail"])],
                         None,
                         &["Cancel", "Continue"],
                     );
@@ -3128,7 +3157,7 @@ impl Workspace {
                         json!({"op":"account","body":{"provider":"outlook","loginHint":normalized}}),
                     )),
                     Preset::Proton => {
-                        self.setup_form("Proton Mail Bridge", &json!({}), false, ui);
+                        self.proton_form(ui);
                         Ok(None)
                     }
                     Preset::Imap(settings) if settings["imapHost"] == "imap.gmail.com" => {
@@ -3147,6 +3176,7 @@ impl Workspace {
             }
             "Advanced setup" => {
                 return match f(0).as_str() {
+                    "Proton Mail" => { self.proton_form(ui); Ok(None) }
                     "Google" => {
                         self.google_setup(ui);
                         Ok(None)
@@ -3161,6 +3191,15 @@ impl Workspace {
                         Ok(None)
                     }
                 };
+            }
+            "Proton Mail" => {
+                if f(0).is_empty() || self.fields[1].value.is_empty() {
+                    return Err("Enter your Proton username and password.".into());
+                }
+                return Ok(Some(
+                    json!({"op":"account","body":{"provider":"proton-native","email":f(0),
+                    "password":self.fields[1].value.as_str()}}),
+                ));
             }
             "Google" => {
                 self.setup_email = f(0);
@@ -3804,14 +3843,22 @@ impl Workspace {
                 .flatten()
                 .map(|a| Attachment {
                     name: val(a, "/name").into(),
-                    size: crate::attachments::size_label(a["size"].as_u64().unwrap_or(0)).into(),
+                    size: {
+                        let mut label =
+                            crate::attachments::size_label(a["size"].as_u64().unwrap_or(0));
+                        if let Some(status) = a["protonSignature"].as_str() {
+                            label.push_str(&format!(" - {status}"));
+                        }
+                        label.into()
+                    },
                     risky: a["risky"] == true,
                 })
                 .collect(),
         ));
         // Microsoft Graph sync keeps only that files exist; they download on request.
         ui.set_attachment_download(
-            v["hasAttachments"] == true && v["attachmentsCached"] != true && self.current().provider == "outlook",
+            v["hasAttachments"] == true && v["attachmentsCached"] != true
+                && matches!(self.current().provider.as_str(), "outlook" | "proton-native"),
         );
         let skipped: Vec<String> = v["attachmentsSkipped"]
             .as_array()
@@ -3980,6 +4027,22 @@ impl Workspace {
             Some(i) => self.open_row(i, ui),
             None => Ok(()),
         }
+    }
+    fn proton_form(&mut self, ui: &Desktop) {
+        let secret = |name: &str| Field {
+            secret: true,
+            ..field(name, String::new())
+        };
+        self.dialog(
+            ui,
+            "Proton Mail",
+            vec![
+                field("Email or username", self.setup_email.clone()),
+                secret("Password"),
+            ],
+            None,
+            &["Cancel", "Sign in"],
+        );
     }
     pub fn selected_id(&self) -> String {
         self.selected_id.clone()
@@ -4210,10 +4273,13 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
     }
     Ok(change)
 }
-/// Whether `folder` is a virtual view (`@star` or a Proton label) where
-/// `Block sender` cannot move mail out of that view.
+/// Whether `folder` is a virtual view (`@star`, Proton All Mail / Starred,
+/// or a Proton Bridge label) where `Block sender` cannot move mail out of that view.
 pub(crate) fn is_virtual_folder(folder: &str, folders: &[(String, String, String)]) -> bool {
-    folder == "@star" || folders.iter().any(|f| f.0 == folder && f.2 == "label")
+    folder == "@star"
+        || folders
+            .iter()
+            .any(|f| f.0 == folder && matches!(f.2.as_str(), "label" | "starred" | "all"))
 }
 /// Actions offered in the message `More` menu.
 pub(crate) fn more_actions(in_junk: bool, virtual_folder: bool, unplaced: bool) -> Vec<&'static str> {
@@ -4371,6 +4437,7 @@ pub fn unplaced_note(v: &Value) -> String {
 pub fn provider_label(provider: &str) -> &'static str {
     match provider {
         "proton" => "Proton Mail Bridge",
+        "proton-native" => "Proton Mail",
         "outlook" => "Microsoft (Outlook.com / Microsoft 365)",
         "local" => "On this computer",
         _ => "IMAP / SMTP",
@@ -5513,10 +5580,14 @@ mod account_settings_tests {
         let folders = vec![
             ("INBOX".into(), "INBOX".into(), "inbox".into()),
             ("Labels/Work".into(), "Labels/Work".into(), "label".into()),
+            ("5".into(), "All Mail".into(), "all".into()),
+            ("10".into(), "Starred".into(), "starred".into()),
             ("Junk".into(), "Junk".into(), "junk".into()),
         ];
         assert!(is_virtual_folder("@star", &folders));
         assert!(is_virtual_folder("Labels/Work", &folders));
+        assert!(is_virtual_folder("5", &folders));
+        assert!(is_virtual_folder("10", &folders));
         assert!(!is_virtual_folder("INBOX", &folders));
         assert!(!is_virtual_folder("Junk", &folders));
         assert!(more_actions(false, false, false).contains(&"Block sender"));

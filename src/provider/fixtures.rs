@@ -800,6 +800,16 @@ pub fn http(
 pub fn http_with_headers(
     handler: impl Fn(&Request) -> (u16, Vec<(String, String)>, String) + Send + Sync + 'static,
 ) -> (String, Arc<Mutex<Vec<Request>>>) {
+    http_bytes(move |req| {
+        let (status, headers, body) = handler(req);
+        (status, headers, body.into_bytes())
+    })
+}
+
+/// Also supports binary attachment downloads.
+pub fn http_bytes(
+    handler: impl Fn(&Request) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<Request>>>) {
     let log = Arc::new(Mutex::new(vec![]));
     let seen = log.clone();
     let tls = cert().server;
@@ -836,11 +846,12 @@ pub fn http_with_headers(
         }
         c.send(
             format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             )
             .as_bytes(),
         );
+        c.send(&body);
     });
     (format!("http://127.0.0.1:{port}"), log)
 }
