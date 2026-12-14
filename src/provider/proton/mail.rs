@@ -295,10 +295,22 @@ impl Client {
             return Ok(json!({"gone": true}));
         }
         let item = self.parse(status, &data)?["Message"].take();
-        if item["ID"] != id || !item["LabelIDs"].is_array() || !item["Time"].is_number() {
+        let valid_unread = matches!(item.get("Unread"), Some(Value::Bool(_)))
+            || matches!(item["Unread"].as_u64(), Some(0 | 1));
+        let valid_labels = item["LabelIDs"].as_array().is_some_and(|ids| {
+            !ids.is_empty() && ids.iter().all(|l| l.as_str().is_some_and(|s| !s.is_empty()))
+        });
+        if item["ID"] != id || !valid_labels || !valid_unread || !item["Time"].is_number() {
             return Ok(json!({"unsure": "Proton returned an incomplete message state."}));
         }
         let (folders, labels) = self.labels()?;
+        let ids = list(&item, "LabelIDs")?;
+        if !ids
+            .iter()
+            .any(|l| folders.iter().any(|f| f["role"] != "starred" && f["id"] == *l))
+        {
+            return Ok(json!({"unsure": "Proton returned an unknown folder state."}));
+        }
         let msg = metadata(&item, &folders, &labels)?;
         Ok(json!({
             "remote": msg["remote"],

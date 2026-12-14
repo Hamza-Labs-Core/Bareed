@@ -6409,6 +6409,12 @@ impl Store {
         let id = String::from_utf8(ptr)?;
         let mk = Self::record_key(account, "Mail", &id);
         let prelocked = tx.get_for_update(&mk, true)?;
+        let msg = prelocked.map(|b| self.unpack(&b)).transpose()?;
+        // Lock `recheck` BEFORE `remote` to preserve the global lock order:
+        // record(Mail) -> pending/recheck -> remote.
+        if msg.as_ref().is_some_and(|m| m["remote"] == remote) {
+            tx.get_for_update(key(&["recheck", account, &id]), true)?;
+        }
         #[cfg(test)]
         {
             let hook = self.remote_hook.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -6422,10 +6428,9 @@ impl Store {
         if cur != id.as_bytes() {
             return Err(Box::new(RemoteChanged));
         }
-        let Some(row) = prelocked else {
+        let Some(msg) = msg else {
             return Ok(());
         };
-        let msg = self.unpack(&row)?;
         if msg["remote"] != remote {
             return Ok(());
         }
@@ -7001,6 +7006,16 @@ impl Store {
     #[cfg(test)]
     pub fn queue_index_marker(&self) -> Result<Option<Vec<u8>>> {
         Ok(self.db.get(key(&["settings", "queue-index"]))?)
+    }
+    #[cfg(test)]
+    pub fn put_pending_message_entry(&self, account: &str, id: &str, pending_key: &[u8]) -> Result<()> {
+        if let Some(seq) = split_key(pending_key).get(2) {
+            self.db.put(
+                key(&["pending-message", account, id, std::str::from_utf8(seq)?]),
+                pending_key,
+            )?;
+        }
+        Ok(())
     }
     /// How many changes of message `id` wait for the server, by its count.
     #[cfg(test)]
@@ -7705,10 +7720,21 @@ impl Store {
         let ready = key(&["settings", "focused-correspondents-done"]);
         let seeded = tx.get_for_update(ready, false)?.is_some();
         let mapping = tx.get(&rk)?;
-        let (id, old) = match mapping {
+        let (id, old, marker_note) = match mapping {
             Some(ptr) => {
                 let id = String::from_utf8(ptr)?;
                 let prelocked = tx.get_for_update(Self::record_key(account, "Mail", &id), true)?;
+                let old = prelocked.map(|b| self.unpack(&b)).transpose()?;
+                // Lock `recheck` BEFORE `remote` to preserve the global lock order:
+                // record(Mail) -> pending/recheck -> remote.
+                let marker = key(&["recheck", account, &id]);
+                let marker_note = if old.as_ref().is_some_and(|p| p["remote"] == remote) {
+                    tx.get_for_update(&marker, true)?
+                        .map(|b| self.unpack(&b))
+                        .transpose()?
+                } else {
+                    None
+                };
                 #[cfg(test)]
                 {
                     let hook = self.remote_hook.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -7719,7 +7745,7 @@ impl Store {
                 if tx.get_for_update(&rk, true)?.as_deref() != Some(id.as_bytes()) {
                     return Err(Box::new(RemoteChanged));
                 }
-                (id, prelocked.map(|b| self.unpack(&b)).transpose()?)
+                (id, old, marker_note)
             }
             None => {
                 if tx.get_for_update(&rk, true)?.is_some() {
@@ -7732,7 +7758,7 @@ impl Store {
                     .get_for_update(Self::record_key(account, "Mail", &new_id), true)?
                     .map(|b| self.unpack(&b))
                     .transpose()?;
-                (new_id, old)
+                (new_id, old, None)
             }
         };
         let dirty = old.is_some() && tx.get(key(&["dirty", account, &id]))?.is_some();
@@ -7753,13 +7779,6 @@ impl Store {
         // partial Graph incremental delta patches that omit unchanged fields
         // cannot leave refused local flags, categories, or tabs stuck.
         let marker = key(&["recheck", account, &id]);
-        let marker_note = if old.as_ref().is_some_and(|p| p["remote"] == remote) {
-            tx.get_for_update(&marker, true)?
-                .map(|b| self.unpack(&b))
-                .transpose()?
-        } else {
-            None
-        };
         let patch_folder = val(patch, "/folder");
         let old_folder = old.as_ref().map(|p| val(p, "/folder")).unwrap_or_default();
         let effective_folder = if !patch_folder.is_empty() {

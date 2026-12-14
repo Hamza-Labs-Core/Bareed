@@ -1355,3 +1355,77 @@ fn discarding_failed_proton_reconciliation_keeps_targeted_lookup_and_fixes_drift
         "targeted Proton lookup must have run"
     );
 }
+
+#[test]
+fn incomplete_proton_locate_keeps_recheck_and_unread_state() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let locate_stage = std::sync::Arc::new(AtomicUsize::new(0));
+    let locate_stage_http = locate_stage.clone();
+    let (base, _) = fixtures::http(move |r| {
+        let mut reply = match (r.method.as_str(), r.path.as_str()) {
+            ("GET", "/core/v4/users") => json!({}),
+            ("GET", "/core/v4/labels?Type=3") | ("GET", "/core/v4/labels?Type=1") => {
+                json!({"Labels":[]})
+            }
+            ("GET", "/core/v4/events/latest") => json!({"EventID":"ev1"}),
+            ("POST", "/mail/v4/messages") if r.body.contains("\"LabelID\":\"5\"") => {
+                json!({"Messages":[{"ID":"m1","Subject":"Unread note","Time":1700000000,"Sender":{"Address":"a@x.test"},"LabelIDs":["0","5"],"Unread":1}]})
+            }
+            ("POST", "/mail/v4/messages") => json!({"Messages":[]}),
+            ("GET", "/core/v4/events/ev1") => json!({"EventID":"ev2","More":0}),
+            ("PUT", "/mail/v4/messages/label") => {
+                json!({"Responses":[{"ID":"m1","Response":{"Code":2000,"Error":"Cannot move to spam"}}]})
+            }
+            ("GET", "/mail/v4/messages/m1") => match locate_stage_http.load(Ordering::SeqCst) {
+                // Stage 0: omits Unread -> must be treated as unsure, never settled as read.
+                0 => json!({"Message":{"ID":"m1","Time":1700000000,"LabelIDs":["0","5"]}}),
+                // Stage 1: empty LabelIDs -> must be treated as unsure, never settled to All Mail.
+                1 => json!({"Message":{"ID":"m1","Time":1700000000,"LabelIDs":[],"Unread":1}}),
+                // Stage 2: complete authoritative reply with Unread: 1 and Starred ("10").
+                _ => json!({"Message":{"ID":"m1","Time":1700000000,"LabelIDs":["0","5","10"],"Unread":1}}),
+            },
+            _ => return (404, "{}".into()),
+        };
+        reply["Code"] = json!(1000);
+        (200, reply.to_string())
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    store.save_config("a", &config(&base)).unwrap();
+    jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    let id = store.remote_id("a", "m1").unwrap().unwrap();
+    assert_eq!(store.record("a", "Mail", &id).unwrap()["isRead"], false);
+
+    // Move unread m1 to Spam ("4"); Proton refuses and locate returns reply missing Unread.
+    store
+        .mail_action("a", &id, crate::junk::move_to("4", Some("junk")))
+        .unwrap();
+    let cfg = store.config("a").unwrap();
+    let err = jobs::drain_at(&store, "a", &cfg, 100).unwrap_err().to_string();
+    assert!(err.contains("refused"), "{err}");
+
+    // Recheck marker and unread state must remain intact (NOT settled as read).
+    assert!(store.rechecks("a").unwrap().contains(&id), "recheck must remain after missing Unread");
+    assert_eq!(store.unplaced_count("a").unwrap(), 1);
+    let after_missing_unread = store.record("a", "Mail", &id).unwrap();
+    assert_eq!(after_missing_unread["isRead"], false, "unread message must not flip to read");
+    assert_eq!(after_missing_unread["folder"], "4", "existing local folder must remain unchanged");
+
+    // Stage 1: empty LabelIDs must also keep recheck and existing local state unchanged.
+    locate_stage.store(1, Ordering::SeqCst);
+    let _ = jobs::drain_at(&store, "a", &cfg, 10_000);
+    assert!(store.rechecks("a").unwrap().contains(&id), "recheck must remain after empty LabelIDs");
+    let after_empty_labels = store.record("a", "Mail", &id).unwrap();
+    assert_eq!(after_empty_labels["isRead"], false);
+    assert_eq!(after_empty_labels["folder"], "4");
+
+    // Stage 2: complete reply settles folder back to Inbox ("0"), preserves unread, applies flag, clears recheck.
+    locate_stage.store(2, Ordering::SeqCst);
+    jobs::drain_at(&store, "a", &cfg, 100_000).unwrap();
+    assert!(store.rechecks("a").unwrap().is_empty());
+    let settled = store.record("a", "Mail", &id).unwrap();
+    assert_eq!(settled["folder"], "0");
+    assert_eq!(settled["isRead"], false);
+    assert_eq!(settled["flagged"], true);
+}

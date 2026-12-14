@@ -14766,6 +14766,62 @@ fn legacy_v1_queue_index_migration_rebuilds_pending_message_and_preserves_dirty(
 }
 
 #[test]
+fn interrupted_v1_queue_index_migration_resumes_cleanly_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = "acct-v1-partial";
+    let id = {
+        let s = Store::open(dir.path()).unwrap();
+        s.save_config(
+            a,
+            &json!({
+                "id": a,
+                "provider": "imap",
+                "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+            }),
+        )
+        .unwrap();
+        let remote = crate::provider::imap::remote_key("INBOX", 12, 1);
+        let mut m = mail("Partial migration test");
+        m["folder"] = json!("INBOX");
+        m["remote"] = json!(remote);
+        s.merge_remote(a, &remote, &m, &[]).unwrap();
+        let id = s.remote_id(a, &remote).unwrap().unwrap();
+        s.mail_action(a, &id, json!({"type":"mark read"})).unwrap();
+        s.mail_action(a, &id, json!({"type":"flag"})).unwrap();
+        let pending = s.pending_after(a, None).unwrap();
+        assert_eq!(pending.len(), 2);
+
+        // Simulate a crash partway through v1 -> v2 migration:
+        // marker is still "1", legacy `queued` still exists, and only the first
+        // `pending-message` entry was written before interruption.
+        s.downgrade_queue_index_to_v1().unwrap();
+        s.put_pending_message_entry(a, &id, &pending[0].0).unwrap();
+        assert_eq!(s.queued_actions(a, &id).unwrap().len(), 1);
+        id
+    };
+
+    // Reopen reruns migration idempotently, backfills the second entry, cleans `queued`,
+    // and advances the marker to "2".
+    let s = Store::open(dir.path()).unwrap();
+    assert_eq!(s.queue_index_marker().unwrap().as_deref(), Some(&b"2"[..]));
+    assert!(!s.has_keys("queued", a));
+    assert_eq!(s.queued_actions(a, &id).unwrap().len(), 2);
+
+    let pending = s.pending_after(a, None).unwrap();
+    let remote = val(&s.record(a, "Mail", &id).unwrap(), "/remote");
+    assert_eq!(
+        s.ack_with_folder_outcome(a, &id, &pending[0].0, &remote, None, None).unwrap(),
+        crate::store::AckOutcome::Applied
+    );
+    assert_eq!(s.queue_count(a, &id).unwrap(), 1);
+    assert_eq!(
+        s.ack_with_folder_outcome(a, &id, &pending[1].0, &remote, None, None).unwrap(),
+        crate::store::AckOutcome::Applied
+    );
+    assert_eq!(s.queue_count(a, &id).unwrap(), 0);
+}
+
+#[test]
 fn folder_job_skips_recheck_message_so_reconciliation_can_settle_deletion() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let locate_gone = Arc::new(AtomicBool::new(false));
@@ -14865,6 +14921,94 @@ fn folder_job_skips_recheck_message_so_reconciliation_can_settle_deletion() {
     assert_eq!(s.record(&a, "Mail", &id2).unwrap()["folder"], "trash-id");
     for fam in ["recheck", "pending", "pending-message", "dirty", "folder-job", "folder-target"] {
         assert!(!s.has_keys(fam, &a), "{fam} should be empty after reconciliation and drain");
+    }
+}
+
+#[test]
+fn folder_job_skips_recheck_message_and_reconciliation_places_survivor() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let locate_ready = Arc::new(AtomicBool::new(false));
+    let locate_ready_http = locate_ready.clone();
+    let r1_gets = Arc::new(AtomicUsize::new(0));
+    let r1_gets_http = r1_gets.clone();
+    let (url, _) = graph_fixture(move |method, path, _, _, _| match (method, path) {
+        ("POST", "/v1.0/me/messages/r1/move") => graph_error(403, "ErrorAccessDenied"),
+        ("GET", "/v1.0/me/messages/r1") => {
+            if locate_ready_http.load(Ordering::Relaxed) {
+                (
+                    200,
+                    json!({
+                        "id": "r1",
+                        "parentFolderId": "archive-id",
+                        "isRead": true,
+                        "flag": {"flagStatus": "flagged"},
+                        "categories": ["Important"],
+                        "inferenceClassification": "focused"
+                    }),
+                )
+            } else if r1_gets_http.fetch_add(1, Ordering::SeqCst) == 0 {
+                (200, json!({"id": "r1", "parentFolderId": "junk-id"}))
+            } else {
+                graph_error(503, "ErrorServerBusy")
+            }
+        }
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = outlook_account(&s, &url);
+    s.change_folders(
+        &a,
+        Some(&json!([
+            {"id": "inbox-id", "name": "Inbox", "role": "inbox"},
+            {"id": "trash-id", "name": "Deleted Items", "role": "trash", "verified": true},
+            {"id": "junk-id", "name": "Junk Email", "role": "junk", "verified": true},
+            {"id": "archive-id", "name": "Archive", "role": "archive"}
+        ])),
+        None,
+    )
+    .unwrap();
+    for f in ["inbox-id", "trash-id", "junk-id"] {
+        s.folder_coverage(&a, f, &json!({"read": true, "move": true, "writable": true}))
+            .unwrap();
+    }
+
+    let mut m1 = mail("Surviving refused message");
+    m1["folder"] = json!("junk-id");
+    m1["isRead"] = json!(false);
+    s.merge_remote(&a, "r1", &m1, &[]).unwrap();
+    let id1 = s.remote_id(&a, "r1").unwrap().unwrap();
+
+    // 1. Refused move + 503 lookup leaves m1 in inbox-id with `recheck` and `dirty == 0`.
+    s.mail_action(&a, &id1, json!({"type":"move","value":"inbox-id"})).unwrap();
+    let cfg = s.config(&a).unwrap();
+    let _ = jobs::drain_at(&s, &a, &cfg, 100);
+    assert_eq!(s.queue_count(&a, &id1).unwrap(), 0);
+    assert!(s.rechecks(&a).unwrap().contains(&id1));
+
+    // 2. Offline folder job on inbox-id skips m1 and completes without queuing it.
+    let mut job = folder_op(&s, &a, "folder-check", &folder_body(&s, &a, "inbox-id"));
+    assert_eq!(job["phase"], "confirm");
+    job = folder_op(&s, &a, "folder-confirm", &job);
+    while job["more"] == true {
+        job = folder_op(&s, &a, "folder-step", &job);
+    }
+    assert_eq!(job["skipped"], 1);
+    assert_eq!(job["committed"], 0);
+    assert_eq!(job["queued"], 0);
+    assert_eq!(job["phase"], "complete");
+
+    // 3. Reconciliation succeeds later: m1 survives and is placed in archive-id with server flags.
+    locate_ready.store(true, Ordering::Relaxed);
+    jobs::drain_at(&s, &a, &cfg, 10_000).unwrap();
+    let settled = s.record(&a, "Mail", &id1).unwrap();
+    assert_eq!(settled["folder"], "archive-id");
+    assert_eq!(settled["isRead"], true);
+    assert_eq!(settled["flagged"], true);
+    assert_eq!(settled["categories"], json!(["Important"]));
+    for fam in ["recheck", "pending", "pending-message", "dirty", "folder-job", "folder-target"] {
+        assert!(!s.has_keys(fam, &a), "{fam} should be empty");
     }
 }
 
