@@ -51,6 +51,8 @@ const GAP: &str = "\n\n\u{a0}\n\n";
 struct Writer {
     /// Bytes in `blocks` so far, to stop early once the output is too big.
     written: usize,
+    /// Hard output byte limit; writing stops once `size()` exceeds this.
+    limit: usize,
     /// Plain text instead of markdown: no markers and no escaping.
     plain: bool,
     blocks: Vec<(Kind, String)>,
@@ -59,7 +61,7 @@ struct Writer {
     line: String,
     frames: Vec<Frame>,
     /// One entry per open list: Some(next number) for ordered lists.
-    lists: Vec<Option<u64>>,
+    lists: Vec<Option<i64>>,
     /// The marker for the next block when a list item just started.
     marker: Option<String>,
     quotes: usize,
@@ -74,45 +76,50 @@ const BLOCKS: &[&str] = &[
 /// Markdown for `StyledText`, or None when the message is too long or too
 /// fragmented to show formatted without slowing the window down.
 pub fn markdown(html: &str) -> Option<String> {
-    let out = render(html, false, MAX_LEN)?;
-    (!out.is_empty() && out.len() <= MAX_LEN && out.matches('\n').count() < MAX_LINES).then_some(out)
+    let (out, truncated) = render_bounded(html, false, MAX_LEN, false);
+    (!truncated && !out.is_empty() && out.len() <= MAX_LEN && out.matches('\n').count() < MAX_LINES)
+        .then_some(out)
 }
 
 /// Readable plain text, for search, previews and quoting in replies. Very
-/// long text is cut off.
+/// long text is cut off directly during rendering so output allocation stays
+/// bounded even for hostile HTML (e.g. a huge link wrapped around many blocks).
 pub fn plain(html: &str) -> String {
-    render(html, true, MAX_PLAIN).unwrap_or_else(|| {
-        let mut cut = render_prefix(html, MAX_PLAIN);
-        cut.push_str("\n\n[…]");
-        cut
-    })
-}
-
-/// The plain text of as much of `html` as fits in `limit` bytes.
-fn render_prefix(html: &str, limit: usize) -> String {
-    let mut end = html.len().min(limit);
-    while !html.is_char_boundary(end) {
-        end -= 1;
+    let (mut out, truncated) = render_bounded(html, true, MAX_PLAIN, true);
+    if truncated {
+        let mut keep = out.len().min(MAX_PLAIN);
+        while !out.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        out.truncate(keep);
+        out.push_str("\n\n[…]");
     }
-    let mut out = render(&html[..end], true, usize::MAX).unwrap_or_default();
-    let mut keep = out.len().min(limit);
-    while !out.is_char_boundary(keep) {
-        keep -= 1;
-    }
-    out.truncate(keep);
     out
 }
 
-/// Converts `html`, or gives up with None as soon as the output passes `limit`.
-fn render(html: &str, plain: bool, limit: usize) -> Option<String> {
-    let mut w = Writer { plain, ..Writer::default() };
+/// Converts `html` up to `limit` bytes. When `keep_prefix` is false, returns
+/// `(String::new(), true)` as soon as output passes `limit`; when true, stops
+/// emitting at `limit` and returns the bounded prefix with `truncated = true`.
+fn render_bounded(html: &str, plain: bool, limit: usize, keep_prefix: bool) -> (String, bool) {
+    let mut w = Writer { plain, limit, ..Writer::default() };
     let mut rest = html;
+    let mut truncated = false;
     while !rest.is_empty() {
         let Some(open) = rest.find('<') else {
             w.text(&decode(rest));
+            if w.size() > limit {
+                truncated = true;
+            }
             break;
         };
         w.text(&decode(&rest[..open]));
+        if w.size() > limit {
+            truncated = true;
+            if !keep_prefix {
+                return (String::new(), true);
+            }
+            break;
+        }
         rest = &rest[open..];
         if let Some(comment) = rest.strip_prefix("<!--") {
             rest = comment.find("-->").map_or("", |end| &comment[end + 3..]);
@@ -129,27 +136,55 @@ fn render(html: &str, plain: bool, limit: usize) -> Option<String> {
             w.start(&name.to_ascii_lowercase(), attrs);
         }
         if w.size() > limit {
-            return None;
+            truncated = true;
+            if !keep_prefix {
+                return (String::new(), true);
+            }
+            break;
         }
     }
     w.flush();
     if w.size() > limit {
-        return None;
+        truncated = true;
+        if !keep_prefix {
+            return (String::new(), true);
+        }
     }
     let mut out = String::new();
     let mut previous: Option<Kind> = None;
     for (kind, block) in w.blocks {
-        if let Some(p) = previous {
-            out.push_str(match (p == kind && kind != Kind::Paragraph, plain) {
-                (true, _) => "\n",
-                (false, true) => "\n\n",
-                (false, false) => GAP,
-            });
+        let sep = previous.map(|p| match (p == kind && kind != Kind::Paragraph, plain) {
+            (true, _) => "\n",
+            (false, true) => "\n\n",
+            (false, false) => GAP,
+        });
+        if let Some(s) = sep {
+            if out.len().saturating_add(s.len()) > limit {
+                truncated = true;
+                if !keep_prefix {
+                    return (String::new(), true);
+                }
+                break;
+            }
+            out.push_str(s);
+        }
+        if out.len().saturating_add(block.len()) > limit {
+            truncated = true;
+            if !keep_prefix {
+                return (String::new(), true);
+            }
+            let room = limit.saturating_sub(out.len());
+            let mut end = block.len().min(room);
+            while !block.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&block[..end]);
+            break;
         }
         out.push_str(&block);
         previous = Some(kind);
     }
-    Some(out)
+    (out, truncated)
 }
 
 impl Writer {
@@ -165,8 +200,7 @@ impl Writer {
                 let start = if name == "ol" {
                     Some(
                         attribute(attrs, "start")
-                            .and_then(|v| v.trim().parse::<u64>().ok())
-                            .filter(|&n| n > 0)
+                            .and_then(|v| v.trim().parse::<i64>().ok())
                             .unwrap_or(1),
                     )
                 } else {
@@ -179,8 +213,9 @@ impl Writer {
                 let indent = self.list_indent(self.lists.len().saturating_sub(1));
                 let marker = match self.lists.last_mut() {
                     Some(Some(n)) => {
-                        *n += 1;
-                        format!("{}.", *n - 1)
+                        let cur = *n;
+                        *n = cur.saturating_add(1);
+                        format!("{cur}.")
                     }
                     _ if self.plain => "•".into(),
                     _ => "-".into(),
@@ -275,6 +310,10 @@ impl Writer {
     }
 
     fn text(&mut self, text: &str) {
+        if self.size() > self.limit {
+            return;
+        }
+        let budget = self.limit.saturating_sub(self.size()).saturating_add(16);
         if self.pre > 0 {
             let mut lines = text.split('\n');
             let plain = self.plain;
@@ -284,20 +323,36 @@ impl Writer {
             };
             if let Some(first) = lines.next() {
                 let text = line_text(first);
-                self.current().push_str(&text);
+                let mut end = text.len().min(budget);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.current().push_str(&text[..end]);
             }
             for line in lines {
+                if self.size() > self.limit {
+                    break;
+                }
                 self.line_break();
+                let rem = self.limit.saturating_sub(self.size()).saturating_add(16);
                 let text = line_text(line);
-                self.current().push_str(&text);
+                let mut end = text.len().min(rem);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.current().push_str(&text[..end]);
             }
             return;
         }
         let at_start = self.at_line_start();
         let plain = self.plain;
         let out = self.current();
+        let start_len = out.len();
         let mut space = at_start || out.ends_with(' ');
         for c in text.chars() {
+            if out.len().saturating_sub(start_len) >= budget {
+                break;
+            }
             if c.is_whitespace() && c != '\u{a0}' {
                 if !space {
                     out.push(' ');

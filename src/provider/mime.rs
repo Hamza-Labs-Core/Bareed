@@ -38,11 +38,18 @@ pub fn picture_html(html: &str) -> String {
 /// Extracts the document-level `dir` attribute from `<body>` (preferred) or
 /// `<html>` before `ammonia` strips those wrapper tags, so inherited document
 /// direction (`<body dir="rtl">`, `<html dir="rtl">`) survives sanitization.
+/// Properly switches the html5ever tokenizer into raw/script/rcdata states for
+/// `<script>`, `<style>`, `<title>`, etc., so `<head><script>...</script></head><body dir="rtl">`
+/// is parsed accurately.
 fn document_dir(html: &str) -> Option<&'static str> {
-    use html5ever::tokenizer::{BufferQueue, StartTag, Token, TokenSink, TokenSinkResult, Tokenizer};
+    use html5ever::tokenizer::states::{RawKind, Rawtext, Rcdata, ScriptData};
+    use html5ever::tokenizer::{
+        BufferQueue, EndTag, StartTag, Token, TokenSink, TokenSinkResult, Tokenizer,
+    };
     struct DirSink {
         html_dir: std::cell::Cell<Option<&'static str>>,
         body_dir: std::cell::Cell<Option<&'static str>>,
+        in_head: std::cell::Cell<bool>,
         done: std::cell::Cell<bool>,
     }
     impl TokenSink for DirSink {
@@ -52,8 +59,14 @@ fn document_dir(html: &str) -> Option<&'static str> {
                 return TokenSinkResult::Continue;
             }
             if let Token::TagToken(tag) = token {
+                let name = &*tag.name;
+                if tag.kind == EndTag {
+                    if name == "head" {
+                        self.in_head.set(false);
+                    }
+                    return TokenSinkResult::Continue;
+                }
                 if tag.kind == StartTag {
-                    let name = &*tag.name;
                     if name == "html" || name == "body" {
                         let dir = tag
                             .attrs
@@ -68,17 +81,29 @@ fn document_dir(html: &str) -> Option<&'static str> {
                         } else if self.html_dir.get().is_none() {
                             self.html_dir.set(dir);
                         }
-                    } else if !matches!(name, "head" | "meta" | "title" | "style" | "link" | "base") {
+                    } else if name == "head" {
+                        self.in_head.set(true);
+                    } else if name == "script" {
+                        return TokenSinkResult::RawData(RawKind::ScriptData);
+                    } else if matches!(name, "style" | "noembed" | "noframes" | "iframe" | "xmp") {
+                        return TokenSinkResult::RawData(RawKind::Rawtext);
+                    } else if matches!(name, "title" | "textarea") {
+                        return TokenSinkResult::RawData(RawKind::Rcdata);
+                    } else if !self.in_head.get()
+                        && !matches!(name, "meta" | "link" | "base" | "noscript" | "template")
+                    {
                         self.done.set(true);
                     }
                 }
             }
+            let _ = (Rawtext, Rcdata, ScriptData);
             TokenSinkResult::Continue
         }
     }
     let sink = DirSink {
         html_dir: std::cell::Cell::new(None),
         body_dir: std::cell::Cell::new(None),
+        in_head: std::cell::Cell::new(false),
         done: std::cell::Cell::new(false),
     };
     let input = BufferQueue::default();
@@ -125,11 +150,10 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
             }
             if tag == "ol" && attr == "start" {
                 let trimmed = value.trim();
-                let ok = !trimmed.is_empty()
-                    && trimmed.len() <= 9
-                    && trimmed.bytes().all(|b| b.is_ascii_digit())
-                    && trimmed.parse::<usize>().is_ok_and(|n| n > 0);
-                return ok.then(|| trimmed.to_owned().into());
+                let n: i64 = trimmed.parse().ok()?;
+                return (-1_000_000_000..=1_000_000_000)
+                    .contains(&n)
+                    .then(|| n.to_string().into());
             }
             if attr == "dir" {
                 return crate::bidi::parse_html_dir(value).map(Into::into);

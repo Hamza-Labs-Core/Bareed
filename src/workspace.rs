@@ -884,7 +884,7 @@ impl Workspace {
     }
     pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
         let acc = self.current();
-        ui.set_account_name(acc.email.clone().into());
+        ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
         ui.set_account_provider(provider_label(&acc.provider).into());
         ui.set_has_account(self.connected());
         self.show_sync_state(ui);
@@ -892,7 +892,7 @@ impl Workspace {
         ui.set_account_names(model(
             self.accounts
                 .iter()
-                .map(|a| a.email.clone().into())
+                .map(|a| crate::bidi::safe_address(&a.email).into())
                 .collect(),
         ));
         let folders = self.sidebar();
@@ -1042,7 +1042,7 @@ impl Workspace {
         ui.set_account_names(model(
             self.accounts
                 .iter()
-                .map(|a| a.email.clone().into())
+                .map(|a| crate::bidi::safe_address(&a.email).into())
                 .collect(),
         ));
         if self.folder=="@snoozed" && self.current().id==aid {
@@ -1057,7 +1057,7 @@ impl Workspace {
                 self.folder = self.role("inbox").unwrap_or_default();
             }
             let acc = self.current();
-            ui.set_account_name(acc.email.clone().into());
+            ui.set_account_name(crate::bidi::safe_address(&acc.email).into());
             ui.set_account_provider(provider_label(&acc.provider).into());
             ui.set_has_account(self.connected());
             ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
@@ -3459,13 +3459,13 @@ impl Workspace {
         }
         ui.set_status(
             if !note.is_empty() {
-                note
+                crate::i18n::tr_str(&note)
             } else if proton {
-                "Proton Mail needs the Proton Mail Bridge app running on this computer.".into()
+                crate::i18n::tr("Proton Mail needs the Proton Mail Bridge app running on this computer.").to_owned()
             } else if known {
-                "Enter your password to connect.".into()
+                crate::i18n::tr("Enter your password to connect.").to_owned()
             } else {
-                "Enter the incoming (IMAP) and outgoing (SMTP) server names from your email provider, then your password.".into()
+                crate::i18n::tr("Enter the incoming (IMAP) and outgoing (SMTP) server names from your email provider, then your password.").to_owned()
             }
             .into(),
         );
@@ -3484,7 +3484,10 @@ impl Workspace {
         let mut settings = match found {
             Ok(v) if v["found"] == true => {
                 let mut v = v;
-                v["note"] = json!(format!("Found settings published by {}. Enter your password.", val(&v, "/source")));
+                v["note"] = json!(crate::i18n::tr1(
+                    "Found settings published by {}. Enter your password.",
+                    &crate::bidi::safe_identity(&val(&v, "/source")),
+                ));
                 v
             }
             Ok(v) if v["imapHost"].is_string() => v,
@@ -3492,7 +3495,7 @@ impl Workspace {
         };
         let found = settings["note"].is_string();
         if !found {
-            settings["note"] = json!("Couldn't find settings for this address automatically. These are common defaults; check them with your email provider.");
+            settings["note"] = json!(crate::i18n::tr("Couldn't find settings for this address automatically. These are common defaults; check them with your email provider."));
         }
         self.setup_form("IMAP / SMTP", &settings, !found, ui);
     }
@@ -3641,7 +3644,7 @@ impl Workspace {
     pub fn sync_category_ui(&self, ui: &Desktop) {
         let master = &self.current().categories;
         if ui.get_cat_manage_open() {
-            ui.set_cat_manage_account(self.current().email.clone().into());
+            ui.set_cat_manage_account(crate::bidi::safe_address(&self.current().email).into());
             ui.set_cat_manage_list(model(category_options(&[], master)));
             if missing_category(master, &ui.get_cat_edit_id()) {
                 self.cancel_edit_category(ui);
@@ -3739,7 +3742,7 @@ impl Workspace {
     /// Opens the Manage / New Category dialog behind the Categorize menu.
     pub fn open_category_dialog(&mut self, _new_only: bool, ui: &Desktop) {
         ui.set_cat_menu_open(false);
-        ui.set_cat_manage_account(self.current().email.clone().into());
+        ui.set_cat_manage_account(crate::bidi::safe_address(&self.current().email).into());
         ui.set_cat_manage_list(model(category_options(&[], &self.current().categories)));
         self.cancel_edit_category(ui);
         self.cancel_delete_category(ui);

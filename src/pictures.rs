@@ -576,7 +576,7 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
     }
     let mut stack: Vec<(String, String)> = vec![];
     let mut dir_stack: Vec<Option<&'static str>> = vec![];
-    let mut ol_next: Vec<Option<usize>> = vec![];
+    let mut ol_next: Vec<Option<i64>> = vec![];
     let mut part = String::new();
     let mut part_has_text = false;
     let mut parts: Vec<RawPiece> = vec![];
@@ -593,7 +593,7 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
                        part_has_text: &mut bool,
                        stack: &[(String, String)],
                        dir_stack: &[Option<&'static str>],
-                       ol_next: &[Option<usize>],
+                       ol_next: &[Option<i64>],
                        stack_bytes: usize,
                        src: String,
                        font_px: i32,
@@ -618,11 +618,12 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
         });
         for (((n, open), &dir), &next_ol) in stack.iter().zip(dir_stack).zip(ol_next) {
             if n == "ol" {
-                if let Some(start) = next_ol.filter(|&v| v > 1) {
-                    if let Some(d) = dir {
-                        part.push_str(&format!("<ol start=\"{start}\" dir=\"{d}\">"));
-                    } else {
-                        part.push_str(&format!("<ol start=\"{start}\">"));
+                if let Some(start) = next_ol {
+                    match (start != 1, dir) {
+                        (true, Some(d)) => part.push_str(&format!("<ol start=\"{start}\" dir=\"{d}\">")),
+                        (true, None) => part.push_str(&format!("<ol start=\"{start}\">")),
+                        (false, Some(d)) => part.push_str(&format!("<ol dir=\"{d}\">")),
+                        (false, None) => part.push_str("<ol>"),
                     }
                     continue;
                 }
@@ -734,10 +735,9 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
                             .attrs
                             .iter()
                             .find(|a| &*a.name.local == "start")
-                            .and_then(|a| a.value.trim().parse::<usize>().ok())
-                            .filter(|&n| n > 0)
+                            .and_then(|a| a.value.trim().parse::<i64>().ok())
                             .unwrap_or(1);
-                        if start > 1 {
+                        if start != 1 {
                             open.push_str(&format!(" start=\"{start}\""));
                         }
                         Some(start)

@@ -1458,17 +1458,69 @@ impl Store {
     fn legacy_tokens(&self, text: &str) -> BTreeSet<String> {
         self.trigrams(&text.to_lowercase())
     }
-    fn trigrams(&self, normalized: &str) -> BTreeSet<String> {
+    fn trigram_tag(&self, tri: &str) -> String {
         use hmac::{Hmac, Mac};
+        let mut tag = Hmac::<Sha256>::new_from_slice(&self.search_key).unwrap();
+        tag.update(tri.as_bytes());
+        format!("{:x}", tag.finalize().into_bytes())[..20].to_owned()
+    }
+    fn trigrams(&self, normalized: &str) -> BTreeSet<String> {
         let chars: Vec<_> = normalized.chars().collect();
         chars
             .windows(3)
-            .map(|w| {
-                let mut tag = Hmac::<Sha256>::new_from_slice(&self.search_key).unwrap();
-                tag.update(w.iter().collect::<String>().as_bytes());
-                format!("{:x}", tag.finalize().into_bytes())[..20].to_owned()
-            })
+            .map(|w| self.trigram_tag(&w.iter().collect::<String>()))
             .collect()
+    }
+    /// For each normalized 3-char window of `terms`, returns the bounded set of
+    /// legacy v1 trigram tags that normalize to it (covering Arabic alef,
+    /// ta-marbuta, ya/alef-maksura, and kaf variants), so normalized queries
+    /// still match unmigrated v1 postings through the real index.
+    fn v1_variant_groups(&self, terms: &[&str]) -> Vec<Vec<String>> {
+        fn variants(c: char) -> &'static [char] {
+            match c {
+                'ا' => &['ا', 'أ', 'إ', 'آ', 'ٱ'],
+                'ه' => &['ه', 'ة'],
+                'ي' => &['ي', 'ى', 'ی'],
+                'ك' => &['ك', 'ک'],
+                _ => &[],
+            }
+        }
+        let mut groups = Vec::new();
+        for term in terms {
+            let norm = crate::search::normalize(term);
+            let chars: Vec<char> = norm.chars().collect();
+            for w in chars.windows(3) {
+                if groups.len() >= 128 {
+                    return groups;
+                }
+                let s0 = variants(w[0]);
+                let s1 = variants(w[1]);
+                let s2 = variants(w[2]);
+                let c0: &[char] = if s0.is_empty() { &w[0..1] } else { s0 };
+                let c1: &[char] = if s1.is_empty() { &w[1..2] } else { s1 };
+                let c2: &[char] = if s2.is_empty() { &w[2..3] } else { s2 };
+                let mut tags = Vec::new();
+                let mut buf = String::with_capacity(12);
+                'outer: for &a in c0 {
+                    for &b in c1 {
+                        for &c in c2 {
+                            buf.clear();
+                            buf.push(a);
+                            buf.push(b);
+                            buf.push(c);
+                            tags.push(self.trigram_tag(&buf));
+                            if tags.len() >= 16 {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                tags.sort();
+                tags.dedup();
+                groups.push(tags);
+            }
+        }
+        groups
     }
     fn legacy_search_keys(&self, account: &str, id: &str, msg: &Value) -> Vec<Vec<u8>> {
         let folder = val(msg, "/folder");
@@ -3260,30 +3312,81 @@ impl Store {
         }
         Some(best)
     }
+    /// Probes legacy v1 `"search"` postings using both un-normalized v1 query
+    /// tokens and Arabic-variant trigram groups so unmigrated messages match
+    /// through the real index without scanning the folder.
+    fn v1_candidates_in(
+        &self,
+        account: &str,
+        folder: &str,
+        legacy_tokens: &BTreeSet<String>,
+        variant_groups: &[Vec<String>],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        if !legacy_tokens.is_empty() {
+            let p = self.candidates_in("search", account, folder, legacy_tokens, cancelled)?;
+            if self.rows(p.clone()).next().is_some() {
+                out.push(p);
+            }
+        }
+        if !variant_groups.is_empty() {
+            let mut best_prefixes: Vec<Vec<u8>> = Vec::new();
+            let mut smallest = usize::MAX;
+            for group in variant_groups.iter().take(128) {
+                if cancelled() {
+                    return None;
+                }
+                let mut total = 0usize;
+                let mut non_empty = Vec::new();
+                for tok in group {
+                    let prefix = key(&["search", account, folder, tok]);
+                    let cap = smallest.saturating_sub(total).min(16);
+                    if cap == 0 {
+                        total = smallest;
+                        break;
+                    }
+                    let n = self.rows(prefix.clone()).take(cap).count();
+                    if n > 0 {
+                        non_empty.push(prefix);
+                        total += n;
+                    }
+                }
+                if total < smallest {
+                    smallest = total;
+                    best_prefixes = non_empty;
+                }
+                if total == 0 {
+                    break;
+                }
+            }
+            out.extend(best_prefixes);
+        }
+        Some(out)
+    }
     /// The index entries to read for a search of one folder: with words to
     /// look for, the posting list of their rarest trigram (probing a few
     /// entries per trigram); otherwise the folder's whole list. While the v2
-    /// migration is still running (or has deferred `reindex` items), also
-    /// includes legacy v1 postings or the folder list so unmigrated messages
-    /// remain searchable. None once `cancelled`.
+    /// migration is still running, also probes legacy v1 postings through the
+    /// index so unmigrated messages remain searchable. None once `cancelled`.
     fn candidates(
         &self,
         account: &str,
         folder: &str,
         tokens: &BTreeSet<String>,
-        has_deferred: bool,
+        legacy_tokens: &BTreeSet<String>,
+        variant_groups: &[Vec<String>],
         cancelled: &dyn Fn() -> bool,
     ) -> Option<Vec<Vec<u8>>> {
-        if has_deferred {
-            return Some(vec![key(&["list", account, folder])]);
-        }
         let mut out = vec![self.candidates_in("search2", account, folder, tokens, cancelled)?];
         if !self.search_v2_ready.load(Ordering::Acquire)
-            && !tokens.is_empty()
+            && (!tokens.is_empty() || !legacy_tokens.is_empty())
             && self.rows(key(&["search", account, folder])).next().is_some()
         {
-            out.push(self.candidates_in("search", account, folder, tokens, cancelled)?);
+            out.extend(self.v1_candidates_in(account, folder, legacy_tokens, variant_groups, cancelled)?);
         }
+        out.sort();
+        out.dedup();
         Some(out)
     }
     /// Mail matching a parsed search, newest first, a page of `PAGE` (and one
@@ -3303,24 +3406,33 @@ impl Store {
     ) -> Result<Vec<Entry>> {
         use std::{cmp::Reverse, collections::BinaryHeap};
         let start = start.into();
+        let terms: Vec<&str> = filter.indexed_terms().map(String::as_str).collect();
         let mut tokens = BTreeSet::new();
-        for term in filter.indexed_terms() {
+        for term in &terms {
             tokens.extend(self.tokens(term));
         }
-        let has_deferred = !self.search_v2_ready.load(Ordering::Acquire)
-            && self.rows(key(&["reindex", account])).next().is_some();
+        let v2_ready = self.search_v2_ready.load(Ordering::Acquire);
+        let mut legacy_tokens = BTreeSet::new();
+        let variant_groups = if !v2_ready && !terms.is_empty() {
+            for term in filter.legacy_indexed_terms() {
+                legacy_tokens.extend(self.legacy_tokens(term));
+            }
+            self.v1_variant_groups(&terms)
+        } else {
+            Vec::new()
+        };
         let mut prefixes: Vec<Vec<u8>> = vec![];
         match scope {
             Scope::Label(label) => prefixes.push(key(&["label", account, label])),
             Scope::Folder(f) if f == "@star" => prefixes.push(key(&["list", account, "@star"])),
             Scope::All if filter.flagged => prefixes.push(key(&["list", account, "@star"])),
-            Scope::Folder(f) => match self.candidates(account, f, &tokens, has_deferred, cancelled) {
+            Scope::Folder(f) => match self.candidates(account, f, &tokens, &legacy_tokens, &variant_groups, cancelled) {
                 Some(ps) => prefixes.extend(ps),
                 None => return Ok(vec![]),
             },
             Scope::All => {
                 for f in self.mail_folders(account, cancelled)? {
-                    match self.candidates(account, &f, &tokens, has_deferred, cancelled) {
+                    match self.candidates(account, &f, &tokens, &legacy_tokens, &variant_groups, cancelled) {
                         Some(ps) => prefixes.extend(ps),
                         None => return Ok(vec![]),
                     }
@@ -3413,6 +3525,64 @@ impl Store {
             if let Some((k, ptr)) = rows.next().transpose()? {
                 heads.push(Reverse((tail(&k), runs.len())));
                 runs.push((rows, Some((k, ptr))));
+            }
+        }
+        // Any messages deferred to `reindex` (e.g. after transient lock
+        // contention during migration) are merged directly into the candidate
+        // heap rather than falling back to a full folder scan.
+        if !v2_ready {
+            let reindex_prefix = key(&["reindex", account]);
+            let mut opts = ReadOptions::default();
+            if let Some(end) = prefix_end(&reindex_prefix) {
+                opts.set_iterate_upper_bound(end);
+            }
+            let mut deferred: Vec<(Vec<u8>, Box<[u8]>, Box<[u8]>)> = Vec::new();
+            for row in snapshot.iterator_opt(IteratorMode::From(&reindex_prefix, Direction::Forward), opts) {
+                if cancelled() {
+                    return Ok(vec![]);
+                }
+                let (k, _) = row?;
+                let parts = split_key(&k);
+                let Some(id_bytes) = parts.get(2) else { continue };
+                let id = String::from_utf8_lossy(id_bytes);
+                let Some(raw) = snapshot.get(Self::record_key(account, "Mail", &id))? else {
+                    continue;
+                };
+                let msg = self.unpack(&raw)?;
+                let sort = sort_key(list_stamp(&msg));
+                let in_scope = match scope {
+                    Scope::Label(label) => snapshot.get(key(&["label", account, label, &sort, &id]))?.is_some(),
+                    Scope::Folder(f) if f == "@star" => msg["flagged"] == true,
+                    Scope::All if filter.flagged => msg["flagged"] == true,
+                    Scope::All => true,
+                    Scope::Folder(f) => {
+                        let folder = val(&msg, "/folder");
+                        folder == *f
+                            || (msg["protonBody"] == true
+                                && match f.as_str() {
+                                    "5" => !matches!(folder.as_str(), "3" | "4"),
+                                    "10" => msg["flagged"] == true,
+                                    "7" => msg["protonSent"] == true,
+                                    "8" => msg["protonDraftFolder"] == true,
+                                    _ => false,
+                                })
+                    }
+                };
+                if in_scope {
+                    let dk = key(&["deferred", account, &sort, &id]);
+                    let t = tail(&dk);
+                    deferred.push((t, dk.into_boxed_slice(), key(&["brief", account, &id]).into_boxed_slice()));
+                }
+            }
+            if !deferred.is_empty() {
+                deferred.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut rows: Box<dyn Iterator<Item = Row>> = Box::new(
+                    deferred.into_iter().map(|(_, k, ptr)| Ok((k, ptr))),
+                );
+                if let Some((k, ptr)) = rows.next().transpose()? {
+                    heads.push(Reverse((tail(&k), runs.len())));
+                    runs.push((rows, Some((k, ptr))));
+                }
             }
         }
         let (mut out, mut skip) = (vec![], skip);
@@ -5410,6 +5580,33 @@ impl Store {
     #[cfg(test)]
     pub fn count_search_postings(&self, namespace: &str) -> Result<usize> {
         Ok(self.rows(key(&[namespace])).count())
+    }
+    #[cfg(test)]
+    pub fn search_candidate_namespaces(
+        &self,
+        account: &str,
+        folder: &str,
+        filter: &crate::search::Filter,
+    ) -> Vec<String> {
+        let terms: Vec<&str> = filter.indexed_terms().map(String::as_str).collect();
+        let mut tokens = BTreeSet::new();
+        for term in &terms {
+            tokens.extend(self.tokens(term));
+        }
+        let mut legacy = BTreeSet::new();
+        let groups = if !self.search_v2_ready.load(Ordering::Acquire) && !terms.is_empty() {
+            for term in filter.legacy_indexed_terms() {
+                legacy.extend(self.legacy_tokens(term));
+            }
+            self.v1_variant_groups(&terms)
+        } else {
+            Vec::new()
+        };
+        self.candidates(account, folder, &tokens, &legacy, &groups, &|| false)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| split_key(&p).first().map(|ns| String::from_utf8_lossy(ns).into_owned()))
+            .collect()
     }
     #[cfg(test)]
     pub fn erase_mail_for_test(&self, account: &str, id: &str) -> Result<()> {

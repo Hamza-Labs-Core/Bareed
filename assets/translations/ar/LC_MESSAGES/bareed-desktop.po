@@ -1591,3 +1591,76 @@ msgstr "حذف نهائي"
 
 msgid "In {} · {}"
 msgstr "في {} · {}"
+
+# --- Notifications, File Dialogs & Account Setup Instructions ---
+msgid "(no subject)"
+msgstr "(بلا موضوع)"
+
+msgid "Unknown sender"
+msgstr "مرسل غير معروف"
+
+msgid ", "
+msgstr "، "
+
+msgid "From {}"
+msgstr "من {}"
+
+msgid "From {} and {} more"
+msgstr "من {} و{} آخرين"
+
+msgid "{} new message"
+msgid_plural "{} new messages"
+msgstr[0] "لا توجد رسائل جديدة"
+msgstr[1] "رسالة جديدة واحدة"
+msgstr[2] "رسالتان جديدتان"
+msgstr[3] "{} رسائل جديدة"
+msgstr[4] "{} رسالة جديدة"
+msgstr[5] "{} رسالة جديدة"
+
+msgid "{} in {}"
+msgstr "{} في {}"
+
+msgid "Save attachment"
+msgstr "حفظ المرفق"
+
+msgid "Always moving {} to {}."
+msgstr "سيتم دائمًا نقل رسائل {} إلى {}."
+
+msgid "Proton Mail needs the Proton Mail Bridge app running on this computer."
+msgstr "يحتاج Proton Mail إلى تشغيل تطبيق Proton Mail Bridge على هذا الجهاز."
+
+msgid "Enter your password to connect."
+msgstr "أدخل كلمة المرور للاتصال."
+
+msgid "Enter the incoming (IMAP) and outgoing (SMTP) server names from your email provider, then your password."
+msgstr "أدخل أسماء خوادم البريد الوارد (IMAP) والصادر (SMTP) من مزوّد البريد الإلكتروني، ثم كلمة المرور."
+
+msgid "Found settings published by {}. Enter your password."
+msgstr "تم العثور على الإعدادات المنشورة من {}. أدخل كلمة المرور."
+
+msgid "Couldn't find settings for this address automatically. These are common defaults; check them with your email provider."
+msgstr "تعذر العثور على إعدادات هذا العنوان تلقائيًا. هذه إعدادات افتراضية شائعة؛ تحقق منها مع مزوّد البريد الإلكتروني."
+
+msgid "Gmail: enter a Google app password (Google Account → Security → 2-Step Verification → App passwords at myaccount.google.com/apppasswords). Your normal Google password won't work here."
+msgstr "Gmail: أدخل كلمة مرور تطبيق Google (حساب Google ← الأمان ← التحقق بخطوتين ← كلمات مرور التطبيقات عبر myaccount.google.com/apppasswords). كلمة مرور Google العادية لن تعمل هنا."
+
+msgid "iCloud: enter an app-specific password from account.apple.com → Sign-In and Security."
+msgstr "iCloud: أدخل كلمة مرور خاصة بالتطبيق من account.apple.com ← تسجيل الدخول والأمان."
+
+msgid "AOL: enter an app password from AOL Account Security."
+msgstr "AOL: أدخل كلمة مرور تطبيق من إعدادات أمان حساب AOL."
+
+msgid "Fastmail: enter an app password from Settings → Privacy & Security."
+msgstr "Fastmail: أدخل كلمة مرور تطبيق من الإعدادات ← الخصوصية والأمان."
+
+msgid "Zoho: make sure IMAP access is on in Zoho Mail settings, then enter your password or app password."
+msgstr "Zoho: تأكد من تفعيل وصول IMAP في إعدادات Zoho Mail، ثم أدخل كلمة المرور أو كلمة مرور التطبيق."
+
+msgid "GMX: turn on IMAP access in GMX settings first."
+msgstr "GMX: فعّل وصول IMAP في إعدادات GMX أولًا."
+
+msgid "Yandex: enter an app password from Yandex ID → Security."
+msgstr "Yandex: أدخل كلمة مرور تطبيق من Yandex ID ← الأمان."
+
+msgid "Yahoo: enter an app password from Yahoo Account Security → Generate app password."
+msgstr "Yahoo: أدخل كلمة مرور تطبيق من أمان حساب Yahoo ← إنشاء كلمة مرور تطبيق."

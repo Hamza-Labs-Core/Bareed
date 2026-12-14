@@ -93,6 +93,9 @@ pub struct Filter {
     pub before: Option<NaiveDate>,
     /// Received on or after this day, in local time.
     pub after: Option<NaiveDate>,
+    /// Un-normalized lowercased indexed terms (free words, `from:`, `subject:`),
+    /// preserved for legacy v1 `"search"` posting lookup while v2 backfill runs.
+    pub raw_indexed: Vec<String>,
 }
 impl Filter {
     /// Text terms whose index trigrams narrow the candidates: free words,
@@ -100,14 +103,20 @@ impl Filter {
     pub fn indexed_terms(&self) -> impl Iterator<Item = &String> {
         self.words.iter().chain(&self.from).chain(&self.subject)
     }
+    /// Un-normalized lowercased terms for legacy v1 `"search"` index lookups.
+    pub fn legacy_indexed_terms(&self) -> impl Iterator<Item = &String> {
+        self.raw_indexed.iter()
+    }
 }
 
 /// One whitespace-separated term of a query, as typed (`raw`), with its
-/// `key:` (lowercase; empty for free text) and unquoted value.
+/// `key:` (lowercase; empty for free text), unquoted original value
+/// (`raw_value`), and normalized value (`value`).
 #[derive(Clone, Debug, PartialEq)]
 struct Term {
     raw: String,
     key: String,
+    raw_value: String,
     value: String,
 }
 const KEYS: &[&str] = &["from", "to", "subject", "category", "has", "is", "before", "after"];
@@ -143,7 +152,8 @@ fn terms(query: &str) -> Vec<Term> {
             }
             _ => (String::new(), text),
         };
-        out.push(Term { raw, key, value: normalize(value.trim()) });
+        let raw_value = value.trim().to_lowercase();
+        out.push(Term { raw, key, value: normalize(&raw_value), raw_value });
     }
 }
 
@@ -173,10 +183,19 @@ pub fn parse(query: &str) -> Result<Filter, String> {
             continue;
         }
         match t.key.as_str() {
-            "" => f.words.push(t.value),
-            "from" => f.from.push(t.value),
+            "" => {
+                f.raw_indexed.push(t.raw_value);
+                f.words.push(t.value);
+            }
+            "from" => {
+                f.raw_indexed.push(t.raw_value);
+                f.from.push(t.value);
+            }
             "to" => f.to.push(t.value),
-            "subject" => f.subject.push(t.value),
+            "subject" => {
+                f.raw_indexed.push(t.raw_value);
+                f.subject.push(t.value);
+            }
             "category" => f.categories.push(normalize_category(&t.value)),
             "has" => match t.value.as_str() {
                 "attachment" | "attachments" => f.attachment = true,
@@ -257,7 +276,7 @@ pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
     let toggle = |ts: &mut Vec<Term>, was: bool, key: &str, values: &[&str], add: &str| {
         ts.retain(|t| !(t.key == key && values.contains(&t.value.as_str())));
         if !was {
-            ts.push(Term { raw: add.into(), key: key.into(), value: String::new() });
+            ts.push(Term { raw: add.into(), key: key.into(), raw_value: String::new(), value: String::new() });
         }
     };
     match choice {
@@ -277,7 +296,7 @@ pub fn apply(query: &str, choice: &str, today: NaiveDate) -> String {
         c if DATES.contains(&c) => {
             ts.retain(|t| t.key != "after" && t.key != "before");
             if let Some(d) = date_start(c, today) {
-                ts.push(Term { raw: format!("after:{}", d.format("%Y-%m-%d")), key: "after".into(), value: String::new() });
+                ts.push(Term { raw: format!("after:{}", d.format("%Y-%m-%d")), key: "after".into(), raw_value: String::new(), value: String::new() });
             }
         }
         _ => {}

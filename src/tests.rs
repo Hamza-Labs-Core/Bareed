@@ -1322,7 +1322,7 @@ fn new_mail_notifications_name_one_message_and_sum_up_several() {
     let m = |from: &str, subject: &str| json!({"from":from,"subject":subject});
     assert_eq!(
         crate::new_mail_text(&[m("Ann Lee", "Lunch?")], "me@x.test"),
-        ("Ann Lee".to_owned(), "Lunch?".to_owned())
+        ("\u{2068}Ann Lee\u{2069}".to_owned(), "\u{2068}Lunch?\u{2069}".to_owned())
     );
     assert_eq!(
         crate::new_mail_text(&[m("", " ")], ""),
@@ -1331,7 +1331,10 @@ fn new_mail_notifications_name_one_message_and_sum_up_several() {
     let many = [m("Ann", "a"), m("Bo", "b"), m("Ann", "c"), m("Cy", "d"), m("Di", "e")];
     assert_eq!(
         crate::new_mail_text(&many, "me@x.test"),
-        ("5 new messages in me@x.test".to_owned(), "From Ann, Bo, Cy and 1 more".to_owned())
+        (
+            "5 new messages in \u{2066}me@x.test\u{2069}".to_owned(),
+            "From \u{2068}Ann\u{2069}, \u{2068}Bo\u{2069}, \u{2068}Cy\u{2069} and 1 more".to_owned()
+        )
     );
 }
 

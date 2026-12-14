@@ -645,10 +645,10 @@ fn workers(
                                         _ => "Automatic replies saved.".into(),
                                     },
                                     "print-calendar" => store::val(&v, "/status"),
-                                    "classification-override" => format!(
+                                    "classification-override" => i18n::tr2(
                                         "Always moving {} to {}.",
-                                        store::val(&v, "/address"),
-                                        if store::val(&v, "/classifyAs") == "other" { "Other" } else { "Focused" }
+                                        &bidi::safe_address(&store::val(&v, "/address")),
+                                        &i18n::tr(if store::val(&v, "/classifyAs") == "other" { "Other" } else { "Focused" }),
                                     ),
                                     _ => "Saved.".into(),
                                 }
@@ -805,8 +805,17 @@ fn new_mail_text(fresh: &[Value], mailbox: &str) -> (String, String) {
     let line = |m: &Value| {
         let from = store::val(m, "/from");
         let subject = store::val(m, "/subject");
-        let subject = if subject.trim().is_empty() { "(no subject)".to_owned() } else { subject };
-        (if from.trim().is_empty() { "Unknown sender".to_owned() } else { from }, subject)
+        let subject = if bidi::strip_bidi_controls(&subject).trim().is_empty() {
+            i18n::tr("(no subject)").to_owned()
+        } else {
+            bidi::safe_identity(&subject)
+        };
+        let from = if bidi::strip_bidi_controls(&from).trim().is_empty() {
+            i18n::tr("Unknown sender").to_owned()
+        } else {
+            bidi::safe_sender_list(&from)
+        };
+        (from, subject)
     };
     if let [one] = fresh {
         return line(one);
@@ -819,14 +828,18 @@ fn new_mail_text(fresh: &[Value], mailbox: &str) -> (String, String) {
         }
     }
     let shown = senders.len().min(3);
-    let mut text = format!("From {}", senders[..shown].join(", "));
-    if senders.len() > shown {
-        text.push_str(&format!(" and {} more", senders.len() - shown));
-    }
-    let title = if mailbox.is_empty() {
-        format!("{} new messages", fresh.len())
+    let joined = senders[..shown].join(i18n::tr(", "));
+    let text = if senders.len() > shown {
+        i18n::tr2("From {} and {} more", &joined, &(senders.len() - shown))
     } else {
-        format!("{} new messages in {mailbox}", fresh.len())
+        i18n::tr1("From {}", &joined)
+    };
+    let count = i18n::tr_n("{} new message", "{} new messages", fresh.len() as i64);
+    let safe_mailbox = bidi::safe_address(mailbox);
+    let title = if safe_mailbox.is_empty() {
+        count
+    } else {
+        i18n::tr2("{} in {}", &count, &safe_mailbox)
     };
     (title, text)
 }
@@ -1059,12 +1072,16 @@ fn start() -> Result<()> {
                     let mut pause = Duration::from_secs(2);
                     for attempt in 1..=4 {
                         let cancelled = || stop_indexing.load(std::sync::atomic::Ordering::Relaxed);
+                        if cancelled() {
+                            break;
+                        }
                         match indexer.index_conversations().and_then(|_| indexer.index_search(&cancelled)) {
-                            Ok(_) => {
-                                let still_indexing = !indexer.search_v2_ready();
-                                let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_search_indexing(still_indexing));
-                                break;
+                            Ok(_) if indexer.search_v2_ready() => break,
+                            Ok(_) if attempt < 4 => {
+                                std::thread::sleep(pause);
+                                pause *= 3;
                             }
+                            Ok(_) => break,
                             Err(e) if attempt == 4 => {
                                 let message = e.to_string();
                                 let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_status(message.into()));
@@ -1075,6 +1092,7 @@ fn start() -> Result<()> {
                             }
                         }
                     }
+                    let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_search_indexing(false));
                     let mut pause = Duration::from_secs(2);
                     for attempt in 1..=4 {
                         if stop_indexing.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1361,7 +1379,7 @@ fn start() -> Result<()> {
                 // The dialog is started here, on the UI thread (macOS needs that),
                 // and awaited on another thread so the window keeps responding.
                 let dialog = rfd::AsyncFileDialog::new()
-                    .set_title("Save attachment")
+                    .set_title(i18n::tr("Save attachment"))
                     .set_file_name(&name)
                     .set_parent(&ui.window().window_handle())
                     .save_file();

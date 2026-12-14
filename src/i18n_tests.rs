@@ -1539,6 +1539,208 @@ fn mime_preserves_html_and_body_dir_and_pictures_bounds_split_allocation() {
     assert!(!ol_blocks[0].is_rtl() && ol_blocks[0].to_json()["text"].as_str().unwrap().contains("1. First"));
     assert!(ol_blocks[1].is_rtl() && ol_blocks[1].to_json()["text"].as_str().unwrap().contains("2. الثاني"));
     assert!(!ol_blocks[2].is_rtl() && ol_blocks[2].to_json()["text"].as_str().unwrap().contains("3. Third"));
+
+    // `<head><script>` containing a misleading `<body dir="ltr">` string must not hide `<body dir="rtl">`.
+    let script_head = r#"<html><head><script>var fake = "<body dir='ltr'>";</script><style>body{color:red}</style></head><body dir="rtl"><p>Hello</p></body></html>"#;
+    let cleaned_script_head = mime::safe_html(script_head);
+    assert!(
+        cleaned_script_head.starts_with(r#"<div dir="rtl">"#),
+        "body dir must survive <head><script>: {cleaned_script_head}"
+    );
+    let script_blocks = pictures::bidi_blocks(&cleaned_script_head).unwrap();
+    assert!(script_blocks[0].is_rtl(), "inherited rtl dir must reach block after <head><script>");
+
+    // Valid 0 and negative `<ol start>` values survive sanitization, split_blocks (even crossing 1), and rich rendering.
+    let zero_ol = mime::safe_html(r#"<ol start="0"><li dir="ltr">Zero</li><li dir="rtl">واحد</li><li dir="ltr">Two</li></ol>"#);
+    assert!(zero_ol.contains(r#"start="0""#), "start=0 must be preserved: {zero_ol}");
+    let zero_blocks = pictures::bidi_blocks(&zero_ol).unwrap();
+    assert_eq!(zero_blocks.len(), 3);
+    assert!(zero_blocks[0].to_json()["text"].as_str().unwrap().contains("0. Zero"));
+    assert!(zero_blocks[1].to_json()["text"].as_str().unwrap().contains("1. واحد"));
+    assert!(zero_blocks[2].to_json()["text"].as_str().unwrap().contains("2. Two"));
+
+    let neg_ol = mime::safe_html(r#"<ol start="-2"><li dir="ltr">A</li><li dir="rtl">ب</li><li dir="ltr">C</li><li dir="rtl">د</li><li dir="ltr">E</li></ol>"#);
+    assert!(neg_ol.contains(r#"start="-2""#), "negative start must be preserved: {neg_ol}");
+    let neg_blocks = pictures::bidi_blocks(&neg_ol).unwrap();
+    assert_eq!(neg_blocks.len(), 5);
+    assert!(neg_blocks[0].to_json()["text"].as_str().unwrap().contains("-2. A"));
+    assert!(neg_blocks[1].to_json()["text"].as_str().unwrap().contains("-1. ب"));
+    assert!(neg_blocks[2].to_json()["text"].as_str().unwrap().contains("0. C"));
+    assert!(neg_blocks[3].to_json()["text"].as_str().unwrap().contains("1. د"));
+    assert!(neg_blocks[4].to_json()["text"].as_str().unwrap().contains("2. E"));
+
+    // Bounded `rich::plain` and `pictures::preview`: a huge link around thousands of paragraphs must stay bounded and fast.
+    let t0 = std::time::Instant::now();
+    let giant_link = format!(r#"<a href="https://example.test/{}">{}</a>"#, "a".repeat(20_000), "<p>x</p>".repeat(20_000));
+    let plain = crate::rich::plain(&giant_link);
+    assert!(plain.ends_with("[…]"), "oversized plain text must truncate with ellipsis");
+    assert!(plain.len() <= 1024 * 1024 + 16, "plain text length must stay bounded: {}", plain.len());
+    let prev = pictures::preview(&giant_link, &json!([]));
+    assert_eq!(prev.len(), 1);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "bounded render took {:?}", t0.elapsed());
+}
+
+#[test]
+fn notifications_and_account_addresses_strip_isolate_and_translate() {
+    let spoof_from = "Alice\u{202E}evil\u{2069}";
+    let spoof_subj = "Invoice\u{202E}fdp.exe";
+    let spoof_acct = "user\u{202E}spoof@example.test";
+    let m = |from: &str, subject: &str| json!({"from": from, "subject": subject});
+
+    {
+        let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+        let (title, body) = crate::new_mail_text(&[m(spoof_from, spoof_subj)], spoof_acct);
+        assert!(!title.contains('\u{202E}') && !body.contains('\u{202E}'));
+        assert!(title.starts_with('\u{2068}') && title.ends_with('\u{2069}'), "{title:?}");
+        assert!(body.starts_with('\u{2068}') && body.ends_with('\u{2069}'), "{body:?}");
+
+        let (mtitle, mbody) = crate::new_mail_text(
+            &[m(spoof_from, "a"), m("Bob\u{2069}X", "b")],
+            spoof_acct,
+        );
+        assert!(!mtitle.contains('\u{202E}') && !mbody.contains('\u{202E}'));
+        assert!(mtitle.contains("\u{2066}userspoof@example.test\u{2069}"), "{mtitle:?}");
+        assert!(mbody.contains("\u{2068}Aliceevil\u{2069}"), "{mbody:?}");
+        assert!(mbody.contains("\u{2068}BobX\u{2069}"), "{mbody:?}");
+    }
+
+    {
+        let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+        let (t1, b1) = crate::new_mail_text(&[m("", " ")], "");
+        assert_eq!(t1, "مرسل غير معروف");
+        assert_eq!(b1, "(بلا موضوع)");
+
+        let (t2, b2) = crate::new_mail_text(
+            &[m(spoof_from, "a"), m("سارة", "b")],
+            spoof_acct,
+        );
+        assert!(t2.contains("رسالتان جديدتان"), "Arabic dual plural expected: {t2}");
+        assert!(t2.contains("\u{2066}userspoof@example.test\u{2069}"), "{t2:?}");
+        assert!(b2.starts_with("من "), "{b2}");
+        assert!(!b2.contains('\u{202E}'));
+        assert!(b2.contains("، "), "Arabic comma separator expected: {b2}");
+    }
+
+    // Account addresses in navigation, Settings, account-switch tooltips, and category dialog
+    // must all strip bidi controls and isolate LTR.
+    {
+        use slint::Model;
+        i_slint_backend_testing::init_no_event_loop();
+        let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+        let ui = Desktop::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(store::Store::open(tmp.path()).unwrap());
+        let reader = crate::reader::Reader::new(store, ui.as_weak());
+        let accounts = vec![store::Account {
+            id: "a1".into(),
+            email: spoof_acct.into(),
+            provider: "imap".into(),
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into())],
+            ..Default::default()
+        }];
+        let mut w = workspace::Workspace::new(reader, accounts).unwrap();
+        w.refresh(&ui).unwrap();
+        let shown_name = ui.get_account_name().to_string();
+        assert_eq!(shown_name, "\u{2066}userspoof@example.test\u{2069}");
+        let names = ui.get_account_names();
+        assert_eq!(names.row_data(0).unwrap().to_string(), "\u{2066}userspoof@example.test\u{2069}");
+
+        w.open_category_dialog(false, &ui);
+        assert_eq!(ui.get_cat_manage_account().to_string(), "\u{2066}userspoof@example.test\u{2069}");
+
+        // Setup instructions translate under Arabic.
+        w.autoconfig_done(Err("not found".into()), &ui);
+        let setup_status = ui.get_status().to_string();
+        assert!(
+            setup_status.contains("تعذر العثور على إعدادات هذا العنوان"),
+            "Expected translated setup status, got: {setup_status}"
+        );
+    }
+}
+
+#[test]
+fn search_v1_index_fallback_and_deferred_merge_avoid_folder_scan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store::Store::open(tmp.path()).unwrap();
+    let msg = |subj: &str, date: &str| {
+        json!({
+            "folder": "Inbox",
+            "subject": subj,
+            "from": {"emailAddress": {"name": "Sender", "address": "s@example.test"}},
+            "receivedDateTime": date,
+            "isRead": false,
+            "categories": [],
+            "body": {"content": subj}
+        })
+    };
+    s.ingest("a", "m_ahmed", msg("تقرير أحمد", "2026-03-10T10:00:00Z"), &[]).unwrap();
+    s.ingest("a", "m_short", msg("أحم", "2026-03-09T10:00:00Z"), &[]).unwrap();
+    s.ingest("a", "m_school", msg("مدرسة النور", "2026-03-08T10:00:00Z"), &[]).unwrap();
+    s.ingest("a", "m_tashkeel", msg("مُحَمَّد", "2026-03-07T10:00:00Z"), &[]).unwrap();
+    for i in 0..20 {
+        s.ingest("a", &format!("noise{i}"), msg(&format!("Unrelated bulletin {i}"), "2026-03-01T10:00:00Z"), &[])
+            .unwrap();
+    }
+
+    // Simulate a pre-v2 database: only v1 `"search"` postings exist, no `"search2"`, no `"reindex"`.
+    s.simulate_v1_search_index().unwrap();
+    assert!(!s.search_v2_ready());
+    assert_eq!(s.count_search_postings("search2").unwrap(), 0);
+    assert!(s.count_search_postings("search").unwrap() > 0);
+
+    let run = |q: &str| -> Vec<String> {
+        let f = search::parse(q).unwrap();
+        let nss = s.search_candidate_namespaces("a", "Inbox", &f);
+        assert!(
+            !nss.iter().any(|ns| ns == "list"),
+            "v1 fallback for {q:?} must use index postings, not a folder scan: {nss:?}"
+        );
+        assert!(
+            nss.iter().any(|ns| ns == "search"),
+            "v1 fallback for {q:?} must probe v1 'search' index: {nss:?}"
+        );
+        s.search_mail("a", &store::Scope::Folder("Inbox".into()), &f, 0, &|| false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect()
+    };
+
+    // Normalized queries (`احمد`, `احم`, `مدرسه`) and un-normalized queries (`أحمد`, `مُحَمَّد`)
+    // all match through the real v1 index path without a folder scan.
+    assert_eq!(run("احمد"), vec!["m_ahmed"]);
+    assert_eq!(run("أحمد"), vec!["m_ahmed"]);
+    assert_eq!(run("احم"), vec!["m_ahmed", "m_short"]);
+    assert_eq!(run("مدرسه"), vec!["m_school"]);
+    assert_eq!(run("مُحَمَّد"), vec!["m_tashkeel"]);
+
+    // Now defer one message during v2 backfill: search must NOT fall back to a `list` folder scan,
+    // yet must still find BOTH the deferred message and already-migrated messages.
+    *s.fail_index_id.lock().unwrap() = Some("m_tashkeel".into());
+    s.index_search_in(4, &|| false).unwrap();
+    assert!(!s.search_v2_ready());
+
+    let f_def = search::parse("محمد").unwrap();
+    let nss_def = s.search_candidate_namespaces("a", "Inbox", &f_def);
+    assert!(
+        !nss_def.iter().any(|ns| ns == "list"),
+        "a single deferred message must not trigger a folder scan: {nss_def:?}"
+    );
+    let hits_def: Vec<String> = s
+        .search_mail("a", &store::Scope::Folder("Inbox".into()), &f_def, 0, &|| false)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(hits_def, vec!["m_tashkeel"], "deferred message must be merged into search results");
+
+    let hits_ok: Vec<String> = s
+        .search_mail("a", &store::Scope::Folder("Inbox".into()), &search::parse("احمد").unwrap(), 0, &|| false)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(hits_ok, vec!["m_ahmed"]);
 }
 
 #[test]
