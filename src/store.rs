@@ -580,7 +580,12 @@ impl Store {
         opts.set_write_buffer_size(2 << 20);
         opts.set_max_write_buffer_number(3);
         opts.set_max_background_jobs(2);
-        opts.set_max_open_files(64);
+        // RocksDB defaults table_cache_numshardbits to 6 (64 shards); with a
+        // small max_open_files that leaves one slot per shard and thrashes SST
+        // opens whenever two active files hash to the same shard. Keep the
+        // table cache unsharded with room for a large mailbox's active SSTs.
+        opts.set_max_open_files(256);
+        opts.set_table_cache_num_shard_bits(0);
         opts.set_max_total_wal_size(16 << 20);
         let mut table = BlockBasedOptions::default();
         table.set_block_cache(&Cache::new_lru_cache(4 << 20));
@@ -7928,5 +7933,42 @@ mod folder_checks {
         let j = s.folder_command(a, &j, "folder-step").unwrap();
         assert_eq!(j["acknowledged"], 2);
         assert_eq!(j["phase"], "complete");
+    }
+
+    #[test]
+    fn table_cache_holds_multiple_ssts_per_shard() {
+        let d = tempfile::tempdir().unwrap();
+        let _s = Store::open(d.path()).unwrap();
+        let options_path = std::fs::read_dir(d.path().join("mail.rocks"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("OPTIONS-"))
+            })
+            .expect("RocksDB writes an OPTIONS file");
+        let text = std::fs::read_to_string(options_path).unwrap();
+        let opt = |name: &str| -> i64 {
+            text.lines()
+                .find_map(|line| {
+                    let (k, v) = line.trim().split_once('=')?;
+                    (k.trim() == name).then(|| v.trim().parse().unwrap())
+                })
+                .unwrap_or_else(|| panic!("missing {name} in RocksDB OPTIONS"))
+        };
+        let max_open_files = opt("max_open_files");
+        let shard_bits = opt("table_cache_numshardbits");
+        assert!((0..=4).contains(&shard_bits), "shard_bits={shard_bits}");
+        if max_open_files != -1 {
+            let table_cache = max_open_files - 10;
+            let shards = 1_i64 << shard_bits;
+            let per_shard = (table_cache + shards - 1) / shards;
+            assert!(
+                per_shard >= 64,
+                "table cache would thrash SST opens: max_open_files={max_open_files}, shard_bits={shard_bits}, per_shard={per_shard}"
+            );
+        }
     }
 }
