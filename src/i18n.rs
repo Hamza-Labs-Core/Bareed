@@ -5,6 +5,7 @@
 //! `@tr(...)` in `src/ui/desktop.slint`.
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Weekday};
 use std::fmt::Display;
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Once};
 
@@ -169,8 +170,9 @@ fn detect_macos_lang() -> Option<Lang> {
     None
 }
 
-/// Returns an explicit language override from `--lang` or `BAREED_LANG` if set.
-pub fn cli_or_env_override(cli_arg: Option<&str>) -> Option<Lang> {
+/// Returns an explicit language override from `--lang` or `BAREED_LANG` if set,
+/// together with the source label (`"--lang"` or `"BAREED_LANG"`).
+pub fn cli_or_env_override_with_source(cli_arg: Option<&str>) -> Option<(Lang, &'static str)> {
     let parse_explicit = |raw: &str| -> Option<Lang> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -183,15 +185,53 @@ pub fn cli_or_env_override(cli_arg: Option<&str>) -> Option<Lang> {
     };
     if let Some(arg) = cli_arg {
         if let Some(lang) = parse_explicit(arg) {
-            return Some(lang);
+            return Some((lang, "--lang"));
         }
     }
     if let Ok(env_val) = std::env::var("BAREED_LANG") {
         if let Some(lang) = parse_explicit(&env_val) {
-            return Some(lang);
+            return Some((lang, "BAREED_LANG"));
         }
     }
     None
+}
+
+/// Returns an explicit language override from `--lang` or `BAREED_LANG` if set.
+pub fn cli_or_env_override(cli_arg: Option<&str>) -> Option<Lang> {
+    cli_or_env_override_with_source(cli_arg).map(|(lang, _)| lang)
+}
+
+/// Returns `"--lang"` or `"BAREED_LANG"` when a launch-time language override
+/// is active for this session.
+pub fn active_override_source(cli_arg: Option<&str>) -> Option<&'static str> {
+    cli_or_env_override_with_source(cli_arg).map(|(_, src)| src)
+}
+
+/// Resolves a Settings language selection through the same precedence rules
+/// (`--lang` > `BAREED_LANG` > saved preference > OS language).
+/// Returns `(normalized_pref_to_persist, effective_lang, active_override_source)`.
+pub fn select_language_pref(cli_arg: Option<&str>, raw_pref: &str) -> (&'static str, Lang, Option<&'static str>) {
+    let pref = normalize_pref(raw_pref);
+    if let Some((lang, src)) = cli_or_env_override_with_source(cli_arg) {
+        return (pref, lang, Some(src));
+    }
+    let lang = match pref {
+        "ar" => Lang::Ar,
+        "en" => Lang::En,
+        _ => detect_os_lang(),
+    };
+    (pref, lang, None)
+}
+
+/// Localized Settings note explaining an active launch-time language override.
+pub fn override_note(cli_arg: Option<&str>) -> String {
+    match active_override_source(cli_arg) {
+        Some(src) => tr1(
+            "Active language is overridden by {} for this session. Changes saved here apply next time Bareed starts without it.",
+            &src,
+        ),
+        None => String::new(),
+    }
 }
 
 /// Resolves the UI language with precedence:

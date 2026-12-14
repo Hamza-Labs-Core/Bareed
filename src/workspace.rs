@@ -330,6 +330,12 @@ fn missing_category(master: &[Category], id: &str) -> bool {
     !id.is_empty() && !master.iter().any(|c| c.id == id)
 }
 
+#[derive(Clone, Debug)]
+enum SyncNote {
+    Synced(String),
+    Failed,
+}
+
 pub struct Workspace {
     pub reader: crate::reader::Reader,
     pub view_version: u64,
@@ -381,7 +387,7 @@ pub struct Workspace {
     pub writes_pending: usize,
     /// Mail syncs running per mailbox, and how each mailbox's last one ended.
     syncing: std::collections::HashMap<String, usize>,
-    sync_note: std::collections::HashMap<String, String>,
+    sync_note: std::collections::HashMap<String, SyncNote>,
     pub category_ops: Vec<String>,
     /// Drafts written by a save or send, with the revision stored. A copy of
     /// one shown from before that write is stale: Edit waits for a fresh one.
@@ -554,9 +560,9 @@ impl Workspace {
             return;
         };
         let note = if ok {
-            crate::i18n::tr1("Synced {}", &Local::now().format("%H:%M"))
+            SyncNote::Synced(Local::now().format("%H:%M").to_string())
         } else {
-            crate::i18n::tr("Sync failed").into()
+            SyncNote::Failed
         };
         self.sync_note.insert(account.to_owned(), note);
         self.show_sync_state(ui);
@@ -575,7 +581,11 @@ impl Workspace {
         ui.set_sync_state(if busy {
             crate::i18n::tr("Syncing...").into()
         } else {
-            self.sync_note.get(id).cloned().unwrap_or_default().into()
+            match self.sync_note.get(id) {
+                Some(SyncNote::Synced(at)) => crate::i18n::tr1("Synced {}", at).into(),
+                Some(SyncNote::Failed) => crate::i18n::tr("Sync failed").into(),
+                None => "".into(),
+            }
         });
     }
     /// Whether a mail sync for `account` is already in the background.
@@ -938,7 +948,7 @@ impl Workspace {
             ui.set_cal_account(if self.connected() {
                 format!(
                     "{} · {}",
-                    crate::bidi::isolate_if_needed(&acc.email, crate::i18n::is_rtl()),
+                    crate::bidi::safe_address(&acc.email),
                     provider_label(&acc.provider)
                 )
             } else {
@@ -1503,6 +1513,7 @@ impl Workspace {
         self.cal_range = None;
         self.cal_range_view = None;
         self.month = None;
+        self.show_sync_state(ui);
         self.refresh(ui)
     }
     /// Switches the active calendar view (Day, Work week, Week, Month, Agenda).
@@ -1691,7 +1702,8 @@ impl Workspace {
     /// Picks a month (1..=12) in the year picker, jumping both mini-month and main view there.
     pub fn mini_pick_month(&mut self, month: u32, ui: &Desktop) -> Result<()> {
         // A year typed in the box counts even before Enter or Go.
-        if let Ok(year) = ui.get_mini_picker_year().trim().parse::<i32>() {
+        let normalized_year = crate::search::normalize_digits(&ui.get_mini_picker_year());
+        if let Ok(year) = normalized_year.trim().parse::<i32>() {
             if (calendar::MIN_YEAR..=calendar::MAX_YEAR).contains(&year) {
                 self.mini_picker_year = year;
             }
@@ -1796,19 +1808,33 @@ impl Workspace {
             self.expanded.clear();
         }
         let master = self.current().categories.clone();
+        let section = self.section.as_str();
         ui.set_rows(model(
             entries
                 .iter()
-                .map(|e| Row {
-                    title: e.title.clone().into(),
-                    subtitle: e.subtitle.clone().into(),
-                    meta: e.meta.clone().into(),
-                    unread: e.unread,
-                    preview: e.preview.clone().into(),
-                    count: e.count.min(i32::MAX as usize) as i32,
-                    child: e.child,
-                    expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
-                    chips: row_chips(&e.categories, &master),
+                .map(|e| {
+                    let row_title = match section {
+                        "People" => crate::bidi::safe_identity(&e.title),
+                        "Accounts" => crate::bidi::safe_address(&e.title),
+                        _ => crate::bidi::strip_bidi_controls(&e.title),
+                    };
+                    let row_subtitle = match section {
+                        "Mail" => crate::bidi::safe_sender_list(&e.subtitle),
+                        "Drafts" => crate::bidi::safe_recipient_list(&e.subtitle),
+                        "People" => crate::bidi::safe_address(&e.subtitle),
+                        _ => crate::bidi::strip_bidi_controls(&e.subtitle),
+                    };
+                    Row {
+                        title: row_title.into(),
+                        subtitle: row_subtitle.into(),
+                        meta: e.meta.clone().into(),
+                        unread: e.unread,
+                        preview: crate::bidi::strip_bidi_controls(&e.preview).into(),
+                        count: e.count.min(i32::MAX as usize) as i32,
+                        child: e.child,
+                        expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
+                        chips: row_chips(&e.categories, &master),
+                    }
                 })
                 .collect(),
         ));
@@ -2040,29 +2066,28 @@ impl Workspace {
                 if !shown.is_empty() {
                     self.selected_id = shown;
                 }
-                title = val(&v, "/subject");
-                sender = val(&v, "/from/emailAddress/name");
-                if sender.is_empty() {
-                    sender = val(&v, "/from/emailAddress/address");
-                }
+                title = crate::bidi::strip_bidi_controls(&val(&v, "/subject"));
+                let name = val(&v, "/from/emailAddress/name");
+                sender = if !name.is_empty() {
+                    crate::bidi::safe_identity(&name)
+                } else {
+                    crate::bidi::safe_address(&val(&v, "/from/emailAddress/address"))
+                };
                 self.show_thread(&row.conversation, &v, ui);
             }
             if self.section == "Accounts" {
                 self.picked_account = row.id.clone();
+                title = crate::bidi::safe_address(&title);
                 sender = provider_label(&row.subtitle).into();
                 body = crate::i18n::tr1(
                     "Signed in as {}.\n\nMail, folders, rules and pending changes for this mailbox are stored encrypted on this computer. Removing the account deletes that local copy; mail on the server is not touched.",
-                    &crate::bidi::isolate_if_needed(&title, crate::i18n::is_rtl()),
+                    &title,
                 );
             } else {
                 match self.kind() {
                     "Mail" => {
                         let addr = val(&v, "/from/emailAddress/address");
-                        let addr_shown = if crate::i18n::is_rtl() && !addr.is_empty() {
-                            crate::bidi::isolate_ltr(&addr)
-                        } else {
-                            addr
-                        };
+                        let addr_shown = crate::bidi::safe_address(&addr);
                         info = format!(
                             "{}   ·   {}",
                             addr_shown,
@@ -2142,7 +2167,9 @@ impl Workspace {
                         if !self.stale_draft(&row.id, &v) {
                             self.written_drafts.remove(&row.id);
                         }
-                        info = crate::i18n::tr1("To {}", &crate::bidi::isolate_if_needed(&val(&v, "/to"), crate::i18n::is_rtl()));
+                        title = crate::bidi::strip_bidi_controls(&title);
+                        sender = crate::bidi::safe_recipient_list(&sender);
+                        info = crate::i18n::tr1("To {}", &crate::bidi::safe_recipient_list(&val(&v, "/to")));
                         if crate::timed::checking(&v) {
                             info.push_str(&format!(" - {}", crate::i18n::tr("Checking delivery...")));
                         } else if v["sendAt"].is_number() {
@@ -2166,7 +2193,9 @@ impl Workspace {
                         body = val(&v, "/location/displayName");
                     }
                     "people" => {
-                        body = val(&v, "/companyName");
+                        title = crate::bidi::safe_identity(&title);
+                        sender = crate::bidi::safe_address(&sender);
+                        body = crate::bidi::strip_bidi_controls(&val(&v, "/companyName"));
                     }
                     "tasks" => {
                         body = val(&v, "/dueDateTime/dateTime");
@@ -2595,7 +2624,13 @@ impl Workspace {
                 };
                 let email = acc.email.clone();
                 self.dialog(ui, "Remove account", vec![], None, &["Cancel", "Remove"]);
-                ui.set_status(crate::i18n::tr1("Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.", &email).into());
+                ui.set_status(
+                    crate::i18n::tr1(
+                        "Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.",
+                        &crate::bidi::safe_address(&email),
+                    )
+                    .into(),
+                );
             }
             "Refresh" => {
                 self.refresh(ui)?;
@@ -2741,12 +2776,17 @@ impl Workspace {
                     _ => json!({}),
                 };
                 let (to, subject, body) = match action {
-                    "Edit" => (val(&v, "/to"), val(&v, "/subject"), v["editorText"].as_str().map(str::to_owned).unwrap_or_else(|| val(&v, "/body"))),
+                    "Edit" => (
+                        crate::bidi::strip_bidi_controls(&val(&v, "/to")),
+                        val(&v, "/subject"),
+                        v["editorText"].as_str().map(str::to_owned).unwrap_or_else(|| val(&v, "/body")),
+                    ),
                     "Reply" => (
-                        v.pointer("/replyTo/0/emailAddress/address")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| val(&v, "/from/emailAddress/address")),
+                        crate::bidi::strip_bidi_controls(
+                            v.pointer("/replyTo/0/emailAddress/address")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&val(&v, "/from/emailAddress/address")),
+                        ),
                         format!("Re: {}", val(&v, "/subject")),
                         String::new(),
                     ),
@@ -2780,8 +2820,8 @@ impl Workspace {
                     "New message",
                     vec![
                         field("To", to),
-                        field("Cc", val(&self.draft_base, "/cc")),
-                        field("Bcc", val(&self.draft_base, "/bcc")),
+                        field("Cc", crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/cc"))),
+                        field("Bcc", crate::bidi::strip_bidi_controls(&val(&self.draft_base, "/bcc"))),
                         field("Subject", subject),
                     ],
                     Some(body),
@@ -3415,7 +3455,7 @@ impl Workspace {
         self.dialog(ui, kind, rows.into_iter().map(|r| r.1).collect(), None, actions);
         let who = val(&self.setup, "/email");
         if !who.is_empty() {
-            ui.set_form_title(crate::i18n::tr1("Connect {}", &who).into());
+            ui.set_form_title(crate::i18n::tr1("Connect {}", &crate::bidi::safe_address(&who)).into());
         }
         ui.set_status(
             if !note.is_empty() {
@@ -3478,7 +3518,9 @@ impl Workspace {
             }
             // Microsoft has the setting: read it first, off the UI thread;
             // the form opens when it arrives.
-            ui.set_status(crate::i18n::tr1("Reading automatic replies for {}...", &acc.email).into());
+            ui.set_status(
+                crate::i18n::tr1("Reading automatic replies for {}...", &crate::bidi::safe_address(&acc.email)).into(),
+            );
             return Ok(Some(json!({"op":"auto-replies-read","account":acc.id})));
         }
         let yes_no = |on: bool| if on { ["Yes", "No"] } else { ["No", "Yes"] };
@@ -3494,7 +3536,7 @@ impl Workspace {
             &["Cancel", "Save"],
         );
         self.settings_account = acc.id.clone();
-        ui.set_form_title(crate::i18n::tr1("Signature for {}", &acc.email).into());
+        ui.set_form_title(crate::i18n::tr1("Signature for {}", &crate::bidi::safe_address(&acc.email)).into());
         ui.set_status(crate::i18n::tr("Plain text. Bareed adds it below what you write, after a \"-- \" line, and above quoted text.").into());
         Ok(None)
     }
@@ -3549,7 +3591,9 @@ impl Workspace {
         self.draft_base = json!({"internal":internal,"external":external,
             "start":pair("scheduledStartDateTime"),"end":pair("scheduledEndDateTime"),
             "shownStart":start,"shownEnd":end,"shownZone":zone});
-        ui.set_form_title(crate::i18n::tr1("Automatic replies for {}", &acc.email).into());
+        ui.set_form_title(
+            crate::i18n::tr1("Automatic replies for {}", &crate::bidi::safe_address(&acc.email)).into(),
+        );
         ui.set_status(crate::i18n::tr("Write the reply people in your organization get in the box below. Times are in the time zone shown, unless a time names its own zone in brackets.").into());
     }
     /// A signature, automatic replies or master categories setting was saved or
@@ -3964,16 +4008,27 @@ impl Workspace {
         let folders = &self.current().folders;
         let card = |m: &Value| {
             let date = chrono::DateTime::parse_from_rfc3339(&val(m, "/date"))
-                .map(|d| d.with_timezone(&chrono::Local).format("%b %d, %H:%M").to_string())
+                .map(|d| crate::i18n::format_mail_datetime(&d.with_timezone(&chrono::Local)))
                 .unwrap_or_default();
             let folder = val(m, "/folder");
-            let place = folders.iter().find(|f| f.0 == folder).map(|f| f.1.clone()).unwrap_or_default();
+            let place = folders
+                .iter()
+                .find(|f| f.0 == folder)
+                .map(|f| crate::bidi::safe_identity(&crate::i18n::format_folder_name(&f.1, &f.2)))
+                .unwrap_or_default();
             let info = if place.is_empty() { date } else { format!("{date} · {place}") };
             let text = val(m, "/text");
             ThreadItem {
-                sender: val(m, "/sender").into(),
+                sender: crate::bidi::safe_identity(&val(m, "/sender")).into(),
                 info: info.into(),
-                preview: text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect::<String>().into(),
+                preview: crate::bidi::strip_bidi_controls(&text)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(140)
+                    .collect::<String>()
+                    .into(),
                 text: text.into(),
                 open: self.thread_open.contains(&val(m, "/id")),
                 unread: m["read"] != true,
@@ -5174,11 +5229,15 @@ mod event_form_tests {
 
 /// "Name <address>", quoting a name that would otherwise read as several recipients.
 fn mailbox(entry: &Value) -> Option<(String, String)> {
-    let address = entry.pointer("/emailAddress/address")?.as_str()?.trim();
+    let raw_addr = entry.pointer("/emailAddress/address")?.as_str()?.trim();
+    let address = crate::bidi::strip_bidi_controls(raw_addr);
+    let address = address.trim();
     if address.is_empty() {
         return None;
     }
-    let name = entry.pointer("/emailAddress/name").and_then(Value::as_str).unwrap_or("").trim();
+    let raw_name = entry.pointer("/emailAddress/name").and_then(Value::as_str).unwrap_or("").trim();
+    let name = crate::bidi::strip_bidi_controls(raw_name);
+    let name = name.trim();
     let text = if name.is_empty() || name.eq_ignore_ascii_case(address) {
         address.to_owned()
     } else if name.contains([',', ';', '<', '>', '"', '(', ')', '@', ':', '\\']) {
@@ -5594,7 +5653,7 @@ mod view_tests {
             ("b2", message("Re: Budget", "Bo", "2026-12-08T09:00:00Z", "<b2@x>", "<b1@x>")),
         ]);
         assert_eq!(v.w.entries.len(), 2, "two collapsed conversations: {:?}", v.rows());
-        assert_eq!(v.ui.get_sender(), "Ann", "Trip's newest message is shown");
+        assert_eq!(v.ui.get_sender(), crate::bidi::safe_identity("Ann").as_str(), "Trip's newest message is shown");
         // Picking Budget's collapsed row lists its messages under it first.
         v.w.pick(1, &v.ui).unwrap();
         // The rows change with the expanded conversation: nothing acts on
@@ -5972,7 +6031,7 @@ mod view_tests {
             ("b", message("Budget", "Bo", "2026-12-08T09:00:00Z", "<b@x>", "")),
         ]);
         // Trip's conversation is shown, its messages as cards.
-        assert_eq!(v.ui.get_sender(), "Ann");
+        assert_eq!(v.ui.get_sender(), crate::bidi::safe_identity("Ann").as_str());
         assert!(!v.ui.get_body().is_empty());
         assert!(v.ui.get_thread_before().row_count() + v.ui.get_thread_after().row_count() > 0);
         assert!(!v.tools().is_empty());

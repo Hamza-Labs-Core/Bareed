@@ -91,6 +91,7 @@ static WANTED: AtomicBool = AtomicBool::new(false);
 /// the worker only needs the handle Explorer knows the icon by.
 pub(crate) enum Call {
     Add(usize),
+    UpdateTip(usize),
     Notify(usize, String, String),
     Delete(usize),
 }
@@ -162,6 +163,14 @@ unsafe fn system(call: &Call) -> bool {
             // Reminders still show inside the window without an icon.
             false
         }
+        Call::UpdateTip(hwnd) => {
+            if !WANTED.load(Ordering::Acquire) {
+                return false;
+            }
+            let mut data = icon_data(*hwnd as HWND);
+            data.uFlags = NIF_TIP;
+            Shell_NotifyIconW(NIM_MODIFY, &data) != 0
+        }
         Call::Notify(hwnd, title, text) => {
             let mut data = icon_data(*hwnd as HWND);
             data.uFlags = NIF_INFO;
@@ -185,6 +194,14 @@ unsafe fn system(call: &Call) -> bool {
             ICON.store(std::ptr::null_mut(), Ordering::Release);
             Shell_NotifyIconW(NIM_DELETE, &icon_data(*hwnd as HWND)) != 0
         }
+    }
+}
+
+/// Refreshes the Windows tray tooltip in the active UI language (off the UI thread).
+pub fn refresh_lang() {
+    let hwnd = ICON.load(Ordering::Acquire);
+    if !hwnd.is_null() {
+        shell().send(Call::UpdateTip(hwnd as usize), None);
     }
 }
 
@@ -254,7 +271,7 @@ mod tests {
                 let _ = stalled.lock().unwrap().recv_timeout(Duration::from_secs(30));
                 true
             }
-            Call::Notify(..) => true,
+            Call::UpdateTip(_) | Call::Notify(..) => true,
             Call::Delete(_) => false,
         });
         assert_eq!(shell.send(Call::Add(1), None), None, "queued without waiting");

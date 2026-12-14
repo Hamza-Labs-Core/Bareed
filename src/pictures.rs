@@ -555,6 +555,11 @@ fn resolve_piece_rtl(explicit_dir: Option<&'static str>, plain: &str) -> bool {
     }
 }
 
+/// Upper bound on total fragment markup allocated across all pieces while
+/// splitting an HTML message, preventing quadratic blowup from large open
+/// ancestors (e.g. a huge `<a href>` wrapping hundreds of short paragraphs).
+const SPLIT_ALLOC_LIMIT: usize = HTML_LIMIT * 2;
+
 // Slint 1.19 supports one base size and one horizontal alignment per StyledText.
 // Split runs at image boundaries, preview font size changes, and block-level
 // direction boundaries, retaining the open ancestor stack (including inherited
@@ -571,31 +576,61 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
     }
     let mut stack: Vec<(String, String)> = vec![];
     let mut dir_stack: Vec<Option<&'static str>> = vec![];
+    let mut ol_next: Vec<Option<usize>> = vec![];
     let mut part = String::new();
     let mut part_has_text = false;
     let mut parts: Vec<RawPiece> = vec![];
+    let mut total_bytes = 0usize;
+    let mut stack_bytes = 0usize;
     let mut sizes = vec![14];
     let mut images = 0usize;
     let mut resizes = 0usize;
     let mut deep = false;
     let flush_piece = |parts: &mut Vec<RawPiece>,
+                       total_bytes: &mut usize,
+                       deep: &mut bool,
                        part: &mut String,
                        part_has_text: &mut bool,
                        stack: &[(String, String)],
+                       dir_stack: &[Option<&'static str>],
+                       ol_next: &[Option<usize>],
+                       stack_bytes: usize,
                        src: String,
                        font_px: i32,
                        explicit_dir: Option<&'static str>| {
+        if total_bytes
+            .saturating_add(part.len())
+            .saturating_add(stack_bytes)
+            > SPLIT_ALLOC_LIMIT
+        {
+            *deep = true;
+            return;
+        }
         for (n, _) in stack.iter().rev() {
             part.push_str(&format!("</{n}>"));
         }
+        *total_bytes = total_bytes.saturating_add(part.len());
         parts.push(RawPiece {
             fragment: std::mem::take(part),
             src,
             font_px,
             explicit_dir,
         });
-        for (_, open) in stack {
+        for (((n, open), &dir), &next_ol) in stack.iter().zip(dir_stack).zip(ol_next) {
+            if n == "ol" {
+                if let Some(start) = next_ol.filter(|&v| v > 1) {
+                    if let Some(d) = dir {
+                        part.push_str(&format!("<ol start=\"{start}\" dir=\"{d}\">"));
+                    } else {
+                        part.push_str(&format!("<ol start=\"{start}\">"));
+                    }
+                    continue;
+                }
+            }
             part.push_str(open);
+        }
+        if total_bytes.saturating_add(part.len()) > SPLIT_ALLOC_LIMIT {
+            *deep = true;
         }
         *part_has_text = false;
     };
@@ -608,7 +643,12 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
                 if !part_has_text && t.chars().any(|c| !c.is_whitespace()) {
                     part_has_text = true;
                 }
-                part.push_str(&t.replace('&', "&amp;").replace('<', "&lt;"))
+                let escaped = t.replace('&', "&amp;").replace('<', "&lt;");
+                if total_bytes.saturating_add(part.len()).saturating_add(escaped.len()) > SPLIT_ALLOC_LIMIT {
+                    deep = true;
+                    return;
+                }
+                part.push_str(&escaped);
             }
             Token::TagToken(tag) => {
                 let name = &*tag.name;
@@ -622,13 +662,21 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
                     let dir = effective_dir(&dir_stack);
                     flush_piece(
                         &mut parts,
+                        &mut total_bytes,
+                        &mut deep,
                         &mut part,
                         &mut part_has_text,
                         &stack,
+                        &dir_stack,
+                        &ol_next,
+                        stack_bytes,
                         picture.unwrap_or_default().to_owned(),
                         *sizes.last().unwrap(),
                         dir,
                     );
+                    if deep {
+                        return;
+                    }
                     if resize {
                         resizes += 1;
                         if tag.kind == StartTag {
@@ -655,13 +703,21 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
                         let dir = effective_dir(&dir_stack);
                         flush_piece(
                             &mut parts,
+                            &mut total_bytes,
+                            &mut deep,
                             &mut part,
                             &mut part_has_text,
                             &stack,
+                            &dir_stack,
+                            &ol_next,
+                            stack_bytes,
                             String::new(),
                             *sizes.last().unwrap(),
                             dir,
                         );
+                        if deep {
+                            return;
+                        }
                     }
                     let mut open = format!("<{name}");
                     if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "href") {
@@ -673,6 +729,21 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
                                 .replace('>', "&gt;")
                         ));
                     }
+                    let ol_start = if name == "ol" {
+                        let start = tag
+                            .attrs
+                            .iter()
+                            .find(|a| &*a.name.local == "start")
+                            .and_then(|a| a.value.trim().parse::<usize>().ok())
+                            .filter(|&n| n > 0)
+                            .unwrap_or(1);
+                        if start > 1 {
+                            open.push_str(&format!(" start=\"{start}\""));
+                        }
+                        Some(start)
+                    } else {
+                        None
+                    };
                     let tag_dir = tag
                         .attrs
                         .iter()
@@ -682,28 +753,62 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
                         open.push_str(&format!(" dir=\"{dir}\""));
                     }
                     open.push('>');
+                    if total_bytes.saturating_add(part.len()).saturating_add(open.len()) > SPLIT_ALLOC_LIMIT {
+                        deep = true;
+                        return;
+                    }
                     part.push_str(&open);
+                    if name == "li" {
+                        // Track item count on the nearest enclosing list so `<ol>`
+                        // keeps continuous numbering when reopened after a split.
+                        for ((parent_name, _), next_ol) in stack.iter().rev().zip(ol_next.iter_mut().rev()) {
+                            if parent_name == "ol" {
+                                if let Some(n) = next_ol.as_mut() {
+                                    *n = n.saturating_add(1);
+                                }
+                                break;
+                            } else if parent_name == "ul" {
+                                break;
+                            }
+                        }
+                    }
                     if !is_void_tag(name) {
+                        stack_bytes = stack_bytes.saturating_add(open.len() + name.len() + 3);
                         stack.push((name.to_owned(), open));
                         dir_stack.push(tag_dir);
-                        deep = stack.len() > 128;
+                        ol_next.push(ol_start);
+                        deep = stack.len() > 128 || stack_bytes > SPLIT_ALLOC_LIMIT;
                     }
                 } else {
                     let closing_dir = effective_dir(&dir_stack);
-                    part.push_str(&format!("</{name}>"));
+                    let close = format!("</{name}>");
+                    if total_bytes.saturating_add(part.len()).saturating_add(close.len()) > SPLIT_ALLOC_LIMIT {
+                        deep = true;
+                        return;
+                    }
+                    part.push_str(&close);
                     if let Some(pos) = stack.iter().rposition(|(n, _)| n == name) {
-                        stack.truncate(pos);
+                        for (n, o) in stack.drain(pos..) {
+                            stack_bytes = stack_bytes.saturating_sub(o.len() + n.len() + 3);
+                        }
                         dir_stack.truncate(pos);
-                    } else if !stack.is_empty() {
-                        stack.pop();
+                        ol_next.truncate(pos);
+                    } else if let Some((n, o)) = stack.pop() {
+                        stack_bytes = stack_bytes.saturating_sub(o.len() + n.len() + 3);
                         dir_stack.pop();
+                        ol_next.pop();
                     }
                     if is_block_tag(name) && part_has_text && parts.len() < 2048 {
                         flush_piece(
                             &mut parts,
+                            &mut total_bytes,
+                            &mut deep,
                             &mut part,
                             &mut part_has_text,
                             &stack,
+                            &dir_stack,
+                            &ol_next,
+                            stack_bytes,
                             String::new(),
                             *sizes.last().unwrap(),
                             closing_dir,

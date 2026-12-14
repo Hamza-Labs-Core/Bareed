@@ -1573,3 +1573,21 @@ msgstr "تشغيل"
 
 msgid "Calendar: → previous day, ← next day, ↑ ↓ week, PgUp/PgDn period, T Today"
 msgstr "التقويم: → اليوم السابق، ← اليوم التالي، ↑ ↓ الأسبوع، PgUp/PgDn الفترة، T اليوم"
+
+msgid "Indexing for search…"
+msgstr "جارٍ الفهرسة للبحث..."
+
+msgid "Active language is overridden by {} for this session. Changes saved here apply next time Bareed starts without it."
+msgstr "اللغة النشطة محددة عبر {} لهذه الجلسة. ستُطبَّق التغييرات المحفوظة هنا عند تشغيل بريد في المرة القادمة دونه."
+
+msgid "Saved language preference. {} overrides the language for this session."
+msgstr "تم حفظ تفضيل اللغة. يفرض {} اللغة النشطة لهذه الجلسة."
+
+msgid "Confirm"
+msgstr "تأكيد"
+
+msgid "Permanently delete"
+msgstr "حذف نهائي"
+
+msgid "In {} · {}"
+msgstr "في {} · {}"

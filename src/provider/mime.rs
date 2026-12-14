@@ -35,7 +35,62 @@ pub fn picture_html(html: &str) -> String {
     cleaned
 }
 
+/// Extracts the document-level `dir` attribute from `<body>` (preferred) or
+/// `<html>` before `ammonia` strips those wrapper tags, so inherited document
+/// direction (`<body dir="rtl">`, `<html dir="rtl">`) survives sanitization.
+fn document_dir(html: &str) -> Option<&'static str> {
+    use html5ever::tokenizer::{BufferQueue, StartTag, Token, TokenSink, TokenSinkResult, Tokenizer};
+    struct DirSink {
+        html_dir: std::cell::Cell<Option<&'static str>>,
+        body_dir: std::cell::Cell<Option<&'static str>>,
+        done: std::cell::Cell<bool>,
+    }
+    impl TokenSink for DirSink {
+        type Handle = ();
+        fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+            if self.done.get() {
+                return TokenSinkResult::Continue;
+            }
+            if let Token::TagToken(tag) = token {
+                if tag.kind == StartTag {
+                    let name = &*tag.name;
+                    if name == "html" || name == "body" {
+                        let dir = tag
+                            .attrs
+                            .iter()
+                            .find(|a| &*a.name.local == "dir")
+                            .and_then(|a| crate::bidi::parse_html_dir(&a.value));
+                        if name == "body" {
+                            if dir.is_some() {
+                                self.body_dir.set(dir);
+                            }
+                            self.done.set(true);
+                        } else if self.html_dir.get().is_none() {
+                            self.html_dir.set(dir);
+                        }
+                    } else if !matches!(name, "head" | "meta" | "title" | "style" | "link" | "base") {
+                        self.done.set(true);
+                    }
+                }
+            }
+            TokenSinkResult::Continue
+        }
+    }
+    let sink = DirSink {
+        html_dir: std::cell::Cell::new(None),
+        body_dir: std::cell::Cell::new(None),
+        done: std::cell::Cell::new(false),
+    };
+    let input = BufferQueue::default();
+    input.push_back(html.into());
+    let parser = Tokenizer::new(sink, Default::default());
+    let _ = parser.feed(&input);
+    parser.end();
+    parser.sink.body_dir.get().or_else(|| parser.sink.html_dir.get())
+}
+
 fn clean(html: &str, images: bool, remote: bool) -> String {
+    let doc_dir = document_dir(html);
     let mut tags: HashSet<&str> = [
         "a", "b", "bdi", "blockquote", "br", "code", "dd", "div", "dl", "dt", "em", "h1", "h2", "h3",
         "h4", "h5", "h6", "hr", "i", "li", "ol", "p", "pre", "s", "small", "span", "strong",
@@ -44,6 +99,7 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
     .into();
     let mut attrs: HashMap<&str, HashSet<&str>> = [
         ("a", ["href", "title"].into()),
+        ("ol", ["start"].into()),
         ("td", ["colspan", "rowspan"].into()),
         ("th", ["colspan", "rowspan"].into()),
     ]
@@ -54,7 +110,7 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
         attrs.insert("img", ["src"].into());
         attrs.insert("font", ["size"].into());
     }
-    ammonia::Builder::new()
+    let cleaned = ammonia::Builder::new()
         .attribute_filter(move |tag, attr, value| {
             if tag == "img" && attr == "src" {
                 let ordinary = value.len() <= 4096 && (value.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cid:"))
@@ -66,6 +122,14 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
             }
             if tag == "font" && !matches!(value, "1" | "2" | "3" | "4" | "5" | "6" | "7") {
                 return None;
+            }
+            if tag == "ol" && attr == "start" {
+                let trimmed = value.trim();
+                let ok = !trimmed.is_empty()
+                    && trimmed.len() <= 9
+                    && trimmed.bytes().all(|b| b.is_ascii_digit())
+                    && trimmed.parse::<usize>().is_ok_and(|n| n > 0);
+                return ok.then(|| trimmed.to_owned().into());
             }
             if attr == "dir" {
                 return crate::bidi::parse_html_dir(value).map(Into::into);
@@ -82,7 +146,13 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
         .url_schemes(if remote { ["http", "https", "mailto", "cid", "data"].into() } else { ["http", "https", "mailto", "cid"].into() })
         .url_relative(ammonia::UrlRelative::Deny)
         .clean(html)
-        .to_string()
+        .to_string();
+    if let Some(dir) = doc_dir {
+        if !cleaned.trim().is_empty() {
+            return format!("<div dir=\"{dir}\">{cleaned}</div>");
+        }
+    }
+    cleaned
 }
 
 /// Splits "Ann <ann@x.test>, bob@y.test (Bob); \"Doe, J\" <j@z.test>" into

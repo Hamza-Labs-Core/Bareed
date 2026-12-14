@@ -1196,6 +1196,352 @@ fn rtl_calendar_arrow_keys_week_start_and_settings_persistence() {
 }
 
 #[test]
+fn identity_display_builders_strip_and_isolate_everywhere() {
+    use chrono::Utc;
+    use slint::Model;
+
+    let evil_name = "Alice\u{202E}evil\u{2069}\u{202B}override\u{202C}";
+    let evil_addr = "spoof\u{202E}@example.test";
+    let assert_clean_isolated = |s: &str, ctx: &str| {
+        assert!(!s.contains('\u{202E}'), "{ctx}: RLO leaked into {s:?}");
+        assert!(!s.contains('\u{202B}'), "{ctx}: RLE leaked into {s:?}");
+        assert!(!s.contains('\u{202C}'), "{ctx}: PDF leaked into {s:?}");
+        assert!(
+            s.contains('\u{2068}') || s.contains('\u{2066}'),
+            "{ctx}: missing isolate wrapper in {s:?}"
+        );
+        assert!(s.contains('\u{2069}'), "{ctx}: missing closing PDI in {s:?}");
+    };
+
+    for lang in [i18n::Lang::En, i18n::Lang::Ar] {
+        let _guard = i18n::test_support::ScopedLang::new(lang);
+
+        // 1. Conversation sender list, single identity, address, recipient list
+        let senders = bidi::safe_sender_list(&format!("{evil_name}; Bob\u{202E}"));
+        assert_clean_isolated(&senders, "safe_sender_list");
+        let recips = bidi::safe_recipient_list(&format!("{evil_name} <{evil_addr}>, Carol <carol@example.test>"));
+        assert_clean_isolated(&recips, "safe_recipient_list");
+
+        // 2. Reminders & notification text (in-app banner + OS notifications)
+        let due = crate::reminders::Due {
+            key: "k1".into(),
+            account: "a".into(),
+            at: Utc::now(),
+            start: Utc::now(),
+            end: Utc::now() + chrono::Duration::minutes(30),
+            subject: evil_name.into(),
+            location: format!("Room\u{202E} 5\u{2069}"),
+            all_day: false,
+        };
+        let (rem_title, rem_body) = crate::reminders::text(&Utc, &due, Utc::now());
+        assert_clean_isolated(&rem_title, "reminders::text title");
+        assert_clean_isolated(&rem_body, "reminders::text body");
+
+        // 3. Calendar details & editable attendee line
+        let ev = json!({
+            "calendarName": format!("Work\u{202E}Cal"),
+            "organizer": {"emailAddress": {"name": evil_name, "address": evil_addr}},
+            "isOrganizer": false,
+            "responseStatus": {"response": "accepted"},
+            "attendees": [{"emailAddress": {"name": evil_name, "address": evil_addr}, "status": {"response": "accepted"}}]
+        });
+        let cal_details = crate::calendar::details(&ev);
+        assert_clean_isolated(&cal_details, "calendar::details");
+        let attendee_line = crate::calendar::attendee_line(&ev);
+        assert!(!attendee_line.contains('\u{202E}') && !attendee_line.contains('\u{2069}'), "{attendee_line:?}");
+
+        // 4. Print HTML for both Mail and Drafts (From/To/Cc/Bcc/Subject) + Calendar event location/calendarName
+        let mail_msg = json!({
+            "subject": format!("Subject\u{202E}test"),
+            "from": {"emailAddress": {"name": evil_name, "address": evil_addr}},
+            "toRecipients": [{"emailAddress": {"name": evil_name, "address": evil_addr}}],
+            "ccRecipients": [{"emailAddress": {"name": "Bob\u{202E}", "address": "bob@example.test"}}],
+            "receivedDateTime": "2026-12-10T09:30:00Z",
+            "body": {"content": "Hello"}
+        });
+        let mail_html = print::render_message(&mail_msg, false);
+        assert!(!mail_html.contains('\u{202E}') && !mail_html.contains('\u{202B}'), "{mail_html}");
+        assert!(mail_html.contains('\u{2068}') && mail_html.contains('\u{2066}'), "{mail_html}");
+
+        let draft_msg = json!({
+            "subject": format!("Draft\u{202E}"),
+            "from": format!("{evil_name} <{evil_addr}>"),
+            "to": format!("{evil_name} <{evil_addr}>"),
+            "cc": format!("Bob\u{202E} <bob@example.test>"),
+            "bcc": format!("Bcc\u{202E} <bcc@example.test>"),
+            "body": "Body"
+        });
+        let draft_html = print::render_message(&draft_msg, true);
+        assert!(!draft_html.contains('\u{202E}') && !draft_html.contains('\u{202B}'), "{draft_html}");
+        assert!(draft_html.contains('\u{2068}') && draft_html.contains('\u{2066}'), "{draft_html}");
+
+        // Autoreply banner strips RLO/PDI and isolates email in both UI languages
+        let ar_banner = crate::autoreply::banner(evil_addr, &json!({"status":"alwaysEnabled"}), Utc::now());
+        assert_clean_isolated(&ar_banner, "autoreply::banner");
+
+        // Print calendar strips bidi controls from event subject, location, and calendarName
+        let cal_ev = crate::calendar::Event {
+            id: "ev1".into(),
+            subject: format!("Meeting\u{202E}"),
+            location: format!("Room\u{202E} 4\u{2069}"),
+            start: chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap().and_hms_opt(10, 0, 0).unwrap(),
+            end: chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap().and_hms_opt(11, 0, 0).unwrap(),
+            calendar: "cal1".into(),
+            categories: vec![],
+            raw: json!({
+                "calendarName": format!("Work\u{202E}Cal"),
+                "organizer": {"emailAddress": {"name": evil_name, "address": evil_addr}}
+            }),
+        };
+        let cal_html = print::render_calendar(
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap(),
+            false,
+            evil_addr,
+            &[cal_ev],
+        );
+        assert!(!cal_html.contains('\u{202E}') && !cal_html.contains('\u{202B}'), "{cal_html}");
+    }
+
+    // 5. Headless Workspace list rows, reading header, conversation headers, and contacts
+    i_slint_backend_testing::init_no_event_loop();
+    let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(store::Store::open(tmp.path()).unwrap());
+    let ui = Desktop::new().unwrap();
+    let reader = crate::reader::Reader::new(store.clone(), ui.as_weak());
+    let accounts = vec![store::Account {
+        id: "a".into(),
+        email: "me@example.test".into(),
+        provider: "fixture".into(),
+        folders: vec![("Inbox".into(), "Inbox".into(), "inbox".into())],
+        ..Default::default()
+    }];
+    let mut w = workspace::Workspace::new(reader, accounts.clone()).unwrap();
+    // Mail list row + reading header + conversation thread card
+    w.section = "Mail".into();
+    w.present(
+        vec![store::Entry {
+            id: "m1".into(),
+            title: format!("Subj\u{202E}"),
+            subtitle: format!("{evil_name}; Bob\u{202E}"),
+            meta: "Today".into(),
+            preview: format!("Preview\u{202E}"),
+            conversation: "c1".into(),
+            ..Default::default()
+        }],
+        accounts.clone(),
+        vec![],
+        (0, 0),
+        &ui,
+    )
+    .unwrap();
+    let row0 = ui.get_rows().row_data(0).unwrap();
+    assert!(!row0.title.contains('\u{202E}'));
+    assert_clean_isolated(row0.subtitle.as_str(), "Mail list row subtitle");
+
+    let detail = json!({
+        "id": "m1",
+        "subject": format!("Subj\u{202E}"),
+        "from": {"emailAddress": {"name": evil_name, "address": evil_addr}},
+        "receivedDateTime": "2026-12-10T09:30:00Z",
+        "body": {"content": "Hello"},
+        "thread": [
+            {"id": "m0", "sender": evil_name, "date": "2026-12-09T09:00:00Z", "folder": "Inbox", "text": "Hi", "read": true},
+            {"id": "m1", "sender": evil_name, "date": "2026-12-10T09:30:00Z", "folder": "Inbox", "text": "Hello", "read": false}
+        ]
+    });
+    w.show_detail(0, detail, &ui).unwrap();
+    assert_clean_isolated(ui.get_sender().as_str(), "Reading pane sender (EN)");
+    assert_clean_isolated(ui.get_info().as_str(), "Reading pane info address (EN)");
+    let card0 = ui.get_thread_before().row_data(0).unwrap();
+    assert_clean_isolated(card0.sender.as_str(), "Conversation thread card sender");
+
+    // Contacts (People) list row + reading pane
+    w.section = "People".into();
+    w.present(
+        vec![store::Entry {
+            id: "p1".into(),
+            title: evil_name.into(),
+            subtitle: evil_addr.into(),
+            ..Default::default()
+        }],
+        accounts,
+        vec![],
+        (0, 0),
+        &ui,
+    )
+    .unwrap();
+    let prow = ui.get_rows().row_data(0).unwrap();
+    assert_clean_isolated(prow.title.as_str(), "People list row name");
+    assert_clean_isolated(prow.subtitle.as_str(), "People list row email");
+    w.show_detail(0, json!({"id": "p1", "companyName": "Acme\u{202E}"}), &ui).unwrap();
+    assert_clean_isolated(ui.get_subject().as_str(), "People reading pane name");
+    assert_clean_isolated(ui.get_sender().as_str(), "People reading pane email");
+    assert!(!ui.get_body().contains('\u{202E}'));
+
+    // Sync state re-translates live on language switch + mini_pick_month accepts Arabic-Indic digits
+    w.sync_finished("a", Some(true), &ui);
+    assert!(ui.get_sync_state().starts_with("Synced "), "EN sync state: {}", ui.get_sync_state());
+    i18n::set_lang(i18n::Lang::Ar);
+    w.retranslate(&ui).unwrap();
+    assert!(ui.get_sync_state().starts_with("تمت المزامنة "), "AR sync state: {}", ui.get_sync_state());
+    w.sync_finished("a", Some(false), &ui);
+    assert_eq!(ui.get_sync_state().as_str(), "فشلت المزامنة");
+    i18n::set_lang(i18n::Lang::En);
+    w.retranslate(&ui).unwrap();
+    assert_eq!(ui.get_sync_state().as_str(), "Sync failed");
+
+    ui.set_mini_picker_year("٢٠٣٢".into());
+    w.mini_pick_month(5, &ui).unwrap();
+    assert_eq!(ui.get_mini_picker_year().as_str(), "2032");
+}
+
+#[test]
+fn search_v2_deferred_reindex_preserves_v1_and_remains_searchable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store::Store::open(tmp.path()).unwrap();
+    s.ingest(
+        "a",
+        "m1",
+        json!({
+            "folder": "Inbox",
+            "subject": "Report أحمد السنوي",
+            "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
+            "toRecipients": [],
+            "receivedDateTime": "2026-03-10T10:00:00Z",
+            "isRead": false,
+            "categories": [],
+            "body": {"content": "Details"}
+        }),
+        &[],
+    )
+    .unwrap();
+    s.ingest(
+        "a",
+        "m2",
+        json!({
+            "folder": "Inbox",
+            "subject": "Quarterly budget review",
+            "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
+            "toRecipients": [],
+            "receivedDateTime": "2026-03-11T10:00:00Z",
+            "isRead": true,
+            "categories": [],
+            "body": {"content": "Numbers"}
+        }),
+        &[],
+    )
+    .unwrap();
+
+    // Simulate real v1 postings on disk before v2 backfill, and force m1 to exhaust retries.
+    s.simulate_v1_search_index().unwrap();
+    *s.fail_index_id.lock().unwrap() = Some("m1".into());
+
+    let _ = s.index_search(&|| false).unwrap();
+    assert!(!s.search_v2_ready(), "v2 must NOT be marked complete while deferred reindex items remain");
+    assert!(s.count_search_postings("search").unwrap() > 0, "v1 postings must NOT be swept while deferred items remain");
+
+    let run = |q: &str| -> Vec<String> {
+        s.search_mail("a", &store::Scope::All, &search::parse(q).unwrap(), 0, &|| false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect()
+    };
+    assert_eq!(run("احمد"), vec!["m1"], "deferred message must stay searchable even for normalized Arabic queries");
+    assert_eq!(run("report"), vec!["m1"], "deferred message must stay searchable for ASCII queries");
+    assert_eq!(run("quarterly"), vec!["m2"], "already-migrated message remains searchable");
+
+    // Once the lock conflict clears, the next backfill indexes m1, sweeps v1, and marks v2 ready.
+    *s.fail_index_id.lock().unwrap() = None;
+    assert!(s.index_search(&|| false).unwrap());
+    assert!(s.search_v2_ready(), "v2 must be marked complete once all deferred items are indexed");
+    assert_eq!(s.count_search_postings("search").unwrap(), 0, "all v1 postings swept once v2 completes");
+    assert_eq!(run("احمد"), vec!["m1"]);
+    assert_eq!(run("quarterly"), vec!["m2"]);
+}
+
+#[test]
+fn settings_language_override_precedence_and_update_status_refresh() {
+    // When --lang is active, selecting a different preference in Settings saves the
+    // preference but respects the active --lang override for the current session.
+    let (pref, effective, src) = i18n::select_language_pref(Some("ar"), "en");
+    assert_eq!(pref, "en");
+    assert_eq!(effective, i18n::Lang::Ar);
+    assert_eq!(src, Some("--lang"));
+    {
+        let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+        let note = i18n::override_note(Some("ar"));
+        assert!(note.contains("--lang"), "{note}");
+    }
+    {
+        let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+        let note = i18n::override_note(Some("ar"));
+        assert!(note.contains("--lang"), "{note}");
+    }
+
+    // Update status re-translates cleanly across live language switches.
+    {
+        let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+        assert_eq!(crate::update::format_status(&crate::update::StatusState::Latest), "You have the latest version.");
+        assert_eq!(
+            crate::update::format_status(&crate::update::StatusState::Available("0.6.18".into())),
+            "Bareed 0.6.18 is available."
+        );
+    }
+    {
+        let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+        assert_eq!(crate::update::format_status(&crate::update::StatusState::Latest), "لديك أحدث إصدار.");
+        assert!(
+            crate::update::format_status(&crate::update::StatusState::Available("0.6.18".into())).contains("0.6.18")
+        );
+    }
+}
+
+#[test]
+fn mime_preserves_html_and_body_dir_and_pictures_bounds_split_allocation() {
+    // <body dir="rtl"> and <html dir="rtl"> survive sanitization as inherited wrapper dir.
+    let from_body = mime::safe_html(r#"<html dir="ltr"><body dir="rtl"><p>Hello</p><p dir="ltr">World</p></body></html>"#);
+    let blocks = pictures::bidi_blocks(&from_body).unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert!(blocks[0].is_rtl(), "<body dir=rtl> must override <html dir=ltr> and inherit to <p>Hello</p>");
+    assert!(!blocks[1].is_rtl(), "explicit <p dir=ltr> overrides inherited body dir");
+
+    let from_html = mime::safe_html(r#"<html dir="rtl"><body><p>Hello</p></body></html>"#);
+    let blocks = pictures::bidi_blocks(&from_html).unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert!(blocks[0].is_rtl(), "<html dir=rtl> must survive sanitization");
+
+    // Ordinary HTML without document dir is not wrapped in an extra <div>.
+    let plain_html = mime::safe_html(r#"<html><body><p>Plain</p></body></html>"#);
+    assert_eq!(plain_html, "<p>Plain</p>");
+
+    // Adversarial large open ancestor wrapping many short paragraphs hits SPLIT_ALLOC_LIMIT
+    // and falls back safely to a single block without quadratic memory blowup.
+    let huge_href = format!("https://example.test/{}", "a".repeat(4096));
+    let mut hostile = format!("<a href=\"{huge_href}\">");
+    for _ in 0..400 {
+        hostile.push_str("<p>x</p>");
+    }
+    hostile.push_str("</a>");
+    assert!(hostile.len() < pictures::HTML_LIMIT, "input fits well under 512 KiB");
+    assert!(
+        pictures::bidi_blocks(&hostile).is_none(),
+        "split_blocks must abort when fragment copies exceed allocation bound"
+    );
+    let preview = pictures::preview(&hostile, &json!([]));
+    assert_eq!(preview.len(), 1, "preview must fall back to a single block when split bound is exceeded");
+
+    // Mixed-direction ordered lists preserve continuous numbering via `<ol start="N">`.
+    let ol_html = mime::safe_html(r#"<ol><li dir="ltr">First</li><li dir="rtl">الثاني</li><li dir="ltr">Third</li></ol>"#);
+    let ol_blocks = pictures::bidi_blocks(&ol_html).unwrap();
+    assert_eq!(ol_blocks.len(), 3, "3 alternating-direction list items");
+    assert!(!ol_blocks[0].is_rtl() && ol_blocks[0].to_json()["text"].as_str().unwrap().contains("1. First"));
+    assert!(ol_blocks[1].is_rtl() && ol_blocks[1].to_json()["text"].as_str().unwrap().contains("2. الثاني"));
+    assert!(!ol_blocks[2].is_rtl() && ol_blocks[2].to_json()["text"].as_str().unwrap().contains("3. Third"));
+}
+
+#[test]
 fn seed_screenshot_profile_when_requested() {
     let Some(dir) = std::env::var_os("BAREED_SEED_SCREENSHOT_DIR") else {
         return;

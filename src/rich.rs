@@ -162,7 +162,17 @@ impl Writer {
             }
             "ul" | "ol" => {
                 self.flush();
-                self.lists.push((name == "ol").then_some(1));
+                let start = if name == "ol" {
+                    Some(
+                        attribute(attrs, "start")
+                            .and_then(|v| v.trim().parse::<u64>().ok())
+                            .filter(|&n| n > 0)
+                            .unwrap_or(1),
+                    )
+                } else {
+                    None
+                };
+                self.lists.push(start);
             }
             "li" => {
                 self.flush();

@@ -295,6 +295,7 @@ export component Desktop inherits Window {
     in property <bool> busy;
     in property <string> theme-mode;
     in-out property <string> language-mode: "system";
+    in property <string> language-override-note;
     in-out property <bool> hijri-dates: false;
     in-out property <string> search;
     in property <string> form; in property <[Field]> fields; in property <bool> has-body;
@@ -398,6 +399,7 @@ export component Desktop inherits Window {
     // Why the list could not be read (a search that does not parse), shown
     // by the list until a read works.
     in property <string> search-error;
+    in property <bool> search-indexing;
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
@@ -477,6 +479,9 @@ export component Desktop inherits Window {
         if (id == "Always move to Focused") { return @tr("Always move to Focused"); }
         if (id == "Sign in with Google") { return @tr("Sign in with Google"); }
         if (id == "Use app password") { return @tr("Use app password"); }
+        if (id == "Advanced setup") { return @tr("Advanced setup"); }
+        if (id == "Confirm") { return @tr("Confirm"); }
+        if (id == "Permanently delete") { return @tr("Permanently delete"); }
         if (id == "Bold") { return @tr("Bold"); }
         if (id == "Italic") { return @tr("Italic"); }
         if (id == "Underline") { return @tr("Underline"); }
@@ -666,6 +671,9 @@ export component Desktop inherits Window {
                         }
                         Rectangle { height:1px; background:Colors.edge; }
                     }
+                    if root.search-indexing && root.mode == "Mail" && root.has-account && (root.filters-open || root.search != ""): VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
+                        Label { text:@tr("Indexing for search…"); font-size:11.5px; color:Colors.muted; }
+                    }
                     if root.search-error != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
                         Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
                     }
@@ -790,7 +798,7 @@ export component Desktop inherits Window {
                                     accepted(s) => { root.mini-jump-year(s); }
                                     changed has-focus => { root.mini-year-focused = self.has-focus; }
                                 }
-                                Action { text:@tr("Go"); width:32px; height:28px; hint:@tr("Jump to entered year"); trigger=>{root.mini-jump-year(root.mini-picker-year);} }
+                                Action { text:@tr("Go"); min-btn-width:36px; height:28px; hint:@tr("Jump to entered year"); trigger=>{root.mini-jump-year(root.mini-picker-year);} }
                                 Action { icon: Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg"); width:24px; height:28px; hint:@tr("Next year"); trigger=>{root.mini-shift-year(1);} }
                             }
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:24px; spacing:2px;
@@ -1417,6 +1425,7 @@ export component Desktop inherits Window {
                                 Action{text:@tr("Off");primary:!root.hijri-dates;trigger=>{root.toggle-hijri(false);}}
                                 Action{text:@tr("On");primary:root.hijri-dates;trigger=>{root.toggle-hijri(true);}}
                             }
+                            if root.language-override-note != "": Text { text: root.language-override-note; color: Colors.muted; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start; }
                         }
                     }
                 }

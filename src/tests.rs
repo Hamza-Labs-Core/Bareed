@@ -1952,9 +1952,9 @@ fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_hidd
         !r2.swap(false, SeqCst)
     });
     let wait = std::time::Duration::from_secs(5);
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Call");
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Call\u{2069}");
     // Refused, so not recorded; it is tried again and then recorded.
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Call");
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Call\u{2069}");
     let recorded = Instant::now();
     while s.reminded(here).unwrap().is_empty() && recorded.elapsed() < wait {
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1963,14 +1963,14 @@ fn the_reminder_clock_wakes_for_calendar_changes_retries_refusals_and_skips_hidd
     // A new event's reminder registers at once, not on the next poll.
     let added = Instant::now();
     add("Standup");
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Standup");
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Standup\u{2069}");
     assert!(added.elapsed() < std::time::Duration::from_secs(2), "{:?}", added.elapsed());
     // Mail traffic doesn't wake it and nothing shows twice.
     s.ingest(&account, "m1", mail("hello"), &[]).unwrap();
     assert!(rx.recv_timeout(std::time::Duration::from_millis(600)).is_err());
     // Switching the calendar back on reminds for it.
     s.show_calendar(&account, "fam", true).unwrap();
-    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: Hidden party");
+    assert_eq!(rx.recv_timeout(wait).unwrap(), "Reminder: \u{2068}Hidden party\u{2069}");
     let stopping = Instant::now();
     clock.stop();
     assert!(stopping.elapsed() < std::time::Duration::from_secs(2));
@@ -2236,7 +2236,7 @@ fn outlook_automatic_replies_read_and_set_exact_requests_and_failures_change_not
     assert_eq!(saved["autoReplies"]["internalReplyMessage"], "Away until Dec 28.\nAsk Ann <ann@x.test> & Bo.");
     assert_eq!(saved["autoReplies"]["scheduledEndDateTime"]["timeZone"], "Pacific Standard Time");
     // 08:00 Pacific on Dec 20 was 16:00 UTC: on at noon UTC on Dec 21.
-    assert_eq!(banner(&s), "Automatic replies are on for me@outlook.com until Dec 27, 2026 17:00 (Pacific Standard Time).");
+    assert_eq!(banner(&s), "Automatic replies are on for \u{2066}me@outlook.com\u{2069} until Dec 27, 2026 17:00 (Pacific Standard Time).");
 
     // A refused change surfaces and leaves the local copy (and the banner) as they were.
     *fail.lock().unwrap() = true;

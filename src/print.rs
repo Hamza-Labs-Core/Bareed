@@ -222,30 +222,30 @@ fn render_message_section<Tz: TimeZone>(tz: &Tz, msg: &Value, is_draft: bool) ->
 where
     Tz::Offset: std::fmt::Display,
 {
-    let subject = val(msg, "/subject");
+    let subject = crate::bidi::strip_bidi_controls(&val(msg, "/subject"));
     let display_subject = if subject.trim().is_empty() {
         crate::i18n::tr("(No subject)")
     } else {
         subject.as_str()
     };
     let from = if is_draft {
-        crate::bidi::strip_bidi_controls(&val(msg, "/from"))
+        crate::bidi::safe_recipient_list(&val(msg, "/from"))
     } else {
         format_person(&msg["from"])
     };
     let sent = format_sent_in(tz, &val(msg, "/receivedDateTime"));
     let to = if is_draft {
-        crate::bidi::strip_bidi_controls(&val(msg, "/to"))
+        crate::bidi::safe_recipient_list(&val(msg, "/to"))
     } else {
         format_recipients(&msg["toRecipients"])
     };
     let cc = if is_draft {
-        crate::bidi::strip_bidi_controls(&val(msg, "/cc"))
+        crate::bidi::safe_recipient_list(&val(msg, "/cc"))
     } else {
         format_recipients(&msg["ccRecipients"])
     };
     let bcc = if is_draft {
-        crate::bidi::strip_bidi_controls(&val(msg, "/bcc"))
+        crate::bidi::safe_recipient_list(&val(msg, "/bcc"))
     } else {
         format_recipients(&msg["bccRecipients"])
     };
@@ -335,7 +335,7 @@ pub fn render_message_in<Tz: TimeZone>(tz: &Tz, msg: &Value, is_draft: bool) -> 
 where
     Tz::Offset: std::fmt::Display,
 {
-    let subject = val(msg, "/subject");
+    let subject = crate::bidi::strip_bidi_controls(&val(msg, "/subject"));
     let display_subject = if subject.trim().is_empty() {
         crate::i18n::tr("(No subject)")
     } else {
@@ -367,7 +367,7 @@ where
             .ok().map(|d| d.timestamp_micros());
         let section = render_message_section(tz, &msg, false);
         remaining = remaining.checked_sub(section.len()).ok_or(too_large)?;
-        sections.push((ts, std::cmp::Reverse(idx), val(&msg, "/subject"), section));
+        sections.push((ts, std::cmp::Reverse(idx), crate::bidi::strip_bidi_controls(&val(&msg, "/subject")), section));
     }
     if sections.is_empty() {
         return Err(crate::i18n::tr("No messages available to print.").into());
@@ -427,10 +427,11 @@ pub fn render_calendar(
 
     let mut out = String::new();
     out.push_str(&format!("<h1 class=\"doc-title\">{}</h1>\n", escape_html(&title)));
-    if !account_label.trim().is_empty() {
+    let clean_account = crate::bidi::strip_bidi_controls(account_label);
+    if !clean_account.trim().is_empty() {
         out.push_str(&format!(
-            "<div class=\"sub-title\">{}</div>\n",
-            escape_html(account_label)
+            "<div class=\"sub-title\" dir=\"auto\">{}</div>\n",
+            escape_html(&clean_account)
         ));
     }
 
@@ -464,10 +465,11 @@ pub fn render_calendar(
             out.push_str("<table class=\"schedule\">\n");
             for e in day_events {
                 let time = calendar::time_label(e, d);
-                let title_text = if e.subject.trim().is_empty() {
+                let clean_subject = crate::bidi::strip_bidi_controls(&e.subject);
+                let title_text = if clean_subject.trim().is_empty() {
                     crate::i18n::tr("(No title)")
                 } else {
-                    e.subject.as_str()
+                    clean_subject.as_str()
                 };
                 let cancelled = e.raw["isCancelled"] == true;
                 let cls = if cancelled { "event-title cancelled" } else { "event-title" };
@@ -478,10 +480,11 @@ pub fn render_calendar(
                     if cancelled { crate::i18n::tr(" (Cancelled)") } else { "" }
                 ));
                 let mut meta_parts = vec![];
-                if !e.location.trim().is_empty() {
-                    meta_parts.push(crate::i18n::tr1("Location: {}", &e.location));
+                let clean_location = crate::bidi::strip_bidi_controls(&e.location);
+                if !clean_location.trim().is_empty() {
+                    meta_parts.push(crate::i18n::tr1("Location: {}", &clean_location));
                 }
-                let cal_name = val(&e.raw, "/calendarName");
+                let cal_name = crate::bidi::strip_bidi_controls(&val(&e.raw, "/calendarName"));
                 if !cal_name.trim().is_empty() {
                     meta_parts.push(crate::i18n::tr1("Calendar: {}", &cal_name));
                 }
@@ -902,7 +905,7 @@ mod tests {
             "html": ""
         });
         let draft_html = render_message_in(&Utc, &draft, true);
-        assert!(draft_html.contains("<th>Bcc:</th><td>secret &lt;blind@example.test&gt;</td>"));
+        assert!(draft_html.contains("<th>Bcc:</th><td>\u{2068}secret\u{2069} &lt;\u{2066}blind@example.test\u{2069}&gt;</td>"));
     }
 
     #[test]

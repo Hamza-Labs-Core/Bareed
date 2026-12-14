@@ -82,12 +82,11 @@ pub fn text<Tz: TimeZone>(tz: &Tz, d: &Due, now: DateTime<Utc>) -> (String, Stri
 where
     Tz::Offset: std::fmt::Display,
 {
-    use crate::i18n::{format_short_weekday_date, is_rtl, tr, tr1, tr_n};
-    let rtl = is_rtl();
+    use crate::i18n::{format_short_weekday_date, tr, tr1, tr_n};
     let subject = if d.subject.trim().is_empty() {
         tr("(No title)").to_owned()
     } else {
-        crate::bidi::isolate_if_needed(d.subject.trim(), rtl)
+        crate::bidi::safe_identity(d.subject.trim())
     };
     let local = d.start.with_timezone(tz);
     let when = if d.all_day {
@@ -108,7 +107,7 @@ where
     let text = if d.location.trim().is_empty() {
         when
     } else {
-        format!("{when} · {}", crate::bidi::isolate_if_needed(d.location.trim(), rtl))
+        format!("{when} · {}", crate::bidi::safe_identity(d.location.trim()))
     };
     (tr1("Reminder: {}", &subject), text)
 }
@@ -499,9 +498,12 @@ mod tests {
         assert_eq!(reminder(&riyadh, "a", &all_day).unwrap().at, at("2026-12-22T21:00:00Z"));
         assert_eq!(reminder(&new_york, "a", &all_day).unwrap().at, at("2026-12-23T05:00:00Z"));
         let (title, body) = text(&riyadh, &reminder(&riyadh, "a", &all_day).unwrap(), at("2026-12-23T00:00:00Z"));
-        assert_eq!((title.as_str(), body.as_str()), ("Reminder: Review", "All day, Thu Dec 24 · Room 5"));
+        assert_eq!(
+            (title.as_str(), body.as_str()),
+            ("Reminder: \u{2068}Review\u{2069}", "All day, Thu Dec 24 · \u{2068}Room 5\u{2069}")
+        );
         let d = reminder(&riyadh, "a", &v).unwrap();
-        assert_eq!(text(&riyadh, &d, d.at).1, "09:00 (in 30 minutes) · Room 5");
+        assert_eq!(text(&riyadh, &d, d.at).1, "09:00 (in 30 minutes) · \u{2068}Room 5\u{2069}");
     }
 
     #[test]
@@ -757,7 +759,7 @@ mod tests {
         let show = |title: &str, _: &str| {
             shown.lock().unwrap().push(title.to_owned());
             *time.lock().unwrap() = at("2026-12-14T08:56:00Z");
-            title != "Reminder: refused"
+            title != "Reminder: \u{2068}refused\u{2069}"
         };
         let refusal = clock.deliver(&b, &|| *time.lock().unwrap(), &show, &|| false);
         assert!(refusal, "the refused one is retried soon");

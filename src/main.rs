@@ -90,11 +90,15 @@ fn set_shortcut_help(ui: &Desktop) {
             .collect::<Vec<_>>(),
     )));
 }
-fn apply_language_live(ui: &Desktop, lang: i18n::Lang) {
+fn apply_language_live(ui: &Desktop, lang: i18n::Lang, cli_lang: Option<&str>) {
     i18n::set_lang(lang);
     i18n::apply_ui_lang(ui);
     ui.set_color_presets(workspace::color_presets());
     set_shortcut_help(ui);
+    update::refresh_status(ui);
+    ui.set_language_override_note(i18n::override_note(cli_lang).into());
+    #[cfg(windows)]
+    tray::refresh_lang();
 }
 #[cfg(windows)]
 fn chrome(ui: &Desktop, action: &str) {
@@ -974,6 +978,8 @@ fn start() -> Result<()> {
     }
     let stop_indexing = closing.clone();
     let cli_lang_for_open = cli_lang.clone();
+    let cli_lang_for_cb = cli_lang.clone();
+    ui.set_language_override_note(i18n::override_note(cli_lang.as_deref()).into());
     // Native controls are already available while the background thread resolves
     // the profile path and unlocks storage.
     std::thread::spawn(move || {
@@ -1022,9 +1028,12 @@ fn start() -> Result<()> {
                 ui.set_cal_view(cal_view.as_str().into());
                 ui.set_language_mode(language.clone().into());
                 ui.set_hijri_dates(hijri);
+                ui.set_search_indexing(!store.search_v2_ready());
                 let resolved_lang = i18n::resolve_lang_with_pref(cli_lang_for_open.as_deref(), &language);
                 if resolved_lang != i18n::current_lang() {
-                    apply_language_live(&ui, resolved_lang);
+                    apply_language_live(&ui, resolved_lang, cli_lang_for_open.as_deref());
+                } else {
+                    ui.set_language_override_note(i18n::override_note(cli_lang_for_open.as_deref()).into());
                 }
                 // Mail stored before conversations were kept joins the index
                 // once, off the UI thread; lists group as soon as it is done.
@@ -1051,7 +1060,11 @@ fn start() -> Result<()> {
                     for attempt in 1..=4 {
                         let cancelled = || stop_indexing.load(std::sync::atomic::Ordering::Relaxed);
                         match indexer.index_conversations().and_then(|_| indexer.index_search(&cancelled)) {
-                            Ok(_) => break,
+                            Ok(_) => {
+                                let still_indexing = !indexer.search_v2_ready();
+                                let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_search_indexing(still_indexing));
+                                break;
+                            }
                             Err(e) if attempt == 4 => {
                                 let message = e.to_string();
                                 let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_status(message.into()));
@@ -1279,20 +1292,22 @@ fn start() -> Result<()> {
         move |s| {
             if let Some(ui) = weak.upgrade() {
                 if !workspace_available(&ui) { return; }
-                let pref = i18n::normalize_pref(&s);
+                let (pref, next, override_src) = i18n::select_language_pref(cli_lang_for_cb.as_deref(), &s);
                 ui.set_language_mode(pref.into());
-                let next = match pref {
-                    "ar" => i18n::Lang::Ar,
-                    "en" => i18n::Lang::En,
-                    _ => i18n::detect_os_lang(),
-                };
-                apply_language_live(&ui, next);
+                let _ = theme_tx.send(format!("language:{pref}"));
+                if let Some(src) = override_src {
+                    ui.set_language_override_note(i18n::override_note(cli_lang_for_cb.as_deref()).into());
+                    ui.set_status(
+                        i18n::tr1("Saved language preference. {} overrides the language for this session.", &src).into(),
+                    );
+                    return;
+                }
+                apply_language_live(&ui, next, cli_lang_for_cb.as_deref());
                 with_state(|w| {
                     if let Err(e) = w.retranslate(&ui) {
                         ui.set_status(e.to_string().into());
                     }
                 });
-                let _ = theme_tx.send(format!("language:{pref}"));
             }
         }
     });
@@ -2077,7 +2092,8 @@ fn install_diagnostics() {
 fn startup_message(error: &(dyn std::error::Error + 'static)) -> &'static str {
     match error.to_string().as_str() {
         "Usage: bareed-desktop [--data-dir DIRECTORY]"
-        | "Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]" => {
+        | "Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]"
+        | "Missing language code after --lang" => {
             "Bareed E_USAGE: Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]"
         }
         "Missing profile directory"
@@ -2125,6 +2141,7 @@ fn fatal(error: &(dyn std::error::Error + 'static)) {
 fn startup_classes_are_specific_and_path_free() {
     for (input, code) in [
         ("Usage: bareed-desktop [--data-dir DIRECTORY]", "E_USAGE"),
+        ("Missing language code after --lang", "E_USAGE"),
         ("Missing profile directory", "E_PROFILE"),
         (
             "Bareed Setup is updating the app. Try again when it finishes.",

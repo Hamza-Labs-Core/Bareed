@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::{Condvar, Mutex},
     time::Duration,
 };
@@ -475,12 +475,16 @@ pub struct Store {
     /// Bumped on calendar changes only; see `Signal`.
     pub calendar: Signal,
     search_key: [u8; 32],
+    search_v2_ready: AtomicBool,
     /// Index entries conversation merges have moved, for tests that bound it.
     #[cfg(test)]
     pub moved: AtomicU64,
     /// RocksDB deadlock errors seen during retries, for lock-order regression tests.
     #[cfg(test)]
     pub deadlocks: AtomicU64,
+    /// Optional message ID forced to fail in `index_batch` to test `reindex` deferral.
+    #[cfg(test)]
+    pub fail_index_id: Mutex<Option<String>>,
     pub inline_cache: Mutex<crate::jobs::InlineCache>,
     /// Per account, bumped when a change to automatic replies starts and
     /// when it is stored; see `store_auto_replies`.
@@ -611,10 +615,13 @@ impl Store {
             revision: AtomicU64::new(0),
             calendar: Signal::default(),
             search_key,
+            search_v2_ready: AtomicBool::new(false),
             #[cfg(test)]
             moved: AtomicU64::new(0),
             #[cfg(test)]
             deadlocks: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_index_id: Mutex::new(None),
             inline_cache: Default::default(),
             folder_dispatch: Default::default(),
             folder_events: Default::default(),
@@ -648,9 +655,13 @@ impl Store {
         if store.db.get(&search)?.is_none()
             && store.rows(key(&["brief"])).next().is_none()
             && store.rows(key(&["search"])).next().is_none()
+            && store.rows(key(&["reindex"])).next().is_none()
         {
-            store.db.put(search, b"1")?;
+            store.db.put(&search, b"1")?;
         }
+        let v2_done = store.db.get(&search)?.is_some()
+            && store.rows(key(&["reindex"])).next().is_none();
+        store.search_v2_ready.store(v2_done, Ordering::Release);
         let focused_indexed = key(&["settings", "focused-index"]);
         if store.db.get(&focused_indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
             store.db.put(key(&["settings", "focused-correspondents-done"]), b"1")?;
@@ -1697,8 +1708,10 @@ impl Store {
         for k in self.listing(account, id, msg, &group).0 {
             tx.delete(k)?;
         }
-        for k in self.legacy_search_keys(account, id, msg) {
-            tx.delete(k)?;
+        if !self.search_v2_ready.load(Ordering::Acquire) {
+            for k in self.legacy_search_keys(account, id, msg) {
+                tx.delete(k)?;
+            }
         }
         if counted {
             self.count(tx, account, msg, &group, -1)?;
@@ -2031,6 +2044,11 @@ impl Store {
     pub fn index_conversations_in(&self, size: usize, batches: usize) -> Result<bool> {
         self.index_mail_in("conversation-index", size, batches, &|| false)
     }
+    /// Returns true once the v2 search index migration has finished with no
+    /// deferred `reindex` messages remaining.
+    pub fn search_v2_ready(&self) -> bool {
+        self.search_v2_ready.load(Ordering::Acquire)
+    }
     /// Versions 0.6.2 and 0.6.3 already assigned conversations but wrote no search postings.
     /// Keep a separate checkpoint, sharing the locked re-list and retry path.
     pub fn index_search(&self, cancelled: &dyn Fn() -> bool) -> Result<bool> {
@@ -2090,9 +2108,19 @@ impl Store {
             }
             if end {
                 if marker == "search-index-v2" {
+                    // Retry any messages deferred earlier in this run before
+                    // deciding whether v2 migration is truly complete.
+                    if self.index_set_aside(cancelled)? {
+                        indexed = true;
+                    }
+                    if self.rows(key(&["reindex"])).next().is_some() {
+                        // Deferred messages remain unindexed in v2: keep v1
+                        // postings intact and do NOT mark v2 complete yet.
+                        break;
+                    }
                     let mut v1_cleared = true;
                     loop {
-                        let v1_keys: Vec<Box<[u8]>> = self
+                        let mut v1_keys: Vec<Box<[u8]>> = self
                             .rows(key(&["search"]))
                             .take(size.max(1))
                             .map(|r| r.map(|(k, _)| k))
@@ -2104,11 +2132,15 @@ impl Store {
                             v1_cleared = false;
                             break;
                         }
-                        let tx = self.tx();
-                        for k in &v1_keys {
-                            tx.delete(k)?;
-                        }
-                        tx.commit()?;
+                        v1_keys.sort();
+                        self.retrying(|| {
+                            let tx = self.tx();
+                            for k in &v1_keys {
+                                tx.delete(k)?;
+                            }
+                            tx.commit()?;
+                            Ok(())
+                        })?;
                         indexed = true;
                         left -= 1;
                     }
@@ -2118,6 +2150,9 @@ impl Store {
                 }
                 self.db.put(&done, b"1")?;
                 self.db.delete(&checkpoint)?;
+                if marker == "search-index-v2" {
+                    self.search_v2_ready.store(true, Ordering::Release);
+                }
                 break;
             }
         }
@@ -2170,6 +2205,12 @@ impl Store {
     /// leave orphan alias/reindex keys, and locking their records in key order
     /// up front before acquiring shared counter locks, as every bulk change does.
     fn index_batch(&self, batch: &[(String, String)]) -> Result<()> {
+        #[cfg(test)]
+        if let Some(target) = self.fail_index_id.lock().unwrap().as_deref() {
+            if batch.iter().any(|(_, id)| id == target) {
+                return Err("simulated lock conflict".into());
+            }
+        }
         let mut batch = batch.to_vec();
         batch.sort();
         batch.dedup();
@@ -3193,18 +3234,21 @@ impl Store {
             }
         }
     }
-    /// The index entries to read for a search of one folder: with words to
-    /// look for, the posting list of their rarest trigram (probing a few
-    /// entries per trigram); otherwise the folder's whole list. Every hit
-    /// is still checked against its summary. None once `cancelled`.
-    fn candidates(&self, account: &str, folder: &str, tokens: &BTreeSet<String>, cancelled: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+    fn candidates_in(
+        &self,
+        ns: &str,
+        account: &str,
+        folder: &str,
+        tokens: &BTreeSet<String>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Vec<u8>> {
         let mut best = key(&["list", account, folder]);
         let mut smallest = usize::MAX;
         for token in tokens.iter().take(128) {
             if cancelled() {
                 return None;
             }
-            let prefix = key(&["search2", account, folder, token]);
+            let prefix = key(&[ns, account, folder, token]);
             let n = self.rows(prefix.clone()).take(smallest.min(16)).count();
             if n < smallest {
                 smallest = n;
@@ -3215,6 +3259,32 @@ impl Store {
             }
         }
         Some(best)
+    }
+    /// The index entries to read for a search of one folder: with words to
+    /// look for, the posting list of their rarest trigram (probing a few
+    /// entries per trigram); otherwise the folder's whole list. While the v2
+    /// migration is still running (or has deferred `reindex` items), also
+    /// includes legacy v1 postings or the folder list so unmigrated messages
+    /// remain searchable. None once `cancelled`.
+    fn candidates(
+        &self,
+        account: &str,
+        folder: &str,
+        tokens: &BTreeSet<String>,
+        has_deferred: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Vec<Vec<u8>>> {
+        if has_deferred {
+            return Some(vec![key(&["list", account, folder])]);
+        }
+        let mut out = vec![self.candidates_in("search2", account, folder, tokens, cancelled)?];
+        if !self.search_v2_ready.load(Ordering::Acquire)
+            && !tokens.is_empty()
+            && self.rows(key(&["search", account, folder])).next().is_some()
+        {
+            out.push(self.candidates_in("search", account, folder, tokens, cancelled)?);
+        }
+        Some(out)
     }
     /// Mail matching a parsed search, newest first, a page of `PAGE` (and one
     /// more, to tell there is a next page) at a time, from a page number or
@@ -3237,16 +3307,21 @@ impl Store {
         for term in filter.indexed_terms() {
             tokens.extend(self.tokens(term));
         }
+        let has_deferred = !self.search_v2_ready.load(Ordering::Acquire)
+            && self.rows(key(&["reindex", account])).next().is_some();
         let mut prefixes: Vec<Vec<u8>> = vec![];
         match scope {
             Scope::Label(label) => prefixes.push(key(&["label", account, label])),
             Scope::Folder(f) if f == "@star" => prefixes.push(key(&["list", account, "@star"])),
             Scope::All if filter.flagged => prefixes.push(key(&["list", account, "@star"])),
-            Scope::Folder(f) => prefixes.extend(self.candidates(account, f, &tokens, cancelled)),
+            Scope::Folder(f) => match self.candidates(account, f, &tokens, has_deferred, cancelled) {
+                Some(ps) => prefixes.extend(ps),
+                None => return Ok(vec![]),
+            },
             Scope::All => {
                 for f in self.mail_folders(account, cancelled)? {
-                    match self.candidates(account, &f, &tokens, cancelled) {
-                        Some(p) => prefixes.push(p),
+                    match self.candidates(account, &f, &tokens, has_deferred, cancelled) {
+                        Some(ps) => prefixes.extend(ps),
                         None => return Ok(vec![]),
                     }
                 }
@@ -3357,12 +3432,10 @@ impl Store {
             if after.is_some_and(|c| sort.as_slice() <= c) {
                 continue;
             }
-            if *scope == Scope::All {
-                if previous.as_ref() == Some(&sort) {
-                    continue;
-                }
-                previous = Some(sort.clone());
+            if previous.as_ref() == Some(&sort) {
+                continue;
             }
+            previous = Some(sort.clone());
             let Some(bytes) = snapshot.get(&ptr)? else {
                 continue;
             };
@@ -5308,6 +5381,7 @@ impl Store {
         }
         self.db.delete(key(&["settings", "search-index-v2"]))?;
         self.db.delete(key(&["settings", "search-index-v2-at"]))?;
+        self.search_v2_ready.store(false, Ordering::Release);
         Ok(())
     }
     /// Simulates a profile upgraded from Bareed v1 search (before Arabic

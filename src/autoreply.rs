@@ -199,9 +199,8 @@ fn sure(b: &Bound) -> DateTime<Utc> {
 /// A schedule in a time zone Bareed doesn't know shows until its end has
 /// passed everywhere.
 pub fn banner(email: &str, setting: &Value, now: DateTime<Utc>) -> String {
-    use crate::i18n::{format_short_month_day_year, is_rtl, tr1, tr2};
-    let rtl = is_rtl();
-    let email_shown = if rtl { crate::bidi::isolate_ltr(email) } else { email.to_owned() };
+    use crate::i18n::{format_short_month_day_year, tr1, tr2};
+    let email_shown = crate::bidi::safe_address(email);
     match val(setting, "/status").as_str() {
         "alwaysEnabled" => tr1("Automatic replies are on for {}.", &email_shown),
         "scheduled" => {
@@ -371,19 +370,19 @@ mod tests {
         let now = at("2026-12-21T12:00:00Z");
         let off = json!({"status":"disabled"});
         assert_eq!(banner("me@x.test", &off, now), "");
-        assert_eq!(banner("me@x.test", &json!({"status":"alwaysEnabled"}), now), "Automatic replies are on for me@x.test.");
+        assert_eq!(banner("me@x.test", &json!({"status":"alwaysEnabled"}), now), "Automatic replies are on for \u{2066}me@x.test\u{2069}.");
         let window = |start: &str, end: &str, zone: &str| json!({"status":"scheduled",
             "scheduledStartDateTime":{"dateTime":start,"timeZone":zone},"scheduledEndDateTime":{"dateTime":end,"timeZone":zone}});
         // UTC: exact.
         let utc = window("2026-12-20T08:00:00.0000000", "2026-12-27T17:00:00.0000000", "UTC");
-        assert_eq!(banner("me@x.test", &utc, now), "Automatic replies are on for me@x.test until Dec 27, 2026 17:00 (UTC).");
+        assert_eq!(banner("me@x.test", &utc, now), "Automatic replies are on for \u{2066}me@x.test\u{2069} until Dec 27, 2026 17:00 (UTC).");
         assert!(banner("me@x.test", &utc, at("2026-12-19T12:00:00Z")).contains("scheduled from Dec 20, 2026 08:00"));
         assert_eq!(banner("me@x.test", &utc, at("2026-12-27T17:00:00Z")), "", "over");
         // A Windows zone: exact instants, daylight saving time included.
         // 08:00 Pacific on Dec 20 is 16:00 UTC; 17:00 on Dec 27 is 01:00 UTC on Dec 28.
         let pacific = window("2026-12-20T08:00:00.0000000", "2026-12-27T17:00:00.0000000", "Pacific Standard Time");
-        let scheduled = "Automatic replies for me@x.test are scheduled from Dec 20, 2026 08:00 to Dec 27, 2026 17:00 (Pacific Standard Time).";
-        let on = "Automatic replies are on for me@x.test until Dec 27, 2026 17:00 (Pacific Standard Time).";
+        let scheduled = "Automatic replies for \u{2066}me@x.test\u{2069} are scheduled from Dec 20, 2026 08:00 to Dec 27, 2026 17:00 (Pacific Standard Time).";
+        let on = "Automatic replies are on for \u{2066}me@x.test\u{2069} until Dec 27, 2026 17:00 (Pacific Standard Time).";
         assert_eq!(banner("me@x.test", &pacific, at("2026-12-20T15:59:00Z")), scheduled);
         assert_eq!(banner("me@x.test", &pacific, at("2026-12-20T16:00:00Z")), on, "on from the exact start");
         assert_eq!(banner("me@x.test", &pacific, now), on);
@@ -404,13 +403,13 @@ mod tests {
             "scheduledStartDateTime":{"dateTime":"2026-12-20T08:00:00","timeZone":"Tokyo Standard Time"},
             "scheduledEndDateTime":{"dateTime":"2026-12-27T17:00:00","timeZone":"W. Europe Standard Time"}});
         assert_eq!(banner("me@x.test", &mixed, at("2026-12-19T22:59:00Z")),
-            "Automatic replies for me@x.test are scheduled from Dec 20, 2026 08:00 (Tokyo Standard Time) to Dec 27, 2026 17:00 (W. Europe Standard Time).");
+            "Automatic replies for \u{2066}me@x.test\u{2069} are scheduled from Dec 20, 2026 08:00 (Tokyo Standard Time) to Dec 27, 2026 17:00 (W. Europe Standard Time).");
         assert!(banner("me@x.test", &mixed, at("2026-12-19T23:00:00Z")).contains("are on"));
         assert_eq!(banner("me@x.test", &mixed, at("2026-12-27T16:00:00Z")), "");
         // An unknown zone: the times as written, shown until the end has passed in every zone.
         let unknown = window("2026-12-20T08:00:00.0000000", "2026-12-27T17:00:00.0000000", "tzone://Microsoft/Custom");
         let text = banner("me@x.test", &unknown, now);
-        assert_eq!(text, "Automatic replies for me@x.test are scheduled from Dec 20, 2026 08:00 to Dec 27, 2026 17:00 (tzone://Microsoft/Custom).");
+        assert_eq!(text, "Automatic replies for \u{2066}me@x.test\u{2069} are scheduled from Dec 20, 2026 08:00 to Dec 27, 2026 17:00 (tzone://Microsoft/Custom).");
         assert_ne!(banner("me@x.test", &unknown, at("2026-12-28T06:59:00Z")), "");
         assert_eq!(banner("me@x.test", &unknown, at("2026-12-28T07:00:00Z")), "");
         assert_eq!(next_change(&unknown, now), Some(at("2026-12-28T07:00:00Z")));

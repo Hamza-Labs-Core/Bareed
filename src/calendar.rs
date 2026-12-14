@@ -114,12 +114,11 @@ pub fn is_invite(v: &Value) -> bool {
 }
 /// Organizer, the user's own response, attendees and reminder, one per line.
 pub fn details(v: &Value) -> String {
-    use crate::i18n::{is_rtl, tr, tr1, tr2};
-    let rtl = is_rtl();
+    use crate::i18n::{tr, tr1, tr2};
     let mut lines = vec![];
     let calendar = val(v, "/calendarName");
     if !calendar.is_empty() {
-        lines.push(tr1("Calendar: {}", &crate::bidi::isolate_if_needed(&calendar, rtl)));
+        lines.push(tr1("Calendar: {}", &crate::bidi::safe_identity(&calendar)));
     }
     if v["isCancelled"] == true {
         lines.push(tr("This meeting was cancelled.").into());
@@ -184,9 +183,11 @@ pub fn attendee_line(v: &Value) -> String {
         .into_iter()
         .flatten()
         .filter_map(|a| {
-            let address = val(a, "/emailAddress/address");
+            let address = crate::bidi::strip_bidi_controls(&val(a, "/emailAddress/address"));
+            let address = address.trim().to_owned();
             (!address.is_empty()).then(|| {
-                let name = val(a, "/emailAddress/name");
+                let name = crate::bidi::strip_bidi_controls(&val(a, "/emailAddress/name"));
+                let name = name.trim();
                 if name.is_empty() || name.eq_ignore_ascii_case(&address) || name.contains([',', ';', '<', '>', '"', '@']) {
                     address
                 } else {

@@ -218,15 +218,64 @@ pub fn isolate_ltr(text: &str) -> String {
     out
 }
 
-/// Wraps `text` in `FSI..PDI` when either the surrounding UI is RTL or `text`
-/// itself contains RTL characters or bidi controls.
-pub fn isolate_if_needed(text: &str, ui_rtl: bool) -> String {
+/// Sanitizes and unconditionally isolates a display identity (sender name,
+/// contact name, folder/calendar name, reminder title) with `FSI..PDI` after
+/// stripping all untrusted bidi controls, in every UI language.
+pub fn safe_identity(text: &str) -> String {
     let clean = strip_bidi_controls(text);
-    if clean.is_empty() || (!ui_rtl && !has_rtl(&clean)) {
+    if clean.is_empty() {
         clean
     } else {
         isolate_auto(&clean)
     }
+}
+
+/// Sanitizes and unconditionally isolates an email address with `LRI..PDI`
+/// after stripping all untrusted bidi controls, in every UI language.
+pub fn safe_address(addr: &str) -> String {
+    let clean = strip_bidi_controls(addr);
+    if clean.is_empty() {
+        clean
+    } else {
+        isolate_ltr(&clean)
+    }
+}
+
+/// Sanitizes and isolates each sender in a `"; "`-joined conversation sender list.
+pub fn safe_sender_list(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    text.split("; ")
+        .map(safe_identity)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Sanitizes and isolates a comma/semicolon-separated recipient header string
+/// (such as a draft's `To`, `Cc`, or `Bcc` line), isolating each display name
+/// (`FSI..PDI`) and email address (`LRI..PDI`) separately.
+pub fn safe_recipient_list(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = crate::provider::mime::recipients(trimmed) {
+        if !parsed.is_empty() {
+            return parsed
+                .into_iter()
+                .map(|(name, addr)| format_person(&name, &addr, false))
+                .collect::<Vec<_>>()
+                .join(", ");
+        }
+    }
+    trimmed
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(safe_identity)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Formats `"Name <address>"` safely: strips all untrusted bidi formatting
