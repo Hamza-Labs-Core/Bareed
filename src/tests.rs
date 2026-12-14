@@ -8367,10 +8367,61 @@ fn large_sync_reopened_graph_snapshot_prunes_only_unseen_mail() {
     drop(s);
     let s = Store::open(dir.path()).unwrap();
     assert_eq!(s.cursors(&a).unwrap()["inbox"]["count"],1);
+    // Graph's immutable ID survives MOVE, but this snapshot predates it.
+    s.merge_remote(&a, "moved", &json!({"folder":"archive","subject":"Moved"}), &[]).unwrap();
+    let moved = s.remote_id(&a, "moved").unwrap().unwrap();
+    s.mail_action(&a, &moved, json!({"type":"move","value":"inbox"})).unwrap();
+    let pending = s.pending(&a).unwrap();
+    s.ack(&a, &moved, &pending[0].0, "moved").unwrap();
+    assert!(s.pending(&a).unwrap().is_empty());
     jobs::execute(&s,&a,json!({"op":"sync"})).unwrap();
     assert_eq!(starts.load(Ordering::Relaxed),1);
+    assert_eq!(s.remote_id(&a, "moved").unwrap(), Some(moved));
     assert!(s.remote_id(&a,"newest").unwrap().is_some());
     assert!(s.remote_id(&a,"oldest").unwrap().is_some());
     assert!(s.remote_id(&a,"stale").unwrap().is_none());
     assert_eq!(s.cursors(&a).unwrap()["inbox"],format!("{url}/v1.0/complete"));
+}
+
+#[test]
+fn large_sync_graph_expired_continuation_is_invalidated_before_first_page_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let entries = AtomicUsize::new(0);
+    let continuations = AtomicUsize::new(0);
+    let (url, _) = graph_fixture(move |method, path, _, _, base| match (method, path) {
+        ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox"})),
+        ("GET", "/v1.0/me/mailFolders") => (200,
+            json!({"value":[{"id":"inbox","displayName":"Inbox","childFolderCount":0}]})),
+        ("GET", "/v1.0/me/outlook/masterCategories") => (200, json!({"value":[]})),
+        ("GET", "/v1.0/me/mailFolders/inbox/messages/delta") => {
+            match entries.fetch_add(1, Ordering::Relaxed) {
+                0 => (200, json!({"value":[{"id":"first","subject":"Original"}],
+                    "@odata.nextLink":format!("{base}/v1.0/page2")})),
+                1 => graph_error(403, "ErrorAccessDenied"),
+                _ => (200, json!({"value":[{"id":"first","subject":"Replayed"}],
+                    "@odata.nextLink":format!("{base}/v1.0/page2")})),
+            }
+        }
+        ("GET", "/v1.0/page2") => match continuations.fetch_add(1, Ordering::Relaxed) {
+            0 => graph_error(403, "ErrorAccessDenied"),
+            1 => graph_error(410, "resyncRequired"),
+            _ => (200, json!({"value":[{"id":"last","subject":"Last"}],
+                "@odata.deltaLink":format!("{base}/v1.0/done")})),
+        },
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = outlook_account(&s, &url);
+    assert!(jobs::execute(&s, &a, json!({"op":"sync"})).is_err());
+    assert_eq!(s.cursors(&a).unwrap()["inbox"]["next"], format!("{url}/v1.0/page2"));
+    assert!(jobs::execute(&s, &a, json!({"op":"sync"})).is_err());
+    drop(s);
+    let s = Store::open(dir.path()).unwrap();
+    assert!(s.cursors(&a).unwrap()["inbox"].is_null());
+    jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    let id = s.remote_id(&a, "first").unwrap().unwrap();
+    assert_eq!(s.record(&a, "Mail", &id).unwrap()["subject"], "Replayed");
+    assert!(s.remote_id(&a, "last").unwrap().is_some());
+    assert_eq!(s.cursors(&a).unwrap()["inbox"], format!("{url}/v1.0/done"));
 }

@@ -1091,6 +1091,7 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
         .flatten()
         .map(|f| val(f, "/id"))
         .collect();
+    let bridge_generation = crate::store::uid();
     let mut bridge_label_folders = label_folder_ids(&config["folders"]);
     let recover_images = config["provider"] != "outlook" && s.needs_picture_sync(account)?;
     let mut t = Transport::open(
@@ -1139,12 +1140,14 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
             snapshot.progress(event["value"]["count"].as_u64().unwrap_or_default());
         } else if let Some(fid) = event["cursor"].as_str() {
             snapshot.flush()?;
+            if bridge && bridge_label_folders.contains(fid) {
+                s.finish_bridge_label(account, fid, &bridge_generation)?;
+            }
             s.set_cursor(account, fid, &event["value"])?;
-            if event["value"].is_string() && begun.contains(fid) {
-                if snapshot.full {
-                    s.clear_seen(account, fid)?;
-                    snapshot.full = false;
-                }
+            if event["value"].is_string() && (begun.contains(fid) || config["provider"] == "proton-native") {
+                // A completed delta can also retire MOVE receipts.
+                s.clear_seen(account, fid)?;
+                snapshot.full = false;
                 if config["provider"] == "outlook" {
                     s.folder_coverage(account,fid,&json!({"read":true,"move":true,"purge":true,"writable":true}))?;
                 }
@@ -1164,12 +1167,12 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
         } else if let Some(fid) = event["labelStart"].as_str() {
             snapshot.scope = fid.to_owned();
             snapshot.progress(0);
-            if event["resume"] != true { s.clear_bridge_members(account, fid)?; }
+            s.clear_bridge_members(account, fid)?;
         } else if let Some(fid) = event["labelHeads"].as_str() {
             let ids = event["uids"].as_array().ok_or("Missing Bridge UIDs")?;
             t.write(&s.bridge_keys(account, fid, &event["validity"], ids)?)?;
         } else if let Some(fid) = event["labelKeys"].as_str() {
-            s.bridge_page(account, fid, &event)?;
+            s.bridge_page(account, fid, &event, &bridge_generation)?;
             snapshot.progress(snapshot.count + event["keys"].as_object().map_or(0, |m| m.len() as u64));
         } else if let Some(fid)=event["begin"].as_str() {
             let restarted = !begun.insert(fid.to_owned());
@@ -1181,7 +1184,14 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
                 (!saved.is_string() && (!graph_page || saved["full"] == true));
             if snapshot.full {
                 if !graph_page && event["resume"] != true {
-                    s.clear_seen(account, fid)?;
+                    // Invalidate the continuation before deleting its marks.
+                    // A failure on the new first page must restart from entry.
+                    if restarted && config["provider"] == "outlook" {
+                        s.set_cursor(account, fid, &Value::Null)?;
+                    } else if saved["scan"].is_object() {
+                        s.set_scan(account, fid, &Value::Null)?;
+                    }
+                    s.restart_seen(account, fid)?;
                 }
                 s.folder_coverage(account,fid,&Value::Null)?;
             }

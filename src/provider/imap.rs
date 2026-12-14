@@ -4,6 +4,7 @@ use super::{mime, net, Io};
 use crate::{store::val, Result};
 use chrono::DateTime;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     io::{BufRead, BufReader, Read, Write},
@@ -812,9 +813,31 @@ fn allows_arbitrary_keywords(permanent_flags: &[String]) -> bool {
     permanent_flags.iter().any(|f| f == "\\*")
 }
 
+fn body_batches<'a>(mut rest: &'a [u32], sizes: &'a BTreeMap<u32, Fetched>) -> impl Iterator<Item = &'a [u32]> {
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut bytes = 0u64;
+        let mut n = 0;
+        for uid in rest {
+            let size = sizes.get(uid).and_then(|row| row.size).unwrap_or(2 << 20);
+            if n > 0 && bytes.saturating_add(size) > 8 << 20 {
+                break;
+            }
+            bytes = bytes.saturating_add(size);
+            n += 1;
+        }
+        let (batch, tail) = rest.split_at(n);
+        rest = tail;
+        Some(batch)
+    })
+}
+
 /// Streams every folder to the desktop process, asking which bodies it lacks.
 pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursors: &Value) -> Result<()> {
     let proton = config["provider"] == "proton";
+    let mut labels = Sha256::new();
     // Bridge exposes each label as another mailbox. Ask the parent for
     // cached digests one window at a time, keeping both IPC directions bounded.
     for folder in folders.iter().filter(|f| f["role"] == "label") {
@@ -822,28 +845,34 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         let meta = c.select(&id, true)?;
         let validity = meta.validity;
         let mut high = meta.exists.ok_or("Missing IMAP EXISTS count")?;
-        let saved = &cursors[&id];
-        let resume = saved["validity"] == validity && saved["labelRemaining"].is_number();
-        if resume {
-            high = high.min(saved["labelRemaining"].as_u64().unwrap_or_default() as u32);
-        }
-        io.emit(&json!({"labelStart":id,"resume":resume}))?;
+        labels.update((id.len() as u64).to_be_bytes());
+        labels.update(id.as_bytes());
+        labels.update(validity.to_be_bytes());
+        labels.update(high.to_be_bytes());
+        // Label membership can change on either side of an interrupted
+        // window. Rebuild it from all UIDs, reusing cached message digests.
+        io.emit(&json!({"labelStart":id}))?;
         while high > 0 {
             let ids = c.search_window(&mut high)?;
+            for uid in &ids {
+                labels.update(uid.to_be_bytes());
+            }
             io.emit(&json!({"labelHeads":id,"validity":validity,"uids":ids}))?;
             let mut keys = io.receive()?;
             let missing: Vec<_> = ids.iter().copied().filter(|uid| !keys[uid.to_string()].is_string()).collect();
-            for chunk in missing.chunks(4) {
+            let sizes = c.fetch(&missing, "(RFC822.SIZE)")?;
+            for chunk in body_batches(&missing, &sizes) {
                 let fetched = c.fetch(chunk, "(BODY.PEEK[])")?;
                 for uid in chunk {
                     let raw = fetched.get(uid).and_then(|r| r.body.as_deref()).ok_or("Incomplete Bridge label")?;
                     keys[uid.to_string()] = json!(mime::bridge_key(raw));
                 }
             }
-            io.emit(&json!({"labelKeys":id,"keys":keys,"validity":validity,"remaining":high}))?;
+            io.emit(&json!({"labelKeys":id,"keys":keys,"validity":validity}))?;
         }
         io.emit(&json!({"cursor":id,"value":{"validity":validity}}))?;
     }
+    let labels = if proton { json!(format!("{:x}", labels.finalize())) } else { Value::Null };
     // Finish an interrupted folder before repeating completed scans. Seed
     // Focused from small Sent folders first, but never make Inbox wait
     // for a historical Sent import.
@@ -900,7 +929,10 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         // avoid scanning gaps in sparse UID spaces. Expunges can shift a UID
         // down into the next window, never up past it. Filter that overlap.
         let scan = &previous["scan"];
-        let resume = scan["validity"] == validity && scan["remaining"].is_u64();
+        // Old checkpoints lack a high-water UID. Bridge must also reapply
+        // rebuilt labels to messages above the interrupted mail window.
+        let resume = scan["validity"] == validity && scan["remaining"].is_u64()
+            && scan["top"].is_u64() && scan["labels"] == labels;
         let mut high = meta.exists.ok_or("Missing IMAP EXISTS count")?;
         // A completed, uninterrupted pass can be skipped if the server
         // confirms no flag, append or expunge changes. Bridge labels have
@@ -911,19 +943,39 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         if !unchanged.is_null() && scan == &unchanged && cached.is_some() {
             continue;
         }
+        let old_top = scan["top"].as_u64().unwrap_or_default();
+        let mut top = 0;
+        let mut tail = 0;
         let mut before = u64::MAX;
         let mut count = 0;
         if resume {
+            top = old_top;
+            tail = high;
             high = high.min(scan["remaining"].as_u64().unwrap() as u32);
             before = scan["before"].as_u64().unwrap_or(before);
             count = scan["count"].as_u64().unwrap_or_default();
         }
         io.emit(&json!({"begin":fid,"full":true,"resume":resume,"count":count}))?;
-        while high > 0 {
-            let mut ids = c.search_window(&mut high)?;
-            ids.retain(|&id| u64::from(id) < before);
-            let Some(&first) = ids.first() else { continue };
-            before = u64::from(first);
+        // Sweep from current EXISTS down to the previous top UID. Keep
+        // the old checkpoint until the entire tail is covered so another
+        // disconnect cannot leave a gap between the two scans.
+        while tail > 0 || high > 0 {
+            let ids = if tail > 0 {
+                let mut ids = c.search_window(&mut tail)?;
+                if ids.first().is_some_and(|&uid| u64::from(uid) <= old_top) {
+                    tail = 0;
+                }
+                ids.retain(|&uid| u64::from(uid) > old_top);
+                ids
+            } else {
+                let mut ids = c.search_window(&mut high)?;
+                ids.retain(|&uid| u64::from(uid) < before);
+                let Some(&first) = ids.first() else { continue };
+                before = u64::from(first);
+                ids
+            };
+            let Some(&last) = ids.last() else { continue };
+            top = top.max(u64::from(last));
             count += ids.len() as u64;
             let chunk = ids.as_slice();
             let fetched = c.fetch(chunk, "(RFC822.SIZE FLAGS)")?;
@@ -956,18 +1008,7 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                 .collect();
             // Bound aggregate literals, not just the number of UIDs. A large
             // message travels alone. Servers omitting SIZE get small batches.
-            let mut rest = uids.as_slice();
-            while !rest.is_empty() {
-                let mut bytes = 0u64;
-                let mut n = 0;
-                for uid in rest {
-                    let size = fetched[uid].size.unwrap_or(2 << 20);
-                    if n > 0 && bytes.saturating_add(size) > 8 << 20 { break; }
-                    bytes = bytes.saturating_add(size);
-                    n += 1;
-                }
-                let (batch, tail) = rest.split_at(n);
-                rest = tail;
+            for batch in body_batches(&uids, &fetched) {
                 let bodies=c.fetch(batch, "(BODY.PEEK[] FLAGS INTERNALDATE)")?;
                 if !batch.iter().all(|id|bodies.contains_key(id)) {return Err("Incomplete IMAP body list".into());}
                 for (uid, row) in bodies.into_iter().rev().filter(|(uid,_)| batch.contains(uid)) {
@@ -992,8 +1033,10 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                     io.emit(&json!({"message":msg,"incoming":folder["role"] == "inbox"}))?;
                 }
             }
-            io.emit(&json!({"scan":fid,"value":{"validity":validity,"remaining":high,
-                "before":before,"count":count}}))?;
+            if tail == 0 {
+                io.emit(&json!({"scan":fid,"value":{"validity":validity,"remaining":high,
+                    "top":top,"before":before,"count":count,"labels":labels}}))?;
+            }
         }
         let rights = if !proton && cached.is_some() && previous["rights"]["validity"] == validity {
             previous["rights"].clone()

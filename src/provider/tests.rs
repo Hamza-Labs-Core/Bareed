@@ -2756,3 +2756,91 @@ fn large_sync_refreshes_graph_token_on_the_interrupted_page() {
     assert_eq!(requests.len(),2);
     assert!(requests.iter().all(|r|r.path=="/v1.0/page2"));
 }
+
+fn interrupted_store(state: &Arc<Mutex<ImapState>>, dir: &std::path::Path) -> String {
+    let cert = cert();
+    let port = imap(cert.server.clone(), state.clone());
+    let store = crate::store::Store::open(dir).unwrap();
+    let mut config = proton(&cert, port, 1025);
+    config["folders"] = json!([]);
+    let account = store.connect_account(config).unwrap();
+    assert!(crate::jobs::execute(&store, &account, json!({"op":"sync"})).is_err());
+    assert!(!state.lock().unwrap().disconnect_at_one);
+    account
+}
+
+#[test]
+fn large_sync_imap_resume_sweeps_arrivals_and_drained_move_before_pruning() {
+    let state = Arc::new(Mutex::new(ImapState {
+        large_inbox: 66, snoozed_folder: true, disconnect_at_one: true, ..Default::default()
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let a = interrupted_store(&state, dir.path());
+    let s = crate::store::Store::open(dir.path()).unwrap();
+    let scan = &s.cursors(&a).unwrap()["INBOX"]["scan"];
+    assert_eq!(scan["remaining"], 2);
+    assert_eq!(scan["before"], 3);
+    assert_eq!(scan["top"], 66);
+    let source = imap::remote_key("Folders/Snoozed", 99, 12);
+    s.merge_remote(&a, &source, &json!({"folder":"Folders/Snoozed","subject":"Moved"}), &[]).unwrap();
+    let moved = s.remote_id(&a, &source).unwrap().unwrap();
+    s.mail_action(&a, &moved, json!({"type":"move","value":"INBOX"})).unwrap();
+    s.merge_remote(&a, "stale", &json!({"folder":"INBOX","subject":"Stale"}), &[]).unwrap();
+    state.lock().unwrap().large_inbox = 131;
+    crate::jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    assert!(s.pending(&a).unwrap().is_empty());
+    assert_eq!(state.lock().unwrap().moved_to.as_deref(), Some("INBOX"));
+    assert_eq!(s.remote_id(&a, &imap::remote_key("INBOX", 42, 132)).unwrap(), Some(moved));
+    for uid in 1..=131 {
+        assert!(s.remote_id(&a, &imap::remote_key("INBOX", 42, uid)).unwrap().is_some(), "{uid}");
+    }
+    assert!(s.remote_id(&a, "stale").unwrap().is_none());
+    assert!(s.cursors(&a).unwrap()["INBOX"]["scan"].is_null());
+}
+
+#[test]
+fn large_sync_imap_validity_change_discards_interrupted_marks() {
+    let state = Arc::new(Mutex::new(ImapState {
+        large_inbox: 65, disconnect_at_one: true, ..Default::default()
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let a = interrupted_store(&state, dir.path());
+    let s = crate::store::Store::open(dir.path()).unwrap();
+    let old = imap::remote_key("INBOX", 42, 65);
+    assert!(s.remote_id(&a, &old).unwrap().is_some());
+    state.lock().unwrap().inbox_validity = Some(43);
+    crate::jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    assert!(s.remote_id(&a, &old).unwrap().is_none());
+    for uid in 1..=65 {
+        assert!(s.remote_id(&a, &imap::remote_key("INBOX", 43, uid)).unwrap().is_some());
+    }
+}
+
+#[test]
+fn large_sync_bridge_rebuilds_interrupted_membership_and_bounds_large_bodies() {
+    let state = Arc::new(Mutex::new(ImapState {
+        large_inbox: 66, work_uids: (1..=65).collect(), disconnect_at_one: true,
+        body_size: Some(5 << 20), ..Default::default()
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let a = interrupted_store(&state, dir.path());
+    let s = crate::store::Store::open(dir.path()).unwrap();
+    // Exercise a continuation written by the previous implementation.
+    s.set_cursor(&a, "Labels/Work", &json!({"validity":99,"labelRemaining":1})).unwrap();
+    s.bridge_page(&a, "Labels/Work", &json!({"validity":98,"keys":{"90":"obsolete"}}), "old").unwrap();
+    state.lock().unwrap().work_uids = (1..=66).filter(|&uid| uid != 65).collect();
+    crate::jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    for (validity, uid) in [(99, 65), (98, 90)] {
+        assert_eq!(s.bridge_keys(&a, "Labels/Work", &json!(validity), &[json!(uid)]).unwrap(), json!({}));
+    }
+    for uid in [1, 2, 65, 66] {
+        let id = s.remote_id(&a, &imap::remote_key("INBOX", 42, uid)).unwrap().unwrap();
+        let cats = s.record(&a, "Mail", &id).unwrap()["categories"].clone();
+        assert_eq!(cats, if uid == 65 { json!([]) } else { json!(["Labels/Work"]) }, "{uid}");
+    }
+    let server = state.lock().unwrap();
+    let bodies: Vec<_> = server.commands.iter().filter(|c| c.contains("BODY.PEEK[]")).collect();
+    // 64 original label digests, two uncached on retry, then all 66 mail bodies.
+    assert_eq!(bodies.len(), 132);
+    assert!(bodies.iter().all(|c| !c.contains(',')));
+}

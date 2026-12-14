@@ -45,6 +45,17 @@ fn metadata(m: &Value, folders: &[Value], labels: &[Value]) -> Result<Value> {
  "hasAttachments":m["NumAttachments"].as_u64().unwrap_or(0)>0,"protonBody":true}),
     )
 }
+fn next_endpoint(items: &[Value], endpoints: &mut HashSet<String>) -> Result<String> {
+    if items.len() >= 100 {
+        let end = required(&items[items.len() - 1], "/ID")?;
+        if !endpoints.insert(end.clone()) {
+            return Err("Proton repeated a message page.".into());
+        }
+        return Ok(end);
+    }
+    Ok(String::new())
+}
+
 impl Client {
     fn page(&self, folder: &str, end: &str) -> Result<Value> {
         let mut query = json!({"LabelID":folder,"Sort":"ID","Desc":1,"PageSize":100});
@@ -182,20 +193,17 @@ impl Client {
                 }
                 io.emit(&json!({"begin":"proton","full":true,"resume":resume,"count":count}))?;
                 for (index, fid) in ["5", "3", "4"].into_iter().enumerate().skip(start) {
+                    let mut endpoints = HashSet::from([prev.clone()]);
                     loop {
                         let result = self.page(fid, &prev)?;
                         let items = list(&result, "Messages")?;
+                        prev = next_endpoint(items, &mut endpoints)?;
                         for item in items {
                             let msg = self.describe(io, item, &mut catalogue)?;
                             io.emit(&json!({"message":msg,"incoming":msg["folder"]=="0"}))?;
                         }
                         count += items.len() as u64;
-                        let more = items.len() == 100;
-                        let end = if more { required(&items[99], "/ID")? } else { String::new() };
-                        if more && end == prev {
-                            return Err("Proton repeated a message page.".into());
-                        }
-                        prev = end;
+                        let more = !prev.is_empty();
                         io.emit(&json!({"cursor":"proton","value":{"anchor":cursor,
                             "index":if more {index} else {index+1},"end":prev,"count":count}}))?;
                         if !more { break; }
@@ -350,4 +358,15 @@ fn primary_and_secondary_memberships() {
             metadata(&json!({"ID":"m","Time":1,"LabelIDs":labels}), &folders, &[]).unwrap();
         assert_eq!(result["folder"], folder);
     }
+}
+
+#[test]
+fn oversized_pages_advance_to_last_id_and_reject_cycles() {
+    let mut endpoints = HashSet::new();
+    let mut page = vec![json!({"ID":"a"}); 100];
+    page.push(json!({"ID":"b"}));
+    assert_eq!(next_endpoint(&page, &mut endpoints).unwrap(), "b");
+    assert_eq!(next_endpoint(&page[..100], &mut endpoints).unwrap(), "a");
+    assert!(next_endpoint(&page, &mut endpoints).is_err());
+    assert_eq!(next_endpoint(&page[..99], &mut endpoints).unwrap(), "");
 }

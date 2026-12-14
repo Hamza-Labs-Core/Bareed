@@ -5656,6 +5656,9 @@ impl Store {
                 msg["remote"] = json!(remote);
                 tx.put(mk, self.pack(&msg))?;
             }
+            if p["action"]["type"] == "move" {
+                tx.put(self.move_mark(account, &msg, id), b"move")?;
+            }
             let dirty = key(&["dirty", account, id]);
             let bytes = tx
                 .get_for_update(&dirty, true)?
@@ -5817,16 +5820,33 @@ impl Store {
         }
         Ok(keys)
     }
-    pub fn bridge_page(&self, account: &str, folder: &str, event: &Value) -> Result<()> {
+    pub fn bridge_page(&self, account: &str, folder: &str, event: &Value, generation: &str) -> Result<()> {
         let tx = self.tx();
         for (uid, digest) in event["keys"].as_object().ok_or("Missing Bridge label keys")? {
             let tag = self.keyed_tag(b"bridge",digest.as_str().ok_or("Missing Bridge digest")?);
             tx.put(key(&["bridge-uid",account,folder,uid]),
-                self.pack(&json!({"validity":event["validity"],"digest":digest})))?;
+                self.pack(&json!({"validity":event["validity"],"digest":digest,"generation":generation})))?;
             tx.put(key(&["bridge-member",account,folder,&tag]),b"")?;
         }
         tx.commit()?;
-        self.set_cursor(account,folder,&json!({"validity":event["validity"],"labelRemaining":event["remaining"]}))
+        Ok(())
+    }
+    // Only a complete label traversal can retire old UID mappings. A
+    // disconnect leaves the cache usable for the next top-down rebuild.
+    pub fn finish_bridge_label(&self, account: &str, folder: &str, generation: &str) -> Result<()> {
+        let mut tx = self.tx();
+        for (i, row) in self.rows(key(&["bridge-uid", account, folder])).enumerate() {
+            let (k, value) = row?;
+            if self.unpack(&value)?["generation"] != generation {
+                tx.delete(k)?;
+            }
+            if i % 512 == 511 {
+                tx.commit()?;
+                tx = self.tx();
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
     pub fn bridge_categories(&self, account: &str, folders: &std::collections::HashSet<String>, digest: &str) -> Result<Value> {
         let mut labels = vec![];
@@ -5852,16 +5872,35 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    // A successful MOVE can precede the provider's first page, or land
+    // behind a saved Graph continuation. Publish proof with the receipt,
+    // atomically with dropping dirty, even for immutable remote IDs.
+    fn move_mark(&self, account: &str, msg: &Value, id: &str) -> Vec<u8> {
+        let scope = if self.sync_meta(account).provider.as_deref() == Some("proton-native") {
+            "proton"
+        } else {
+            msg["folder"].as_str().unwrap_or_default()
+        };
+        [key(&["sync-seen", account, scope]), key(&["brief", account, id])].concat()
+    }
+    pub fn restart_seen(&self, account: &str, scope: &str) -> Result<()> {
+        self.reset_sync_index("sync-seen", account, scope, true)
+    }
     pub fn clear_seen(&self, account: &str, scope: &str) -> Result<()> {
-        self.clear_sync_index("sync-seen", account, scope)
+        self.reset_sync_index("sync-seen", account, scope, false)
     }
     pub fn clear_bridge_members(&self, account: &str, folder: &str) -> Result<()> {
-        self.clear_sync_index("bridge-member", account, folder)
+        self.reset_sync_index("bridge-member", account, folder, false)
     }
-    fn clear_sync_index(&self, family: &str, account: &str, scope: &str) -> Result<()> {
+    fn reset_sync_index(&self, family: &str, account: &str, scope: &str, keep_moves: bool) -> Result<()> {
         let mut tx = self.tx();
         for (i, row) in self.rows(key(&[family, account, scope])).enumerate() {
-            tx.delete(row?.0)?;
+            let (k, value) = row?;
+            if keep_moves && &*value == b"move" {
+                tx.put(k, b"")?;
+            } else {
+                tx.delete(k)?;
+            }
             if i % 512 == 511 {
                 tx.commit()?;
                 tx = self.tx();
@@ -5881,8 +5920,9 @@ impl Store {
         seen: &std::collections::HashSet<String>) -> Result<()> {
         for hit in self.rows(key(&["list", account, folder])) {
             let pointer = hit?.1;
-            if let Some(prefix) = &marks {
-                if self.db.get([prefix.as_slice(), &pointer].concat())?.is_some() {
+            let mark = marks.as_ref().map(|prefix| [prefix.as_slice(), &pointer].concat());
+            if let Some(k) = &mark {
+                if self.db.get(k)?.is_some() {
                     continue;
                 }
             }
@@ -5895,17 +5935,23 @@ impl Store {
                 continue;
             }
             let id = val(&brief, "/id");
-            self.retrying(|| self.prune_one(account, folder, seen, &id))?;
+            self.retrying(|| self.prune_one(account, folder, seen, &id, mark.as_deref()))?;
         }
         Ok(())
     }
     /// Forgets one message of `folder` the provider no longer lists.
-    fn prune_one(&self, account: &str, folder: &str, seen: &std::collections::HashSet<String>, id: &str) -> Result<()> {
+    fn prune_one(&self, account: &str, folder: &str, seen: &std::collections::HashSet<String>, id: &str, mark: Option<&[u8]>) -> Result<()> {
         let tx = self.tx();
         let mk = Self::record_key(account, "Mail", id);
         let Some(row) = tx.get_for_update(&mk, true)? else {
             return Ok(());
         };
+        // An acknowledgement may have committed after the list lookup.
+        if let Some(k) = mark {
+            if tx.get(k)?.is_some() {
+                return Ok(());
+            }
+        }
         let msg = self.unpack(&row)?;
         let remote = val(&msg, "/remote");
         if remote.is_empty()
@@ -7869,6 +7915,7 @@ impl Store {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .ok_or("Missing remote evidence")?;
+                let moved = (action["type"] == "move").then(|| self.move_mark(a, &old, &id));
                 if new != remote {
                     let rk = key(&["remote", a, new]);
                     if tx
@@ -7882,6 +7929,9 @@ impl Store {
                     let mut msg = old;
                     msg["remote"] = json!(new);
                     tx.put(mk, self.pack(&msg))?;
+                }
+                if let Some(mark) = moved {
+                    tx.put(mark, b"move")?;
                 }
             }
             self.flush_batch_ctx(&tx, &mut ctx)?;
