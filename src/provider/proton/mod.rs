@@ -421,6 +421,7 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
             |_, remote, action| api.apply(remote, action),
             |_, remote| api.locate(remote),
         ),
+        "message-source" => super::emit_source(io, &api.source(&users, &required(data, "/remote")?)?),
         "attachments" | "body" => {
             io.emit(&api.fetch(&users, &required(data, "/remote")?, op == "attachments")?)
         }

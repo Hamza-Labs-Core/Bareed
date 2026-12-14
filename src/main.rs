@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod attachments;
+mod message_view;
 mod autoreply;
 mod calendar;
 mod categories;
@@ -51,7 +52,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { #[edition = "1.19"] export {Desktop, Toolbar, Tool, Row, Nav, Field, CalDay, CalBar, CalCol, CalAllDay, CalBlock, AgendaRow, MiniDay, Agenda, CalSource, Attachment, ThreadItem, BodyBlock, BodyCell, CategoryChip, CategoryOption, ColorPreset, KeyHelp} from "src/ui/desktop.slint"; }
+slint::slint! { #[edition = "1.19"] export {Desktop, MailHop, Toolbar, Tool, Row, Nav, Field, CalDay, CalBar, CalCol, CalAllDay, CalBlock, AgendaRow, MiniDay, Agenda, CalSource, Attachment, ThreadItem, BodyBlock, BodyCell, CategoryChip, CategoryOption, ColorPreset, KeyHelp} from "src/ui/desktop.slint"; }
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -180,7 +181,7 @@ impl WorkQueues {
                 "categories-create" | "categories-recolor" | "categories-rename"
                 | "categories-delete" | "categories-sync" | "event-categories",
             ) => provider == "outlook",
-            Some("copy-message" | "proton-purge" | "ribbon-delete" | "remove-account" | "report-phishing") => true,
+            Some("message-source" | "message-details" | "copy-message" | "proton-purge" | "ribbon-delete" | "remove-account" | "report-phishing") => true,
             Some("draft" | "print-message" | "print-conversation") => provider == "proton-native",
             Some("classification-override") => provider == "outlook",
             Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => provider != "local",
@@ -454,7 +455,13 @@ fn workers(
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
             // A panicking job still reports back, so its in-flight marks
             // (due timers, pending draft writes) are always released.
+            let mut source = None;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if op == "message-source" {
+                    let result = jobs::execute(&store, &work.account, work.request)?;
+                    source = Some(message_view::Source::new(message_view::decode(&result)?));
+                    return Ok(Value::Null);
+                }
                 if let Some(attempt) = &work.sign_in {
                     let form = work.form;
                     return jobs::browser_connect(&store, work.request["body"].take(), attempt, |seconds| {
@@ -592,6 +599,14 @@ fn workers(
                     }
                     if !ui.get_cat_manage_open() {
                         ui.set_busy(false);
+                    }
+                    if matches!(op.as_str(), "message-source" | "message-details") {
+                        match (result, source) {
+                            (Err(e), _) => ui.set_status(e.into()),
+                            (Ok(_), Some(source)) => source.show(&ui),
+                            (Ok(details), None) => message_view::show_details(&ui, &details),
+                        }
+                        return;
                     }
                     if op == "schedule-change" {
                         if result.as_ref().map_or(true, |v| v["error"].is_string()) {

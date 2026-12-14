@@ -1607,31 +1607,34 @@ fn dmarc_fail_is_actionable(raw_rhs: &str) -> bool {
     true
 }
 
+fn auth_clause(raw_clause: &str) -> Option<(String, String, &str)> {
+    let (raw_lhs, raw_rhs) = raw_clause.split_once('=')?;
+    let lhs = strip_rfc822_comments(raw_lhs);
+    // RFC 8601 allows `method/version=result` (e.g. `dmarc/1=fail`).
+    let method = lhs
+        .trim()
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let rhs_clean = strip_rfc822_comments(raw_rhs);
+    let result: String = rhs_clean
+        .trim()
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    Some((method, result, raw_rhs))
+}
+
 fn auth_headers_failed(headers: &[&AuthHeader], provider: ReceivingProvider) -> bool {
     let mut dmarc_actionable_fail = false;
     let mut compauth_present = false;
     let mut compauth_fail = false;
     for header in headers {
         for raw_clause in split_clauses_raw(&header.value) {
-            let Some((raw_lhs, raw_rhs)) = raw_clause.split_once('=') else {
-                continue;
-            };
-            let lhs = strip_rfc822_comments(raw_lhs);
-            // RFC 8601 allows `method/version=result` (e.g. `dmarc/1=fail`).
-            let method = lhs
-                .trim()
-                .split('/')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let rhs_clean = strip_rfc822_comments(raw_rhs);
-            let result: String = rhs_clean
-                .trim()
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .collect::<String>()
-                .to_ascii_lowercase();
+            let Some((method, result, raw_rhs)) = auth_clause(raw_clause) else { continue };
             match method.as_str() {
                 "compauth" => {
                     compauth_present = true;
@@ -1693,11 +1696,11 @@ pub fn evaluate_auth(headers: &[AuthHeader], provider: ReceivingProvider) -> Aut
     evaluate_auth_with_host(headers, provider, None)
 }
 
-pub fn evaluate_auth_with_host(
-    headers: &[AuthHeader],
+fn trusted_auth_headers<'a>(
+    headers: &'a [AuthHeader],
     provider: ReceivingProvider,
     trusted_host: Option<&str>,
-) -> AuthOutcome {
+) -> Vec<&'a AuthHeader> {
     let trusted_host = trusted_host.map(str::trim).filter(|s| !s.is_empty());
     let matches_provider = |h: &AuthHeader| -> bool {
         match provider {
@@ -1720,13 +1723,42 @@ pub fn evaluate_auth_with_host(
             known => parse_authserv_id(h).is_some_and(|id| known.matches_authserv_id(&id)),
         }
     };
-    let trusted: Vec<&AuthHeader> = headers
+    let mut trusted: Vec<&AuthHeader> = headers
         .iter()
         .filter(|h| h.kind == AuthHeaderKind::Auth && matches_provider(h))
         .collect();
-    let Some(&first) = trusted.first() else {
-        return AuthOutcome::Missing;
-    };
+    if trusted.iter().any(|h| h.above_boundary) {
+        trusted.retain(|h| h.above_boundary);
+    } else {
+        trusted.truncate(1);
+    }
+    trusted
+}
+
+/// Display the receiver's actual results. Missing evidence is never a pass.
+pub(crate) fn authentication_results(headers: &[AuthHeader], config: &Value) -> Value {
+    let provider = ReceivingProvider::from_account_config(config);
+    let trusted = trusted_auth_headers(headers, provider, config["imapHost"].as_str());
+    let mut results = serde_json::json!({});
+    for header in trusted {
+        for clause in split_clauses_raw(&header.value) {
+            let Some((method, result, _)) = auth_clause(clause) else { continue };
+            if matches!(method.as_str(), "spf" | "dkim" | "dmarc" | "compauth")
+                && !result.is_empty() && (results[&method].is_null() || result == "fail") {
+                results[method] = Value::String(result);
+            }
+        }
+    }
+    results
+}
+
+pub fn evaluate_auth_with_host(
+    headers: &[AuthHeader],
+    provider: ReceivingProvider,
+    trusted_host: Option<&str>,
+) -> AuthOutcome {
+    let trusted = trusted_auth_headers(headers, provider, trusted_host);
+    if trusted.is_empty() { return AuthOutcome::Missing; }
     if provider == ReceivingProvider::Proton {
         // Group trusted above-boundary headers by authserv-id so split SPF/DKIM/DMARC
         // headers from one mailin host merge cleanly, then evaluate every group so an
@@ -1745,18 +1777,7 @@ pub fn evaluate_auth_with_host(
             AuthOutcome::Pass
         };
     }
-    // Above the external-Received boundary, every matching header was added by the
-    // receiving server's infrastructure: if several trusted results conflict, any
-    // failure wins rather than being suppressed by an earlier pass. Below the
-    // boundary (e.g. Gmail's immediate post-Received trace block), only the first
-    // matching header belongs to the receiving server.
-    let above: Vec<&AuthHeader> = trusted.iter().copied().filter(|h| h.above_boundary).collect();
-    let to_eval: &[&AuthHeader] = if !above.is_empty() {
-        &above
-    } else {
-        std::slice::from_ref(&first)
-    };
-    if to_eval.iter().any(|h| auth_headers_failed(&[*h], provider)) {
+    if trusted.iter().any(|h| auth_headers_failed(&[*h], provider)) {
         AuthOutcome::Fail
     } else {
         AuthOutcome::Pass

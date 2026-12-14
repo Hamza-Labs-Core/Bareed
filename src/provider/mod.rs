@@ -21,6 +21,14 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
+// Base64 keeps MIME octets intact on the newline-delimited JSON channel.
+const SOURCE_LIMIT: usize = 128 * 1024 * 1024;
+fn emit_source(io: &mut Io, bytes: &[u8]) -> Result<()> {
+    use base64::Engine;
+    if bytes.is_empty() || bytes.len() > SOURCE_LIMIT { return Err("Invalid message source size.".into()); }
+    io.emit(&json!({"source":base64::engine::general_purpose::STANDARD.encode(bytes)}))
+}
+
 /// The provider may have delivered a message even though the call failed.
 #[derive(Debug)]
 pub struct Uncertain(pub String);
@@ -629,7 +637,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             let mut g = if (op == "attachments" && data["inline"] == true) || op == "policy-headers" {
                 // One background picture worker serves the whole reading pane.
                 graph::Graph::with_timeout(&token, env, 10)
-            } else if matches!(op.as_str(), "send" | "attachments") {
+            } else if matches!(op.as_str(), "send" | "attachments" | "message-source") {
                 graph::Graph::with_timeout(&token, env, 900)
             } else {
                 graph::Graph::new(&token, env)
@@ -651,6 +659,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     g.send(&data["body"])?;
                     io.emit(&json!({"ok":true}))
                 }
+                "message-source" => emit_source(io, &g.source(&val(&data, "/remote"))?),
                 "attachments" if data["inline"] == true => io.emit(&g.inline_pictures(&val(&data, "/remote"))?),
                 "policy-headers" => io.emit(&json!({"policy": g.policy_headers(&val(&data, "/remote"))?})),
                 "schedule-state" => io.emit(&json!({"state":g.schedule_state(&val(&data,"/remote"))?})),
@@ -787,6 +796,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 google::with_auth(io, &mut config, env, imap::open)?
             };
             let result = match op.as_str() {
+                "message-source" => emit_source(io, &imap::source(&mut c, &val(&data, "/remote"))?),
                 "copy-message" => {
                     let result = imap::apply(&config, &mut c, &val(&data, "/remote"),
                         &json!({"type":"copy","value":data["destination"]}), |_| Ok(()))?;

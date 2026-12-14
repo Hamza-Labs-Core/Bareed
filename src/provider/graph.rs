@@ -254,6 +254,15 @@ impl Graph {
         }
         Ok((Some(value), read))
     }
+    pub(super) fn source(&self, remote: &str) -> Result<Vec<u8>> {
+        let path = format!("/me/messages/{}/$value", quote(remote));
+        let mut response = self.call("GET", &path, &[], None)??;
+        if response.status().as_u16() != 200 {
+            return Err(format!("Could not download message source (HTTP {}).", response.status()).into());
+        }
+        Ok(response.body_mut().with_config().limit(super::SOURCE_LIMIT as u64).read_to_vec()?)
+    }
+
     pub fn copy_message(&self, remote: &str, destination: &str) -> Result<()> {
         let result = self.req("POST", &format!("/me/messages/{}/copy", quote(remote)), &[],
             Some(&json!({"destinationId":destination})))?;

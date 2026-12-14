@@ -110,7 +110,7 @@ fn ipc_read_timeout(config: &Value, request: &Value) -> Duration {
     let _ = config;
     match val(request, "/op").as_str() {
         "attachments" if request["inline"] == true => IPC_INLINE_TIMEOUT,
-        "send" | "attachments" => IPC_TRANSFER_TIMEOUT,
+        "send" | "attachments" | "message-source" => IPC_TRANSFER_TIMEOUT,
         "connect" if request["grant"].is_object() => IPC_GRANT_CONNECT_TIMEOUT,
         "connect" => IPC_CONNECT_TIMEOUT,
         _ => IPC_READ_TIMEOUT,
@@ -3213,6 +3213,15 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             };
             call(s, &config, json!({"op":"purge","remote":remote,"folder":folder}))?;
             return sync(s, account, now);
+        }
+        "message-source" | "message-details" => {
+            let message = s.record(account, "Mail", &id)?;
+            let config = s.config(account)?;
+            let remote = required(&message, "/remote")?;
+            let response = call(s, &config, json!({"op":"message-source", "remote":remote}))?;
+            if op == "message-source" { return Ok(response); }
+            let bytes = crate::message_view::decode(&response)?;
+            return crate::message_view::details(&bytes, &message, &config);
         }
         "download-attachments" => return download_attachments(s, account, &id),
         "open-attachment" | "save-attachment" => {

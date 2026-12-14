@@ -998,14 +998,17 @@ fn fetch_encrypted_attachments_and_signed_mime() {
     let valid = body(&mime);
     let invalid = body(&mime.replace("verified text", "changed text"));
     let unsigned = body("<b>hello</b>");
+    let user_response = users.clone();
     let (base, _) = fixtures::http_bytes(move |r| {
         let mut result = match r.path.as_str() {
+            "/core/v4/users" => user_response.clone(),
             "/core/v4/addresses" => {
                 json!({"Addresses":[{"ID":"a","Email":"test@example.test","Status":1,"Send":1,"Keys":[private]}]})
             }
             "/mail/v4/attachments/file" => return (200, vec![], data.clone()),
             "/mail/v4/messages/files" => {
-                json!({"Message":{"Sender":{"Address":"test@example.test"},"Attachments":[file]}})
+                json!({"Message":{"Sender":{"Address":"test@example.test"},"Attachments":[file],
+                    "Body":unsigned,"MIMEType":"text/html","Header":"From: test@example.test\r\nSubject: Test\r\nContent-Type: application/pgp-encrypted"}})
             }
             "/mail/v4/messages/good" | "/mail/v4/messages/bad" | "/mail/v4/messages/unsigned" => {
                 let (content, kind) = if r.path.ends_with("good") {
@@ -1026,6 +1029,15 @@ fn fetch_encrypted_attachments_and_signed_mime() {
         (200, vec![], serde_json::to_vec(&result).unwrap())
     });
     let client = api(&config(&base));
+    let (events, result) = crate::provider::tests::run_with(
+        json!({"config":config(&base), "op":"message-source", "remote":"good"}), &[]);
+    result.unwrap();
+    assert_eq!(B64.decode(events[0]["source"].as_str().unwrap()).unwrap(), mime.as_bytes());
+    let decrypted = client.source(&users, "files").unwrap();
+    let parsed = mail_parser::MessageParser::default().parse(&decrypted).unwrap();
+    assert_eq!(parsed.subject(), Some("Test"));
+    assert!(parsed.body_html(0).unwrap().contains("hello"));
+    assert_eq!(parsed.attachment(0).unwrap().contents(), bytes);
     let files = client.fetch(&users, "files", true).unwrap();
     assert_eq!(
         files["attachments"][0]["protonSignature"],

@@ -1028,6 +1028,15 @@ pub fn open(config: &Value) -> Result<Imap> {
     }
     Ok(c)
 }
+pub(super) fn source(c: &mut Imap, remote: &str) -> Result<Vec<u8>> {
+    let (folder, validity, uid): (String, u64, u32) = serde_json::from_str(remote)?;
+    if uid == 0 || c.select(&folder, true)?.validity != validity {
+        return Err("The message has moved. Sync and open it again.".into());
+    }
+    c.fetch(&[uid], "(UID BODY.PEEK[])")?.remove(&uid)
+        .and_then(|f| f.body).ok_or_else(|| "Message source is unavailable.".into())
+}
+
 /// The remote identity of an IMAP message: [folder, UIDVALIDITY, UID] as
 /// compact JSON with non-ASCII escaped, byte for byte as earlier versions
 /// stored it.

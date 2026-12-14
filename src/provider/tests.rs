@@ -34,7 +34,7 @@ fn events(out: &Arc<Mutex<Vec<u8>>>) -> Vec<Value> {
         .collect()
 }
 /// Runs one provider request in-process; returns every event it emitted.
-fn run_with(req: Value, input: &[Value]) -> (Vec<Value>, Result<()>) {
+pub(super) fn run_with(req: Value, input: &[Value]) -> (Vec<Value>, Result<()>) {
     let (mut io, out) = capture(input);
     let env = Env::for_tests(&req);
     let result = run(&mut io, req, &env);
@@ -52,6 +52,57 @@ fn proton(cert: &Cert, imap: u16, smtp: u16) -> Value {
 #[derive(Clone, Copy, PartialEq)]
 enum ArchiveCase {
     Synced, Unsynced, Real, Gmail, MessageId, Replay, Missing, BothDirty, Undo, DoubleUndo, RetryUndo, Newer, Snooze, StaleDirty,
+}
+
+#[test]
+fn ribbon_flyout_graph_details_trust_and_delay() {
+    let raw = concat!(
+        "Authentication-Results: spf=pass; dkim/1=fail; dmarc=pass; compauth=fail\r\n",
+        "Received: from mx.example by dest.example; Wed, 9 Dec 2026 09:00:14 +0000\r\n",
+        "Received: from origin.example by mx.example; Wed, 9 Dec 2026 10:00:00 +0100\r\n",
+        "Authentication-Results: spf=fail; dkim=pass\r\n",
+        "From: Ann <ann@example.test>\r\nSender: bob@example.test\r\nReply-To: r@example.test\r\n",
+        "To: to@example.test\r\nCc: cc@example.test\r\nDate: Wed, 9 Dec 2026 08:59:00 +0000\r\n",
+        "Message-ID: <a@example.test>\r\n\r\nhello");
+    let (base, _) = http_bytes(move |_| (200, vec![], raw.as_bytes().to_vec()));
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::store::Store::open(dir.path()).unwrap();
+    let mut config = outlook(&base, &base);
+    config["homeId"] = json!("fixture");
+    let account = db.connect_account(config).unwrap();
+    db.merge_remote(&account, "m", &json!({"folder":"Inbox","subject":"hello","receivedDateTime":"2026-12-09T09:00:14Z"}), &[]).unwrap();
+    let id = db.remote_id(&account, "m").unwrap().unwrap();
+    let details = crate::jobs::execute(&db, &account, json!({"op":"message-details","id":id})).unwrap();
+    assert_eq!(details["auth"], json!({"spf":"pass","dkim":"fail","dmarc":"pass","compauth":"fail"}));
+    assert_eq!(details["hops"][1]["delay"], 14);
+    assert_eq!(details["size"], raw.len());
+    for needle in ["ann@", "bob@", "r@", "to@", "cc@", "a@example.test", "08:59", "09:00"] {
+        assert!(details["fields"].to_string().contains(needle), "missing {needle} in {details}");
+    }
+}
+
+#[test]
+fn ribbon_flyout_source_imap_peek() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState::default()));
+    let config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+    let fetch = |validity| run_with(json!({"op":"message-source","remote":imap::remote_key("INBOX",validity,7),"config":config}), &[]);
+    let (events, result) = fetch(42);
+    result.unwrap();
+    assert_eq!(events[0]["source"], base64::engine::general_purpose::STANDARD.encode(INVOICE));
+    assert!(state.lock().unwrap().commands.iter().any(|s| s.contains("BODY.PEEK[]")));
+    assert!(fetch(99).1.is_err());
+}
+
+#[test]
+fn ribbon_flyout_source_graph_mime() {
+    let (base, _) = http_bytes(|r| {
+        assert_eq!(r.path, "/v1.0/me/messages/m%2F1/$value");
+        (200, vec![], INVOICE.to_vec())
+    });
+    let (events, result) = run_with(json!({"op":"message-source","remote":"m/1","config":outlook(&base,&base)}), &[]);
+    result.unwrap();
+    assert_eq!(events[0]["source"], base64::engine::general_purpose::STANDARD.encode(INVOICE));
 }
 
 #[test]
