@@ -277,6 +277,7 @@ export component Desktop inherits Window {
     in property <bool> ribbon-purge;
     in property <bool> ribbon-empty;
     in property <bool> ribbon-copy;
+    in property <bool> ribbon-meeting;
     in property <[string]> ribbon-recents;
     in property <string> ribbon-snooze;
     out property <[string]> ribbon-commands: tools.length == 0 || tools[0] == "Compose" ? ["Compose", "New folder", "Undo"] :
@@ -295,7 +296,7 @@ export component Desktop inherits Window {
             ribbon-recents.length > 2 ? "Recent 3" : "", "Move", ribbon-copy ? "Copy to" : ""]; }
         else if (name == "Toggle star") { flyout = ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
             "Flag no date", "Flag custom", "Mark complete", "Clear flag"]; }
-        else if (name == "Reply") { flyout = ["Reply all", "Forward"]; }
+        else if (name == "Reply") { flyout = ["Reply all", "Forward", "Forward as attachment", root.ribbon-meeting ? "Reply with meeting" : ""]; }
         else if (name == "Trash") { flyout = ["Trash", ribbon-purge ? "Delete permanently" : "Ignore conversation", ribbon-empty ? "Empty folder" : ""]; }
         else { flyout = ribbon-commands; }
     }
@@ -313,6 +314,8 @@ export component Desktop inherits Window {
         if (name == "Not junk") { return @tr("Not junk"); }
         if (name == "Reply") { return @tr("Reply"); }
         if (name == "Reply all") { return @tr("Reply all"); }
+        if (name == "Forward as attachment") { return @tr("Forward as attachment"); }
+        if (name == "Reply with meeting") { return @tr("Reply with meeting"); }
         if (name == "Forward") { return @tr("Forward"); }
         if (name == "Mark read") { return @tr("Read"); }
         if (name == "Mark unread") { return @tr("Unread"); }

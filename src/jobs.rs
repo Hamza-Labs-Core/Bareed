@@ -1589,6 +1589,33 @@ pub fn preview_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec
     prepare_source(s, account, draft)
 }
 fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Value>> {
+    if let Some(Value::String(source)) = draft.as_object_mut().and_then(|obj| obj.remove("attachedMessage")) {
+        use base64::Engine;
+        if !draft["attachmentPlan"].as_array().is_some_and(|plan| plan.iter().any(|e| e["keep"] == "original-eml")) {
+            return Ok(vec![]);
+        }
+        let mut original = s.record(account, "Mail", &source)?;
+        proton_body_locked(s, account, &mut original, None)?;
+        if original["hasAttachments"] == true && !original["attachments"].is_array() {
+            return Err(NOT_DOWNLOADED.into());
+        }
+        if original["attachmentsSkipped"].as_array().is_some_and(|a| !a.is_empty()) {
+            return Err("Some original files are unavailable. Cannot attach the full message.".into());
+        }
+        let addresses = |key: &str| original[key].as_array().into_iter().flatten()
+            .map(|r| val(r, "/emailAddress/address")).collect::<Vec<_>>().join(", ");
+        let sender = required(&original, "/from/emailAddress/address")?;
+        if sender.contains(['\r', '\n']) { return Err("Invalid original sender.".into()); }
+        let bytes = crate::provider::mime::build(&sender, &json!({
+            "to":addresses("toRecipients"), "cc":addresses("ccRecipients"),
+            "subject":original["subject"], "body":original["body"]["content"],
+            "html":original["html"], "attachments":original["attachments"],
+            "originalDate":original["receivedDateTime"], "originalId":original["internetMessageId"]
+        }))?;
+        if bytes.len() as u64 > crate::attachments::SEND_LIMIT { return Err("Attached message exceeds the size limit.".into()); }
+        return Ok(vec![json!({"name":"Original message.eml", "fileId":"original-eml",
+            "contentType":"message/rfc822","contentBytes":base64::engine::general_purpose::STANDARD.encode(bytes)})]);
+    }
     let forward = draft["forwardSource"].is_string();
     let quoted = draft["quoted"] == true;
     let mut fetched = vec![];

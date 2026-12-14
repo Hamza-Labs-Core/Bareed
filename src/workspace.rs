@@ -2142,6 +2142,7 @@ impl Workspace {
             ui.set_ribbon_flagged(target.is_some_and(|t| t.flagged));
             ui.set_ribbon_junk(["junk", "spam"].iter().any(|r| self.role(r).as_deref() == Some(&self.folder)));
             ui.set_ribbon_recents(model(self.recent_folders().iter().map(|f| SharedString::from(f.1.as_str())).collect()));
+            ui.set_ribbon_meeting(self.current().provider == "outlook");
             ui.set_ribbon_copy(matches!(self.current().provider.as_str(), "outlook" | "imap" | "proton"));
             ui.set_ribbon_purge(self.purge_folder());
             ui.set_ribbon_empty(self.current().folders.iter().any(|f| f.0 == self.folder &&
@@ -2668,6 +2669,33 @@ impl Workspace {
                 None,
                 &["Cancel", "Create"],
             ),
+            "Reply with meeting" => {
+                if id.is_empty() { return Err("Select a message first.".into()); }
+                if self.current().provider != "outlook" { return Err("Sending meeting invitations needs a Microsoft account.".into()); }
+                let (to, cc) = reply_all(&v, &self.current().email);
+                let people = [to, cc].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; ");
+                self.command("New event", ui)?;
+                self.fields[0].value = val(&v, "/subject").into();
+                if let Some(invite) = self.fields.iter_mut().find(|f| f.label == INVITE) {
+                    invite.value = people.into();
+                }
+                ui.set_fields(model(self.fields.clone()));
+            }
+            "Forward as attachment" => {
+                if id.is_empty() { return Err("Select a message first.".into()); }
+                if v["hasAttachments"] == true && v["attachmentsCached"] != true {
+                    return Err("Download this message's attachments before forwarding it.".into());
+                }
+                self.command("Compose", ui)?;
+                self.fields[3].value = format!("Fwd: {}", val(&v, "/subject")).into();
+                ui.set_fields(model(self.fields.clone()));
+                self.draft_base["attachedMessage"] = json!(id);
+                self.compose_files.push(ComposeFile {
+                    quoted_picture:false, id:"original-eml".into(), name:"Original message.eml".into(), size:0, picked:None,
+                });
+                self.show_compose_files(ui);
+                ui.set_status("The attached .eml is rebuilt from the saved message when you send or save.".into());
+            }
             "Compose" | "Reply" | "Reply all" | "Forward" if !self.connected() => {
                 return Err("Add an email account before writing messages.".into());
             }
@@ -4130,7 +4158,7 @@ impl Workspace {
                 .iter()
                 .map(|f| Attachment {
                     name: f.name.as_str().into(),
-                    size: crate::attachments::size_label(f.size).into(),
+                    size: if f.id == "original-eml" && f.size == 0 { "".into() } else { crate::attachments::size_label(f.size).into() },
                     risky: false,
                 })
                 .collect(),
@@ -4549,7 +4577,7 @@ const ROW_ACTIONS: &[&str] = &[
 /// Actions on the item the reading pane shows (for mail, the focused
 /// message): they need its detail, not the one shown before it.
 const DETAIL_ACTIONS: &[&str] = &[
-    "Copy to", "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
+    "Reply with meeting", "Forward as attachment", "Copy to", "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
     "Download attachments", "Categorize", "Download pictures", "Always allow pictures", "Block pictures", "Edit time", "Send now",
     "Cancel send", "Cancel & edit",
     "Print",
@@ -5680,6 +5708,26 @@ mod view_tests {
         let job = v.w.submit("Apply", &v.ui).unwrap().unwrap();
         assert_eq!(job["op"], "copy-message");
         assert_eq!(job["id"], "a");
+    }
+
+    #[test]
+    fn ribbon_forward_attaches_a_removable_message_and_meeting_prefills_sender() {
+        let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        v.command("Forward as attachment").unwrap();
+        assert_eq!(v.w.compose_files[0].name, "Original message.eml");
+        let job = v.w.submit("Save draft", &v.ui).unwrap().unwrap();
+        assert_eq!(job["body"]["attachedMessage"], "a");
+        assert_eq!(job["body"]["attachmentPlan"][0]["keep"], "original-eml");
+        let files = crate::jobs::preview_source(&v.store, "a", &mut job["body"].clone()).unwrap();
+        assert_eq!(files[0]["contentType"], "message/rfc822");
+        assert!(!files[0]["contentBytes"].as_str().unwrap().is_empty());
+        v.w.remove_file(0, &v.ui);
+        assert!(v.w.compose_files.is_empty());
+        v.w.close_form(&v.ui);
+        v.w.accounts[0].provider = "outlook".into();
+        v.command("Reply with meeting").unwrap();
+        assert_eq!(v.w.form_value(0), "Trip");
+        assert!(v.w.fields.iter().any(|f| f.label == INVITE && f.value.contains("ann@x.test")));
     }
 
     #[test]
