@@ -96,6 +96,7 @@ export global Toolbar {
         if (name == "Toggle star") { return { icon: @image-url("icons/flag.svg"), hint: mac ? "Flag or unflag (Cmd+Shift+G)" : "Flag or unflag (Insert)" }; }
         if (name == "Mark read") { return { icon: @image-url("icons/read.svg"), hint: mac ? "Mark read (Cmd+T)" : "Mark read (Ctrl+Q)" }; }
         if (name == "Mark unread") { return { icon: @image-url("icons/unread.svg"), hint: mac ? "Mark unread (Cmd+Shift+T)" : "Mark unread (Ctrl+U)" }; }
+        if (name == "Pin" || name == "Unpin") { return { icon: @image-url("icons/pin.svg"), hint: name == "Pin" ? @tr("Pin") : @tr("Unpin") }; }
         if (name == "Undo") { return { icon: @image-url("icons/undo.svg"), hint: @tr("Undo") }; }
         if (name == "Snooze" || name == "Unsnooze") { return { icon: @image-url("icons/clock.svg"), hint: @tr("Snooze") }; }
         if (name == "Not junk") { return { icon: @image-url("icons/junk.svg"), hint: @tr("Not junk") }; }
@@ -270,12 +271,13 @@ export component Desktop inherits Window {
     in property <[string]> tools;
     in property <bool> ribbon-unread;
     in property <bool> ribbon-flagged;
+    in property <bool> ribbon-pinned;
     in property <bool> ribbon-junk;
     in property <bool> ribbon-purge;
     in property <string> ribbon-snooze;
     out property <[string]> ribbon-commands: tools.length == 0 || tools[0] == "Compose" ? ["Compose", "New folder", "Undo"] :
         ["Compose", "Trash", "Archive", "Move", ribbon-junk ? "Not junk" : "Junk", "Reply",
-         ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-snooze, "Print", "Undo"];
+         ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-pinned ? "Unpin" : "Pin", ribbon-snooze, "Print", "Undo"];
     // Reserve the trailing More button before allocating labels. Keep New mail
     // legible while compacting the other commands, then spill the suffix.
     out property <int> ribbon-count: min(ribbon-commands.length, 1 + floor((root.width - 200px) / 70px));
@@ -305,6 +307,8 @@ export component Desktop inherits Window {
         if (name == "Toggle star") { return ribbon-flagged ? @tr("Unflag") : @tr("Flag"); }
         if (name == "Snooze") { return @tr("Snooze"); }
         if (name == "Unsnooze") { return @tr("Unsnooze"); }
+        if (name == "Pin") { return @tr("Pin"); }
+        if (name == "Unpin") { return @tr("Unpin"); }
         if (name == "Undo") { return @tr("Undo"); }
         if (name == "Print") { return @tr("Print"); }
         if (name == "New folder") { return @tr("New folder"); }
@@ -482,6 +486,7 @@ export component Desktop inherits Window {
         return accept;
     }
     VerticalLayout {
+        x: 0px; width: parent.width; height: parent.height;
         Rectangle { height: 38px; background: Colors.paper;
             title-drag := TouchArea { pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.chrome("drag"); } } }
             HorizontalLayout { padding-left: 16px; spacing: 10px;

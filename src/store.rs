@@ -252,7 +252,10 @@ fn sort_key(micros: i64) -> String {
 /// never before it arrived, or else when it arrived.
 fn list_stamp(msg: &Value) -> i64 {
     let received = received_micros(msg);
-    msg["wokeAt"].as_i64().map_or(received, |t| t.max(received))
+    let stamp = msg["wokeAt"].as_i64().map_or(received, |t| t.max(received));
+    // Reserve a band above any RFC3339 timestamp without changing key
+    // length or cursor ordering. Members retain their receipt timestamps.
+    if msg["pinned"] == true { (1_i64 << 62) | stamp.max(0) } else { stamp }
 }
 /// Where a mail search looks.
 #[derive(Clone, Debug, PartialEq)]
@@ -334,6 +337,7 @@ pub struct Entry {
     pub child: bool,
     /// Whether the message, or any of the conversation's newest, is flagged.
     pub flagged: bool,
+    pub pinned: bool,
     /// A conversation's row: the IDs of all its messages in the folder when
     /// it was listed, newest first. Its actions cover these and no others.
     pub members: Vec<String>,
@@ -483,6 +487,7 @@ impl UndoEdit {
         let (field, inverse) = match action["type"].as_str()? {
             "move" if !before["wakeAt"].is_number() && before["folder"].is_string() =>
                 ("folder", json!({"type":"move","value":before["folder"]})),
+            "pin" | "unpin" => ("pinned", json!({"type":if before["pinned"] == true {"pin"} else {"unpin"}})),
             "flag" | "unflag" => ("flagged", json!({"type":if before["flagged"] == true {"flag"} else {"unflag"}})),
             "mark read" | "mark unread" => ("isRead", json!({"type":if before["isRead"] == true {"mark read"} else {"mark unread"}})),
             "categorize" | "uncategorize" => ("categories", json!({
@@ -1523,6 +1528,7 @@ impl Store {
         let mut brief = json!({"id":id,"title":title,"wakeAt":msg["wakeAt"],"sender":sender,"address":address,"date":date,"read":msg["isRead"],"flagged":msg["flagged"] == true,"preview":preview,"categories":cats,"tab":tab});
         // For search's to: and has:attachment without reading the whole message.
         brief["to"] = json!(recipients(msg));
+        brief["pinned"] = json!(msg["pinned"] == true);
         brief["attach"] = json!(msg["hasAttachments"] == true);
         brief["folder"] = json!(folder);
         if msg["pendingPurge"].is_string() {
@@ -1535,7 +1541,7 @@ impl Store {
         ];
         // A woken message sorts by its wake, newer than its date: `search_mail`
         // finds it here when a `before:` bound would skip its keys.
-        if msg["wokeAt"].is_i64() {
+        if msg["wokeAt"].is_i64() || msg["pinned"] == true {
             keys.push(key(&["woke", account, &sort, id]));
         }
         if msg["flagged"] == true {
@@ -1582,7 +1588,7 @@ impl Store {
     fn thread_keys(&self, account: &str, id: &str, msg: &Value, group: &str) -> Vec<Vec<u8>> {
         let folder = val(msg, "/folder");
         let sort = format!("{:016x}", !(received_micros(msg).max(0) as u64));
-        let list_sort = msg["wokeAt"].is_i64().then(|| sort_key(list_stamp(msg)));
+        let list_sort = (msg["wokeAt"].is_i64() || msg["pinned"] == true).then(|| sort_key(list_stamp(msg)));
         vec![
             key(&[
                 "thread",
@@ -2659,6 +2665,7 @@ impl Store {
                         meta: val(&v, "/date").chars().take(10).collect(),
                         unread: v["read"] != true,
                         flagged: v["flagged"] == true,
+                        pinned: v["pinned"] == true,
                         preview: mail_preview(&v),
                         conversation: tag.clone(),
                         count: 1,
@@ -2675,6 +2682,7 @@ impl Store {
                         Some(r) => {
                             r.unread |= entry.unread;
                             r.flagged |= entry.flagged;
+                            r.pinned |= entry.pinned;
                             for c in &entry.categories {
                                 if !r.categories.iter().any(|seen| crate::categories::same_name(seen, c)) {
                                     r.categories.push(c.clone());
@@ -2704,6 +2712,7 @@ impl Store {
                         meta: val(&v, "/date").chars().take(10).collect(),
                         unread: v["read"] != true,
                         flagged: v["flagged"] == true,
+                        pinned: v["pinned"] == true,
                         preview: mail_preview(&v),
                         conversation: tag.clone(),
                         count: 1,
@@ -2720,6 +2729,7 @@ impl Store {
                         Some(r) => {
                             r.unread |= entry.unread;
                             r.flagged |= entry.flagged;
+                            r.pinned |= entry.pinned;
                             for c in &entry.categories {
                                 if !r.categories.iter().any(|seen| crate::categories::same_name(seen, c)) {
                                     r.categories.push(c.clone());
@@ -2745,6 +2755,11 @@ impl Store {
             } else {
                 row.count = if total > 0 { total as usize } else { ids.len() };
                 row.unread = if total > 0 { unread > 0 } else { row.unread };
+            }
+            // The leading thread key may represent a pin older than the
+            // bounded set of member summaries above.
+            if tab.is_none() || use_tab_index {
+                row.pinned |= split_key(&k)[tag_index - 1].first().is_some_and(|b| *b < b'c');
             }
             row.members = ids;
             if senders.len() > 1 {
@@ -2807,7 +2822,7 @@ impl Store {
     ) -> Result<(usize, bool)> {
         if !matches!(
             val(action, "/type").as_str(),
-            "mark read" | "mark unread" | "flag" | "unflag" | "move" | "classify" | "snooze" | "wake"
+            "mark read" | "mark unread" | "flag" | "unflag" | "pin" | "unpin" | "move" | "classify" | "snooze" | "wake"
         ) {
             return Err("Unknown conversation action".into());
         }
@@ -3196,6 +3211,7 @@ impl Store {
             meta: val(v, "/date").chars().take(10).collect(),
             unread: v["read"] != true,
             flagged: v["flagged"] == true,
+            pinned: v["pinned"] == true,
             preview: mail_preview(v),
             address: val(v, "/address"),
             sender_name: val(v, "/sender"),
@@ -5036,6 +5052,7 @@ impl Store {
             }
             "mark read" => ("isRead", json!(true)),
             "mark unread" => ("isRead", json!(false)),
+            "pin" | "unpin" => ("pinned", json!(action_type == "pin")),
             "flag" => ("flagged", json!(true)),
             "unflag" => ("flagged", json!(false)),
             "move" => ("folder", action["value"].clone()),
@@ -5076,6 +5093,8 @@ impl Store {
             } else if matches!(action_type.as_str(), "categorize" | "uncategorize") {
                 let provider = self.provider_of_tx(tx, account)?;
                 Self::should_queue_mail_category(&provider, &val(action, "/value"))
+            } else if field == "pinned" {
+                self.account_meta(ctx, account).provider.as_deref() == Some("imap")
             } else if action_type == "classify" {
                 self.account_meta(ctx, account).provider.as_deref() == Some("outlook")
             } else {

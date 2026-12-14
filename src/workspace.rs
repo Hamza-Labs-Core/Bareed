@@ -2120,6 +2120,7 @@ impl Workspace {
         if self.section == "Mail" {
             let target = self.list_target();
             ui.set_ribbon_unread(target.as_ref().is_some_and(|t| t.unread));
+            ui.set_ribbon_pinned(self.picked_row().and_then(|i| self.entries.get(i)).is_some_and(|e| e.pinned));
             ui.set_ribbon_flagged(target.is_some_and(|t| t.flagged));
             ui.set_ribbon_junk(["junk", "spam"].iter().any(|r| self.role(r).as_deref() == Some(&self.folder)));
             ui.set_ribbon_purge(self.current().provider == "proton-native" && matches!(self.folder.as_str(), "3" | "4"));
@@ -2495,10 +2496,11 @@ impl Workspace {
                 }.ok_or("This mailbox has no matching destination folder")?;
                 return Ok(Some(target.job(&self.folder, json!({"type":"move","value":destination}))));
             }
-            "Archive" | "Trash" | "Toggle read" | "Toggle star" | "Mark read" | "Mark unread" => {
+            "Pin" | "Unpin" | "Archive" | "Trash" | "Toggle read" | "Toggle star" | "Mark read" | "Mark unread" => {
                 // The picked list row, whichever message the reading pane shows.
                 let target = self.list_target().ok_or("Select an item first.")?;
                 let change = match action {
+                    "Pin" | "Unpin" => json!({"type":action.to_lowercase()}),
                     "Toggle read" => json!({"type":if target.unread{"mark read"}else{"mark unread"}}),
                     "Mark read" => json!({"type":"mark read"}),
                     "Mark unread" => json!({"type":"mark unread"}),
@@ -4418,7 +4420,7 @@ fn delete_target(entries: &[Entry], row_id: &str, child: bool, shown_id: &str) -
 }
 /// Actions on the picked list row: they need the rows of the view shown.
 const ROW_ACTIONS: &[&str] = &[
-    "Junk", "Not junk", "Archive", "Trash", "Toggle read", "Toggle star", "Mark read", "Mark unread", "Move", "More", "Delete",
+    "Pin", "Unpin", "Junk", "Not junk", "Archive", "Trash", "Toggle read", "Toggle star", "Mark read", "Mark unread", "Move", "More", "Delete",
     "Snooze", "Unsnooze",
 ];
 /// Actions on the item the reading pane shows (for mail, the focused
@@ -5497,6 +5499,24 @@ mod view_tests {
     }
 
     #[test]
+    fn ribbon_pin_promotes_folder_and_thread_and_survives_refresh() {
+        let mut v = View::new(false, &[
+            ("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "")),
+            ("b", message("Budget", "Bo", "2026-12-10T09:00:00Z", "<b@x>", "")),
+        ]);
+        assert_eq!(v.rows(), ["b", "a"]);
+        v.store.user_mail_action("a", "a", &json!({"type":"pin"})).unwrap();
+        v.w.refresh(&v.ui).unwrap();
+        v.run(Lane::List);
+        assert_eq!(v.rows(), ["a", "b"]);
+        assert!(v.w.entries[0].pinned);
+        assert_eq!(v.store.conversations("a", "Inbox", 0, "", &|| false).unwrap()[0].id, "a");
+        assert_eq!(v.store.pending("a").unwrap()[0].1["action"]["type"], "pin");
+        v.store.user_mail_action("a", "a", &json!({"type":"unpin"})).unwrap();
+        assert_eq!(v.store.conversations("a", "Inbox", 0, "", &|| false).unwrap()[0].id, "b");
+    }
+
+    #[test]
     fn ribbon_order_collapse_and_render() {
         use slint::ComponentHandle;
         let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
@@ -5504,8 +5524,8 @@ mod view_tests {
         ui.show().unwrap();
         let commands: Vec<_> = ui.get_ribbon_commands().iter().map(|s| s.to_string()).collect();
         assert_eq!(commands, ["Compose", "Trash", "Archive", "Move", "Junk", "Reply", "Mark read",
-                              "Categorize", "Toggle star", "Snooze", "Print", "Undo"]);
-        for (size, width, count, labels) in [("wide", 1920, 12, 12), ("medium", 1200, 12, 3), ("narrow", 870, 10, 1)] {
+                              "Categorize", "Toggle star", "Pin", "Snooze", "Print", "Undo"]);
+        for (size, width, count, labels) in [("wide", 2048, 13, 13), ("medium", 1200, 13, 2), ("narrow", 870, 10, 1)] {
             ui.window().set_size(slint::PhysicalSize::new(width, 680));
             for dark in [false, true] {
                 ui.set_dark(dark);
