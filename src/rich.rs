@@ -54,6 +54,7 @@ struct Writer {
     /// Plain text instead of markdown: no markers and no escaping.
     plain: bool,
     caption: bool,
+    bold: bool,
     blocks: Vec<(Kind, String)>,
     /// What the block being written is.
     row: bool,
@@ -75,7 +76,11 @@ const BLOCKS: &[&str] = &[
 /// Markdown for `StyledText`, or None when the message is too long or too
 /// fragmented to show formatted without slowing the window down.
 pub fn markdown(html: &str) -> Option<String> {
-    let out = render(html, false, MAX_LEN)?;
+    weighted_markdown(html, false)
+}
+
+pub(crate) fn weighted_markdown(html: &str, bold: bool) -> Option<String> {
+    let out = render_text(html, false, false, bold, MAX_LEN)?;
     (!out.is_empty() && out.len() <= MAX_LEN && out.matches('\n').count() < MAX_LINES).then_some(out)
 }
 
@@ -106,16 +111,16 @@ fn render_prefix(html: &str, limit: usize) -> String {
 
 /// Converts `html`, or gives up with None as soon as the output passes `limit`.
 fn render(html: &str, plain: bool, limit: usize) -> Option<String> {
-    render_text(html, plain, false, limit)
+    render_text(html, plain, false, false, limit)
 }
 
 /// Visible link text for the reader. Replies and search retain destinations.
 pub(crate) fn caption(html: &str) -> String {
-    render_text(html, true, true, MAX_PLAIN).unwrap_or_default()
+    render_text(html, true, true, false, MAX_PLAIN).unwrap_or_default()
 }
 
-fn render_text(html: &str, plain: bool, caption: bool, limit: usize) -> Option<String> {
-    let mut w = Writer { plain, caption, ..Writer::default() };
+fn render_text(html: &str, plain: bool, caption: bool, bold: bool, limit: usize) -> Option<String> {
+    let mut w = Writer { plain, caption, bold, ..Writer::default() };
     let mut rest = html;
     while !rest.is_empty() {
         let Some(open) = rest.find('<') else {
@@ -352,6 +357,7 @@ impl Writer {
                 _ => inner.to_owned(),
             },
             _ if self.plain => inner.to_owned(),
+            Style::Strong if self.bold => inner.to_owned(),
             Style::Strong => format!("**{inner}**"),
             Style::Emphasis => format!("*{inner}*"),
             Style::Strike => format!("~~{inner}~~"),
@@ -429,7 +435,11 @@ impl Writer {
                 _ => block.push_str(&continuation),
             }
             block.push_str(&quote);
+            // Apply a block weight inside the list/quote prefix. Link
+            // destinations and escaped literal asterisks stay untouched.
+            if self.bold { block.push_str("**"); }
             block.push_str(line);
+            if self.bold { block.push_str("**"); }
         }
         let kind = if self.marker.is_some() || !self.lists.is_empty() {
             Kind::Item

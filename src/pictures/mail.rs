@@ -9,6 +9,28 @@ use css::{color, number};
 
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct Style {
+    pub(super) spacer: bool,
+    table: usize,
+    table_fill: bool,
+    table_column: i32,
+    table_placement: i32,
+    table_paper: Option<u32>,
+    rtl: bool,
+    align_set: bool,
+    table_padding: i32,
+    spacing: i32,
+    cell_pad_x: i32,
+    cell_pad_y: i32,
+    cell_border: i32,
+    cell_stroke: Option<u32>,
+    table_border: i32,
+    table_stroke: Option<u32>,
+    before: i32,
+    after: i32,
+    left: i32,
+    right: i32,
+    leading: i32,
+    leading_pct: i32,
     column: i32,
     placement: i32,
     cell_width: i32,
@@ -17,6 +39,7 @@ pub(super) struct Style {
     max_width: i32,
     centered: bool,
     hidden: bool,
+    display_none: bool,
     zero_text: bool,
     zero_line: bool,
     clipped: bool,
@@ -53,6 +76,7 @@ impl Style {
     fn set(&mut self, key: &str, value: &str) {
         match key {
             "align" | "text-align" => {
+                self.align_set = true;
                 self.align = match value {
                     "center" => 1,
                     "right" => 2,
@@ -60,9 +84,29 @@ impl Style {
                 }
             }
             "color" => self.fg = color(value),
-            "background" | "background-color" | "bgcolor" => self.bg = color(value),
+            "background-color" | "bgcolor" => self.bg = color(value),
+            "background" => {
+                if let Some(rgb) = color(value) {
+                    self.bg = Some(rgb)
+                }
+            }
+            "dir" | "direction" => {
+                self.rtl = value == "rtl";
+                if !self.align_set {
+                    self.align = if self.rtl { 2 } else { 0 }
+                }
+            }
+            "cellpadding" => self.table_padding = number(value).unwrap_or(0),
+            "cellspacing" => self.spacing = number(value).unwrap_or(0),
+            "margin-top" => self.before = number(value).unwrap_or(0),
+            "margin-bottom" => self.after = number(value).unwrap_or(0),
+            "margin-left" => self.left = number(value).unwrap_or(0),
+            "margin-right" => self.right = number(value).unwrap_or(0),
+            "padding-top" => self.before += number(value).unwrap_or(0),
+            "padding-bottom" => self.after += number(value).unwrap_or(0),
+            "padding-right" => self.right += number(value).unwrap_or(0),
             "display" => {
-                self.hidden |= value == "none";
+                self.display_none = value == "none";
                 self.inline_box = value == "inline-block";
             }
             "border" => {
@@ -76,7 +120,11 @@ impl Style {
             "border-radius" => self.radius = number(value).unwrap_or(0),
             "visibility" => self.hidden |= value == "hidden",
             "mso-hide" => self.hidden |= value == "all",
-            "line-height" => self.zero_line = number(value) == Some(0),
+            "line-height" => {
+                self.leading = number(value).unwrap_or(0);
+                self.leading_pct = value.strip_suffix('%').and_then(number).unwrap_or(0);
+                self.zero_line = self.leading == 0 && self.leading_pct == 0;
+            }
             "overflow" => self.clipped = value == "hidden",
             "max-height" => self.collapsed = number(value) == Some(0),
             "font-size" => {
@@ -110,7 +158,14 @@ impl Style {
                     _ => 0,
                 }
             }
-            "margin" => self.centered = value == "auto",
+            "margin" if value == "auto" => self.centered = true,
+            "margin" => {
+                let mut vals = value.split_ascii_whitespace().filter_map(number);
+                self.before = vals.next().unwrap_or(0);
+                self.right = vals.next().unwrap_or(self.before);
+                self.after = vals.next().unwrap_or(self.before);
+                self.left = vals.next().unwrap_or(self.right);
+            }
             "max-width" => self.max_width = number(value).unwrap_or(0),
 
             "padding-left" => self.horizontal = number(value).unwrap_or(0).min(48),
@@ -149,6 +204,19 @@ impl Style {
         self.hidden |= self.collapsed && self.clipped;
         self.collapsed = false;
         self.clipped = false;
+        self.display_none = false;
+        self.radius = 0;
+        self.button = false;
+        self.border = 0;
+        self.stroke = None;
+        if name == "table" {
+            self.table_padding = 0;
+            self.spacing = 0;
+        }
+        if matches!(name, "td" | "th") && self.table_padding > 0 {
+            self.vertical = self.table_padding;
+            self.horizontal = self.table_padding;
+        }
         self.max_width = 0;
         self.centered = false;
         self.width = 0;
@@ -159,7 +227,11 @@ impl Style {
             self.cell_height = 0;
         }
         let parent_bg = self.bg;
-        self.inline_box = false;
+        let parent_repeat = self.repeat;
+        self.repeat = 0;
+        if name != "img" {
+            self.inline_box = false;
+        }
         if name == "p" {
             self.vertical = self.vertical.max(4)
         }
@@ -173,17 +245,38 @@ impl Style {
         if name == "blockquote" {
             self.horizontal = (self.horizontal + 16).min(48)
         }
+        let mut box_align = None;
         for attr in &tag.attrs {
+            if &*attr.name.local == "align" && matches!(name, "table" | "div") {
+                box_align = Some(match &*attr.value {
+                    "center" => 1,
+                    "right" => 2,
+                    _ => 0,
+                });
+                if name == "table" {
+                    continue;
+                }
+            }
             self.set(&attr.name.local, &attr.value);
         }
-        for key in ["data-reader", "class", "style"] {
-            if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == key) {
-                for rule in a.value.split(';') {
-                    if let Some((k, v)) = rule.split_once(':') {
-                        self.set(k, v)
+        for important in [false, true] {
+            for key in ["data-reader", "class", "style"] {
+                if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == key) {
+                    for rule in a.value.split(';') {
+                        if let Some((k, v)) = rule.split_once(':') {
+                            if important == v.ends_with("!important") {
+                                self.set(k, v.trim_end_matches("!important"))
+                            }
+                        }
                     }
                 }
             }
+        }
+        self.hidden |= self.display_none;
+        if self.bg != parent_bg {
+            self.backdrop = 0;
+        } else if self.backdrop != 0 && self.repeat == 0 {
+            self.repeat = parent_repeat;
         }
         if matches!(name, "table" | "div") {
             let limit = [self.width, self.max_width]
@@ -197,28 +290,51 @@ impl Style {
                     limit
                 };
             }
-            if self.centered || self.align == 1 {
-                self.placement = 1;
-            } else if self.align == 2 {
-                self.placement = 2;
+            if self.centered {
+                self.placement = 1
+            } else if let Some(align) = box_align {
+                self.placement = align
+            } else if name == "table" || limit.is_some() {
+                self.placement = self.align
             }
             if name == "table" {
+                self.table_fill = limit.is_some() || self.percent > 0;
+                self.table_column = self.column;
+                self.table_placement = self.placement;
+                self.table_border = self.border;
+                self.table_stroke = self.stroke;
                 self.percent = 0;
             }
         }
+        if name == "tr" {
+            self.table_paper = self.bg;
+        }
         if matches!(name, "td" | "th") {
+            self.cell_pad_x = self.horizontal;
+            self.cell_pad_y = self.vertical;
+            self.cell_border = self.border;
+            self.cell_stroke = self.stroke;
             self.cell_radius = self.radius;
             self.cell_bg = self.bg;
             self.cell_width = self.width;
             self.cell_height = self.height;
         }
         self.hidden |= self.collapsed && self.clipped;
-        if matches!(name, "td" | "th" | "div" | "span" | "a" | "img") {
+        if matches!(
+            name,
+            "td" | "th" | "div" | "span" | "a" | "img" | "p" | "h1" | "h2" | "h3"
+        ) {
             self.outer = parent_bg;
         }
         if name == "a" || name == "span" {
             self.button |=
                 self.inline_box || self.border > 0 || (self.bg != parent_bg && self.horizontal > 0);
+        }
+        if name == "img" {
+            if self.radius == 0 {
+                self.radius = self.cell_radius;
+            }
+            self.button = false;
         }
         if name == "img" && self.radius > 0 && self.cell_width == 0 {
             self.cell_radius = self.radius;
@@ -267,6 +383,7 @@ fn ink(style: Style, paper: u32) -> slint::Color {
 // ancestors so an image inside a link cannot orphan the following text.
 #[derive(Default)]
 struct Flow {
+    table: usize,
     run: Option<Style>,
     active_link: String,
     link: String,
@@ -295,18 +412,15 @@ impl Flow {
         let link = std::mem::take(&mut self.link);
         let run = self.run.take();
         if !label.trim().is_empty() {
-            let md = crate::rich::markdown(&self.html);
-            let style = if link.is_empty() {
+            let style = if link.is_empty() || self.current().button {
                 self.current()
             } else {
                 run.unwrap_or_else(|| self.current())
             };
+            let md =
+                crate::rich::weighted_markdown(&self.html, style.weight >= 600 && !style.button);
             let is_markdown = md.is_some();
-            let mut text = md.unwrap_or_else(|| label.clone());
-            if is_markdown && style.weight >= 600 && !text.starts_with("**") && !text.contains('\n')
-            {
-                text = format!("**{text}**");
-            }
+            let text = md.unwrap_or_else(|| label.clone());
             self.lines += 1 + text.matches('\n').count();
             if self.lines > crate::rich::MAX_LINES {
                 return None;
@@ -400,6 +514,10 @@ impl Flow {
                     if style.size == 0 {
                         style.size = 14
                     }
+                    if name == "table" {
+                        self.table += 1;
+                        style.table = self.table;
+                    }
                     if name == "tr" {
                         self.row += 1;
                         style.row = self.row;
@@ -448,6 +566,24 @@ impl Flow {
                     if name == "a" {
                         self.active_link.clear()
                     }
+                    if matches!(name, "td" | "th") {
+                        let style = self.current();
+                        if !style.hidden
+                            && (style.cell_height > 0 || style.cell_width > 0)
+                            && self
+                                .blocks
+                                .last()
+                                .is_none_or(|b| b.style.cell != style.cell)
+                        {
+                            self.blocks.push(Block {
+                                style: Style {
+                                    spacer: true,
+                                    ..style
+                                },
+                                ..Block::plain(String::new())
+                            });
+                        }
+                    }
                     self.stack.pop()?;
                     self.html.push_str(&format!("</{name}>"));
                 }
@@ -461,6 +597,7 @@ pub(crate) fn structured(html: &str) -> bool {
     [
         "<table",
         " data-reader=",
+        " dir=",
         " background=",
         " style=",
         " class=",
@@ -503,16 +640,51 @@ pub(crate) fn uses_layout(html: &str) -> bool {
                         || style.fg.is_some()
                         || style.align != 0
                         || style.horizontal != 0
+                        || style.leading > 0
+                        || style.leading_pct > 0
                         || style.authored_padding
                         || b.font_px != 14
                 })
         })
 }
 
+/// Resolve stored element rules only on matching tags. The layout worker
+/// and CID collector must see the same background sources.
+pub(super) fn reader_tokens(mut html: &str, mut visit: impl FnMut(Token)) {
+    let mut elements = HashMap::new();
+    while let Some(header) = html.strip_prefix(r#"<span data-reader=""#) {
+        let Some((rule, rest)) = header.split_once(r#""></span>"#) else {
+            break;
+        };
+        let Some((tag, value)) = rule.split_once(':') else {
+            break;
+        };
+        elements.insert(tag, value);
+        html = rest;
+    }
+    tokens(html, |mut token| {
+        if let Token::TagToken(tag) = &mut token {
+            if tag.kind == StartTag {
+                if let Some(css) = elements.get(&*tag.name) {
+                    tag.attrs.push(html5ever::Attribute {
+                        name: html5ever::QualName::new(
+                            None,
+                            Default::default(),
+                            "data-reader".into(),
+                        ),
+                        value: (*css).into(),
+                    });
+                }
+            }
+        }
+        visit(token);
+    });
+}
+
 pub(super) fn layout(html: &str) -> Option<Vec<Block>> {
     let mut flow = Flow::default();
     let mut ok = Some(());
-    tokens(html, |t| {
+    reader_tokens(html, |t| {
         if ok.is_some() {
             ok = flow.push(t)
         }
@@ -523,6 +695,11 @@ pub(super) fn layout(html: &str) -> Option<Vec<Block>> {
     (!flow.blocks.is_empty() && bytes <= crate::rich::MAX_LEN).then_some(flow.blocks)
 }
 
+fn paint(rgb: Option<u32>) -> slint::Color {
+    rgb.map(|c| slint::Color::from_argb_encoded(0xff000000 | c))
+        .unwrap_or_default()
+}
+
 fn cell(b: Block, share: f32) -> crate::BodyCell {
     let style = b.style;
     let link = if style.undecorated || style.button {
@@ -530,18 +707,37 @@ fn cell(b: Block, share: f32) -> crate::BodyCell {
     } else {
         String::new()
     };
+    let leading = if style.leading_pct > 0 {
+        (b.font_px * style.leading_pct + 50) / 100
+    } else {
+        style.leading
+    };
+    let bold =
+        b.text.strip_prefix("**").and_then(|t| t.strip_suffix("**")) == Some(b.label.as_str());
+    let plain = leading > 0 && (b.text == b.label || bold);
+    let lines = b.label.lines().count() as i32;
     let block = b.display();
     let size = block.picture.size();
     let w = size.width.max(1) as f32;
     let h = size.height.max(1) as f32;
-    let mut width = w.min(900.);
-    if style.width > 0 {
-        width = width.min(style.width as f32)
-    }
-    if style.height > 0 {
-        width = width.min(style.height as f32 * w / h)
-    }
+    let (width, height) = match (style.width, style.height) {
+        (0, 0) => {
+            let width = w.min(900.);
+            (width, width * h / w)
+        }
+        (0, height) => (height as f32 * w / h, height as f32),
+        (width, 0) => (width as f32, width as f32 * h / w),
+        (width, height) => (width as f32, height as f32),
+    };
     crate::BodyCell {
+        image_height: height,
+        leading,
+        plain,
+        lines,
+        before: style.before,
+        after: style.after,
+        left: style.left,
+        right: style.right,
         link: link.into(),
         family: style
             .family
@@ -550,7 +746,11 @@ fn cell(b: Block, share: f32) -> crate::BodyCell {
             .unwrap_or("")
             .trim_end_matches('\0')
             .into(),
-        weight: style.weight,
+        weight: if bold {
+            style.weight.max(700)
+        } else {
+            style.weight
+        },
         radius: style.radius,
         stroke: style
             .stroke
@@ -590,6 +790,7 @@ fn cell(b: Block, share: f32) -> crate::BodyCell {
 pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
     let mut out = vec![];
     let mut previous_bg = None;
+    let mut columns: HashMap<(usize, usize), Vec<i32>> = HashMap::new();
     // Backdrops go through the same worker, budget and permission checks as img.
     let mut backdrops = HashMap::new();
     for b in blocks.iter().filter(|b| b.style.is_backdrop) {
@@ -603,7 +804,10 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
     // Discard invisible images before counting columns or assigning gaps.
     let mut blocks = blocks
         .into_iter()
-        .filter(|b| !b.style.is_backdrop && (!b.text.is_empty() || b.pixels.is_some() || b.failed))
+        .filter(|b| {
+            !b.style.is_backdrop
+                && (b.style.spacer || !b.text.is_empty() || b.pixels.is_some() || b.failed)
+        })
         .peekable();
     while let Some(b) = blocks.next() {
         let row = b.style.row;
@@ -611,76 +815,134 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
         while row != 0 && blocks.peek().is_some_and(|b| b.style.row == row) {
             group.push(blocks.next().unwrap());
         }
-        let simple =
-            group.len() <= 6 && group.windows(2).all(|p| p[0].style.cell != p[1].style.cell);
-        let count = group.len();
-        let specified: i32 = group.iter().map(|b| b.style.percent).sum();
-        let auto = group.iter().filter(|b| b.style.percent == 0).count();
-        let mut cells = vec![];
-        // Keep multiple runs (such as a pill and a paragraph) inside one
-        // rounded cell. Only the first and last run have exposed corners.
-        let joined = count > 1
-            && group.iter().all(|b| b.style.cell == group[0].style.cell)
-            && group[0].style.cell_radius > 0;
-        for (index, b) in group.into_iter().enumerate() {
-            let share = if !simple {
-                1.
-            } else if specified > 0 && specified <= 100 && (auto == 0 || specified < 100) {
-                if b.style.percent > 0 {
-                    b.style.percent as f32 / if auto == 0 { specified as f32 } else { 100. }
-                } else {
-                    (100 - specified) as f32 / (100 * auto) as f32
-                }
-            } else {
-                1. / count as f32
-            };
-            let style = b.style;
-            let bg = style.bg;
-            let mut value = cell(b, share);
-            if joined && !style.button && value.picture.size().width == 0 {
-                value.radius = 0;
-                value.background = Default::default();
+        // Keep adjacent inline badges together. A multi-run cell otherwise
+        // owns one box, regardless of how many paragraphs it contains.
+        let horizontal = group.len() <= 12
+            && (group.windows(2).all(|p| p[0].style.cell != p[1].style.cell)
+                || group
+                    .iter()
+                    .all(|b| b.style.inline_box && b.pixels.is_some()));
+        let mut group = group.into_iter().peekable();
+        while let Some(first) = group.next() {
+            let style = first.style;
+            let mut runs = vec![first];
+            while group
+                .peek()
+                .is_some_and(|b| horizontal || b.style.cell == style.cell)
+            {
+                runs.push(group.next().unwrap());
             }
-            if let Some(image) = backdrops.get(&style.backdrop) {
-                value.backdrop = image.clone()
-            }
-            cells.push(value);
-            if !simple || cells.len() == count {
-                out.push(crate::BodyBlock {
-                    column: style.column,
-                    placement: style.placement,
-                    compact: style.button
-                        || (simple && specified == 0 && (count > 1 || style.cell_width > 0)),
-                    round_top: if joined && index == 0 {
-                        style.cell_radius
+            let count = runs.len();
+            let stacked = !horizontal && count > 1;
+            if !stacked && count > 1 && style.table_fill {
+                let widths = columns
+                    .entry((style.table, count))
+                    .or_insert_with(|| vec![0; count]);
+                for (run, width) in runs.iter_mut().zip(widths) {
+                    if run.style.percent > 0 {
+                        *width = run.style.percent
                     } else {
-                        0
-                    },
-                    round_bottom: if joined && index + 1 == count {
-                        style.cell_radius
-                    } else {
-                        0
-                    },
-                    paper: if joined {
-                        style.cell_bg
-                    } else if style.button || style.radius > 0 || count > 1 {
-                        style.outer
-                    } else {
-                        None
+                        run.style.percent = *width
                     }
-                    .map(|c| slint::Color::from_argb_encoded(0xff000000 | c))
-                    .unwrap_or_default(),
-                    gap: if style.row != 0 || out.is_empty() || (bg.is_some() && bg == previous_bg)
-                    {
-                        0
-                    } else {
-                        6
-                    },
-                    cells: crate::workspace::model(std::mem::take(&mut cells)),
-                    ..Default::default()
-                });
-                previous_bg = bg;
+                }
             }
+            let specified: i32 = runs.iter().map(|b| b.style.percent).sum();
+            let auto = runs.iter().filter(|b| b.style.percent == 0).count();
+            let mut cells = Vec::with_capacity(count);
+            for (index, b) in runs.into_iter().enumerate() {
+                let run = b.style;
+                let share = if stacked {
+                    1.
+                } else if specified > 0 && specified <= 100 && (auto == 0 || specified < 100) {
+                    if run.percent > 0 {
+                        run.percent as f32 / if auto == 0 { specified as f32 } else { 100. }
+                    } else {
+                        (100 - specified) as f32 / (100 * auto) as f32
+                    }
+                } else {
+                    1. / count as f32
+                };
+                let mut value = cell(b, share);
+                if stacked {
+                    if index > 0 {
+                        value.cell_height = 0;
+                    }
+                    if !run.button && value.picture.size().width == 0 {
+                        value.radius = 0;
+                        value.pad_x = 0;
+                        value.pad_y = 0;
+                        if run.bg == run.cell_bg {
+                            value.background = Default::default();
+                        }
+                    }
+                } else if run.cell_border > 0 && value.border == 0 {
+                    value.border = run.cell_border;
+                    value.stroke = paint(run.cell_stroke);
+                }
+                if !stacked || index == 0 {
+                    if let Some(image) = backdrops.get(&run.backdrop) {
+                        value.backdrop = image.clone()
+                    }
+                }
+                cells.push(value);
+            }
+            if style.rtl && !stacked {
+                cells.reverse()
+            }
+            let paper = if stacked {
+                style.cell_bg
+            } else if count > 1 {
+                style.table_paper
+            } else if style.button || style.radius > 0 || style.before > 0 || style.after > 0 {
+                style.outer
+            } else {
+                None
+            };
+            let gap = if style.row != 0 {
+                style.spacing
+            } else if out.is_empty() || (style.bg.is_some() && style.bg == previous_bg) {
+                0
+            } else {
+                6
+            };
+            out.push(crate::BodyBlock {
+                stacked,
+                inset_x: if stacked { style.cell_pad_x } else { 0 },
+                inset_y: if stacked { style.cell_pad_y } else { 0 },
+                radius: if stacked { style.cell_radius } else { 0 },
+                border: if stacked && style.cell_border > 0 {
+                    style.cell_border
+                } else {
+                    style.table_border
+                },
+                stroke: paint(if stacked && style.cell_border > 0 {
+                    style.cell_stroke
+                } else {
+                    style.table_stroke
+                }),
+                spacing: style.spacing,
+                column: if count > 1 {
+                    style.table_column
+                } else {
+                    style.column
+                },
+                placement: if count > 1 {
+                    style.table_placement
+                } else {
+                    style.placement
+                },
+                compact: !stacked
+                    && if count > 1 {
+                        specified == 0 && !style.table_fill
+                    } else {
+                        style.button || style.cell_width > 0
+                    },
+                paper: paint(paper),
+                gap,
+                cells: crate::workspace::model(cells),
+                ..Default::default()
+            });
+            previous_bg = style.bg;
         }
     }
     out
@@ -703,77 +965,113 @@ mod tests {
     fn review_border_is_not_inherited() {
         let html = r#"<table style="border:1px solid #cccccc"><tr><td><p>Hello</p><p><a href="https://example.test/x">Read more</a></p></td></tr></table>"#;
         let blocks = layout(&picture_html(html)).unwrap();
-        let borders:Vec<_> = blocks.iter().map(|b| (b.style.border,b.style.button)).collect();
-        assert_eq!(borders, [(0,false),(0,false)]);
+        let borders: Vec<_> = blocks
+            .iter()
+            .map(|b| (b.style.border, b.style.button))
+            .collect();
+        assert_eq!(borders, [(0, false), (0, false)]);
     }
 
     #[test]
     fn review_cell_height_once() {
         let html = r#"<table><tr><td height="300"><p>One</p><p>Two</p></td></tr></table>"#;
-        let output=rows(layout(&picture_html(html)).unwrap());
-        assert_eq!(output.iter().map(|row|row.cells.row_data(0).unwrap().cell_height).sum::<i32>(),300);
+        let output = rows(layout(&picture_html(html)).unwrap());
+        assert_eq!(
+            output
+                .iter()
+                .map(|row| row.cells.row_data(0).unwrap().cell_height)
+                .sum::<i32>(),
+            300
+        );
     }
 
     #[test]
     fn review_cell_backdrop_once() {
         let html = r#"<table><tr><td background="cid:bg"><h1>T</h1><p>S</p></td></tr></table>"#;
-        let output=rows(layout(&picture_html(html)).unwrap());
-        assert_eq!(output.len(),1,"each paragraph gets a separate background box");
-        assert_eq!(output[0].cells.row_count(),2);
+        let output = rows(layout(&picture_html(html)).unwrap());
+        assert_eq!(
+            output.len(),
+            1,
+            "each paragraph gets a separate background box"
+        );
+        assert_eq!(output[0].cells.row_count(), 2);
     }
 
     #[test]
     fn review_background_preserves_color() {
         let html = r##"<table><tr><td bgcolor="#123456" background="https://example.test/bg.png">Hi</td></tr></table>"##;
-        let blocks=layout(&picture_html(html)).unwrap();
-        assert_eq!(blocks.last().unwrap().style.bg,Some(0x123456));
+        let blocks = layout(&picture_html(html)).unwrap();
+        assert_eq!(blocks.last().unwrap().style.bg, Some(0x123456));
     }
 
     #[test]
     fn review_css_prelude() {
-        for prefix in ["@import url(https://fonts.googleapis.com/css?family=Roboto:400,700);",r#"@charset "UTF-8";"#] {
-            let css=format!("<style>{prefix} .hide{{display:none}}</style>");
-            assert_eq!(classes(&css).get("hide").map(String::as_str),Some("display:none"),"{prefix}");
+        for prefix in [
+            "@import url(https://fonts.googleapis.com/css?family=Roboto:400,700);",
+            r#"@charset "UTF-8";"#,
+        ] {
+            let css = format!("<style>{prefix} .hide{{display:none}}</style>");
+            assert_eq!(
+                classes(&css).get("hide").map(String::as_str),
+                Some("display:none"),
+                "{prefix}"
+            );
         }
     }
 
     #[test]
     fn review_media_rules() {
         let html = "<style>.dark{display:none}@media (prefers-color-scheme:dark){.light{display:none !important}.dark{display:block !important}}@media (width<=600px){.desktop{display:none}}@media screen and (min-width:5000px){.normal{display:none}}</style><table><tr><td><p class='light'>Light logo</p><p class='dark'>Dark logo</p><p class='desktop'>Desktop</p><p class='normal'>Normal</p><p>End</p></td></tr></table>";
-        let blocks=layout(&picture_html(html)).unwrap();
-        assert_eq!(blocks.iter().map(|b|b.label.as_str()).collect::<Vec<_>>(),["Light logo","Desktop","Normal","End"]);
+        let blocks = layout(&picture_html(html)).unwrap();
+        assert_eq!(
+            blocks.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(),
+            ["Light logo", "Desktop", "Normal", "End"]
+        );
     }
 
     #[test]
     fn review_comment_wrapped_style() {
-        let rules=classes("<style><!-- .hide{display:none} --></style>");
-        assert_eq!(rules.get("hide").map(String::as_str),Some("display:none"));
+        let rules = classes("<style><!-- .hide{display:none} --></style>");
+        assert_eq!(rules.get("hide").map(String::as_str), Some("display:none"));
     }
 
     #[test]
     fn review_forward_recovers_only_surviving_images() {
-        let reader=picture_html(r#"<table background="cid:bg"><tr><td><img src="cid:logo"></td></tr></table>"#);
-        let outgoing=crate::provider::mime::outgoing(&reader);
-        assert_eq!(super::super::references(&reader),super::super::references(&outgoing));
+        let reader = picture_html(
+            r#"<table background="cid:bg"><tr><td><img src="cid:logo"></td></tr></table>"#,
+        );
+        let outgoing = crate::provider::mime::outgoing(&reader);
+        assert_eq!(
+            super::super::outgoing_references(&reader),
+            super::super::references(&outgoing)
+        );
     }
 
     #[test]
     fn review_failed_background_has_retry() {
         let html = r#"<table background="https://example.test/bg"><tr><td>Hi</td></tr></table>"#;
-        let mut blocks=layout(&picture_html(html)).unwrap();
-        blocks[0].failed=true;
-        let had_failure=blocks.iter().any(|b|b.failed);
-        let output=rows(blocks);
-        assert!(had_failure && output.len()==1 && !output[0].cells.row_data(0).unwrap().failed,
-            "a background retry belongs to the message notice, not a second cell");
+        let mut blocks = layout(&picture_html(html)).unwrap();
+        blocks[0].failed = true;
+        let had_failure = blocks.iter().any(|b| b.failed);
+        let output = rows(blocks);
+        assert!(
+            had_failure && output.len() == 1 && !output[0].cells.row_data(0).unwrap().failed,
+            "a background retry belongs to the message notice, not a second cell"
+        );
     }
 
     #[test]
     fn review_rtl_column_and_mirrored_cells() {
-        let html=r#"<table dir="rtl" width="400"><tr><td>First</td><td>Second</td></tr></table>"#;
-        let output=rows(layout(&picture_html(html)).unwrap());
-        let row=&output[0];
-        assert_eq!((row.placement,row.cells.row_data(0).unwrap().label.to_string()),(2,"Second".to_string()));
+        let html = r#"<table dir="rtl" width="400"><tr><td>First</td><td>Second</td></tr></table>"#;
+        let output = rows(layout(&picture_html(html)).unwrap());
+        let row = &output[0];
+        assert_eq!(
+            (
+                row.placement,
+                row.cells.row_data(0).unwrap().label.to_string()
+            ),
+            (2, "Second".to_string())
+        );
     }
 
     #[test]
@@ -963,7 +1261,7 @@ mod tests {
     fn class_budget_counts_only_usable_rules_and_stops_at_a_utf8_boundary() {
         let resets = ".reset{margin:0}".repeat(128);
         let html = format!(
-            "<style>.{{color:white}}{resets}.a{{float:left}}.b{{}}.ok{{color:black}}.ok{{display:block}}</style>"
+            "<style>.{{color:white}}{resets}.a{{float:left}}.b{{}}.ok{{color:black}}.ok{{float:right}}</style>"
         );
         let rules = classes(&html);
         assert_eq!(rules.len(), 1);

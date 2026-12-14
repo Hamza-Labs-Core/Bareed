@@ -476,9 +476,14 @@ fn source(tag: &html5ever::tokenizer::Tag) -> Option<&str> {
         .map(|a| a.value.as_ref())
         .filter(|s| !s.is_empty())
 }
+/// Forward recovery must only fetch parts that survive outgoing sanitization.
+pub(crate) fn outgoing_references(html: &str) -> std::collections::HashSet<String> {
+    references(&crate::provider::mime::outgoing(html))
+}
+
 pub fn references(html: &str) -> std::collections::HashSet<String> {
     let mut ids = std::collections::HashSet::new();
-    tokens(html, |token| {
+    mail::reader_tokens(html, |token| {
         if let Token::TagToken(tag) = token {
             let bg = mail::background(&tag);
             if let Some(src) =
@@ -505,7 +510,7 @@ impl Layout {
     /// original layout and resolves all sources, including local images.
     pub(crate) fn interim(&self) -> Option<Vec<Block>> {
         self.structured.then(|| {
-            self.blocks.iter().filter(|b| !b.text.is_empty()).cloned().collect()
+            self.blocks.iter().filter(|b| b.style.spacer || !b.text.is_empty()).cloned().collect()
         })
     }
 }

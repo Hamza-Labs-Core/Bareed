@@ -37,7 +37,7 @@ fn picture_id(src: &str) -> Option<String> {
     if src.len() > 4096
         || src.chars().any(char::is_control)
         || !(super::super::https(src)
-            || src.starts_with("cid:")
+            || src.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cid:"))
             || super::super::data_image(src).is_some())
     {
         return None;
@@ -69,11 +69,33 @@ fn property(name: &str, value: &str) -> Option<String> {
             let rgb = v.split_ascii_whitespace().find_map(color)?;
             Some(format!("{width} #{rgb:06x}"))
         }
-        "display" if matches!(v, "none" | "inline-block") => Some(value),
+        "display"
+            if matches!(
+                v,
+                "none" | "inline-block" | "block" | "inline" | "table" | "table-cell" | "table-row"
+            ) =>
+        {
+            Some(value)
+        }
         "visibility" if v == "hidden" => Some(value),
         "mso-hide" if v == "all" => Some(value),
         "overflow" if v == "hidden" => Some(value),
-        "line-height" | "max-height" if number(v) == Some(0) => Some("0".into()),
+        "dir" | "direction" if matches!(v, "ltr" | "rtl") => Some(value),
+        "line-height" if v.ends_with("px") || v == "0" => Some(number(v)?.min(160).to_string()),
+        "line-height" => {
+            let factor = if let Some(pct) = v.strip_suffix('%') {
+                pct.parse::<f32>().ok()? / 100.
+            } else {
+                v.parse::<f32>().ok()?
+            };
+            (factor.is_finite() && (0.0..=8.0).contains(&factor))
+                .then(|| format!("{}%", (factor * 100.).round() as i32))
+        }
+        "max-height" if number(v) == Some(0) => Some("0".into()),
+        "cellpadding" | "cellspacing" | "margin-top" | "margin-bottom" | "margin-left"
+        | "margin-right" | "padding-top" | "padding-bottom" | "padding-right" => {
+            Some(number(v)?.min(96).to_string())
+        }
         "font-weight"
             if matches!(v, "bold" | "bolder" | "normal")
                 || number(v).is_some_and(|n| (100..=900).contains(&n)) =>
@@ -83,6 +105,14 @@ fn property(name: &str, value: &str) -> Option<String> {
         "text-decoration" if matches!(v, "none" | "underline") => Some(value),
         "valign" | "vertical-align" if matches!(v, "top" | "middle" | "bottom") => Some(value),
         "margin" if matches!(v, "auto" | "0 auto" | "0px auto" | "0 auto 0") => Some("auto".into()),
+        "margin" if v != "0" => {
+            let parts = v
+                .split_ascii_whitespace()
+                .take(4)
+                .map(|part| number(part).map(|n| n.min(96).to_string()))
+                .collect::<Option<Vec<_>>>()?;
+            (!parts.is_empty()).then(|| parts.join(" "))
+        }
         "background-repeat" if matches!(v, "repeat" | "repeat-x" | "repeat-y" | "no-repeat") => {
             Some(value)
         }
@@ -108,23 +138,42 @@ fn property(name: &str, value: &str) -> Option<String> {
 fn declarations(css: &str) -> String {
     let mut out = Vec::new();
     let mut start = 0;
-    let mut parens = false;
+    let mut parens = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
     for (end, ch) in css.char_indices().chain(std::iter::once((css.len(), ';'))) {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(delimiter) = quote {
+            if delimiter == ch {
+                quote = None
+            }
+            continue;
+        }
         match ch {
-            '(' => parens = true,
-            ')' => parens = false,
-            ';' if !parens => {
+            '\'' | '"' => quote = Some(ch),
+            '(' => parens += 1,
+            ')' => parens = parens.saturating_sub(1),
+            ';' if parens == 0 => {
                 let rule = &css[start..end];
                 start = end + 1;
                 let Some((key, value)) = rule.split_once(':') else {
                     continue;
                 };
                 let key = key.trim().to_ascii_lowercase();
-                let value = value
-                    .trim()
-                    .strip_suffix("!important")
-                    .unwrap_or(value)
-                    .trim();
+                let (value, important) = match value.rsplit_once('!') {
+                    Some((val, suffix)) if suffix.trim().eq_ignore_ascii_case("important") => {
+                        (val.trim(), true)
+                    }
+                    _ => (value.trim(), false),
+                };
+                let start_rule = out.len();
                 if matches!(key.as_str(), "background" | "background-image") {
                     let mut rest = value.to_owned();
                     if let Some(i) = value.to_ascii_lowercase().find("url(") {
@@ -146,6 +195,11 @@ fn declarations(css: &str) -> String {
                 } else if let Some(v) = property(&key, value) {
                     out.push(format!("{key}:{v}"));
                 }
+                if important {
+                    for rule in &mut out[start_rule..] {
+                        rule.push_str("!important");
+                    }
+                }
                 if out.len() >= 24 {
                     break;
                 }
@@ -154,6 +208,37 @@ fn declarations(css: &str) -> String {
         }
     }
     out.join(";")
+}
+
+// Reader copies are cached before the pane and theme are known. Keep a
+// stable desktop variant and ignore queries we can't evaluate.
+fn desktop_media(query: &str) -> bool {
+    const DESKTOP_WIDTH: i32 = 1024;
+    query.split(',').any(|branch| {
+        let branch = branch.trim().strip_prefix("only ").unwrap_or(branch.trim());
+        let mut valid = false;
+        for (index, term) in branch.split("and").enumerate() {
+            let term = term.trim();
+            if index == 0 && matches!(term, "screen" | "all") {
+                valid = true;
+                continue;
+            }
+            let Some((name, value)) = term
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.split_once(':'))
+            else {
+                return false;
+            };
+            if name.trim() != "min-width"
+                || !number(value.trim()).is_some_and(|n| n <= DESKTOP_WIDTH)
+            {
+                return false;
+            }
+            valid = true;
+        }
+        valid
+    })
 }
 
 // Keep the desktop variant stable while the pane resizes. Narrow panes
@@ -173,15 +258,11 @@ fn rules(css: &str, result: &mut HashMap<String, String>, media: bool) {
             break;
         };
         rest = &body[end + 1..];
-        let selector = selector.trim();
+        // Ignore statement at-rules without interpreting any import URL.
+        let selector = selector.rsplit(';').next().unwrap_or("").trim();
         let body = &body[..end];
-        if selector.starts_with("@media") {
-            let query = selector.to_ascii_lowercase().replace(' ', "");
-            if !media
-                && !query.contains("print")
-                && !query.contains("max-width")
-                && !query.contains("max-device-width")
-            {
+        if let Some(query) = selector.to_ascii_lowercase().strip_prefix("@media") {
+            if !media && desktop_media(query) {
                 rules(body, result, true);
             }
             continue;
@@ -210,7 +291,7 @@ fn rules(css: &str, result: &mut HashMap<String, String>, media: bool) {
                 format!("@{}", name.to_ascii_lowercase())
             };
             let style = result.entry(key).or_default();
-            if style.len() + supported.len() < 384 {
+            if style.len() + supported.len() + usize::from(!style.is_empty()) <= 384 {
                 if !style.is_empty() {
                     style.push(';')
                 }
@@ -227,7 +308,7 @@ pub(crate) fn classes(html: &str) -> HashMap<String, String> {
     let mut remaining = CSS_LIMIT;
     tokens(html, |t| match t {
         Token::TagToken(t) if &*t.name == "style" => inside = t.kind == StartTag,
-        Token::CharacterTokens(t) if inside && remaining > 0 => {
+        Token::CharacterTokens(t) | Token::CommentToken(t) if inside && remaining > 0 => {
             css.push_str(&t[..t.floor_char_boundary(remaining)]);
             remaining = remaining.saturating_sub(t.len());
         }
@@ -276,11 +357,10 @@ pub(crate) fn background(tag: &html5ever::tokenizer::Tag) -> Option<String> {
         if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == key) {
             if key == "background" {
                 encoded = Some(a.value.as_ref())
-            } else if let Some(id) = a
-                .value
-                .split(';')
-                .find_map(|rule| rule.strip_prefix("picture:"))
-            {
+            } else if let Some(id) = a.value.split(';').find_map(|rule| {
+                rule.strip_prefix("picture:")
+                    .map(|s| s.trim_end_matches("!important"))
+            }) {
                 encoded = Some(id)
             }
         }

@@ -63,17 +63,20 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
         attrs.insert("font", ["size"].into());
     }
     let classes = remote.then(|| crate::pictures::mail::classes(html));
-    let elements: Vec<_> = classes.iter().flatten()
+    let mut elements: Vec<_> = classes.iter().flatten()
         .filter_map(|(k,v)| Some((k.strip_prefix('@')?.to_owned(), v.clone())))
         .collect();
-    let mut builder = ammonia::Builder::new();
+    // Store each validated element rule once. Repeating it on every span
+    // could multiply the message past the reader's byte budget.
+    elements.sort_unstable();
+    let mut copy = String::new();
     for (tag, value) in &elements {
-        builder.set_tag_attribute_value(tag, "data-reader", value);
+        copy.push_str(&format!(r#"<span data-reader="{tag}:{value}"></span>"#));
     }
-    builder
+    let cleaned = ammonia::Builder::new()
         .attribute_filter(move |tag, attr, value| {
             if let Some(classes) = &classes {
-                if matches!(attr, "style" | "class" | "align" | "bgcolor" | "width" | "height" | "background" | "valign" | "alt") {
+                if matches!(attr, "style" | "class" | "align" | "bgcolor" | "width" | "height" | "background" | "valign" | "alt" | "cellpadding" | "cellspacing" | "dir") {
                     return crate::pictures::mail::attribute(classes, attr, value).map(Into::into);
                 }
             }
@@ -95,12 +98,15 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
         })
         .tags(tags)
         .tag_attributes(attrs)
-        .generic_attributes(if remote { ["style", "class", "align", "bgcolor", "width", "height", "background", "valign", "alt"].into() } else { HashSet::new() })
+        .generic_attributes(if remote { ["style", "class", "align", "bgcolor", "width", "height", "background", "valign", "alt", "cellpadding", "cellspacing", "dir"].into() } else { HashSet::new() })
         .set_tag_attribute_value("a", "target", "_blank")
         .url_schemes(if remote { ["http", "https", "mailto", "cid", "data"].into() } else { ["http", "https", "mailto", "cid"].into() })
         .url_relative(ammonia::UrlRelative::Deny)
         .clean(html)
-        .to_string()
+        .to_string();
+    if copy.is_empty() { return cleaned; }
+    copy.push_str(&cleaned);
+    copy
 }
 
 /// Splits "Ann <ann@x.test>, bob@y.test (Bob); \"Doe, J\" <j@z.test>" into

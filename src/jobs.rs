@@ -2841,7 +2841,7 @@ fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Val
                 return Err(NOT_DOWNLOADED.into());
             }
             if forward && quoted {
-                let mut missing = crate::pictures::references(original["pictureHtml"].as_str().unwrap_or(""));
+                let mut missing = crate::pictures::outgoing_references(original["pictureHtml"].as_str().unwrap_or(""));
                 if let Some(files) = original["attachments"].as_array() {
                     for cid in files.iter().filter_map(crate::pictures::inline_id) {
                         missing.remove(&cid.to_ascii_lowercase());

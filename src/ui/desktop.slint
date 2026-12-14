@@ -21,10 +21,11 @@ export struct BodyCell {
     text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool,
     align:int, background:color, light:color, dark:color, tinted:bool, button:bool,
     link:string, family:string, weight:int, authored-ink:bool, radius:int, stroke:color, border:int,
+    image-height:float, leading:int, lines:int, plain:bool, before:int, after:int, left:int, right:int,
     fixed:int, cell-height:int, valign:int, backdrop:image, repeat:int,
     pad-x:int, pad-y:int, image-width:float, share:float,
 }
-export struct BodyBlock { round-top:int, round-bottom:int, column:int, placement:int, compact:bool, paper:color, gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
+export struct BodyBlock { stacked:bool, inset-x:int, inset-y:int, radius:int, border:int, stroke:color, spacing:int, column:int, placement:int, compact:bool, paper:color, gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
 export struct Attachment { name: string, size: string, risky: bool }
 // One line of the keyboard shortcuts list.
 export struct KeyHelp { keys: string, action: string }
@@ -489,6 +490,89 @@ component ThreadCard inherits Rectangle {
         if item.open: Text { text:item.text; color:Colors.body; font-size:13px; wrap:word-wrap; }
     }
 }
+component MailBackdrop inherits Image {
+    in property <BodyCell> cell;
+    source: cell.backdrop;
+    horizontal-tiling: cell.repeat == 0 || cell.repeat == 1 ? repeat : none;
+    vertical-tiling: cell.repeat == 0 || cell.repeat == 2 ? repeat : none;
+    image-fit: preserve;
+    horizontal-alignment:left; vertical-alignment:top;
+}
+
+component MailCell inherits Rectangle {
+    in property <BodyCell> cell;
+    in property <bool> stacked;
+    in property <bool> compact;
+    in property <bool> junk-message;
+    callback open-link(string);
+    min-width:0px;
+    min-height: stacked ? 0px : cell.cell-height * 1px;
+    preferred-height: content.preferred-height + (cell.before + cell.after) * 1px;
+    preferred-width: cell.fixed > 0 && !stacked ? cell.fixed * 1px :
+        compact ? content.preferred-width + (cell.left + cell.right) * 1px : 0px;
+    horizontal-stretch: cell.share * 100;
+    Rectangle {
+        x:cell.left * 1px; y:cell.before * 1px;
+        width:max(0px,parent.width - (cell.left + cell.right) * 1px);
+        height:max(0px,parent.height - (cell.before + cell.after) * 1px);
+        background:cell.background;
+        border-radius:cell.radius > 0 ? cell.radius * 1px : cell.button ? 5px : 0px;
+        border-width:cell.border * 1px; border-color:cell.stroke;
+        clip:cell.radius > 0;
+        if !root.stacked && cell.backdrop.width > 0: MailBackdrop { cell:root.cell; width:parent.width; height:parent.height; }
+        content := VerticalLayout {
+            alignment: cell.valign == 1 ? start : cell.valign == 2 ? end : center;
+            padding-left: cell.pad-x * 1px;
+            padding-right: cell.pad-x * 1px;
+            padding-top: cell.pad-y * 1px;
+            padding-bottom: cell.pad-y * 1px;
+            if cell.link != "" || cell.plain: Text {
+                text: cell.label;
+                color: root.junk-message ? Colors.muted : Colors.dark ? cell.dark : cell.light;
+                font-family: cell.family;
+                font-weight: cell.weight > 0 ? cell.weight : 400;
+                font-size: cell.font-px * 1px;
+                line-height-factor: cell.leading > 0 ? cell.leading * 1px / max(1px, self.font-metrics.ascent - self.font-metrics.descent) : 1;
+                wrap: word-wrap;
+                horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : left;
+                accessible-role:text; accessible-label:cell.label;
+                if cell.link != "": TouchArea {
+                    accessible-role:button; accessible-label:cell.label;
+                    enabled:!root.junk-message; mouse-cursor:pointer;
+                    accessible-action-default => { if (!root.junk-message) { root.open-link(cell.link); } }
+                    clicked => { if (!root.junk-message) { root.open-link(cell.link); } }
+                }
+            }
+            if cell.has-text && cell.link == "" && !cell.plain: StyledText {
+                min-height:cell.leading * cell.lines * 1px;
+                vertical-alignment:center;
+                text:cell.text; default-color:Colors.dark ? cell.dark : cell.light;
+                horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : left;
+                link-color:root.junk-message ? Colors.muted : cell.tinted || cell.authored-ink ? self.default-color : Colors.accent;
+                default-font-family:cell.family;
+                default-font-size:cell.font-px * 1px; selectable:true;
+                accessible-role:text;accessible-label:cell.label;
+                link-clicked(url)=>{ if (!root.junk-message) { root.open-link(url); } }
+            }
+            if cell.failed: Label {
+                text:cell.label == "" ? @tr("Image unavailable") : cell.label;
+                color:Colors.muted; font-size:11px; horizontal-alignment:center;
+            }
+            if cell.picture.width > 0: Rectangle {
+                min-width:0px;
+                preferred-width:cell.image-width * 1px;
+                height:min(self.width,cell.image-width * 1px) * cell.image-height / max(1,cell.image-width);
+                Image {
+                    source:cell.picture; image-fit:fill;
+                    width:min(parent.width,cell.image-width * 1px);
+                    height:parent.height;
+                    x:cell.align == 1 ? (parent.width - self.width) / 2 : cell.align == 2 ? parent.width - self.width : 0px;
+                }
+            }
+        }
+    }
+}
+
 export component Desktop inherits Window {
     no-frame: true; title: "Bareed"; preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
@@ -508,6 +592,8 @@ export component Desktop inherits Window {
     in property <[BodyBlock]> body-blocks;
     in property <bool> blocked-pictures;
     in property <bool> trusted-pictures;
+    out property <string> picture-menu-command: flyout.length > 0 && flyout[0] == "Compose"
+        && focus-open && trusted-pictures && !junk-message ? "Block pictures" : "";
     in property <bool> failed-pictures;
     in property <bool> known-sender;
     in property <string> picture-sender;
@@ -609,7 +695,8 @@ export component Desktop inherits Window {
         }
         else { root.cmd(item); root.flyout = []; }
     }
-    pure function caption(name: string) -> string {
+    public pure function caption(name: string) -> string {
+        if (name == "Block pictures") { return @tr("Block pictures from this sender"); }
         if (name == "Compose") { return @tr("New mail"); }
         if (name == "Trash") { return @tr("Delete"); }
         if (name == "Archive") { return @tr("Archive"); }
@@ -1776,75 +1863,40 @@ export component Desktop inherits Window {
                             }
                             if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
                                 for block in root.body-blocks: Rectangle {
-                                    min-width: 0px;
-                                    height: cells.preferred-height + block.gap * 1px;
+                                    min-width:0px;
+                                    height:band.height + block.gap * 1px;
                                     band := Rectangle {
-                                        y: block.gap * 1px;
-                                        width: block.column > 0 ? min(parent.width, block.column * 1px) : parent.width;
-                                        x: block.placement == 1 ? (parent.width - self.width) / 2 : block.placement == 2 ? parent.width - self.width : 0px;
-                                        height: cells.preferred-height;
-                                        background: block.paper;
-                                        border-top-left-radius: block.round-top * 1px;
-                                        border-top-right-radius: block.round-top * 1px;
-                                        border-bottom-left-radius: block.round-bottom * 1px;
-                                        border-bottom-right-radius: block.round-bottom * 1px;
-                                        cells := HorizontalLayout {
-                                            alignment: block.compact ? (block.placement == 2 ? end : block.placement == 1 || block.cells[0].button ? center : start) : stretch;
-                                            for cell in block.cells: Rectangle {
-                                                min-width: 0px;
-                                                min-height: cell.cell-height * 1px;
-                                                preferred-height: content.preferred-height;
-                                                preferred-width: cell.fixed > 0 ? cell.fixed * 1px : block.compact ? content.preferred-width : 0px;
-                                                horizontal-stretch: cell.share * 100;
-                                                background: cell.background;
-                                                border-radius: cell.radius > 0 ? cell.radius * 1px : cell.button ? 5px : 0px;
-                                                border-width:cell.border * 1px; border-color:cell.stroke;
-                                                clip:cell.radius > 0;
-                                                if cell.backdrop.width > 0: Image {
-                                                    source: cell.backdrop;
-                                                    width: parent.width; height: parent.height;
-                                                    horizontal-tiling: cell.repeat == 0 || cell.repeat == 1 ? repeat : none;
-                                                    vertical-tiling: cell.repeat == 0 || cell.repeat == 2 ? repeat : none;
-                                                    image-fit: preserve;
-                                                    horizontal-alignment:left; vertical-alignment:top;
+                                        y:block.gap * 1px;
+                                        width:block.column > 0 ? min(parent.width,block.column * 1px) : parent.width;
+                                        x:block.placement == 1 ? (parent.width - self.width) / 2 : block.placement == 2 ? parent.width - self.width : 0px;
+                                        height:max(cells.preferred-height,block.stacked ? block.cells[0].cell-height * 1px : 0px);
+                                        background:block.paper;
+                                        border-radius:block.radius * 1px;
+                                        border-width:block.border * 1px; border-color:block.stroke;
+                                        clip:block.radius > 0;
+                                        if block.stacked && block.cells[0].backdrop.width > 0: MailBackdrop {
+                                            cell:block.cells[0]; width:parent.width; height:parent.height;
+                                        }
+                                        cells := VerticalLayout {
+                                            padding-top:block.inset-y * 1px;
+                                            padding-bottom:block.inset-y * 1px;
+                                            padding-left:block.inset-x * 1px;
+                                            padding-right:block.inset-x * 1px;
+                                            alignment:block.cells[0].valign == 1 ? start : block.cells[0].valign == 2 ? end : center;
+                                            if !block.stacked: HorizontalLayout {
+                                                spacing:block.spacing * 1px;
+                                                alignment:!block.compact ? stretch : block.placement == 2 ? end : block.placement == 1 || block.cells[0].button ? center : start;
+                                                for item in block.cells: MailCell {
+                                                    cell:item; compact:block.compact; junk-message:root.junk-message;
+                                                    open-link(url)=>{root.open-link(url);}
                                                 }
-                                                content := VerticalLayout {
-                                                    alignment: cell.valign == 1 ? start : cell.valign == 2 ? end : center;
-                                                    padding-left: cell.pad-x * 1px;
-                                                    padding-right: cell.pad-x * 1px;
-                                                    padding-top: cell.pad-y * 1px;
-                                                    padding-bottom: cell.pad-y * 1px;
-                                                    if cell.link != "": Text {
-                                                        text: cell.label;
-                                                        color: root.junk-message ? Colors.muted : Colors.dark ? cell.dark : cell.light;
-                                                        font-family: cell.family;
-                                                        font-weight: cell.weight > 0 ? cell.weight : 400;
-                                                        font-size: cell.font-px * 1px;
-                                                        wrap: word-wrap;
-                                                        horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : left;
-                                                        accessible-role:button; accessible-label:cell.label;
-                                                        accessible-action-default => { if (!root.junk-message) { root.open-link(cell.link); } }
-                                                        TouchArea { enabled:!root.junk-message; mouse-cursor:pointer; clicked => { if (!root.junk-message) { root.open-link(cell.link); } } }
-                                                    }
-                                                    if cell.has-text && cell.link == "": StyledText {
-                                                        text:cell.text; default-color:Colors.dark ? cell.dark : cell.light;
-                                                        horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : left;
-                                                        link-color:root.junk-message ? Colors.muted : cell.tinted || cell.authored-ink ? self.default-color : Colors.accent;
-                                                        default-font-family:cell.family;
-                                                        default-font-size:cell.font-px * 1px; selectable:true;
-                                                        accessible-role:text;accessible-label:cell.label;
-                                                        link-clicked(url)=>{ if (!root.junk-message) { root.open-link(url); } }
-                                                    }
-                                                    if cell.failed: Label {
-                                                        text:cell.label == "" ? @tr("Image unavailable") : cell.label;
-                                                        color:Colors.muted; font-size:11px; horizontal-alignment:center;
-                                                    }
-                                                    if cell.picture.width > 0: Image {
-                                                        source:cell.picture; image-fit:contain;
-                                                        horizontal-alignment:cell.align == 1 ? center : cell.align == 2 ? right : left;
-                                                        min-width:0px;
-                                                        preferred-width:cell.image-width * 1px;
-                                                        height:min(cell.image-width * 1px,self.width) * cell.picture.height / max(1,cell.picture.width);
+                                            }
+                                            if block.stacked: VerticalLayout {
+                                                for item in block.cells: HorizontalLayout {
+                                                    alignment:!item.button ? stretch : item.align == 2 ? end : item.align == 1 ? center : start;
+                                                    MailCell {
+                                                        cell:item; compact:item.button; stacked:true; junk-message:root.junk-message;
+                                                        open-link(url)=>{root.open-link(url);}
                                                     }
                                                 }
                                             }
@@ -2018,8 +2070,9 @@ export component Desktop inherits Window {
                         }
                     }
                 }
-                if root.flyout[0] == "Compose" && root.focus-open && root.trusted-pictures && !root.junk-message: Action {
-                    text: @tr("Block pictures from this sender"); trigger => { root.flyout = []; root.cmd("Block pictures"); }
+                if root.picture-menu-command != "": Action {
+                    text: root.caption(root.picture-menu-command);
+                    trigger => { root.activate-menu-item(root.picture-menu-command); }
                 }
                 if root.flyout[0] == "Compose" && root.tools.length > 0: Action {
                     text: @tr("Junk email options…"); trigger => { root.flyout = []; root.cmd("Junk email options…"); }
