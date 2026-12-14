@@ -96,6 +96,8 @@ export global Toolbar {
         if (name == "Toggle star") { return { icon: @image-url("icons/flag.svg"), hint: mac ? "Flag or unflag (Cmd+Shift+G)" : "Flag or unflag (Insert)" }; }
         if (name == "Mark read") { return { icon: @image-url("icons/read.svg"), hint: mac ? "Mark read (Cmd+T)" : "Mark read (Ctrl+Q)" }; }
         if (name == "Mark unread") { return { icon: @image-url("icons/unread.svg"), hint: mac ? "Mark unread (Cmd+Shift+T)" : "Mark unread (Ctrl+U)" }; }
+        if (name == "Snooze" || name == "Unsnooze") { return { icon: @image-url("icons/clock.svg"), hint: @tr("Snooze") }; }
+        if (name == "Not junk") { return { icon: @image-url("icons/junk.svg"), hint: @tr("Not junk") }; }
         if (name == "Junk") { return { icon: @image-url("icons/junk.svg"), hint: "Junk" }; }
         if (name == "Bold") { return { icon: @image-url("icons/bold.svg"), hint: "Bold" }; }
         if (name == "Italic") { return { icon: @image-url("icons/italic.svg"), hint: "Italic" }; }
@@ -151,12 +153,21 @@ component Action inherits Rectangle {
     // Text buttons get an outline so they read as buttons; focus is a
     // thicker accent ring.
     border-color: keys.has-focus ? (primary ? Colors.ink : Colors.accent) : Colors.edge;
-    border-width: keys.has-focus ? 2px : (!primary && !round && text != "") ? 1px : 0;
+    border-width: keys.has-focus ? 2px : (!ribbon && !primary && !round && text != "") ? 1px : 0;
     background: primary ? (hit.pressed ? Colors.accent.darker(0.18) : hit.has-hover ? Colors.accent.darker(0.09) : Colors.accent)
         : hit.pressed ? Colors.hover.darker(0.1) : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
     forward-focus: keys;
-    txt := Label { text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: 500; }
-    if root.icon.width > 0: Image { width: 17px; height: 17px; source: root.icon;
+    in property <bool> ribbon;
+    in property <color> tint: Colors.ink;
+    if root.ribbon: HorizontalLayout {
+        alignment: center; spacing: 6px;
+        Image { source: root.icon; width: 18px; height: 18px;
+            colorize: root.primary ? (Colors.dark ? #1d1633 : white) : root.tint; }
+        if root.text != "": Label { text: root.text; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body;
+            font-weight: root.primary ? 600 : 400; }
+    }
+    txt := Label { visible: !root.ribbon; text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: 500; }
+    if !root.ribbon && root.icon.width > 0: Image { width: 17px; height: 17px; source: root.icon;
         colorize: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.ink; }
     in property <bool> show-tip: root.icon.width > 0;
     property <int> request: -1;
@@ -256,6 +267,52 @@ export component Desktop inherits Window {
     in property <[Attachment]> form-files; in property <bool> form-attach;
     callback attach-files(); callback remove-file(int);
     in property <[string]> tools;
+    in property <bool> ribbon-unread;
+    in property <bool> ribbon-flagged;
+    in property <bool> ribbon-junk;
+    in property <bool> ribbon-purge;
+    in property <string> ribbon-snooze;
+    out property <[string]> ribbon-commands: tools.length == 0 || tools[0] == "Compose" ? ["Compose", "New folder"] :
+        ["Compose", "Trash", "Archive", "Move", ribbon-junk ? "Not junk" : "Junk", "Reply",
+         ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-snooze, "Print"];
+    // Reserve the trailing More button before allocating labels. Keep New mail
+    // legible while compacting the other commands, then spill the suffix.
+    out property <int> ribbon-count: min(ribbon-commands.length, 1 + floor((width - 200px) / 70px));
+    out property <int> ribbon-labels: min(ribbon-count, 1 + max(0, floor((width - 200px - (ribbon-commands.length - 1) * 70px) / 84px)));
+    property <[string]> flyout;
+    property <length> anchor;
+    function open-menu(name: string, pos: length) {
+        anchor = pos;
+        if (name == "Compose") { flyout = ["New event", "New contact", "New task"]; }
+        else if (name == "Reply") { flyout = ["Reply all", "Forward"]; }
+        else if (name == "Trash") { flyout = ["Delete permanently", "Empty folder"]; }
+        else { flyout = ribbon-commands; }
+    }
+    pure function caption(name: string) -> string {
+        if (name == "Compose") { return @tr("New mail"); }
+        if (name == "Trash") { return @tr("Delete"); }
+        if (name == "Archive") { return @tr("Archive"); }
+        if (name == "Move") { return @tr("Move to"); }
+        if (name == "Junk") { return @tr("Report junk"); }
+        if (name == "Not junk") { return @tr("Not junk"); }
+        if (name == "Reply") { return @tr("Reply"); }
+        if (name == "Reply all") { return @tr("Reply all"); }
+        if (name == "Forward") { return @tr("Forward"); }
+        if (name == "Mark read") { return @tr("Read"); }
+        if (name == "Mark unread") { return @tr("Unread"); }
+        if (name == "Categorize") { return @tr("Categorize"); }
+        if (name == "Toggle star") { return ribbon-flagged ? @tr("Unflag") : @tr("Flag"); }
+        if (name == "Snooze") { return @tr("Snooze"); }
+        if (name == "Unsnooze") { return @tr("Unsnooze"); }
+        if (name == "Print") { return @tr("Print"); }
+        if (name == "New folder") { return @tr("New folder"); }
+        if (name == "New event") { return @tr("New event"); }
+        if (name == "New contact") { return @tr("New contact"); }
+        if (name == "New task") { return @tr("New task"); }
+        if (name == "Delete permanently") { return @tr("Permanently delete"); }
+        if (name == "Empty folder") { return @tr("Empty folder"); }
+        return @tr("More actions");
+    }
     // The conversation of the message shown: newer and older messages around it.
     in property <[ThreadItem]> thread-before; in property <[ThreadItem]> thread-after;
     in property <int> thread-focus: -1; in property <bool> focus-open: true;
@@ -443,6 +500,35 @@ export component Desktop inherits Window {
             }
         }
         Rectangle { height: 1px;background: Colors.edge; }
+        if root.mode == "Mail" && root.has-account: Rectangle {
+            height: 44px; background: Colors.toolbar; clip: true;
+            HorizontalLayout {
+                padding: 6px; spacing: 4px; alignment: start;
+                for name[i] in root.ribbon-commands: HorizontalLayout {
+                    if i < root.ribbon-count && name != "": HorizontalLayout {
+                        main := Action {
+                            property <bool> split: name == "Compose" || name == "Reply" || (name == "Trash" && root.ribbon-purge);
+                            ribbon: true; primary: name == "Compose"; height: 32px;
+                            width: i < root.ribbon-labels ? (self.split ? 112px : 128px) : 40px;
+                            text: i < root.ribbon-labels ? root.caption(name) : "";
+                            icon: Toolbar.lookup(name).icon;
+                            tint: name == "Trash" || name == "Toggle star" || name == "Junk" ? (Colors.dark ? #ff9288 : #af2933)
+                                : name == "Archive" || name == "Not junk" ? (Colors.dark ? #74e0af : #10754a)
+                                : name == "Reply" || name == "Categorize" ? Colors.accent : (Colors.dark ? #8acaff : #1261a4);
+                            hint: Toolbar.lookup(name).hint.contains("(") ? Toolbar.lookup(name).hint : root.caption(name);
+                            trigger => { root.cmd(name); }
+                        }
+                        if main.split: Action {
+                            width: 24px; height: 32px; primary: main.primary; show-tip: true;
+                            text: "?"; hint: root.caption(name) + " " + @tr("options");
+                            trigger => { root.open-menu(name, main.absolute-position.x); }
+                        }
+                    }
+                }
+                more := IconAction { command: "More"; hint: @tr("More actions");
+                    trigger => { root.open-menu("More", more.absolute-position.x); } }
+            }
+        }
         if root.auto-reply-note != "" && root.mode == "Mail": Rectangle { height: 36px; background: Colors.chip;
             accessible-role: text; accessible-label: root.auto-reply-note;
             HorizontalLayout { padding-left: 16px; padding-right: 8px; spacing: 8px;
@@ -1145,8 +1231,7 @@ export component Desktop inherits Window {
             }
             if root.mode != "Calendar": Rectangle {horizontal-stretch:1;background:Colors.paper;border-width:1px;border-color:Colors.edge;border-radius:6px;
                 if root.mode != "Settings": VerticalLayout {
-                    // Same height as the list header beside it, so the two line up.
-                    Rectangle {height:42px;background:Colors.toolbar;
+                    if root.mode != "Mail" || root.tools[0] == "Accept": Rectangle {height:42px;background:Colors.toolbar;
                         HorizontalLayout{padding-left:8px;padding-right:8px;spacing:3px;alignment:start;
                             // Groups are split by a thin divider: answers, replies,
                             // categorize, filing, more. Invitation answers keep their
@@ -1157,7 +1242,7 @@ export component Desktop inherits Window {
                                     width: 7px; Rectangle { width: 1px; height: 20px; background: Colors.edge; } }
                                 if action == "Accept" || action == "Tentative" || action == "Decline": Action {
                                     text: action; show-tip: true; hint: Toolbar.lookup(action).hint; trigger=>{root.cmd(action);} }
-                                if action != "Accept" && action != "Tentative" && action != "Decline": IconAction {
+                                if root.mode != "Mail" && action != "Accept" && action != "Tentative" && action != "Decline": IconAction {
                                     command: action; primary: action == "Compose" || action == "New"; trigger=>{root.cmd(action);} }
                             }
                         }
@@ -1297,6 +1382,34 @@ export component Desktop inherits Window {
         }
         if root.status!="" && root.form=="" && !root.cat-manage-open: Rectangle {height:30px;background:Colors.toolbar;Label{x:16px;width:parent.width - 32px;text:root.status;color:Colors.body;} }
     } }
+    if root.flyout.length > 0 && root.mode == "Mail" && root.form == "": FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.flyout = []; shortcuts.focus(); return accept; }
+            return reject;
+        }
+        TouchArea { clicked => { root.flyout = []; shortcuts.focus(); } }
+        Rectangle {
+            x: clamp(root.anchor, 6px, parent.width - self.width - 6px); y: 80px;
+            width: 216px; height: menu.preferred-height;
+            background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 6px;
+            drop-shadow-blur: 12px; drop-shadow-color: #0003;
+            menu := VerticalLayout { padding: 6px; spacing: 2px;
+                for item[j] in root.flyout: VerticalLayout {
+                    if item != "" && (root.flyout[0] != "Compose" || j >= root.ribbon-count): Action {
+                        text: root.caption(item); height: 32px;
+                        trigger => { root.cmd(item); root.flyout = []; }
+                    }
+                }
+                if root.flyout[0] == "Compose" && root.tools.length > 0 && root.tools[0] != "Compose": Action {
+                    text: @tr("More message actions"); trigger => { root.flyout = []; root.cmd("More"); }
+                }
+                if root.flyout[0] == "Compose" && root.tools[0] == "Compose": Action {
+                    text: @tr("New event"); trigger => { root.flyout = []; root.cmd("New event"); }
+                }
+            }
+        }
+    }
     if root.cat-menu-open && root.form=="" && !root.cat-manage-open: FocusScope {
         y:38px; width:parent.width; height:parent.height - 38px;
         init => { self.focus(); }

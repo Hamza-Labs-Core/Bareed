@@ -2117,6 +2117,18 @@ impl Workspace {
             ui.set_tools(strings(&[]));
             return Ok(());
         }
+        if self.section == "Mail" {
+            let target = self.list_target();
+            ui.set_ribbon_unread(target.as_ref().is_some_and(|t| t.unread));
+            ui.set_ribbon_flagged(target.is_some_and(|t| t.flagged));
+            ui.set_ribbon_junk(["junk", "spam"].iter().any(|r| self.role(r).as_deref() == Some(&self.folder)));
+            ui.set_ribbon_purge(self.current().provider == "proton-native" && matches!(self.folder.as_str(), "3" | "4"));
+            ui.set_ribbon_snooze(if self.in_inbox() { "Snooze" } else if self.folder == "@snoozed"
+                || self.current().folders.iter().any(|(id, name, _)| id == &self.folder &&
+                    (name.eq_ignore_ascii_case("Snoozed") || name.eq_ignore_ascii_case("Folders/Snoozed"))) {
+                "Unsnooze"
+            } else { "" }.into());
+        }
         let invite = self.section == "Mail" && has && self.current().provider == "outlook" && confirmed_invitation(&self.selected);
         ui.set_tools(strings(match (self.section.as_str(), has) {
             // Fewer mail actions for an invitation, so the answers fit the toolbar.
@@ -2394,6 +2406,11 @@ impl Workspace {
                     "body": {"address": address, "name": name, "classifyAs": tab, "folder": self.folder}
                 })));
             }
+            "New event" | "New contact" | "New task" if self.section == "Mail" => {
+                let section = match action { "New event" => "Calendar", "New contact" => "People", _ => "Tasks" };
+                self.navigate(section, ui)?;
+                return self.command("New", ui);
+            }
             "New event" => return self.command("New", ui),
             "Download attachments" => {
                 ui.set_status("Downloading attachments...".into());
@@ -2467,6 +2484,15 @@ impl Workspace {
                     self.page.saturating_sub(1)
                 };
                 self.refresh(ui)?;
+            }
+            "Junk" | "Not junk" => {
+                let target = self.list_target().ok_or("Select an item first.")?;
+                let destination = if action == "Junk" {
+                    self.role("junk").or_else(|| self.role("spam"))
+                } else {
+                    self.role("inbox")
+                }.ok_or("This mailbox has no matching destination folder")?;
+                return Ok(Some(target.job(&self.folder, json!({"type":"move","value":destination}))));
             }
             "Archive" | "Trash" | "Toggle read" | "Toggle star" | "Mark read" | "Mark unread" => {
                 // The picked list row, whichever message the reading pane shows.
@@ -4391,7 +4417,7 @@ fn delete_target(entries: &[Entry], row_id: &str, child: bool, shown_id: &str) -
 }
 /// Actions on the picked list row: they need the rows of the view shown.
 const ROW_ACTIONS: &[&str] = &[
-    "Archive", "Trash", "Toggle read", "Toggle star", "Mark read", "Mark unread", "Move", "More", "Delete",
+    "Junk", "Not junk", "Archive", "Trash", "Toggle read", "Toggle star", "Mark read", "Mark unread", "Move", "More", "Delete",
     "Snooze", "Unsnooze",
 ];
 /// Actions on the item the reading pane shows (for mail, the focused
@@ -5423,6 +5449,47 @@ mod view_tests {
     }
     const LIST_WAIT: &str = "Wait for the list to finish loading.";
     const ITEM_WAIT: &str = "Wait for the item to finish loading.";
+
+    #[test]
+    fn ribbon_order_collapse_and_render() {
+        use slint::ComponentHandle;
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        ui.show().unwrap();
+        let commands: Vec<_> = ui.get_ribbon_commands().iter().map(|s| s.to_string()).collect();
+        assert_eq!(commands, ["Compose", "Trash", "Archive", "Move", "Junk", "Reply", "Mark read",
+                              "Categorize", "Toggle star", "Snooze", "Print"]);
+        for (size, width, count, labels) in [("wide", 1800, 11, 11), ("medium", 1200, 11, 4), ("narrow", 870, 10, 1)] {
+            ui.window().set_size(slint::PhysicalSize::new(width, 680));
+            for dark in [false, true] {
+                ui.set_dark(dark);
+                slint::platform::update_timers_and_animations();
+                let shot = ui.window().take_snapshot().unwrap();
+                assert_eq!(shot.width(), width);
+                assert_eq!(ui.get_ribbon_count(), count, "{size}");
+                assert_eq!(ui.get_ribbon_labels(), labels, "{size}");
+                if let Some(dir) = std::env::var_os("BAREED_RIBBON_SHOTS") {
+                    let theme = if dark { "dark" } else { "light" };
+                    let start = 39 * width as usize * 4;
+                    let end = start + 44 * width as usize * 4;
+                    image::save_buffer(std::path::Path::new(&dir).join(format!("{size}-{theme}.png")),
+                        &shot.as_bytes()[start..end], width, 44, image::ColorType::Rgba8).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ribbon_organizer_commands_open_the_right_editor() {
+        let mut v = View::new(false, &[]);
+        for (command, section) in [("New event", "Calendar"), ("New contact", "People"), ("New task", "Tasks")] {
+            v.command("Mail").unwrap();
+            v.command(command).unwrap();
+            assert_eq!(v.w.section, section);
+            assert!(!v.ui.get_form().is_empty());
+            v.w.close_form(&v.ui);
+        }
+    }
 
     #[test]
     fn replying_after_picking_another_collapsed_conversation_waits_for_its_message() {
