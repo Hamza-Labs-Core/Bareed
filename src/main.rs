@@ -157,9 +157,12 @@ struct WorkQueues {
     toggles: mpsc::SyncSender<Work>,
 }
 impl WorkQueues {
-    fn submit(&self, work: Work, provider: &str) -> bool {
+    fn submit(&self, mut work: Work, provider: &str) -> bool {
+        if work.request["op"] == "send" && work.request["body"]["afterReply"].is_object() {
+            work.request["replyOrder"] = json!(store::undo_order());
+        }
         // Preserve click order even when provider workers finish out of order.
-        if work.category_toggle.is_some() || matches!(work.request["op"].as_str(), Some("mail" | "conversation" | "undo-mail")) {
+        if work.category_toggle.is_some() || matches!(work.request["op"].as_str(), Some("mail" | "conversation" | "undo-mail" | "sweep" | "ignore-conversation" | "run-step")) {
             return self.toggles.try_send(work).is_ok();
         }
         let network = match work.request["op"].as_str() {

@@ -1281,9 +1281,7 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
         }
     }
     s.prune_layout(account)?;
-    if rules.iter().any(|rule| rule["sweep"].is_object()) {
-        s.run_sweeps(account, Utc::now().timestamp_micros())?;
-    }
+    s.run_sweeps(account, Utc::now().timestamp_micros())?;
     queue_result?;
     if recover_images { s.pictures_synced(account)?; }
     cal_queue_result?;
@@ -1745,6 +1743,20 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
     }
     Ok(json!({"message":note}))
 }
+pub(crate) fn reply_step_result(id: &str, revision: &Value, notice: &Value, step: &Value, filed: Result<bool>) -> Value {
+    let mut outcome = json!({"ok":true,"id":id,"revision":revision,"notice":notice,"undoable":false});
+    match filed {
+        Ok(true) => {
+            outcome["undoable"] = json!(true);
+            outcome["movedTo"] = step["destination"].clone();
+            outcome["note"] = json!("Reply sent and original filed.");
+        }
+        Ok(false) => outcome["note"] = json!("Reply sent. The original was already in the destination folder."),
+        Err(e) => outcome["note"] = json!(format!("Reply sent. Could not file the original: {e}")),
+    }
+    outcome
+}
+
 pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     let op = val(&req, "/op");
     if matches!(op.as_str(), "theme" | "account" | "autoconfig") || account == crate::calendar::LOCAL {
@@ -1875,6 +1887,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         "save-step" => {
             let name = required(b, "/name")?;
             if name.trim().is_empty() { return Err("Name the quick step.".into()); }
+            s.validate_step(account, b)?;
             if s.quick_steps(account)?.iter().any(|step| step["id"] != b["id"] && val(step, "/name").eq_ignore_ascii_case(&name)) {
                 return Err("A quick step with this name already exists.".into());
             }
@@ -1892,7 +1905,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         }
         "ignore-conversation" => {
             let count = s.ignore_conversation(account, &required(b, "/folder")?, &id, &required(b, "/trash")?)?;
-            return Ok(json!({"ok":true,"note":format!("Moved {count} messages. Manage future replies in Rules.")}));
+            return Ok(json!({"ok":true,"undoable":true,"note":format!("Moved {count} messages. Manage future replies in Rules.")}));
         }
         "ribbon-delete" => {
             // The prompt explicitly covers the current cached folder. Do
@@ -2050,11 +2063,12 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         "copy-message" => {
             let config = s.config(account)?;
             let destination = required(b, "/value")?;
-            if !matches!(config["provider"].as_str(), Some("outlook" | "imap" | "proton"))
-                || !config["folders"].as_array().is_some_and(|fs| fs.iter().any(|f| f["id"] == destination)) {
+            if !matches!(config["provider"].as_str(), Some("outlook" | "imap"))
+                || !crate::store::physical_id(&config, &destination) {
                 return Err("No supported destination for this copy.".into());
             }
             let message = s.record(account, "Mail", &id)?;
+            if message["pendingPurge"].is_string() { return Err("This message is being deleted.".into()); }
             let result = call(s, &config, json!({"op":"copy-message","remote":required(&message,"/remote")?,
                 "destination":destination}))?;
             if result["copied"] != true { return Err("Copy not confirmed. Check the destination before retrying.".into()); }
@@ -2780,6 +2794,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
             }
             let scheduled = !due && op == "send" && draft["sendAt"].is_number();
+            let reply_order = req["replyOrder"].as_u64().unwrap_or_else(crate::store::undo_order);
             if scheduled && draft["afterReply"].is_object() {
                 return Err("Quick step replies must be sent immediately.".into());
             }
@@ -2870,10 +2885,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
                 let _ = s.note_correspondents(account, &sent_to);
                 if draft["afterReply"].is_object() {
-                    return Ok(match s.run_quick_step(account, &val(&draft, "/replySource"), &draft["afterReply"]) {
-                        Ok(recorded) => json!({"ok":true,"id":id,"revision":revision,"undoable":recorded,"note":"Reply sent and original filed."}),
-                        Err(e) => json!({"ok":true,"id":id,"revision":revision,"note":format!("Reply sent. Could not file the original: {e}")}),
-                    });
+                    let step = &draft["afterReply"];
+                    let filed = s.run_ordered_step(account, &val(&draft, "/replySource"), step, reply_order);
+                    return Ok(reply_step_result(&id, &revision, &result["notice"], step, filed));
                 }
             }
             if status != "ok" {

@@ -159,10 +159,17 @@ component Action inherits Rectangle {
     // thicker accent ring.
     border-color: keys.has-focus ? (primary ? Colors.ink : Colors.accent) : Colors.edge;
     border-width: keys.has-focus ? 2px : (!ribbon && !primary && !round && text != "") ? 1px : 0;
-    background: primary ? (hit.pressed ? Colors.accent.darker(0.18) : hit.has-hover ? Colors.accent.darker(0.09) : Colors.accent)
+    background: joined ? transparent : primary ? (hit.pressed ? Colors.accent.darker(0.18) : hit.has-hover ? Colors.accent.darker(0.09) : Colors.accent)
         : hit.pressed ? Colors.hover.darker(0.1) : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
     forward-focus: keys;
     in property <bool> ribbon;
+    in property <bool> joined;
+    in property <bool> chevron;
+    out property <bool> hovered: hit.has-hover;
+    out property <bool> down: hit.pressed;
+    // Match the icon, label and optional dropdown glyph with 6px gaps.
+    out property <length> ribbon-width: text == "" ? 43px :
+        18px + 6px + txt.preferred-width + (menu-indicator ? 16px : 0px) + (primary ? 18px : 12px);
     in property <bool> menu-indicator;
     in property <color> tint: Colors.ink;
     if root.ribbon: HorizontalLayout {
@@ -171,14 +178,15 @@ component Action inherits Rectangle {
             Image { source: root.icon; width: 18px; height: 18px;
                 colorize: root.primary ? (Colors.dark ? #1d1633 : white) : root.tint; }
         }
-        if root.text != "": Label { text: root.text; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body;
+        if root.text != "": Label { text: root.text; font-size: 14px; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body;
             font-weight: root.primary ? 600 : 400; }
         if root.menu-indicator: Rectangle { width: 10px;
             Image { source: @image-url("icons/drop.svg"); width: 10px; height: 10px; colorize: Colors.body; }
         }
     }
-    txt := Label { visible: !root.ribbon; text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: 500; }
-    if !root.ribbon && root.icon.width > 0: Image { width: 17px; height: 17px; source: root.icon;
+    txt := Label { visible: !root.ribbon; font-size: root.ribbon ? 14px : 13px; text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: root.ribbon ? (root.primary ? 600 : 400) : 500; }
+    if !root.ribbon && root.icon.width > 0: Image {
+        width: root.chevron ? 10px : 17px; height: self.width; source: root.icon;
         colorize: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.ink; }
     in property <bool> show-tip: root.icon.width > 0;
     property <int> request: -1;
@@ -294,12 +302,16 @@ export component Desktop inherits Window {
          ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-pinned ? "Unpin" : "Pin", ribbon-snooze, "Print", "Undo"];
     // Reserve the trailing More button before allocating labels. Keep New mail
     // legible while compacting the other commands, then spill the suffix.
-    // 12px padding + 34px More + 140px New mail + 3 split arrows.
-    out property <int> ribbon-count: min(ribbon-commands.length, 1 + floor((root.width - 258px) / 44px));
-    out property <int> ribbon-labels: min(ribbon-count, 1 + max(0, floor((root.width - 258px - (ribbon-commands.length - 1) * 44px) / 88px)));
-    property <[string]> flyout;
+    // The compact budget reserves New mail, More, split arrows and group
+    // rules. Each additional command takes 43px plus a 4px gap.
+    out property <int> ribbon-count: min(ribbon-commands.length, 1 + floor((root.width - 242px) / 47px));
+    out property <int> ribbon-labels: min(ribbon-count, 1 + max(0, floor((root.width - 242px - (ribbon-commands.length - 1) * 47px) / 62px)));
+    out property <[string]> flyout;
+    changed flyout => {
+        if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open) { shortcuts.focus(); }
+    }
     property <length> anchor;
-    function open-menu(name: string, pos: length) {
+    public function open-menu(name: string, pos: length) {
         anchor = pos;
         if (name == "Compose") { flyout = ["New event", "New contact", "New task"]; }
         else if (name == "Junk" || name == "Not junk") { flyout = [name, "Block sender"]; }
@@ -312,6 +324,13 @@ export component Desktop inherits Window {
         else if (name == "Reply") { flyout = ["Reply all", "Forward", "Forward as attachment", root.ribbon-meeting ? "Reply with meeting" : ""]; }
         else if (name == "Trash") { flyout = ["Trash", ribbon-purge ? "Delete permanently" : "Ignore conversation", ribbon-empty ? "Empty folder" : ""]; }
         else { flyout = ribbon-commands; }
+    }
+    public function activate-menu-item(item: string) {
+        if (root.flyout[0] == "Compose" && (item == "Toggle star" || item == "Snooze" || item == "Move"
+            || item == "Quick steps" || item == "Junk" || item == "Not junk" || item == "Reply" || item == "Trash")) {
+            root.open-menu(item, root.anchor);
+        }
+        else { root.cmd(item); root.flyout = []; }
     }
     pure function caption(name: string) -> string {
         if (name == "Compose") { return @tr("New mail"); }
@@ -492,11 +511,11 @@ export component Desktop inherits Window {
     changed account-name => { show-undo = false; flyout = []; }
     changed tools => { Tips.dismiss(); flyout = []; }
     Timer { interval: 8000ms; running: root.show-undo; triggered => { root.show-undo = false; } }
-    changed mode => { Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
+    changed mode => { flyout = []; Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
     changed cat-manage-open => { Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed cat-menu-open => { Tips.dismiss(); if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed help-open => { Tips.dismiss(); if (root.help-open) { root.cat-menu-open = false; } }
-    changed form => { Tips.dismiss(); if (root.form == "") { shortcuts.focus(); } }
+    changed form => { flyout = []; Tips.dismiss(); if (root.form == "") { shortcuts.focus(); } }
     changed mini-picker-open => {
         Tips.dismiss();
         if (!root.mini-picker-open) {
@@ -512,6 +531,7 @@ export component Desktop inherits Window {
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
     shortcuts := FocusScope { key-pressed(e) => {
+        if (e.text == Key.Escape && root.flyout.length > 0) { root.flyout = []; return accept; }
         if (e.text == Key.Escape) { Tips.dismiss(); }
         if (e.text == Key.Escape && root.cat-menu-open && root.form == "" && !root.help-open && !root.cat-manage-open) { root.cat-menu-open = false; return accept; }
         if (e.text == Key.Escape && root.mini-picker-open && root.mode == "Calendar" && root.form == "" && !root.help-open && !root.cat-manage-open && !search-input.has-focus) {
@@ -557,33 +577,55 @@ export component Desktop inherits Window {
         if root.mode == "Mail" && root.has-account: Rectangle {
             height: 44px; background: Colors.toolbar; clip: true;
             HorizontalLayout {
-                padding: 6px; spacing: 4px; alignment: start;
+                padding: 6px; alignment: start;
                 for name[i] in root.ribbon-commands: HorizontalLayout {
                     if i < root.ribbon-count && name != "": HorizontalLayout {
-                        main := Action {
-                            property <bool> split: name == "Compose" || name == "Reply" || name == "Toggle star" || name == "Trash";
-                            menu-indicator: name == "Move" || name == "Quick steps" || name == "Categorize" || name == "Snooze"
-                                || name == "Junk" || name == "Not junk";
-                            ribbon: true; primary: name == "Compose"; height: 32px;
-                            width: i < root.ribbon-labels ? (self.split ? 112px : 128px) : 40px;
-                            text: i < root.ribbon-labels ? root.caption(name) : "";
-                            icon: Toolbar.lookup(name).icon;
-                            tint: name == "Trash" || name == "Toggle star" || name == "Junk" || name == "Report phishing" ? (Colors.dark ? #ff9288 : #af2933)
-                                : name == "Archive" || name == "Not junk" ? (Colors.dark ? #74e0af : #10754a)
-                                : name == "Reply" || name == "Categorize" ? Colors.accent : (Colors.dark ? #8acaff : #1261a4);
-                            hint: name == "Junk" || name == "Unsnooze" ? root.caption(name) : Toolbar.lookup(name).hint;
-                            trigger => {
-                                if (main.menu-indicator && name != "Categorize") { root.open-menu(name, main.absolute-position.x); }
-                                else { root.cmd(name); }
-                            }
+                        if i > 0: Rectangle {
+                            property <bool> separator: name == "Trash" || name == "Move" || name == "Reply"
+                                || name == "Mark read" || name == "Mark unread" || name == "Print";
+                            width: separator ? 11px : 4px;
+                            if self.separator: Rectangle { width: 1px; height: 20px; background: Colors.edge; }
                         }
-                        if main.split: Action {
-                            width: 24px; height: 32px; primary: main.primary; show-tip: true;
-                            icon: @image-url("icons/drop.svg"); hint: root.caption(name) + " " + @tr("options");
-                            trigger => { root.open-menu(name, main.absolute-position.x); }
+                        unit := Rectangle {
+                            height: 32px; width: main.ribbon-width + (main.joined ? 16px : 0px);
+                            property <bool> hot: main.hovered || arrow.hovered;
+                            property <bool> pressed: main.down || arrow.down;
+                            border-radius: 5px;
+                            background: !main.joined ? transparent
+                                : main.primary ? (pressed ? Colors.accent.darker(0.18) : hot ? Colors.accent.darker(0.09) : Colors.accent)
+                                : pressed ? Colors.hover.darker(0.1) : hot ? Colors.hover : transparent;
+                            HorizontalLayout {
+                                main := Action {
+                                    joined: name == "Compose" || name == "Reply" || name == "Toggle star" || name == "Trash";
+                                    menu-indicator: name == "Move" || name == "Quick steps" || name == "Categorize" || name == "Snooze"
+                                        || name == "Junk" || name == "Not junk";
+                                    ribbon: true; primary: name == "Compose"; height: 32px; width: self.ribbon-width;
+                                    text: i < root.ribbon-labels ? root.caption(name) : "";
+                                    icon: Toolbar.lookup(name).icon;
+                                    tint: name == "Trash" || name == "Toggle star" || name == "Junk" || name == "Report phishing" ? (Colors.dark ? #ff9288 : #af2933)
+                                        : name == "Archive" || name == "Not junk" ? (Colors.dark ? #74e0af : #10754a)
+                                        : name == "Reply" || name == "Categorize" ? Colors.accent : (Colors.dark ? #8acaff : #1261a4);
+                                    hint: name == "Junk" || name == "Unsnooze" ? root.caption(name) : Toolbar.lookup(name).hint;
+                                    trigger => {
+                                        if (main.menu-indicator && name != "Categorize") { root.open-menu(name, unit.absolute-position.x); }
+                                        else { root.cmd(name); }
+                                    }
+                                }
+                                if main.joined: Rectangle {
+                                    width: 1px; height: 18px; y: 7px;
+                                    background: !unit.hot ? transparent : main.primary ? Colors.paper.transparentize(0.5) : Colors.edge;
+                                }
+                                arrow := Action {
+                                    visible: main.joined; joined: true; chevron: true;
+                                    width: main.joined ? 15px : 0px; height: 32px; primary: main.primary;
+                                    icon: @image-url("icons/drop.svg"); hint: root.caption(name) + " " + @tr("options");
+                                    trigger => { root.open-menu(name, unit.absolute-position.x); }
+                                }
+                            }
                         }
                     }
                 }
+                Rectangle { width: 4px; }
                 more := IconAction { command: "More"; hint: @tr("More actions");
                     trigger => { root.open-menu("More", more.absolute-position.x); } }
             }
@@ -1449,7 +1491,9 @@ export component Desktop inherits Window {
             }
         }
     } }
-    if root.flyout.length > 0 && root.mode == "Mail" && root.form == "": FocusScope {
+    if root.flyout.length > 0 && root.mode == "Mail" && root.form == "": menu-keys := FocusScope {
+        property <string> first-command: root.flyout[0];
+        changed first-command => { if (root.flyout.length > 0) { menu-keys.focus(); } }
         init => { self.focus(); }
         key-pressed(e) => {
             if (e.text == Key.Escape) { root.flyout = []; shortcuts.focus(); return accept; }
@@ -1461,6 +1505,7 @@ export component Desktop inherits Window {
             width: 216px; height: menu.preferred-height;
             background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 6px;
             drop-shadow-blur: 12px; drop-shadow-color: #0003;
+            TouchArea {}
             menu := VerticalLayout { padding: 6px; spacing: 2px;
                 if root.flyout[0] == "Manage quick steps": ScrollView {
                     height: min(300px, root.quick-steps.length * 34px); content-width: self.width;
@@ -1473,10 +1518,9 @@ export component Desktop inherits Window {
                 }
                 for item[j] in root.flyout: VerticalLayout {
                     if item != "" && (root.flyout[0] != "Compose" || j >= root.ribbon-count): Action {
-                        text: item == "Move" ? @tr("Other folder...") : item == "Snooze" && root.flyout[0] != "Compose" ? @tr("Custom...") : root.caption(item); height: 32px;
+                        text: item == "Move" && root.flyout[0] != "Compose" ? @tr("Other folder...") : item == "Snooze" && root.flyout[0] != "Compose" ? @tr("Custom...") : root.caption(item); height: 32px;
                         trigger => {
-                            if (item == "Toggle star" || (item == "Snooze" && root.flyout[0] == "Compose")) { root.open-menu(item, root.anchor); }
-                            else { root.cmd(item); root.flyout = []; }
+                            root.activate-menu-item(item);
                         }
                     }
                 }
@@ -1486,6 +1530,12 @@ export component Desktop inherits Window {
                 if root.flyout[0] == "Compose" && root.tools[0] == "Compose": Action {
                     text: @tr("New event"); trigger => { root.flyout = []; root.cmd("New event"); }
                 }
+            }
+        }
+        // Tab past the final visible action returns to the workspace.
+        FocusScope {
+            changed has-focus => {
+                if (self.has-focus) { root.flyout = []; shortcuts.focus(); }
             }
         }
     }

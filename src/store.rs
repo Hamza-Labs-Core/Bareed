@@ -383,7 +383,8 @@ pub struct Account {
     pub id: String,
     pub email: String,
     pub provider: String,
-    pub folders: Vec<(String, String, String)>,
+    /// Provider id, display name, role and virtual mailbox marker.
+    pub folders: Vec<(String, String, String, bool)>,
     /// The signature new messages, replies and forwards start with.
     pub signature: crate::signature::Signature,
     /// The automatic replies setting last read from or saved to Microsoft
@@ -484,6 +485,15 @@ struct UndoEdit {
 }
 
 impl UndoEdit {
+    fn state(msg: &Value, field: &str) -> Value {
+        match field {
+            "pinned" | "flagged" => json!(msg[field] == true),
+            "flag" if !msg[field].is_object() => json!({"flagStatus": if msg["flagged"] == true {"flagged"} else {"notFlagged"}}),
+            "categories" => json!(crate::categories::names_of(msg)),
+            _ => msg[field].clone(),
+        }
+    }
+
     fn capture(id: &str, action: &Value, before: &Value, after: &Value) -> Option<Self> {
         let (field, inverse) = match action["type"].as_str()? {
             "move" if !before["wakeAt"].is_number() && before["folder"].is_string() =>
@@ -491,7 +501,7 @@ impl UndoEdit {
             "pin" | "unpin" => ("pinned", json!({"type":if before["pinned"] == true {"pin"} else {"unpin"}})),
             "flag" | "unflag" => ("flag", json!({
                 "type":if before["flagged"] == true {"flag"} else {"unflag"},
-                "followUp":before["flag"]
+                "followUp":Self::state(before, "flag")
             })),
             "mark read" | "mark unread" => ("isRead", json!({"type":if before["isRead"] == true {"mark read"} else {"mark unread"}})),
             "categorize" | "uncategorize" => ("categories", json!({
@@ -500,17 +510,40 @@ impl UndoEdit {
             })),
             _ => return None,
         };
-        (before[field] != after[field]).then(|| Self {
-            id: id.to_owned(), field, expected: after[field].clone(), inverse,
+        let expected = Self::state(after, field);
+        (Self::state(before, field) != expected).then(|| Self {
+            id: id.to_owned(), field, expected, inverse,
         })
     }
 }
 
+// A reply may finish after later actions. Reserve its place before sending.
+pub(crate) fn undo_order() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 struct UndoGroup {
+    order: u64,
     edits: Vec<UndoEdit>,
     rule: Option<Value>,
 }
+impl UndoGroup {
+    fn record(self, stack: &mut std::collections::VecDeque<Self>) {
+        let index = stack.partition_point(|g| g.order < self.order);
+        stack.insert(index, self);
+        if stack.len() > 32 { stack.pop_front(); }
+    }
+}
 type MailHistory = std::sync::Arc<Mutex<std::collections::VecDeque<UndoGroup>>>;
+pub(crate) fn physical_folder(role: &str, virtual_folder: bool) -> bool {
+    !virtual_folder && !matches!(role, "label" | "all" | "starred" | "search")
+}
+pub(crate) fn physical_id(config: &Value, id: &str) -> bool {
+    !id.is_empty() && config["folders"].as_array().is_some_and(|folders| folders.iter().any(|f|
+        f["id"] == id && physical_folder(&val(f, "/role"), f["virtual"] == true)))
+}
 mod ribbon;
 
 pub struct Store {
@@ -1192,7 +1225,7 @@ impl Store {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(|f| (val(f, "/id"), val(f, "/name"), val(f, "/role")))
+                    .map(|f| (val(f, "/id"), val(f, "/name"), val(f, "/role"), f["virtual"] == true))
                     .collect(),
             });
         }
@@ -2836,7 +2869,7 @@ impl Store {
         ) {
             return Err("Unknown conversation action".into());
         }
-        self.edit_mail(account, Some((folder, tag)), ids, action)
+        self.edit_mail(account, Some((folder, tag)), ids, action, None, undo_order())
     }
 
     fn history(&self, account: &str) -> MailHistory {
@@ -2868,24 +2901,18 @@ impl Store {
             references.into_iter().map(|r| json!({"field":"reference","op":"equals","value":r})).collect()
         };
         if conditions.is_empty() || !ids.iter().any(|i| i == id) { return Err("No stable conversation ID.".into()); }
-        let rule = json!({"name":format!("Ignore: {}",val(&msg,"/subject")), "mode":"any","enabled":true,"stop":true,
+        let rule = json!({"id":latest_id(),"ignore":true,"name":format!("Ignore: {}",val(&msg,"/subject")), "mode":"any","enabled":true,"stop":true,
             "conditions":conditions,"actions":[{"type":"move","value":trash}]});
-        let saved = self.save_item(account, "Rules", rule)?;
-        match self.conversation_action(account, folder, &tag, &ids, &json!({"type":"move","value":trash})) {
-            Ok((n, _)) if n > 0 => Ok(n),
-            result => {
-                self.remove(account, "Rules", &saved)?;
-                result?;
-                Err("The conversation moved.".into())
-            }
-        }
+        self.edit_mail(account, Some((folder, &tag)), &ids, &json!({"type":"move","value":trash}),
+            Some(rule), undo_order()).map(|(count, _)| count)
     }
 
     pub fn user_mail_action(&self, account: &str, id: &str, action: &Value) -> Result<bool> {
-        self.edit_mail(account, None, &[id.to_owned()], action).map(|(_, recorded)| recorded)
+        self.edit_mail(account, None, &[id.to_owned()], action, None, undo_order()).map(|(_, recorded)| recorded)
     }
 
-    fn edit_mail(&self, account: &str, conversation: Option<(&str, &str)>, ids: &[String], action: &Value) -> Result<(usize, bool)> {
+    fn edit_mail(&self, account: &str, conversation: Option<(&str, &str)>, ids: &[String], action: &Value,
+        rule: Option<Value>, order: u64) -> Result<(usize, bool)> {
         let history = self.history(account);
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
         let mut ids = ids.to_vec();
@@ -2903,6 +2930,9 @@ impl Store {
                     continue;
                 };
                 locked.push((id.as_str(), self.unpack(&bytes)?));
+            }
+            if let Some(rule) = &rule {
+                tx.put(Self::record_key(account, "Rules", &val(rule, "/id")), self.pack(rule))?;
             }
             // The row's conversation may have been merged into another since;
             // locked, as `root` locks, so no merge moves it until this commits.
@@ -2931,14 +2961,14 @@ impl Store {
                     self.write_mail_with(&tx, account, id, Some(old), &msg, &mut ctx)?;
                 }
             }
+            if rule.is_some() && changes.is_empty() { return Err("The conversation moved.".into()); }
             self.flush_batch_ctx(&tx, &mut ctx)?;
             self.commit(tx)?;
             Ok((covered, changes))
         })?;
         let recorded = !changes.is_empty();
         if recorded {
-            if stack.len() == 32 { stack.pop_front(); }
-            stack.push_back(UndoGroup { edits: changes, rule: None });
+            UndoGroup { order, edits: changes, rule }.record(&mut stack);
         }
         Ok((count, recorded))
     }
@@ -2948,6 +2978,14 @@ impl Store {
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
         let group = stack.back().ok_or("Nothing to undo.")?;
         let changes = &group.edits;
+        if changes.iter().any(|edit| edit.field == "folder") {
+            let config = self.config(account)?;
+            if changes.iter().any(|edit| edit.field == "folder" && !config["folders"].as_array()
+                .is_some_and(|folders| folders.iter().any(|f| f["id"] == edit.inverse["value"]))) {
+                stack.pop_back();
+                return Err("The original folder no longer exists.".into());
+            }
+        }
         // Capture order was sorted by record key. Lock every message before
         // touching indexes and enqueue normal provider actions in this commit.
         let result = self.retrying(|| {
@@ -2957,7 +2995,7 @@ impl Store {
                     return Ok(false);
                 };
                 let old = self.unpack(&raw)?;
-                if old["pendingPurge"].is_string() || old[change.field] != change.expected {
+                if old["pendingPurge"].is_string() || UndoEdit::state(&old, change.field) != change.expected {
                     return Ok(false);
                 }
             }
@@ -5151,8 +5189,9 @@ impl Store {
                 json!({"flagStatus":if value == true {"flagged"} else {"notFlagged"}})
             }
         });
-        let changed_date = follow_up.as_ref().is_some_and(|flag| msg["flag"] != *flag);
-        if msg[field] != value || changed_date {
+        let changed_date = follow_up.as_ref().is_some_and(|flag| UndoEdit::state(msg, "flag") != *flag);
+        let changed = UndoEdit::state(msg, field) != value;
+        if changed || changed_date {
             if let Some(flag) = follow_up { msg["flag"] = flag; }
             if matches!(field, "folder" | "isRead") {
                 msg["localEdit"] = json!(uid());
@@ -5165,7 +5204,7 @@ impl Store {
                 Self::should_queue_mail_category(&provider, &val(action, "/value"))
             } else if field == "pinned" {
                 self.account_meta(ctx, account).provider.as_deref() == Some("imap")
-            } else if action_type == "classify" {
+            } else if action_type == "classify" || (field == "flagged" && !changed) {
                 self.account_meta(ctx, account).provider.as_deref() == Some("outlook")
             } else {
                 true

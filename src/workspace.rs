@@ -608,10 +608,28 @@ impl Workspace {
         folders.insert(0, folder.to_owned());
         folders.truncate(5);
     }
-    fn recent_folders(&self) -> Vec<&(String, String, String)> {
+    fn destinations<'a>(&'a self, action: &str) -> Vec<&'a (String, String, String, bool)> {
+        let account = self.current();
+        if action == "Copy to" && !matches!(account.provider.as_str(), "outlook" | "imap") {
+            return Vec::new();
+        }
+        account.folders.iter().filter(|f| crate::store::physical_folder(&f.2, f.3)
+            && (action != "Sweep" || f.0 != self.folder)
+            && (!(matches!(action, "Quick step" | "Sweep") || account.provider == "proton-native")
+                || !matches!(f.2.as_str(), "sent" | "drafts"))).collect()
+    }
+
+    fn destination(&self, action: &str, name: &str) -> Result<String> {
+        let mut choices = self.destinations(action).into_iter().filter(|f| f.1 == name);
+        let folder = choices.next().ok_or("Choose an available folder.")?;
+        if choices.next().is_some() { return Err("Choose a folder with a unique name.".into()); }
+        Ok(folder.0.clone())
+    }
+
+    fn recent_folders(&self) -> Vec<&(String, String, String, bool)> {
         self.recent_moves.get(&self.current().id).into_iter().flatten()
             .filter(|id| *id != &self.folder)
-            .filter_map(|id| self.current().folders.iter().find(|f| &f.0 == id && f.2 != "label"))
+            .filter_map(|id| self.destinations("Move").into_iter().find(|f| &f.0 == id))
             .take(3).collect()
     }
     fn purge_folder(&self) -> bool {
@@ -816,7 +834,7 @@ impl Workspace {
         ui.set_cal_sync_note(note.into());
     }
     fn sidebar(&self) -> Vec<(String, String, String)> {
-        let mut folders = self.current().folders.clone();
+        let mut folders: Vec<_> = self.current().folders.iter().map(|f| (f.0.clone(), f.1.clone(), f.2.clone())).collect();
         if !folders.iter().any(|f| f.2 == "starred") {
             folders.insert(
                 1.min(folders.len()),
@@ -2144,13 +2162,13 @@ impl Workspace {
             ui.set_ribbon_recents(model(self.recent_folders().iter().map(|f| SharedString::from(f.1.as_str())).collect()));
             ui.set_quick_steps(model(self.current().quick_steps.iter().map(|step| SharedString::from(val(step,"/name"))).collect()));
             ui.set_ribbon_meeting(self.current().provider == "outlook");
-            ui.set_ribbon_copy(matches!(self.current().provider.as_str(), "outlook" | "imap" | "proton"));
+            ui.set_ribbon_copy(!self.destinations("Copy to").is_empty());
             ui.set_ribbon_purge(self.purge_folder());
             ui.set_ribbon_empty(self.current().folders.iter().any(|f| f.0 == self.folder &&
-                !matches!(f.2.as_str(), "all" | "starred" | "label" | "search"))
+                crate::store::physical_folder(&f.2, f.3))
                 && (self.current().provider != "proton-native" || self.purge_folder()));
             ui.set_ribbon_snooze(if self.in_inbox() { "Snooze" } else if self.folder == "@snoozed"
-                || self.current().folders.iter().any(|(id, name, _)| id == &self.folder &&
+                || self.current().folders.iter().any(|(id, name, _, _)| id == &self.folder &&
                     (name.eq_ignore_ascii_case("Snoozed") || name.eq_ignore_ascii_case("Folders/Snoozed"))) {
                 "Unsnooze"
             } else { "" }.into());
@@ -2235,17 +2253,19 @@ impl Workspace {
             .unwrap_or_default()
     }
     fn step_editor(&mut self, ui: &Desktop, step: Value) -> Result<()> {
-        let folders: Vec<_> = self.current().folders.iter()
-            .filter(|f| !matches!(f.2.as_str(), "label" | "all" | "starred" | "sent" | "drafts")).collect();
+        let folders = self.destinations("Quick step");
         let labels: Vec<_> = folders.iter().map(|f| f.1.as_str()).collect();
         if labels.is_empty() { return Err("No destination folder available.".into()); }
-        let current = folders.iter().find(|f| f.0 == step["destination"]).map(|f| f.1.as_str()).unwrap_or(labels[0]);
+        let selected = folders.iter().find(|f| f.0 == step["destination"]);
+        let missing = step.is_object() && selected.is_none();
+        let current = selected.map(|f| f.1.as_str()).unwrap_or(if missing { "" } else { labels[0] });
         let fields = vec![field("Name", val(&step, "/name")),
             choose_value("First action", &["Mark read", "Mark unread", "Flag", "Reply"],
                 step["first"].as_str().unwrap_or("Mark read").into()),
             choose_value("Then move to (choose Trash to delete)", &labels, current.into())];
         self.draft_base = step;
         self.dialog(ui, "Quick step", fields, None, &["Cancel", "Save"]);
+        if missing { ui.set_status("The previous folder is unavailable. Choose a new destination.".into()); }
         Ok(())
     }
 
@@ -2254,6 +2274,9 @@ impl Workspace {
             if let Some(wait) = self.loading.wait("Reply") { return Err(wait.into()); }
             let step = self.current().quick_steps.get(index.parse::<usize>()?).cloned().ok_or("Quick step no longer exists.")?;
             if self.selected_id.is_empty() { return Err("Select a message first.".into()); }
+            if !self.destinations("Quick step").iter().any(|f| f.0 == step["destination"]) {
+                return Err("Quick step destination is unavailable. Choose a new folder in Manage quick steps.".into());
+            }
             if step["first"] == "Reply" {
                 self.command("Reply", ui)?;
                 self.draft_base["afterReply"] = step;
@@ -2622,10 +2645,12 @@ impl Workspace {
                 }
             }
             "Sweep" => {
+                if !self.current().folders.iter().any(|f| f.0 == self.folder && crate::store::physical_folder(&f.2, f.3)) {
+                    return Err("Choose a physical folder to Sweep.".into());
+                }
                 let sender = val(&v, "/from/emailAddress/address");
                 if sender.trim().is_empty() || v["folder"] != self.folder { return Err("Choose a sender in this folder.".into()); }
-                let mut folders: Vec<_> = self.current().folders.iter().filter(|f| f.0 != self.folder
-                    && !matches!(f.2.as_str(), "label" | "all" | "starred" | "drafts" | "sent")).collect();
+                let mut folders = self.destinations("Sweep");
                 folders.sort_by_key(|f| f.2 != "trash");
                 if folders.is_empty() { return Err("No destination folder available.".into()); }
                 let labels: Vec<_> = folders.iter().map(|f| f.1.as_str()).collect();
@@ -2634,6 +2659,10 @@ impl Workspace {
                 self.draft_base = json!({"folder":self.folder,"sender":sender});
                 self.dialog(ui, action, fields, None, &["Cancel", "Sweep"]);
                 ui.set_form_title(format!("Sweep messages from {sender}").into());
+            }
+            "Edit" if self.section == "Rules" && (v["ignore"] == true || v["conditions"].as_array()
+                .is_some_and(|conditions| conditions.iter().any(|c| matches!(c["field"].as_str(), Some("conversationId" | "reference"))))) => {
+                return Err("Disable or delete this Ignore rule and create a new one from Mail.".into());
             }
             "Edit" if self.section == "Rules" && v["sweep"].is_object() => {
                 return Err("Disable or delete this Sweep rule and create a new one from Mail.".into());
@@ -2647,17 +2676,18 @@ impl Workspace {
             "Empty folder" | "Delete permanently" => {
                 let empty = action == "Empty folder";
                 let purge = self.purge_folder();
-                if !empty && (!purge || self.row_id.is_empty()) { return Err("Choose a message in Trash or Junk.".into()); }
+                if !empty && (!purge || id.is_empty() || v["folder"] != self.folder) { return Err("Choose a message in Trash or Junk.".into()); }
                 let native = self.current().provider == "proton-native";
                 if native && !purge { return Err("Choose Trash or Spam in Proton Mail.".into()); }
                 self.dialog(ui, action, vec![], None, &["Cancel", if purge { "Permanently delete" } else { "Move to Trash" }]);
-                self.draft_base = json!({"op":if native {"proton-purge"} else {"ribbon-delete"},"id":self.row_id,
+                self.draft_base = json!({"op":if native {"proton-purge"} else {"ribbon-delete"},"id":id,
                     "body":{"folder":self.folder,"empty":empty,"purge":purge}});
+                let prompt = format!("Permanently delete \"{}\"? This cannot be undone.", val(&v, "/subject"));
                 ui.set_status(match (empty, purge, native) {
                     (true, true, true) => "Permanently delete every message in this Proton Mail folder?",
                     (true, true, _) => "Permanently delete all messages cached in this folder? This cannot be undone.",
                     (true, false, _) => "Move every message cached in this folder to Trash?",
-                    _ => "Permanently delete the selected message? This cannot be undone.",
+                    _ => prompt.as_str(),
                 }.into());
             }
             "More" => {
@@ -2668,7 +2698,7 @@ impl Workspace {
                 if self.role("inbox").as_deref() == Some(&self.folder) {
                     actions.push("Snooze");
                 } else if self.folder == "@snoozed"
-                    || self.current().folders.iter().any(|(id, name, _)| {
+                    || self.current().folders.iter().any(|(id, name, _, _)| {
                         id == &self.folder
                             && (name.eq_ignore_ascii_case("Snoozed")
                                 || (self.current().provider == "proton"
@@ -2709,14 +2739,11 @@ impl Workspace {
                 return Ok(Some(row.job(&self.folder, json!({"type":"move","value":folder.0}))));
             }
             "Copy to" | "Move" | "Run on folder" => {
-                let fs: Vec<_> = self
-                    .current()
-                    .folders
-                    .iter()
-                    .filter(|f| f.2 != "label")
-                    .filter(|f| self.current().provider != "proton-native" || !matches!(f.2.as_str(), "all" | "starred" | "sent" | "drafts"))
-                    .map(|f| f.1.as_str())
-                    .collect();
+                if action == "Copy to" {
+                    if id.is_empty() || v["pendingPurge"].is_string() { return Err("Select an available message first.".into()); }
+                    self.draft_base = json!({"id":id});
+                }
+                let fs: Vec<_> = self.destinations(action).into_iter().map(|f| f.1.as_str()).collect();
                 if fs.is_empty() {
                     return Err("No folders available".into());
                 }
@@ -3103,19 +3130,14 @@ impl Workspace {
                 return Ok(None);
             }
             "Quick step" => {
-                let mut choices = self.current().folders.iter().filter(|folder| folder.1 == f(2));
-                let folder = choices.next().ok_or("Choose a folder.")?;
-                if choices.next().is_some() { return Err("Choose a folder with a unique name.".into()); }
-                let mut step = json!({"name":f(0),"first":f(1),"destination":folder.0});
+                let folder = self.destination(&form, &f(2))?;
+                let mut step = json!({"name":f(0),"first":f(1),"destination":folder});
                 if self.draft_base["id"].is_string() { step["id"] = self.draft_base["id"].clone(); }
                 return Ok(Some(json!({"op":"save-step","body":step})));
             }
             "Sweep" => {
                 let mut spec = self.draft_base.clone();
-                let mut destinations = self.current().folders.iter().filter(|folder| folder.1 == f(1));
-                let destination = destinations.next().ok_or("Folder no longer available.")?;
-                if destinations.next().is_some() { return Err("Choose a folder with a unique name.".into()); }
-                spec["destination"] = json!(destination.0);
+                spec["destination"] = json!(self.destination(&form, &f(1))?);
                 spec["scope"] = json!(f(0));
                 spec["always"] = json!(f(2) == "Yes");
                 return Ok(Some(json!({"op":"sweep","body":spec})));
@@ -3156,15 +3178,9 @@ impl Workspace {
                 })));
             }
             "Copy to" | "Move" | "Run on folder" => {
-                let target = self
-                    .current()
-                    .folders
-                    .iter()
-                    .find(|v| v.1 == f(0))
-                    .ok_or("Folder is no longer available")?
-                    .0
-                    .clone();
+                let target = self.destination(&form, &f(0))?;
                 if form == "Copy to" {
+                    let id = val(&self.draft_base, "/id");
                     if id.is_empty() { return Err("Select a message first.".into()); }
                     return Ok(Some(json!({"op":"copy-message","id":id,"body":{"value":target}})));
                 }
@@ -4650,17 +4666,17 @@ fn follow_up(action: &str, today: NaiveDate, custom: Option<NaiveDate>) -> Resul
         "Flag no date" => return Ok(json!({"type":"flag","followUp":{"flagStatus":"flagged"}})),
         "Clear flag" => return Ok(json!({"type":"unflag"})),
         "Mark complete" => return Ok(json!({"type":"unflag","followUp":{"flagStatus":"complete",
-            "completedDateTime":{"dateTime":chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"}}})),
+            "completedDateTime":{"dateTime":chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S.0000000").to_string(),"timeZone":"UTC"}}})),
         _ => return Err("Unknown follow-up action.".into()),
     };
-    let date = |day: NaiveDate| json!({"dateTime":format!("{day}T00:00:00"),"timeZone":"UTC"});
+    let date = |day: NaiveDate| json!({"dateTime":format!("{day}T00:00:00.0000000"),"timeZone":"UTC"});
     Ok(json!({"type":"flag","followUp":{"flagStatus":"flagged","startDateTime":date(today.min(due)),"dueDateTime":date(due)}}))
 }
 
 /// Actions on the picked list row: they need the rows of the view shown.
 const ROW_ACTIONS: &[&str] = &[
     "Tomorrow 08:00", "Monday 08:00", "Recent 1", "Recent 2", "Recent 3",
-    "Empty folder", "Delete permanently", "Ignore conversation",
+    "Empty folder", "Ignore conversation",
     "Flag custom", "Flag today", "Flag tomorrow", "Flag this week", "Flag next week", "Flag no date", "Mark complete", "Clear flag",
     "Pin", "Unpin", "Junk", "Not junk", "Archive", "Trash", "Toggle read", "Toggle star", "Mark read", "Mark unread", "Move", "More", "Delete",
     "Snooze", "Unsnooze",
@@ -4668,6 +4684,7 @@ const ROW_ACTIONS: &[&str] = &[
 /// Actions on the item the reading pane shows (for mail, the focused
 /// message): they need its detail, not the one shown before it.
 const DETAIL_ACTIONS: &[&str] = &[
+    "Delete permanently",
     "Block sender", "Sweep", "Reply with meeting", "Forward as attachment", "Copy to", "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
     "Download attachments", "Categorize", "Download pictures", "Always allow pictures", "Block pictures", "Edit time", "Send now",
     "Cancel send", "Cancel & edit",
@@ -5045,7 +5062,7 @@ mod list_target_tests {
             id: "a1".into(),
             email: "me@example.test".into(),
             provider: "imap".into(),
-            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into())],
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
             ..Default::default()
         };
         let mut w = Workspace::new(reader, vec![account]).unwrap();
@@ -5138,7 +5155,7 @@ mod sidebar_tests {
         let store = std::sync::Arc::new(crate::store::Store::open(tmp.path()).unwrap());
         let ui = Desktop::new().unwrap();
         let reader = crate::reader::Reader::new(store, ui.as_weak());
-        let f = |id: &str, name: &str, role: &str| (id.to_string(), name.to_string(), role.to_string());
+        let f = |id: &str, name: &str, role: &str| (id.to_string(), name.to_string(), role.to_string(), false);
         // Outlook lists top-level folders alphabetically, then subfolders.
         let account = Account {
             id: "a1".into(),
@@ -5782,13 +5799,13 @@ mod view_tests {
         for (command, expected) in [("Flag today", "2026-12-30"), ("Flag tomorrow", "2026-12-31"),
             ("Flag this week", "2027-01-03"), ("Flag next week", "2027-01-10"), ("Flag custom", "2026-12-30")] {
             let change = follow_up(command, today, Some(today)).unwrap();
-            assert_eq!(change["followUp"]["dueDateTime"]["dateTime"], format!("{expected}T00:00:00"));
+            assert_eq!(change["followUp"]["dueDateTime"]["dateTime"], format!("{expected}T00:00:00.0000000"));
             v.store.user_mail_action("a", "a", &change).unwrap();
         }
         for command in ["Flag no date", "Mark complete", "Clear flag"] {
             v.store.user_mail_action("a", "a", &follow_up(command, today, None).unwrap()).unwrap();
             v.store.undo_mail("a").unwrap();
-            assert_eq!(v.store.record("a", "Mail", "a").unwrap()["flag"]["dueDateTime"]["dateTime"], "2026-12-30T00:00:00");
+            assert_eq!(v.store.record("a", "Mail", "a").unwrap()["flag"]["dueDateTime"]["dateTime"], "2026-12-30T00:00:00.0000000");
         }
     }
 
@@ -5799,9 +5816,12 @@ mod view_tests {
         v.w.remember_move("other", "Inbox");
         assert_eq!(v.w.recent_folders().iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["Archive", "Trash"]);
         v.command("Copy to").unwrap();
+        v.w.selected_id = "other".into();
         let job = v.w.submit("Apply", &v.ui).unwrap().unwrap();
         assert_eq!(job["op"], "copy-message");
         assert_eq!(job["id"], "a");
+        v.w.selected_id.clear();
+        assert!(v.command("Copy to").is_err());
     }
 
     #[test]
@@ -5825,6 +5845,121 @@ mod view_tests {
     }
 
     #[test]
+    fn ribbon_permanent_delete_confirms_the_open_thread_member() {
+        let mut v = View::new(true, &[
+            ("b", message("Older note", "Ann", "2026-12-09T09:00:00Z", "<b@x>", "")),
+            ("a", message("Re: Older note", "Bo", "2026-12-10T09:00:00Z", "<a@x>", "<b@x>")),
+        ]);
+        v.w.folder = "Trash".into();
+        v.w.row_id = "a".into();
+        v.w.selected_id = "b".into();
+        v.w.selected = json!({"id":"b","subject":"Older note","folder":"Trash"});
+        v.command("Delete permanently").unwrap();
+        assert!(v.ui.get_status().contains("Older note"));
+        v.w.selected_id = "a".into();
+        let req = v.w.submit("Permanently delete",&v.ui).unwrap().unwrap();
+        assert_eq!(req["id"],"b");
+        v.w.selected_id.clear();
+        assert!(v.command("Delete permanently").is_err());
+        assert!(DETAIL_ACTIONS.contains(&"Delete permanently"));
+    }
+
+    #[test]
+    fn ribbon_virtual_folders_and_deleted_reply_destinations_are_unavailable() {
+        let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        v.w.accounts[0].folders.push(("gmail".into(),"Important".into(),"".into(),true));
+        for action in ["Sweep","Quick step","Copy to"] {
+            assert!(v.w.destination(action,"Important").is_err());
+        }
+        v.w.accounts[0].quick_steps = vec![json!({"first":"Reply","destination":"deleted"})];
+        assert!(v.command("Quick step 0").unwrap_err().contains("unavailable"));
+        assert_eq!(v.ui.get_form(),"");
+        v.w.folder = "gmail".into();
+        assert!(v.command("Sweep").unwrap_err().contains("physical"));
+    }
+
+    #[test]
+    fn ribbon_destinations_validate_the_same_choices_at_submit() {
+        let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        for role in ["label","all","starred","search"] {
+            v.w.accounts[0].folders.push((role.into(),"Trash".into(),role.into(),false));
+        }
+        for action in ["Quick step","Sweep","Copy to","Move"] {
+            assert_eq!(v.w.destination(action,"Trash").unwrap(), "Trash");
+        }
+        assert!(v.w.destination("Sweep","Inbox").is_err());
+        v.w.accounts[0].folders.push(("duplicate".into(),"Trash".into(),"".into(),false));
+        assert!(v.w.destination("Copy to","Trash").is_err());
+        v.w.step_editor(&v.ui,json!({"id":"step","name":"File","first":"Flag","destination":"deleted"})).unwrap();
+        assert!(v.ui.get_status().contains("unavailable"));
+        assert!(v.w.submit("Save",&v.ui).is_err());
+        v.w.fields[2].value = "Archive".into();
+        assert_eq!(v.w.submit("Save",&v.ui).unwrap().unwrap()["body"]["destination"],"Archive");
+        for provider in ["proton","proton-native"] {
+            v.w.accounts[0].provider = provider.into();
+            assert!(v.w.destinations("Copy to").is_empty());
+        }
+    }
+
+    #[test]
+    fn ribbon_ignore_conditions_cannot_be_overwritten_by_rule_editor() {
+        let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        v.w.section = "Rules".into();
+        for field in ["reference","conversationId"] {
+            v.w.selected = json!({"conditions":[{"field":field}]});
+            assert!(v.command("Edit").unwrap_err().contains("Ignore"));
+        }
+    }
+
+    #[test]
+    fn ribbon_more_submenus_restore_escape_and_shortcuts() {
+        use slint::{ComponentHandle, platform::{Key, WindowEvent, update_timers_and_animations}};
+        let v = View::new(false, &[]);
+        let ui = &v.ui;
+        ui.show().unwrap();
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let hits = count.clone();
+        ui.on_shortcut(move |_, _, _, _, _| { hits.set(hits.get() + 1); "Handled".into() });
+        let press = |text: slint::SharedString| {
+            update_timers_and_animations();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        for name in ["Quick steps","Move","Junk","Not junk","Snooze","Toggle star","Reply","Trash"] {
+            ui.invoke_open_menu("More".into(), 0.);
+            update_timers_and_animations();
+            ui.invoke_activate_menu_item(name.into());
+            assert!(ui.get_flyout().row_count() > 0);
+            assert_ne!(ui.get_flyout().row_data(0).unwrap(), "Compose");
+            press(Key::Escape.into());
+            assert_eq!(ui.get_flyout().row_count(), 0);
+        }
+        ui.invoke_open_menu("More".into(), 0.);
+        update_timers_and_animations();
+        ui.invoke_activate_menu_item("Print".into());
+        press("x".into());
+        assert_eq!(count.get(), 1);
+        ui.invoke_open_menu("Junk".into(), 0.);
+        for _ in 0..5 {
+            if ui.get_flyout().row_count() == 0 { break; }
+            press(Key::Tab.into());
+            update_timers_and_animations();
+        }
+        assert_eq!(ui.get_flyout().row_count(), 0);
+        ui.invoke_open_menu("More".into(), 0.);
+        ui.set_form("Example".into());
+        update_timers_and_animations();
+        assert_eq!(ui.get_flyout().row_count(), 0);
+        ui.set_form("".into());
+        update_timers_and_animations();
+        ui.invoke_open_menu("More".into(), 0.);
+        ui.set_mode("Settings".into());
+        update_timers_and_animations();
+        assert_eq!(ui.get_flyout().row_count(), 0);
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn ribbon_order_collapse_and_render() {
         use slint::ComponentHandle;
         let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
@@ -5833,7 +5968,7 @@ mod view_tests {
         let commands: Vec<_> = ui.get_ribbon_commands().iter().map(|s| s.to_string()).collect();
         assert_eq!(commands, ["Compose", "Trash", "Archive", "Sweep", "Move", "Junk", "Report phishing", "Reply", "Quick steps", "Mark read",
                               "Categorize", "Toggle star", "Pin", "Snooze", "Print", "Undo"]);
-        for (size, width, count, labels) in [("wide", 2240, 16, 16), ("medium", 1440, 16, 6), ("narrow", 870, 14, 1)] {
+        for (size, width, count, labels) in [("wide", 2240, 16, 16), ("medium", 1440, 16, 8), ("narrow", 870, 14, 1)] {
             ui.window().set_size(slint::PhysicalSize::new(width, 680));
             for dark in [false, true] {
                 ui.set_dark(dark);
@@ -5842,6 +5977,14 @@ mod view_tests {
                 assert_eq!(shot.width(), width);
                 assert_eq!(ui.get_ribbon_count(), count, "{size}");
                 assert_eq!(ui.get_ribbon_labels(), labels, "{size}");
+                // With all labels visible the commands should occupy only
+                // their natural width, including the trailing More button.
+                if size == "wide" {
+                    for y in 40..82 {
+                        let row = &shot.as_slice()[(y * width) as usize..((y + 1) * width) as usize];
+                        assert!(row[1950..].iter().all(|p| *p == row[0]), "wide ribbon stretched");
+                    }
+                }
                 if let Some(dir) = std::env::var_os("BAREED_RIBBON_SHOTS") {
                     let theme = if dark { "dark" } else { "light" };
                     let start = 39 * width as usize * 4;

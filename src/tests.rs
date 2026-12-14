@@ -8587,7 +8587,10 @@ fn ribbon_ignore_matches_replies_but_never_a_reused_subject() {
     let mut first = mail("Trip");
     first["internetMessageId"] = json!("<first@x>");
     store.ingest("sample", "first", first, &[]).unwrap();
-    assert_eq!(store.ignore_conversation("sample", "Inbox", "first", "Trash").unwrap(), 1);
+    let result = jobs::execute(&store, "sample", json!({"op":"ignore-conversation","id":"first",
+        "body":{"folder":"Inbox","trash":"Trash"}})).unwrap();
+    assert_eq!(result["undoable"], true);
+    assert_eq!(store.record("sample","Mail","first").unwrap()["folder"], "Trash");
     let rules = store.rules("sample").unwrap();
     let mut reply = mail("Re: Trip");
     reply["inReplyTo"] = json!("<first@x>");
@@ -8595,6 +8598,14 @@ fn ribbon_ignore_matches_replies_but_never_a_reused_subject() {
     store.ingest("sample", "other", mail("Trip"), &rules).unwrap();
     assert_eq!(store.record("sample", "Mail", "reply").unwrap()["folder"], "Trash");
     assert_eq!(store.record("sample", "Mail", "other").unwrap()["folder"], "Inbox");
+    store.undo_mail("sample").unwrap();
+    assert_eq!(store.record("sample","Mail","first").unwrap()["folder"], "Inbox");
+    let rules = store.rules("sample").unwrap();
+    assert!(rules.is_empty());
+    let mut later = mail("Re: Trip");
+    later["inReplyTo"] = json!("<first@x>");
+    store.ingest("sample", "later", later, &rules).unwrap();
+    assert_eq!(store.record("sample","Mail","later").unwrap()["folder"], "Inbox");
 }
 
 #[test]
@@ -8652,4 +8663,154 @@ fn ribbon_quick_step_survives_reopen_and_undo_restores_both_fields() {
     let row = store.record("quick-test","Mail","m").unwrap();
     assert_eq!(row["folder"], "Inbox");
     assert_eq!(row["isRead"], false);
+}
+
+#[test]
+fn ribbon_sweep_keeps_newest_live_and_skips_missing_folders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    folder_fixture(&s, "sample");
+    for day in 1..=4 {
+        let mut msg = mail("notice");
+        msg["receivedDateTime"] = json!(format!("2026-12-0{day}T00:00:00Z"));
+        if day == 3 { msg["pendingPurge"] = json!("queued"); }
+        if day == 4 { msg["wakeAt"] = json!(2000000000); }
+        s.ingest("sample", &day.to_string(), msg, &[]).unwrap();
+    }
+    let mut spec = json!({"folder":"Inbox","destination":"Trash","sender":"service@example.test",
+        "scope":"Keep latest","always":true});
+    assert_eq!(s.sweep("sample", &spec, false, 0).unwrap(), 1);
+    assert_eq!(s.record("sample","Mail","1").unwrap()["folder"], "Trash");
+    for id in ["2","3","4"] { assert_eq!(s.record("sample","Mail",id).unwrap()["folder"], "Inbox"); }
+    for missing in ["Inbox", "Trash"] {
+        folder_fixture(&s, "sample");
+        let mut config = s.config("sample").unwrap();
+        config["folders"].as_array_mut().unwrap().retain(|f| f["id"] != missing);
+        s.save_config("sample", &config).unwrap();
+        s.run_sweeps("sample", 0).unwrap();
+        assert!(s.sweep("sample", &spec, false, 0).is_err());
+    }
+    spec["destination"] = json!("foo");
+    spec["scope"] = json!("All messages");
+    s.sweep("sample", &spec, false, 0).unwrap();
+    s.ingest("sample", "later", mail("notice"), &[]).unwrap();
+    s.run_sweeps("sample", 0).unwrap();
+    assert_eq!(s.record("sample","Mail","later").unwrap()["folder"], "foo");
+}
+
+#[test]
+fn ribbon_undo_rejects_missing_folder_and_ignores_default_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    folder_fixture(&s, "a");
+    let mut msg = mail("Trip");
+    msg["categories"] = Value::Null;
+    s.ingest("a","m",msg,&[]).unwrap();
+    for action in [json!({"type":"unpin"}), json!({"type":"uncategorize","value":"Blue"})] {
+        assert!(!s.user_mail_action("a","m",&action).unwrap());
+        assert!(s.undo_mail("a").is_err());
+        assert!(s.pending("a").unwrap().is_empty());
+    }
+    s.user_mail_action("a","m",&json!({"type":"move","value":"Trash"})).unwrap();
+    let mut config = s.config("a").unwrap();
+    config["folders"].as_array_mut().unwrap().retain(|f| f["id"] != "Inbox");
+    s.save_config("a",&config).unwrap();
+    assert!(s.undo_mail("a").is_err());
+    assert_eq!(s.record("a","Mail","m").unwrap()["folder"],"Trash");
+}
+
+#[test]
+fn ribbon_delayed_reply_preserves_newer_undo_and_queue_order() {
+    let (local, _local_rx) = mpsc::sync_channel(8);
+    let (provider, _provider_rx) = mpsc::sync_channel(8);
+    let (toggles, rx) = mpsc::sync_channel(8);
+    let queues = WorkQueues { local, provider, toggles };
+    for op in ["sweep","ignore-conversation","run-step","undo-mail"] {
+        assert!(queues.submit(Work { account:"sample".into(), view:0, form:0,
+            request:json!({"op":op}), category_toggle:None, _files:vec![] }, "sample"));
+        assert_eq!(rx.try_recv().unwrap().request["op"], op);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    folder_fixture(&s,"sample");
+    s.ingest("sample","m",mail("Trip"),&[]).unwrap();
+    let order = store::undo_order();
+    s.user_mail_action("sample","m",&json!({"type":"mark read"})).unwrap();
+    s.run_ordered_step("sample","m",&json!({"first":"Reply","destination":"Trash"}),order).unwrap();
+    s.undo_mail("sample").unwrap();
+    let msg = s.record("sample","Mail","m").unwrap();
+    assert_eq!(msg["isRead"],false);
+    assert_eq!(msg["folder"],"Trash");
+    s.undo_mail("sample").unwrap();
+    assert_eq!(s.record("sample","Mail","m").unwrap()["folder"],"Inbox");
+}
+
+#[test]
+fn ribbon_copy_job_rejects_proton_and_virtual_folders_before_network() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    for (provider, role) in [("proton","trash"),("proton-native","trash"),("imap","label"),
+        ("imap","all"),("outlook","search"),("imap","starred")] {
+        s.save_config("a",&json!({"id":"a","provider":provider,"folders":[{"id":"dest","role":role}]})).unwrap();
+        let err = jobs::execute(&s,"a",json!({"op":"copy-message","id":"m","body":{"value":"dest"}})).unwrap_err();
+        assert!(err.to_string().contains("No supported destination"),"{err}");
+    }
+}
+
+#[test]
+fn ribbon_virtual_provider_folders_are_never_sweep_or_copy_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    folder_fixture(&s,"a");
+    let mut config = s.config("a").unwrap();
+    config["folders"].as_array_mut().unwrap().push(json!({"id":"gmail","name":"Important","role":"","virtual":true}));
+    s.save_config("a",&config).unwrap();
+    assert!(s.accounts().unwrap()[0].folders.last().unwrap().3);
+    for (source,destination) in [("gmail","Trash"),("Inbox","gmail"),("Inbox","Labels/X")] {
+        let spec = json!({"folder":source,"destination":destination,"scope":"All messages","sender":"service@example.test"});
+        assert!(s.sweep("a",&spec,false,0).is_err());
+    }
+    for (first,destination) in [("Reply","gmail"),("Flag","Labels/X"),("Flag","gone"),("unknown","Trash")] {
+        let step = json!({"first":first,"destination":destination,"name":"bad"});
+        assert!(jobs::execute(&s,"a",json!({"op":"save-step","body":step})).is_err());
+        assert!(s.run_quick_step("a","m",&step).is_err());
+    }
+    let mut msg = mail("removing");
+    msg["pendingPurge"] = json!("job");
+    s.ingest("a","m",msg,&[]).unwrap();
+    for (destination,reason) in [("gmail","No supported destination"),("Trash","being deleted")] {
+        let err = jobs::execute(&s,"a",json!({"op":"copy-message","id":"m","body":{"value":destination}})).unwrap_err();
+        assert!(err.to_string().contains(reason),"{err}");
+    }
+}
+
+#[test]
+fn ribbon_flag_defaults_and_local_date_edits_do_not_queue_binary_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Store::open(tmp.path()).unwrap();
+    folder_fixture(&s,"a");
+    s.ingest("a","m",mail("notice"),&[]).unwrap();
+    assert!(!s.user_mail_action("a","m",&json!({"type":"unflag"})).unwrap());
+    assert!(s.pending("a").unwrap().is_empty());
+    assert!(s.undo_mail("a").is_err());
+    assert!(s.user_mail_action("a","m",&json!({"type":"flag"})).unwrap());
+    assert_eq!(s.pending("a").unwrap().len(),1);
+    let flag = json!({"flagStatus":"flagged","dueDateTime":{"dateTime":"2026-12-30T00:00:00.0000000","timeZone":"UTC"}});
+    assert!(s.user_mail_action("a","m",&json!({"type":"flag","followUp":flag})).unwrap());
+    s.undo_mail("a").unwrap();
+    assert_eq!(s.pending("a").unwrap().len(),1);
+    assert_eq!(s.record("a","Mail","m").unwrap()["flag"],json!({"flagStatus":"flagged"}));
+}
+
+#[test]
+fn ribbon_reply_result_preserves_send_notice_and_reports_only_actual_moves() {
+    let step = json!({"first":"Reply","destination":"Trash"});
+    for filed in [Ok(true),Ok(false),Err("Destination removed.".into())] {
+        let moved = matches!(filed,Ok(true));
+        let outcome = jobs::reply_step_result("m",&json!(1),&json!("Provider notice"),&step,filed);
+        assert_eq!(outcome["notice"],"Provider notice");
+        assert_eq!(outcome["undoable"],moved);
+        assert_eq!(outcome["movedTo"] == "Trash",moved);
+        assert_eq!(val(&outcome,"/note").contains("original filed"),moved);
+    }
 }

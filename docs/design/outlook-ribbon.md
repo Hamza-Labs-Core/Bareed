@@ -27,7 +27,7 @@ The baseline uses a fixed icon strip with a separate invitation variant. Its Act
 
 ## Implementation and provider boundaries
 
-The header below the title bar uses the mail selection and keeps invitation responses in the reading pane. Tab reaches the main and split actions independently. Space or Enter activates them. Escape closes the menu. The trailing More menu includes overflow commands and the previous message actions dialog. With no selection, New mail, New folder and Undo remain available. Apps is omitted.
+The ribbon groups 32 px controls at the start of the row. Labels collapse progressively, with More immediately after the last visible control. The header below the title bar uses the mail selection and keeps invitation responses in the reading pane. Tab reaches the main and split actions independently. Space or Enter activates them. Escape closes the menu. The trailing More menu includes overflow commands and the previous message actions dialog. With no selection, New mail, New folder and Undo remain available. Apps is omitted.
 
 | Action | Behavior |
 | --- | --- |
@@ -35,8 +35,8 @@ The header below the title bar uses the mail selection and keeps invitation resp
 | Delete | Moves the selected row to Trash. Ignore moves this folder's thread and adds an Inbox rule using a Graph conversation ID or RFC reply references. A matching subject alone will never trigger it. |
 | Permanent deletion | Trash and Junk use folder capability checks and the existing queue. Empty folder operates on cached mail and preserves subfolders. Native Proton uses its own server purge in Trash or Spam, including uncached messages for Empty folder. |
 | Archive | Uses the existing role lookup. Gmail archive mapping remains in the separate archive change. |
-| Sweep | Selects a sender in one physical folder, skips snoozed and pending purge records, and moves to a destination including Trash. Keep latest uses receipt times. Older than ten days uses a strict elapsed-time cutoff. Always rules are client-side and run after mail sync, with moves sent through the existing queue. Disable or delete in Rules. |
-| Move and copy | Three recent destinations from successful moves in this session are shown per account. Copy acts on the open message using Microsoft Graph or IMAP UID COPY, including Bridge. The provider refresh supplies the new record. Native Proton copy is unavailable. |
+| Sweep | Selects a sender in one physical folder, skips snoozed and pending purge records, and moves to a destination including Trash. Keep latest compares receipt times after checking eligibility under record locks. Automatic runs skip missing source or destination folders. Older than ten days uses a strict elapsed-time cutoff. Always rules are client-side and run after mail sync, with moves sent through the existing queue. Disable or delete in Rules. |
+| Move and copy | Three recent destinations from successful moves in this session are shown per account. Copy acts on the open message using Microsoft Graph or IMAP UID COPY into physical folders. The provider refresh supplies the new record. Both Proton connections omit Copy because Bridge can relocate the original. |
 | Junk | Junk and Not junk dispatch role-based moves. Block sender adds a local sender rule. Provider abuse reporting and safe sender preferences are separate from these moves. |
 | Phishing | Explicit confirmation sends the open message ID to [Microsoft Graph reportMessage](https://learn.microsoft.com/en-us/graph/api/message-reportmessage?view=graph-rest-1.0) without moving the message. Other providers direct the user to webmail and, where possible, offer a clearly labelled move to Junk. |
 | Reply | Reply all, Forward and Forward as attachment. The latter builds an EML from the cached message in the worker, so it is a reconstruction. Meeting replies open a Microsoft event editor with recipients and subject. |
@@ -44,7 +44,7 @@ The header below the title bar uses the mail selection and keeps invitation resp
 | Read, categories, snooze, print | Existing command handlers, including next morning, Monday morning and custom snooze times. |
 | Flags | Week presets end on Sunday. Graph receives the follow-up object. Other providers receive a binary flag, with dates and completion held locally. |
 | Pin | A reserved sort range promotes messages and threads while preserving member chronology and date search. IMAP stores BareedPinned on writable keyword-capable mailboxes. Graph, Bridge, native Proton and servers without keyword support use local state. |
-| Undo | Up to 32 action groups per account in memory. Moves including Trash and Archive, flags, pins, read state, individual category changes, Sweep and quick-step filing use ordinary provider operations for their inverses. A stale group is discarded if a touched field changed. Undo of an Always sweep removes its unchanged rule and reverses the original moves only. Undo does not retract reports, sends or purges, or restore timers. |
+| Undo | Up to 32 action groups per account in memory. Moves including Trash and Archive, flags, pins, read state, individual category changes, Sweep and quick-step filing use ordinary provider operations for their inverses. A stale group is discarded if a touched field changed or the original folder disappeared. Undo of Ignore or an Always sweep removes its unchanged rule and reverses the original moves only. Undo does not retract reports, sends or purges, or restore timers. |
 
 ### Rendering
 
