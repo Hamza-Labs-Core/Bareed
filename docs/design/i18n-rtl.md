@@ -218,8 +218,8 @@ Another builder is converting toolbars to icon buttons with tooltips on `t3/icon
 - **Problem:** Bareed's `renderer-software` uses `fontique` + `parley` + `swash`. Windows (`Segoe UI`, `Arial`, `Tahoma`) and macOS (`SF Arabic`, `Geeza Pro`) include Arabic fonts, but minimal Linux distributions and headless CI runners may not.
 - **Asset:** Vendor **Noto Sans Arabic** variable font (`NotoSansArabic-Variable.ttf`, `wght` 100–900, `wdth` 62.5–100) from Google Fonts / `notofonts/arabic` under the **SIL Open Font License 1.1**:
   - Path: `assets/fonts/NotoSansArabic-Variable.ttf` (~845 KB — single variable TrueType file covering Regular, Medium, SemiBold, and Bold weights used across `desktop.slint`).
-  - License: `assets/fonts/OFL.txt` committed alongside the font.
-  - Note: a vendored font is a static asset, not a third-party executable binary; it is embedded via `include_bytes!` inside `src/i18n.rs` so the single-binary installer needs no extra files.
+  - License: `assets/fonts/OFL.txt` committed alongside the font, and copied as `OFL-NotoSansArabic.txt` into every packaged installer (`windows-x64`, `macos-arm64` `Bareed.app/Contents/Resources/`, `linux-x64`) by `xtask` and verified by `xtask test-setup`.
+  - Note: a vendored font is a static asset, not a third-party executable binary; it is embedded via `include_bytes!` inside `src/i18n.rs`.
 - **Registration & fallback:**
   - Enable `unstable-fontique-012` on `slint` in `Cargo.toml`.
   - At startup (and via `std::sync::Once` in headless tests), register `NotoSansArabic-Variable.ttf` into `slint::fontique_012::shared_collection()` and append its `FamilyId` to:
@@ -252,9 +252,9 @@ Implemented in `src/search.rs` (shared by `src/store.rs` indexing & matching, pl
    - Normalize free-text words, `from:`, `to:`, and `subject:` terms with `search::normalize`.
    - Normalize query error messages via `i18n::tr_fmt`.
 3. **Store index (`src/store.rs`):**
-   - `Store::tokens` hashes 3-char windows of `search::normalize(text)`.
-   - `Store::matches` compares normalized `title`, `sender`, `address`, and `to` against normalized filter terms.
-   - Bump the search index completion marker from `"search-index"` to `"search-index-v2"` so existing profiles seamlessly backfill normalized trigrams on the background indexer thread (never on the UI thread), while fresh empty profiles mark it complete immediately.
+   - `Store::tokens` hashes 3-char windows of `search::normalize(text)` into a versioned `"search2"` posting namespace (separate from v1 `"search"` postings so mixed ASCII+Arabic messages such as `"Report أحمد"` are never skipped during migration).
+   - `Store::unlist_inner` deletes both `"search2"` keys and legacy v1 `"search"` keys, and the background `search-index-v2` migration sweeps any remaining orphaned v1 `"search"` keys before marking `settings/search-index-v2` complete.
+   - `Store::matches` compares normalized `title`, `sender`, `address`, and `to` against normalized filter terms; `category:` applies `search::normalize_category` (Unicode case-fold + Arabic normalization) symmetrically to both query and stored category names.
 
 ---
 
@@ -266,33 +266,19 @@ Implemented in `src/search.rs` (shared by `src/store.rs` indexing & matching, pl
   - Arabic uses standard Gregorian month names (`يناير، فبراير، مارس، أبريل، مايو، يونيو، يوليو، أغسطس، سبتمبر، أكتوبر، نوفمبر، ديسمبر`) and weekday names (`الاثنين، الثلاثاء، الأربعاء، الخميس، الجمعة، السبت، الأحد`).
 - **Numerals:** Use Western Arabic digits (`0–9`) for UI dates, times, and counters (standard in Outlook Arabic and modern Arabic desktop software), while accepting Arabic-Indic digits (`٠–٩` / `۰–۹`) in search and year input.
 - **First day of week & Hijri calendar:**
-  - Phase 1 keeps the 7-column ISO week structure mirrored RTL when Arabic is active, with localized day headers (`الاثنين`..`الأحد` flowing right-to-left) so calendar indexing and recurrence math stay consistent with existing tests.
-  - Phase 2 (see §10) can add locale-aware first-day-of-week (Saturday or Sunday in Arabic, Sun–Thu work week) and an optional secondary Hijri (Umm al-Qura) date label in day cells.
+  - First day of the week follows the active UI language (`i18n::first_weekday()`): **Sunday–Saturday** week and **Sunday–Thursday** work week in Arabic (`Fri–Sat` weekend); **Monday–Sunday** week and **Monday–Friday** work week in English (`Sat–Sun` weekend). Calendar grid headers, mini-month, range titles, arrow stepping, and print output all follow this consistently.
+  - Under RTL, calendar `LeftArrow` / `RightArrow` keys are swapped (`Right` = previous day, `Left` = next day) to match visual direction, and `shortcuts::help()` reflects the RTL arrow mapping.
+  - Optional **Umm al-Qura Hijri calendar** (`src/hijri.rs`): pure-Rust KACST/ICU Umm al-Qura month-length table covering 1318–1500 AH (1900–2077 CE), off by default (`settings/hijri`), toggled in Settings → Language, displayed alongside Gregorian day numbers in Month cells and Day/Week column headers.
 
 ---
 
-## 10. UI Language Selection & Decisions Needed
+## 10. UI Language Selection (Implemented — Option A)
 
-### Phase 1 Behavior
-- **Default:** Automatically follow the OS UI language on startup:
-  - Windows: `GetUserDefaultUILanguage()` (checking primary language ID `0x01` = Arabic) with fallback to `LANG`/`LC_ALL`.
-  - macOS: `NSLocale` / `AppleLanguages` (via `objc2-foundation` already in `Cargo.toml`) with fallback to `LANG`/`LC_ALL`.
+- **Precedence:** `--lang <en|ar|system>` > `BAREED_LANG` > persisted `settings/language` > OS UI language:
+  - Windows: `GetUserDefaultUILanguage()` (primary language ID `0x01` = Arabic) with fallback to `LANG`/`LC_ALL`.
+  - macOS: `objc2_foundation::NSLocale::preferredLanguages()` (no subprocess spawn) with fallback to `LANG`/`LC_ALL`.
   - Linux: `LC_ALL` → `LC_MESSAGES` → `LANG`.
-- **Override for testing & power users:** CLI flag `--lang <en|ar|system>` and environment variable `BAREED_LANG` (precedence: `--lang` > `BAREED_LANG` > OS language; defaults to English for unsupported locales).
-- **Settings unchanged in Phase 1:** No new Settings section or moved controls, guaranteeing zero impact on the native Windows test clicking `(272, 362)`.
-
-### Decisions Needed Before Phase 2
-
-1. **In-app Language selector placement in Settings:**
-   - **Option A (Recommended):** Add a **Language** section at the *bottom* of Settings (below `Updates`) with `Follow system` / `English` / `العربية` persisted in `settings/language`. Existing sections (`Accounts`, `Appearance`, `Sync`, `Updates`) keep their exact coordinates; switching language updates the UI live without restarting.
-   - **Option B:** Place the Language buttons inside `Appearance` *below* the theme buttons (also preserves `(272, 362)` for `Dark`).
-   - **Option C:** Keep OS-language-only + `--lang` flag with no Settings UI.
-2. **Arabic calendar week start & work week:**
-   - **Option A (Recommended):** Default Arabic calendar to **Sunday–Saturday** week with **Sunday–Thursday** work week (matches Outlook `ar-SA` / GCC / Egypt), or make first day of week configurable alongside Language.
-   - **Option B:** Saturday–Friday week.
-   - **Option C:** Keep Monday–Sunday across all locales.
-3. **Hijri secondary calendar display:**
-   - Whether to add an optional Hijri (Umm al-Qura) date toggle in Calendar (Phase 2).
+- **Settings UI (Option A):** A **Language** section sits at the bottom of Settings (below `Updates`, preserving all existing Settings positions including the native Windows test click targets `(25, bottom-24)` and `(272, 362)`). It provides `Follow system` / `English` / `العربية` (persisted off the UI thread to `settings/language`) with **live switching** (re-applies Slint bundled translations, `Dir.rtl`, shortcut help, category presets, folder/view headers, and calendar week layout without restarting) plus the **Hijri dates (Umm al-Qura)** `Off` / `On` toggle (`settings/hijri`).
 
 ---
 
@@ -313,4 +299,4 @@ Implemented in `src/search.rs` (shared by `src/store.rs` indexing & matching, pl
 4. **Search normalization tests (`src/search.rs`, `src/search_tests.rs`):**
    - Diacritics/tashkeel (`مَرْحَبًا` matches `مرحبا`), tatweel (`تـقـريـر` matches `تقرير`), alef variants (`أحمد`, `إبراهيم`, `آمن` match `احمد`, `ابراهيم`, `امن`), ya/alef-maksura (`علي`/`على`), ta-marbuta (`مدرسة`/`مدرسه`), Persian `ک`/`ی`, Arabic-Indic & Persian digits (`٢٠٢٦` / `۲۰۲۶` match `2026`), and date filters with Arabic-Indic digits.
 5. **Visual verification:**
-   - Light-theme screenshots of the main window in **English (LTR)** and **Arabic (RTL)** saved under `docs/design/` using a disposable `--data-dir` profile.
+   - Light-theme screenshots of the main window in **English (LTR)** (`docs/design/i18n-en-light.png`), **Arabic (RTL)** (`docs/design/i18n-ar-rtl-light.png`), and the **Settings Language section** (`docs/design/i18n-settings-language-light.png`) using a disposable `--data-dir` profile.

@@ -9,6 +9,14 @@
 use crate::i18n;
 use chrono::{Datelike, NaiveDate};
 
+/// Normalizes a category name for search matching: applies Unicode case folding
+/// (so `Straße` matches `STRASSE`) and Arabic/multilingual search normalization
+/// (so `مدرسة` matches `مدرسه` and diacritics/alef variants match).
+pub fn normalize_category(text: &str) -> String {
+    let folded: String = unicode_casefold::UnicodeCaseFold::case_fold(text.trim()).collect();
+    normalize(&folded)
+}
+
 /// Maps Arabic-Indic (`٠`–`٩`) and Extended Arabic-Indic / Persian (`۰`–`۹`)
 /// digits to ASCII `'0'`–`'9'`, leaving every other character unchanged.
 pub fn normalize_digits(text: &str) -> String {
@@ -169,7 +177,7 @@ pub fn parse(query: &str) -> Result<Filter, String> {
             "from" => f.from.push(t.value),
             "to" => f.to.push(t.value),
             "subject" => f.subject.push(t.value),
-            "category" => f.categories.push(t.value),
+            "category" => f.categories.push(normalize_category(&t.value)),
             "has" => match t.value.as_str() {
                 "attachment" | "attachments" => f.attachment = true,
                 other => return Err(i18n::tr1("has: takes has:attachment, not \"{}\".", &other)),

@@ -421,9 +421,17 @@ impl Block {
             rtl,
         }
     }
-    #[cfg(test)]
     pub fn is_rtl(&self) -> bool {
         self.rtl
+    }
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "text": self.text,
+            "isMarkdown": self.is_markdown,
+            "label": self.label,
+            "fontPx": self.font_px,
+            "rtl": self.rtl,
+        })
     }
     #[cfg(test)]
     pub fn has_picture(&self) -> bool {
@@ -476,41 +484,130 @@ pub fn references(html: &str) -> std::collections::HashSet<String> {
 // The sanitizer has already balanced the tree. Close and reopen its ancestors
 // at image boundaries so both halves retain their links and quote levels.
 pub fn layout(html: &str) -> Option<Vec<Block>> {
-    split_blocks(html, false)
+    split_blocks(html, false, false)
 }
 
-fn detect_fragment_rtl(fragment: &str, plain: &str) -> bool {
-    let lower = fragment.to_ascii_lowercase();
-    if let Some(pos) = lower.find("dir=\"") {
-        let rest = &lower[pos + 5..];
-        if rest.starts_with("rtl\"") {
-            return true;
-        }
-        if rest.starts_with("ltr\"") {
-            return false;
-        }
+/// Splits an HTML message into per-direction blocks whenever it contains
+/// mixed-direction paragraphs or explicit `dir="rtl"` / `dir="ltr"` overrides.
+/// Returns `None` when the HTML is too large or empty.
+pub fn bidi_blocks(html: &str) -> Option<Vec<Block>> {
+    split_blocks(html, false, true)
+}
+
+fn is_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "p" | "div"
+            | "blockquote"
+            | "li"
+            | "ul"
+            | "ol"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "pre"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "main"
+            | "aside"
+            | "table"
+            | "tr"
+            | "td"
+            | "th"
+            | "dt"
+            | "dd"
+    )
+}
+
+fn is_void_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "br" | "hr"
+            | "img"
+            | "meta"
+            | "link"
+            | "input"
+            | "area"
+            | "base"
+            | "col"
+            | "embed"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn effective_dir(dir_stack: &[Option<&'static str>]) -> Option<&'static str> {
+    dir_stack.iter().rev().flatten().copied().next()
+}
+
+fn resolve_piece_rtl(explicit_dir: Option<&'static str>, plain: &str) -> bool {
+    match explicit_dir {
+        Some("rtl") => true,
+        Some("ltr") => false,
+        _ => crate::bidi::is_rtl_paragraph(plain, crate::i18n::is_rtl()),
     }
-    crate::bidi::is_rtl_paragraph(plain, crate::i18n::is_rtl())
 }
 
-// Slint 1.19 supports one base size per StyledText. Split preview runs
-// at size changes, retaining the open emphasis/link stack on each side.
-fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
+// Slint 1.19 supports one base size and one horizontal alignment per StyledText.
+// Split runs at image boundaries, preview font size changes, and block-level
+// direction boundaries, retaining the open ancestor stack (including inherited
+// `dir` attributes) on each side, then coalesce adjacent same-direction runs.
+fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>> {
     if html.len() > HTML_LIMIT {
         return None;
     }
+    struct RawPiece {
+        fragment: String,
+        src: String,
+        font_px: i32,
+        explicit_dir: Option<&'static str>,
+    }
     let mut stack: Vec<(String, String)> = vec![];
+    let mut dir_stack: Vec<Option<&'static str>> = vec![];
     let mut part = String::new();
-    let mut parts = vec![];
+    let mut part_has_text = false;
+    let mut parts: Vec<RawPiece> = vec![];
     let mut sizes = vec![14];
-    let mut images = 0;
+    let mut images = 0usize;
+    let mut resizes = 0usize;
     let mut deep = false;
+    let flush_piece = |parts: &mut Vec<RawPiece>,
+                       part: &mut String,
+                       part_has_text: &mut bool,
+                       stack: &[(String, String)],
+                       src: String,
+                       font_px: i32,
+                       explicit_dir: Option<&'static str>| {
+        for (n, _) in stack.iter().rev() {
+            part.push_str(&format!("</{n}>"));
+        }
+        parts.push(RawPiece {
+            fragment: std::mem::take(part),
+            src,
+            font_px,
+            explicit_dir,
+        });
+        for (_, open) in stack {
+            part.push_str(open);
+        }
+        *part_has_text = false;
+    };
     tokens(html, |token| {
         if deep {
             return;
         }
         match token {
             Token::CharacterTokens(t) => {
+                if !part_has_text && t.chars().any(|c| !c.is_whitespace()) {
+                    part_has_text = true;
+                }
                 part.push_str(&t.replace('&', "&amp;").replace('<', "&lt;"))
             }
             Token::TagToken(tag) => {
@@ -518,22 +615,22 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
                 let resize = preview && name == "font";
                 let picture = source(&tag).filter(|_| images < COUNT);
                 if resize || picture.is_some() {
-                    if parts.len() >= 128 {
+                    if parts.len() >= 2048 || resizes + images >= 128 {
                         deep = true;
                         return;
                     }
-                    for (n, _) in stack.iter().rev() {
-                        part.push_str(&format!("</{n}>"));
-                    }
-                    parts.push((
-                        std::mem::take(&mut part),
+                    let dir = effective_dir(&dir_stack);
+                    flush_piece(
+                        &mut parts,
+                        &mut part,
+                        &mut part_has_text,
+                        &stack,
                         picture.unwrap_or_default().to_owned(),
                         *sizes.last().unwrap(),
-                    ));
-                    for (_, open) in &stack {
-                        part.push_str(open);
-                    }
+                        dir,
+                    );
                     if resize {
+                        resizes += 1;
                         if tag.kind == StartTag {
                             let size = tag
                                 .attrs
@@ -554,6 +651,18 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
                 } else if name == "img" {
                     return;
                 } else if tag.kind == StartTag {
+                    if is_block_tag(name) && part_has_text && parts.len() < 2048 {
+                        let dir = effective_dir(&dir_stack);
+                        flush_piece(
+                            &mut parts,
+                            &mut part,
+                            &mut part_has_text,
+                            &stack,
+                            String::new(),
+                            *sizes.last().unwrap(),
+                            dir,
+                        );
+                    }
                     let mut open = format!("<{name}");
                     if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "href") {
                         open.push_str(&format!(
@@ -564,36 +673,135 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
                                 .replace('>', "&gt;")
                         ));
                     }
-                    if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "dir") {
-                        if let Some(dir) = crate::bidi::parse_html_dir(&a.value) {
-                            open.push_str(&format!(" dir=\"{dir}\""));
-                        }
+                    let tag_dir = tag
+                        .attrs
+                        .iter()
+                        .find(|a| &*a.name.local == "dir")
+                        .and_then(|a| crate::bidi::parse_html_dir(&a.value));
+                    if let Some(dir) = tag_dir {
+                        open.push_str(&format!(" dir=\"{dir}\""));
                     }
                     open.push('>');
                     part.push_str(&open);
-                    if !matches!(name, "br" | "hr") {
+                    if !is_void_tag(name) {
                         stack.push((name.to_owned(), open));
+                        dir_stack.push(tag_dir);
                         deep = stack.len() > 128;
                     }
                 } else {
+                    let closing_dir = effective_dir(&dir_stack);
                     part.push_str(&format!("</{name}>"));
-                    stack.pop();
+                    if let Some(pos) = stack.iter().rposition(|(n, _)| n == name) {
+                        stack.truncate(pos);
+                        dir_stack.truncate(pos);
+                    } else if !stack.is_empty() {
+                        stack.pop();
+                        dir_stack.pop();
+                    }
+                    if is_block_tag(name) && part_has_text && parts.len() < 2048 {
+                        flush_piece(
+                            &mut parts,
+                            &mut part,
+                            &mut part_has_text,
+                            &stack,
+                            String::new(),
+                            *sizes.last().unwrap(),
+                            closing_dir,
+                        );
+                    }
                 }
             }
             _ => {}
         }
     });
-    if deep || parts.is_empty() {
+    if deep {
         return None;
     }
-    parts.push((part, String::new(), *sizes.last().unwrap()));
+    if !bidi_mode && !preview && images == 0 {
+        return None;
+    }
+    if part_has_text || parts.is_empty() {
+        let dir = effective_dir(&dir_stack);
+        for (n, _) in stack.iter().rev() {
+            part.push_str(&format!("</{n}>"));
+        }
+        parts.push(RawPiece {
+            fragment: part,
+            src: String::new(),
+            font_px: *sizes.last().unwrap(),
+            explicit_dir: dir,
+        });
+    }
+    // Resolve each piece's direction and coalesce adjacent text-only pieces
+    // with matching `(rtl, font_px)` so homogeneous paragraphs stay unified.
+    struct MergedPiece {
+        fragment: String,
+        src: String,
+        font_px: i32,
+        rtl: bool,
+    }
+    let mut merged: Vec<MergedPiece> = vec![];
+    for piece in parts {
+        let plain = crate::rich::plain(&piece.fragment);
+        let empty_text = plain.trim().is_empty();
+        if piece.src.is_empty() && empty_text {
+            continue;
+        }
+        if empty_text && !piece.src.is_empty() {
+            if let Some(prev) = merged.last_mut() {
+                if prev.src.is_empty() {
+                    prev.src = piece.src;
+                    continue;
+                }
+            }
+        }
+        let rtl = resolve_piece_rtl(piece.explicit_dir, &plain);
+        if let Some(prev) = merged.last_mut() {
+            if prev.src.is_empty() && piece.src.is_empty() && prev.rtl == rtl && prev.font_px == piece.font_px {
+                prev.fragment.push_str(&piece.fragment);
+                continue;
+            }
+        }
+        merged.push(MergedPiece {
+            fragment: piece.fragment,
+            src: piece.src,
+            font_px: piece.font_px,
+            rtl,
+        });
+    }
+    if merged.is_empty() || merged.len() > 128 {
+        return None;
+    }
+    // If there are no images, no font resizes, and every paragraph resolved to
+    // the exact same direction, parse the untouched original HTML so list and
+    // blockquote structure is preserved verbatim.
+    if images == 0 && resizes == 0 && merged.len() == 1 {
+        let rtl = merged[0].rtl;
+        let markdown = crate::rich::markdown(html);
+        let is_markdown = markdown.is_some();
+        let text = markdown.unwrap_or_else(|| crate::rich::plain(html));
+        let lines = if text.is_empty() { 0 } else { 1 + text.matches('\n').count() };
+        if text.len() > crate::rich::MAX_LEN || lines > crate::rich::MAX_LINES {
+            return None;
+        }
+        return Some(vec![Block {
+            label: crate::rich::plain(html),
+            failed: false,
+            font_px: 14,
+            text,
+            is_markdown,
+            src: String::new(),
+            pixels: None,
+            rtl,
+        }]);
+    }
     let (mut bytes, mut lines) = (0, 0);
     let mut blocks = vec![];
-    for (fragment, src, font_px) in parts {
-        let markdown = crate::rich::markdown(&fragment);
+    for piece in merged {
+        let markdown = crate::rich::markdown(&piece.fragment);
         let is_markdown = markdown.is_some();
-        let text = markdown.unwrap_or_else(|| crate::rich::plain(&fragment));
-        if preview && text.is_empty() && src.is_empty() {
+        let text = markdown.unwrap_or_else(|| crate::rich::plain(&piece.fragment));
+        if preview && text.is_empty() && piece.src.is_empty() {
             continue;
         }
         bytes += text.len();
@@ -605,17 +813,16 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
         if bytes > crate::rich::MAX_LEN || lines > crate::rich::MAX_LINES {
             return None;
         }
-        let label = crate::rich::plain(&fragment);
-        let rtl = detect_fragment_rtl(&fragment, &label);
+        let label = crate::rich::plain(&piece.fragment);
         blocks.push(Block {
             label,
             failed: false,
-            font_px,
+            font_px: piece.font_px,
             text,
             is_markdown,
-            src,
+            src: piece.src,
             pixels: None,
-            rtl,
+            rtl: piece.rtl,
         });
     }
     Some(blocks)
@@ -626,11 +833,11 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
     if html.trim().is_empty() {
         return vec![];
     }
-    let mut blocks = split_blocks(html, true)
+    let mut blocks = split_blocks(html, true, true)
         .or_else(|| layout(html))
         .unwrap_or_else(|| {
             let label = crate::rich::plain(html);
-            let rtl = detect_fragment_rtl(html, &label);
+            let rtl = crate::bidi::is_rtl_paragraph(&label, crate::i18n::is_rtl());
             vec![Block {
                 label,
                 font_px: 14,

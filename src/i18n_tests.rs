@@ -618,7 +618,12 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
     let find_one = |label: &str| -> ElementHandle {
         ElementHandle::find_by_accessible_label(&ui, label)
             .next()
-            .unwrap_or_else(|| panic!("expected accessible element {label:?}"))
+            .unwrap_or_else(|| {
+                let seen: Vec<String> = ElementHandle::find_by_element_id(&ui, "Action::root")
+                    .filter_map(|e| e.accessible_label().map(|s| format!("{s}@{:?}", e.absolute_position())))
+                    .collect();
+                panic!("expected accessible element {label:?}; actions={seen:?}")
+            })
     };
 
     // --- English (LTR) assertions ---
@@ -694,6 +699,12 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
         dp.x <= 272.0 && 272.0 <= dp.x + ds.width && dp.y <= 362.0 && 362.0 <= dp.y + ds.height,
         "LTR Settings Dark button bounds ({dp:?}, {ds:?}) must still cover native test click (272, 362)"
     );
+    let en_keys = find_one("Show keyboard shortcuts (F1 or ?)");
+    assert!(
+        en_keys.size().width < 220.0,
+        "Keyboard shortcuts Action button must stay compact, got width={}",
+        en_keys.size().width
+    );
 
     // --- Switch to Arabic (RTL) at runtime ---
     i18n::set_lang(i18n::Lang::Ar);
@@ -749,6 +760,28 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
         ar_settings.absolute_position().x
     );
 
+    // Long account switcher button in the 216px folder pane must stay clipped inside the pane width.
+    ui.set_account_names(workspace::model(vec![
+        slint::SharedString::from("very.long.arabic.account.email.address@bareed.example"),
+    ]));
+    let acct_btn = find_one("التبديل إلى very.long.arabic.account.email.address@bareed.example");
+    assert!(
+        acct_btn.size().width <= 204.0,
+        "Account switcher button must fit inside 216px folder pane, got width={}",
+        acct_btn.size().width
+    );
+
+    // Settings Language section renders Follow system / English / العربية and Hijri toggle.
+    ui.window().set_size(slint::LogicalSize::new(1280., 980.));
+    ui.set_mode("Settings".into());
+    ui.set_language_mode("ar".into());
+    ui.set_hijri_dates(true);
+    let _ar_choice = find_one("العربية");
+    let _en_choice = find_one("English");
+    let _hijri_on = find_one("تشغيل");
+    let _hijri_off = find_one("إيقاف");
+    ui.window().set_size(slint::LogicalSize::new(1280., 820.));
+
     // Arabic Calendar navigation order (Previous right of Next):
     ui.set_mode("Calendar".into());
     let ar_prev = find_one("الفترة السابقة (PgUp)");
@@ -797,16 +830,30 @@ fn bidi_mixed_subjects_addresses_paragraphs_html_compose_and_print() {
     assert!(!bidi::is_rtl_subject("2026-12-13 #42", false));
     assert!(bidi::is_rtl_subject("2026-12-13 #42", true));
 
-    // Sender + address isolation: byte-identical for pure LTR in LTR UI, isolated for Arabic or RTL UI
-    assert_eq!(
-        bidi::format_person("Alice Smith", "alice@example.com", false),
-        "Alice Smith <alice@example.com>"
-    );
+    // Sender + address isolation: always strips untrusted bidi controls and
+    // isolates display name (FSI..PDI) and email address (LRI..PDI) separately.
+    let ltr_in_en = bidi::format_person("Alice Smith", "alice@example.com", false);
+    assert_eq!(ltr_in_en, "\u{2068}Alice Smith\u{2069} <\u{2066}alice@example.com\u{2069}>");
     let ar_in_en = bidi::format_person("أحمد المنصور", "ahmed@example.com", false);
-    assert!(ar_in_en.contains('\u{2068}') && ar_in_en.contains('\u{2069}'), "{ar_in_en:?}");
-    assert!(ar_in_en.contains('\u{2066}'), "email address should be LRI-isolated: {ar_in_en:?}");
+    assert_eq!(ar_in_en, "\u{2068}أحمد المنصور\u{2069} <\u{2066}ahmed@example.com\u{2069}>");
     let en_in_ar = bidi::format_person("Alice Smith", "alice@example.com", true);
-    assert!(en_in_ar.contains('\u{2068}') && en_in_ar.contains('\u{2066}'), "{en_in_ar:?}");
+    assert_eq!(en_in_ar, "\u{2068}Alice Smith\u{2069} <\u{2066}alice@example.com\u{2069}>");
+
+    // Spoofing attacks: RLO, unmatched PDI, and nested overrides are stripped in both UI languages.
+    for ui_rtl in [false, true] {
+        for malicious in [
+            "Alice\u{202E}evil",
+            "Alice\u{2069}breakout\u{202E}",
+            "\u{202B}\u{202E}Bob\u{202C}\u{2066}\u{2069}",
+        ] {
+            let formatted = bidi::format_person(malicious, "victim@example.com", ui_rtl);
+            assert!(!formatted.contains('\u{202E}'), "RLO leaked: {formatted:?}");
+            assert!(!formatted.contains('\u{202B}'), "RLE leaked: {formatted:?}");
+            assert!(!formatted.contains('\u{202C}'), "PDF leaked: {formatted:?}");
+            assert_eq!(formatted.matches('\u{2069}').count(), 2, "must have exactly 2 PDIs: {formatted:?}");
+            assert!(formatted.ends_with("<\u{2066}victim@example.com\u{2069}>"), "{formatted:?}");
+        }
+    }
 
     // Multi-script paragraph splitting: Arabic, English, Hebrew, Persian, Urdu, CJK, emoji
     assert_eq!(bidi::first_strong_dir("مرحباً بالفريق،"), bidi::TextDir::Rtl);
@@ -841,13 +888,32 @@ fn bidi_mixed_subjects_addresses_paragraphs_html_compose_and_print() {
     assert!(cleaned.contains("<bdi>Alice</bdi>"), "{cleaned}");
     assert!(!cleaned.contains("javascript:evil"), "{cleaned}");
 
-    // HTML picture/block preview detects explicit dir and Arabic content
+    // HTML picture/block preview splits mixed-direction paragraphs and respects inherited dir
     let html_blocks = pictures::preview(
         r#"<div dir="rtl">تقرير المبيعات</div><div dir="ltr">Sales report</div>"#,
         &json!([]),
     );
-    assert!(!html_blocks.is_empty());
-    assert!(html_blocks.iter().any(|b| b.is_rtl()), "expected RTL block");
+    assert_eq!(html_blocks.len(), 2, "expected 2 direction-split blocks");
+    assert!(html_blocks[0].is_rtl(), "first block must be RTL");
+    assert!(!html_blocks[1].is_rtl(), "second block must be LTR");
+
+    let mixed_p = pictures::bidi_blocks(r#"<p dir="ltr">Hello</p><p dir="rtl">مرحبا</p>"#).unwrap();
+    assert_eq!(mixed_p.len(), 2);
+    assert!(!mixed_p[0].is_rtl());
+    assert!(mixed_p[1].is_rtl());
+
+    let inherited = pictures::bidi_blocks(r#"<div dir="rtl"><p>Hello</p><p dir="ltr">World</p></div>"#).unwrap();
+    assert_eq!(inherited.len(), 2);
+    assert!(inherited[0].is_rtl(), "first <p> inherits dir=rtl from ancestor <div>");
+    assert!(!inherited[1].is_rtl(), "second <p dir=ltr> overrides ancestor dir=rtl");
+
+    let single_rtl_en = pictures::bidi_blocks(r#"<p dir="rtl">Hello</p>"#).unwrap();
+    assert_eq!(single_rtl_en.len(), 1);
+    assert!(single_rtl_en[0].is_rtl(), "explicit dir=rtl overrides Latin text detection");
+
+    let single_ltr_ar = pictures::bidi_blocks(r#"<p dir="ltr">مرحبا</p>"#).unwrap();
+    assert_eq!(single_ltr_ar.len(), 1);
+    assert!(!single_ltr_ar[0].is_rtl(), "explicit dir=ltr overrides Arabic text detection");
 
     // Compose outgoing HTML: dir="auto" for Arabic/mixed, unchanged for pure English
     let mut en_ed = compose::Editor::open("Hello world", &Value::Null);
@@ -970,4 +1036,248 @@ fn arabic_search_normalization_and_store_queries() {
     assert_eq!(run("from:رضا"), vec!["ar2"]);
     assert_eq!(run("after:٢٠٢٦-٠٣-٠١"), vec!["ar1"]);
     assert_eq!(run("before:٢٠٢٦-٠٣-٠١"), vec!["ar2"]);
+}
+
+#[test]
+fn search_v2_upgrade_migrates_mixed_ascii_arabic_and_cleans_v1_postings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store::Store::open(tmp.path()).unwrap();
+    // Message starting with ASCII "Report" followed by Arabic "أحمد": under the old
+    // unversioned check, probing `rep` would falsely skip this message during v2 backfill.
+    s.ingest(
+        "a",
+        "m1",
+        json!({
+            "folder": "Inbox",
+            "remote": "r1",
+            "subject": "Report أحمد السنوي",
+            "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
+            "toRecipients": [],
+            "receivedDateTime": "2026-03-10T10:00:00Z",
+            "isRead": false,
+            "categories": ["مدرسة", "Straße"],
+            "body": {"content": "Details"}
+        }),
+        &[],
+    )
+    .unwrap();
+    s.ingest(
+        "a",
+        "m2",
+        json!({
+            "folder": "Inbox",
+            "remote": "r2",
+            "subject": "مُقْتَرَح المدرسة",
+            "from": {"emailAddress": {"name": "أحمد", "address": "ahmed@example.test"}},
+            "toRecipients": [],
+            "receivedDateTime": "2026-03-11T10:00:00Z",
+            "isRead": true,
+            "categories": [],
+            "body": {"content": "تفاصيل"}
+        }),
+        &[],
+    )
+    .unwrap();
+
+    // Category normalization: Arabic variants and Unicode case-folding both match.
+    let run = |q: &str| -> Vec<String> {
+        s.search_mail("a", &store::Scope::All, &search::parse(q).unwrap(), 0, &|| false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect()
+    };
+    assert_eq!(run("category:مدرسة"), vec!["m1"]);
+    assert_eq!(run("category:مدرسه"), vec!["m1"]);
+    assert_eq!(run("category:مَدْرَسَة"), vec!["m1"]);
+    assert_eq!(run("category:STRASSE"), vec!["m1"]);
+
+    // Downgrade index to real v1 postings (`"search"` only, no `"search2"`, no v2 marker).
+    s.simulate_v1_search_index().unwrap();
+    assert!(s.count_search_postings("search").unwrap() > 0, "v1 postings must exist before migration");
+    assert_eq!(s.count_search_postings("search2").unwrap(), 0, "v2 postings must be empty before migration");
+
+    // Delete m2 BEFORE backfill: erase_mail -> unlist_inner must clean up its legacy v1 postings too.
+    let v1_before = s.count_search_postings("search").unwrap();
+    s.erase_mail_for_test("a", "m2").unwrap();
+    assert!(
+        s.count_search_postings("search").unwrap() < v1_before,
+        "deleting a pre-migration message must remove its v1 postings"
+    );
+
+    // Run v2 backfill: must migrate m1 ("Report أحمد") AND sweep all remaining v1 postings.
+    assert!(s.index_search(&|| false).unwrap());
+    assert_eq!(s.count_search_postings("search").unwrap(), 0, "all v1 postings must be removed after v2 migration");
+    assert!(s.count_search_postings("search2").unwrap() > 0, "v2 postings must be populated");
+    assert_eq!(run("احمد"), vec!["m1"], "normalized Arabic query must find 'Report أحمد' after v2 upgrade");
+    assert_eq!(run("report"), vec!["m1"]);
+    assert!(!s.index_search(&|| false).unwrap(), "second run is a no-op once v2 marker is set");
+
+    // Deleting m1 must leave zero postings in both namespaces.
+    s.erase_mail_for_test("a", "m1").unwrap();
+    assert_eq!(s.count_search_postings("search").unwrap(), 0);
+    assert_eq!(s.count_search_postings("search2").unwrap(), 0);
+}
+
+#[test]
+fn rtl_calendar_arrow_keys_week_start_and_settings_persistence() {
+    use chrono::NaiveDate;
+    use slint::platform::Key;
+
+    let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+    let left = char::from(Key::LeftArrow).to_string();
+    let right = char::from(Key::RightArrow).to_string();
+    let cal_ctx = crate::shortcuts::Context { mode: "Calendar", ..Default::default() };
+
+    // English LTR: Left = Previous day, Right = Next day; Mon–Sun week, Mon–Fri work week.
+    {
+        let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+        assert_eq!(
+            crate::shortcuts::command(crate::shortcuts::Press { text: &left, ctrl: false, shift: false, alt: false }, &cal_ctx),
+            Some("Previous day")
+        );
+        assert_eq!(
+            crate::shortcuts::command(crate::shortcuts::Press { text: &right, ctrl: false, shift: false, alt: false }, &cal_ctx),
+            Some("Next day")
+        );
+        assert_eq!(crate::calendar::week_start(d(2026, 12, 15)), d(2026, 12, 14)); // Mon
+        assert_eq!(
+            crate::calendar::CalendarView::WorkWeek.visible_range(d(2026, 12, 15), 30),
+            (d(2026, 12, 14), d(2026, 12, 19)) // Mon..Fri
+        );
+        assert_eq!(crate::calendar::snap_work_week(d(2026, 12, 19)), d(2026, 12, 18)); // Sat -> Fri
+        assert_eq!(crate::calendar::snap_work_week(d(2026, 12, 20)), d(2026, 12, 18)); // Sun -> Fri
+    }
+
+    // Arabic RTL: Left = Next day, Right = Previous day; Sun–Sat week, Sun–Thu work week.
+    {
+        let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+        assert_eq!(
+            crate::shortcuts::command(crate::shortcuts::Press { text: &left, ctrl: false, shift: false, alt: false }, &cal_ctx),
+            Some("Next day")
+        );
+        assert_eq!(
+            crate::shortcuts::command(crate::shortcuts::Press { text: &right, ctrl: false, shift: false, alt: false }, &cal_ctx),
+            Some("Previous day")
+        );
+        let help = crate::shortcuts::help(false);
+        assert!(
+            help.iter().any(|(k, a)| k.starts_with("→ ←") && a.contains("اليوم السابق")),
+            "RTL shortcut help should document swapped calendar arrows: {help:?}"
+        );
+        assert_eq!(crate::calendar::week_start(d(2026, 12, 15)), d(2026, 12, 13)); // Sun
+        assert_eq!(crate::print::week_start(d(2026, 12, 15)), d(2026, 12, 13)); // Sun
+        assert_eq!(
+            crate::calendar::CalendarView::Week.visible_range(d(2026, 12, 15), 30),
+            (d(2026, 12, 13), d(2026, 12, 20)) // Sun..Sat
+        );
+        assert_eq!(
+            crate::calendar::CalendarView::WorkWeek.visible_range(d(2026, 12, 15), 30),
+            (d(2026, 12, 13), d(2026, 12, 18)) // Sun..Thu
+        );
+        assert_eq!(crate::calendar::snap_work_week(d(2026, 12, 18)), d(2026, 12, 17)); // Fri -> Thu
+        assert_eq!(crate::calendar::snap_work_week(d(2026, 12, 19)), d(2026, 12, 17)); // Sat -> Thu
+        assert_eq!(crate::calendar::CalendarView::WorkWeek.step_day(d(2026, 12, 17), 1), d(2026, 12, 20)); // Thu + 1 -> Sun
+        assert_eq!(crate::calendar::CalendarView::WorkWeek.step_day(d(2026, 12, 13), -1), d(2026, 12, 10)); // Sun - 1 -> Thu
+    }
+
+    // Settings persistence for language and Hijri dates + CLI precedence.
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store::Store::open(tmp.path()).unwrap();
+    assert_eq!(s.language().unwrap(), "system");
+    assert!(!s.hijri_dates().unwrap());
+    s.set_language("ar").unwrap();
+    s.set_hijri_dates(true).unwrap();
+    assert_eq!(s.language().unwrap(), "ar");
+    assert!(s.hijri_dates().unwrap());
+    assert_eq!(i18n::resolve_lang_with_pref(None, "ar"), i18n::Lang::Ar);
+    assert_eq!(i18n::resolve_lang_with_pref(Some("en"), "ar"), i18n::Lang::En, "--lang overrides saved preference");
+    assert_eq!(i18n::resolve_lang_with_pref(Some("ar"), "en"), i18n::Lang::Ar, "--lang overrides saved preference");
+}
+
+#[test]
+fn seed_screenshot_profile_when_requested() {
+    let Some(dir) = std::env::var_os("BAREED_SEED_SCREENSHOT_DIR") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&root).unwrap();
+    let s = store::Store::open(&root).unwrap();
+    s.set_theme("Light").unwrap();
+    s.set_sync_minutes(0).unwrap();
+    s.set_language("system").unwrap();
+    s.set_hijri_dates(false).unwrap();
+    s.save_config(
+        "demo",
+        &json!({
+            "id": "demo",
+            "email": "sara.almansour@bareed.example",
+            "provider": "imap",
+            "folders": [
+                {"id": "INBOX", "name": "Inbox", "role": "inbox"},
+                {"id": "Sent", "name": "Sent", "role": "sent"},
+                {"id": "Archive", "name": "Archive", "role": "archive"},
+                {"id": "Junk", "name": "Junk Email", "role": "junk"},
+                {"id": "Trash", "name": "Deleted Items", "role": "trash"}
+            ]
+        }),
+    )
+    .unwrap();
+    for (id, subj, from_name, from_addr, date, unread, body) in [
+        (
+            "m1",
+            "مراجعة خطة الربع الرابع — Q4 Product Review",
+            "أحمد المنصور",
+            "ahmed@bareed.example",
+            "2026-12-13T10:30:00Z",
+            true,
+            "مرحباً سارة،\n\nأرسل لكِ ملخص التحديثات النهائية لمشروع بريد قبل اجتماع الغد. تم إكمال دعم اللغة العربية واتجاه العرض من اليمين إلى اليسار.\n\nPlease review the Q4 engineering checklist and share any final notes before 3:00 PM.\n\nتحياتي،\nأحمد",
+        ),
+        (
+            "m2",
+            "Quarterly design sign-off & release notes",
+            "Claire Bennett",
+            "claire@bareed.example",
+            "2026-12-13T08:15:00Z",
+            false,
+            "Hi Sara,\n\nThe release checklist looks great. Ready to ship once the final review passes.",
+        ),
+        (
+            "m3",
+            "تأكيد موعد اجتماع الفريق الأسبوعي",
+            "نورة العتيبي",
+            "noura@bareed.example",
+            "2026-12-12T16:45:00Z",
+            false,
+            "السلام عليكم،\n\nتذكير بموعد اجتماع الفريق يوم الأحد الساعة 10:00 صباحاً في قاعة الاجتماعات الرئيسية.",
+        ),
+        (
+            "m4",
+            "Invoice #2026-1248 — Cloud hosting renewal",
+            "Billing Team",
+            "billing@bareed.example",
+            "2026-12-11T14:20:00Z",
+            false,
+            "Your monthly invoice is ready for review.",
+        ),
+    ] {
+        s.ingest(
+            "demo",
+            id,
+            json!({
+                "folder": "INBOX",
+                "subject": subj,
+                "from": {"emailAddress": {"name": from_name, "address": from_addr}},
+                "toRecipients": [{"emailAddress": {"name": "Sara Al-Mansour", "address": "sara.almansour@bareed.example"}}],
+                "receivedDateTime": date,
+                "isRead": !unread,
+                "flagged": id == "m1",
+                "hasAttachments": false,
+                "categories": [],
+                "body": {"content": body}
+            }),
+            &[],
+        )
+        .unwrap();
+    }
 }

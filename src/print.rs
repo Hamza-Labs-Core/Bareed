@@ -11,7 +11,7 @@ use crate::{
     store::val,
     Result,
 };
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone};
+use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -229,23 +229,23 @@ where
         subject.as_str()
     };
     let from = if is_draft {
-        val(msg, "/from")
+        crate::bidi::strip_bidi_controls(&val(msg, "/from"))
     } else {
         format_person(&msg["from"])
     };
     let sent = format_sent_in(tz, &val(msg, "/receivedDateTime"));
     let to = if is_draft {
-        val(msg, "/to")
+        crate::bidi::strip_bidi_controls(&val(msg, "/to"))
     } else {
         format_recipients(&msg["toRecipients"])
     };
     let cc = if is_draft {
-        val(msg, "/cc")
+        crate::bidi::strip_bidi_controls(&val(msg, "/cc"))
     } else {
         format_recipients(&msg["ccRecipients"])
     };
     let bcc = if is_draft {
-        val(msg, "/bcc")
+        crate::bidi::strip_bidi_controls(&val(msg, "/bcc"))
     } else {
         format_recipients(&msg["bccRecipients"])
     };
@@ -399,9 +399,9 @@ where
     Ok(document)
 }
 
-/// Monday of the ISO week containing `day`.
+/// First day of the week containing `day` (Monday in English, Sunday in Arabic).
 pub fn week_start(day: NaiveDate) -> NaiveDate {
-    day - Duration::days(day.weekday().num_days_from_monday() as i64)
+    crate::calendar::week_start(day)
 }
 
 /// Renders a single calendar day or a 7-day week (Mon–Sun) into sanitized HTML.
@@ -651,9 +651,9 @@ mod tests {
         assert!(html.contains("Cc:"));
         assert!(html.contains("Subject:"));
         assert!(html.contains("Q4 &lt;Report&gt; &amp; &quot;Summary&quot;"));
-        assert!(html.contains("Alice &lt;Admin&gt; &lt;alice@example.test&gt;"));
-        assert!(html.contains("Bob &amp; Co &lt;bob@example.test&gt;"));
-        assert!(html.contains("Carol &lt;carol@example.test&gt;"));
+        assert!(html.contains(&format!("{}Alice &lt;Admin&gt;{} &lt;{}alice@example.test{}&gt;", crate::bidi::FSI, crate::bidi::PDI, crate::bidi::LRI, crate::bidi::PDI)));
+        assert!(html.contains(&format!("{}Bob &amp; Co{} &lt;{}bob@example.test{}&gt;", crate::bidi::FSI, crate::bidi::PDI, crate::bidi::LRI, crate::bidi::PDI)));
+        assert!(html.contains(&format!("{}Carol{} &lt;{}carol@example.test{}&gt;", crate::bidi::FSI, crate::bidi::PDI, crate::bidi::LRI, crate::bidi::PDI)));
         assert!(html.contains("Thursday, December 10, 2026 14:30"));
         assert!(html.contains("Line 1 &lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("Line 2 &amp; more"));
@@ -726,9 +726,9 @@ mod tests {
         assert!(html.contains("Message 1 of 3"));
         assert!(html.contains("Message 2 of 3"));
         assert!(html.contains("Message 3 of 3"));
-        assert!(html.contains("Alice &lt;alice@example.test&gt;"));
-        assert!(html.contains("Bob &lt;bob@example.test&gt;"));
-        assert!(html.contains("Carol &lt;carol@example.test&gt;"));
+        assert!(html.contains(&format!("{}Alice{} &lt;{}alice@example.test{}&gt;", crate::bidi::FSI, crate::bidi::PDI, crate::bidi::LRI, crate::bidi::PDI)));
+        assert!(html.contains(&format!("{}Bob{} &lt;{}bob@example.test{}&gt;", crate::bidi::FSI, crate::bidi::PDI, crate::bidi::LRI, crate::bidi::PDI)));
+        assert!(html.contains(&format!("{}Carol{} &lt;{}carol@example.test{}&gt;", crate::bidi::FSI, crate::bidi::PDI, crate::bidi::LRI, crate::bidi::PDI)));
         assert!(html.contains("First message"));
         assert!(html.contains("Second <i>reply</i>"));
         assert!(html.contains("spec &amp; &lt;v2&gt;.pdf"));

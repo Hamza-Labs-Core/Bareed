@@ -1550,3 +1550,26 @@ msgstr "إيقاف علبة الوارد المركزة"
 
 msgid "Turn on Focused Inbox"
 msgstr "تشغيل علبة الوارد المركزة"
+
+# --- Language Settings, Hijri Dates & RTL Calendar Shortcuts ---
+
+msgid "Language"
+msgstr "اللغة"
+
+msgid "English"
+msgstr "English"
+
+msgid "Choose Bareed's display language and optional Hijri dates on the calendar. Follow system matches your operating system language."
+msgstr "اختر لغة عرض بريد وإظهار التاريخ الهجري الاختياري في التقويم. يطابق خيار اتّباع إعداد النظام لغة نظام التشغيل."
+
+msgid "Hijri dates (Umm al-Qura)"
+msgstr "التاريخ الهجري (أم القرى)"
+
+msgid "Off"
+msgstr "إيقاف"
+
+msgid "On"
+msgstr "تشغيل"
+
+msgid "Calendar: → previous day, ← next day, ↑ ↓ week, PgUp/PgDn period, T Today"
+msgstr "التقويم: → اليوم السابق، ← اليوم التالي، ↑ ↓ الأسبوع، PgUp/PgDn الفترة، T اليوم"

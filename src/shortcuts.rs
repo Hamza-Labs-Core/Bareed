@@ -74,8 +74,12 @@ pub fn command(p: Press, c: &Context) -> Option<&'static str> {
             _ if (is(t, Key::F5) || is(t, Key::F9)) && shiftless => Some("Refresh"),
             _ if is(t, Key::Insert) && shiftless => only_mail("Toggle star"),
             _ if (is(t, Key::Delete) || (c.mac && is(t, Key::Backspace))) && shiftless => delete(c.mode),
-            _ if calendar && shiftless && is(t, Key::LeftArrow) => Some("Previous day"),
-            _ if calendar && shiftless && is(t, Key::RightArrow) => Some("Next day"),
+            _ if calendar && shiftless && is(t, Key::LeftArrow) => {
+                Some(if crate::i18n::is_rtl() { "Next day" } else { "Previous day" })
+            }
+            _ if calendar && shiftless && is(t, Key::RightArrow) => {
+                Some(if crate::i18n::is_rtl() { "Previous day" } else { "Next day" })
+            }
             _ if calendar && shiftless && is(t, Key::UpArrow) => Some("Previous week"),
             _ if calendar && shiftless && is(t, Key::DownArrow) => Some("Next week"),
             _ if calendar && shiftless && is(t, Key::PageUp) => Some("Previous period"),
@@ -204,7 +208,11 @@ pub fn help(mac: bool) -> Vec<(String, &'static str)> {
         ("Enter".into(), tr("Open the row; expands a conversation")),
         (k("Ctrl+1  2  3  4"), tr("Mail, Calendar, People, Tasks")),
         (k("1..5 or Ctrl+Alt+1..5"), tr("Calendar views: Day, Work week, Week, Month, Agenda")),
-        ("← → ↑ ↓ PgUp PgDn T".into(), tr("Calendar: move day, week, period, or jump to Today")),
+        if crate::i18n::is_rtl() {
+            ("→ ← ↑ ↓ PgUp PgDn T".into(), tr("Calendar: → previous day, ← next day, ↑ ↓ week, PgUp/PgDn period, T Today"))
+        } else {
+            ("← → ↑ ↓ PgUp PgDn T".into(), tr("Calendar: move day, week, period, or jump to Today"))
+        },
         (k("Ctrl+P"), tr("Print")),
         (if mac { k("Ctrl+E or Ctrl+Alt+F") } else { "Ctrl+E or F3".into() }, tr("Search")),
         (if mac { k("Ctrl+K") } else { "F5 or F9".into() }, tr("Sync now")),

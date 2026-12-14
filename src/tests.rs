@@ -1582,8 +1582,9 @@ fn outlook_calendars_sync_from_every_calendar_and_edits_go_to_the_events_own_cal
     assert_eq!(s.calendars(&id).unwrap().len(), 3);
     // The invitation's organizer, attendees and responses are kept and shown.
     let details = crate::calendar::details(&w1);
-    assert!(details.contains("Organizer: Ann Lee <ann@x.test>") && details.contains("Your response: No response yet"), "{details}");
-    assert!(details.contains("Bo <bo@y.test> · Accepted, optional") && details.contains("Reminder: 15 minutes before"), "{details}");
+    let clean_details = crate::bidi::strip_bidi_controls(&details);
+    assert!(clean_details.contains("Organizer: Ann Lee <ann@x.test>") && clean_details.contains("Your response: No response yet"), "{details}");
+    assert!(clean_details.contains("Bo <bo@y.test> · Accepted, optional") && clean_details.contains("Reminder: 15 minutes before"), "{details}");
     assert!(crate::calendar::is_invite(&w1));
 
     // Switching a calendar off hides its events from the month, and back on shows them.
@@ -5189,9 +5190,9 @@ fn print_jobs_generate_sanitized_message_and_calendar_files_without_launching_pr
     let html = std::fs::read_to_string(&path).unwrap();
     assert!(html.contains("Content-Security-Policy"));
     assert!(html.contains("Tax &lt;2026&gt; &amp; Notes"));
-    assert!(html.contains("Accountant &lt;cpa@example.test&gt;"));
-    assert!(html.contains("Me &lt;me@example.test&gt;"));
-    assert!(html.contains("Spouse &lt;spouse@example.test&gt;"));
+    assert!(html.contains("\u{2068}Accountant\u{2069} &lt;\u{2066}cpa@example.test\u{2069}&gt;"));
+    assert!(html.contains("\u{2068}Me\u{2069} &lt;\u{2066}me@example.test\u{2069}&gt;"));
+    assert!(html.contains("\u{2068}Spouse\u{2069} &lt;\u{2066}spouse@example.test\u{2069}&gt;"));
     assert!(html.contains("return_&lt;2026&gt;.pdf"));
     assert!(html.contains("<b>attached</b>"));
     assert!(!html.contains("<script>"));

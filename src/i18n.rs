@@ -65,24 +65,61 @@ impl Lang {
     }
 }
 
+#[cfg(not(test))]
 static ACTIVE_LANG: AtomicU8 = AtomicU8::new(Lang::En as u8);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LANG: std::cell::Cell<u8> = const { std::cell::Cell::new(Lang::En as u8) };
+}
 
 /// Returns the currently active UI language.
 pub fn current_lang() -> Lang {
-    match ACTIVE_LANG.load(Ordering::Relaxed) {
+    #[cfg(test)]
+    let raw = TEST_LANG.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let raw = ACTIVE_LANG.load(Ordering::Relaxed);
+    match raw {
         1 => Lang::Ar,
         _ => Lang::En,
     }
 }
 
-/// Sets the active UI language process-wide.
+/// Sets the active UI language process-wide (thread-local in unit tests so
+/// parallel tests never race on `ACTIVE_LANG`).
 pub fn set_lang(lang: Lang) {
+    #[cfg(test)]
+    TEST_LANG.with(|c| c.set(lang as u8));
+    #[cfg(not(test))]
     ACTIVE_LANG.store(lang as u8, Ordering::Relaxed);
 }
 
 /// Returns true when the active UI language is Right-to-Left.
 pub fn is_rtl() -> bool {
     current_lang().is_rtl()
+}
+
+/// First day of the week for the active UI language:
+/// Sunday for Arabic (Sun–Sat week, Sun–Thu work week),
+/// Monday for English (Mon–Sun week, Mon–Fri work week).
+pub fn first_weekday() -> Weekday {
+    match current_lang() {
+        Lang::Ar => Weekday::Sun,
+        Lang::En => Weekday::Mon,
+    }
+}
+
+/// Normalizes a persisted `settings/language` value to `"system"`, `"en"`, or `"ar"`.
+pub fn normalize_pref(raw: &str) -> &'static str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
+        return "system";
+    }
+    match Lang::from_tag(trimmed) {
+        Some(Lang::Ar) => "ar",
+        Some(Lang::En) => "en",
+        None => "system",
+    }
 }
 
 /// Detects the operating system's preferred UI language.
@@ -116,55 +153,65 @@ pub fn detect_os_lang() -> Lang {
 
 #[cfg(target_os = "macos")]
 fn detect_macos_lang() -> Option<Lang> {
-    // Prefer `NSLocale.preferredLanguages` via environment or Apple defaults;
-    // falls through cleanly to POSIX LC_ALL / LANG if unavailable.
-    if let Ok(out) = std::process::Command::new("defaults")
-        .args(["read", "-g", "AppleLanguages"])
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let cleaned = line.trim().trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')');
-                if cleaned.is_empty() {
-                    continue;
-                }
-                if let Some(lang) = Lang::from_tag(cleaned) {
-                    return Some(lang);
-                }
-                // Stop after checking the primary OS language if it's an unsupported language.
-                return Some(Lang::En);
-            }
+    let langs = objc2_foundation::NSLocale::preferredLanguages();
+    for entry in langs.iter() {
+        let tag = entry.to_string();
+        if tag.trim().is_empty() {
+            continue;
+        }
+        if let Some(lang) = Lang::from_tag(&tag) {
+            return Some(lang);
+        }
+        // Stop after checking the primary OS language if it is not yet supported,
+        // matching standard English fallback behavior.
+        return Some(Lang::En);
+    }
+    None
+}
+
+/// Returns an explicit language override from `--lang` or `BAREED_LANG` if set.
+pub fn cli_or_env_override(cli_arg: Option<&str>) -> Option<Lang> {
+    let parse_explicit = |raw: &str| -> Option<Lang> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.eq_ignore_ascii_case("system") {
+            return Some(detect_os_lang());
+        }
+        Lang::from_tag(trimmed)
+    };
+    if let Some(arg) = cli_arg {
+        if let Some(lang) = parse_explicit(arg) {
+            return Some(lang);
+        }
+    }
+    if let Ok(env_val) = std::env::var("BAREED_LANG") {
+        if let Some(lang) = parse_explicit(&env_val) {
+            return Some(lang);
         }
     }
     None
+}
+
+/// Resolves the UI language with precedence:
+/// `--lang` CLI flag > `BAREED_LANG` env var > saved `settings/language` pref > OS UI language.
+pub fn resolve_lang_with_pref(cli_arg: Option<&str>, pref: &str) -> Lang {
+    if let Some(lang) = cli_or_env_override(cli_arg) {
+        return lang;
+    }
+    match normalize_pref(pref) {
+        "ar" => Lang::Ar,
+        "en" => Lang::En,
+        _ => detect_os_lang(),
+    }
 }
 
 /// Resolves the startup language with precedence:
 /// `--lang` CLI flag > `BAREED_LANG` env var > OS UI language.
 /// `"system"` (or empty) explicitly selects OS auto-detection.
 pub fn resolve_lang(cli_arg: Option<&str>) -> Lang {
-    let pick = |raw: &str| -> Option<Lang> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("system") {
-            return None;
-        }
-        Lang::from_tag(trimmed)
-    };
-    if let Some(arg) = cli_arg {
-        if let Some(lang) = pick(arg) {
-            return lang;
-        }
-        if arg.trim().eq_ignore_ascii_case("system") {
-            return detect_os_lang();
-        }
-    }
-    if let Ok(env_val) = std::env::var("BAREED_LANG") {
-        if let Some(lang) = pick(&env_val) {
-            return lang;
-        }
-    }
-    detect_os_lang()
+    resolve_lang_with_pref(cli_arg, "system")
 }
 
 /// Registers the vendored SIL OFL 1.1 Noto Sans Arabic variable font with

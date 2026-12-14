@@ -151,6 +151,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "reminded",
     "remote",
     "search",
+    "search2",
     "sequence",
     "signature",
     "pictures",
@@ -644,7 +645,10 @@ impl Store {
             store.db.put(indexed, b"1")?;
         }
         let search = key(&["settings", "search-index-v2"]);
-        if store.db.get(&search)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
+        if store.db.get(&search)?.is_none()
+            && store.rows(key(&["brief"])).next().is_none()
+            && store.rows(key(&["search"])).next().is_none()
+        {
             store.db.put(search, b"1")?;
         }
         let focused_indexed = key(&["settings", "focused-index"]);
@@ -1435,8 +1439,17 @@ impl Store {
         self.record_if_present(account, kind, id)?.ok_or_else(|| "This item is no longer available.".into())
     }
     fn tokens(&self, text: &str) -> BTreeSet<String> {
+        self.trigrams(&crate::search::normalize(text))
+    }
+    /// Legacy v1 search trigrams (`.to_lowercase()` without Arabic/multilingual
+    /// normalization), used only to remove pre-v2 `"search"` postings when a
+    /// message is updated, deleted, or migrated to `"search2"`.
+    fn legacy_tokens(&self, text: &str) -> BTreeSet<String> {
+        self.trigrams(&text.to_lowercase())
+    }
+    fn trigrams(&self, normalized: &str) -> BTreeSet<String> {
         use hmac::{Hmac, Mac};
-        let chars: Vec<_> = crate::search::normalize(text).chars().collect();
+        let chars: Vec<_> = normalized.chars().collect();
         chars
             .windows(3)
             .map(|w| {
@@ -1446,14 +1459,40 @@ impl Store {
             })
             .collect()
     }
+    fn legacy_search_keys(&self, account: &str, id: &str, msg: &Value) -> Vec<Vec<u8>> {
+        let folder = val(msg, "/folder");
+        let sort = sort_key(list_stamp(msg));
+        let (title, sender, address) = Self::search_fields(msg);
+        let mut secondary = Vec::new();
+        if msg["protonBody"] == true {
+            for (view, member) in [
+                ("5", !matches!(folder.as_str(), "3" | "4")),
+                ("10", msg["flagged"] == true),
+                ("7", msg["protonSent"] == true),
+                ("8", msg["protonDraftFolder"] == true),
+            ] {
+                if member && view != folder {
+                    secondary.push(view);
+                }
+            }
+        }
+        let mut keys = Vec::new();
+        for t in self.legacy_tokens(&format!("{title} {sender} {address}")) {
+            keys.push(key(&["search", account, &folder, &t, &sort, id]));
+            for view in &secondary {
+                keys.push(key(&["search", account, view, &t, &sort, id]));
+            }
+        }
+        keys
+    }
     fn has_search_entry(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<bool> {
         let (title, sender, address) = Self::search_fields(msg);
         let prefix: String = crate::search::normalize(&format!("{title} {sender} {address}")).chars().take(3).collect();
-        let Some(token) = self.tokens(&prefix).into_iter().next() else {
+        let Some(token) = self.trigrams(&prefix).into_iter().next() else {
             return Ok(true);
         };
         let sort = sort_key(list_stamp(msg));
-        Ok(tx.get(key(&["search", account, &val(msg, "/folder"), &token, &sort, id]))?.is_some())
+        Ok(tx.get(key(&["search2", account, &val(msg, "/folder"), &token, &sort, id]))?.is_some())
     }
     fn search_fields(msg: &Value) -> (String, String, String) {
         let mut sender = val(msg, "/from/emailAddress/name");
@@ -1522,9 +1561,9 @@ impl Store {
             keys.push(key(&["label", account, cat, &sort, id]));
         }
         for t in self.tokens(&format!("{title} {sender} {address}")) {
-            keys.push(key(&["search", account, &folder, &t, &sort, id]));
+            keys.push(key(&["search2", account, &folder, &t, &sort, id]));
             for view in &secondary {
-                keys.push(key(&["search", account, view, &t, &sort, id]));
+                keys.push(key(&["search2", account, view, &t, &sort, id]));
             }
         }
         keys.extend(self.thread_keys(account, id, msg, group));
@@ -1656,6 +1695,9 @@ impl Store {
         let counted = tx.get_for_update(self.member_key(account, id, msg, &group), true)?.is_some();
         let tab_counted = tx.get_for_update(self.tab_key(account, id, msg), true)?.is_some();
         for k in self.listing(account, id, msg, &group).0 {
+            tx.delete(k)?;
+        }
+        for k in self.legacy_search_keys(account, id, msg) {
             tx.delete(k)?;
         }
         if counted {
@@ -2047,6 +2089,33 @@ impl Store {
                 }
             }
             if end {
+                if marker == "search-index-v2" {
+                    let mut v1_cleared = true;
+                    loop {
+                        let v1_keys: Vec<Box<[u8]>> = self
+                            .rows(key(&["search"]))
+                            .take(size.max(1))
+                            .map(|r| r.map(|(k, _)| k))
+                            .collect::<std::result::Result<_, _>>()?;
+                        if v1_keys.is_empty() {
+                            break;
+                        }
+                        if left == 0 || cancelled() {
+                            v1_cleared = false;
+                            break;
+                        }
+                        let tx = self.tx();
+                        for k in &v1_keys {
+                            tx.delete(k)?;
+                        }
+                        tx.commit()?;
+                        indexed = true;
+                        left -= 1;
+                    }
+                    if !v1_cleared {
+                        break;
+                    }
+                }
                 self.db.put(&done, b"1")?;
                 self.db.delete(&checkpoint)?;
                 break;
@@ -3135,7 +3204,7 @@ impl Store {
             if cancelled() {
                 return None;
             }
-            let prefix = key(&["search", account, folder, token]);
+            let prefix = key(&["search2", account, folder, token]);
             let n = self.rows(prefix.clone()).take(smallest.min(16)).count();
             if n < smallest {
                 smallest = n;
@@ -3309,7 +3378,10 @@ impl Store {
                 continue;
             }
             let categories = self.brief_categories(&snapshot, account, &v);
-            if !filter.categories.iter().all(|name| categories.iter().any(|c| crate::categories::same_name(c, name))) {
+            if !filter.categories.iter().all(|name| {
+                let want = crate::search::normalize_category(name);
+                categories.iter().any(|c| crate::search::normalize_category(c) == want)
+            }) {
                 continue;
             }
             if skip > 0 {
@@ -4797,6 +4869,26 @@ impl Store {
         self.db.put(key(&["settings", "theme"]), v.as_bytes())?;
         Ok(())
     }
+    pub fn language(&self) -> Result<String> {
+        let raw = self
+            .db
+            .get(key(&["settings", "language"]))?
+            .and_then(|s| String::from_utf8(s).ok())
+            .unwrap_or_else(|| "system".into());
+        Ok(crate::i18n::normalize_pref(&raw).into())
+    }
+    pub fn set_language(&self, v: &str) -> Result<()> {
+        let norm = crate::i18n::normalize_pref(v);
+        self.db.put(key(&["settings", "language"]), norm.as_bytes())?;
+        Ok(())
+    }
+    pub fn hijri_dates(&self) -> Result<bool> {
+        Ok(self.db.get(key(&["settings", "hijri"]))?.as_deref() == Some(b"1"))
+    }
+    pub fn set_hijri_dates(&self, on: bool) -> Result<()> {
+        self.db.put(key(&["settings", "hijri"]), if on { b"1" } else { b"0" })?;
+        Ok(())
+    }
     fn queue_calendar(
         &self,
         tx: &Tx,
@@ -5209,11 +5301,53 @@ impl Store {
     }
     #[cfg(test)]
     pub fn forget_search_index(&self) -> Result<()> {
-        for row in self.rows(key(&["search"])) {
-            self.db.delete(row?.0)?;
+        for ns in ["search", "search2"] {
+            for row in self.rows(key(&[ns])) {
+                self.db.delete(row?.0)?;
+            }
         }
         self.db.delete(key(&["settings", "search-index-v2"]))?;
+        self.db.delete(key(&["settings", "search-index-v2-at"]))?;
         Ok(())
+    }
+    /// Simulates a profile upgraded from Bareed v1 search (before Arabic
+    /// normalization and the `"search2"` namespace): removes `"search2"` and
+    /// the v2 marker, and writes real v1 `"search"` postings using `.to_lowercase()`.
+    #[cfg(test)]
+    pub fn simulate_v1_search_index(&self) -> Result<()> {
+        self.forget_search_index()?;
+        let tx = self.tx();
+        for row in self.rows(key(&["record"])) {
+            let (k, v) = row?;
+            let parts = split_key(&k);
+            if parts.len() == 4 && parts[2] == b"Mail" {
+                let account = String::from_utf8_lossy(parts[1]).into_owned();
+                let id = String::from_utf8_lossy(parts[3]).into_owned();
+                let msg = self.unpack(&v)?;
+                let brief_key = key(&["brief", &account, &id]);
+                for sk in self.legacy_search_keys(&account, &id, &msg) {
+                    tx.put(sk, &brief_key)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn count_search_postings(&self, namespace: &str) -> Result<usize> {
+        Ok(self.rows(key(&[namespace])).count())
+    }
+    #[cfg(test)]
+    pub fn erase_mail_for_test(&self, account: &str, id: &str) -> Result<()> {
+        let tx = self.tx();
+        let k = Self::record_key(account, "Mail", id);
+        if let Some(bytes) = tx.get_for_update(&k, true)? {
+            let msg = self.unpack(&bytes)?;
+            let mut ctx = WriteBatchCtx::default();
+            self.erase_mail(&tx, account, id, &msg, &mut ctx)?;
+            self.flush_batch_ctx(&tx, &mut ctx)?;
+        }
+        self.commit(tx)
     }
     /// Makes the profile look as Bareed 0.6.1 left it: no conversation index,
     /// and messages stored without their conversation.

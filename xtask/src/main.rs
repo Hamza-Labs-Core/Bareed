@@ -179,6 +179,7 @@ fn package(target: &str) -> Result {
         }
     };
     fs::write(assets.join(".bareed-version"), format!("{version}\n"))?;
+    copy("assets/fonts/OFL.txt", assets.join("OFL-NotoSansArabic.txt"))?;
     copy("README.md", dir.join("README.md"))?;
     if target == "macos-arm64" {
         codesign(&dir.join("Bareed.app"))?;
@@ -209,7 +210,7 @@ fn setup(target: &str, test: bool) -> Result {
         tar.follow_symlinks(false);
         match target {
             "windows-x64" => {
-                for name in ["Bareed.exe", ".bareed-version", "README.md"] {
+                for name in ["Bareed.exe", ".bareed-version", "README.md", "OFL-NotoSansArabic.txt"] {
                     tar.append_path_with_name(folder.join(name), format!("app/{name}"))?;
                 }
             }
@@ -277,21 +278,27 @@ fn test_setup(target: &str) -> Result {
         }
         status(c)?;
     }
-    let (app, extra) = match target {
+    let (app, extra, ofl) = match target {
         "windows-x64" => (
             h.join("Local/Programs/Bareed/current/Bareed.exe"),
             h.join("Roaming/Microsoft/Windows/Start Menu/Programs/Bareed.lnk"),
+            h.join("Local/Programs/Bareed/current/OFL-NotoSansArabic.txt"),
         ),
         "macos-arm64" => {
             exec("codesign", &[&"--verify", &h.join("Applications/Bareed.app")])?;
-            (h.join("Applications/Bareed.app/Contents/MacOS/Bareed"), h.join("Applications/Bareed.app/Contents/Info.plist"))
+            (
+                h.join("Applications/Bareed.app/Contents/MacOS/Bareed"),
+                h.join("Applications/Bareed.app/Contents/Info.plist"),
+                h.join("Applications/Bareed.app/Contents/Resources/OFL-NotoSansArabic.txt"),
+            )
         }
         _ => (
             h.join(".local/opt/Bareed/current/Bareed"),
             h.join(".local/share/applications/dev.hamzalabs.bareed.desktop"),
+            h.join(".local/opt/Bareed/current/OFL-NotoSansArabic.txt"),
         ),
     };
-    for file in [&app, &extra] {
+    for file in [&app, &extra, &ofl] {
         if fs::metadata(file).map(|m| m.len()).unwrap_or(0) == 0 {
             return Err(format!("Setup did not install {}", file.display()).into());
         }

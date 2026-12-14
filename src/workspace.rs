@@ -356,6 +356,7 @@ pub struct Workspace {
     day: NaiveDate,
     month: Option<Month>,
     pub cal_view: CalendarView,
+    pub hijri_dates: bool,
     mini_anchor: NaiveDate,
     mini_picker_open: bool,
     mini_picker_year: i32,
@@ -486,6 +487,7 @@ impl Workspace {
             day: Local::now().date_naive(),
             month: None,
             cal_view: CalendarView::Month,
+            hijri_dates: false,
             mini_anchor: calendar::first_of_month(Local::now().date_naive()),
             mini_picker_open: false,
             mini_picker_year: Local::now().date_naive().year(),
@@ -1212,14 +1214,30 @@ impl Workspace {
                     month
                         .days
                         .iter()
+                        .enumerate()
                         .zip(more)
-                        .map(|(d, more)| CalDay {
-                            label: d.date.day().to_string().into(),
-                            date_label: crate::i18n::format_accessible_date(d.date).into(),
-                            in_month: d.date.month() == month.anchor.month(),
-                            today: d.date == today,
-                            selected: d.date == self.day,
-                            more: more as i32,
+                        .map(|((idx, d), more)| {
+                            let hijri = if self.hijri_dates {
+                                crate::hijri::format_cell(d.date, idx == 0)
+                            } else {
+                                String::new()
+                            };
+                            let mut date_label = crate::i18n::format_accessible_date(d.date);
+                            if self.hijri_dates {
+                                let hl = crate::hijri::format_long(d.date);
+                                if !hl.is_empty() {
+                                    date_label = format!("{date_label} ({hl})");
+                                }
+                            }
+                            CalDay {
+                                label: d.date.day().to_string().into(),
+                                hijri: hijri.into(),
+                                date_label: date_label.into(),
+                                in_month: d.date.month() == month.anchor.month(),
+                                today: d.date == today,
+                                selected: d.date == self.day,
+                                more: more as i32,
+                            }
                         })
                         .collect(),
                 ));
@@ -1257,12 +1275,28 @@ impl Workspace {
                     range
                         .days
                         .iter()
-                        .map(|d| CalCol {
-                            label: crate::i18n::weekday_short(d.date.weekday()).into(),
-                            sublabel: d.date.day().to_string().into(),
-                            date_label: crate::i18n::format_accessible_date(d.date).into(),
-                            today: d.date == today,
-                            selected: d.date == self.day,
+                        .enumerate()
+                        .map(|(idx, d)| {
+                            let hijri = if self.hijri_dates {
+                                crate::hijri::format_cell(d.date, idx == 0)
+                            } else {
+                                String::new()
+                            };
+                            let mut date_label = crate::i18n::format_accessible_date(d.date);
+                            if self.hijri_dates {
+                                let hl = crate::hijri::format_long(d.date);
+                                if !hl.is_empty() {
+                                    date_label = format!("{date_label} ({hl})");
+                                }
+                            }
+                            CalCol {
+                                label: crate::i18n::weekday_short(d.date.weekday()).into(),
+                                sublabel: d.date.day().to_string().into(),
+                                hijri: hijri.into(),
+                                date_label: date_label.into(),
+                                today: d.date == today,
+                                selected: d.date == self.day,
+                            }
                         })
                         .collect(),
                 ));
@@ -1447,6 +1481,29 @@ impl Workspace {
         } else {
             &["New event"]
         }));
+    }
+    /// Toggles optional Umm al-Qura Hijri dates on calendar day cells and
+    /// immediately redraws the active calendar view.
+    pub fn set_hijri_dates(&mut self, on: bool, ui: &Desktop) {
+        self.hijri_dates = on;
+        ui.set_hijri_dates(on);
+        if self.section == "Calendar" && self.cal_range.is_some() {
+            self.draw_calendar(ui);
+        }
+    }
+    /// Refreshes every Rust-supplied localized UI string, calendar grid, and
+    /// view after a live language switch in Settings.
+    pub fn retranslate(&mut self, ui: &Desktop) -> Result<()> {
+        let canon_scope = crate::i18n::canonical_search_choice(&ui.get_search_scope()).to_owned();
+        ui.set_search_scope(crate::i18n::tr_str(&canon_scope).into());
+        if self.cal_view == CalendarView::WorkWeek {
+            self.day = calendar::snap_work_week(self.day);
+            self.anchor = calendar::snap_work_week(self.anchor);
+        }
+        self.cal_range = None;
+        self.cal_range_view = None;
+        self.month = None;
+        self.refresh(ui)
     }
     /// Switches the active calendar view (Day, Work week, Week, Month, Agenda).
     pub fn set_calendar_view(&mut self, view: CalendarView, ui: &Desktop) -> Result<()> {
@@ -1969,6 +2026,8 @@ impl Workspace {
         let mut info = String::new();
         let mut body = String::new();
         let mut rich: Option<String> = None;
+        let mut rich_blocks: Option<Vec<crate::BodyBlock>> = None;
+        let mut rich_rtl: Option<bool> = None;
         let mut styled: Option<slint::StyledText> = None;
         if let Some(row) = self.entries.get(i).cloned() {
             self.selected_id = row.id.clone();
@@ -2041,6 +2100,43 @@ impl Workspace {
                         if !formatted.is_empty() {
                             rich = Some(formatted);
                         }
+                        if let Some(arr) = v["richBlocks"].as_array().filter(|a| a.len() > 1) {
+                            let parsed: Vec<crate::BodyBlock> = arr
+                                .iter()
+                                .map(|b| {
+                                    let raw_text = b["text"].as_str().unwrap_or("");
+                                    let is_md = b["isMarkdown"].as_bool().unwrap_or(false);
+                                    let st = if is_md {
+                                        slint::StyledText::from_markdown(raw_text)
+                                            .unwrap_or_else(|_| slint::StyledText::from_plain_text(raw_text))
+                                    } else {
+                                        slint::StyledText::from_plain_text(raw_text)
+                                    };
+                                    crate::BodyBlock {
+                                        text: st,
+                                        picture: slint::Image::default(),
+                                        has_text: !raw_text.is_empty(),
+                                        label: b["label"].as_str().unwrap_or("").into(),
+                                        font_px: b["fontPx"].as_i64().unwrap_or(14) as i32,
+                                        failed: false,
+                                        rtl: b["rtl"].as_bool().unwrap_or(false),
+                                    }
+                                })
+                                .collect();
+                            if !parsed.is_empty() {
+                                rich_blocks = Some(parsed);
+                            }
+                        } else if let Some(rtl) = v["richRtl"].as_bool() {
+                            rich_rtl = Some(rtl);
+                        } else if let Some(html) = v["html"].as_str().filter(|h| !h.trim().is_empty()) {
+                            if let Some(blocks) = crate::pictures::bidi_blocks(html) {
+                                if blocks.len() > 1 {
+                                    rich_blocks = Some(blocks.into_iter().map(crate::pictures::Block::display).collect());
+                                } else if let Some(only) = blocks.first() {
+                                    rich_rtl = Some(only.is_rtl());
+                                }
+                            }
+                        }
                     }
                     "drafts" => {
                         if !self.stale_draft(&row.id, &v) {
@@ -2089,8 +2185,9 @@ impl Workspace {
                 // Formatted mail is shown whole. Plain text, including mail whose
                 // formatting StyledText refused, is paged.
                 styled = rich.as_deref().and_then(|md| slint::StyledText::from_markdown(md).ok());
-                ui.set_text_previous(styled.is_none() && v["textPart"].as_u64().unwrap_or(0) > 0);
-                ui.set_text_next(styled.is_none() && v["moreText"] == true);
+                let formatted_whole = styled.is_some() || rich_blocks.is_some();
+                ui.set_text_previous(!formatted_whole && v["textPart"].as_u64().unwrap_or(0) > 0);
+                ui.set_text_next(!formatted_whole && v["moreText"] == true);
                 self.selected = v;
                 if self.section == "Mail" && self.selected.is_object() {
                     let cats = self.overlay_pending(categories::names_of(&self.selected));
@@ -2114,7 +2211,7 @@ impl Workspace {
         }
         let ui_rtl = crate::i18n::is_rtl();
         ui.set_subject_rtl(crate::bidi::is_rtl_subject(&title, ui_rtl));
-        ui.set_body_rtl(crate::bidi::is_rtl_paragraph(&body, ui_rtl));
+        ui.set_body_rtl(rich_rtl.unwrap_or_else(|| crate::bidi::is_rtl_paragraph(&body, ui_rtl)));
         ui.set_subject(title.into());
         ui.set_sender(sender.into());
         ui.set_info(info.into());
@@ -2126,32 +2223,37 @@ impl Workspace {
             ui.set_cat_options(model(category_options(&assigned, &self.current().categories)));
         }
         // A message whose HTML StyledText cannot hold still reads as plain text.
-        // For mixed-direction plain-text mail (both RTL and LTR paragraphs),
+        // For mixed-direction HTML or plain-text mail (both RTL and LTR paragraphs),
         // split into per-direction BodyBlocks so each paragraph aligns naturally.
-        match styled {
-            Some(text) => {
-                ui.set_rich_body(text);
-                ui.set_rich(true);
-            }
-            None => {
-                ui.set_rich(false);
-                if self.kind() == "Mail" && crate::bidi::has_rtl(&body) {
-                    let parts = crate::bidi::split_paragraphs_by_dir(&body, ui_rtl);
-                    if parts.len() > 1 {
-                        ui.set_body_blocks(model(
-                            parts
-                                .into_iter()
-                                .map(|(rtl, chunk)| crate::BodyBlock {
-                                    text: slint::StyledText::from_plain_text(&chunk),
-                                    picture: slint::Image::default(),
-                                    has_text: !chunk.is_empty(),
-                                    label: chunk.into(),
-                                    font_px: 14,
-                                    failed: false,
-                                    rtl,
-                                })
-                                .collect(),
-                        ));
+        if let Some(blocks) = rich_blocks {
+            ui.set_rich(false);
+            ui.set_body_blocks(model(blocks));
+        } else {
+            match styled {
+                Some(text) => {
+                    ui.set_rich_body(text);
+                    ui.set_rich(true);
+                }
+                None => {
+                    ui.set_rich(false);
+                    if self.kind() == "Mail" && crate::bidi::has_rtl(&body) {
+                        let parts = crate::bidi::split_paragraphs_by_dir(&body, ui_rtl);
+                        if parts.len() > 1 {
+                            ui.set_body_blocks(model(
+                                parts
+                                    .into_iter()
+                                    .map(|(rtl, chunk)| crate::BodyBlock {
+                                        text: slint::StyledText::from_plain_text(&chunk),
+                                        picture: slint::Image::default(),
+                                        has_text: !chunk.is_empty(),
+                                        label: chunk.into(),
+                                        font_px: 14,
+                                        failed: false,
+                                        rtl,
+                                    })
+                                    .collect(),
+                            ));
+                        }
                     }
                 }
             }

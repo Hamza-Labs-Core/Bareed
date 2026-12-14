@@ -8,9 +8,9 @@ export struct Row { title: string, subtitle: string, meta: string, unread: bool,
 export struct ThreadItem { sender: string, info: string, preview: string, text: string, open: bool, unread: bool }
 export struct Nav { name: string, icon-index: int }
 export struct Field { label: string, value: string, secret: bool, choices:[string] }
-export struct CalDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
+export struct CalDay { label: string, hijri: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
-export struct CalCol { label: string, sublabel: string, date-label: string, today: bool, selected: bool }
+export struct CalCol { label: string, sublabel: string, hijri: string, date-label: string, today: bool, selected: bool }
 export struct CalAllDay { id: string, date: string, text: string, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
 export struct CalBlock { id: string, date: string, title: string, time: string, place: string, day-col: int, start-min: int, end-min: int, col: int, cols: int, span: int, tint: color, tinted: bool }
 export struct AgendaRow { is-header: bool, header: string, is-today: bool, id: string, date: string, date-label: string, time: string, title: string, place: string, tint: color, tinted: bool }
@@ -161,8 +161,14 @@ component Action inherits Rectangle {
     border-width: keys.has-focus ? 2px : (!primary && !round && text != "") ? 1px : 0;
     background: primary ? (hit.pressed ? Colors.accent.darker(0.18) : hit.has-hover ? Colors.accent.darker(0.09) : Colors.accent)
         : hit.pressed ? Colors.hover.darker(0.1) : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
+    horizontal-stretch: 0;
+    clip: true;
     forward-focus: keys;
-    txt := Label { text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: 500; }
+    HorizontalLayout {
+        padding-left: root.text == "" ? 0px : 8px;
+        padding-right: root.text == "" ? 0px : 8px;
+        txt := Label { text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: 500; }
+    }
     if root.icon.width > 0: Image { width: 17px; height: 17px; source: root.icon;
         colorize: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.ink; }
     in property <bool> show-tip: root.icon.width > 0;
@@ -288,6 +294,8 @@ export component Desktop inherits Window {
     in property <bool> syncing;
     in property <bool> busy;
     in property <string> theme-mode;
+    in-out property <string> language-mode: "system";
+    in-out property <bool> hijri-dates: false;
     in-out property <string> search;
     in property <string> form; in property <[Field]> fields; in property <bool> has-body;
     in property <string> form-title; in property <length> form-height: 560px;
@@ -341,7 +349,7 @@ export component Desktop inherits Window {
     callback update(bool);
     callback cmd(string); callback select-row(int); callback select-folder(int); callback select-account(int);
     callback change-field(int,string); callback submit(string); callback search-now(string);
-    callback chrome(string); callback theme(string);
+    callback chrome(string); callback theme(string); callback language(string); callback toggle-hijri(bool);
     callback action-finished(string,string);
     // Shown across the mail view while the mailbox's automatic replies are on.
     in property <string> auto-reply-note;
@@ -736,7 +744,9 @@ export component Desktop inherits Window {
                         // Mini-month 6x7 day grid
                         if !root.mini-picker-open: VerticalLayout { spacing:2px;
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:18px;
-                                for wd in [@tr("Monday" => "M"),@tr("Tuesday" => "T"),@tr("Wednesday" => "W"),@tr("Thursday" => "T"),@tr("Friday" => "F"),@tr("Saturday" => "S"),@tr("Sunday" => "S")]: Label { text:wd; horizontal-stretch:1; horizontal-alignment:center; font-size:10px; font-weight:600; color:Colors.muted; }
+                                for wd in (Dir.rtl
+                                    ? [@tr("Sunday" => "S"),@tr("Monday" => "M"),@tr("Tuesday" => "T"),@tr("Wednesday" => "W"),@tr("Thursday" => "T"),@tr("Friday" => "F"),@tr("Saturday" => "S")]
+                                    : [@tr("Monday" => "M"),@tr("Tuesday" => "T"),@tr("Wednesday" => "W"),@tr("Thursday" => "T"),@tr("Friday" => "F"),@tr("Saturday" => "S"),@tr("Sunday" => "S")]): Label { text:wd; horizontal-stretch:1; horizontal-alignment:center; font-size:10px; font-weight:600; color:Colors.muted; }
                             }
                             mini-grid := Rectangle { height: 6 * 28px;
                                 property <length> cw: self.width / 7;
@@ -898,7 +908,9 @@ export component Desktop inherits Window {
                         // === MONTH VIEW ===
                         if root.cal-view == "month": VerticalLayout { vertical-stretch:1;
                             FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:26px;
-                                for name in [@tr("Mon"),@tr("Tue"),@tr("Wed"),@tr("Thu"),@tr("Fri"),@tr("Sat"),@tr("Sun")]: Label { text:name; horizontal-stretch:1; horizontal-alignment:center; font-size:11px; color:Colors.muted; font-weight:600; }
+                                for name in (Dir.rtl
+                                    ? [@tr("Sun"),@tr("Mon"),@tr("Tue"),@tr("Wed"),@tr("Thu"),@tr("Fri"),@tr("Sat")]
+                                    : [@tr("Mon"),@tr("Tue"),@tr("Wed"),@tr("Thu"),@tr("Fri"),@tr("Sat"),@tr("Sun")]): Label { text:name; horizontal-stretch:1; horizontal-alignment:center; font-size:11px; color:Colors.muted; font-weight:600; }
                             }
                             grid := Rectangle { vertical-stretch:1;
                                 property <length> cw: self.width / 7;
@@ -911,11 +923,12 @@ export component Desktop inherits Window {
                                     accessible-action-default => { root.pick-day(i); }
                                     dh := TouchArea { mouse-cursor: pointer; clicked => { root.pick-day(i); } double-clicked => { root.pick-day(i); root.cmd("New event"); } }
                                     VerticalLayout { padding:5px; spacing:2px; alignment:start;
-                                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; height:22px; alignment:start;
+                                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; height:22px; alignment:start; cross-axis-alignment:center; spacing:4px;
                                             Rectangle { width:22px; height:22px; border-radius:11px; background: d.today ? Colors.accent : transparent;
                                                 Text { text:d.label; font-size:12px; font-weight: d.today || d.selected ? 700 : 400; horizontal-alignment:center; vertical-alignment:center;
                                                     color: d.today ? (Colors.dark ? #1d1633 : white) : d.in-month ? Colors.ink : Colors.muted; }
                                             }
+                                            if root.hijri-dates && d.hijri != "": Text { text:d.hijri; font-size:10px; color:Colors.muted; vertical-alignment:center; horizontal-alignment:Dir.start; horizontal-stretch:1; overflow:elide; }
                                         }
                                     }
                                     if d.more > 0: Text { x: Dir.rtl ? 4px : 8px; y:29px + 3 * 19px; width: parent.width - 12px; text:@tr("+{} more", d.more); horizontal-alignment: Dir.start; font-size:10.5px; color:Colors.muted; }
@@ -968,13 +981,14 @@ export component Desktop inherits Window {
                                         colh := TouchArea { mouse-cursor:pointer; clicked => { root.pick-grid-day(ci); } }
                                         VerticalLayout { alignment:center; spacing:1px;
                                             Label { text:c.label; font-size:11px; font-weight:600; color: c.today ? Colors.accent : Colors.muted; horizontal-alignment:center; height:15px; }
-                                            HorizontalLayout { alignment:center; height:22px;
+                                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:center; cross-axis-alignment:center; height:22px; spacing:4px;
                                                 Rectangle { width:24px; height:22px; border-radius:11px;
                                                     background: c.today ? Colors.accent : transparent;
                                                     Text { text:c.sublabel; font-size:12px; font-weight: c.today || c.selected ? 700 : 500;
                                                         horizontal-alignment:center; vertical-alignment:center;
                                                         color: c.today ? (Colors.dark ? #1d1633 : white) : Colors.ink; }
                                                 }
+                                                if root.hijri-dates && c.hijri != "": Text { text:c.hijri; font-size:10px; color:Colors.muted; vertical-alignment:center; overflow:elide; }
                                             }
                                         }
                                         if c.selected: Rectangle { y:parent.height - 2px; height:2px; background:Colors.accent; }
@@ -1389,6 +1403,19 @@ export component Desktop inherits Window {
                                         root.update(true);
                                     }}
                                 if root.update-confirm && !root.update-busy: Action{text:@tr("Cancel");trigger=>{root.update-confirm = false;}}
+                            }
+                        }
+                        Rectangle{height:1px;background:Colors.edge;}
+                        Section { title:@tr("Language"); note:@tr("Choose Bareed's display language and optional Hijri dates on the calendar. Follow system matches your operating system language.");
+                            FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
+                                Action{text:@tr("Follow system");primary:root.language-mode=="system";trigger=>{root.language("system");}}
+                                Action{text:@tr("English");primary:root.language-mode=="en";trigger=>{root.language("en");}}
+                                Action{text:"العربية";primary:root.language-mode=="ar";trigger=>{root.language("ar");}}
+                            }
+                            FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; cross-axis-alignment:center; spacing:8px; height:32px;
+                                Label{text:@tr("Hijri dates (Umm al-Qura)");color:Colors.body;}
+                                Action{text:@tr("Off");primary:!root.hijri-dates;trigger=>{root.toggle-hijri(false);}}
+                                Action{text:@tr("On");primary:root.hijri-dates;trigger=>{root.toggle-hijri(true);}}
                             }
                         }
                     }

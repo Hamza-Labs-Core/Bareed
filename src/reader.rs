@@ -381,6 +381,14 @@ fn read_selected(
                     }
                     let html = fields.remove("html");
                     if let Some(html) = html.as_ref().and_then(Value::as_str).filter(|h| part == 0 && !h.trim().is_empty()) {
+                        if let Some(blocks) = crate::pictures::bidi_blocks(html) {
+                            if blocks.len() > 1 {
+                                let serialized: Vec<Value> = blocks.iter().map(crate::pictures::Block::to_json).collect();
+                                fields.insert("richBlocks".into(), Value::Array(serialized));
+                            } else if let Some(only) = blocks.first() {
+                                fields.insert("richRtl".into(), Value::Bool(only.is_rtl()));
+                            }
+                        }
                         if let Some(rich) = crate::rich::markdown(html) {
                             fields.insert("richBody".into(), Value::String(rich));
                         }

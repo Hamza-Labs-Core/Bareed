@@ -284,8 +284,7 @@ pub fn shift_month(date: NaiveDate, months: i32) -> NaiveDate {
         .unwrap_or(date)
 }
 pub fn grid_start(anchor: NaiveDate) -> NaiveDate {
-    let first = first_of_month(anchor);
-    first - Duration::days(first.weekday().num_days_from_monday() as i64)
+    week_start(first_of_month(anchor))
 }
 /// A viewer time zone able to convert between UTC instants and wall-clock times.
 trait ViewerTz {
@@ -628,22 +627,31 @@ impl CalendarView {
         }
     }
     /// Steps `date` by `delta_days` for keyboard arrow navigation. In Work week
-    /// view, single-day steps skip weekends (`Fri + 1 -> Mon`, `Mon - 1 -> Fri`)
-    /// and multi-day steps snap into Mon–Fri.
+    /// view, single-day steps skip weekends (`Fri + 1 -> Mon` / `Mon - 1 -> Fri`
+    /// in English; `Thu + 1 -> Sun` / `Sun - 1 -> Thu` in Arabic) and multi-day
+    /// steps snap into the active language's 5-day work week.
     pub fn step_day(&self, date: NaiveDate, delta_days: i64) -> NaiveDate {
         if *self != Self::WorkWeek {
             return date + Duration::days(delta_days);
         }
         let base = snap_work_week(date);
+        let first = crate::i18n::first_weekday();
+        let last_work = if first == Weekday::Sun { Weekday::Thu } else { Weekday::Fri };
         match delta_days {
-            1 => match base.weekday() {
-                Weekday::Fri => base + Duration::days(3),
-                _ => base + Duration::days(1),
-            },
-            -1 => match base.weekday() {
-                Weekday::Mon => base - Duration::days(3),
-                _ => base - Duration::days(1),
-            },
+            1 => {
+                if base.weekday() == last_work {
+                    base + Duration::days(3)
+                } else {
+                    base + Duration::days(1)
+                }
+            }
+            -1 => {
+                if base.weekday() == first {
+                    base - Duration::days(3)
+                } else {
+                    base - Duration::days(1)
+                }
+            }
             d => snap_work_week(base + Duration::days(d)),
         }
     }
@@ -738,17 +746,19 @@ pub fn sync_window_note(
     }
 }
 
-/// Monday of the ISO week containing `date`.
+/// First day of the week containing `date` (Sunday in Arabic, Monday in English).
 pub fn week_start(date: NaiveDate) -> NaiveDate {
-    date - Duration::days(date.weekday().num_days_from_monday() as i64)
+    week_start_on(date, crate::i18n::first_weekday())
 }
 
-/// Snaps Saturday or Sunday into Friday of the same Mon–Fri work week.
+/// Snaps weekend days into the last workday of the same 5-day work week
+/// (Sat/Sun -> Fri in English; Fri/Sat -> Thu in Arabic).
 pub fn snap_work_week(date: NaiveDate) -> NaiveDate {
-    match date.weekday() {
-        Weekday::Sat => date - Duration::days(1),
-        Weekday::Sun => date - Duration::days(2),
-        _ => date,
+    let offset = day_offset_from(date.weekday(), crate::i18n::first_weekday());
+    if offset >= 5 {
+        date - Duration::days(offset - 4)
+    } else {
+        date
     }
 }
 

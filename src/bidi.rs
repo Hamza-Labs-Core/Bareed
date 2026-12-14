@@ -165,58 +165,84 @@ pub fn is_rtl_subject(subject: &str, fallback_rtl: bool) -> bool {
     is_rtl_paragraph(rest, fallback_rtl)
 }
 
-/// Wraps `text` in Unicode First-Strong Isolate (`FSI` .. `PDI`).
+/// True if `c` is an untrusted Unicode bidirectional formatting/override/isolate
+/// control character that could spoof display order or escape an isolate wrapper.
+pub fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' // ALM (Arabic Letter Mark)
+        | '\u{200E}' // LRM
+        | '\u{200F}' // RLM
+        | '\u{202A}' // LRE
+        | '\u{202B}' // RLE
+        | '\u{202C}' // PDF
+        | '\u{202D}' // LRO
+        | '\u{202E}' // RLO
+        | '\u{2066}' // LRI
+        | '\u{2067}' // RLI
+        | '\u{2068}' // FSI
+        | '\u{2069}' // PDI
+    )
+}
+
+/// Strips untrusted Unicode bidirectional formatting controls (overrides,
+/// embeddings, isolates, and directional marks) from identity fields so an
+/// attacker-controlled display name or address cannot reverse surrounding text
+/// or prematurely close an isolate wrapper with an unmatched `PDI`.
+pub fn strip_bidi_controls(text: &str) -> String {
+    if !text.chars().any(is_bidi_control) {
+        return text.to_owned();
+    }
+    text.chars().filter(|&c| !is_bidi_control(c)).collect()
+}
+
+/// Wraps `text` in Unicode First-Strong Isolate (`FSI` .. `PDI`), stripping
+/// any embedded bidi controls so nothing inside can escape the isolate.
 pub fn isolate_auto(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 6);
+    let clean = strip_bidi_controls(text);
+    let mut out = String::with_capacity(clean.len() + 6);
     out.push(FSI);
-    out.push_str(text);
+    out.push_str(&clean);
     out.push(PDI);
     out
 }
 
-/// Wraps `text` in Unicode Left-to-Right Isolate (`LRI` .. `PDI`).
+/// Wraps `text` in Unicode Left-to-Right Isolate (`LRI` .. `PDI`), stripping
+/// any embedded bidi controls so nothing inside can escape the isolate.
 pub fn isolate_ltr(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 6);
+    let clean = strip_bidi_controls(text);
+    let mut out = String::with_capacity(clean.len() + 6);
     out.push(LRI);
-    out.push_str(text);
+    out.push_str(&clean);
     out.push(PDI);
     out
 }
 
 /// Wraps `text` in `FSI..PDI` when either the surrounding UI is RTL or `text`
-/// itself contains RTL characters. Pure-LTR text in an LTR UI is returned
-/// unchanged so English output stays byte-identical.
+/// itself contains RTL characters or bidi controls.
 pub fn isolate_if_needed(text: &str, ui_rtl: bool) -> String {
-    if text.is_empty() || (!ui_rtl && !has_rtl(text)) {
-        text.to_owned()
+    let clean = strip_bidi_controls(text);
+    if clean.is_empty() || (!ui_rtl && !has_rtl(&clean)) {
+        clean
     } else {
-        isolate_auto(text)
+        isolate_auto(&clean)
     }
 }
 
-/// Formats `"Name <address>"` with bidi isolation whenever `ui_rtl` is true or
-/// `name`/`address` contains RTL characters. For plain LTR names in an LTR UI,
-/// returns byte-identical `"{name} <{address}>"`.
-pub fn format_person(name: &str, address: &str, ui_rtl: bool) -> String {
-    let name_empty = name.trim().is_empty() || name.eq_ignore_ascii_case(address);
-    let addr_empty = address.is_empty();
-    let needs_bidi = ui_rtl || has_rtl(name) || has_rtl(address);
+/// Formats `"Name <address>"` safely: strips all untrusted bidi formatting
+/// controls from both `name` and `address`, and ALWAYS isolates the display
+/// name (`FSI..PDI`) and email address (`LRI..PDI`) separately in every UI
+/// language so spoofed RLO/override/PDI characters can never leak across them.
+pub fn format_person(name: &str, address: &str, _ui_rtl: bool) -> String {
+    let clean_name = strip_bidi_controls(name);
+    let clean_addr = strip_bidi_controls(address);
+    let name_empty = clean_name.trim().is_empty() || clean_name.eq_ignore_ascii_case(&clean_addr);
+    let addr_empty = clean_addr.trim().is_empty();
     match (name_empty, addr_empty) {
-        (true, _) => {
-            if ui_rtl && !addr_empty {
-                isolate_ltr(address)
-            } else {
-                address.to_owned()
-            }
-        }
-        (false, true) => isolate_if_needed(name, ui_rtl),
-        (false, false) => {
-            if needs_bidi {
-                format!("{} <{}>", isolate_auto(name), isolate_ltr(address))
-            } else {
-                format!("{name} <{address}>")
-            }
-        }
+        (true, true) => String::new(),
+        (true, false) => isolate_ltr(&clean_addr),
+        (false, true) => isolate_auto(&clean_name),
+        (false, false) => format!("{} <{}>", isolate_auto(&clean_name), isolate_ltr(&clean_addr)),
     }
 }
 
@@ -298,24 +324,46 @@ mod tests {
     }
 
     #[test]
-    fn format_person_isolates_mixed_and_preserves_ascii_ltr() {
-        // Pure LTR in English UI: byte-identical, no invisible control chars.
-        assert_eq!(format_person("Ann", "ann@x.test", false), "Ann <ann@x.test>");
-        assert_eq!(format_person("", "ann@x.test", false), "ann@x.test");
+    fn format_person_always_isolates_and_strips_spoofing_controls() {
+        for ui_rtl in [false, true] {
+            // Plain LTR name + address: both isolated separately in both UI languages.
+            assert_eq!(
+                format_person("Ann", "ann@x.test", ui_rtl),
+                format!("{FSI}Ann{PDI} <{LRI}ann@x.test{PDI}>")
+            );
+            assert_eq!(
+                format_person("", "ann@x.test", ui_rtl),
+                format!("{LRI}ann@x.test{PDI}")
+            );
 
-        // Arabic name in English UI: isolated so `<address>` does not scramble.
-        let ar_in_en = format_person("أحمد علي", "ahmed@example.com", false);
-        assert_eq!(ar_in_en, format!("{FSI}أحمد علي{PDI} <{LRI}ahmed@example.com{PDI}>"));
+            // Arabic name + ASCII address.
+            assert_eq!(
+                format_person("أحمد علي", "ahmed@example.com", ui_rtl),
+                format!("{FSI}أحمد علي{PDI} <{LRI}ahmed@example.com{PDI}>")
+            );
 
-        // English name in Arabic UI: isolated so punctuation and email stay intact.
-        let en_in_ar = format_person("Alice", "alice@example.com", true);
-        assert_eq!(en_in_ar, format!("{FSI}Alice{PDI} <{LRI}alice@example.com{PDI}>"));
+            // RLO spoofing attack: `Alice\u{202E}` must NOT leak into the address.
+            let rlo = format_person("Alice\u{202E}", "evil@example.com", ui_rtl);
+            assert_eq!(rlo, format!("{FSI}Alice{PDI} <{LRI}evil@example.com{PDI}>"));
+            assert!(!rlo.contains('\u{202E}'));
 
-        // Bare email in Arabic UI: LRI-isolated.
-        assert_eq!(
-            format_person("", "alice@example.com", true),
-            format!("{LRI}alice@example.com{PDI}")
-        );
+            // Unmatched PDI trying to break out of isolate wrapper.
+            let pdi = format_person("Alice\u{2069}spoof", "a\u{2069}@example.com", ui_rtl);
+            assert_eq!(pdi, format!("{FSI}Alicespoof{PDI} <{LRI}a@example.com{PDI}>"));
+            assert_eq!(pdi.matches(PDI).count(), 2);
+
+            // Nested overrides and embeddings (RLE + LRO + RLO + PDF + LRM/RLM + ALM).
+            let nested = format_person(
+                "\u{202B}\u{202D}Bob\u{202E}\u{200F}\u{061C}\u{202C}",
+                "\u{202E}bob@example.com\u{202C}\u{200E}",
+                ui_rtl,
+            );
+            assert_eq!(nested, format!("{FSI}Bob{PDI} <{LRI}bob@example.com{PDI}>"));
+            assert!(!nested.chars().any(|c| matches!(
+                c,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+            )));
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod calendar;
 mod categories;
 mod compose;
 mod focused;
+mod hijri;
 mod i18n;
 #[cfg(test)]
 mod i18n_tests;
@@ -80,6 +81,20 @@ fn windows_dark() -> bool {
 fn apply_theme(ui: &Desktop, mode: &str) {
     ui.set_theme_mode(mode.into());
     ui.set_dark(mode == "Dark" || (mode == "System" && SYSTEM_DARK.with(Cell::get)));
+}
+fn set_shortcut_help(ui: &Desktop) {
+    ui.set_shortcut_help(slint::ModelRc::new(slint::VecModel::from(
+        shortcuts::help(cfg!(target_os = "macos"))
+            .into_iter()
+            .map(|(keys, action)| KeyHelp { keys: keys.into(), action: action.into() })
+            .collect::<Vec<_>>(),
+    )));
+}
+fn apply_language_live(ui: &Desktop, lang: i18n::Lang) {
+    i18n::set_lang(lang);
+    i18n::apply_ui_lang(ui);
+    ui.set_color_presets(workspace::color_presets());
+    set_shortcut_help(ui);
 }
 #[cfg(windows)]
 fn chrome(ui: &Desktop, action: &str) {
@@ -923,7 +938,7 @@ fn start() -> Result<()> {
         .select().map_err(|_| "Cannot initialize display")?;
     i18n::register_bundled_fonts();
     let guard = install_paths::installed_lock()?;
-    let installed = guard.is_some() && env::args_os().len() == 1;
+    let installed = guard.is_some() && !custom;
     let ui = Desktop::new().map_err(|_| "Cannot initialize display")?;
     i18n::apply_ui_lang(&ui);
     ui.global::<Toolbar>().set_mac(cfg!(target_os = "macos"));
@@ -958,6 +973,7 @@ fn start() -> Result<()> {
         watch_for_setup(&ui, closing.clone());
     }
     let stop_indexing = closing.clone();
+    let cli_lang_for_open = cli_lang.clone();
     // Native controls are already available while the background thread resolves
     // the profile path and unlocks storage.
     std::thread::spawn(move || {
@@ -970,22 +986,46 @@ fn start() -> Result<()> {
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
             let cal_view = store.calendar_view()?;
+            let language = store.language()?;
+            let hijri = store.hijri_dates()?;
             #[cfg(windows)]
             let dark = windows_dark();
             #[cfg(unix)]
             let dark = false;
-            Ok((resolved_root, store, accounts, local_categories, theme, dark, (sync, conversations, focused, cal_view)))
+            Ok((
+                resolved_root,
+                store,
+                accounts,
+                local_categories,
+                theme,
+                dark,
+                (sync, conversations, focused, cal_view, language, hijri),
+            ))
         })()
         .map_err(|e| startup_message(e.as_ref()));
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => ui.set_status(e.into()),
-            Ok((resolved_root, store, accounts, local_categories, theme, system_dark, (sync, conversations, focused, cal_view))) => {
+            Ok((
+                resolved_root,
+                store,
+                accounts,
+                local_categories,
+                theme,
+                system_dark,
+                (sync, conversations, focused, cal_view, language, hijri),
+            )) => {
                 update::bind(&ui, installed, resolved_root);
                 SYSTEM_DARK.with(|c| c.set(system_dark));
                 ui.set_sync_minutes(sync);
                 ui.set_conversations(conversations);
                 ui.set_focused_enabled(focused);
                 ui.set_cal_view(cal_view.as_str().into());
+                ui.set_language_mode(language.clone().into());
+                ui.set_hijri_dates(hijri);
+                let resolved_lang = i18n::resolve_lang_with_pref(cli_lang_for_open.as_deref(), &language);
+                if resolved_lang != i18n::current_lang() {
+                    apply_language_live(&ui, resolved_lang);
+                }
                 // Mail stored before conversations were kept joins the index
                 // once, off the UI thread; lists group as soon as it is done.
                 let indexer = store.clone();
@@ -1050,21 +1090,23 @@ fn start() -> Result<()> {
                     loop {
                         match theme_rx.recv_timeout(Duration::from_secs(3)) {
                             Ok(mode) => {
-                                // Settings writes stay off the UI thread; "sync:N" is the sync interval.
-                                let saved = match (
-                                    mode.strip_prefix("sync:"),
-                                    mode.strip_prefix("conversations:"),
-                                    mode.strip_prefix("focused:"),
-                                    mode.strip_prefix("cal-view:"),
-                                ) {
-                                    (Some(n), _, _, _) => n
-                                        .parse()
+                                // Settings writes stay off the UI thread; prefixed keys name specific settings.
+                                let saved = if let Some(n) = mode.strip_prefix("sync:") {
+                                    n.parse()
                                         .map_err(|_| "Unsupported sync interval".into())
-                                        .and_then(|n| settings_store.set_sync_minutes(n)),
-                                    (_, Some(on), _, _) => settings_store.set_conversations_view(on == "1"),
-                                    (_, _, Some(on), _) => settings_store.set_focused_inbox(on == "1"),
-                                    (_, _, _, Some(v)) => settings_store.set_calendar_view(calendar::CalendarView::parse(v)),
-                                    _ => settings_store.set_theme(&mode),
+                                        .and_then(|n| settings_store.set_sync_minutes(n))
+                                } else if let Some(on) = mode.strip_prefix("conversations:") {
+                                    settings_store.set_conversations_view(on == "1")
+                                } else if let Some(on) = mode.strip_prefix("focused:") {
+                                    settings_store.set_focused_inbox(on == "1")
+                                } else if let Some(v) = mode.strip_prefix("cal-view:") {
+                                    settings_store.set_calendar_view(calendar::CalendarView::parse(v))
+                                } else if let Some(v) = mode.strip_prefix("language:") {
+                                    settings_store.set_language(v)
+                                } else if let Some(on) = mode.strip_prefix("hijri:") {
+                                    settings_store.set_hijri_dates(on == "1")
+                                } else {
+                                    settings_store.set_theme(&mode)
                                 };
                                 if let Err(error) = saved {
                                     let message = error.to_string();
@@ -1138,6 +1180,7 @@ fn start() -> Result<()> {
                         w.conversations = conversations;
                         w.focused_enabled = focused;
                         w.cal_view = cal_view;
+                        w.hijri_dates = hijri;
                         apply_theme(&ui, &theme);
                         ui.set_status(security::handoff::notice(store.kept_at_startup).into());
                         let _ = w.refresh(&ui);
@@ -1227,6 +1270,40 @@ fn start() -> Result<()> {
                 if !workspace_available(&ui) { return; }
                 apply_theme(&ui, &s);
                 let _ = theme_tx.send(s.to_string());
+            }
+        }
+    });
+    ui.on_language({
+        let weak = ui.as_weak();
+        let theme_tx = theme_tx.clone();
+        move |s| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                let pref = i18n::normalize_pref(&s);
+                ui.set_language_mode(pref.into());
+                let next = match pref {
+                    "ar" => i18n::Lang::Ar,
+                    "en" => i18n::Lang::En,
+                    _ => i18n::detect_os_lang(),
+                };
+                apply_language_live(&ui, next);
+                with_state(|w| {
+                    if let Err(e) = w.retranslate(&ui) {
+                        ui.set_status(e.to_string().into());
+                    }
+                });
+                let _ = theme_tx.send(format!("language:{pref}"));
+            }
+        }
+    });
+    ui.on_toggle_hijri({
+        let weak = ui.as_weak();
+        let theme_tx = theme_tx.clone();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                with_state(|w| w.set_hijri_dates(on, &ui));
+                let _ = theme_tx.send(format!("hijri:{}", if on { "1" } else { "0" }));
             }
         }
     });
@@ -1732,12 +1809,7 @@ fn start() -> Result<()> {
         }
     });
     // Keyboard shortcuts like Outlook's (see shortcuts.rs) and the filter row.
-    ui.set_shortcut_help(slint::ModelRc::new(slint::VecModel::from(
-        shortcuts::help(cfg!(target_os = "macos"))
-            .into_iter()
-            .map(|(keys, action)| KeyHelp { keys: keys.into(), action: action.into() })
-            .collect::<Vec<_>>(),
-    )));
+    set_shortcut_help(&ui);
     ui.on_shortcut({
         let weak = ui.as_weak();
         let send = send.clone();
