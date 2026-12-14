@@ -1366,18 +1366,26 @@ pub fn sync_with_options(
                 ),
                 _ => (Vec::new(), Vec::new()),
             };
-            // Backfill only bounded policy headers for already-cached messages instead
-            // of re-downloading entire bodies (`BODY.PEEK[]`).
-            const POLICY_HEADER_FETCH: &str = "(BODY.PEEK[HEADER.FIELDS (Received Authentication-Results ARC-Authentication-Results X-Spam-Flag X-MS-Exchange-Organization-SCL)])";
+            // Backfill policy evidence using full header-only `BODY.PEEK[HEADER]`
+            // (never `BODY.PEEK[]`) so ordinary headers stay intact and preserve the
+            // exact same external-Received trace boundary as a full MIME parse.
+            const POLICY_HEADER_FETCH: &str = "(BODY.PEEK[HEADER])";
             for batch in header_uids.chunks(64) {
                 let rows = c.fetch(batch, POLICY_HEADER_FETCH)?;
-                for (uid, row) in rows.into_iter().rev().filter(|(uid, _)| batch.contains(uid)) {
+                for &uid in batch.iter().rev() {
+                    // Distinguish a valid empty `BODY[HEADER] {0}` literal (`Some(b"")`)
+                    // from a missing FETCH row or missing header literal (`None`): omit
+                    // emitting `policy` on missing rows/literals so sync keeps the
+                    // backfill marker eligible for retry unless the message is gone.
+                    let Some(raw) = rows.get(&uid).and_then(|row| row.body.as_deref()) else {
+                        continue;
+                    };
                     let mut patch = json!({
                         "remote": remote_key(&fid, validity, uid as u64),
                         "folder": fid,
                     });
                     let mut pairs: Vec<(String, String)> = Vec::new();
-                    if let Some(raw) = row.body.as_deref() {
+                    if !raw.is_empty() {
                         let mut buf = raw.to_vec();
                         if !buf.ends_with(b"\r\n\r\n") {
                             buf.extend_from_slice(b"\r\n\r\n");

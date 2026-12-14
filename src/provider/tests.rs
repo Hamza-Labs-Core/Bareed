@@ -4641,7 +4641,7 @@ fn imap_policy_backfill_scans_unchanged_modseq_folder_and_not_junk_clears_server
 
     // Policy backfill MUST scan unchanged-MODSEQ INBOX and emit heads; when the store
     // requests header-only backfill (`{"bodies": [], "headers": [...]}`), IMAP fetches
-    // ONLY `BODY.PEEK[HEADER.FIELDS ...]` (never `BODY.PEEK[]`) and emits `{"policy": ...}`.
+    // ONLY `BODY.PEEK[HEADER]` (never `BODY.PEEK[]`) and emits `{"policy": ...}`.
     let remote = imap::remote_key("INBOX", 42, 7);
     let (mut io, out) = capture(&[json!({"bodies": [], "headers": [remote]})]);
     imap::sync_with_options(
@@ -4670,8 +4670,13 @@ fn imap_policy_backfill_scans_unchanged_modseq_folder_and_not_junk_clears_server
     {
         let srv = state.lock().unwrap();
         assert!(
-            srv.commands.iter().any(|cmd| cmd.contains("BODY.PEEK[HEADER.FIELDS")),
-            "policy backfill must use BODY.PEEK[HEADER.FIELDS ...]: {:?}",
+            srv.commands.iter().any(|cmd| cmd.contains("BODY.PEEK[HEADER]")),
+            "policy backfill must use BODY.PEEK[HEADER]: {:?}",
+            srv.commands
+        );
+        assert!(
+            !srv.commands.iter().any(|cmd| cmd.contains("BODY.PEEK[HEADER.FIELDS")),
+            "policy backfill must NOT strip ordinary headers via HEADER.FIELDS: {:?}",
             srv.commands
         );
         assert!(

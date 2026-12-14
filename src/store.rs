@@ -907,14 +907,26 @@ impl std::fmt::Display for PictureLimitReached {
     }
 }
 impl std::error::Error for PictureLimitReached {}
+/// Error returned by [`Store::cache_policy_headers`] when the target message was
+/// deleted or moved to a different remote key before policy headers were stored.
+#[derive(Debug)]
+pub struct PolicyTargetGone(&'static str);
+impl std::fmt::Display for PolicyTargetGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for PolicyTargetGone {}
 /// Per-transaction / per-batch cache of decrypted account metadata, deferred
 /// `tabstat` counter deltas, and sorted correspondent keys to write once at
 /// the end of the transaction after all record locks are held.
 #[derive(Clone, Default)]
 pub(crate) struct AccountMeta {
     provider: Option<String>,
+    receiving_provider: crate::pictures::ReceivingProvider,
     sent_folders: BTreeSet<String>,
     all_mail: BTreeSet<String>,
+    junk_folders: BTreeSet<String>,
 }
 impl AccountMeta {
     fn targets_all_mail(&self, action: &Value) -> bool {
@@ -926,6 +938,10 @@ impl AccountMeta {
             || folder.eq_ignore_ascii_case("sent items")
             || folder.eq_ignore_ascii_case("sent mail")
             || self.sent_folders.contains(folder)
+    }
+    fn is_junk_folder(&self, folder: &str) -> bool {
+        self.junk_folders.contains(folder)
+            || crate::pictures::is_junk_folder(folder, "", self.receiving_provider)
     }
 }
 #[derive(Default)]
@@ -941,6 +957,45 @@ fn is_inbox_folder(config: &Value, folder: &str) -> bool {
         || config["folders"].as_array().into_iter().flatten().any(|f| {
             val(f, "/role").eq_ignore_ascii_case("inbox") && val(f, "/id") == folder
         })
+}
+fn is_junk_folder_in_config(config: &Value, folder: &str) -> bool {
+    if folder.is_empty() {
+        return false;
+    }
+    let provider = crate::pictures::ReceivingProvider::from_account_config(config);
+    if crate::pictures::is_junk_folder(folder, "", provider) {
+        return true;
+    }
+    let Some(folders) = config["folders"].as_array() else {
+        return false;
+    };
+    let Some(entry) = folders.iter().find(|f| val(f, "/id") == folder) else {
+        return false;
+    };
+    let role = val(entry, "/role").to_ascii_lowercase();
+    if role == "junk"
+        || role == "spam"
+        || crate::pictures::is_junk_folder_name(&val(entry, "/name"))
+    {
+        return true;
+    }
+    let mut parent_id = val(entry, "/parentFolderId");
+    let mut hops = 0usize;
+    while !parent_id.is_empty() && hops < 16 {
+        hops += 1;
+        let Some(parent) = folders.iter().find(|f| val(f, "/id") == parent_id) else {
+            break;
+        };
+        let prole = val(parent, "/role").to_ascii_lowercase();
+        if prole == "junk"
+            || prole == "spam"
+            || crate::pictures::is_junk_folder_name(&val(parent, "/name"))
+        {
+            return true;
+        }
+        parent_id = val(parent, "/parentFolderId");
+    }
+    false
 }
 #[derive(Default)]
 struct ArchiveEdits {
@@ -4044,6 +4099,7 @@ impl Store {
                 return AccountMeta::default();
             };
             let provider = Some(val(&cfg, "/provider")).filter(|p| !p.is_empty());
+            let receiving_provider = crate::pictures::ReceivingProvider::from_account_config(&cfg);
             let folders = |role: &str| cfg["folders"]
                 .as_array()
                 .into_iter()
@@ -4052,7 +4108,20 @@ impl Store {
                 .map(|f| val(f, "/id"))
                 .filter(|id| !id.is_empty())
                 .collect();
-            AccountMeta { provider, sent_folders: folders("sent"), all_mail: folders("all") }
+            let junk_folders = cfg["folders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|f| val(f, "/id"))
+                .filter(|id| !id.is_empty() && is_junk_folder_in_config(&cfg, id))
+                .collect();
+            AccountMeta {
+                provider,
+                receiving_provider,
+                sent_folders: folders("sent"),
+                all_mail: folders("all"),
+                junk_folders,
+            }
         })
     }
     /// Applies accumulated correspondent puts (in sorted RocksDB key order),
@@ -4873,16 +4942,18 @@ impl Store {
     pub fn ask_before_pictures(&self) -> Result<bool> {
         Ok(self.ask_before_pictures.load(Ordering::Acquire))
     }
-    /// Publishes the Privacy toggle synchronously to shared state on the UI
-    /// thread (no disk I/O) and returns the monotonic publication revision so
-    /// the background persistence worker rejects superseded writes and never
-    /// clobbers the live runtime atomic.
+    /// Monotonic epoch bumped whenever any picture permission, sender-block, or
+    /// global privacy toggle changes so in-flight picture jobs re-check or abort.
     pub(crate) fn picture_policy_epoch(&self) -> u64 {
         self.picture_policy_epoch.load(Ordering::Acquire)
     }
     pub(crate) fn bump_picture_policy_epoch(&self) {
         self.picture_policy_epoch.fetch_add(1, Ordering::AcqRel);
     }
+    /// Publishes the Privacy toggle synchronously to shared state on the UI
+    /// thread (no disk I/O) and returns the monotonic publication revision so
+    /// the background persistence worker rejects superseded writes and never
+    /// clobbers the live runtime atomic.
     pub fn publish_ask_before_pictures(&self, ask: bool) -> u64 {
         self.ask_before_pictures.store(ask, Ordering::Release);
         self.bump_picture_policy_epoch();
@@ -5493,8 +5564,8 @@ impl Store {
                     if revoked {
                         tx.put(&k_allow, self.pack(&json!(allowed)))?;
                         self.commit(tx)?;
-                        self.bump_picture_policy_epoch();
                     }
+                    self.bump_picture_policy_epoch();
                     return Err(err.into());
                 }
             } else {
@@ -5612,8 +5683,8 @@ impl Store {
                     if revoked {
                         tx.put(&k_allow, self.pack(&json!(allowed)))?;
                         self.commit(tx)?;
-                        self.bump_picture_policy_epoch();
                     }
+                    self.bump_picture_policy_epoch();
                     return Err(PictureLimitReached.into());
                 }
                 blocked.insert(sender.clone());
@@ -6837,6 +6908,7 @@ impl Store {
             "flag" => ("flagged", json!(true)),
             "unflag" => ("flagged", json!(false)),
             "move" => {
+                let dest = val(action, "/value");
                 if action["report"] == "notJunk" || action["notJunk"] == true {
                     msg["isJunk"] = json!(false);
                     msg["notJunkOverride"] = json!(true);
@@ -6847,7 +6919,9 @@ impl Store {
                             });
                         }
                     }
-                } else if action["report"] == "junk" {
+                } else if action["report"] == "junk"
+                    || self.account_meta(ctx, account).is_junk_folder(&dest)
+                {
                     if let Some(obj) = msg.as_object_mut() {
                         obj.remove("notJunkOverride");
                     }
@@ -7097,10 +7171,12 @@ impl Store {
             let tx = self.tx();
             let raw = tx
                 .get_for_update(Self::record_key(account, "Mail", id), true)?
-                .ok_or("This message is no longer available.")?;
+                .ok_or_else(|| Box::new(PolicyTargetGone("This message is no longer available.")))?;
             let old = self.unpack(&raw)?;
             if val(&old, "/remote") != remote {
-                return Err("This message moved while checking its headers.".into());
+                return Err(Box::new(PolicyTargetGone(
+                    "This message moved while checking its headers.",
+                )));
             }
             let mut msg = old.clone();
             for field in ["authHeaders", "spamFlag", "exchangeScl", "policyEvidenceVersion"] {
@@ -7555,10 +7631,15 @@ impl Store {
         self.commit(tx)
     }
     pub fn needs_picture_sync(&self, account: &str) -> Result<bool> {
-        Ok(self.db.get(key(&["picture-sync", account]))?.as_deref() != Some(b"2"))
+        Ok(self.db.get(key(&["picture-sync", account]))?.as_deref() != Some(b"3"))
     }
     pub fn pictures_synced(&self, account: &str) -> Result<()> {
-        self.db.put(key(&["picture-sync", account]), b"2")?;
+        self.db.put(key(&["picture-sync", account]), b"3")?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn put_raw(&self, parts: &[&str], value: &[u8]) -> Result<()> {
+        self.db.put(key(parts), value)?;
         Ok(())
     }
     /// Reads saved cursors alongside each folder's `sync-scan` invalidation
@@ -9038,6 +9119,11 @@ impl Store {
             if !has_queued(&["move"]) {
                 msg["folder"] = json!(folder);
             }
+            if is_junk_folder_in_config(&config, &val(&msg, "/folder")) {
+                if let Some(fields) = msg.as_object_mut() {
+                    fields.remove("notJunkOverride");
+                }
+            }
             if msg["folder"] != old["folder"] {
                 tx.delete(Self::record_key(account, "wake", id))?;
                 if let Some(fields) = msg.as_object_mut() {
@@ -9334,10 +9420,17 @@ impl Store {
                     && PROTON_DRAFT_CACHED_FIELDS
                         .iter()
                         .any(|field| !changes.contains_key(*field) && previous.get(*field).is_some());
+                let clears_junk_override = previous.get("notJunkOverride").is_some()
+                    && is_junk_folder_in_config(&config, effective_folder);
                 if !drops_draft_cache
-                    && changes
-                        .iter()
-                        .all(|(k, v)| previous.get(k) == Some(v) || (k == "id" && v == remote))
+                    && !clears_junk_override
+                    && changes.iter().all(|(k, v)| {
+                        matches!(
+                            k.as_str(),
+                            "localCategories" | "localEdit" | "pendingPurge" | "notJunkOverride"
+                        ) || previous.get(k) == Some(v)
+                            || (k == "id" && v == remote)
+                    })
                 {
                     if clear_recheck {
                         tx.delete(&marker)?;
@@ -9350,7 +9443,10 @@ impl Store {
         let mut msg = old.clone().unwrap_or_else(|| json!({}));
         let patch_obj = patch.as_object().ok_or("Malformed provider message")?;
         for (k, v) in patch_obj {
-            if matches!(k.as_str(), "localCategories" | "localEdit" | "pendingPurge") {
+            if matches!(
+                k.as_str(),
+                "localCategories" | "localEdit" | "pendingPurge" | "notJunkOverride"
+            ) {
                 continue;
             }
             if k == "inferenceClassification" {
@@ -9399,6 +9495,11 @@ impl Store {
             tx.delete(Self::record_key(account, "wake", &id))?;
             msg.as_object_mut().unwrap().remove("wakeAt");
             msg.as_object_mut().unwrap().remove("wokeAt");
+        }
+        if is_junk_folder_in_config(&config, &val(&msg, "/folder")) {
+            if let Some(fields) = msg.as_object_mut() {
+                fields.remove("notJunkOverride");
+            }
         }
         let mut ctx = WriteBatchCtx::default();
         ctx.accounts.insert(account.to_owned(), meta.clone());

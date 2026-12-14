@@ -9,7 +9,8 @@ pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Note: `/messages/delta` can reject `internetMessageHeaders` and
 /// `$expand=singleValueExtendedProperties` on Exchange Online / Outlook.com,
 /// so policy headers (`String 0x007D`, `Integer 0x4076`, `internetMessageHeaders`)
-/// are fetched on demand via [`Graph::policy_headers`] before auto-loading remote pictures.
+/// are fetched asynchronously on demand via [`Graph::policy_headers`] to enrich
+/// messages after open without blocking initial picture display.
 const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,replyTo,body,receivedDateTime,\
 isRead,flag,categories,importance,hasAttachments,internetMessageId,conversationId,inferenceClassification";
 /// Version of `SYNC_FIELDS`. Bump whenever fields are added to `SYNC_FIELDS`
@@ -1670,6 +1671,13 @@ pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value
                 }
                 m["remote"] = m["id"].clone();
                 m["folder"] = json!(fid);
+                if let Some(obj) = m.as_object_mut() {
+                    // Local-only Bareed fields must never be accepted from remote Graph JSON.
+                    obj.remove("notJunkOverride");
+                    obj.remove("localCategories");
+                    obj.remove("localEdit");
+                    obj.remove("pendingPurge");
+                }
                 let mut raw_msg_headers = json!({});
                 if let Some(h) = m
                     .as_object_mut()

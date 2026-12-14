@@ -1993,6 +1993,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     let bridge_generation = crate::store::uid();
     let mut bridge_label_folders = label_folder_ids(&config["folders"]);
     let recover_images = config["provider"] != "outlook" && s.needs_picture_sync(account)?;
+    let mut pending_headers: std::collections::HashSet<String> = Default::default();
     let mut t = Transport::open(
         s,
         &config,
@@ -2139,6 +2140,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                                 != Some(crate::pictures::POLICY_EVIDENCE_VERSION)
                         {
                             // Cached message already has pictureHtml: backfill only bounded policy headers.
+                            pending_headers.insert(remote.clone());
                             need_headers.push(remote.clone());
                         }
                     }
@@ -2156,8 +2158,22 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
         } else if let Some(policy) = event.get("policy") {
             let remote = required(policy, "/remote")?;
             if let Some(id) = s.remote_id(account, &remote)? {
-                let _ = s.cache_policy_headers(account, &id, &remote, policy);
-                snapshot.mark(id)?;
+                match s.cache_policy_headers(account, &id, &remote, policy) {
+                    Ok(_) => {
+                        pending_headers.remove(&remote);
+                        snapshot.mark(id)?;
+                    }
+                    // A message that was deleted or moved mid-sync (changing its remote key)
+                    // cannot receive headers for its old remote copy; skip it here so the
+                    // destination folder sync or snapshot prune handles the new state.
+                    Err(e) if e.is::<crate::store::PolicyTargetGone>() => {
+                        pending_headers.remove(&remote);
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                // Message was already removed or re-keyed mid-sync; skip it.
+                pending_headers.remove(&remote);
             }
         } else if let Some(msg) = event.get_mut("message") {
             if bridge {
@@ -2234,7 +2250,26 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     s.run_sweeps(account, Utc::now().timestamp_micros())?;
     queue_result?;
     if recover_images {
-        s.pictures_synced(account)?;
+        // Only advance the account migration marker when every requested existing
+        // message was stored with the current policyEvidenceVersion, or has gone
+        // (deleted/pruned/moved to a different remote key).
+        let mut backfill_complete = true;
+        for remote in &pending_headers {
+            if let Some(id) = s.remote_id(account, remote)? {
+                if let Some(rec) = s.record_if_present(account, "Mail", &id)? {
+                    if val(&rec, "/remote") == *remote
+                        && rec["policyEvidenceVersion"].as_u64()
+                            != Some(crate::pictures::POLICY_EVIDENCE_VERSION)
+                    {
+                        backfill_complete = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if backfill_complete {
+            s.pictures_synced(account)?;
+        }
     }
     cal_queue_result?;
     if let Some(error) = rename_error {
@@ -2277,7 +2312,16 @@ fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
         s.set_blocked_sender(account, &address, false)?;
         let senders = s.junk_senders(account)?;
         let version = s.junk_senders_version(account)?;
-        return Ok(json!({"ok":true,"junk":senders,"version":version,"status":format!("Unblocked {address}.")}));
+        let status = if senders.is_blocked(&address) {
+            if let Some(domain) = senders.blocking_domain(&address) {
+                format!("{address} is blocked by the domain entry {domain}. Remove it in Settings \u{2192} Junk.")
+            } else {
+                format!("{address} is still blocked. Remove it in Settings \u{2192} Junk.")
+            }
+        } else {
+            format!("Unblocked {address}.")
+        };
+        return Ok(json!({"ok":true,"junk":senders,"version":version,"status":status}));
     }
     let block = match list_name.as_str() {
         "blocked" => true,

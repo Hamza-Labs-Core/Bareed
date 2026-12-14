@@ -15717,7 +15717,8 @@ fn graph_sync_requests_bounded_policy_headers_and_bumps_schema() {
     );
 
     let id = s.remote_id(&a, "m-dmarc").unwrap().unwrap();
-    // Before on-demand policy-headers fetch (e.g. offline), Reader builds fail-closed PolicyInput.
+    // Before async on-demand policy-headers enrichment completes (e.g. offline),
+    // missing evidence allows by default (positive-evidence-only policy).
     let mut job = None;
     reader::read(
         &s,
@@ -15847,7 +15848,7 @@ fn graph_sync_requests_bounded_policy_headers_and_bumps_schema() {
 }
 
 #[test]
-fn proton_body_cache_preserves_policy_headers_and_fails_closed_when_legacy() {
+fn proton_body_cache_preserves_policy_headers_and_allows_when_legacy() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(dir.path()).unwrap();
     let a = s
@@ -15875,7 +15876,8 @@ fn proton_body_cache_preserves_policy_headers_and_fails_closed_when_legacy() {
     )
     .unwrap();
     let id = s.remote_id(&a, "p1").unwrap().unwrap();
-    // Legacy cached Proton body lacks policyEvidenceVersion -> reader builds fail-closed PolicyInput.
+    // Legacy cached Proton body lacks policyEvidenceVersion -> reader marks has_policy_evidence=false
+    // and allows pictures by default until positive fail evidence arrives.
     let mut job = None;
     reader::read(
         &s,
@@ -16813,15 +16815,18 @@ fn not_junk_override_suppresses_stale_scl_and_clears_in_place_inbox_marks() {
         pictures::Decision::Allow,
         "Not junk override must suppress stale MAPI SCL >= 5 outside Junk"
     );
-    // Moving back to Junk clears `notJunkOverride` and blocks as Junk again.
+    // Moving back to Junk via plain move (WITHOUT report=="junk") MUST also clear `notJunkOverride`.
     s.mail_action(
         &outlook,
         "m-scl",
-        json!({"type": "move", "value": "junkemail", "report": "junk"}),
+        json!({"type": "move", "value": "junkemail"}),
     )
     .unwrap();
     let back_in_junk = s.record(&outlook, "Mail", "m-scl").unwrap();
-    assert!(back_in_junk.get("notJunkOverride").is_none());
+    assert!(
+        back_in_junk.get("notJunkOverride").is_none(),
+        "plain move into Junk must clear notJunkOverride"
+    );
     let policy_junk = pictures::policy_input_from_map(
         &outlook,
         back_in_junk.as_object().unwrap(),
@@ -16832,6 +16837,90 @@ fn not_junk_override_suppresses_stale_scl_and_clears_in_place_inbox_marks() {
     assert_eq!(
         pictures::decide_pictures(&policy_junk, |_, _| true),
         pictures::Decision::Block(pictures::BlockReason::Junk)
+    );
+
+    // Re-apply Not junk, then move through Junk via server-side provider merge -> clears notJunkOverride,
+    // so when moved back to Inbox by server, stale SCL 9 blocks again!
+    s.mail_action(
+        &outlook,
+        "m-scl",
+        json!({"type": "move", "value": "inbox", "report": "notJunk"}),
+    )
+    .unwrap();
+    assert_eq!(s.record(&outlook, "Mail", "m-scl").unwrap()["notJunkOverride"], true);
+    // Simulate clean remote message (no dirty queue) moved to Junk on server, then back to Inbox.
+    s.merge_remote(
+        &outlook,
+        "r-srv-junk",
+        &json!({
+            "remote": "r-srv-junk",
+            "folder": "inbox",
+            "exchangeScl": 9,
+            "policyEvidenceVersion": pictures::POLICY_EVIDENCE_VERSION,
+            "from": {"emailAddress": {"name": "Sender", "address": "srv@example.com"}},
+            "html": "<img src=\"https://cdn.example.com/a.png\">"
+        }),
+        &[],
+    )
+    .unwrap();
+    let srv_id = s.remote_id(&outlook, "r-srv-junk").unwrap().unwrap();
+    // Local Not junk in place sets notJunkOverride (not queued for Outlook in-place).
+    s.mail_action(
+        &outlook,
+        &srv_id,
+        json!({"type": "move", "value": "inbox", "report": "notJunk"}),
+    )
+    .unwrap();
+    assert_eq!(s.record(&outlook, "Mail", &srv_id).unwrap()["notJunkOverride"], true);
+    // Server-side merge moves it into Junk -> must clear notJunkOverride.
+    s.merge_remote(
+        &outlook,
+        "r-srv-junk",
+        &json!({"remote": "r-srv-junk", "folder": "junkemail"}),
+        &[],
+    )
+    .unwrap();
+    assert!(
+        s.record(&outlook, "Mail", &srv_id).unwrap().get("notJunkOverride").is_none(),
+        "server-side move into Junk must clear notJunkOverride"
+    );
+    // Moving back to Inbox on server does NOT restore notJunkOverride, so SCL 9 blocks again.
+    s.merge_remote(
+        &outlook,
+        "r-srv-junk",
+        &json!({"remote": "r-srv-junk", "folder": "inbox"}),
+        &[],
+    )
+    .unwrap();
+    let returned = s.record(&outlook, "Mail", &srv_id).unwrap();
+    assert!(returned.get("notJunkOverride").is_none());
+    let ret_policy = pictures::policy_input_from_map(
+        &outlook,
+        returned.as_object().unwrap(),
+        Some("inbox"),
+        pictures::ReceivingProvider::Microsoft,
+        returned["html"].as_str().unwrap(),
+    );
+    assert_eq!(
+        pictures::decide_pictures(&ret_policy, |_, _| false),
+        pictures::Decision::Block(pictures::BlockReason::ProviderSpamFlag)
+    );
+
+    // Sender-block move (`junk_sender_mail`) into Junk also clears `notJunkOverride`.
+    s.mail_action(
+        &outlook,
+        &srv_id,
+        json!({"type": "move", "value": "inbox", "report": "notJunk"}),
+    )
+    .unwrap();
+    assert_eq!(s.record(&outlook, "Mail", &srv_id).unwrap()["notJunkOverride"], true);
+    let moved = s
+        .junk_sender_mail(&outlook, "srv@example.com", &["inbox".into()], "junkemail")
+        .unwrap();
+    assert_eq!(moved, 1);
+    assert!(
+        s.record(&outlook, "Mail", &srv_id).unwrap().get("notJunkOverride").is_none(),
+        "sender-block move into Junk must clear notJunkOverride"
     );
 
     // 2. Proton / Gmail: message already in Inbox with `isJunk: true` (e.g. Proton SpamScore >= 100)
@@ -16942,4 +17031,379 @@ fn account_and_workspace_receiving_provider_uses_from_account_config() {
     assert_eq!(by_id(&outlook_id), pictures::ReceivingProvider::Microsoft);
     assert_eq!(by_id(&proton_id), pictures::ReceivingProvider::Proton);
     assert_eq!(by_id(&generic_id), pictures::ReceivingProvider::Generic);
+}
+
+#[test]
+fn remote_not_junk_override_is_stripped_on_merge_and_junk_still_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = s
+        .connect_account(json!({
+            "provider": "imap",
+            "email": "me@example.test",
+            "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+        }))
+        .unwrap();
+
+    // 1. Direct merge_remote carrying attacker/provider `notJunkOverride: true` + `isJunk: true`.
+    s.merge_remote(
+        &a,
+        "r-spoof",
+        &json!({
+            "remote": "r-spoof",
+            "folder": "INBOX",
+            "isJunk": true,
+            "notJunkOverride": true,
+            "from": {"emailAddress": {"name": "Spam", "address": "spam@evil.test"}},
+            "html": "<img src=\"https://evil.test/px.png\">"
+        }),
+        &[],
+    )
+    .unwrap();
+    let id = s.remote_id(&a, "r-spoof").unwrap().unwrap();
+    let stored = s.record(&a, "Mail", &id).unwrap();
+    assert!(
+        stored.get("notJunkOverride").is_none(),
+        "remote notJunkOverride must be stripped during merge"
+    );
+    let policy = pictures::policy_input_from_map(
+        &a,
+        stored.as_object().unwrap(),
+        Some("inbox"),
+        pictures::ReceivingProvider::Generic,
+        stored["html"].as_str().unwrap(),
+    );
+    assert_eq!(
+        pictures::decide_pictures(&policy, |_, _| true),
+        pictures::Decision::Block(pictures::BlockReason::Junk),
+        "positive junk flag must still block when remote JSON tried to set notJunkOverride"
+    );
+
+    // 2. Graph delta response containing an extraneous `notJunkOverride: true` field is stripped.
+    let (url, _) = graph_fixture(move |method, path, _, _, base| match (method, path) {
+        ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id": "inbox"})),
+        ("GET", "/v1.0/me/mailFolders") => (
+            200,
+            json!({"value": [
+                {"id": "inbox", "displayName": "Inbox", "childFolderCount": 0}
+            ]}),
+        ),
+        ("GET", "/v1.0/me/outlook/masterCategories") => (200, json!({"value": []})),
+        ("GET", "/v1.0/me/mailFolders/inbox/messages/delta") => (
+            200,
+            json!({
+                "value": [{
+                    "id": "g-spoof",
+                    "subject": "Spoof",
+                    "from": {"emailAddress": {"name": "Spam", "address": "spam@evil.test"}},
+                    "receivedDateTime": "2026-12-14T10:00:00Z",
+                    "isRead": false,
+                    "flag": {"flagStatus": "notFlagged"},
+                    "categories": [],
+                    "hasAttachments": false,
+                    "inferenceClassification": "focused",
+                    "notJunkOverride": true,
+                    "isJunk": true,
+                    "body": {"contentType": "html", "content": "<img src=\"https://evil.test/px.png\">"}
+                }],
+                "@odata.deltaLink": format!("{base}/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=d1")
+            }),
+        ),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let outlook = outlook_account(&s, &url);
+    jobs::execute(&s, &outlook, json!({"op": "sync"})).unwrap();
+    let gid = s.remote_id(&outlook, "g-spoof").unwrap().unwrap();
+    let grec = s.record(&outlook, "Mail", &gid).unwrap();
+    assert!(
+        grec.get("notJunkOverride").is_none(),
+        "Graph delta must strip local-only notJunkOverride"
+    );
+    let gpol = pictures::policy_input_from_map(
+        &outlook,
+        grec.as_object().unwrap(),
+        Some("inbox"),
+        pictures::ReceivingProvider::Microsoft,
+        grec["html"].as_str().unwrap(),
+    );
+    assert_eq!(
+        pictures::decide_pictures(&gpol, |_, _| true),
+        pictures::Decision::Block(pictures::BlockReason::Junk)
+    );
+}
+
+#[test]
+fn unblock_sender_reports_domain_block_honestly_without_trusting() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = s
+        .connect_account(json!({
+            "provider": "imap",
+            "email": "me@example.test",
+            "folders": [
+                {"id": "INBOX", "name": "Inbox", "role": "inbox"},
+                {"id": "Junk", "name": "Junk", "role": "junk"}
+            ]
+        }))
+        .unwrap();
+    // Block the whole domain `@spam-domain.test` plus an exact address entry.
+    s.change_junk_senders(&a, |list| {
+        list.blocked.push("@spam-domain.test".into());
+        list.blocked.push("alice@spam-domain.test".into());
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.is_blocked_sender(&a, "alice@spam-domain.test").unwrap());
+
+    let res = jobs::execute(
+        &s,
+        &a,
+        json!({
+            "op": "sender",
+            "body": {
+                "address": "alice@spam-domain.test",
+                "list": "unblock",
+                "folder": "INBOX",
+                "messages": []
+            }
+        }),
+    )
+    .unwrap();
+    let status = res["status"].as_str().unwrap();
+    assert!(
+        status.contains("@spam-domain.test") && status.contains("Settings"),
+        "Unblock sender must honestly report domain block: {status}"
+    );
+    assert!(
+        s.is_blocked_sender(&a, "alice@spam-domain.test").unwrap(),
+        "domain entry still blocks sender"
+    );
+    assert!(
+        !s.is_safe_sender(&a, "alice@spam-domain.test").unwrap(),
+        "Unblock sender must NOT add sender to safe senders"
+    );
+}
+
+#[test]
+fn imap_sync_mail_header_backfill_matches_full_mime_and_tracks_completion() {
+    use crate::provider::fixtures;
+    // Message 1: DMARC fail with dis=REJECT AND an attacker-injected pass placed below
+    // DKIM-Signature after the external Received hop.
+    let raw_dmarc_fail = concat!(
+        "Delivered-To: me@gmail.com\r\n",
+        "Received: by 2002:a05:6808:1a12::1 with SMTP id x1;\r\n",
+        "Received: from evil.example (evil.example. [198.51.100.42])\r\n",
+        "        by mx.google.com with ESMTPS id k19;\r\n",
+        "Authentication-Results: mx.google.com;\r\n",
+        "        dmarc=fail (p=REJECT sp=REJECT dis=REJECT) header.from=bank.com\r\n",
+        "DKIM-Signature: v=1; a=rsa-sha256; d=evil.example; s=s1;\r\n",
+        "Authentication-Results: mx.google.com; dmarc=pass header.from=bank.com\r\n",
+        "From: Bank <alerts@bank.com>\r\n",
+        "Subject: Verify now\r\n",
+        "Content-Type: text/html\r\n\r\n",
+        "<img src=\"https://evil.example/px.png\">",
+    )
+    .as_bytes();
+    // Message 2: ordinary DKIM-Signature right after external Received (no Gmail A-R),
+    // followed by attacker-injected dmarc=fail below DKIM-Signature! Under HEADER.FIELDS
+    // that injected header would wrongly look adjacent to Received; under BODY.PEEK[HEADER]
+    // DKIM-Signature ends the trace block identically to a full MIME parse.
+    let raw_injected_after_dkim = concat!(
+        "Delivered-To: me@gmail.com\r\n",
+        "Received: by 2002:a05:6808:1a12::1 with SMTP id x2;\r\n",
+        "Received: from mail.friend.example ([198.51.100.7])\r\n",
+        "        by mx.google.com with ESMTPS id k20;\r\n",
+        "DKIM-Signature: v=1; a=rsa-sha256; d=friend.example; s=s1;\r\n",
+        "Authentication-Results: mx.google.com; dmarc=fail (p=REJECT dis=REJECT) header.from=friend.example\r\n",
+        "From: Friend <friend@friend.example>\r\n",
+        "Subject: Dinner\r\n",
+        "Content-Type: text/html\r\n\r\n",
+        "<img src=\"https://cdn.friend.example/menu.png\">",
+    )
+    .as_bytes();
+
+    // First verify full-MIME decisions for both messages.
+    let when = chrono::DateTime::parse_from_rfc3339("2026-12-14T10:00:00+00:00").unwrap();
+    let full_fail = provider::mime::read(raw_dmarc_fail, when);
+    let full_fail_pol = pictures::policy_input_from_map(
+        "acct",
+        full_fail.as_object().unwrap(),
+        Some("inbox"),
+        pictures::ReceivingProvider::Gmail,
+        full_fail["html"].as_str().unwrap_or(""),
+    );
+    assert_eq!(
+        pictures::decide_pictures(&full_fail_pol, |_, _| false),
+        pictures::Decision::Block(pictures::BlockReason::AuthFailure)
+    );
+    let full_injected = provider::mime::read(raw_injected_after_dkim, when);
+    let full_injected_pol = pictures::policy_input_from_map(
+        "acct",
+        full_injected.as_object().unwrap(),
+        Some("inbox"),
+        pictures::ReceivingProvider::Gmail,
+        full_injected["html"].as_str().unwrap_or(""),
+    );
+    assert!(full_injected_pol.auth_headers.is_empty());
+    assert_eq!(
+        pictures::decide_pictures(&full_injected_pol, |_, _| false),
+        pictures::Decision::Allow
+    );
+
+    // Drive `{"policy": ...}` through `sync_mail` with the IMAP fixture.
+    // Start with `headerless: true` so the mock server omits the BODY[HEADER] literal:
+    // sync must NOT advance `picture-sync` (must stay eligible for retry!).
+    let server = std::sync::Arc::new(std::sync::Mutex::new(fixtures::ImapState {
+        headerless: true,
+        extra: vec![
+            (
+                "INBOX".into(),
+                21,
+                raw_dmarc_fail.to_vec(),
+                fixtures::INVOICE_DATE.into(),
+            ),
+            (
+                "INBOX".into(),
+                22,
+                raw_injected_after_dkim.to_vec(),
+                fixtures::INVOICE_DATE.into(),
+            ),
+        ],
+        ..Default::default()
+    }));
+    let cert = fixtures::cert();
+    let port = fixtures::imap(cert.server.clone(), server.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let account = s
+        .connect_account(json!({
+            "provider": "imap",
+            "email": "me@gmail.com",
+            "username": "x",
+            "password": "pw",
+            "imapHost": "127.0.0.1",
+            "imapPort": port,
+            "smtpHost": "127.0.0.1",
+            "smtpPort": 1025,
+            "smtpTls": "STARTTLS",
+            "imapTls": "STARTTLS",
+            "certificate": cert.pem,
+            "testPinnedTls": true,
+            "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+        }))
+        .unwrap();
+    // Seed cached records WITH pictureHtml and WITHOUT policyEvidenceVersion (legacy cache)
+    // so sync_mail requests header-only backfill instead of BODY.PEEK[].
+    let r_fail = provider::imap::remote_key("INBOX", 42, 21);
+    let r_inj = provider::imap::remote_key("INBOX", 42, 22);
+    let r_inv = provider::imap::remote_key("INBOX", 42, 7);
+    for (remote, addr, html) in [
+        (&r_fail, "alerts@bank.com", "<img src=\"https://evil.example/px.png\">"),
+        (&r_inj, "friend@friend.example", "<img src=\"https://cdn.friend.example/menu.png\">"),
+        (&r_inv, "bills@example.test", "<p>Invoice</p>"),
+    ] {
+        s.merge_remote(
+            &account,
+            remote,
+            &json!({
+                "remote": remote,
+                "folder": "INBOX",
+                "from": {"emailAddress": {"name": "Sender", "address": addr}},
+                "html": html,
+                "pictureHtml": html,
+                "body": {"contentType": "text", "content": "Hi"}
+            }),
+            &[],
+        )
+        .unwrap();
+    }
+
+    // Pass 1 (`headerless: true`): server omits BODY[HEADER] literals -> backfill must NOT
+    // mark `pictures_synced` complete and must NOT fabricate policyEvidenceVersion.
+    jobs::execute(&s, &account, json!({"op": "sync"})).unwrap();
+    assert!(
+        s.needs_picture_sync(&account).unwrap(),
+        "missing BODY[HEADER] literals must keep picture-sync backfill eligible for retry"
+    );
+    let id_fail = s.remote_id(&account, &r_fail).unwrap().unwrap();
+    assert!(
+        s.record(&account, "Mail", &id_fail)
+            .unwrap()
+            .get("policyEvidenceVersion")
+            .is_none(),
+        "missing literal must not fabricate empty policyEvidenceVersion"
+    );
+
+    // Pass 2 (`headerless: false`): server returns BODY[HEADER] literals -> backfill stores
+    // authHeaders + aboveBoundary via `{"policy": ...}`, matches full-MIME decisions, and
+    // marks `pictures_synced` complete without ever issuing `BODY.PEEK[]`!
+    {
+        let mut srv = server.lock().unwrap();
+        srv.headerless = false;
+        srv.commands.clear();
+    }
+    jobs::execute(&s, &account, json!({"op": "sync"})).unwrap();
+    assert!(
+        !s.needs_picture_sync(&account).unwrap(),
+        "completed header backfill must advance picture-sync marker"
+    );
+    {
+        let srv = server.lock().unwrap();
+        assert!(
+            srv.commands.iter().any(|c| c.contains("BODY.PEEK[HEADER]")),
+            "backfill must use BODY.PEEK[HEADER]: {:?}",
+            srv.commands
+        );
+        assert!(
+            !srv.commands.iter().any(|c| c.contains("BODY.PEEK[]")),
+            "backfill for cached records must NOT fetch BODY.PEEK[]: {:?}",
+            srv.commands
+        );
+    }
+
+    // Verify stored authHeaders/aboveBoundary and AuthFailure decision for raw_dmarc_fail.
+    let stored_fail = s.record(&account, "Mail", &id_fail).unwrap();
+    assert_eq!(stored_fail["policyEvidenceVersion"], pictures::POLICY_EVIDENCE_VERSION);
+    let hdrs = stored_fail["authHeaders"].as_array().unwrap();
+    assert_eq!(hdrs.len(), 1);
+    assert_eq!(hdrs[0]["aboveBoundary"], false);
+    let fail_pol = pictures::policy_input_from_map(
+        &account,
+        stored_fail.as_object().unwrap(),
+        Some("inbox"),
+        pictures::ReceivingProvider::Gmail,
+        stored_fail["html"].as_str().unwrap(),
+    );
+    assert_eq!(
+        pictures::decide_pictures(&fail_pol, |_, _| false),
+        pictures::Decision::Block(pictures::BlockReason::AuthFailure)
+    );
+    assert_eq!(
+        pictures::decide_pictures(&fail_pol, |_, _| false),
+        pictures::decide_pictures(&full_fail_pol, |_, _| false),
+        "backfill decision must match full MIME parse"
+    );
+
+    // Verify raw_injected_after_dkim matches full MIME parse (DKIM-Signature ended trace block).
+    let id_inj = s.remote_id(&account, &r_inj).unwrap().unwrap();
+    let stored_inj = s.record(&account, "Mail", &id_inj).unwrap();
+    assert_eq!(stored_inj["policyEvidenceVersion"], pictures::POLICY_EVIDENCE_VERSION);
+    assert_eq!(stored_inj["authHeaders"], json!([]));
+    let inj_pol = pictures::policy_input_from_map(
+        &account,
+        stored_inj.as_object().unwrap(),
+        Some("inbox"),
+        pictures::ReceivingProvider::Gmail,
+        stored_inj["html"].as_str().unwrap(),
+    );
+    assert_eq!(
+        pictures::decide_pictures(&inj_pol, |_, _| false),
+        pictures::Decision::Allow,
+        "BODY.PEEK[HEADER] backfill preserves DKIM-Signature trace boundary and allows"
+    );
+    assert_eq!(
+        pictures::decide_pictures(&inj_pol, |_, _| false),
+        pictures::decide_pictures(&full_injected_pol, |_, _| false),
+        "backfill decision must match full MIME parse for ordinary-header boundary"
+    );
 }
