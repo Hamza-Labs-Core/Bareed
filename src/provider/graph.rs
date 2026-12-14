@@ -6,6 +6,11 @@ use serde_json::{json, Value};
 
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Fields Bareed keeps for each message during sync.
+/// Note: `/messages/delta` can reject `internetMessageHeaders` and
+/// `$expand=singleValueExtendedProperties` on Exchange Online / Outlook.com,
+/// so policy headers (`String 0x007D`, `Integer 0x4076`, `internetMessageHeaders`)
+/// are fetched asynchronously on demand via [`Graph::policy_headers`] to enrich
+/// messages after open without blocking initial picture display.
 const SYNC_FIELDS: &str = "id,subject,from,toRecipients,ccRecipients,replyTo,body,receivedDateTime,\
 isRead,flag,categories,importance,hasAttachments,internetMessageId,conversationId,inferenceClassification";
 /// Version of `SYNC_FIELDS`. Bump whenever fields are added to `SYNC_FIELDS`
@@ -916,6 +921,33 @@ impl Graph {
     pub fn inline_pictures(&self, remote: &str) -> Result<Value> {
         self.download_files(remote, 24 << 20, JSON_ALLOWANCE, true)
     }
+    /// Fetches bounded picture-policy evidence (transport headers `String 0x007D`,
+    /// MAPI SCL `Integer 0x4076`, and `internetMessageHeaders`) for one message on demand.
+    /// Falls back to `internetMessageHeaders` alone if the server rejects `$expand`.
+    pub fn policy_headers(&self, remote: &str) -> Result<Value> {
+        let path = format!("/me/messages/{}", quote(remote));
+        let query = [
+            ("$select", "id,internetMessageHeaders"),
+            (
+                "$expand",
+                "singleValueExtendedProperties($filter=id eq 'String 0x007D' or id eq 'Integer 0x4076')",
+            ),
+        ];
+        let msg = match self.req("GET", &path, &query, None) {
+            Ok(v) => v,
+            Err(e) if status_of(e.as_ref()) == Some(400) => {
+                self.req("GET", &path, &[("$select", "id,internetMessageHeaders")], None)?
+            }
+            Err(e) => return Err(e),
+        };
+        let mut patch = json!({});
+        if !extract_policy_headers(&msg, &mut patch) {
+            // Graph returned HTTP 200 with no policy headers (e.g. intra-tenant/draft);
+            // cache the negative result so opening this message does not re-fetch every time.
+            crate::pictures::apply_policy_headers(&mut patch, std::iter::empty());
+        }
+        Ok(patch)
+    }
     fn download_files(&self, remote: &str, per_message: u64, allowance: u64, inline: bool) -> Result<Value> {
         use crate::attachments::{decoded_size, size_label, DOWNLOAD_LIMIT};
         let encoded = |size: u64| size.div_ceil(3) * 4;
@@ -1693,7 +1725,28 @@ pub fn sync_pages(io: &mut Io, g: &mut Graph, folders: &[Value], cursors: &Value
                 }
                 m["remote"] = m["id"].clone();
                 m["folder"] = json!(fid);
+                if let Some(obj) = m.as_object_mut() {
+                    // Local-only Bareed fields must never be accepted from remote Graph JSON.
+                    obj.remove("notJunkOverride");
+                    obj.remove("localCategories");
+                    obj.remove("localEdit");
+                    obj.remove("pendingPurge");
+                }
+                let mut raw_msg_headers = json!({});
+                if let Some(h) = m
+                    .as_object_mut()
+                    .and_then(|o| o.remove("internetMessageHeaders"))
+                {
+                    raw_msg_headers["internetMessageHeaders"] = h;
+                }
+                if let Some(p) = m
+                    .as_object_mut()
+                    .and_then(|o| o.remove("singleValueExtendedProperties"))
+                {
+                    raw_msg_headers["singleValueExtendedProperties"] = p;
+                }
                 html_body(&mut m);
+                extract_policy_headers(&raw_msg_headers, &mut m);
                 if let Some(flagged) = m.get("flag").and_then(parse_flag) {
                     m["flagged"] = json!(flagged);
                 }
@@ -1814,6 +1867,70 @@ fn html_body(m: &mut Value) {
         m["pictureHtml"] = json!("");
         m["html"] = json!("");
     }
+}
+
+/// Extracts bounded picture-policy headers from a Graph message's
+/// `singleValueExtendedProperties` (`String 0x007D` raw transport headers,
+/// `Integer 0x4076` Exchange SCL) and/or `internetMessageHeaders`.
+/// Returns `true` if at least one policy header source was present on `source`.
+fn extract_policy_headers(source: &Value, target: &mut Value) -> bool {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut mapi_scl: Option<i64> = None;
+
+    if let Some(props) = source["singleValueExtendedProperties"].as_array() {
+        for prop in props {
+            let id = prop["id"].as_str().unwrap_or("").trim();
+            if id.eq_ignore_ascii_case("String 0x007D") || id.eq_ignore_ascii_case("String 0x7D") {
+                if let Some(raw_headers) = prop["value"].as_str().filter(|s| !s.trim().is_empty()) {
+                    let mut raw = raw_headers.as_bytes().to_vec();
+                    raw.extend_from_slice(b"\r\n\r\n");
+                    if let Some(parsed) = mail_parser::MessageParser::default().parse_headers(&raw) {
+                        for h in parsed.headers() {
+                            if let Some(val) = parsed
+                                .raw_message()
+                                .get(h.offset_start as usize..h.offset_end as usize)
+                                .and_then(|b| std::str::from_utf8(b).ok())
+                            {
+                                pairs.push((h.name.as_str().to_owned(), val.to_owned()));
+                            }
+                        }
+                    }
+                }
+            } else if id.eq_ignore_ascii_case("Integer 0x4076") {
+                let parsed = prop["value"]
+                    .as_i64()
+                    .or_else(|| prop["value"].as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+                if let Some(scl) = parsed {
+                    mapi_scl = Some(scl);
+                }
+            }
+        }
+    }
+
+    if pairs.is_empty() {
+        if let Some(headers) = source["internetMessageHeaders"].as_array() {
+            for h in headers {
+                if let (Some(n), Some(v)) = (h.get("name").and_then(Value::as_str), h.get("value").and_then(Value::as_str)) {
+                    if !v.trim().is_empty() {
+                        pairs.push((n.to_owned(), v.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+
+    if pairs.is_empty() && mapi_scl.is_none() {
+        return false;
+    }
+
+    crate::pictures::apply_policy_headers(
+        target,
+        pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+    );
+    if let Some(scl) = mapi_scl {
+        target["exchangeScl"] = json!(scl);
+    }
+    true
 }
 
 #[cfg(test)]

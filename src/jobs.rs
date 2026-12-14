@@ -414,6 +414,9 @@ fn proton_body_locked(
     record: &mut Value,
     selection: Option<Selection<'_>>,
 ) -> Result<()> {
+    // Show cached Proton bodies immediately without blocking display even if
+    // `policyEvidenceVersion` is obsolete; obsolete policy evidence is refreshed
+    // lazily in the background via `policy_headers` (same quiet path as Graph).
     if record["protonBody"] != true || record["body"].is_object() {
         return Ok(());
     }
@@ -421,8 +424,7 @@ fn proton_body_locked(
     if outdated(selection) {
         return Err("Selection changed.".into());
     }
-    let mut transport =
-        Transport::open(s, &s.config(account)?, json!({"op":"body","remote":remote}))?;
+    let mut transport = Transport::open(s, &s.config(account)?, json!({"op":"body","remote":remote}))?;
     #[cfg(not(test))]
     let _stop = selection
         .map(|current| {
@@ -432,7 +434,7 @@ fn proton_body_locked(
             })
         })
         .transpose()?;
-    let patch = checked(transport.read()?)?;
+    let patch = transport.read().and_then(checked)?;
     if outdated(selection) {
         return Err("Selection changed.".into());
     }
@@ -2000,10 +2002,34 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     let bridge_generation = crate::store::uid();
     let mut bridge_label_folders = label_folder_ids(&config["folders"]);
     let recover_images = config["provider"] != "outlook" && s.needs_picture_sync(account)?;
+    let mut pending_headers = if recover_images {
+        s.pending_policy_headers(account)?
+    } else {
+        Default::default()
+    };
+    let mut header_progress = false;
+    // If an earlier policy-backfill sync was interrupted with outstanding
+    // header fetches, strip saved mid-folder scan checkpoints so this pass
+    // rescans from the top rather than resuming past those missing messages.
+    let mut sync_cursors = cursors.clone();
+    if recover_images && !pending_headers.is_empty() {
+        if let Some(map) = sync_cursors.as_object_mut() {
+            for state in map.values_mut() {
+                if let Some(obj) = state.as_object_mut() {
+                    obj.remove("scan");
+                }
+            }
+        }
+    }
     let mut t = Transport::open(
         s,
         &config,
-        json!({"op":"sync","cursors":cursors,"backfill":s.conversation_backfill(account)?}),
+        json!({
+            "op": "sync",
+            "cursors": sync_cursors,
+            "backfill": s.conversation_backfill(account)?,
+            "policyBackfill": recover_images
+        }),
     )?;
     loop {
         let mut event = checked(t.read()?)?;
@@ -2117,6 +2143,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             snapshot.progress(if graph_page { saved["count"].as_u64() } else { event["count"].as_u64() }.unwrap_or_default());
         } else if let Some(heads) = event["heads"].as_array() {
             let mut need = vec![];
+            let mut need_headers = vec![];
             for h in heads {
                 let remote = required(h, "/remote")?;
                 if let Some(id) = s.remote_id(account, &remote)? {
@@ -2124,7 +2151,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                     if bridge || recover_images {
                         let old = s.record(account, "Mail", &id)?;
                         if recover_images && !old["pictureHtml"].is_string() {
-                            // Legacy HTML and MIME parts lost both src and Content-ID.
+                            // Legacy HTML/MIME parts lost image sources: need full body.
                             need.push(remote);
                             continue;
                         }
@@ -2135,6 +2162,17 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                             };
                             patch["categories"] = s.bridge_categories(account, &bridge_label_folders, key)?;
                         }
+                        if recover_images
+                            && old["policyEvidenceVersion"].as_u64()
+                                != Some(crate::pictures::POLICY_EVIDENCE_VERSION)
+                        {
+                            // Cached message already has pictureHtml: backfill only bounded policy headers.
+                            // Persist the outstanding key before requesting so an interrupted sync
+                            // never loses track of it or lets a scan checkpoint skip past it.
+                            s.add_pending_policy_header(account, &remote)?;
+                            pending_headers.insert(remote.clone());
+                            need_headers.push(remote.clone());
+                        }
                     }
                     let id = s.merge_synced(account, &remote, &patch, &[], &bridge_label_folders, &meta)?;
                     snapshot.mark(id)?;
@@ -2142,7 +2180,35 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                     need.push(remote);
                 }
             }
-            t.write(&json!(need))?;
+            if need_headers.is_empty() {
+                t.write(&json!(need))?;
+            } else {
+                t.write(&json!({"bodies": need, "headers": need_headers}))?;
+            }
+        } else if let Some(policy) = event.get("policy") {
+            let remote = required(policy, "/remote")?;
+            if let Some(id) = s.remote_id(account, &remote)? {
+                match s.cache_policy_headers(account, &id, &remote, policy) {
+                    Ok(_) => {
+                        pending_headers.remove(&remote);
+                        let _ = s.clear_pending_policy_header(account, &remote);
+                        header_progress = true;
+                        snapshot.mark(id)?;
+                    }
+                    // A message that was deleted or moved mid-sync (changing its remote key)
+                    // cannot receive headers for its old remote copy; skip it here so the
+                    // destination folder sync or snapshot prune handles the new state.
+                    Err(e) if e.is::<crate::store::PolicyTargetGone>() => {
+                        pending_headers.remove(&remote);
+                        let _ = s.clear_pending_policy_header(account, &remote);
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                // Message was already removed or re-keyed mid-sync; skip it.
+                pending_headers.remove(&remote);
+                let _ = s.clear_pending_policy_header(account, &remote);
+            }
         } else if let Some(msg) = event.get_mut("message") {
             if bridge {
                 msg["categories"] = s.bridge_categories(account, &bridge_label_folders, &required(msg, "/bridgeKey")?)?;
@@ -2218,7 +2284,52 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     s.run_sweeps(account, Utc::now().timestamp_micros())?;
     queue_result?;
     if recover_images {
-        s.pictures_synced(account)?;
+        // Only advance the account migration marker when every requested existing
+        // message was stored with the current policyEvidenceVersion, or has gone
+        // (deleted/pruned/moved to a different remote key).
+        // Retry budget: if 3 consecutive complete syncs make no header progress
+        // because the server never returns headers for the remaining messages,
+        // cache empty evidence (allow) on those messages and finish the migration
+        // so the account does not re-scan every folder forever.
+        let mut still_missing: Vec<(String, String)> = Vec::new();
+        for remote in &pending_headers {
+            let mut present_and_missing_evidence = false;
+            if let Some(id) = s.remote_id(account, remote)? {
+                if let Some(rec) = s.record_if_present(account, "Mail", &id)? {
+                    if val(&rec, "/remote") == *remote
+                        && rec["policyEvidenceVersion"].as_u64()
+                            != Some(crate::pictures::POLICY_EVIDENCE_VERSION)
+                    {
+                        present_and_missing_evidence = true;
+                        still_missing.push((id, remote.clone()));
+                    }
+                }
+            }
+            if !present_and_missing_evidence {
+                let _ = s.clear_pending_policy_header(account, remote);
+            }
+        }
+        if still_missing.is_empty() {
+            s.pictures_synced(account)?;
+        } else if header_progress {
+            s.set_picture_sync_retries(account, 0)?;
+        } else {
+            let retries = s.picture_sync_retries(account)?.saturating_add(1);
+            if retries >= 3 {
+                let mut empty = json!({});
+                crate::pictures::apply_policy_headers(&mut empty, std::iter::empty());
+                for (id, remote) in &still_missing {
+                    match s.cache_policy_headers(account, id, remote, &empty) {
+                        Ok(_) => {}
+                        Err(e) if e.is::<crate::store::PolicyTargetGone>() => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                s.pictures_synced(account)?;
+            } else {
+                s.set_picture_sync_retries(account, retries)?;
+            }
+        }
     }
     cal_queue_result?;
     if let Some(error) = rename_error {
@@ -2255,7 +2366,24 @@ fn placement(s: &Store, account: &str, b: &Value) -> Result<Value> {
 /// server through the change queue.
 fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
     let address = crate::junk::normalize_address(&val(b, "/address")).ok_or(crate::junk::NO_ADDRESS)?;
-    let block = match val(b, "/list").as_str() {
+    let list_name = val(b, "/list");
+    if list_name == "unblock" {
+        let _ = s.config(account)?;
+        s.set_blocked_sender(account, &address, false)?;
+        let senders = s.junk_senders(account)?;
+        let version = s.junk_senders_version(account)?;
+        let status = if senders.is_blocked(&address) {
+            if let Some(domain) = senders.blocking_domain(&address) {
+                format!("{address} is blocked by the domain entry {domain}. Remove it in Settings \u{2192} Junk.")
+            } else {
+                format!("{address} is still blocked. Remove it in Settings \u{2192} Junk.")
+            }
+        } else {
+            format!("Unblocked {address}.")
+        };
+        return Ok(json!({"ok":true,"junk":senders,"version":version,"status":status}));
+    }
+    let block = match list_name.as_str() {
         "blocked" => true,
         "safe" => false,
         _ => return Err("Unknown sender list.".into()),
@@ -2559,6 +2687,67 @@ pub fn inline_pictures(s: &Store, account: &str, id: &str, selection: Selection<
     let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
     let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
     inline_locked(s, account, id, Some(selection))
+}
+/// Fetches bounded picture-policy headers (`String 0x007D` transport headers,
+/// `Integer 0x4076` SCL, `internetMessageHeaders`) on demand for an Outlook/Graph
+/// message whose cached record lacks current policy evidence, and persists only
+/// the bounded evidence back to RocksDB.
+pub fn policy_headers(s: &Store, account: &str, id: &str, selection: Selection<'_>) -> Result<Value> {
+    let lock = lifecycle(&format!("{}\0{account}", s.root.display()));
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    policy_headers_locked(s, account, id, Some(selection))
+}
+fn policy_headers_locked(
+    s: &Store,
+    account: &str,
+    id: &str,
+    selection: Option<Selection<'_>>,
+) -> Result<Value> {
+    let config = s.config(account)?;
+    let provider = val(&config, "/provider");
+    if !matches!(provider.as_str(), "outlook" | "proton-native") {
+        return Ok(Value::Null);
+    }
+    let msg = s.record(account, "Mail", id)?;
+    if msg["policyEvidenceVersion"].as_u64() == Some(crate::pictures::POLICY_EVIDENCE_VERSION) {
+        return Ok(msg);
+    }
+    let remote = required(&msg, "/remote")?;
+    if outdated(selection) {
+        return Err("Selection changed.".into());
+    }
+    // Outlook Graph has an explicit `policy-headers` operation (`0x007D` + `0x4076`).
+    // Native Proton has no header-only endpoint, so cached messages with obsolete
+    // evidence display immediately and lazily fetch `op: "body"` in the background
+    // to cache only the bounded policy headers without touching the displayed body.
+    let op = if provider == "proton-native" {
+        "body"
+    } else {
+        "policy-headers"
+    };
+    let mut transport = Transport::open(s, &config, json!({"op": op, "remote": remote}))?;
+    #[cfg(not(test))]
+    let _stop = selection
+        .map(|current| {
+            let child = transport.child.clone();
+            watch_selection(current, move || {
+                let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+            })
+        })
+        .transpose()?;
+    let found = checked(transport.read()?)?;
+    if outdated(selection) {
+        return Err("Selection changed.".into());
+    }
+    let policy = if provider == "proton-native" {
+        &found
+    } else {
+        &found["policy"]
+    };
+    if !policy.is_object() {
+        return Err("The mail provider did not return message policy headers.".into());
+    }
+    s.cache_policy_headers(account, id, &remote, policy)
 }
 fn inline_locked(s: &Store, account: &str, id: &str, selection: Option<Selection<'_>>) -> Result<Value> {
     let config = s.config(account)?;
