@@ -303,9 +303,9 @@ impl PagedSenders {
 }
 pub const NO_ADDRESS: &str = "This message has no sender address Bareed can block or trust.";
 pub const BLOCKED_FULL: &str =
-    "The blocked senders list is full (5,000 entries). Remove some under Settings > Junk email, or block a whole domain.";
+    "The blocked senders list is full (5,000 entries). Remove some under Accounts → Junk email or More → Junk email options…, or block a whole domain.";
 pub const SAFE_FULL: &str =
-    "The safe senders list is full (5,000 entries). Remove some under Settings > Junk email, or trust a whole domain.";
+    "The safe senders list is full (5,000 entries). Remove some under Accounts → Junk email or More → Junk email options…, or trust a whole domain.";
 
 /// A message's normalized sender address, or empty if absent/invalid.
 pub fn sender(msg: &Value) -> String {

@@ -807,18 +807,7 @@ mod tests {
         session.finish(Policy::Exit, &mut Sweep::new());
         assert!(path.join(MARKER).exists());
         fs::remove_file(other).unwrap();
-        // A process another test spawns can briefly inherit the lease between
-        // fork and exec on Unix, so the lock may need a moment to come free.
-        let abandoned = (0..50)
-            .find_map(|_| {
-                Session::abandoned(path.clone(), &root)
-                    .ok()
-                    .or_else(|| {
-                        std::thread::sleep(Duration::from_millis(20));
-                        None
-                    })
-            })
-            .expect("the lease comes free");
+        let abandoned = abandoned_soon(&path, &root);
         abandoned.finish(Policy::Abandoned, &mut Sweep::new());
         assert!(!path.exists());
     }
@@ -854,6 +843,19 @@ mod tests {
         assert!(!b.exists());
     }
 
+    /// A process another test spawns can briefly inherit the lease between
+    /// fork and exec on Unix, so the lock may need a moment to come free.
+    fn abandoned_soon(path: &Path, root: &Path) -> Session {
+        (0..100)
+            .find_map(|_| {
+                Session::abandoned(path.to_path_buf(), root).ok().or_else(|| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    None
+                })
+            })
+            .expect("the lease comes free")
+    }
+
     #[test]
     fn live_lease_blocks_reclaim_and_exit_respects_viewers() {
         let base = tempfile::tempdir().unwrap();
@@ -878,7 +880,7 @@ mod tests {
         assert!(!print.exists() && file.exists());
         #[cfg(windows)]
         drop(viewer);
-        let abandoned = Session::abandoned(path, &root).unwrap();
+        let abandoned = abandoned_soon(&path, &root);
         assert!(!abandoned
             .clean(Policy::Abandoned, &mut Sweep::new())
             .unwrap());

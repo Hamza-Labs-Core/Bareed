@@ -143,6 +143,10 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "convstat",
     "correspondent",
     "cursor",
+    "sync-scan",
+    "sync-seen",
+    "bridge-uid",
+    "bridge-member",
     "dirty",
     "folder-layout",
     "folder-coverage",
@@ -568,6 +572,7 @@ pub struct Store {
     pub root: PathBuf,
     pub kept_at_startup: bool,
     pub revision: AtomicU64,
+    pub sync_progress: Mutex<std::collections::HashMap<String, (String, u64)>>,
     /// Bumped on calendar changes only; see `Signal`.
     pub calendar: Signal,
     search_key: [u8; 32],
@@ -618,7 +623,7 @@ pub struct Store {
 /// `tabstat` counter deltas, and sorted correspondent keys to write once at
 /// the end of the transaction after all record locks are held.
 #[derive(Clone, Default)]
-struct AccountMeta {
+pub(crate) struct AccountMeta {
     provider: Option<String>,
     sent_folders: BTreeSet<String>,
 }
@@ -746,6 +751,7 @@ impl Store {
             cipher,
             root: root.to_owned(),
             revision: AtomicU64::new(0),
+            sync_progress: Default::default(),
             calendar: Signal::default(),
             search_key,
             #[cfg(test)]
@@ -820,6 +826,7 @@ impl Store {
                 category_accounts,
                 event_locks,
                 override_versions,
+                sync_progress,
             } = store;
             drop(db);
             let prefix = key(&["junk-filtered"]);
@@ -861,6 +868,7 @@ impl Store {
                 category_accounts,
                 event_locks,
                 override_versions,
+                sync_progress,
             };
         }
         // A profile without mail has nothing to index.
@@ -1130,12 +1138,15 @@ impl Store {
             .transpose()
     }
     /// Notes that one folder's conversation IDs are fetched.
-    pub fn backfilled_folder(&self, account: &str, folder: &str) -> Result<()> {
+    pub fn backfilled_folder(&self, account: &str, folder: &str, page: Option<&Value>) -> Result<()> {
         let k = key(&["backfill", account]);
         let Some(v) = self.db.get(&k)? else { return Ok(()) };
         let mut plan = self.unpack(&v)?;
         if let Some(done) = plan["done"].as_array_mut() {
-            if !done.contains(&json!(folder)) {
+            done.retain(|v| v["folder"] != folder);
+            if let Some(page) = page {
+                done.push(page.clone());
+            } else if !done.contains(&json!(folder)) {
                 done.push(json!(folder));
             }
         }
@@ -1682,7 +1693,7 @@ impl Store {
     /// Callers must hold the account's sync claims so no sync writes behind it.
     pub fn remove_account(&self, account: &str) -> Result<bool> {
         self.mail_retries.forget(account);
-        let config = self.retrying(|| {
+        let _config = self.retrying(|| {
             let tx = self.tx();
             let k = key(&["account", account]);
             let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
@@ -1719,7 +1730,7 @@ impl Store {
         let kept = crate::security::handoff::remove_account(&self.root, account);
         // A mailbox removed before Bareed ever adopted its old sign-in.
         #[cfg(windows)]
-        let _ = self.forget_msal_account(&config);
+        let _ = self.forget_msal_account(&_config);
         Ok(kept)
     }
     pub fn change_folders(
@@ -6362,9 +6373,28 @@ impl Store {
             {
                 continue;
             }
-            cursors[val(&item, "/folder")] = item["value"].clone();
+            // Old Bridge cursors held a digest for every UID. Rebuild once
+            // into the paged index instead of forwarding them over the pipe.
+            if !item["value"]["keys"].is_object() {
+                cursors[val(&item, "/folder")] = item["value"].clone();
+            }
+        }
+        for row in self.rows(key(&["sync-scan", account])) {
+            let item = self.unpack(&row?.1)?;
+            cursors[val(&item, "/folder")]["scan"] = item["value"].clone();
         }
         Ok(cursors)
+    }
+    // Keep IMAP traversal separate from the keyword/ACL cursor, which
+    // foreground actions can replace independently of a running sync.
+    pub fn set_scan(&self, account: &str, folder: &str, value: &Value) -> Result<()> {
+        let k = key(&["sync-scan", account, folder]);
+        if value.is_null() {
+            self.db.delete(k)?;
+        } else {
+            self.db.put(k, self.pack(&json!({"folder":folder,"value":value})))?;
+        }
+        Ok(())
     }
     pub fn set_cursor(&self, account: &str, folder: &str, value: &Value) -> Result<()> {
         // An action's read-only SELECT has no previous cursor. Preserve a
@@ -6518,6 +6548,7 @@ impl Store {
                 let mut ctx = WriteBatchCtx::default();
                 self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
                 self.flush_batch_ctx(&tx, &mut ctx)?;
+                tx.put(self.move_mark(account, &msg, id), b"")?;
                 self.set_dirty(&tx, account, id, remaining)?;
                 self.commit(tx)?;
                 return Ok(false);
@@ -6808,6 +6839,12 @@ impl Store {
                     self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
                 } else if msg != old {
                     tx.put(&mk, self.pack(&msg))?;
+                }
+                if pending["action"]["type"] == "move" || msg["folder"] != old["folder"] {
+                    tx.put(
+                        Self::move_mark_for(&val(&config, "/provider"), account, &msg, id),
+                        b"",
+                    )?;
                 }
             } else {
                 self.drop_queued(&tx, account, id, k)?;
@@ -7351,6 +7388,7 @@ impl Store {
                                 fields.remove("wokeAt");
                             }
                             self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
+                            tx.put(Self::move_mark_for(&provider, account, &msg, id), b"")?;
                         }
                     } else if is_unsynced_local {
                         self.forget_with(&tx, account, id, &old, &mut ctx)?;
@@ -7635,6 +7673,12 @@ impl Store {
             if renamed || msg != old {
                 self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
             }
+            if !has_queued(&["move"]) {
+                tx.put(
+                    Self::move_mark_for(&val(&config, "/provider"), account, &msg, id),
+                    b"",
+                )?;
+            }
             self.flush_batch_ctx(&tx, &mut ctx)?;
             // Only changes still queued (including any queued by an active rename)
             // keep it apart from the server's copy.
@@ -7663,6 +7707,7 @@ impl Store {
     pub fn merge_remote(&self, account: &str, remote: &str, patch: &Value, rules: &[Value]) -> Result<()> {
         self.merge_remote_labels(account, remote, patch, rules, &Default::default())
     }
+    #[cfg(test)]
     pub fn merge_remote_labels(
         &self,
         account: &str,
@@ -7671,7 +7716,8 @@ impl Store {
         rules: &[Value],
         bridge_label_folders: &std::collections::HashSet<String>,
     ) -> Result<()> {
-        self.retrying(|| self.merge_remote_once(account, remote, patch, rules, None, bridge_label_folders))
+        self.merge_synced(account, remote, patch, rules, bridge_label_folders, &self.sync_meta(account))
+            .map(drop)
     }
     /// [`Self::merge_remote`] for mail arriving in the inbox: a new message
     /// gets the rules, then the sender lists with Junk folder `junk` (see
@@ -7681,9 +7727,17 @@ impl Store {
     /// after, and Block sender (which moves the sender's stored mail after
     /// changing the list) sees every message stored before.
     #[cfg(test)]
-    pub fn merge_incoming(&self, account: &str, remote: &str, patch: &Value, rules: &[Value], junk: Option<&str>) -> Result<()> {
+    pub fn merge_incoming(
+        &self,
+        account: &str,
+        remote: &str,
+        patch: &Value,
+        rules: &[Value],
+        junk: Option<&str>,
+    ) -> Result<()> {
         self.merge_incoming_labels(account, remote, patch, rules, junk, &Default::default())
     }
+    #[cfg(test)]
     pub fn merge_incoming_labels(
         &self,
         account: &str,
@@ -7693,7 +7747,44 @@ impl Store {
         junk: Option<&str>,
         bridge_label_folders: &std::collections::HashSet<String>,
     ) -> Result<()> {
-        self.retrying(|| self.merge_remote_once(account, remote, patch, rules, Some(junk), bridge_label_folders))
+        self.merge_incoming_synced(
+            account,
+            remote,
+            patch,
+            rules,
+            junk,
+            bridge_label_folders,
+            &self.sync_meta(account),
+        )
+        .map(drop)
+    }
+    // Folder discovery fixes provider and Sent roles for the round. Cache
+    // only those fields, not credentials or any transactional message state.
+    pub(crate) fn sync_meta(&self, account: &str) -> AccountMeta {
+        self.account_meta(&mut WriteBatchCtx::default(), account).clone()
+    }
+    pub(crate) fn merge_synced(
+        &self,
+        account: &str,
+        remote: &str,
+        patch: &Value,
+        rules: &[Value],
+        bridge_label_folders: &std::collections::HashSet<String>,
+        meta: &AccountMeta,
+    ) -> Result<String> {
+        self.retrying(|| self.merge_remote_once(account, remote, patch, rules, None, bridge_label_folders, meta))
+    }
+    pub(crate) fn merge_incoming_synced(
+        &self,
+        account: &str,
+        remote: &str,
+        patch: &Value,
+        rules: &[Value],
+        junk: Option<&str>,
+        bridge_label_folders: &std::collections::HashSet<String>,
+        meta: &AccountMeta,
+    ) -> Result<String> {
+        self.retrying(|| self.merge_remote_once(account, remote, patch, rules, Some(junk), bridge_label_folders, meta))
     }
     fn merge_remote_once(
         &self,
@@ -7703,7 +7794,8 @@ impl Store {
         rules: &[Value],
         junk: Option<Option<&str>>,
         bridge_label_folders: &std::collections::HashSet<String>,
-    ) -> Result<()> {
+        meta: &AccountMeta,
+    ) -> Result<String> {
         let rk = key(&["remote", account, remote]);
         let tx = self.tx();
         // Lock account (shared), active rename (shared), and readiness (shared) first,
@@ -7769,9 +7861,9 @@ impl Store {
                 let mut msg = previous.clone();
                 msg["conversationId"] = conversation.clone();
                 self.write_mail(&tx, account, &id, Some(previous), &msg)?;
-                return self.commit(tx);
+                self.commit(tx)?;
             }
-            return Ok(());
+            return Ok(id);
         }
         // Only clear `recheck` when the patch carries complete authoritative
         // server state (folder, isRead, flagged, categories, and
@@ -7807,9 +7899,9 @@ impl Store {
                 {
                     if clear_recheck {
                         tx.delete(&marker)?;
-                        return self.commit(tx);
+                        self.commit(tx)?;
                     }
-                    return Ok(());
+                    return Ok(id);
                 }
             }
         }
@@ -7838,9 +7930,9 @@ impl Store {
         if patch_obj.contains_key("categories") && msg["categories"].is_array() {
             let mut merged = crate::categories::names_of(&msg);
             if let Some(previous) = &old {
-                let provider = val(&config, "/provider");
+                let provider = meta.provider.as_deref().unwrap_or_default();
                 for local in crate::categories::names_of(previous) {
-                    let preserve = match provider.as_str() {
+                    let preserve = match provider {
                         "proton" => !bridge_label_folders.iter().any(|id| crate::categories::same_name(id, &local)),
                         "imap" => patch["localCategories"] == true
                             || crate::provider::mime::category_flag_checked(&local).is_none(),
@@ -7861,6 +7953,7 @@ impl Store {
             msg.as_object_mut().unwrap().remove("wokeAt");
         }
         let mut ctx = WriteBatchCtx::default();
+        ctx.accounts.insert(account.to_owned(), meta.clone());
         if old.is_none() {
             if msg["inferenceClassification"].is_null()
                 && matches!(
@@ -7903,9 +7996,9 @@ impl Store {
         if !renamed && old.as_ref() == Some(&msg) {
             if clear_recheck {
                 tx.delete(&marker)?;
-                return self.commit(tx);
+                self.commit(tx)?;
             }
-            return Ok(());
+            return Ok(id);
         }
         if clear_recheck {
             tx.delete(&marker)?;
@@ -7913,16 +8006,137 @@ impl Store {
         self.write_mail_with(&tx, account, &id, old.as_ref(), &msg, &mut ctx)?;
         self.flush_batch_ctx(&tx, &mut ctx)?;
         tx.put(&rk, id.as_bytes())?;
-        self.commit(tx)
+        self.commit(tx)?;
+        Ok(id)
     }
-    pub fn prune(
-        &self,
-        account: &str,
-        folder: &str,
-        seen: &std::collections::HashSet<String>,
-    ) -> Result<()> {
+    pub fn bridge_keys(&self, account: &str, folder: &str, validity: &Value, ids: &[Value]) -> Result<Value> {
+        let mut keys = json!({});
+        for id in ids {
+            let uid = id.to_string();
+            if let Some(raw) = self.db.get(key(&["bridge-uid",account,folder,&uid]))? {
+                let cached = self.unpack(&raw)?;
+                if cached["validity"] == *validity {
+                    keys[uid] = cached["digest"].clone();
+                }
+            }
+        }
+        Ok(keys)
+    }
+    pub fn bridge_page(&self, account: &str, folder: &str, event: &Value, generation: &str) -> Result<()> {
+        let tx = self.tx();
+        for (uid, digest) in event["keys"].as_object().ok_or("Missing Bridge label keys")? {
+            let tag = self.keyed_tag(b"bridge",digest.as_str().ok_or("Missing Bridge digest")?);
+            tx.put(key(&["bridge-uid",account,folder,uid]),
+                self.pack(&json!({"validity":event["validity"],"digest":digest,"generation":generation})))?;
+            tx.put(key(&["bridge-member",account,folder,&tag]),b"")?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    // Only a complete label traversal can retire old UID mappings. A
+    // disconnect leaves the cache usable for the next top-down rebuild.
+    pub fn finish_bridge_label(&self, account: &str, folder: &str, generation: &str) -> Result<()> {
+        let mut tx = self.tx();
+        for (i, row) in self.rows(key(&["bridge-uid", account, folder])).enumerate() {
+            let (k, value) = row?;
+            if self.unpack(&value)?["generation"] != generation {
+                tx.delete(k)?;
+            }
+            if i % 512 == 511 {
+                tx.commit()?;
+                tx = self.tx();
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn bridge_categories(&self, account: &str, folders: &std::collections::HashSet<String>, digest: &str) -> Result<Value> {
+        let mut labels = vec![];
+        let tag = self.keyed_tag(b"bridge",digest);
+        for folder in folders {
+            if self.db.get(key(&["bridge-member",account,folder,&tag]))?.is_some() {
+                labels.push(folder);
+            }
+        }
+        labels.sort();
+        Ok(json!(labels))
+    }
+    // Snapshot membership is keyed by the same brief pointer as the list
+    // index. A hit avoids decrypting both brief and body during pruning.
+    // Flush a bounded batch before advancing any provider continuation.
+    pub fn mark_seen(&self, account: &str, scope: &str, ids: &[String]) -> Result<()> {
+        if ids.is_empty() { return Ok(()); }
+        let prefix = key(&["sync-seen", account, scope]);
+        self.retrying(|| {
+            let tx = self.tx();
+            for id in ids {
+                tx.put([prefix.as_slice(), &key(&["brief", account, id])].concat(), b"")?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+    // A successful MOVE can precede the provider's first page, or land
+    // behind a saved Graph continuation. Publish proof with the receipt,
+    // atomically with dropping dirty, even for immutable remote IDs.
+    fn move_mark_for(provider: &str, account: &str, msg: &Value, id: &str) -> Vec<u8> {
+        let scope = if provider == "proton-native" {
+            "proton"
+        } else {
+            msg["folder"].as_str().unwrap_or_default()
+        };
+        [key(&["sync-seen", account, scope]), key(&["brief", account, id])].concat()
+    }
+    fn move_mark(&self, account: &str, msg: &Value, id: &str) -> Vec<u8> {
+        Self::move_mark_for(
+            self.sync_meta(account).provider.as_deref().unwrap_or_default(),
+            account,
+            msg,
+            id,
+        )
+    }
+    pub fn clear_seen(&self, account: &str, scope: &str) -> Result<()> {
+        self.reset_sync_index("sync-seen", account, scope)
+    }
+    pub fn clear_bridge_members(&self, account: &str, folder: &str) -> Result<()> {
+        self.reset_sync_index("bridge-member", account, folder)
+    }
+    fn reset_sync_index(&self, family: &str, account: &str, scope: &str) -> Result<()> {
+        let mut rows = self.rows(key(&[family, account, scope]));
+        loop {
+            // Retry only the uncommitted batch, preserving bounded memory.
+            let batch = rows.by_ref().take(512).collect::<std::result::Result<Vec<_>, _>>()?;
+            if batch.is_empty() {
+                return Ok(());
+            }
+            self.retrying(|| {
+                let tx = self.tx();
+                for (k, _) in &batch {
+                    tx.delete(k)?;
+                }
+                tx.commit()?;
+                Ok(())
+            })?;
+        }
+    }
+    #[cfg(test)]
+    pub fn prune(&self, account: &str, folder: &str, seen: &std::collections::HashSet<String>) -> Result<()> {
+        self.prune_list(account, folder, None, seen)
+    }
+    pub fn prune_snapshot(&self, account: &str, folder: &str, scope: &str) -> Result<()> {
+        self.prune_list(account, folder, Some(key(&["sync-seen", account, scope])), &Default::default())
+    }
+    fn prune_list(&self, account: &str, folder: &str, marks: Option<Vec<u8>>,
+        seen: &std::collections::HashSet<String>) -> Result<()> {
         for hit in self.rows(key(&["list", account, folder])) {
-            let Some(bytes) = self.db.get(hit?.1)? else {
+            let pointer = hit?.1;
+            let mark = marks.as_ref().map(|prefix| [prefix.as_slice(), &pointer].concat());
+            if let Some(k) = &mark {
+                if self.db.get(k)?.is_some() {
+                    continue;
+                }
+            }
+            let Some(bytes) = self.db.get(pointer)? else {
                 continue;
             };
             let brief = self.unpack(&bytes)?;
@@ -7931,17 +8145,23 @@ impl Store {
                 continue;
             }
             let id = val(&brief, "/id");
-            self.retrying(|| self.prune_one(account, folder, seen, &id))?;
+            self.retrying(|| self.prune_one(account, folder, seen, &id, mark.as_deref()))?;
         }
         Ok(())
     }
     /// Forgets one message of `folder` the provider no longer lists.
-    fn prune_one(&self, account: &str, folder: &str, seen: &std::collections::HashSet<String>, id: &str) -> Result<()> {
+    fn prune_one(&self, account: &str, folder: &str, seen: &std::collections::HashSet<String>, id: &str, mark: Option<&[u8]>) -> Result<()> {
         let tx = self.tx();
         let mk = Self::record_key(account, "Mail", id);
         let Some(row) = tx.get_for_update(&mk, true)? else {
             return Ok(());
         };
+        // An acknowledgement may have committed after the list lookup.
+        if let Some(k) = mark {
+            if tx.get(k)?.is_some() {
+                return Ok(());
+            }
+        }
         let msg = self.unpack(&row)?;
         let remote = val(&msg, "/remote");
         if remote.is_empty() || seen.contains(&remote) || msg["folder"] != folder {
@@ -9992,11 +10212,15 @@ impl Store {
                     }
                 }
                 self.write_mail_with(&tx, a, &id, Some(&old), &msg, &mut ctx)?;
+                if msg["folder"] != old["folder"] {
+                    tx.put(self.move_mark(a, &msg, &id), b"")?;
+                }
             } else {
                 let new = r["remote"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .ok_or("Missing remote evidence")?;
+                let moved = (action["type"] == "move").then(|| self.move_mark(a, &old, &id));
                 if new != remote {
                     let rk = key(&["remote", a, new]);
                     if tx
@@ -10010,6 +10234,9 @@ impl Store {
                     let mut msg = old;
                     msg["remote"] = json!(new);
                     tx.put(mk, self.pack(&msg))?;
+                }
+                if let Some(mark) = moved {
+                    tx.put(mark, b"")?;
                 }
             }
             self.flush_batch_ctx(&tx, &mut ctx)?;

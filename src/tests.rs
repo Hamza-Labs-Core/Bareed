@@ -11711,40 +11711,41 @@ fn ack_with_folder_dirty_duplicate_defers_without_overtake_and_recovers_after_dr
     // never runs and rechecks stays empty!
     {
         let mut st = imap_server.lock().unwrap();
+        st.extra.push((
+            "Folders/Snoozed".into(),
+            1,
+            b"From: Extra <extra@example.test>\r\nSubject: Trigger\r\nMessage-ID: <trigger@example.test>\r\n\r\nTrigger"
+                .to_vec(),
+            crate::provider::fixtures::INVOICE_DATE.into(),
+        ));
         for n in 0..63u32 {
             let body = format!(
                 "From: Extra <extra@example.test>\r\nSubject: Pad {n}\r\nMessage-ID: <pad-{n}@example.test>\r\n\r\nPad"
             );
             st.extra.push((
                 "Folders/Snoozed".into(),
-                100 + n,
+                2 + n,
                 body.into_bytes(),
                 crate::provider::fixtures::INVOICE_DATE.into(),
             ));
         }
-        st.extra.push((
-            "Folders/Snoozed".into(),
-            999,
-            b"From: Extra <extra@example.test>\r\nSubject: Trigger\r\nMessage-ID: <trigger@example.test>\r\n\r\nTrigger"
-                .to_vec(),
-            crate::provider::fixtures::INVOICE_DATE.into(),
-        ));
-        st.disconnect_on_fetch_uid = Some(999);
+        st.next_move_uid = Some(200);
+        st.disconnect_on_fetch_uid = Some(1);
     }
 
     // Queue snooze move on inv_id.
     jobs::run_at(&store, &acct, json!({"op":"snooze","id":inv_id,"at":wake_at}), now).unwrap();
 
-    // Sync 1: drain moves to Folders/Snoozed UID 12 then drops (checkpoint already marked
-    // attempted=true). Sync imports Folders/Snoozed UID 12 as id2 in chunk 1, then disconnects
-    // on chunk 2 before {"end": "Folders/Snoozed"} -> prune never runs -> rechecks stays empty!
+    // Sync 1: drain moves to Folders/Snoozed UID 200 then drops (checkpoint already marked
+    // attempted=true). Sync imports Folders/Snoozed UID 200 as id2 in newest-first window 1,
+    // then disconnects on window 2 (UID 1) before {"end": "Folders/Snoozed"} -> prune never runs!
     let err = jobs::run_at(&store, &acct, json!({"op":"sync"}), now).unwrap_err().to_string();
     assert!(!err.is_empty());
     assert!(
         store.rechecks(&acct).unwrap().is_empty(),
         "disconnect before end-of-folder must skip prune so ack_with_folder handles retirement"
     );
-    let snoozed_remote = r#"["Folders/Snoozed",99,12]"#;
+    let snoozed_remote = r#"["Folders/Snoozed",99,200]"#;
     let id2 = store.remote_id(&acct, snoozed_remote).unwrap().expect("sync imported destination UID");
     assert_ne!(id2, inv_id);
     let count_before_drain = store.mail_ids(&acct).unwrap().len();
@@ -12077,38 +12078,39 @@ fn deferred_ack_revalidates_when_duplicate_moves_to_new_uid_before_retry() {
     let (_tmp, store, acct, inv_id) = fixture_account(&imap_server);
     let cfg = store.config(&acct).unwrap();
 
-    // Populate 64 extra UIDs in Folders/Snoozed and disconnect on UID 999 so
-    // Sync 1 imports UID 12 (duplicate B) before end-of-folder prune runs.
+    // Populate 64 extra UIDs in Folders/Snoozed and disconnect on oldest UID 1 so
+    // Sync 1 imports newest UID 200 (duplicate B) in window 1 before end-of-folder prune runs.
     {
         let mut st = imap_server.lock().unwrap();
+        st.extra.push((
+            "Folders/Snoozed".into(),
+            1,
+            b"From: Extra <extra@example.test>\r\nSubject: Trigger\r\nMessage-ID: <trigger@example.test>\r\n\r\nTrigger"
+                .to_vec(),
+            crate::provider::fixtures::INVOICE_DATE.into(),
+        ));
         for n in 0..63u32 {
             let body = format!(
                 "From: Extra <extra@example.test>\r\nSubject: Pad {n}\r\nMessage-ID: <pad-{n}@example.test>\r\n\r\nPad"
             );
             st.extra.push((
                 "Folders/Snoozed".into(),
-                100 + n,
+                2 + n,
                 body.into_bytes(),
                 crate::provider::fixtures::INVOICE_DATE.into(),
             ));
         }
-        st.extra.push((
-            "Folders/Snoozed".into(),
-            999,
-            b"From: Extra <extra@example.test>\r\nSubject: Trigger\r\nMessage-ID: <trigger@example.test>\r\n\r\nTrigger"
-                .to_vec(),
-            crate::provider::fixtures::INVOICE_DATE.into(),
-        ));
-        st.disconnect_on_fetch_uid = Some(999);
+        st.next_move_uid = Some(200);
+        st.disconnect_on_fetch_uid = Some(1);
     }
 
     jobs::run_at(&store, &acct, json!({"op":"snooze","id":inv_id,"at":wake_at}), now).unwrap();
     assert!(jobs::run_at(&store, &acct, json!({"op":"sync"}), now).is_err());
     assert!(store.rechecks(&acct).unwrap().is_empty());
 
-    let snoozed_remote = r#"["Folders/Snoozed",99,12]"#;
+    let snoozed_remote = r#"["Folders/Snoozed",99,200]"#;
     let archive_remote = r#"["Archive",99,20]"#;
-    let dup_b = store.remote_id(&acct, snoozed_remote).unwrap().expect("duplicate B imported at UID 12");
+    let dup_b = store.remote_id(&acct, snoozed_remote).unwrap().expect("duplicate B imported at UID 200");
     assert_ne!(dup_b, inv_id);
     let count_before = store.mail_ids(&acct).unwrap().len();
 
@@ -15116,4 +15118,227 @@ mod toolbar {
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Escape.into() });
         assert_eq!(ui.get_tip(), "");
     }
+}
+
+#[test]
+fn large_sync_reopened_graph_snapshot_prunes_only_unseen_mail() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let starts = Arc::new(AtomicUsize::new(0));
+    let calls = starts.clone();
+    let attempts = AtomicUsize::new(0);
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(gate);
+    let (url, _) = graph_fixture(move |method, path, _, _, base| match (method, path) {
+        ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox"})),
+        ("GET", "/v1.0/me/mailFolders") => (200,
+            json!({"value":[{"id":"inbox","displayName":"Inbox","childFolderCount":0}]})),
+        ("GET", "/v1.0/me/mailFolders/inbox/messages/delta") => {
+            calls.fetch_add(1, Ordering::Relaxed);
+            (200, json!({"value":[{"id":"newest","subject":"Newest"}],
+                "@odata.nextLink":format!("{base}/v1.0/older")}))
+        }
+        ("GET", "/v1.0/older") if attempts.fetch_add(1, Ordering::Relaxed)==0 => {
+            gate.lock().unwrap().recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+            graph_error(403,"ErrorAccessDenied")
+        }
+        ("GET", "/v1.0/older") => (200, json!({"value":[{"id":"oldest","subject":"Oldest"}],
+            "@odata.deltaLink":format!("{base}/v1.0/complete")})),
+        ("GET", "/v1.0/me/outlook/masterCategories") => (200, json!({"value":[]})),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = outlook_account(&s, &url);
+    s.merge_remote(&a,"stale",&json!({"folder":"inbox","subject":"Stale"}),&[]).unwrap();
+    std::thread::scope(|scope| {
+        let sync = scope.spawn(|| jobs::execute(&s,&a,json!({"op":"sync"})).is_err());
+        let start = Instant::now();
+        while s.sync_progress.lock().unwrap().get(&a) != Some(&("inbox".to_owned(),1)) {
+            assert!(start.elapsed().as_secs() < 15 && !sync.is_finished());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(s.remote_id(&a,"newest").unwrap().is_some());
+        release.send(()).unwrap();
+        assert!(sync.join().unwrap());
+    });
+    assert!(!s.sync_progress.lock().unwrap().contains_key(&a));
+    assert!(s.remote_id(&a,"newest").unwrap().is_some());
+    assert!(s.remote_id(&a,"stale").unwrap().is_some());
+    drop(s);
+    let s = Store::open(dir.path()).unwrap();
+    assert_eq!(s.cursors(&a).unwrap()["inbox"]["count"],1);
+    // Graph's immutable ID survives MOVE, but this snapshot predates it.
+    s.merge_remote(&a, "moved", &json!({"folder":"archive","subject":"Moved"}), &[]).unwrap();
+    let moved = s.remote_id(&a, "moved").unwrap().unwrap();
+    s.mail_action(&a, &moved, json!({"type":"move","value":"inbox"})).unwrap();
+    let pending = s.pending(&a).unwrap();
+    s.ack(&a, &moved, &pending[0].0, "moved").unwrap();
+    assert!(s.pending(&a).unwrap().is_empty());
+    jobs::execute(&s,&a,json!({"op":"sync"})).unwrap();
+    assert_eq!(starts.load(Ordering::Relaxed),1);
+    assert_eq!(s.remote_id(&a, "moved").unwrap(), Some(moved));
+    assert!(s.remote_id(&a,"newest").unwrap().is_some());
+    assert!(s.remote_id(&a,"oldest").unwrap().is_some());
+    assert!(s.remote_id(&a,"stale").unwrap().is_none());
+    assert_eq!(s.cursors(&a).unwrap()["inbox"],format!("{url}/v1.0/complete"));
+}
+
+#[test]
+fn large_sync_graph_expired_continuation_is_invalidated_before_first_page_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let entries = AtomicUsize::new(0);
+    let continuations = AtomicUsize::new(0);
+    let (url, _) = graph_fixture(move |method, path, _, _, base| match (method, path) {
+        ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"inbox"})),
+        ("GET", "/v1.0/me/mailFolders") => (200,
+            json!({"value":[{"id":"inbox","displayName":"Inbox","childFolderCount":0}]})),
+        ("GET", "/v1.0/me/outlook/masterCategories") => (200, json!({"value":[]})),
+        ("GET", "/v1.0/me/mailFolders/inbox/messages/delta") => {
+            match entries.fetch_add(1, Ordering::Relaxed) {
+                0 => (200, json!({"value":[{"id":"first","subject":"Original"}],
+                    "@odata.nextLink":format!("{base}/v1.0/page2")})),
+                1 => graph_error(403, "ErrorAccessDenied"),
+                _ => (200, json!({"value":[{"id":"first","subject":"Replayed"}],
+                    "@odata.nextLink":format!("{base}/v1.0/page2")})),
+            }
+        }
+        ("GET", "/v1.0/page2") => match continuations.fetch_add(1, Ordering::Relaxed) {
+            0 => graph_error(403, "ErrorAccessDenied"),
+            1 => graph_error(410, "resyncRequired"),
+            _ => (200, json!({"value":[{"id":"last","subject":"Last"}],
+                "@odata.deltaLink":format!("{base}/v1.0/done")})),
+        },
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = outlook_account(&s, &url);
+    assert!(jobs::execute(&s, &a, json!({"op":"sync"})).is_err());
+    assert_eq!(s.cursors(&a).unwrap()["inbox"]["next"], format!("{url}/v1.0/page2"));
+    assert!(jobs::execute(&s, &a, json!({"op":"sync"})).is_err());
+    drop(s);
+    let s = Store::open(dir.path()).unwrap();
+    assert!(s.cursors(&a).unwrap()["inbox"].is_null());
+    jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    let id = s.remote_id(&a, "first").unwrap().unwrap();
+    assert_eq!(s.record(&a, "Mail", &id).unwrap()["subject"], "Replayed");
+    assert!(s.remote_id(&a, "last").unwrap().is_some());
+    assert_eq!(s.cursors(&a).unwrap()["inbox"], format!("{url}/v1.0/done"));
+}
+
+// Interrupt after a real Graph page, then reconcile a message into Inbox
+// that the saved continuation cannot report. A stale control proves pruning ran.
+fn resume_after_relocation(relocate: impl FnOnce(&Store, &str, &str)) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let interrupt = AtomicBool::new(true);
+    let (url, _) = graph_fixture(move |method, path, _, _, base| match (method, path) {
+        ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"Inbox"})),
+        ("GET", "/v1.0/me/mailFolders") => (200,
+            json!({"value":[{"id":"Inbox","displayName":"Inbox","childFolderCount":0}]})),
+        ("GET", "/v1.0/me/outlook/masterCategories") => (200, json!({"value":[]})),
+        ("GET", "/v1.0/me/mailFolders/Inbox/messages/delta") => (200,
+            json!({"value":[{"id":"first","subject":"First"}],"@odata.nextLink":format!("{base}/v1.0/older")})),
+        ("GET", "/v1.0/older") if interrupt.swap(false, Ordering::Relaxed) =>
+            graph_error(403, "ErrorAccessDenied"),
+        ("GET", "/v1.0/older") => (200,
+            json!({"value":[],"@odata.deltaLink":format!("{base}/v1.0/complete")})),
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = outlook_account(&s, &url);
+    s.merge_remote(&a, "stale", &mail("Stale"), &[]).unwrap();
+    assert!(jobs::execute(&s, &a, json!({"op":"sync"})).is_err());
+    assert_eq!(s.cursors(&a).unwrap()["Inbox"]["full"], true);
+    s.change_folders(&a, Some(&json!([
+        {"id":"Inbox","role":"inbox","name":"Inbox"},{"id":"old","role":"","name":"Old"}
+    ])), None).unwrap();
+    let mut m = mail("Relocated");
+    m["folder"] = json!("old");
+    s.merge_remote(&a, "m", &m, &[]).unwrap();
+    let id = s.remote_id(&a, "m").unwrap().unwrap();
+    relocate(&s, &a, &id);
+    assert!(!s.has_keys("dirty", &a));
+    assert!(s.pending(&a).unwrap().is_empty());
+    assert_eq!(s.record(&a, "Mail", &id).unwrap()["folder"], "Inbox");
+    drop(s);
+    let s = Store::open(dir.path()).unwrap();
+    assert_eq!(s.cursors(&a).unwrap()["Inbox"]["next"], format!("{url}/v1.0/older"));
+    jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    assert_eq!(s.remote_id(&a, "m").unwrap(), Some(id));
+    assert!(s.remote_id(&a, "first").unwrap().is_some());
+    assert!(s.remote_id(&a, "stale").unwrap().is_none());
+    assert_eq!(s.cursors(&a).unwrap()["Inbox"], format!("{url}/v1.0/complete"));
+}
+
+#[test]
+fn large_sync_source_gone_relocation_survives_resumed_prune() {
+    resume_after_relocation(|s, a, id| {
+        s.mail_action(a, id, json!({"type":"snooze","inbox":"old","value":"later","at":4102444800_i64})).unwrap();
+        let (k, _) = s.pending(a).unwrap().pop().unwrap();
+        s.source_gone(a, id, &k, &json!({"remote":"m","folder":"Inbox","isRead":false})).unwrap();
+    });
+}
+
+#[test]
+fn large_sync_refused_folder_relocation_survives_resumed_prune() {
+    resume_after_relocation(|s, a, _| {
+        s.folder_coverage(a, "old", &json!({"read":true})).unwrap();
+        let job = folder_op(s, a, "folder-mark-read", &folder_body(s, a, "old"));
+        folder_op(s, a, "folder-step", &job);
+        let (k, p) = s.pending(a).unwrap().pop().unwrap();
+        s.begin_delivery(a, &p, 100).unwrap().unwrap();
+        s.settle_folder(a, &k, &p, &json!({"refused":true,"folder":"Inbox","isRead":false})).unwrap();
+    });
+}
+
+#[test]
+fn large_sync_graph_410_drops_prior_moves_and_keeps_mid_scan_receipts() {
+    let (started, page) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(gate);
+    let (url, _) = graph_fixture(move |method, path, _, _, base| match (method, path) {
+        ("GET", "/v1.0/me/mailFolders/inbox") => (200, json!({"id":"Inbox"})),
+        ("GET", "/v1.0/me/mailFolders") => (200,
+            json!({"value":[{"id":"Inbox","displayName":"Inbox","childFolderCount":0}]})),
+        ("GET", "/v1.0/me/outlook/masterCategories") => (200, json!({"value":[]})),
+        ("GET", "/v1.0/expired") => graph_error(410, "resyncRequired"),
+        ("GET", "/v1.0/me/mailFolders/Inbox/messages/delta") => (200,
+            json!({"value":[{"id":"first","subject":"First"}],"@odata.nextLink":format!("{base}/v1.0/older")})),
+        ("GET", "/v1.0/older") => {
+            started.send(()).unwrap();
+            gate.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            (200, json!({"value":[],"@odata.deltaLink":format!("{base}/v1.0/complete")}))
+        }
+        _ => graph_error(404, "ErrorItemNotFound"),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let a = outlook_account(&s, &url);
+    s.set_cursor(&a, "Inbox", &json!({"next":format!("{url}/v1.0/expired"),"full":true})).unwrap();
+    let acknowledge = |remote: &str| {
+        s.merge_remote(&a, remote, &json!({"folder":"archive","subject":remote}), &[]).unwrap();
+        let id = s.remote_id(&a, remote).unwrap().unwrap();
+        s.mail_action(&a, &id, json!({"type":"move","value":"Inbox"})).unwrap();
+        let (k, _) = s.pending(&a).unwrap().pop().unwrap();
+        s.ack(&a, &id, &k, remote).unwrap();
+        assert!(!s.has_keys("dirty", &a));
+    };
+    acknowledge("deleted-before-rebuild");
+    std::thread::scope(|scope| {
+        let sync = scope.spawn(|| jobs::execute(&s, &a, json!({"op":"sync"})).map_err(|e| e.to_string()));
+        page.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        // The provider can request page two before the parent commits page one.
+        let start = Instant::now();
+        while s.cursors(&a).unwrap()["Inbox"]["next"] != format!("{url}/v1.0/older") {
+            assert!(start.elapsed().as_secs() < 20 && !sync.is_finished());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        acknowledge("moved-during-rebuild");
+        release.send(()).unwrap();
+        sync.join().unwrap().unwrap();
+    });
+    assert!(s.remote_id(&a, "deleted-before-rebuild").unwrap().is_none());
+    assert!(s.remote_id(&a, "moved-during-rebuild").unwrap().is_some());
+    assert_eq!(s.cursors(&a).unwrap()["Inbox"], format!("{url}/v1.0/complete"));
 }

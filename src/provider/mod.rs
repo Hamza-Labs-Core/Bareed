@@ -293,7 +293,7 @@ pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
 pub fn main() -> ! {
     #[cfg(unix)]
     watch_parent();
-    let mut io = Io::new(std::io::BufReader::new(std::io::stdin()), std::io::stdout());
+    let mut io = Io::new(std::io::BufReader::new(std::io::stdin()), std::io::BufWriter::new(std::io::stdout()));
     let outcome = io.receive().and_then(|req| run(&mut io, req, &Env::default()));
     if let Err(e) = outcome {
         let _ = io.emit(&provider_error(e.as_ref()));
@@ -721,7 +721,10 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                             Err(_) => {}
                         }
                     }
-                    graph::sync(io, &g, &folders, &data["cursors"])?;
+                    graph::sync_pages(io, &mut g, &folders, &data["cursors"], |io| {
+                        io.refresh(&mut config, false, |c| oauth::access(c, env))?;
+                        Ok(graph::Graph::new(&val(&config, "/oauth/accessToken"), env))
+                    })?;
                     if let Ok(overrides) = g.classification_overrides() {
                         io.emit(&json!({"classificationOverrides":overrides}))?;
                     }

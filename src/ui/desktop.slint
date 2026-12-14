@@ -36,7 +36,7 @@ global Colors {
     out property <color> muted: dark ? #c6c0d2 : #4f4b57;
     out property <color> edge: dark ? #55505f : #bcb6c8;
     out property <color> accent: dark ? #b3a2ff : #2a00e0;
-    out property <color> hover: dark ? #3c3647 : #dfd9ee;
+    out property <color> hover: dark ? #3c3647 : #d6cfe8;
     out property <color> chip: dark ? #40366a : #ddd4ff;
     out property <color> chip-ink: dark ? #ebe5ff : #22127a;
 }
@@ -156,7 +156,8 @@ component Action inherits Rectangle {
     // thicker accent ring.
     border-color: keys.has-focus ? (primary ? Colors.ink : Colors.accent) : Colors.edge;
     border-width: keys.has-focus ? 2px : (!primary && !round && text != "") ? 1px : 0;
-    background: primary ? Colors.accent : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
+    background: primary ? (hit.pressed ? Colors.accent.darker(0.18) : hit.has-hover ? Colors.accent.darker(0.09) : Colors.accent)
+        : hit.pressed ? Colors.hover.darker(0.1) : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
     forward-focus: keys;
     txt := Label { text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: 500; }
     if root.icon.width > 0: Image { width: 17px; height: 17px; source: root.icon;
@@ -431,7 +432,7 @@ export component Desktop inherits Window {
                 if root.has-account: Action { text: "Sync"; show-tip: true; height: 28px; y: 5px;
                     hint: root.syncing ? "Syncing this mailbox" : (Toolbar.mac ? "Sync this mailbox now (Cmd+K)" : "Sync this mailbox now (F9)");
                     trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
-                Label { text: root.sync-state; color: Colors.muted; width: 110px; font-size: 11px; vertical-alignment: center; }
+                Label { text: root.sync-state; color: Colors.muted; width: root.syncing ? 205px : 110px; overflow: elide; font-size: 11px; vertical-alignment: center; }
                 if root.available!="": Action { text:"Update"; primary:true; trigger=>{ root.cmd("Settings"); } }
                 Rectangle { }
                 search-input := LineEdit { enabled: root.form == "" && !root.cat-manage-open; preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
@@ -1148,9 +1149,21 @@ export component Desktop inherits Window {
             }
             if root.mode != "Calendar": Rectangle {horizontal-stretch:1;background:Colors.paper;border-width:1px;border-color:Colors.edge;border-radius:6px;
                 if root.mode != "Settings": VerticalLayout {
-                    Rectangle {height:40px;background:Colors.toolbar;
+                    // Same height as the list header beside it, so the two line up.
+                    Rectangle {height:42px;background:Colors.toolbar;
                         HorizontalLayout{padding-left:8px;padding-right:8px;spacing:3px;alignment:start;
-                            for action in root.tools: IconAction { y: 4px; command: action; primary: action == "Compose" || action == "New"; trigger=>{root.cmd(action);} }
+                            // Groups are split by a thin divider: answers, replies,
+                            // categorize, filing, more. Invitation answers keep their
+                            // words, like Outlook, so they are not misread.
+                            for action[i] in root.tools: HorizontalLayout { spacing: 3px; padding-top: 5px; padding-bottom: 5px;
+                                if i > 0 && (action == "Reply" || action == "Categorize" || action == "Archive" || action == "Not junk" || action == "More"
+                                    || (action == "Trash" && root.tools[i - 1] != "Archive" && root.tools[i - 1] != "Not junk")): Rectangle {
+                                    width: 7px; Rectangle { width: 1px; height: 20px; background: Colors.edge; } }
+                                if action == "Accept" || action == "Tentative" || action == "Decline": Action {
+                                    text: action; show-tip: true; hint: Toolbar.lookup(action).hint; trigger=>{root.cmd(action);} }
+                                if action != "Accept" && action != "Tentative" && action != "Decline": IconAction {
+                                    command: action; primary: action == "Compose" || action == "New"; trigger=>{root.cmd(action);} }
+                            }
                         }
                     }
                     ScrollView{content-width:self.width;vertical-stretch:1;

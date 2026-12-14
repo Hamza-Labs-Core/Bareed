@@ -124,6 +124,12 @@ pub fn serve(tls: Arc<ServerConfig>, implicit: bool, handler: impl Fn(Conn) + Se
 
 #[derive(Default)]
 pub struct ImapState {
+    pub large_inbox: u32,
+    pub work_uids: Vec<u32>,
+    pub disconnect_at_one: bool,
+    pub body_size: Option<u64>,
+    pub inbox_validity: Option<u64>,
+    pub modseq: Option<u64>,
     pub xoauth: Vec<String>,
     pub reject_all: bool,
     pub repeat_challenge: bool,
@@ -239,6 +245,8 @@ impl ImapState {
             .into_iter()
             .collect();
         out.extend(self.extra.iter().cloned());
+        // RFC 3501: UIDs in any mailbox are strictly ascending with sequence numbers.
+        out.sort_by_key(|(_, uid, _, _)| *uid);
         out
     }
 }
@@ -273,6 +281,9 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     }
                     if !s.no_move {
                         caps.push("MOVE");
+                    }
+                    if s.modseq.is_some() {
+                        caps.push("CONDSTORE");
                     }
                     if s.namespace.is_some() {
                         caps.push("NAMESPACE");
@@ -333,6 +344,9 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     if s.snoozed_folder {
                         c.say(r#"* LIST (\HasNoChildren) "/" "Folders/Snoozed""#);
                     }
+                    if !s.work_uids.is_empty() {
+                        c.say(r#"* LIST () "/" "Labels/Work""#);
+                    }
                     if s.bulk_trash {
                         c.say(r#"* LIST (\Trash) "/" "Papierkorb""#);
                         c.say(r#"* LIST () "/" "Junk""#);
@@ -391,9 +405,24 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                             continue;
                         }
                     }
-                    selected = rest.trim_matches('"').to_owned();
-                    let n = s.messages().iter().filter(|m| m.0 == selected).count();
-                    let v = if selected == "INBOX" { 42 } else { 99 };
+                    if let Some(seq) = s.modseq {
+                        assert!(rest.ends_with(" (CONDSTORE)"));
+                        c.say(&format!("* OK [HIGHESTMODSEQ {seq}] changes"));
+                    }
+                    selected = rest.trim_end_matches(" (CONDSTORE)").trim_matches('"').to_owned();
+                    let (n, v) = if selected == "INBOX" && s.large_inbox > 0 {
+                        (s.large_inbox as usize, s.inbox_validity.unwrap_or(42))
+                    } else if selected == "Labels/Work" && !s.work_uids.is_empty() {
+                        (s.work_uids.len(), 99)
+                    } else {
+                        let n = s.messages().iter().filter(|m| m.0 == selected).count();
+                        let v = if selected == "INBOX" {
+                            s.inbox_validity.unwrap_or(42)
+                        } else {
+                            99
+                        };
+                        (n, v)
+                    };
                     c.say(&format!("* {n} EXISTS"));
                     c.say(&format!("* OK [UIDVALIDITY {v}] valid"));
                     match &s.permanent_flags_override {
@@ -424,6 +453,36 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 ("UID", "SEARCH") if s.odd_search && rest.to_uppercase().contains("HEADER MESSAGE-ID") => {
                     // Answers OK with no `* SEARCH` line (incomplete/odd search answer).
                 }
+                ("UID", "SEARCH") if selected == "INBOX" && s.large_inbox > 0 || selected == "Labels/Work" => {
+                    let (lo, hi) = rest.split_whitespace().nth(1).unwrap().split_once(':').unwrap_or(("1", "1"));
+                    if lo == "1" && s.disconnect_at_one {
+                        s.disconnect_at_one = false;
+                        c.drop_connection();
+                        return;
+                    }
+                    let ids = (lo.parse::<u32>().unwrap()..=hi.parse::<u32>().unwrap())
+                        .map(|n| if selected == "INBOX" { n } else { s.work_uids[n as usize - 1] })
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>();
+                    assert!(ids.len() <= 1024);
+                    c.say(&format!("* SEARCH {}\r\n{tag} OK completed", ids.join(" ")));
+                    continue;
+                }
+                ("UID", "FETCH") if selected == "INBOX" && s.large_inbox > 0 || selected == "Labels/Work" => {
+                    let mut response = String::new();
+                    for uid in rest.split_whitespace().nth(1).unwrap().split(',') {
+                        let size = s.body_size.map(|n| format!(" RFC822.SIZE {n}")).unwrap_or_default();
+                        let body = if rest.contains("BODY.PEEK[]") {
+                            let raw = format!("X-Pm-Internal-Id: {uid}\r\nSubject: item {uid}\r\n\r\nbody");
+                            format!(" BODY[] {{{}}}\r\n{raw}", raw.len())
+                        } else {
+                            String::new()
+                        };
+                        response.push_str(&format!("* {uid} FETCH (UID {uid} FLAGS (){size}{body})\r\n"));
+                    }
+                    c.say(&format!("{response}{tag} OK completed"));
+                    continue;
+                }
                 ("UID", "SEARCH") if selected == "Papierkorb" => {
                     if !s.deleted_uids.is_empty() {
                         let uids: Vec<String> = s.deleted_uids.iter().map(u32::to_string).collect();
@@ -435,6 +494,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 ("UID", "SEARCH") => {
                     let upper = rest.to_uppercase();
                     let all = upper.contains("SEARCH ALL");
+                    let seq_range: Option<(usize, usize)> = rest
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|tok| tok.split_once(':'))
+                        .and_then(|(lo, hi)| Some((lo.parse::<usize>().ok()?, hi.parse::<usize>().ok()?)));
                     let uid_filter: Option<Vec<u32>> = upper.find("SEARCH UID ").map(|pos| {
                         rest[pos + "SEARCH UID ".len()..]
                             .split_whitespace()
@@ -459,21 +523,24 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     let uids: Vec<String> = s
                         .messages()
                         .into_iter()
-                        .filter(|m| {
-                            m.0 == selected
-                                && (all
-                                    || uid_filter.as_ref().is_some_and(|set| set.contains(&m.1))
-                                    || wanted.as_ref().is_some_and(|w| {
-                                        let text = String::from_utf8_lossy(&m.2);
-                                        text.lines().any(|line| {
-                                            line.split_once(':').is_some_and(|(k, v)| {
-                                                k.eq_ignore_ascii_case("message-id")
-                                                    && v.to_ascii_lowercase().contains(w.as_str())
-                                            })
+                        .filter(|m| m.0 == selected)
+                        .enumerate()
+                        .filter(|(idx, m)| {
+                            let seq = idx + 1;
+                            all
+                                || seq_range.is_some_and(|(lo, hi)| (lo..=hi).contains(&seq))
+                                || uid_filter.as_ref().is_some_and(|set| set.contains(&m.1))
+                                || wanted.as_ref().is_some_and(|w| {
+                                    let text = String::from_utf8_lossy(&m.2);
+                                    text.lines().any(|line| {
+                                        line.split_once(':').is_some_and(|(k, v)| {
+                                            k.eq_ignore_ascii_case("message-id")
+                                                && v.to_ascii_lowercase().contains(w.as_str())
                                         })
-                                    }))
+                                    })
+                                })
                         })
-                        .map(|m| m.1.to_string())
+                        .map(|(_, m)| m.1.to_string())
                         .collect();
                     c.say(&format!("* SEARCH {}", uids.join(" ")).trim_end());
                 }
@@ -596,9 +663,13 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 ("UID", "MOVE") => {
                     let target = rest.rsplit(' ').next().unwrap_or("").trim_matches('"').to_owned();
                     s.moves.push(target.clone());
+                    let src_uid = if selected == "Folders/Snoozed" && s.elsewhere.is_none() {
+                        12
+                    } else {
+                        s.invoice().map_or(7, |i| i.1)
+                    };
                     if let Some(reply) = s.move_replies.pop_front() {
                         if let Some((relocate_first, untagged)) = s.move_partial.pop_front() {
-                            let src_uid = s.invoice().map_or(7, |i| i.1);
                             let dst_uid = if relocate_first {
                                 let dst_uid = if target == "INBOX" {
                                     s.elsewhere_uid = None;
@@ -635,7 +706,6 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         c.say(&format!("{tag} {reply}"));
                         continue;
                     }
-                    let src_uid = s.invoice().map_or(7, |i| i.1);
                     let dst_uid = if target == "INBOX" {
                         s.elsewhere_uid = None;
                         7
@@ -656,8 +726,13 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         c.drop_connection();
                         return;
                     }
-                    let dst_validity = if target == "INBOX" { 42 } else { 99 };
-                    c.say(&format!("* OK [COPYUID {dst_validity} {src_uid} {dst_uid}] moved"));
+                    if selected == "Folders/Snoozed" && s.large_inbox > 0 {
+                        s.large_inbox += 1;
+                        c.say(&format!("* OK [COPYUID 42 12 {}] moved", s.large_inbox));
+                    } else {
+                        let dst_validity = if target == "INBOX" { 42 } else { 99 };
+                        c.say(&format!("* OK [COPYUID {dst_validity} {src_uid} {dst_uid}] moved"));
+                    }
                     c.say("* 1 EXPUNGE");
                 }
                 ("LOGOUT", _) => {
