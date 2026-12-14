@@ -283,6 +283,18 @@ fn jwt(claims: Value) -> String {
 }
 
 #[test]
+fn handoff_google_exchange_error_reaches_desktop_without_saving() {
+    let (url, _) = http(|_| (200, json!({"access_token":"access","refresh_token":"refresh"}).to_string()));
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    let config = json!({"provider":"imap","google":true,"testEnv":{"authority":url}});
+    let mut finishing = false;
+    let error = crate::jobs::browser_connect(&store, config, &Default::default(), |_| finishing = true).unwrap_err();
+    assert!(finishing && error.to_string().contains("verified email"), "{error}");
+    assert!(store.accounts().unwrap().is_empty());
+}
+
+#[test]
 fn microsoft_sign_in_uses_pkce_and_the_loopback_redirect() {
     let (url, log) = http(|r| {
         if r.path.ends_with("/token") {
@@ -300,9 +312,11 @@ fn microsoft_sign_in_uses_pkce_and_the_loopback_redirect() {
     let mut config = json!({"provider":"outlook","clientId":"5182090e-0573-4349-9975-bb5106527f51","loginHint":"me@outlook.com",
                             "testEnv":{"graph":format!("{url}/v1.0"),"authority":url}});
     config.as_object_mut().unwrap().remove("oauth");
-    let (events, result) = run_with(json!({"op":"connect","config":config}), &[]);
-    result.unwrap();
-    let account = &events[0]["account"];
+    let tmp = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(tmp.path()).unwrap();
+    let added = crate::jobs::browser_connect(&store, config, &Default::default(), |_| {}).unwrap();
+    let account = &store.config(added["account"].as_str().unwrap()).unwrap();
+    assert!(account.get("grant").is_none());
     assert_eq!(account["email"], "me@outlook.com");
     assert_eq!(account["homeId"], "u.9188040d", "same identity as MSAL");
     assert_eq!(account["oauth"]["refreshToken"], "rt");

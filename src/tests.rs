@@ -3329,8 +3329,9 @@ fn conversation_snooze_covers_the_list_row_and_waking_keeps_member_order() {
 fn due_work_is_coalesced_until_completion_and_retried_after_full_queue() {
     let (local, _rx) = mpsc::sync_channel(1);
     let (provider, rx) = mpsc::sync_channel(2);
-    let queues = WorkQueues { toggles: local.clone(), local, provider };
+    let queues = WorkQueues { sign_in: local.clone(), toggles: local.clone(), local, provider };
     let submit = |account: &str, op: &str| queues.submit(Work {
+        sign_in: None,
         account: account.into(), view: u64::MAX, form: u64::MAX,
         request: json!({"op":op}), category_toggle: None, _files: vec![],
     }, "outlook");
@@ -8769,8 +8770,9 @@ fn imap_first_sync_reads_sent_before_inbox_so_correspondents_land_in_focused() {
 fn classification_override_routes_to_local_queue_for_imap_and_proton_and_provider_for_outlook() {
     let (local_tx, local_rx) = std::sync::mpsc::sync_channel(4);
     let (prov_tx, prov_rx) = std::sync::mpsc::sync_channel(4);
-    let q = crate::WorkQueues { toggles: local_tx.clone(), local: local_tx, provider: prov_tx };
+    let q = crate::WorkQueues { sign_in: local_tx.clone(), toggles: local_tx.clone(), local: local_tx, provider: prov_tx };
     let mk = || crate::Work {
+        sign_in: None,
         account: "a".into(),
         view: 1,
         form: 1,

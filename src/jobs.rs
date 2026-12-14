@@ -58,8 +58,10 @@ impl Drop for AccountSync {
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(180);
 /// Longer IPC deadline for large uploads/downloads (`send`, full `attachments`).
 const IPC_TRANSFER_TIMEOUT: Duration = Duration::from_secs(960);
-/// IPC deadline for interactive OAuth browser sign-in (`connect`).
-const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(660);
+/// IPC deadline for provider connect and post-grant sign-in setup (`connect`).
+/// Interactive OAuth browser sign-in (`oauth::browser_grant`, 600 s) runs
+/// outside the provider worker before `connect` is opened.
+const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Short IPC deadline for reading-pane inline picture fetches.
 const IPC_INLINE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -163,9 +165,27 @@ impl Drop for Transport<'_> {
         }
     }
 }
+/// Guard the JSON grant from before process creation through the first
+/// write, including early returns from pipe and Windows job setup.
+struct ProviderRequest<'a>(&'a mut Value);
+impl Drop for ProviderRequest<'_> {
+    fn drop(&mut self) {
+        if let Some(Value::Object(grant)) = self.0.get_mut("grant") {
+            for field in grant.values_mut() {
+                if let Value::String(secret) = field {
+                    zeroize::Zeroize::zeroize(secret);
+                }
+            }
+        }
+    }
+}
+
 impl<'a> Transport<'a> {
+    fn open(store: &'a Store, config: &Value, mut request: Value) -> Result<Self> {
+        Self::open_request(store, config, ProviderRequest(&mut request))
+    }
     #[cfg(not(test))]
-    fn open(store: &'a Store, config: &Value, request: Value) -> Result<Self> {
+    fn open_request(store: &'a Store, config: &Value, request: ProviderRequest<'_>) -> Result<Self> {
         let exe = std::env::current_exe()?;
         #[cfg(windows)]
         let job = provider_job()?;
@@ -194,7 +214,7 @@ impl<'a> Transport<'a> {
         }
         let reader = BufReader::new(child.stdout.take().ok_or("Missing provider output")?);
         let input = child.stdin.take().ok_or("Missing provider input")?;
-        let read_timeout = ipc_read_timeout(config, &request);
+        let read_timeout = ipc_read_timeout(config, request.0);
         let mut io = Self {
             store,
             account: val(config, "/id"),
@@ -206,11 +226,11 @@ impl<'a> Transport<'a> {
             #[cfg(windows)]
             _job: job,
         };
-        io.start(config, request)?;
+        io.start(config, request.0)?;
         Ok(io)
     }
     #[cfg(test)]
-    fn open(store: &'a Store, config: &Value, request: Value) -> Result<Self> {
+    fn open_request(store: &'a Store, config: &Value, request: ProviderRequest<'_>) -> Result<Self> {
         if config["testOffline"] == true {
             return Err("Offline fixture".into());
         }
@@ -225,7 +245,7 @@ impl<'a> Transport<'a> {
                 let _ = io.emit(&crate::provider::provider_error(e.as_ref()));
             }
         });
-        let read_timeout = ipc_read_timeout(config, &request);
+        let read_timeout = ipc_read_timeout(config, request.0);
         let mut io = Self {
             store,
             account: val(config, "/id"),
@@ -234,10 +254,10 @@ impl<'a> Transport<'a> {
             lines: spawn_ipc_reader(Box::new(BufReader::new(from_worker))),
             read_timeout,
         };
-        io.start(config, request)?;
+        io.start(config, request.0)?;
         Ok(io)
     }
-    fn start(&mut self, config: &Value, mut request: Value) -> Result<()> {
+    fn start(&mut self, config: &Value, request: &mut Value) -> Result<()> {
         let mut config = config.clone();
         // Callers may hold a copy from before an earlier job rotated the
         // tokens; always hand over the sign-in the store holds now.
@@ -249,7 +269,7 @@ impl<'a> Transport<'a> {
         self.refresh = config["oauth"]["refreshToken"].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
         request["coordinateRefresh"] = json!(!self.account.is_empty() && self.refresh.is_some());
         request["config"] = config;
-        self.write(&request)
+        self.write(request)
     }
     fn write(&mut self, v: &Value) -> Result<()> {
         serde_json::to_writer(&mut self.input, v)?;
@@ -413,6 +433,155 @@ fn proton_body_locked(
     *record = s.cache_proton_body(account, &required(record, "/id")?, &remote, &patch)?;
     Ok(())
 }
+/// One browser attempt, shared with the form. Cancellation and committing
+/// the account race at a single transition, without taking a UI-thread lock.
+#[derive(Clone, Default)]
+pub struct SignIn(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl SignIn {
+    const ACTIVE: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const SAVING: u8 = 2;
+
+    fn transition(&self, state: u8) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.compare_exchange(Self::ACTIVE, state, SeqCst, SeqCst).is_ok()
+    }
+
+    pub fn cancel(&self) -> bool {
+        self.transition(Self::CANCELLED)
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) == Self::CANCELLED
+    }
+
+    fn save(&self, store: &Store, connected: Value) -> Result<Value> {
+        let account = connected["account"].clone();
+        required(&account, "/email")?;
+        if !self.transition(Self::SAVING) {
+            return Err("Sign-in was cancelled.".into());
+        }
+        Ok(json!({"account":store.connect_account(account)?}))
+    }
+}
+
+/// The desktop owns the listener and launches the browser outside the
+/// provider's Windows kill-on-close job. Only the short-lived grant crosses
+/// the pipe. Exchange, identity checks and folder discovery stay isolated.
+pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progress: impl FnMut(u64)) -> Result<Value> {
+    if config["provider"] == "outlook" {
+        config["clientId"] = json!(microsoft_client_id()?);
+    }
+    #[cfg(test)]
+    let env = crate::provider::Env::for_tests(&json!({"config":config}));
+    #[cfg(not(test))]
+    let env = crate::provider::Env::default();
+    let grant = crate::provider::oauth::browser_grant(&config, &env, || attempt.cancelled())?;
+    if attempt.cancelled() {
+        return Err("Sign-in was cancelled.".into());
+    }
+    progress(0);
+    let transport = Transport::open(s, &config, json!({"op":"connect","grant":grant}))?;
+    drop(grant);
+    // Connect has one terminal reply. Keep ownership of the transport here
+    // so timeout or cancellation drops it and reaps a blocked provider.
+    // Allow time after code redemption for a recursive Graph folder walk
+    // or a large Gmail label listing.
+    let event = sign_in_reply(&transport.lines, attempt, transport.read_timeout, progress)?;
+    attempt.save(s, checked(event)?)
+}
+
+fn sign_in_reply(
+    lines: &mpsc::Receiver<IpcLine>,
+    attempt: &SignIn,
+    timeout: Duration,
+    mut progress: impl FnMut(u64),
+) -> Result<Value> {
+    let start = Instant::now();
+    let mut last_update = 0;
+    loop {
+        if attempt.cancelled() {
+            return Err("Sign-in was cancelled.".into());
+        }
+        if start.elapsed() >= timeout {
+            return Err("Mailbox setup timed out after browser sign-in. Check your connection and try again.".into());
+        }
+        let elapsed = start.elapsed().as_secs();
+        if elapsed > last_update {
+            progress(elapsed);
+            last_update = elapsed;
+        }
+        match lines.recv_timeout(Duration::from_millis(25)) {
+            Ok(IpcLine::Line(buf)) => {
+                if !buf.is_empty() {
+                    return Ok(serde_json::from_slice(&buf)?);
+                }
+                break;
+            }
+            Ok(IpcLine::Oversized) => {
+                return Err("The mail provider sent an oversized IPC response.".into());
+            }
+            Ok(IpcLine::Err(e)) => return Err(e.into()),
+            Ok(IpcLine::Eof) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        }
+    }
+    Err("The mail provider closed before confirming sign-in.".into())
+}
+
+#[test]
+fn handoff_grant_is_wiped_when_provider_cannot_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let mut request = json!({"op":"connect","grant":{"code":"abc","verifier":"xyz","redirect":"http://localhost"}});
+    let config = json!({"testOffline":true});
+    assert!(Transport::open_request(&store, &config, ProviderRequest(&mut request)).is_err());
+    assert_eq!(request["grant"], json!({"code":"","verifier":"","redirect":""}));
+}
+
+#[test]
+fn handoff_saving_wins_against_late_cancel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let attempt = SignIn::default();
+    let account = json!({"account":{"provider":"imap","email":"saved@example.test","username":"saved@example.test"}});
+    let added = attempt.save(&store, account).unwrap();
+    assert!(!attempt.cancel());
+    assert!(!attempt.cancelled());
+    assert_eq!(store.accounts().unwrap()[0].id, added["account"].as_str().unwrap());
+}
+
+#[test]
+fn handoff_cancel_during_provider_wait() {
+    let (read, _write) = std::io::pipe().unwrap();
+    let lines = spawn_ipc_reader(Box::new(BufReader::new(read)));
+    let attempt = SignIn::default();
+    let mut cancelled = None;
+    let error = sign_in_reply(&lines, &attempt, Duration::from_secs(4), |seconds| {
+        assert!(seconds >= 1);
+        cancelled = Some(Instant::now());
+        assert!(attempt.cancel());
+    }).unwrap_err();
+    assert!(error.to_string().contains("cancelled"));
+    assert!(cancelled.unwrap().elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn handoff_stalled_provider_is_bounded_and_cancel_prevents_commit() {
+    let (read, _write) = std::io::pipe().unwrap();
+    let lines = spawn_ipc_reader(Box::new(BufReader::new(read)));
+    let attempt = SignIn::default();
+    let err = sign_in_reply(&lines, &attempt, Duration::from_millis(50), |_| {}).unwrap_err();
+    assert!(err.to_string().contains("timed out"));
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    assert!(attempt.cancel());
+    let account = json!({"account":{"provider":"imap","email":"late@example.test","username":"late@example.test"}});
+    assert!(attempt.save(&store, account).is_err());
+    assert!(store.accounts().unwrap().is_empty());
+}
+
 fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
     let mut t = Transport::open(s, c, req)?;
     checked(t.read()?)
@@ -2568,8 +2737,8 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         "theme" => s.set_theme(&required(b, "/value")?)?,
         "account" => {
             let mut c = b.clone();
-            if c["provider"] == "outlook" {
-                c["clientId"] = json!(microsoft_client_id()?);
+            if c["provider"] == "outlook" || c["google"] == true {
+                return browser_connect(s, c, &SignIn::default(), |_| {});
             }
             if c["provider"] == "proton" {
                 let path = required(&c, "/certificateFile")?;
