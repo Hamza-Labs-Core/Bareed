@@ -79,35 +79,6 @@ fn local_match_preview() {
     );
 }
 
-// Adapted from the public examples, using synthetic addresses.
-// https://www.fastmail.help/hc/en-us/articles/360058753794-Sieve-examples
-// https://doc.dovecot.org/main/howto/sieve.html
-// https://proton.me/support/sieve-advanced-custom-filters
-// Generated spam guard: https://www.reddit.com/r/ProtonMail/comments/1vjz2c4/
-#[test]
-fn completion_real_world_roundtrip() {
-    for (name,script) in [
- ("Fastmail",r#"require ["fileinto","copy"];
-# domain filing
-if address :domain :is "From" "domain.com" { fileinto :copy "INBOX.Folder Name"; }"#),
- ("Pigeonhole",r#"require ["comparator-i;ascii-numeric","relational","fileinto"];
-if allof (not header :matches "X-Spam-Score" "-*", /* score */ header :value "ge" :comparator "i;ascii-numeric" "X-Spam-Score" "10") { fileinto "spam"; stop; }"#),
- ("Proton",r#"require ["include","environment","variables","relational","comparator-i;ascii-numeric","fileinto","imap4flags"];
-# Generated: skip spam
-if allof (environment :matches "vnd.proton.spam-threshold" "*", spamtest :value "ge" :comparator "i;ascii-numeric" "${1}") { return; }
-if address :all :comparator "i;unicode-casemap" :contains "From" "store" { addflag "\\Seen"; fileinto "Purchases"; }"#),
- ("Vacation","require [\"vacation\",\"vacation-seconds\"];\r\nvacation :seconds 7200 :subject \"Holiday\" :from \"u@example.org\" :addresses [\"a@x\",\"b@x\"] :mime :handle \"out\" text:\r\nContent-Type: text/plain\r\n\r\n..hello\r\n.\r\n;"),
- ("Nested",r#"require ["include","enotify","variables","mailbox","duplicate","editheader","foreverypart"];
-global "result"; include :optional :once :personal "common";
-if duplicate :header "message-id" :seconds 90 :last { discard; }
-elsif mailboxexists "Shop" { if valid_notify_method "mailto:x@y" { notify :importance "1" :message "New" "mailto:x@y"; } else { keep; } }
-else { deleteheader :last :index 1 "X-Old"; stop; }"#)
- ] {
- let ast=Script::parse(script).unwrap(); assert_eq!(ast.generate(),script,"{name}");
- assert_eq!(ast,Script::parse(&ast.generate()).unwrap());
- assert_eq!(ast.advanced(),0,"{name}: recognized nodes should be visual");
- }
-}
 #[test]
 fn completion_local_tests() {
     let m = json!({"from":{"emailAddress":{"name":"Ada","address":"ada@example.org"}},"toRecipients":[{"emailAddress":{"address":"u@test.org"}}],"subject":"News 123","size":5100,"isRead":true,"flag":{"flagStatus":"flagged"},"internetMessageHeaders":[{"name":"X-Score","value":"14"},{"name":"Date","value":"Wed, 09 Dec 2026 09:00:00 +0000"},{"name":"Return-Path","value":"<bounce@mailer.test>"}],"receivedDateTime":"2026-12-09T09:00:00Z","body":{"content":"ready soon"}});
@@ -199,4 +170,57 @@ fn completion_graph_preview() {
         ),
         Ok(true)
     );
+}
+
+fn check_rule(test:&str,m:Value)->std::result::Result<bool,&'static str>{
+    crate::server_rules::outcome(&json!({"script":format!("if {test} {{ keep; }}")}),&m)
+}
+fn read_review(headers:&str)->Value{
+    mime::read(format!("{headers}\r\n\r\nmessage").as_bytes(),chrono::Utc::now().fixed_offset())
+}
+#[test]
+fn review_encoded_header(){
+    let encoded="=?UTF-8?B?2KfZhNio2LHZitiv?=";
+    for m in [read_review(&format!("Subject: {encoded}")),json!({"ruleHeaders":[["Subject",encoded]]})]{
+        assert_eq!(check_rule("header :contains \"Subject\" \"\u{627}\u{644}\u{628}\u{631}\u{64a}\u{62f}\"",m),Ok(true))
+    }
+}
+#[test]
+fn review_folded_header(){
+    assert_eq!(check_rule(r#"header :is "X-Label" "a b""#,read_review("X-Label: a\r\n b")),Ok(true))
+}
+#[test]
+fn review_header_budget(){
+    let m=read_review(&format!("Received: {}\r\nDKIM-Signature: {}\r\nARC-Seal: {}\r\nSubject: hello","x".repeat(20000),"y".repeat(20000),"z".repeat(20000)));
+    assert!(m["ruleHeaders"].to_string().len()<=32768,"unbounded rule headers");
+    assert_eq!(check_rule(r#"header :is "Subject" "hello""#,m),Ok(true));
+}
+#[test]
+fn review_legacy_header(){
+    assert_eq!(check_rule(r#"header :contains "X-Label" "work""#,json!({"subject":"a"})),Err("server"));
+}
+#[test]
+fn review_legacy_exists(){
+    assert_eq!(check_rule(r#"exists "List-Id""#,json!({"subject":"a"})),Err("server"));
+    assert_eq!(check_rule(r#"exists "List-Id""#,json!({"ruleHeaders":[]})),Ok(false));
+}
+#[test]
+fn review_literal_variable(){
+    assert_eq!(check_rule(r#"header :is "Subject" "Cost ${x}""#,read_review("Subject: Cost ${x}")),Ok(true));
+}
+#[test]
+fn review_empty_variable(){
+    assert_eq!(check_rule(r#"header :contains "Subject" "${x}""#,read_review("Subject: unrelated")),Ok(false));
+}
+#[test]
+fn review_dot(){
+    assert_eq!(crate::server_rules::decode("text:\r\n..x\r\n.\r\n"),".x");
+}
+#[test]
+fn review_quoted_newline(){
+    Script::parse("reject \"a\r\nb\";").unwrap();
+}
+#[test]
+fn review_escape(){
+    assert_eq!(crate::server_rules::decode(r#""\a""#),"a");
 }

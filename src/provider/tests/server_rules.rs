@@ -17,7 +17,8 @@ fn graph_case(kind: &str) {
         }
         (200, json!({"value":[r]}).to_string())
     });
-    let change = json!({"kind":if kind=="locked" {"update"} else {kind},"before":old,"patch":{"displayName":"new","isEnabled":true},"sequence":2});
+    let mut change = json!({"kind":if kind=="locked" {"update"} else {kind},"before":old,"patch":{"displayName":"new","isEnabled":true},"sequence":2});
+    if kind=="update"{change["patch"]["conditions"]=json!({"subjectContains":["new"]});}
     let result = request(outlook(&url, &url), change);
     if kind == "locked" {
         assert!(result.unwrap_err().to_string().contains("read-only"));
@@ -48,7 +49,7 @@ fn graph_case(kind: &str) {
         }
     );
     if kind == "update" {
-        assert_eq!(parts(m).3, json!({"displayName":"new"}))
+        assert_eq!(parts(m).3, json!({"displayName":"new","conditions":{"future":["x"],"subjectContains":["new"]}}))
     }
     if kind == "reorder" {
         assert_eq!(parts(m).3, json!({"sequence":2}))
@@ -320,4 +321,97 @@ fn completion_proton_wire_contract() {
         sent("/mail/v4/filters/order")["FilterIDs"],
         json!(["b", "a"])
     );
+}
+
+fn review_sasl(challenge:bool){
+    let cert=cert();
+    let (tx,rx)=std::sync::mpsc::channel();
+    let port=serve(cert.server.clone(),false,move|mut c|{
+        c.say("\"STARTTLS\"");c.say("OK");
+        if c.line().is_none(){return}
+        c.say("OK");c.secure();c.say("\"SASL\" \"XOAUTH2\"");c.say("OK");
+        let command=c.line().unwrap();
+        if challenge{
+            c.say("\"e30=\"");
+            let _=tx.send(c.line().unwrap_or_default()=="\"*\"\r\n");
+            c.say("NO \"authentication failed\"");
+        }else{
+            let literal=command.trim().strip_prefix("AUTHENTICATE \"XOAUTH2\" {").and_then(|v|v.strip_suffix("+}")).and_then(|s|s.parse::<usize>().ok());
+            let ok=literal.is_some_and(|n|n>2048 && c.line().unwrap().len()==n+2);
+            let _=tx.send(ok);c.say("NO \"fixture\"");
+        }
+    });
+    let mut config=proton(&cert,port,port);
+    config["testEnv"]=json!({"sievePort":port});
+    config["oauth"]=json!({"accessToken":if challenge{"short".into()}else{"x".repeat(2048)}});
+    let worker=std::thread::spawn(move||request(config,json!({"kind":"list"})).is_err());
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(3)),Ok(true));
+    assert!(worker.join().unwrap());
+}
+#[test]
+fn review_long_token(){review_sasl(false)}
+#[test]
+fn review_challenge(){review_sasl(true)}
+#[test]
+fn review_connect_retry(){
+    let cert=cert();
+    let socket=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port=socket.local_addr().unwrap().port();
+    drop(socket);
+    let mut c=proton(&cert,port,port);c["provider"]=json!("imap");c["testEnv"]=json!({"sievePort":port});
+    let start=std::time::Instant::now();
+    let result=request(c,json!({"kind":"list"}));
+    assert!(result.is_err(),"transient failure cached as {result:?}");
+    assert!(start.elapsed()>=std::time::Duration::from_millis(100),"no backoff");
+}
+fn review_token()->(u16,String){(200,json!({"access_token":"settings","refresh_token":"r2","expires_in":3600}).to_string())}
+#[test]
+fn review_graph_sparse(){
+    let rules=json!([{"id":"a","sequence":1},{"id":"b","sequence":5},{"id":"c","sequence":10}]);
+    let old=rules[0].clone();
+    let(url,log)=http(move|r|{
+        if r.path=="/token"{return review_token()}
+        if r.path.ends_with("/a"){return (200,rules[0].to_string())}
+        (200,json!({"value":rules}).to_string())
+    });
+    request(outlook(&url,&url),json!({"kind":"reorder","before":old,"sequence":2})).unwrap();
+    let log=log.lock().unwrap();
+    assert_eq!(parts(log.iter().find(|r|r.method=="PATCH").unwrap()).3,json!({"sequence":5}));
+}
+#[test]
+fn review_graph_scoped_write(){
+    let(url,log)=http(|r|if r.path=="/token"{review_token()}else{(200,r#"{"value":[]}"#.into())});
+    request(outlook(&url,&url),json!({"kind":"create","patch":{"displayName":"a"}})).unwrap();
+    let log=log.lock().unwrap();
+    assert_eq!(log[0].path,"/token");
+    assert!(log[0].body.contains("MailboxSettings.ReadWrite"));
+    assert!(log[1].headers.contains("Bearer settings"));
+}
+#[test]
+fn review_graph_retry(){
+    for code in [401,403]{
+        let attempts=std::sync::atomic::AtomicUsize::new(0);
+        let(url,log)=http(move|r|{
+            if r.path=="/token"{return review_token()}
+            if r.method=="POST" && attempts.fetch_add(1,std::sync::atomic::Ordering::SeqCst)==0{return(code,"{}".into())}
+            (200,r#"{"value":[]}"#.into())
+        });
+        request(outlook(&url,&url),json!({"kind":"create","patch":{"displayName":"a"}})).unwrap();
+        let log=log.lock().unwrap();
+        assert_eq!(log.iter().filter(|r|r.path=="/token").count(),2);
+        assert_eq!(log.iter().filter(|r|r.method=="POST" && r.path!="/token").count(),2);
+    }
+}
+#[test]
+fn review_graph_no_replay(){
+    let(url,log)=http(|r|{
+        if r.path=="/token"{return review_token()}
+        if r.method=="GET"{return (403,"{}".into())}
+        (200,"{}".into())
+    });
+    let err=request(outlook(&url,&url),json!({"kind":"create","patch":{"displayName":"a"}})).unwrap_err();
+    assert!(err.to_string().contains("Reconnect"));
+    let log=log.lock().unwrap();
+    assert_eq!(log.iter().filter(|r|r.method=="POST" && r.path!="/token").count(),1);
+    assert_eq!(log.iter().filter(|r|r.method=="GET").count(),2);
 }
