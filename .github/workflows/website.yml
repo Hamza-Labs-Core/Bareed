@@ -32,11 +32,14 @@ jobs:
         run: |
           cargo xtask verify-feed
           test -s website/index.html
-          for image in inbox inbox-light rules search reading calendar settings account-setup; do
+          test -s website/ar/index.html
+          test -s website/fonts/NotoSansArabic.woff2
+          for image in inbox inbox-light rules search reading calendar settings account-setup inbox-ar calendar-ar; do
             test -s "website/$image.png"
           done
           test -s website/logo.svg
           grep -q 'github.com/Hamza-Labs-Core/Bareed/releases' website/index.html
+          grep -q 'github.com/Hamza-Labs-Core/Bareed/releases' website/ar/index.html
       - name: Check organization access
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
