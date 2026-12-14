@@ -578,6 +578,192 @@ pub struct Store {
     /// and when it is stored; prevents a concurrent sync from wiping it with
     /// a stale list from Microsoft Graph.
     override_versions: Mutex<std::collections::HashMap<String, u64>>,
+    /// Holds this store's share of the process-wide RocksDB open-file budget
+    /// (dropped last, after `db` closes all SST handles).
+    _fd_lease: FdLease<'static>,
+}
+
+const MAX_OPEN_FILES_MIN: u64 = 20;
+const MAX_OPEN_FILES_CAP: u64 = 256;
+const NOFILE_HEADROOM: u64 = 128;
+const CONSERVATIVE_NOFILE_FALLBACK: u64 = 256;
+/// Brief wait for another store in the same process to release FD budget
+/// before opening in overdraft (only runs off the UI thread).
+const FD_POOL_WAIT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) enum NofileLimit {
+    /// Known finite soft `RLIMIT_NOFILE`.
+    Finite(u64),
+    /// Effectively unbounded (`RLIM_INFINITY` on Unix, or Windows).
+    Unlimited,
+    /// `getrlimit` failed; fall back to a conservative 256 soft limit (budget 128).
+    Unknown,
+}
+
+static FD_POOL: FdPool = FdPool::new();
+
+struct FdPoolState {
+    /// Sum of effective RocksDB `max_open_files` across all live finite-budget
+    /// stores (including overdraft leases).
+    reserved: u64,
+    /// Portion of `reserved` granted above the remaining budget when fewer than
+    /// `MAX_OPEN_FILES_MIN` (20) descriptors remained.
+    overdraft: u64,
+}
+
+/// Process-wide cooperative budget for RocksDB `max_open_files`.
+///
+/// Note: RocksDB's LRU table cache is non-strict (`strict_capacity_limit` is
+/// false by default, so pinned iterators can briefly hold handles above the
+/// configured limit), and RocksDB clamps positive `max_open_files` to at least
+/// 20. This pool is therefore a truthful budget rather than a hard kernel cap.
+struct FdPool {
+    state: Mutex<FdPoolState>,
+    released: Condvar,
+}
+
+struct FdLease<'a> {
+    pool: &'a FdPool,
+    reserved: u64,
+    overdraft: u64,
+}
+
+impl Drop for FdLease<'_> {
+    fn drop(&mut self) {
+        if self.reserved > 0 || self.overdraft > 0 {
+            let mut state = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.reserved -= self.reserved;
+            state.overdraft -= self.overdraft;
+            drop(state);
+            self.pool.released.notify_all();
+        }
+    }
+}
+
+/// Aggregate RocksDB open-file budget for the process (`soft - 128`), or `None`
+/// when open files are unbounded (Windows / `RLIM_INFINITY`). If the limit
+/// cannot be read, assume a conservative 256 (budget 128).
+fn aggregate_fd_budget(limit: NofileLimit) -> Option<u64> {
+    match limit {
+        NofileLimit::Unlimited => None,
+        NofileLimit::Finite(soft) => Some(soft.saturating_sub(NOFILE_HEADROOM)),
+        NofileLimit::Unknown => Some(CONSERVATIVE_NOFILE_FALLBACK.saturating_sub(NOFILE_HEADROOM)),
+    }
+}
+
+impl FdPool {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(FdPoolState {
+                reserved: 0,
+                overdraft: 0,
+            }),
+            released: Condvar::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> (u64, u64) {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (s.reserved, s.overdraft)
+    }
+
+    /// Reserves the exact effective `max_open_files` RocksDB will use
+    /// (`clamp(min(256, remaining), 20, 256)`). If fewer than 20 remain, waits
+    /// briefly (off the UI thread) for a concurrent store to drop; if none
+    /// releases in time, opens anyway with 20 and records the excess in
+    /// `overdraft`. Never fails an open.
+    fn acquire(&self, limit: NofileLimit) -> (FdLease<'_>, i32) {
+        self.acquire_with_wait(limit, FD_POOL_WAIT)
+    }
+
+    fn acquire_with_wait(&self, limit: NofileLimit, wait: Duration) -> (FdLease<'_>, i32) {
+        let Some(budget) = aggregate_fd_budget(limit) else {
+            return (
+                FdLease {
+                    pool: self,
+                    reserved: 0,
+                    overdraft: 0,
+                },
+                MAX_OPEN_FILES_CAP as i32,
+            );
+        };
+        let deadline = (!wait.is_zero()).then(|| std::time::Instant::now() + wait);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let remaining = budget.saturating_sub(state.reserved);
+            if remaining >= MAX_OPEN_FILES_MIN {
+                let take = remaining.min(MAX_OPEN_FILES_CAP);
+                state.reserved += take;
+                return (
+                    FdLease {
+                        pool: self,
+                        reserved: take,
+                        overdraft: 0,
+                    },
+                    take as i32,
+                );
+            }
+            let Some(until) = deadline else {
+                break;
+            };
+            if budget < MAX_OPEN_FILES_MIN || state.reserved == 0 {
+                break;
+            }
+            let Some(left) = until.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if left.is_zero() {
+                break;
+            }
+            let (next, result) = self
+                .released
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if result.timed_out() {
+                break;
+            }
+        }
+        let remaining = budget.saturating_sub(state.reserved);
+        if remaining >= MAX_OPEN_FILES_MIN {
+            let take = remaining.min(MAX_OPEN_FILES_CAP);
+            state.reserved += take;
+            return (
+                FdLease {
+                    pool: self,
+                    reserved: take,
+                    overdraft: 0,
+                },
+                take as i32,
+            );
+        }
+        let take = MAX_OPEN_FILES_MIN;
+        let over = take.saturating_sub(remaining);
+        state.reserved += take;
+        state.overdraft += over;
+        (
+            FdLease {
+                pool: self,
+                reserved: take,
+                overdraft: over,
+            },
+            take as i32,
+        )
+    }
+}
+
+fn effective_nofile_limit() -> NofileLimit {
+    #[cfg(unix)]
+    {
+        crate::unix::raise_nofile_limit()
+    }
+    #[cfg(not(unix))]
+    {
+        NofileLimit::Unlimited
+    }
 }
 /// Per-transaction / per-batch cache of decrypted account metadata, deferred
 /// `tabstat` counter deltas, and sorted correspondent keys to write once at
@@ -653,6 +839,15 @@ impl Store {
         Self::open_profile(root, true)
     }
     pub fn open_profile(root: &Path, custom: bool) -> Result<Self> {
+        Self::open_profile_with_pool(root, custom, &FD_POOL, effective_nofile_limit())
+    }
+    fn open_profile_with_pool(
+        root: &Path,
+        custom: bool,
+        pool: &'static FdPool,
+        limit: NofileLimit,
+    ) -> Result<Self> {
+        let (fd_lease, max_open_files) = pool.acquire(limit);
         #[cfg(windows)]
         let _ = crate::security::windows::prefer_user_owner();
         crate::security::profile(root, custom)?;
@@ -663,7 +858,12 @@ impl Store {
         opts.set_write_buffer_size(2 << 20);
         opts.set_max_write_buffer_number(3);
         opts.set_max_background_jobs(2);
-        opts.set_max_open_files(64);
+        // RocksDB defaults table_cache_numshardbits to 6 (64 shards); with a
+        // small max_open_files that leaves one slot per shard and thrashes SST
+        // opens whenever two active files hash to the same shard. Keep the
+        // table cache unsharded and reserve from the process-wide FD pool.
+        opts.set_max_open_files(max_open_files);
+        opts.set_table_cache_num_shard_bits(0);
         opts.set_max_total_wal_size(16 << 20);
         let mut table = BlockBasedOptions::default();
         table.set_block_cache(&Cache::new_lru_cache(4 << 20));
@@ -707,6 +907,7 @@ impl Store {
             category_accounts: Default::default(),
             event_locks: Default::default(),
             override_versions: Default::default(),
+            _fd_lease: fd_lease,
         };
         // Retire only the built-in account. Keep any user-created drafts and
         // organizer records in the encrypted profile, outside the account list.
@@ -8332,5 +8533,388 @@ mod folder_checks {
         let j = s.folder_command(a, &j, "folder-step").unwrap();
         assert_eq!(j["acknowledged"], 2);
         assert_eq!(j["phase"], "complete");
+    }
+
+    fn latest_options_file(root: &Path) -> PathBuf {
+        std::fs::read_dir(root.join("mail.rocks"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name();
+                let digits = name.to_str()?.strip_prefix("OPTIONS-")?;
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                Some((digits.parse::<u64>().ok()?, e.path()))
+            })
+            .max_by_key(|(n, _)| *n)
+            .map(|(_, path)| path)
+            .expect("RocksDB writes an OPTIONS-<digits> file")
+    }
+
+    fn parse_rocksdb_option(text: &str, name: &str) -> i64 {
+        text.lines()
+            .find_map(|line| {
+                let (k, v) = line.trim().split_once('=')?;
+                (k.trim() == name).then(|| v.trim().parse().unwrap())
+            })
+            .unwrap_or_else(|| panic!("missing {name} in RocksDB OPTIONS"))
+    }
+
+    #[test]
+    fn table_cache_holds_multiple_ssts_per_shard() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path()).unwrap();
+        let text = std::fs::read_to_string(latest_options_file(d.path())).unwrap();
+        let max_open_files = parse_rocksdb_option(&text, "max_open_files");
+        let shard_bits = parse_rocksdb_option(&text, "table_cache_numshardbits");
+        assert_ne!(max_open_files, -1, "max_open_files must remain bounded");
+        assert_eq!(shard_bits, 0, "table cache must be unsharded");
+        let limit = effective_nofile_limit();
+        // RocksDB clips max_open_files to [20, GetMaxOpenFiles()].
+        let ceiling = aggregate_fd_budget(limit).map_or(MAX_OPEN_FILES_CAP as i64, |b| {
+            b.min(MAX_OPEN_FILES_CAP).max(MAX_OPEN_FILES_MIN) as i64
+        });
+        assert!(
+            (MAX_OPEN_FILES_MIN as i64..=ceiling).contains(&max_open_files),
+            "max_open_files={max_open_files} outside [{MAX_OPEN_FILES_MIN}, {ceiling}] for limit={limit:?}"
+        );
+        #[cfg(windows)]
+        assert_eq!(max_open_files, MAX_OPEN_FILES_CAP as i64);
+        let table_cache = max_open_files - 10;
+        let shards = 1_i64 << shard_bits;
+        let per_shard = (table_cache + shards - 1) / shards;
+        assert!(
+            per_shard >= 10,
+            "table cache would thrash SST opens: max_open_files={max_open_files}, shard_bits={shard_bits}, per_shard={per_shard}"
+        );
+        drop(s);
+    }
+
+    #[test]
+    fn fd_pool_accounts_effective_limits_wait_and_overdraft() {
+        // RocksDB 10.4.2 clamps any non-(-1) max_open_files up to 20.
+        let rocksdb_effective = |requested: i32| -> u64 { requested.max(20) as u64 };
+
+        // 1. Budget 128 (soft limit 256) with 6 overlapping stores:
+        //    First takes 128 (no overdraft), next five open with effective 20
+        //    each and record truthful reserved = 228 and overdraft = 100.
+        let pool = FdPool::new();
+        let (l1, n1) = pool.acquire_with_wait(NofileLimit::Finite(256), Duration::ZERO);
+        let mut live_effective = rocksdb_effective(n1);
+        assert_eq!(n1, 128);
+        assert_eq!(live_effective, 128);
+        assert_eq!(pool.snapshot(), (128, 0));
+        let mut extras = Vec::new();
+        for i in 1..=5_u64 {
+            let (lease, n) = pool.acquire_with_wait(NofileLimit::Finite(256), Duration::ZERO);
+            assert_eq!(n, 20);
+            live_effective += rocksdb_effective(n);
+            let (reserved, overdraft) = pool.snapshot();
+            assert_eq!(reserved, live_effective);
+            assert_eq!(overdraft, i * 20);
+            extras.push((lease, rocksdb_effective(n)));
+        }
+        assert_eq!(live_effective, 228);
+        assert_eq!(pool.snapshot(), (228, 100));
+        // Releasing the first holder frees 128; remaining budget is 128 - 100 = 28 >= 20,
+        // so a new store fits without adding overdraft.
+        drop(l1);
+        live_effective -= 128;
+        assert_eq!(pool.snapshot(), (100, 100));
+        let (l7, n7) = pool.acquire_with_wait(NofileLimit::Finite(256), Duration::ZERO);
+        assert_eq!(n7, 28);
+        live_effective += rocksdb_effective(n7);
+        assert_eq!(live_effective, 128);
+        assert_eq!(pool.snapshot(), (128, 100));
+        // Dropping the 5 overdraft leases clears overdraft completely.
+        for (lease, eff) in extras {
+            drop(lease);
+            live_effective -= eff;
+        }
+        assert_eq!(live_effective, 28);
+        assert_eq!(pool.snapshot(), (28, 0));
+        drop(l7);
+        assert_eq!(pool.snapshot(), (0, 0));
+        // Full reuse after release.
+        let (reused, n_reused) = pool.acquire_with_wait(NofileLimit::Finite(256), Duration::ZERO);
+        assert_eq!(n_reused, 128);
+        assert_eq!(pool.snapshot(), (128, 0));
+        drop(reused);
+        assert_eq!(pool.snapshot(), (0, 0));
+
+        // 2. Partial remainder (< 20): budget 264 (soft limit 392) with 6 overlapping stores.
+        //    First takes 256 (8 left < 20); second opens with 20 (overdraft = 12);
+        //    stores 3..6 open with 20 each (overdraft += 80 -> 92 total).
+        let (a, na) = pool.acquire_with_wait(NofileLimit::Finite(392), Duration::ZERO);
+        let mut eff_sum = rocksdb_effective(na);
+        assert_eq!(na, 256);
+        assert_eq!(pool.snapshot(), (256, 0));
+        assert!(eff_sum <= 264);
+        let (b, nb) = pool.acquire_with_wait(NofileLimit::Finite(392), Duration::ZERO);
+        assert_eq!(nb, 20);
+        eff_sum += rocksdb_effective(nb);
+        assert_eq!(eff_sum, 276);
+        assert_eq!(pool.snapshot(), (276, 12));
+        let mut more = Vec::new();
+        for i in 1..=4_u64 {
+            let (lease, n) = pool.acquire_with_wait(NofileLimit::Finite(392), Duration::ZERO);
+            assert_eq!(n, 20);
+            eff_sum += rocksdb_effective(n);
+            assert_eq!(pool.snapshot(), (eff_sum, 12 + i * 20));
+            more.push(lease);
+        }
+        assert_eq!(eff_sum, 356);
+        assert_eq!(pool.snapshot(), (356, 92));
+        drop(a);
+        assert_eq!(pool.snapshot(), (100, 92));
+        drop(b);
+        drop(more);
+        assert_eq!(pool.snapshot(), (0, 0));
+
+        // 3. Budget 896 (soft limit 1024): sum of effective limits stays <= 896 with no overdraft.
+        let (s1, n1) = pool.acquire_with_wait(NofileLimit::Finite(1024), Duration::ZERO);
+        let (s2, n2) = pool.acquire_with_wait(NofileLimit::Finite(1024), Duration::ZERO);
+        let (s3, n3) = pool.acquire_with_wait(NofileLimit::Finite(1024), Duration::ZERO);
+        let (s4, n4) = pool.acquire_with_wait(NofileLimit::Finite(1024), Duration::ZERO);
+        assert_eq!((n1, n2, n3, n4), (256, 256, 256, 128));
+        let sum4 = rocksdb_effective(n1)
+            + rocksdb_effective(n2)
+            + rocksdb_effective(n3)
+            + rocksdb_effective(n4);
+        assert_eq!(sum4, 896);
+        assert_eq!(pool.snapshot(), (896, 0));
+        drop((s1, s2));
+        assert_eq!(pool.snapshot(), (384, 0));
+        let (s5, n5) = pool.acquire_with_wait(NofileLimit::Finite(1024), Duration::ZERO);
+        let (s6, n6) = pool.acquire_with_wait(NofileLimit::Finite(1024), Duration::ZERO);
+        assert_eq!((n5, n6), (256, 256));
+        assert_eq!(pool.snapshot(), (896, 0));
+        drop((s3, s4, s5, s6));
+        assert_eq!(pool.snapshot(), (0, 0));
+
+        // 4. Waiting briefly avoids overdraft when a concurrent store releases in time.
+        std::thread::scope(|scope| {
+            let (held, n_held) = pool.acquire_with_wait(NofileLimit::Finite(256), FD_POOL_WAIT);
+            assert_eq!(n_held, 128);
+            let waiter = scope.spawn(|| {
+                let (lease, n) = pool.acquire_with_wait(NofileLimit::Finite(256), FD_POOL_WAIT);
+                assert_eq!(n, 128);
+                assert_eq!(pool.snapshot(), (128, 0));
+                drop(lease);
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            drop(held);
+            waiter.join().unwrap();
+        });
+        assert_eq!(pool.snapshot(), (0, 0));
+
+        // 5. Unknown falls back conservatively to 256 -> budget 128; Unlimited gives 256;
+        //    very low limits (< 148) immediately open with effective 20 and truthful overdraft.
+        let (u1, nu1) = pool.acquire_with_wait(NofileLimit::Unknown, Duration::ZERO);
+        let (u2, nu2) = pool.acquire_with_wait(NofileLimit::Unknown, Duration::ZERO);
+        assert_eq!((nu1, nu2), (128, 20));
+        assert_eq!(pool.snapshot(), (148, 20));
+        drop((u1, u2));
+        assert_eq!(pool.snapshot(), (0, 0));
+
+        let (inf1, ni1) = pool.acquire_with_wait(NofileLimit::Unlimited, Duration::ZERO);
+        let (inf2, ni2) = pool.acquire_with_wait(NofileLimit::Unlimited, Duration::ZERO);
+        assert_eq!((ni1, ni2), (256, 256));
+        assert_eq!(pool.snapshot(), (0, 0));
+        drop((inf1, inf2));
+
+        for (low, expected_over) in [(140, 8), (128, 20), (64, 20), (0, 20)] {
+            let start = std::time::Instant::now();
+            let (lease, n) = pool.acquire_with_wait(NofileLimit::Finite(low), FD_POOL_WAIT);
+            assert!(
+                start.elapsed() < Duration::from_millis(500),
+                "impossible budget must not sleep for FD_POOL_WAIT"
+            );
+            assert_eq!(n, 20);
+            assert_eq!(pool.snapshot(), (20, expected_over));
+            drop(lease);
+            assert_eq!(pool.snapshot(), (0, 0));
+        }
+
+        // 6. Concurrent tests checking independent sum of effective limits across
+        //    overlapping threads, both within budget (no overdraft) and under exhaustion.
+        let sum_within = AtomicU64::new(0);
+        let gate_within = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let (lease, n) = pool.acquire_with_wait(NofileLimit::Finite(1024), FD_POOL_WAIT);
+                    // Observe while every lease is held, pass both barriers, then
+                    // assert: a failing assertion must never strand peers at a barrier.
+                    let eff = rocksdb_effective(n);
+                    sum_within.fetch_add(eff, Ordering::AcqRel);
+                    gate_within.wait();
+                    let (reserved, overdraft) = pool.snapshot();
+                    let active = sum_within.load(Ordering::Acquire);
+                    gate_within.wait();
+                    drop(lease);
+                    assert_eq!(n as u64, eff);
+                    assert_eq!(overdraft, 0);
+                    assert_eq!(active, reserved);
+                    assert!(active <= 896, "effective sum {active} exceeded budget 896");
+                });
+            }
+        });
+        assert_eq!(pool.snapshot(), (0, 0));
+
+        let sum_over = AtomicU64::new(0);
+        let gate_over = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    let (lease, n) = pool.acquire_with_wait(NofileLimit::Finite(256), Duration::ZERO);
+                    let eff = rocksdb_effective(n);
+                    sum_over.fetch_add(eff, Ordering::AcqRel);
+                    gate_over.wait();
+                    let (reserved, overdraft) = pool.snapshot();
+                    let active = sum_over.load(Ordering::Acquire);
+                    gate_over.wait();
+                    drop(lease);
+                    assert_eq!(n as u64, eff);
+                    assert_eq!(active, 228);
+                    assert_eq!(reserved, active);
+                    assert_eq!(overdraft, 100);
+                });
+            }
+        });
+        assert_eq!(pool.snapshot(), (0, 0));
+
+        let limit = NofileLimit::Finite(512); // budget = 384
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..80 {
+                        let (lease, n) = pool.acquire_with_wait(limit, FD_POOL_WAIT);
+                        assert_eq!(n as u64, rocksdb_effective(n));
+                        assert!((20..=256).contains(&n));
+                        let (reserved, overdraft) = pool.snapshot();
+                        if overdraft == 0 {
+                            assert!(reserved <= 384, "reserved={reserved} exceeded budget 384");
+                        }
+                        std::thread::yield_now();
+                        drop(lease);
+                    }
+                });
+            }
+        });
+        assert_eq!(pool.snapshot(), (0, 0));
+
+        let tight = NofileLimit::Finite(256); // budget = 128
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..80 {
+                        let (lease, n) = pool.acquire_with_wait(tight, Duration::ZERO);
+                        assert_eq!(n as u64, rocksdb_effective(n));
+                        assert!((20..=128).contains(&n));
+                        let (reserved, overdraft) = pool.snapshot();
+                        if overdraft == 0 {
+                            assert!(reserved <= 128, "reserved={reserved} exceeded budget 128");
+                        }
+                        std::thread::yield_now();
+                        drop(lease);
+                    }
+                });
+            }
+        });
+        // 7. Double-spend regression at budget 384 (soft limit 512):
+        //    Open 2 stores (256 + 128 = 384), then 10 overdrafts (10 * 20 = 200 -> 584).
+        //    Close the first 2 stores: 200 remains reserved for the 10 live overdrafts,
+        //    so new stores may only take 384 - 200 = 184 (never re-spending 384).
+        let (f1, nf1) = pool.acquire_with_wait(NofileLimit::Finite(512), Duration::ZERO);
+        let (f2, nf2) = pool.acquire_with_wait(NofileLimit::Finite(512), Duration::ZERO);
+        assert_eq!((nf1, nf2), (256, 128));
+        let mut live_eff = rocksdb_effective(nf1) + rocksdb_effective(nf2);
+        assert_eq!(live_eff, 384);
+        assert_eq!(pool.snapshot(), (384, 0));
+        let mut over10 = Vec::new();
+        for _ in 0..10 {
+            let (lease, n) = pool.acquire_with_wait(NofileLimit::Finite(512), Duration::ZERO);
+            assert_eq!(n, 20);
+            live_eff += rocksdb_effective(n);
+            over10.push(lease);
+        }
+        assert_eq!(live_eff, 584);
+        assert_eq!(pool.snapshot(), (584, 200));
+        drop((f1, f2));
+        live_eff -= 384;
+        assert_eq!(live_eff, 200);
+        assert_eq!(pool.snapshot(), (200, 200));
+        let (next1, nn1) = pool.acquire_with_wait(NofileLimit::Finite(512), Duration::ZERO);
+        assert_eq!(nn1, 184);
+        live_eff += rocksdb_effective(nn1);
+        assert_eq!(live_eff, 384);
+        assert_eq!(pool.snapshot(), (384, 200));
+        let (next2, nn2) = pool.acquire_with_wait(NofileLimit::Finite(512), Duration::ZERO);
+        assert_eq!(nn2, 20);
+        live_eff += rocksdb_effective(nn2);
+        assert_eq!(live_eff, 404);
+        assert_eq!(pool.snapshot(), (404, 220));
+        drop(over10);
+        drop(next2);
+        live_eff -= 220;
+        assert_eq!(live_eff, 184);
+        assert_eq!(pool.snapshot(), (184, 0));
+        assert!(live_eff <= 384);
+        drop(next1);
+        assert_eq!(pool.snapshot(), (0, 0));
+    }
+
+    #[test]
+    fn store_open_and_drop_acquire_and_release_fd_lease() {
+        static TEST_POOL: FdPool = FdPool::new();
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        assert_eq!(TEST_POOL.snapshot(), (0, 0));
+
+        let s1 = Store::open_profile_with_pool(
+            d1.path(),
+            true,
+            &TEST_POOL,
+            NofileLimit::Finite(256),
+        )
+        .unwrap();
+        assert_eq!(TEST_POOL.snapshot(), (128, 0));
+        let text = std::fs::read_to_string(latest_options_file(d1.path())).unwrap();
+        let expected_opt = match effective_nofile_limit() {
+            NofileLimit::Finite(soft) => 128_i64.min((soft as i64).max(20)),
+            NofileLimit::Unlimited | NofileLimit::Unknown => 128,
+        };
+        assert_eq!(parse_rocksdb_option(&text, "max_open_files"), expected_opt);
+        assert_eq!(parse_rocksdb_option(&text, "table_cache_numshardbits"), 0);
+
+        drop(s1);
+        assert_eq!(TEST_POOL.snapshot(), (0, 0));
+
+        let s2 = Store::open_profile_with_pool(
+            d2.path(),
+            true,
+            &TEST_POOL,
+            NofileLimit::Finite(256),
+        )
+        .unwrap();
+        assert_eq!(TEST_POOL.snapshot(), (128, 0));
+        drop(s2);
+        assert_eq!(TEST_POOL.snapshot(), (0, 0));
+
+        // A failed open must release its lease cleanly too.
+        let not_a_dir = d2.path().join("file");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        assert!(
+            Store::open_profile_with_pool(
+                &not_a_dir,
+                true,
+                &TEST_POOL,
+                NofileLimit::Finite(256),
+            )
+            .is_err()
+        );
+        assert_eq!(TEST_POOL.snapshot(), (0, 0));
     }
 }

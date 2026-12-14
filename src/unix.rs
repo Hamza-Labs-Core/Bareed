@@ -29,7 +29,7 @@ pub fn chrome(ui: &Desktop, action: &str) {
     match action {
         "close" => {
             if !ui.get_form().is_empty() && !ui.get_busy() {
-                ui.set_status("Save or cancel the open editor before closing Bareed.".into());
+                crate::close_hint(ui);
             } else {
                 let _ = ui.hide();
             }
@@ -131,4 +131,130 @@ pub fn notify(title: &str, text: &str) -> bool {
     #[cfg(target_os = "macos")]
     let _ = notify_rust::set_application("dev.hamzalabs.bareed");
     notify_rust::Notification::new().appname("Bareed").summary(title).body(text).show().is_ok()
+}
+
+/// Desired soft file-descriptor ceiling on Unix.
+const NOFILE_TARGET: u64 = 4096;
+
+/// macOS `setrlimit(RLIMIT_NOFILE)` rejects values above `OPEN_MAX` (10240)
+/// or `RLIM_INFINITY` with `EINVAL`.
+#[cfg(any(target_os = "macos", test))]
+const MACOS_OPEN_MAX: u64 = 10240;
+
+#[cfg(target_os = "macos")]
+fn macos_nofile_cap() -> u64 {
+    let mut mib = [libc::CTL_KERN, libc::KERN_MAXFILESPERPROC];
+    let mut max: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    let ok = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            (&mut max as *mut libc::c_int).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 && max > 0 {
+        MACOS_OPEN_MAX.min(max as u64)
+    } else {
+        MACOS_OPEN_MAX
+    }
+}
+
+/// Computes the finite soft `RLIMIT_NOFILE` value to request, or `None` when
+/// the current soft limit is already unlimited or at/above the target.
+fn target_nofile_limit(
+    cur: Option<u64>,
+    max: Option<u64>,
+    platform_cap: Option<u64>,
+) -> Option<u64> {
+    let cur = cur?;
+    let mut target = NOFILE_TARGET;
+    if let Some(cap) = platform_cap {
+        target = target.min(cap);
+    }
+    if let Some(hard) = max {
+        target = target.min(hard);
+    }
+    (cur < target).then_some(target)
+}
+
+/// Returns the live soft `RLIMIT_NOFILE` limit, distinguishing `RLIM_INFINITY`
+/// from a failed `getrlimit` call.
+pub fn current_nofile_limit() -> crate::store::NofileLimit {
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        return crate::store::NofileLimit::Unknown;
+    }
+    if rl.rlim_cur == libc::RLIM_INFINITY {
+        crate::store::NofileLimit::Unlimited
+    } else {
+        crate::store::NofileLimit::Finite(u64::from(rl.rlim_cur))
+    }
+}
+
+/// Raises the soft `RLIMIT_NOFILE` limit toward the hard limit (capped at 4096,
+/// and on macOS also capped at `OPEN_MAX` and `kern.maxfilesperproc`) once per
+/// process, then returns the live soft limit.
+pub fn raise_nofile_limit() -> crate::store::NofileLimit {
+    static RAISED: std::sync::Once = std::sync::Once::new();
+    RAISED.call_once(|| {
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+            return;
+        }
+        let cur = (rl.rlim_cur != libc::RLIM_INFINITY).then_some(u64::from(rl.rlim_cur));
+        let max = (rl.rlim_max != libc::RLIM_INFINITY).then_some(u64::from(rl.rlim_max));
+        #[cfg(target_os = "macos")]
+        let cap = Some(macos_nofile_cap());
+        #[cfg(not(target_os = "macos"))]
+        let cap = None;
+        if let Some(target) = target_nofile_limit(cur, max, cap) {
+            let next = libc::rlimit {
+                rlim_cur: target as libc::rlim_t,
+                rlim_max: rl.rlim_max,
+            };
+            let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &next) };
+        }
+    });
+    current_nofile_limit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nofile_target_clamps_to_hard_limit_and_macos_cap() {
+        // Default macOS soft limit with unlimited hard limit raises to 4096, never RLIM_INFINITY.
+        assert_eq!(
+            target_nofile_limit(Some(256), None, Some(MACOS_OPEN_MAX)),
+            Some(4096)
+        );
+        // Lower kern.maxfilesperproc cap is respected.
+        assert_eq!(
+            target_nofile_limit(Some(256), None, Some(2048)),
+            Some(2048)
+        );
+        // Container hard limit caps the target; no raise when already at hard limit.
+        assert_eq!(
+            target_nofile_limit(Some(128), Some(256), Some(MACOS_OPEN_MAX)),
+            Some(256)
+        );
+        assert_eq!(
+            target_nofile_limit(Some(256), Some(256), Some(MACOS_OPEN_MAX)),
+            None
+        );
+        // Higher existing soft limits and unlimited soft limits are left untouched.
+        assert_eq!(target_nofile_limit(Some(8192), None, None), None);
+        assert_eq!(target_nofile_limit(None, None, Some(MACOS_OPEN_MAX)), None);
+    }
 }

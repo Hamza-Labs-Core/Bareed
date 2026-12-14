@@ -140,6 +140,7 @@ fn with_state(f: impl FnOnce(&mut Workspace)) {
     })
 }
 struct Work {
+    sign_in: Option<jobs::SignIn>,
     account: String,
     view: u64,
     form: u64,
@@ -152,6 +153,7 @@ struct Work {
 }
 #[derive(Clone)]
 struct WorkQueues {
+    sign_in: mpsc::SyncSender<Work>,
     local: mpsc::SyncSender<Work>,
     provider: mpsc::SyncSender<Work>,
     toggles: mpsc::SyncSender<Work>,
@@ -160,6 +162,9 @@ impl WorkQueues {
     fn submit(&self, mut work: Work, provider: &str) -> bool {
         if work.request["op"] == "send" && work.request["body"]["afterReply"].is_object() {
             work.request["replyOrder"] = json!(store::undo_order());
+        }
+        if work.sign_in.is_some() {
+            return self.sign_in.try_send(work).is_ok();
         }
         // Preserve click order even when provider workers finish out of order.
         if work.category_toggle.is_some() || matches!(work.request["op"].as_str(), Some("mail" | "conversation" | "undo-mail" | "sweep" | "ignore-conversation" | "run-step")) {
@@ -201,6 +206,24 @@ impl WorkQueues {
             .is_ok()
     }
 }
+fn form_hint(ui: &Desktop, editor: &str, sign_in: &str) {
+    if ui.get_sign_in_status().is_empty() {
+        ui.set_status(editor.into());
+    } else {
+        ui.set_sign_in_status(sign_in.into());
+    }
+}
+
+fn close_hint(ui: &Desktop) {
+    form_hint(ui, "Save or cancel the open editor before closing Bareed.",
+        "Choose Cancel to close the sign-in form before closing Bareed.");
+}
+
+fn setup_hint(ui: &Desktop) {
+    form_hint(ui, "Bareed Setup is waiting to update. Save or cancel the open editor.",
+        "Bareed Setup is waiting to update. Finish sign-in or choose Cancel.");
+}
+
 fn workspace_available(ui: &Desktop) -> bool {
     ui.get_form().is_empty() && !ui.get_cat_manage_open()
 }
@@ -209,9 +232,15 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
     let category_toggle = w.take_last_category_toggle();
     match req {
         Ok(Some(request)) => {
+            let browser = request["op"] == "account"
+                && (request["body"]["google"] == true || request["body"]["provider"] == "outlook");
+            if browser && !w.begin_sign_in(ui) {
+                return;
+            }
             let form = w.form_version;
             let writes = matches!(request["op"].as_str(), Some("send" | "draft" | "schedule-change"));
             let work = Work {
+                sign_in: w.sign_in.clone().filter(|_| browser),
                 // A request may name another mailbox (Accounts page actions).
                 account: request["account"]
                     .as_str()
@@ -230,7 +259,11 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 if let Some(toggle) = &category_toggle {
                     w.revert_category_toggle(toggle, true, ui);
                 }
-                ui.set_status("Background workers are busy. Try again shortly.".into());
+                if browser {
+                    w.finish_sign_in(form, Err("Could not start sign-in. Try again shortly.".into()), ui);
+                } else {
+                    ui.set_status("Background workers are busy. Try again shortly.".into());
+                }
             } else {
                 if let Some(toggle) = category_toggle {
                     w.track_category_toggle(toggle);
@@ -249,7 +282,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 {
                     ui.set_busy(true);
                 }
-                ui.set_status("Working...".into());
+                if !browser {
+                    ui.set_status("Working...".into());
+                }
             }
         }
         Err(e) => {
@@ -402,13 +437,23 @@ fn workers(
         let weak = weak.clone();
         std::thread::spawn(move || loop {
             let work = { rx.lock().unwrap_or_else(|e| e.into_inner()).recv() };
-            let Ok(work) = work else { break };
+            let Ok(mut work) = work else { break };
             let op = store::val(&work.request, "/op");
             let checked_message = store::val(&work.request, "/body/message");
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
             // A panicking job still reports back, so its in-flight marks
             // (due timers, pending draft writes) are always released.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(attempt) = &work.sign_in {
+                    let form = work.form;
+                    return jobs::browser_connect(&store, work.request["body"].take(), attempt, |seconds| {
+                        let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
+                            if w.form_version == form && w.sign_in.is_some() {
+                                ui.set_sign_in_status(format!("Browser sign-in received. Checking your mailbox... {seconds}s").into());
+                            }
+                        }));
+                    });
+                }
                 jobs::execute(&store, &work.account, work.request)
             }))
             .unwrap_or_else(|_| Err("Background task failed unexpectedly.".into()));
@@ -431,6 +476,10 @@ fn workers(
                     due_finished(&account);
                 }
                 with_state(|w| {
+                    if work.sign_in.is_some() {
+                        w.finish_sign_in(form, result, &ui);
+                        return;
+                    }
                     if op == "sync" {
                         let busy = result.as_ref().is_err_and(|e| e.to_string().contains("already has a sync in progress"))
                             || result.as_ref().is_ok_and(|v| v["error"].as_str().is_some_and(|e| e.contains("already has a sync in progress")));
@@ -939,7 +988,9 @@ fn start() -> Result<()> {
     let (local, rx) = mpsc::sync_channel::<Work>(16);
     let (provider, provider_rx) = mpsc::sync_channel::<Work>(16);
     let (toggles, toggle_rx) = mpsc::sync_channel::<Work>(16);
-    let send = WorkQueues { local, provider, toggles };
+    // Browser waits never occupy mail workers or queue behind a long sync.
+    let (sign_in, sign_in_rx) = mpsc::sync_channel::<Work>(16);
+    let send = WorkQueues { local, provider, toggles, sign_in };
     QUEUES.with(|q| *q.borrow_mut() = Some(send.clone()));
     let (theme_tx, theme_rx) = mpsc::channel::<String>();
     ui.set_status("Opening mailbox...".into());
@@ -1119,6 +1170,7 @@ fn start() -> Result<()> {
                     let _ = renames.send(a.id.clone());
                 }
                 let _ = renames.send(calendar::LOCAL.to_owned());
+                workers(renames.clone(), store.clone(), sign_in_rx, ui.as_weak(), 1);
                 workers(renames.clone(), store.clone(), provider_rx, ui.as_weak(), 2);
                 workers(renames.clone(), store.clone(), toggle_rx, ui.as_weak(), 1);
                 workers(renames, store.clone(), rx, ui.as_weak(), 2);
@@ -1391,7 +1443,8 @@ fn start() -> Result<()> {
         move |s| {
             if let Some(ui) = weak.upgrade() {
                 with_state(|w| {
-                    if !ui.get_cat_manage_open() && (!ui.get_busy() || s == "Cancel") {
+                    let retry = w.sign_in.is_some() && matches!(s.as_str(), "Sign in with Google" | "Continue");
+                    if !ui.get_cat_manage_open() && (!ui.get_busy() || s == "Cancel" || retry) {
                         let result = w.submit(&s, &ui);
                         dispatch(&send, w, &ui, result);
                     }
@@ -1753,7 +1806,7 @@ fn start() -> Result<()> {
                 // The window moves the focus to the search box.
                 "Search" => {}
                 // A dialog busy with its last action ignores the keys, as its buttons do.
-                "Cancel" | "Send" if ui.get_busy() => {}
+                "Cancel" | "Send" if ui.get_busy() && (command != "Cancel" || ui.get_sign_in_status().is_empty()) => {}
                 "Cancel" | "Send" => with_state(|w| {
                     let result = w.submit(command, &ui);
                     dispatch(&send, w, &ui, result);
@@ -1856,6 +1909,7 @@ fn start() -> Result<()> {
                             }
                             if !send.submit(
                                 Work {
+                                    sign_in: None,
                                     account: account.clone(),
                                     view: u64::MAX,
                                     form: u64::MAX,
@@ -1882,7 +1936,7 @@ fn start() -> Result<()> {
         move || {
             if let Some(ui) = weak.upgrade() {
                 if !ui.get_form().is_empty() && !ui.get_busy() {
-                    ui.set_status("Save or cancel the open editor before closing Bareed.".into());
+                    close_hint(&ui);
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
             }
@@ -1952,7 +2006,7 @@ fn watch_for_setup(ui: &Desktop, closing: Arc<std::sync::atomic::AtomicBool>) {
                 if idle && setup_waiting(&request) {
                     let _ = slint::quit_event_loop();
                 } else if !idle && tell && setup_waiting(&request) {
-                    ui.set_status("Bareed Setup is waiting to update. Save or cancel the open editor.".into());
+                    setup_hint(&ui);
                 }
             });
         }
@@ -1973,7 +2027,7 @@ fn setup_waiting(request: &std::path::Path) -> bool {
 pub(crate) fn background(account: &str, request: Value) -> bool {
     QUEUES.with(|q| {
         q.borrow().as_ref().is_some_and(|q| {
-            q.submit(Work { account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, category_toggle: None, _files: vec![] }, "outlook")
+            q.submit(Work { sign_in: None, account: account.to_owned(), view: u64::MAX, form: u64::MAX, request, category_toggle: None, _files: vec![] }, "outlook")
         })
     })
 }
@@ -2118,8 +2172,11 @@ fn diagnostics_omit_sensitive_payloads() {
 fn main() {
     install_diagnostics();
     #[cfg(unix)]
-    unsafe {
-        libc::umask(0o077);
+    {
+        unsafe {
+            libc::umask(0o077);
+        }
+        let _ = unix::raise_nofile_limit();
     }
     if env::args().nth(1).as_deref() == Some("--proton-prompt") {
         if proton_prompt::run().is_err() {
