@@ -56,8 +56,8 @@ pub fn safe_name(name: &str) -> String {
         .chars()
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
-            // Bidirectional overrides can disguise "exe.pdf" as "fdp.exe".
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' => '_',
+            // Bidirectional overrides and marks (including ALM U+061C) can disguise "exe.pdf" as "fdp.exe".
+            c if crate::bidi::is_bidi_control(c) => '_',
             c if c.is_control() => '_',
             c => c,
         })
@@ -293,15 +293,15 @@ pub fn check_count(count: usize) -> Result<()> {
 
 /// Why a file was not attached: the message has as many as it can carry.
 pub fn too_many() -> String {
-    format!("A message can carry at most {MAX_FILES} attachments.")
+    crate::i18n::tr1("A message can carry at most {} attachments.", &MAX_FILES)
 }
 
 fn check_total(total: u64) -> Result<()> {
     if total > SEND_LIMIT {
-        return Err(format!(
+        return Err(crate::i18n::tr2(
             "Attachments total {}. The limit is {} per message.",
-            size_label(total),
-            size_label(SEND_LIMIT)
+            &size_label(total),
+            &size_label(SEND_LIMIT),
         )
         .into());
     }
@@ -317,7 +317,7 @@ pub fn find<'a>(files: &'a Value, id: &str) -> Option<&'a Value> {
 pub fn decode(file: &Value) -> Result<(String, Vec<u8>)> {
     let bytes = B64
         .decode(val(file, "/contentBytes").trim())
-        .map_err(|_| "This attachment is damaged.")?;
+        .map_err(|_| crate::i18n::tr("This attachment is damaged."))?;
     Ok((safe_name(&val(file, "/name")), bytes))
 }
 
@@ -433,14 +433,16 @@ fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
 pub fn open(file: &Value, root: &Path, account: &str) -> Result<PathBuf> {
     let name = safe_name(&val(file, "/name"));
     if risky(&name) {
-        return Err(format!(
-            "{name} could run a program on this computer, so Bareed won't open it. Use Save if you trust the sender."
+        return Err(crate::i18n::tr1(
+            "{} could run a program on this computer, so Bareed won't open it. Use Save if you trust the sender.",
+            &name,
         )
         .into());
     }
     if !openable(&name) {
-        return Err(format!(
-            "Bareed opens only documents, pictures and media, so it won't open {name}. Use Save if you trust the sender."
+        return Err(crate::i18n::tr1(
+            "Bareed opens only documents, pictures and media, so it won't open {}. Use Save if you trust the sender.",
+            &name,
         )
         .into());
     }
@@ -493,7 +495,7 @@ pub fn launch(path: &Path) -> Result<()> {
             )
         };
         if result as isize <= 32 {
-            return Err("No app on this computer opens this kind of file. Use Save instead.".into());
+            return Err(crate::i18n::tr("No app on this computer opens this kind of file. Use Save instead.").into());
         }
         Ok(())
     }
@@ -534,28 +536,28 @@ pub fn read_picked(paths: &[PathBuf], mut used: u64, count: usize) -> (Vec<Arc<P
     let mut problems = vec![];
     for (i, path) in paths.iter().enumerate() {
         if count + files.len() >= MAX_FILES {
-            problems.push(format!("{} {} not attached.", too_many(), paths.len() - i));
+            problems.push(crate::i18n::tr2("{} {} not attached.", &too_many(), &(paths.len() - i)));
             break;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let name = safe_name(&name);
+        let safe_name = crate::bidi::isolate_auto(&crate::bidi::strip_bidi_controls(&name));
         let size = match std::fs::metadata(path) {
             Ok(m) if m.is_file() => m.len(),
             Ok(_) => {
-                problems.push(format!("{name} isn't a file."));
+                problems.push(crate::i18n::tr1("{} isn't a file.", &safe_name));
                 continue;
             }
             Err(e) => {
-                problems.push(format!("Couldn't read {name}: {e}"));
+                problems.push(crate::i18n::tr2("Couldn't read {}: {}", &safe_name, &e));
                 continue;
             }
         };
         let allowance = SEND_LIMIT.saturating_sub(used);
         if size > allowance {
-            problems.push(format!(
-                "{name} ({}) would take this message past the {} limit.",
-                size_label(size),
-                size_label(SEND_LIMIT)
+            problems.push(crate::i18n::tr_fmt(
+                "{} ({}) would take this message past the {} limit.",
+                &[&safe_name, &size_label(size), &size_label(SEND_LIMIT)],
             ));
             continue;
         }
@@ -566,8 +568,12 @@ pub fn read_picked(paths: &[PathBuf], mut used: u64, count: usize) -> (Vec<Arc<P
                 used += bytes.len() as u64;
                 files.push(stage(&name, bytes));
             }
-            Ok(_) => problems.push(format!("{name} grew past the {} limit while attaching.", size_label(SEND_LIMIT))),
-            Err(e) => problems.push(format!("Couldn't read {name}: {e}")),
+            Ok(_) => problems.push(crate::i18n::tr2(
+                "{} grew past the {} limit while attaching.",
+                &safe_name,
+                &size_label(SEND_LIMIT),
+            )),
+            Err(e) => problems.push(crate::i18n::tr2("Couldn't read {}: {}", &safe_name, &e)),
         }
     }
     (files, problems)
@@ -593,7 +599,7 @@ pub fn resolve(plan: &[Value], base: Vec<Value>) -> Result<Vec<Value>> {
         if let Some(keep) = entry.get("keep") {
             let id = keep.as_str().ok_or(GONE)?;
             if !seen.insert(id.to_owned()) {
-                return Err("Malformed attachment list.".into());
+                return Err(crate::i18n::tr("Malformed attachment list.").into());
             }
             let (id, mut file) = base.remove_entry(id).ok_or(GONE)?;
             total += decoded_size(file["contentBytes"].as_str().unwrap_or(""));
@@ -603,15 +609,15 @@ pub fn resolve(plan: &[Value], base: Vec<Value>) -> Result<Vec<Value>> {
         } else if let Some(new) = entry.get("new") {
             let id = new.as_str().ok_or(GONE)?;
             if !seen.insert(id.to_owned()) {
-                return Err("Malformed attachment list.".into());
+                return Err(crate::i18n::tr("Malformed attachment list.").into());
             }
-            let picked = staged(id).ok_or("A file you attached is no longer available. Attach it again.")?;
+            let picked = staged(id).ok_or(crate::i18n::tr("A file you attached is no longer available. Attach it again."))?;
             total += picked.bytes.len() as u64;
             check_total(total)?;
             out.push(json!({"fileId":picked.id,"name":picked.name,"contentType":content_type(&picked.name),
                 "contentBytes":B64.encode(&picked.bytes)}));
         } else {
-            return Err("Malformed attachment list.".into());
+            return Err(crate::i18n::tr("Malformed attachment list.").into());
         }
     }
     Ok(out)

@@ -59,7 +59,7 @@ pub fn inline_id(file: &Value) -> Option<&str> {
 
 fn dimensions(w: u32, h: u32) -> Result<()> {
     if w == 0 || h == 0 || w > 8192 || h > 8192 || u64::from(w) * u64::from(h) > PIXELS {
-        return Err("Picture exceeds 8192 pixels per side or 12 megapixels.".into());
+        return Err(crate::i18n::tr("Picture exceeds 8192 pixels per side or 12 megapixels.").into());
     }
     Ok(())
 }
@@ -67,13 +67,13 @@ fn dimensions(w: u32, h: u32) -> Result<()> {
 // Extended WebP can hide a much larger VP8 frame inside a small VP8X
 // canvas. Accept only a single simple bitstream, including its RIFF padding.
 fn simple_webp(bytes: &[u8]) -> Result<()> {
-    let header = bytes.get(..20).ok_or("Truncated WebP")?;
+    let header = bytes.get(..20).ok_or(crate::i18n::tr("Truncated WebP"))?;
     let size = u32::from_le_bytes(header[16..20].try_into()?) as usize;
     if u32::from_le_bytes(header[4..8].try_into()?) as usize != bytes.len() - 8
         || size > BYTES
         || size.next_multiple_of(2) != bytes.len() - 20
     {
-        return Err("Invalid WebP length.".into());
+        return Err(crate::i18n::tr("Invalid WebP length.").into());
     }
     let frame = &bytes[20..20 + size];
     match &header[12..16] {
@@ -83,31 +83,31 @@ fn simple_webp(bytes: &[u8]) -> Result<()> {
                 u16::from_le_bytes(frame[8..10].try_into()?) as u32 & 0x3fff,
             )
         }
-        _ => Err("Use a simple lossy WebP or PNG picture.".into()),
+        _ => Err(crate::i18n::tr("Use a simple lossy WebP or PNG picture.").into()),
     }
 }
 
 // A GIF's screen can be 1x1 while its first frame, the one decoded, is far
 // larger: only frames that fit inside a screen within limits are accepted.
 fn gif_frame(bytes: &[u8]) -> Result<()> {
-    const BAD: &str = "Invalid GIF.";
+    let bad = || crate::i18n::tr("Invalid GIF.");
     let u16_at = |i: usize| -> Result<u32> {
-        Ok(u32::from(u16::from_le_bytes(bytes.get(i..i + 2).ok_or(BAD)?.try_into()?)))
+        Ok(u32::from(u16::from_le_bytes(bytes.get(i..i + 2).ok_or_else(bad)?.try_into()?)))
     };
     let (w, h) = (u16_at(6)?, u16_at(8)?);
     dimensions(w, h)?;
-    let packed = *bytes.get(10).ok_or(BAD)?;
+    let packed = *bytes.get(10).ok_or_else(bad)?;
     let mut i = 13;
     if packed & 0x80 != 0 {
         i += 3 << ((packed & 7) + 1);
     }
     loop {
-        match *bytes.get(i).ok_or(BAD)? {
+        match *bytes.get(i).ok_or_else(bad)? {
             0x21 => {
                 // Extension: label, then sub-blocks until an empty one.
                 i += 2;
                 loop {
-                    let n = usize::from(*bytes.get(i).ok_or(BAD)?);
+                    let n = usize::from(*bytes.get(i).ok_or_else(bad)?);
                     i += 1 + n;
                     if n == 0 {
                         break;
@@ -117,18 +117,18 @@ fn gif_frame(bytes: &[u8]) -> Result<()> {
             0x2c => {
                 let (left, top, fw, fh) = (u16_at(i + 1)?, u16_at(i + 3)?, u16_at(i + 5)?, u16_at(i + 7)?);
                 if fw == 0 || fh == 0 || left + fw > w || top + fh > h {
-                    return Err("GIF frame lies outside its picture.".into());
+                    return Err(crate::i18n::tr("GIF frame lies outside its picture.").into());
                 }
                 return Ok(());
             }
-            _ => return Err(BAD.into()),
+            _ => return Err(bad().into()),
         }
     }
 }
 
 fn read_image(bytes: &[u8], format: ImageFormat) -> Result<image::DynamicImage> {
     if bytes.len() > BYTES {
-        return Err("Picture exceeds 8 MB.".into());
+        return Err(crate::i18n::tr("Picture exceeds 8 MB.").into());
     }
     if format == ImageFormat::WebP {
         simple_webp(bytes)?;
@@ -149,25 +149,25 @@ fn read_image(bytes: &[u8], format: ImageFormat) -> Result<image::DynamicImage> 
     let needed = u64::from(w) * u64::from(h);
     let left = PIXELS_LEFT.with(|p| p.get());
     if needed > left {
-        return Err("This message's pictures are too large to show.".into());
+        return Err(crate::i18n::tr("This message's pictures are too large to show.").into());
     }
     PIXELS_LEFT.with(|p| p.set(left - needed));
     if decoder.total_bytes() > 96 << 20 {
-        return Err("Picture is too large.".into());
+        return Err(crate::i18n::tr("Picture is too large.").into());
     }
     Ok(image::DynamicImage::from_decoder(decoder)?)
 }
 
 fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
     if bytes.len() > BYTES {
-        return Err("Pictures must be 8 MB or smaller.".into());
+        return Err(crate::i18n::tr("Pictures must be 8 MB or smaller.").into());
     }
     let format = image::guess_format(bytes)?;
     if !matches!(
         format,
         ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
     ) {
-        return Err("Choose a PNG, JPEG, GIF or WebP picture.".into());
+        return Err(crate::i18n::tr("Choose a PNG, JPEG, GIF or WebP picture.").into());
     }
     let img = read_image(bytes, format)?;
     let (w, h) = (img.width(), img.height());
@@ -185,7 +185,7 @@ fn decode(bytes: &[u8]) -> Result<(Pixels, ImageFormat)> {
 
 pub fn guard_insert<T>(work: impl FnOnce() -> Result<T>) -> std::result::Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-        .map_err(|_| "Could not insert picture.".to_owned())?
+        .map_err(|_| crate::i18n::tr("Could not insert picture.").to_owned())?
         .map_err(|e| e.to_string())
 }
 
@@ -397,6 +397,7 @@ pub struct Block {
     font_px: i32,
     failed: bool,
     label: String,
+    rtl: bool,
 }
 impl Block {
     fn resolve(&mut self, load: impl FnOnce(&str) -> Option<CachedImage>) {
@@ -408,11 +409,21 @@ impl Block {
     }
 
     pub fn display(self) -> crate::BodyBlock {
+        let raw_text = if self.text.chars().any(crate::bidi::is_bidi_control) {
+            crate::bidi::strip_bidi_controls(&self.text)
+        } else {
+            self.text
+        };
+        let label = if self.label.chars().any(crate::bidi::is_bidi_control) {
+            crate::bidi::strip_bidi_controls(&self.label)
+        } else {
+            self.label
+        };
         let text = self
             .is_markdown
-            .then(|| slint::StyledText::from_markdown(&self.text).ok())
+            .then(|| slint::StyledText::from_markdown(&raw_text).ok())
             .flatten()
-            .unwrap_or_else(|| slint::StyledText::from_plain_text(&self.text));
+            .unwrap_or_else(|| slint::StyledText::from_plain_text(&raw_text));
         crate::BodyBlock {
             gap: 0,
             cells: Default::default(),
@@ -421,13 +432,14 @@ impl Block {
                 .pixels
                 .map(|image| slint::Image::from_rgba8(image.pixels))
                 .unwrap_or_default(),
-            has_text: !self.text.is_empty(),
-            label: self.label.into(),
+            has_text: !raw_text.is_empty(),
+            label: label.into(),
             font_px: self.font_px,
             failed: self.failed,
+            rtl: self.rtl,
         }
     }
-    pub fn plain(text: String) -> Self {
+    pub fn plain_with_rtl(text: String, rtl: bool) -> Self {
         Self {
             style: Default::default(),
             label: text.clone(),
@@ -437,11 +449,49 @@ impl Block {
             is_markdown: false,
             src: String::new(),
             pixels: None,
+            rtl,
         }
+    }
+    pub fn from_json(b: &Value) -> Self {
+        Self {
+            style: Default::default(),
+            text: crate::bidi::strip_bidi_controls(b["text"].as_str().unwrap_or("")),
+            is_markdown: b["isMarkdown"].as_bool().unwrap_or(false),
+            label: crate::bidi::strip_bidi_controls(b["label"].as_str().unwrap_or("")),
+            font_px: b["fontPx"].as_i64().unwrap_or(14) as i32,
+            failed: false,
+            src: String::new(),
+            pixels: None,
+            rtl: b["rtl"].as_bool().unwrap_or(false),
+        }
+    }
+    pub fn plain(text: String) -> Self {
+        let rtl = crate::bidi::is_rtl_paragraph(&text, crate::i18n::is_rtl());
+        Self::plain_with_rtl(text, rtl)
+    }
+    pub fn is_rtl(&self) -> bool {
+        self.rtl
+    }
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "text": self.text,
+            "isMarkdown": self.is_markdown,
+            "label": self.label,
+            "fontPx": self.font_px,
+            "rtl": self.rtl,
+        })
     }
     #[cfg(test)]
     pub fn has_picture(&self) -> bool {
         self.pixels.is_some()
+    }
+    #[cfg(test)]
+    pub fn src_str(&self) -> &str {
+        &self.src
+    }
+    #[cfg(test)]
+    pub fn align(&self) -> i32 {
+        self.style.align
     }
 }
 
@@ -512,50 +562,274 @@ pub(crate) fn layout(html: &str) -> Option<Layout> {
     }
     // A large table or deeply quoted reply can exceed the native cell
     // budget. Keep image resolution and permission reporting independent.
-    split_blocks(html, false).map(|blocks| Layout { blocks, structured: false })
+    split_blocks(html, false, false).map(|blocks| Layout { blocks, structured: false })
 }
 
-// Slint 1.19 supports one base size per StyledText. Split preview runs
-// at size changes, retaining the open emphasis/link stack on each side.
-fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
+/// Splits an HTML message into per-direction blocks whenever it contains
+/// mixed-direction paragraphs or explicit `dir="rtl"` / `dir="ltr"` overrides.
+/// Returns `None` when the HTML is too large or empty.
+pub fn bidi_blocks(html: &str) -> Option<Vec<Block>> {
+    split_blocks(html, false, true)
+}
+
+fn is_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "p" | "div"
+            | "blockquote"
+            | "li"
+            | "ul"
+            | "ol"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "pre"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "main"
+            | "aside"
+            | "table"
+            | "tr"
+            | "td"
+            | "th"
+            | "dt"
+            | "dd"
+    )
+}
+
+fn is_void_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "br" | "hr"
+            | "img"
+            | "meta"
+            | "link"
+            | "input"
+            | "area"
+            | "base"
+            | "col"
+            | "embed"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PieceDir {
+    Ltr,
+    Rtl,
+    Auto(usize),
+}
+
+fn effective_dir(dir_stack: &[Option<PieceDir>]) -> Option<PieceDir> {
+    dir_stack.iter().rev().flatten().copied().next()
+}
+
+fn tag_explicit_dir(tag: &html5ever::tokenizer::Tag) -> Option<&'static str> {
+    let css = tag
+        .attrs
+        .iter()
+        .find(|a| &*a.name.local == "style")
+        .and_then(|a| crate::bidi::parse_css_direction(&a.value));
+    if css.is_some() {
+        return css;
+    }
+    tag.attrs
+        .iter()
+        .find(|a| &*a.name.local == "dir")
+        .and_then(|a| crate::bidi::parse_html_dir(&a.value))
+}
+
+fn resolve_explicit_rtl(explicit_dir: Option<PieceDir>, auto_dirs: &[Option<bool>]) -> Option<bool> {
+    match explicit_dir {
+        Some(PieceDir::Rtl) => Some(true),
+        Some(PieceDir::Ltr) => Some(false),
+        // Per the HTML spec, a neutral dir="auto" element resolves to LTR.
+        Some(PieceDir::Auto(id)) => Some(auto_dirs.get(id).copied().flatten().unwrap_or(false)),
+        None => None,
+    }
+}
+
+/// Upper bound on total fragment markup allocated across all pieces while
+/// splitting an HTML message, preventing quadratic blowup from large open
+/// ancestors (e.g. a huge `<a href>` wrapping hundreds of short paragraphs).
+const SPLIT_ALLOC_LIMIT: usize = HTML_LIMIT * 2;
+
+// Slint 1.19 supports one base size and one horizontal alignment per StyledText.
+// Split runs at image boundaries, preview font size changes, and block-level
+// direction boundaries, retaining the open ancestor stack (including inherited
+// `dir` attributes) on each side, then coalesce adjacent same-direction runs.
+fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>> {
     if html.len() > HTML_LIMIT {
         return None;
     }
+    struct RawPiece {
+        fragment: String,
+        src: String,
+        font_px: i32,
+        explicit_dir: Option<PieceDir>,
+    }
     let mut stack: Vec<(String, String)> = vec![];
+    let mut dir_stack: Vec<Option<PieceDir>> = vec![];
+    let mut auto_dirs: Vec<Option<bool>> = vec![];
+    let mut ol_next: Vec<Option<i64>> = vec![];
     let mut part = String::new();
-    let mut parts = vec![];
+    let mut part_has_text = false;
+    let mut parts: Vec<RawPiece> = vec![];
+    let mut total_bytes = 0usize;
+    let mut stack_bytes = 0usize;
     let mut sizes = vec![14];
-    let mut images = 0;
+    let mut images = 0usize;
+    let mut resizes = 0usize;
     let mut deep = false;
+    let flush_piece = |parts: &mut Vec<RawPiece>,
+                       total_bytes: &mut usize,
+                       deep: &mut bool,
+                       part: &mut String,
+                       part_has_text: &mut bool,
+                       stack: &[(String, String)],
+                       dir_stack: &[Option<PieceDir>],
+                       ol_next: &[Option<i64>],
+                       stack_bytes: usize,
+                       src: String,
+                       font_px: i32,
+                       explicit_dir: Option<PieceDir>| {
+        if total_bytes
+            .saturating_add(part.len())
+            .saturating_add(stack_bytes)
+            > SPLIT_ALLOC_LIMIT
+        {
+            *deep = true;
+            return;
+        }
+        for (n, _) in stack.iter().rev() {
+            part.push_str(&format!("</{n}>"));
+        }
+        *total_bytes = total_bytes.saturating_add(part.len());
+        parts.push(RawPiece {
+            fragment: std::mem::take(part),
+            src,
+            font_px,
+            explicit_dir,
+        });
+        for (((n, open), &dir), &next_ol) in stack.iter().zip(dir_stack).zip(ol_next) {
+            if n == "ol" {
+                if let Some(start) = next_ol {
+                    let dir_attr = match dir {
+                        Some(PieceDir::Rtl) => Some("rtl"),
+                        Some(PieceDir::Ltr) => Some("ltr"),
+                        Some(PieceDir::Auto(_)) => Some("auto"),
+                        None => None,
+                    };
+                    match (start != 1, dir_attr) {
+                        (true, Some(d)) => part.push_str(&format!("<ol start=\"{start}\" dir=\"{d}\">")),
+                        (true, None) => part.push_str(&format!("<ol start=\"{start}\">")),
+                        (false, Some(d)) => part.push_str(&format!("<ol dir=\"{d}\">")),
+                        (false, None) => part.push_str("<ol>"),
+                    }
+                    continue;
+                }
+            }
+            part.push_str(open);
+        }
+        if total_bytes.saturating_add(part.len()) > SPLIT_ALLOC_LIMIT {
+            *deep = true;
+        }
+        *part_has_text = false;
+    };
     tokens(html, |token| {
         if deep {
             return;
         }
         match token {
             Token::CharacterTokens(t) => {
-                part.push_str(&t.replace('&', "&amp;").replace('<', "&lt;"))
+                if let Some(PieceDir::Auto(id)) = effective_dir(&dir_stack) {
+                    if auto_dirs[id].is_none() {
+                        match crate::bidi::first_strong_dir(&t) {
+                            crate::bidi::TextDir::Rtl => auto_dirs[id] = Some(true),
+                            crate::bidi::TextDir::Ltr => auto_dirs[id] = Some(false),
+                            crate::bidi::TextDir::Neutral => {}
+                        }
+                    }
+                }
+                if !part_has_text && t.chars().any(|c| !c.is_whitespace()) {
+                    part_has_text = true;
+                }
+                let escaped = t.replace('&', "&amp;").replace('<', "&lt;");
+                if total_bytes.saturating_add(part.len()).saturating_add(escaped.len()) > SPLIT_ALLOC_LIMIT {
+                    deep = true;
+                    return;
+                }
+                part.push_str(&escaped);
             }
             Token::TagToken(tag) => {
                 let name = &*tag.name;
                 let resize = preview && name == "font";
                 let picture = source(&tag).filter(|_| images < COUNT);
                 if resize || picture.is_some() {
-                    if parts.len() >= 128 {
+                    if parts.len() >= 2048 || resizes + images >= 128 {
                         deep = true;
                         return;
                     }
-                    for (n, _) in stack.iter().rev() {
-                        part.push_str(&format!("</{n}>"));
+                    let dir = effective_dir(&dir_stack);
+                    if picture.is_some() && part_has_text {
+                        // Flush preceding text with its own enclosing direction before
+                        // emitting the image so an image with an explicit `dir` doesn't
+                        // override preceding text.
+                        flush_piece(
+                            &mut parts,
+                            &mut total_bytes,
+                            &mut deep,
+                            &mut part,
+                            &mut part_has_text,
+                            &stack,
+                            &dir_stack,
+                            &ol_next,
+                            stack_bytes,
+                            String::new(),
+                            *sizes.last().unwrap(),
+                            dir,
+                        );
+                        if deep {
+                            return;
+                        }
                     }
-                    parts.push((
-                        std::mem::take(&mut part),
+                    let img_dir = if picture.is_some() {
+                        match tag_explicit_dir(&tag) {
+                            Some("rtl") => Some(PieceDir::Rtl),
+                            Some("ltr") => Some(PieceDir::Ltr),
+                            Some("auto") => Some(PieceDir::Ltr),
+                            _ => dir,
+                        }
+                    } else {
+                        dir
+                    };
+                    flush_piece(
+                        &mut parts,
+                        &mut total_bytes,
+                        &mut deep,
+                        &mut part,
+                        &mut part_has_text,
+                        &stack,
+                        &dir_stack,
+                        &ol_next,
+                        stack_bytes,
                         picture.unwrap_or_default().to_owned(),
                         *sizes.last().unwrap(),
-                    ));
-                    for (_, open) in &stack {
-                        part.push_str(open);
+                        img_dir,
+                    );
+                    if deep {
+                        return;
                     }
                     if resize {
+                        resizes += 1;
                         if tag.kind == StartTag {
                             let size = tag
                                 .attrs
@@ -576,6 +850,26 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
                 } else if name == "img" {
                     return;
                 } else if tag.kind == StartTag {
+                    if is_block_tag(name) && part_has_text && parts.len() < 2048 {
+                        let dir = effective_dir(&dir_stack);
+                        flush_piece(
+                            &mut parts,
+                            &mut total_bytes,
+                            &mut deep,
+                            &mut part,
+                            &mut part_has_text,
+                            &stack,
+                            &dir_stack,
+                            &ol_next,
+                            stack_bytes,
+                            String::new(),
+                            *sizes.last().unwrap(),
+                            dir,
+                        );
+                        if deep {
+                            return;
+                        }
+                    }
                     let mut open = format!("<{name}");
                     if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "href") {
                         open.push_str(&format!(
@@ -586,31 +880,217 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
                                 .replace('>', "&gt;")
                         ));
                     }
+                    let ol_start = if name == "ol" {
+                        let start = tag
+                            .attrs
+                            .iter()
+                            .find(|a| &*a.name.local == "start")
+                            .and_then(|a| a.value.trim().parse::<i64>().ok())
+                            .unwrap_or(1);
+                        if start != 1 {
+                            open.push_str(&format!(" start=\"{start}\""));
+                        }
+                        Some(start)
+                    } else {
+                        None
+                    };
+                    let tag_dir_str = tag_explicit_dir(&tag)
+                        .or_else(|| (name == "bdi").then_some("auto"));
+                    if let Some(dir) = tag_dir_str {
+                        open.push_str(&format!(" dir=\"{dir}\""));
+                    }
+                    let tag_dir = tag_dir_str.map(|d| match d {
+                        "rtl" => PieceDir::Rtl,
+                        "ltr" => PieceDir::Ltr,
+                        _ => {
+                            let id = auto_dirs.len();
+                            auto_dirs.push(None);
+                            PieceDir::Auto(id)
+                        }
+                    });
                     open.push('>');
+                    if total_bytes.saturating_add(part.len()).saturating_add(open.len()) > SPLIT_ALLOC_LIMIT {
+                        deep = true;
+                        return;
+                    }
                     part.push_str(&open);
-                    if !matches!(name, "br" | "hr") {
+                    if name == "li" {
+                        // Track item count on the nearest enclosing list so `<ol>`
+                        // keeps continuous numbering when reopened after a split.
+                        for ((parent_name, _), next_ol) in stack.iter().rev().zip(ol_next.iter_mut().rev()) {
+                            if parent_name == "ol" {
+                                if let Some(n) = next_ol.as_mut() {
+                                    *n = n.saturating_add(1);
+                                }
+                                break;
+                            } else if parent_name == "ul" {
+                                break;
+                            }
+                        }
+                    }
+                    if !is_void_tag(name) {
+                        stack_bytes = stack_bytes.saturating_add(open.len() + name.len() + 3);
                         stack.push((name.to_owned(), open));
-                        deep = stack.len() > 128;
+                        dir_stack.push(tag_dir);
+                        ol_next.push(ol_start);
+                        deep = stack.len() > 128 || stack_bytes > SPLIT_ALLOC_LIMIT;
                     }
                 } else {
-                    part.push_str(&format!("</{name}>"));
-                    stack.pop();
+                    let closing_dir = effective_dir(&dir_stack);
+                    let close = format!("</{name}>");
+                    if total_bytes.saturating_add(part.len()).saturating_add(close.len()) > SPLIT_ALLOC_LIMIT {
+                        deep = true;
+                        return;
+                    }
+                    part.push_str(&close);
+                    if let Some(pos) = stack.iter().rposition(|(n, _)| n == name) {
+                        for (n, o) in stack.drain(pos..) {
+                            stack_bytes = stack_bytes.saturating_sub(o.len() + n.len() + 3);
+                        }
+                        dir_stack.truncate(pos);
+                        ol_next.truncate(pos);
+                    } else if let Some((n, o)) = stack.pop() {
+                        stack_bytes = stack_bytes.saturating_sub(o.len() + n.len() + 3);
+                        dir_stack.pop();
+                        ol_next.pop();
+                    }
+                    if is_block_tag(name) && part_has_text && parts.len() < 2048 {
+                        flush_piece(
+                            &mut parts,
+                            &mut total_bytes,
+                            &mut deep,
+                            &mut part,
+                            &mut part_has_text,
+                            &stack,
+                            &dir_stack,
+                            &ol_next,
+                            stack_bytes,
+                            String::new(),
+                            *sizes.last().unwrap(),
+                            closing_dir,
+                        );
+                    }
                 }
             }
             _ => {}
         }
     });
-    if deep || parts.is_empty() {
+    if deep {
         return None;
     }
-    parts.push((part, String::new(), *sizes.last().unwrap()));
+    if !bidi_mode && !preview && images == 0 {
+        return None;
+    }
+    if part_has_text || parts.is_empty() {
+        let dir = effective_dir(&dir_stack);
+        for (n, _) in stack.iter().rev() {
+            part.push_str(&format!("</{n}>"));
+        }
+        parts.push(RawPiece {
+            fragment: part,
+            src: String::new(),
+            font_px: *sizes.last().unwrap(),
+            explicit_dir: dir,
+        });
+    }
+    // Resolve each piece's direction (using the once-per-element `auto_dirs`
+    // results) and coalesce adjacent text-only pieces with matching `(rtl, font_px)`.
+    struct MergedPiece {
+        fragment: String,
+        src: String,
+        font_px: i32,
+        rtl: bool,
+        explicit: bool,
+        has_text: bool,
+    }
+    let mut merged: Vec<MergedPiece> = vec![];
+    for piece in parts {
+        let plain = crate::rich::plain(&piece.fragment);
+        let empty_text = plain.trim().is_empty();
+        if piece.src.is_empty() && empty_text {
+            continue;
+        }
+        let explicit_rtl = resolve_explicit_rtl(piece.explicit_dir, &auto_dirs);
+        if empty_text && !piece.src.is_empty() {
+            let rtl = explicit_rtl
+                .unwrap_or_else(|| merged.last().map(|p| p.rtl).unwrap_or_else(crate::i18n::is_rtl));
+            if let Some(prev) = merged.last_mut() {
+                if prev.src.is_empty() && (explicit_rtl.is_none() || prev.rtl == rtl) {
+                    prev.src = piece.src;
+                    continue;
+                }
+            }
+            merged.push(MergedPiece {
+                fragment: piece.fragment,
+                src: piece.src,
+                font_px: piece.font_px,
+                rtl,
+                explicit: explicit_rtl.is_some(),
+                has_text: false,
+            });
+            continue;
+        }
+        let rtl = explicit_rtl
+            .unwrap_or_else(|| crate::bidi::is_rtl_paragraph(&plain, crate::i18n::is_rtl()));
+        if let Some(prev) = merged.last_mut() {
+            if prev.src.is_empty() && piece.src.is_empty() && prev.rtl == rtl && prev.font_px == piece.font_px {
+                prev.fragment.push_str(&piece.fragment);
+                continue;
+            }
+        }
+        merged.push(MergedPiece {
+            fragment: piece.fragment,
+            src: piece.src,
+            font_px: piece.font_px,
+            rtl,
+            explicit: explicit_rtl.is_some(),
+            has_text: true,
+        });
+    }
+    if let Some(first_text_rtl) = merged.iter().find(|p| p.has_text).map(|p| p.rtl) {
+        for p in &mut merged {
+            if p.has_text {
+                break;
+            }
+            if !p.src.is_empty() && !p.explicit {
+                p.rtl = first_text_rtl;
+            }
+        }
+    }
+    if merged.is_empty() || merged.len() > 128 {
+        return None;
+    }
+    // If there are no images, no font resizes, and every paragraph resolved to
+    // the exact same direction, parse the untouched original HTML so list and
+    // blockquote structure is preserved verbatim.
+    if images == 0 && resizes == 0 && merged.len() == 1 {
+        let rtl = merged[0].rtl;
+        let markdown = crate::rich::markdown(html);
+        let is_markdown = markdown.is_some();
+        let text = markdown.unwrap_or_else(|| crate::rich::plain(html));
+        let lines = if text.is_empty() { 0 } else { 1 + text.matches('\n').count() };
+        if text.len() > crate::rich::MAX_LEN || lines > crate::rich::MAX_LINES {
+            return None;
+        }
+        return Some(vec![Block {
+            style: Default::default(),
+            label: crate::rich::plain(html),
+            failed: false,
+            font_px: 14,
+            text,
+            is_markdown,
+            src: String::new(),
+            pixels: None,
+            rtl,
+        }]);
+    }
     let (mut bytes, mut lines) = (0, 0);
     let mut blocks = vec![];
-    for (fragment, src, font_px) in parts {
-        let markdown = crate::rich::markdown(&fragment);
+    for piece in merged {
+        let markdown = crate::rich::markdown(&piece.fragment);
         let is_markdown = markdown.is_some();
-        let text = markdown.unwrap_or_else(|| crate::rich::plain(&fragment));
-        if preview && text.is_empty() && src.is_empty() {
+        let text = markdown.unwrap_or_else(|| crate::rich::plain(&piece.fragment));
+        if preview && text.is_empty() && piece.src.is_empty() {
             continue;
         }
         bytes += text.len();
@@ -622,15 +1102,17 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
         if bytes > crate::rich::MAX_LEN || lines > crate::rich::MAX_LINES {
             return None;
         }
+        let label = crate::rich::plain(&piece.fragment);
         blocks.push(Block {
             style: Default::default(),
-            label: crate::rich::plain(&fragment),
+            label,
             failed: false,
-            font_px,
+            font_px: piece.font_px,
             text,
             is_markdown,
-            src,
+            src: piece.src,
             pixels: None,
+            rtl: piece.rtl,
         });
     }
     Some(blocks)
@@ -641,18 +1123,21 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
     if html.trim().is_empty() {
         return vec![];
     }
-    let mut blocks = split_blocks(html, true)
+    let mut blocks = split_blocks(html, true, true)
         .or_else(|| layout(html).map(|layout| layout.blocks))
         .unwrap_or_else(|| {
+            let label = crate::rich::plain(html);
+            let rtl = crate::bidi::is_rtl_paragraph(&label, crate::i18n::is_rtl());
             vec![Block {
                 style: Default::default(),
-                label: String::new(),
+                label,
                 font_px: 14,
                 failed: false,
                 is_markdown: true,
-                text: crate::rich::markdown(html).unwrap_or_else(|| "Preview too long.".into()),
+                text: crate::rich::markdown(html).unwrap_or_else(|| crate::i18n::tr("Preview too long.").into()),
                 src: String::new(),
                 pixels: None,
+                rtl,
             }]
         });
     let mut cache = Cache::default();
@@ -2278,7 +2763,7 @@ fn version(html: &str, blocks: &[Block]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(html.as_bytes());
     for b in blocks {
-        hash.update([b.failed as u8, b.pixels.is_some() as u8]);
+        hash.update([b.failed as u8, b.pixels.is_some() as u8, b.rtl as u8, b.style.row_rtl as u8]);
         if let Some(image) = &b.pixels {
             hash.update(image.pixels.width().to_le_bytes());
             hash.update(image.pixels.height().to_le_bytes());
@@ -2336,7 +2821,7 @@ pub(crate) fn install_with_banner(
     ui.set_blocked_pictures(banner.blocked);
     ui.set_trusted_pictures(banner.trusted);
     ui.set_known_sender(banner.known_sender);
-    ui.set_picture_sender(banner.sender.into());
+    ui.set_picture_sender(crate::bidi::strip_bidi_controls(&banner.sender).into());
     ui.set_picture_block_reason(banner.block_reason.into());
     ui.set_failed_pictures(banner.failed_pictures);
     if banner.is_junk {
@@ -2707,7 +3192,7 @@ impl Worker {
                                     continue;
                                 }
                                 Ok(_) => {
-                                    "Check the sender address or the 1024-sender limit.".to_owned()
+                                    crate::i18n::tr("Check the sender address or the 1024-sender limit.").to_owned()
                                 }
                                 Err(e) => e.to_string(),
                             };
@@ -2716,7 +3201,7 @@ impl Worker {
                             }
                             let _ = ui.upgrade_in_event_loop(move |ui| {
                                 ui.set_status(
-                                    format!("Could not save picture permission. {error}").into(),
+                                    crate::i18n::tr1("Could not save picture permission. {}", &error).into(),
                                 );
                             });
                         }
@@ -2809,7 +3294,7 @@ impl Worker {
                         let mut report_err = |e: Box<dyn std::error::Error>| {
                             if read_error.is_none() {
                                 read_error =
-                                    Some(format!("Could not read picture permission. {e}"));
+                                    Some(crate::i18n::tr1("Could not read picture permission. {}", &e));
                             }
                         };
                         let key_pair = (job.account.clone(), job.sender.clone());
@@ -3148,7 +3633,7 @@ impl Worker {
                 if outcome.is_err() {
                     completed(false, true);
                     let _ = ui.upgrade_in_event_loop(|ui| {
-                        ui.set_status("Could not display picture.".into())
+                        ui.set_status(crate::i18n::tr("Could not display picture.").into())
                     });
                 }
             }
@@ -3166,7 +3651,7 @@ impl Worker {
         let sender = sender.trim().to_lowercase();
         self.changes
             .send(PermissionOp::Pictures(account, sender, allow))
-            .map_err(|_| "Picture worker unavailable.")?;
+            .map_err(|_| crate::i18n::tr("Picture worker unavailable."))?;
         let _ = self.wake.try_send(());
         Ok(())
     }

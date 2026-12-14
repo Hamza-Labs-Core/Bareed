@@ -116,9 +116,19 @@ pub(crate) fn attribute(
     (!attr.is_empty() && attr.len() <= 384).then_some(attr)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum HtmlDir {
+    Ltr,
+    Rtl,
+    /// `dir="auto"` referencing an index in `Flow::auto_dirs` so every fragment
+    /// (text and pictures) inside the same auto element shares one resolved direction.
+    Auto(usize),
+}
+
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct Style {
     pub size: i32,
+    /// 0 = auto (unspecified), 1 = center, 2 = right, 3 = explicit left.
     pub align: i32,
     pub bg: Option<u32>,
     pub fg: Option<u32>,
@@ -131,16 +141,43 @@ pub(super) struct Style {
     pub row: usize,
     pub cell: usize,
     pub button: bool,
+    /// Inherited explicit HTML `dir` attribute or CSS `direction` (`Ltr`, `Rtl`, or `Auto(id)`).
+    pub dir: Option<HtmlDir>,
+    /// Enclosing `<table>`/`<tr>` direction (resolved after tokenization for `Auto`).
+    pub row_dir: Option<HtmlDir>,
+    /// True when the enclosing `<table>`/`<tr>` direction is RTL.
+    pub row_rtl: bool,
 }
 
 impl Style {
-    fn set(&mut self, key: &str, value: &str) {
-        match key {
+    fn set(&mut self, key: &str, value: &str, auto_dirs: &mut Vec<Option<bool>>, explicit_dir: &mut bool) {
+        match key.trim().to_ascii_lowercase().as_str() {
             "align" | "text-align" => {
-                self.align = match value {
+                self.align = match value.trim().to_ascii_lowercase().as_str() {
                     "center" => 1,
                     "right" => 2,
+                    "left" => 3,
                     _ => 0,
+                }
+            }
+            "dir" => {
+                if let Some(d) = crate::bidi::parse_html_dir(value) {
+                    *explicit_dir = true;
+                    self.dir = Some(match d {
+                        "rtl" => HtmlDir::Rtl,
+                        "ltr" => HtmlDir::Ltr,
+                        _ => {
+                            let id = auto_dirs.len();
+                            auto_dirs.push(None);
+                            HtmlDir::Auto(id)
+                        }
+                    });
+                }
+            }
+            "direction" => {
+                if let Some(d) = crate::bidi::parse_css_direction_value(value) {
+                    *explicit_dir = true;
+                    self.dir = Some(if d == "rtl" { HtmlDir::Rtl } else { HtmlDir::Ltr });
                 }
             }
             "color" => self.fg = color(value),
@@ -166,7 +203,7 @@ impl Style {
         }
     }
 
-    fn child(mut self, tag: &html5ever::tokenizer::Tag) -> Self {
+    fn child(mut self, tag: &html5ever::tokenizer::Tag, auto_dirs: &mut Vec<Option<bool>>) -> Self {
         let name = &*tag.name;
         if name == "th" {
             self.align = 1
@@ -189,17 +226,27 @@ impl Style {
         if name == "blockquote" {
             self.horizontal = (self.horizontal + 16).min(48)
         }
+        let mut explicit_dir = false;
         for attr in &tag.attrs {
-            self.set(&attr.name.local, &attr.value);
+            self.set(&attr.name.local, &attr.value, auto_dirs, &mut explicit_dir);
         }
         for key in ["class", "style"] {
             if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == key) {
                 for rule in a.value.split(';') {
                     if let Some((k, v)) = rule.split_once(':') {
-                        self.set(k, v)
+                        self.set(k, v, auto_dirs, &mut explicit_dir)
                     }
                 }
             }
+        }
+        if name == "bdi" && !explicit_dir {
+            let id = auto_dirs.len();
+            auto_dirs.push(None);
+            self.dir = Some(HtmlDir::Auto(id));
+        }
+        if matches!(name, "table" | "tr") {
+            self.row_dir = self.dir;
+            self.row_rtl = matches!(self.dir, Some(HtmlDir::Rtl));
         }
         self.button = name == "a"
             && self.bg.is_some()
@@ -247,6 +294,7 @@ fn ink(style: Style, paper: u32) -> slint::Color {
 #[derive(Default)]
 struct Flow {
     stack: Vec<(String, String, Style, bool)>,
+    auto_dirs: Vec<Option<bool>>,
     html: String,
     blocks: Vec<Block>,
     bytes: usize,
@@ -277,6 +325,13 @@ impl Flow {
             if self.lines > crate::rich::MAX_LINES {
                 return None;
             }
+            let rtl = match style.dir {
+                Some(HtmlDir::Rtl) => true,
+                Some(HtmlDir::Ltr) => false,
+                // Auto(id) is finalized once tokenization completes in `layout`.
+                Some(HtmlDir::Auto(_)) => false,
+                None => crate::bidi::is_rtl_paragraph(&label, crate::i18n::is_rtl()),
+            };
             self.blocks.push(Block {
                 style,
                 font_px: if style.size == 0 { 14 } else { style.size },
@@ -286,12 +341,21 @@ impl Flow {
                 src: String::new(),
                 pixels: None,
                 failed: false,
+                rtl,
             });
         }
         if let Some((src, style)) = image {
+            let rtl = match style.dir {
+                Some(HtmlDir::Rtl) => true,
+                Some(HtmlDir::Ltr) => false,
+                // Auto(id) and None images are finalized in `layout` after all
+                // enclosing auto elements and text blocks have been resolved.
+                Some(HtmlDir::Auto(_)) | None => false,
+            };
             self.blocks.push(Block {
                 src: src.to_owned(),
                 style,
+                rtl,
                 ..Block::plain(String::new())
             });
         }
@@ -308,15 +372,26 @@ impl Flow {
     }
     fn push(&mut self, token: Token) -> Option<()> {
         match token {
-            Token::CharacterTokens(t) => self
-                .html
-                .push_str(&t.replace('&', "&amp;").replace('<', "&lt;")),
+            Token::CharacterTokens(t) => {
+                if let Some(HtmlDir::Auto(id)) = self.current().dir {
+                    if self.auto_dirs[id].is_none() {
+                        match crate::bidi::first_strong_dir(&t) {
+                            crate::bidi::TextDir::Rtl => self.auto_dirs[id] = Some(true),
+                            crate::bidi::TextDir::Ltr => self.auto_dirs[id] = Some(false),
+                            crate::bidi::TextDir::Neutral => {}
+                        }
+                    }
+                }
+                self.html
+                    .push_str(&t.replace('&', "&amp;").replace('<', "&lt;"));
+            }
             Token::TagToken(tag) => {
                 let name = &*tag.name;
                 if name == "img" {
                     if let Some(src) = super::source(&tag).filter(|_| self.images < super::COUNT) {
                         self.images += 1;
-                        self.flush(Some((src, self.current().child(&tag))))?;
+                        let style = self.current().child(&tag, &mut self.auto_dirs);
+                        self.flush(Some((src, style)))?;
                     }
                 } else if matches!(name, "br" | "hr") {
                     self.html.push_str(&format!("<{name}>"))
@@ -324,7 +399,7 @@ impl Flow {
                     if self.stack.len() >= 96 {
                         return None;
                     }
-                    let mut style = self.current().child(&tag);
+                    let mut style = self.current().child(&tag, &mut self.auto_dirs);
                     if style.size == 0 {
                         style.size = 14
                     }
@@ -408,12 +483,13 @@ pub(crate) fn uses_layout(html: &str) -> bool {
                     || style.align != 0
                     || style.horizontal != 0
                     || style.authored_padding
+                    || style.row_rtl
                     || b.font_px != 14
             })
         })
 }
 
-pub(super) fn layout(html: &str) -> Option<Vec<Block>> {
+pub(crate) fn layout(html: &str) -> Option<Vec<Block>> {
     let mut flow = Flow::default();
     let mut ok = Some(());
     tokens(html, |t| {
@@ -423,6 +499,38 @@ pub(super) fn layout(html: &str) -> Option<Vec<Block>> {
     });
     ok?;
     flow.flush(None)?;
+    // 1. Finalize once-per-element `dir="auto"` directions (neutral falls back
+    //    to LTR per the HTML spec) for both row direction and block direction.
+    for b in &mut flow.blocks {
+        if let Some(HtmlDir::Auto(id)) = b.style.row_dir {
+            b.style.row_rtl = flow.auto_dirs.get(id).copied().flatten().unwrap_or(false);
+        }
+        if let Some(HtmlDir::Auto(id)) = b.style.dir {
+            b.rtl = flow.auto_dirs.get(id).copied().flatten().unwrap_or(false);
+        }
+    }
+    // 2. Finalize images with no explicit `dir` (not Ltr/Rtl/Auto): inherit an
+    //    RTL row, else the preceding text block, else the first subsequent text
+    //    block (for header logos), else the UI language.
+    let first_text_rtl = flow
+        .blocks
+        .iter()
+        .find(|b| !b.label.trim().is_empty())
+        .map(|b| b.rtl);
+    let mut last_text_rtl: Option<bool> = None;
+    for b in &mut flow.blocks {
+        if !b.label.trim().is_empty() {
+            last_text_rtl = Some(b.rtl);
+        } else if !b.src.is_empty() && b.style.dir.is_none() {
+            b.rtl = if b.style.row != 0 && b.style.row_rtl {
+                true
+            } else {
+                last_text_rtl
+                    .or(first_text_rtl)
+                    .unwrap_or_else(crate::i18n::is_rtl)
+            };
+        }
+    }
     let bytes: usize = flow.blocks.iter().map(|b| b.text.len()).sum();
     (!flow.blocks.is_empty() && bytes <= crate::rich::MAX_LEN).then_some(flow.blocks)
 }
@@ -447,6 +555,7 @@ fn cell(b: Block, share: f32) -> crate::BodyCell {
         picture: block.picture,
         failed: block.failed,
         font_px: block.font_px,
+        rtl: block.rtl,
         align: style.align,
         background: style
             .bg
@@ -484,6 +593,7 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
         let count = group.len();
         let specified: i32 = group.iter().map(|b| b.style.percent).sum();
         let auto = group.iter().filter(|b| b.style.percent == 0).count();
+        let row_rtl = simple && group.first().is_some_and(|b| b.style.row_rtl);
         let mut cells = vec![];
         for b in group {
             let share = if !simple {
@@ -498,8 +608,12 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
                 1. / count as f32
             };
             let bg = b.style.bg;
+            let cell_rtl = b.rtl;
             cells.push(cell(b, share));
             if !simple || cells.len() == count {
+                if row_rtl {
+                    cells.reverse();
+                }
                 out.push(crate::BodyBlock {
                     gap: if out.is_empty() || (bg.is_some() && bg == previous_bg) {
                         0
@@ -507,6 +621,7 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
                         6
                     },
                     cells: crate::workspace::model(std::mem::take(&mut cells)),
+                    rtl: if simple { row_rtl || cell_rtl } else { cell_rtl },
                     ..Default::default()
                 });
                 previous_bg = bg;
