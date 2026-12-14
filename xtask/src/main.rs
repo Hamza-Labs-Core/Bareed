@@ -36,7 +36,7 @@ const USAGE: &str = "usage: cargo xtask <task>
   smoke                   start target/release/bareed-desktop on an empty profile
   sums <dir>              write <dir>/SHA256SUMS.txt
   version                 print the version in Cargo.toml
-  site [version]          point website/index.html at a version's downloads (default: Cargo.toml)
+  site [version]          point the website's pages at a version's downloads (default: Cargo.toml)
   sign <dir>              sign website/release.json (key hex in BAREED_RELEASE_KEY)
   sign-legacy <dir>       sign website/update.json with the local Windows key
   verify-feed             check both feeds' signatures and the download links
@@ -449,13 +449,23 @@ fn download_url(version: &str, target: &str) -> String {
     format!("{REPO}/releases/download/v{version}/{file}")
 }
 
-/// Rewrite the release links and version labels in website/index.html.
+/// The website's pages that carry the release links and version labels.
+const PAGES: [&str; 2] = ["website/index.html", "website/ar/index.html"];
+
+/// Rewrite the release links and version labels in every website page.
 fn site(version: &str) -> Result {
-    let path = "website/index.html";
-    let html = fs::read_to_string(path)?;
+    for path in PAGES {
+        let html = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        fs::write(path, point_at(&html, version).map_err(|e| format!("{path}: {e}"))?)?;
+    }
+    println!("website points at {version}");
+    Ok(())
+}
+
+/// Replace every "v<old>" release tag and "BareedSetup-<old>-" file name.
+fn point_at(html: &str, version: &str) -> Result<String> {
     let mut out = String::with_capacity(html.len());
-    let mut rest = html.as_str();
-    // Replace every "v<old>" release tag and "BareedSetup-<old>-" file name.
+    let mut rest = html;
     while let Some(i) = rest.find(|c| c == 'v' || c == 'B') {
         out += &rest[..i];
         rest = &rest[i..];
@@ -475,12 +485,10 @@ fn site(version: &str) -> Result {
     out += rest;
     for t in TARGETS {
         if !out.contains(&download_url(version, t)) {
-            return Err(format!("index.html has no download link for {t}").into());
+            return Err(format!("no download link for {t}").into());
         }
     }
-    fs::write(path, out)?;
-    println!("website points at {version}");
-    Ok(())
+    Ok(out)
 }
 
 fn manifest(dir: &Path, version: &str) -> Result<String> {
@@ -535,10 +543,12 @@ fn check_feed(feed: &str, public: &str) -> Result<String> {
 fn verify_feed() -> Result {
     let legacy = check_feed(LEGACY_FEED, "packaging/update.pub")?;
     let version = check_feed(FEED, "packaging/release.pub")?;
-    let html = fs::read_to_string("website/index.html")?;
-    for t in TARGETS {
-        if !html.contains(&download_url(&version, t)) {
-            return Err(format!("index.html has no {version} download link for {t}").into());
+    for path in PAGES {
+        let html = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        for t in TARGETS {
+            if !html.contains(&download_url(&version, t)) {
+                return Err(format!("{path} has no {version} download link for {t}").into());
+            }
         }
     }
     println!("feeds verified: release {version}, legacy {legacy}");
@@ -613,6 +623,23 @@ mod tests {
         let bytes = [0u8, 1, 0xab, 0xff];
         assert_eq!(unhex::<4>(&hex(&bytes)).unwrap(), bytes);
         assert!(unhex::<4>("00").is_err());
+    }
+
+    #[test]
+    fn site_rewrites_release_links_in_every_language() {
+        let links: String = TARGETS.iter().map(|t| format!("<a href=\"{}\">", download_url("0.6.29", t))).collect();
+        for (page, kept) in [
+            (format!("<span>v0.6.29</span><p>Draft v3, version 2.0 and vivid 1.2.3</p>{links}"), "<p>Draft v3, version 2.0 and vivid 1.2.3</p>"),
+            (format!("<span dir=\"ltr\">v0.6.29</span><p>تنزيل بريد</p>{links}"), "<p>تنزيل بريد</p>"),
+        ] {
+            let out = point_at(&page, "0.6.30").unwrap();
+            assert!(!out.contains("0.6.29"), "{out}");
+            assert!(out.contains("v0.6.30</span>") && out.contains(kept), "{out}");
+            for t in TARGETS {
+                assert!(out.contains(&download_url("0.6.30", t)));
+            }
+        }
+        assert!(point_at("<p>No links</p>", "0.6.30").is_err());
     }
 
     #[test]
