@@ -1392,6 +1392,7 @@ impl Store {
             }
             found.sort();
             found.dedup_by(|a, b| a.0 == b.0);
+            found.sort_by_cached_key(|(id, _, _)| Self::record_key(account, "Mail", id));
             // Lock all record keys up front in sorted order before acquiring any
             // shared index/counter locks so concurrent single-message writers cannot AB-BA deadlock.
             let mut locked = Vec::with_capacity(found.len());
@@ -1719,6 +1720,24 @@ impl Store {
     }
     fn record_key(account: &str, kind: &str, id: &str) -> Vec<u8> {
         key(&["record", account, kind, id])
+    }
+    /// Match folder jobs' encoded record order. Each ID is length-prefixed,
+    /// so comparing raw IDs can reverse the lock order for different lengths.
+    fn lock_mail_pair<T, E>(
+        account: &str,
+        mk: &[u8],
+        other: Option<String>,
+        mut lock: impl FnMut(&[u8]) -> std::result::Result<T, E>,
+    ) -> std::result::Result<(T, Option<(String, T)>), E> {
+        let Some(other) = other else { return Ok((lock(mk)?, None)) };
+        let dest = Self::record_key(account, "Mail", &other);
+        let (ours, theirs) = if dest.as_slice() < mk {
+            let theirs = lock(&dest)?;
+            (lock(mk)?, theirs)
+        } else {
+            (lock(mk)?, lock(&dest)?)
+        };
+        Ok((ours, Some((other, theirs))))
     }
     #[cfg(test)]
     pub fn seed(&self) -> Result<()> {
@@ -2909,9 +2928,10 @@ impl Store {
     /// up front before acquiring shared counter locks, as every bulk change does.
     fn index_batch(&self, batch: &[(String, String)]) -> Result<()> {
         let mut batch = batch.to_vec();
-        batch.sort();
+        batch.sort_by_cached_key(|(account, id)| Self::record_key(account, "Mail", id));
         batch.dedup();
         let mut acct_names: Vec<&str> = batch.iter().map(|(a, _)| a.as_str()).collect();
+        acct_names.sort_unstable();
         acct_names.dedup();
         let locks: Vec<_> = acct_names
             .iter()
@@ -3199,11 +3219,12 @@ impl Store {
     /// the local IMAP classifier for legacy IMAP/Proton messages.
     fn index_focused_batch(&self, batch: &[(String, String)]) -> Result<()> {
         let mut batch = batch.to_vec();
-        batch.sort();
+        batch.sort_by_cached_key(|(account, id)| Self::record_key(account, "Mail", id));
         batch.dedup();
         // Hold shared lifecycle locks in sorted account order so account removal
         // cannot race this batch and leave orphan tab index entries behind.
         let mut acct_names: Vec<&str> = batch.iter().map(|(a, _)| a.as_str()).collect();
+        acct_names.sort_unstable();
         acct_names.dedup();
         let locks: Vec<_> = acct_names
             .iter()
@@ -3577,7 +3598,7 @@ impl Store {
             return Err("Unknown conversation action".into());
         }
         let mut ids = ids.to_vec();
-        ids.sort();
+        ids.sort_by_cached_key(|id| Self::record_key(account, "Mail", id));
         ids.dedup();
         self.retrying(|| {
             let tx = self.tx();
@@ -3690,6 +3711,7 @@ impl Store {
                 // wakes its targeted lookup immediately so it settles before
                 // replaying the action.
                 let marker = key(&["recheck", account, id]);
+                // Every recheck writer holds the same Mail record lock, so tx.get is safe here.
                 if let Some(bytes) = tx.get(&marker)? {
                     let existing = self.unpack(&bytes)?;
                     if existing["discarded"] == true {
@@ -4671,7 +4693,7 @@ impl Store {
         if ids.is_empty() {
             return Ok(0);
         }
-        ids.sort();
+        ids.sort_by_cached_key(|id| Self::record_key(account, "Mail", id));
         ids.dedup();
         let mut total_changed = 0usize;
         for chunk in ids.chunks(batch_size.max(1)) {
@@ -5616,7 +5638,7 @@ impl Store {
                 next.messages_done = true;
                 next.cursor = None;
             }
-            msg_ids.sort();
+            msg_ids.sort_by_cached_key(|id| Self::record_key(account, "Mail", id));
             let batch_affected = self.retrying(|| {
                 let tx = self.tx();
                 let provider = self.provider_of_tx(&tx, account)?;
@@ -7108,7 +7130,7 @@ impl Store {
             let mk = Self::record_key(account, "Mail", id);
             let rk = key(&["remote", account, remote]);
             // Resolve `rk` optimistically, then pre-lock both `id` and any owner
-            // of `remote` in sorted Mail-ID order BEFORE locking `rk`, so `ack`
+            // of `remote` in encoded Mail key order BEFORE locking `rk`, so `ack`
             // never takes `A -> remote -> B` against `merge_remote`/`remove_remote`'s
             // `B -> remote`.
             let hinted_other = if !remote.is_empty() {
@@ -7120,19 +7142,9 @@ impl Store {
                 None
             };
             after_lookup();
-            let (record, prelocked) = match hinted_other {
-                Some(other) if other.as_str() < id => {
-                    let theirs = tx.get_for_update(Self::record_key(account, "Mail", &other), true)?;
-                    let ours = tx.get_for_update(&mk, true)?;
-                    (ours, Some((other, theirs)))
-                }
-                Some(other) => {
-                    let ours = tx.get_for_update(&mk, true)?;
-                    let theirs = tx.get_for_update(Self::record_key(account, "Mail", &other), true)?;
-                    (ours, Some((other, theirs)))
-                }
-                None => (tx.get_for_update(&mk, true)?, None),
-            };
+            let (record, prelocked) = Self::lock_mail_pair(account, &mk, hinted_other, |key| {
+                tx.get_for_update(key, true)
+            })?;
             #[cfg(test)]
             if let Some(hook) = self.ack_hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 hook(cur_attempt);
@@ -7150,8 +7162,8 @@ impl Store {
             let archive = pending["action"]["type"] == "move"
                 && (pending["action"]["archiveAll"] == true
                     || crate::provider::imap::archive_move(&config, &pending["action"]));
-            if archive && (remote.is_empty() || prelocked.is_some()) {
-                let msg = self.unpack(record.as_deref().ok_or("Pending message disappeared")?)?;
+            if let Some(bytes) = record.as_deref().filter(|_| archive && (remote.is_empty() || prelocked.is_some())) {
+                let msg = self.unpack(bytes)?;
                 let other = prelocked.as_ref().map(|(dest, _)| dest.as_str());
                 let copy = prelocked.as_ref().and_then(|(_, row)| row.as_deref());
                 let edits = self.archive_edits(&tx, account, id, k, other)?;
@@ -8086,7 +8098,7 @@ impl Store {
             let mk = Self::record_key(account, "Mail", id);
             let rk = key(&["remote", account, &remote]);
             // Resolve `rk` optimistically, then pre-lock both `id` and any owner
-            // of `remote` in sorted Mail-ID order BEFORE locking `rk`, so `settle`
+            // of `remote` in encoded Mail key order BEFORE locking `rk`, so `settle`
             // never takes `A -> remote -> B` against `merge_remote`/`remove_remote`'s
             // `B -> remote`. If ownership changes before locking `rk`, retry via
             // `RemoteChanged`.
@@ -8098,19 +8110,9 @@ impl Store {
             } else {
                 None
             };
-            let (record, prelocked) = match hinted_other {
-                Some(other) if other.as_str() < id => {
-                    let theirs = tx.get_for_update(Self::record_key(account, "Mail", &other), true)?;
-                    let ours = tx.get_for_update(&mk, true)?;
-                    (ours, Some((other, theirs)))
-                }
-                Some(other) => {
-                    let ours = tx.get_for_update(&mk, true)?;
-                    let theirs = tx.get_for_update(Self::record_key(account, "Mail", &other), true)?;
-                    (ours, Some((other, theirs)))
-                }
-                None => (tx.get_for_update(&mk, true)?, None),
-            };
+            let (record, prelocked) = Self::lock_mail_pair(account, &mk, hinted_other, |key| {
+                tx.get_for_update(key, true)
+            })?;
             let Some(bytes) = record else {
                 tx.delete(marker)?;
                 self.commit(tx)?;
@@ -8973,6 +8975,44 @@ mod conversation_write_tests {
         json!({"folder":"Inbox","subject":"Trip","isRead":false,"categories":[],"from":{"emailAddress":{"address":"a@x.test"}},
             "body":{"content":"Hi"},"receivedDateTime":format!("2026-12-10T{hour:02}:00:00Z"),
             "internetMessageId":own,"inReplyTo":parent,"references":parent})
+    }
+
+    #[test]
+    fn mail_pair_locks_match_folder_job_order_for_unequal_id_lengths() {
+        for (id, other) in [("10", "2"), ("2", "10"), ("10", "11"), ("11", "10")] {
+            let mk = Store::record_key("a", "Mail", id);
+            let dest = Store::record_key("a", "Mail", other);
+            let mut expected = [mk.clone(), dest.clone()];
+            expected.sort();
+            let mut acquired = Vec::new();
+            let (ours, theirs) = Store::lock_mail_pair("a", &mk, Some(other.to_owned()), |key| {
+                acquired.push(key.to_vec());
+                Ok::<_, std::convert::Infallible>(key.to_vec())
+            }).unwrap();
+            assert_eq!(acquired, expected);
+            assert_eq!(ours, mk);
+            assert_eq!(theirs, Some((other.to_owned(), dest)));
+        }
+    }
+
+    #[test]
+    fn imap_archive_ack_drops_orphan_receipt_without_retiring_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut m = mail("<trip@x>", "", 10);
+        store.merge_remote("a", "in", &m, &[]).unwrap();
+        m["folder"] = json!("All");
+        store.merge_remote("a", "all", &m, &[]).unwrap();
+        let id = store.remote_id("a", "in").unwrap().unwrap();
+        let dest = store.remote_id("a", "all").unwrap().unwrap();
+        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        let receipt = store.pending("a").unwrap()[0].0.clone();
+        store.db.delete(Store::record_key("a", "Mail", &id)).unwrap();
+        assert!(store.ack("a", &id, &receipt, "all").unwrap());
+        assert_eq!(store.remote_id("a", "all").unwrap(), Some(dest));
+        for family in ["pending", "pending-message", "dirty"] {
+            assert!(!store.has_keys(family, "a"));
+        }
     }
 
     #[test]
