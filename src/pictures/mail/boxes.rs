@@ -22,25 +22,32 @@ pub(super) struct Element {
     style: Style,
     children: Vec<Node>,
     contains_table: bool,
+    contains_button: bool,
 }
 
 #[derive(Clone, Copy, Default)]
 struct Edges {
     padding: [i32; 4],
     margin: [i32; 4],
+    separated: bool,
 }
 
 impl Edges {
     fn add(&mut self, s: Style) {
+        for (i, n) in [s.before, s.right, s.after, s.left].into_iter().enumerate() {
+            if i % 2 == 0 && self.padding[i] == 0 && !self.separated {
+                self.margin[i] = self.margin[i].max(n);
+            } else {
+                self.margin[i] += n;
+            }
+        }
         for (i, n) in [s.vertical, s.pad_right, s.pad_bottom, s.horizontal]
             .into_iter()
             .enumerate()
         {
             self.padding[i] += n;
         }
-        for (i, n) in [s.before, s.right, s.after, s.left].into_iter().enumerate() {
-            self.margin[i] += n;
-        }
+        self.separated |= s.border > 0;
     }
     fn clear(&mut self, side: usize) {
         self.padding[side] = 0;
@@ -58,12 +65,15 @@ struct Context {
     column: Option<Frame>,
     band: Option<Frame>,
     cell: Option<Frame>,
+    inner: Option<Frame>,
     siblings: bool,
 }
 
 impl Frame {
     fn new(s: Style, edges: Edges) -> Self {
         Self {
+            owner: s.owner,
+            margin: edges.margin,
             cell: s.cell,
             row: s.row,
             table: s.table,
@@ -105,11 +115,17 @@ impl Node {
             || children
                 .iter()
                 .any(|n| matches!(n,Node::Box(b) if b.contains_table));
+        let contains_button = kind == Kind::Inline
+            || (kind != Kind::Table
+                && children
+                    .iter()
+                    .any(|n| matches!(n, Node::Box(b) if b.contains_button)));
         nodes.push(Self::Box(Box::new(Element {
             kind,
             style,
             children,
             contains_table,
+            contains_button,
         })));
     }
 }
@@ -118,55 +134,83 @@ impl Element {
     fn layout(&self, blocks: &mut [Block], mut ctx: Context) {
         let mut s = self.style;
         if !s.authored_padding {
-            // Default paragraph spacing yields to an enclosing authored inset.
-            if ctx.edges.padding[0] != 0 {
+            // Paragraph defaults yield to the containing inset. They are
+            // not part of the padding of a button inside the paragraph.
+            if ctx.edges.padding[0] != 0 || self.contains_button {
                 s.vertical = 0;
             }
-            if ctx.edges.padding[2] != 0 {
+            if ctx.edges.padding[2] != 0 || self.contains_button {
                 s.pad_bottom = 0;
             }
         }
         ctx.edges.add(s);
-        let child_button = self
-            .children
-            .iter()
-            .any(|n| matches!(n,Node::Box(b) if b.kind==Kind::Inline));
-        let is_cell = self.kind == Kind::Cell;
-        let owns_table = is_cell && self.contains_table;
-        let needs_surface = s.backdrop != 0 || s.cell_height != 0 || s.radius != 0 || s.border != 0;
-        if owns_table && (ctx.siblings || needs_surface || self.children.len() > 1) {
-            let f = Frame::new(s, ctx.edges);
-            if ctx.siblings || ctx.band.is_some() {
-                ctx.column = Some(f);
-            } else {
-                ctx.band = Some(f);
-            }
-            ctx.edges = Edges::default();
-            ctx.cell = None;
-        } else if is_cell
-            && !owns_table
-            && (self.children.len() > 1
-                || (child_button
-                    && (needs_surface || ctx.edges.padding != [0; 4] || s.bg.is_some())))
-        {
-            // Keep a column's geometry independent of its first run. An
-            // unresolved image may disappear without taking this box away.
-            ctx.cell = Some(Frame::new(s, ctx.edges));
-            ctx.edges.padding = [0; 4];
-        } else if self.kind == Kind::Block
-            && self.children.len() > 1
+        let padded = ctx.edges.padding != [0; 4];
+        let painted = s.bg.is_some() && s.bg != s.outer;
+        let decorated = s.backdrop != 0 || s.cell_height != 0 || s.radius != 0 || s.border != 0;
+        let cell = self.kind == Kind::Cell;
+        let wrapper = cell
+            && padded
+            && painted
+            && self.children.len() == 1
+            && matches!(&self.children[0], Node::Box(b) if b.kind==Kind::Block && b.style.bg!=s.bg && !b.contains_button);
+        let table_surface = cell
+            && self.contains_table
+            && (ctx.siblings || decorated || self.children.len() > 1 || (painted && padded));
+        let button_parent = matches!(self.kind, Kind::Block | Kind::Cell)
+            && self.contains_button
+            && self.children.len() == 1
+            && !self.contains_table
+            && (padded || decorated || painted);
+        let child_art = self.kind == Kind::Block
             && s.cell != 0
             && s.backdrop != 0
-            && s.backdrop != s.cell_backdrop
-        {
+            && s.backdrop != s.cell_backdrop;
+        // Adjacent image links form an inline row. A transparent wrapper
+        // must not create a separate vertical stack around each badge.
+        let badges = cell
+            && !padded
+            && !decorated
+            && !painted
+            && self.children.iter().all(|node| match node {
+                Node::Box(b) if b.kind == Kind::Inline => {
+                    matches!(b.children.as_slice(),[Node::Run(i)] if !blocks[*i].src.is_empty())
+                }
+                _ => false,
+            });
+        let group = cell
+            && !badges
+            && !self.contains_table
+            && (self.children.len() > 1
+                || (decorated
+                    && matches!(&self.children[0], Node::Box(b) if b.style.backdrop!=s.backdrop && b.style.backdrop!=0)));
+        if table_surface || wrapper || button_parent || group || child_art {
             let mut f = Frame::new(s, ctx.edges);
-            if let Some(parent) = ctx.cell {
-                for (p, extra) in f.padding.iter_mut().zip(parent.padding) {
-                    *p += extra;
+            // A column owns the row identity and width. A descendant can
+            // introduce another paint surface but cannot change either.
+            if let Some(parent) = ctx.inner.or(ctx.cell).or(ctx.column).or(ctx.band) {
+                if f.backdrop == parent.backdrop {
+                    f.backdrop = 0;
+                }
+                if f.paper == parent.paper {
+                    f.paper = None;
                 }
             }
-            ctx.cell = Some(f);
-            ctx.edges.padding = [0; 4];
+            if ctx.column.is_some() || ctx.cell.is_some() {
+                if ctx.inner.is_none() {
+                    ctx.inner = Some(f);
+                    ctx.edges = Edges::default();
+                }
+            } else if table_surface || wrapper {
+                if ctx.siblings || ctx.band.is_some() {
+                    ctx.column = Some(f);
+                } else {
+                    ctx.band = Some(f);
+                }
+                ctx.edges = Edges::default();
+            } else {
+                ctx.cell = Some(f);
+                ctx.edges = Edges::default();
+            }
         }
         let horizontal = self.kind == Kind::Row;
         for (i, child) in self.children.iter().enumerate() {
@@ -199,23 +243,8 @@ impl Context {
             self.edges.add(*s);
         }
         self.edges.apply(s);
-        if let Some(c) = self.cell {
-            s.owns_column = true;
-            [
-                s.cell_pad_y,
-                s.cell_pad_right,
-                s.cell_pad_bottom,
-                s.cell_pad_x,
-            ] = c.padding;
-            s.cell_bg = c.paper;
-            s.cell_radius = c.radius;
-            s.cell_width = c.fixed;
-            s.cell_height = c.height;
-            s.cell_border = c.border;
-            s.cell_stroke = c.stroke;
-            s.cell_backdrop = c.backdrop;
-            s.cell_repeat = c.repeat;
-        }
+        s.surface = self.cell;
+        s.inner_frame = self.inner;
         s.frame = self.band;
         s.column_frame = self.column;
         if let Some(c) = self.column {
@@ -232,15 +261,8 @@ impl Context {
             s.spacing = c.spacing;
             s.percent = c.percent;
         }
-        for f in [self.band, self.column].into_iter().flatten() {
-            if s.backdrop == f.backdrop {
-                s.backdrop = 0;
-            }
-            if s.cell_backdrop == f.backdrop {
-                s.cell_backdrop = 0;
-            }
+        if let Some(f) = self.inner.or(self.cell).or(self.column).or(self.band) {
             if s.bg == f.paper {
-                s.cell_bg = None;
                 s.table_paper = None;
             }
         }

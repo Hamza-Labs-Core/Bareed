@@ -6763,7 +6763,12 @@ mod view_tests {
             let shipping = name == "13-shipping";
             let weekly = name == "14-weekly";
             let columns = matches!(name, "05-receipt" | "10-columns");
-            if out.is_none() && !shipping && !weekly && !columns && !matches!(name, "15-nested" | "16-frames" | "17-surfaces") {
+            if out.is_none()
+                && !shipping
+                && !weekly
+                && !columns
+                && !matches!(name, "15-nested" | "16-frames" | "17-surfaces")
+            {
                 continue;
             }
             let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
@@ -6797,25 +6802,34 @@ mod view_tests {
                 )
                 .unwrap();
             }
-            if name=="17-surfaces" {
-                let bounds=|color:[u8;3]| {
-                    let mut b=(1280,800,0,0);
-                    for (i,px) in buf.as_bytes().chunks_exact(4).enumerate(){
-                        let (x,y)=(i%1280,i/1280);
-                        if x>630 && y>204 && px[..3]==color {b=(b.0.min(x),b.1.min(y),b.2.max(x),b.3.max(y));}
+            if name == "17-surfaces" {
+                let bounds = |color: [u8; 3]| {
+                    let mut b = (1280, 800, 0, 0);
+                    for (i, px) in buf.as_bytes().chunks_exact(4).enumerate() {
+                        let (x, y) = (i % 1280, i / 1280);
+                        if x > 630 && y > 204 && px[..3] == color {
+                            b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+                        }
                     }
                     b
                 };
-                let card=bounds([0xd4,0xed,0xdf]);
-                let band=bounds([0,0x50,0xe0]);
-                let stroke=bounds([0,0x2a,0x73]);
-                let trim=bounds([0xff,0xcc,0x66]);
-                let pixel=|x:usize,y:usize| &buf.as_bytes()[(y*1280+x)*4..(y*1280+x)*4+3];
-                if card.0!=702 || card.2!=929 { failures.push(format!("expected 16px inset, card {card:?}")); }
-                if stroke.0!=686 || stroke.2!=1205 || pixel(686,209)!=[255,255,255] || band.0<688 {
-                    failures.push(format!("rounded band {band:?}, stroke {stroke:?}, corner {:?}",pixel(686,209)));
+                let card = bounds([0xd4, 0xed, 0xdf]);
+                let band = bounds([0, 0x50, 0xe0]);
+                let stroke = bounds([0, 0x2a, 0x73]);
+                let trim = bounds([0xff, 0xcc, 0x66]);
+                let pixel = |x: usize, y: usize| &buf.as_bytes()[(y * 1280 + x) * 4..(y * 1280 + x) * 4 + 3];
+                if card.0 != 702 || card.2 != 929 {
+                    failures.push(format!("expected 16px inset, card {card:?}"));
                 }
-                if trim.2==0 || trim.3-trim.1!=9 {failures.push(format!("later div backdrop {trim:?}"));}
+                if stroke.0 != 686 || stroke.2 != 1205 || pixel(686, 209) != [255, 255, 255] || band.0 < 688 {
+                    failures.push(format!(
+                        "rounded band {band:?}, stroke {stroke:?}, corner {:?}",
+                        pixel(686, 209)
+                    ));
+                }
+                if trim.2 == 0 || trim.3 - trim.1 != 9 {
+                    failures.push(format!("later div backdrop {trim:?}"));
+                }
             }
             if name == "16-frames" {
                 let bounds = |color: [u8; 3]| {

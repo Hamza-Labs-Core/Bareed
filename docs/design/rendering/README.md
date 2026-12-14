@@ -1,6 +1,6 @@
 ﻿# Reader rendering checks
 
-All sixteen numbered fixtures are synthetic. Each PNG in [before](before/) and [after](after/) uses the corresponding HTML file in [fixtures](fixtures/). The [Chrome reference](browser.png) shows the first twelve messages, left to right in numeric order, in 600 px viewports with JavaScript and network access disabled. The desktop reader uses its own font metrics and adapts the foreground to the current theme.
+All seventeen numbered fixtures are synthetic. Each PNG in [before](before/) and [after](after/) uses the corresponding HTML file in [fixtures](fixtures/). The [Chrome reference](browser.png) shows the first twelve messages, left to right in numeric order, in 600 px viewports with JavaScript and network access disabled. The desktop reader uses its own font metrics and adapts the foreground to the current theme.
 
 Run the headless capture from the repository root in PowerShell.
 
@@ -25,8 +25,9 @@ The test opens a fresh temporary RocksDB data directory per message, passes both
 | 14 | Centered 520px career newsletter, Safe Links button, heading, rounded image and cards, compact icons and badges |
 | 15 | One background across a nested two-row table, aligned columns with a 20px gutter and a multi-paragraph cell |
 | 16 | Nested painted frames, half-width feature beside a sibling, hidden content and a start-aligned button in a centered table |
+| 17 | Bordered band, an inset card in a column, and a child backdrop after an earlier paragraph |
 
-Fixtures 05, 10, 13, 14, 15 and 16 also run without an output directory. Fixture 13 uses a 1500 x 800 window and fixtures 14 and 16 use 1500 x 1120. The shipping test also resizes to 1100 x 800 and checks that changing sender trust leaves the reading pane unchanged while the menu is closed. The before images use the renderer from `62ed178` with the fixtures at `62fa808`. Fixture 15 uses a 1280 x 800 window. See the [regression evidence](regressions.md) for measurements and review cases.
+Fixtures 05, 10, 13, 14, 15, 16 and 17 also run without an output directory. Fixture 13 uses a 1500 x 800 window and fixtures 14 and 16 use 1500 x 1120. The shipping test also resizes to 1100 x 800 and checks that changing sender trust leaves the reading pane unchanged while the menu is closed. The before images use the renderer from `41f3125` with the fixtures at `aea2ef7`. Fixtures 15 and 17 use a 1280 x 800 window. See the [regression evidence](regressions.md) for measurements and review cases.
 
 For the earlier comparison against `4d77869`, run `cargo test --locked -j 4 -- fidelity_ render_reader_fixtures` at `b484f51`. The shipping fixture originally produced an 840px header and a 581px icon group. The hero and footer text were already centered in this example. The career fixture originally produced an 840px column and a 693px group of five icons. Its baseline screenshot shows an underlined link. Separate assertions check the link label, exact target and fallback when Slint rejects generated Markdown.
 

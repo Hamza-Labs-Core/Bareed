@@ -25,9 +25,10 @@ export struct BodyCell {
     fixed:int, cell-height:int, valign:int, backdrop:image, repeat:int,
     pad-x:int, pad-y:int, pad-right:int, pad-bottom:int, image-width:float, share:float,
 }
-export struct MailParts { runs:[BodyCell], nested:bool }
+export struct MailGroup { surface:BodyCell, runs:[BodyCell], framed:bool }
+export struct MailParts { runs:[BodyCell], groups:[MailGroup], nested:bool }
 export struct MailLine { cells:[BodyCell], parts:[MailParts], placement:int, compact:bool, spacing:int }
-export struct BodyBlock { lines:[MailLine], framed:bool, inset-x:int, inset-y:int, inset-right:int, inset-bottom:int, border:int, stroke:color, column:int, placement:int, compact:bool, paper:color, gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
+export struct BodyBlock { radius:int, margin-left:int, margin-right:int, margin-bottom:int, lines:[MailLine], framed:bool, inset-x:int, inset-y:int, inset-right:int, inset-bottom:int, border:int, stroke:color, column:int, placement:int, compact:bool, paper:color, gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
 export struct Attachment { name: string, size: string, risky: bool }
 // One line of the keyboard shortcuts list.
 export struct KeyHelp { keys: string, action: string }
@@ -521,7 +522,7 @@ component MailCell inherits Rectangle {
         border-radius:cell.radius > 0 ? cell.radius * 1px : cell.button ? 5px : 0px;
         border-width:cell.border * 1px; border-color:cell.stroke;
         clip:cell.radius > 0;
-        if !root.stacked && cell.backdrop.width > 0: MailBackdrop { cell:root.cell; width:parent.width; height:parent.height; }
+        if cell.backdrop.width > 0: MailBackdrop { cell:root.cell; width:parent.width; height:parent.height; }
         content := VerticalLayout {
             alignment: cell.valign == 1 ? start : cell.valign == 2 ? end : center;
             padding-left: cell.pad-x * 1px;
@@ -577,33 +578,66 @@ component MailCell inherits Rectangle {
     }
 }
 
-component MailColumn inherits Rectangle {
+// The margin surrounds the painted rectangle. Insets belong inside it.
+component MailSurface inherits Rectangle {
     in property <BodyCell> cell;
+    in property <bool> compact;
+    min-width:0px;
+    min-height:(cell.cell-height + cell.before + cell.after) * 1px;
+    preferred-width:cell.fixed > 0 ? cell.fixed * 1px : compact ? content.preferred-width + (cell.left + cell.right) * 1px : 0px;
+    preferred-height:content.preferred-height + (cell.before + cell.after) * 1px;
+    horizontal-stretch:cell.share * 100;
+    Rectangle {
+        x:cell.left * 1px; y:cell.before * 1px;
+        width:max(0px,parent.width - (cell.left + cell.right) * 1px);
+        height:max(0px,parent.height - (cell.before + cell.after) * 1px);
+        background:cell.background;
+        border-radius:cell.radius * 1px;
+        clip:cell.radius > 0;
+        border-width:cell.border * 1px; border-color:cell.stroke;
+        if cell.backdrop.width > 0: MailBackdrop { cell:root.cell; width:parent.width; height:parent.height; }
+        content := VerticalLayout {
+            padding-top:(cell.pad-y + cell.border) * 1px; padding-bottom:(cell.pad-bottom + cell.border) * 1px;
+            padding-left:(cell.pad-x + cell.border) * 1px; padding-right:(cell.pad-right + cell.border) * 1px;
+            alignment:cell.valign == 1 ? start : cell.valign == 2 ? end : center;
+            @children
+        }
+    }
+}
+
+component MailRuns inherits VerticalLayout {
     in property <[BodyCell]> runs;
     in property <bool> nested;
-    in property <bool> compact;
     in property <bool> junk-message;
     callback open-link(string);
-    min-width: 0px;
-    min-height:cell.cell-height * 1px;
-    preferred-width:cell.fixed > 0 ? cell.fixed * 1px : compact ? content.preferred-width : 0px;
-    preferred-height:content.preferred-height;
-    horizontal-stretch:cell.share * 100;
-    background:cell.background;
-    border-radius:cell.radius * 1px;
-    clip:cell.radius > 0;
-    border-width:cell.border * 1px; border-color:cell.stroke;
-    if cell.backdrop.width > 0: MailBackdrop { cell:root.cell; width:parent.width; height:parent.height; }
-    content := VerticalLayout {
-        padding-top:cell.pad-y * 1px; padding-bottom:cell.pad-bottom * 1px;
-        padding-left:cell.pad-x * 1px; padding-right:cell.pad-right * 1px;
-        alignment:cell.valign == 1 ? start : cell.valign == 2 ? end : center;
-        for item in root.runs: HorizontalLayout {
-            alignment:!item.button ? stretch : item.align == 2 ? end : item.align == 1 ? center : start;
-            MailCell {
-                cell:item; compact:item.button; stacked:!root.nested; junk-message:root.junk-message;
+    for item in root.runs: HorizontalLayout {
+        alignment:!item.button ? stretch : item.align == 2 ? end : item.align == 1 ? center : start;
+        MailCell {
+            cell:item; compact:item.button; stacked:!root.nested; junk-message:root.junk-message;
+            open-link(url)=>{root.open-link(url);}
+        }
+    }
+}
+
+component MailColumn inherits MailSurface {
+    in property <MailParts> parts;
+    in property <bool> junk-message;
+    callback open-link(string);
+    if parts.groups.length == 0: MailRuns {
+        runs:root.parts.runs; nested:root.parts.nested; junk-message:root.junk-message;
+        open-link(url)=>{root.open-link(url);}
+    }
+    for group in parts.groups: VerticalLayout {
+        if group.framed: MailSurface {
+            cell:group.surface;
+            MailRuns {
+                runs:group.runs; nested:root.parts.nested; junk-message:root.junk-message;
                 open-link(url)=>{root.open-link(url);}
             }
+        }
+        if !group.framed: MailRuns {
+            runs:group.runs; nested:root.parts.nested; junk-message:root.junk-message;
+            open-link(url)=>{root.open-link(url);}
         }
     }
 }
@@ -1899,11 +1933,13 @@ export component Desktop inherits Window {
                             if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
                                 for block in root.body-blocks: Rectangle {
                                     min-width:0px;
-                                    height:band.height + block.gap * 1px;
+                                    height:band.height + (block.gap + block.margin-bottom) * 1px;
                                     band := Rectangle {
                                         y:block.gap * 1px;
-                                        width:block.column > 0 ? min(parent.width,block.column * 1px) : parent.width;
-                                        x:block.placement == 1 ? (parent.width - self.width) / 2 : block.placement == 2 ? parent.width - self.width : 0px;
+                                        property <length> available: max(0px,parent.width - (block.margin-left + block.margin-right) * 1px);
+                                        width:block.column > 0 ? min(available,block.column * 1px) : available;
+                                        x:block.margin-left * 1px + (block.placement == 1 ? (available - self.width) / 2 : block.placement == 2 ? available - self.width : 0px);
+                                        border-radius:block.radius * 1px; clip:block.radius > 0;
                                         height:max(cells.preferred-height,block.framed ? block.cells[0].cell-height * 1px : 0px);
                                         background:block.paper;
                                         border-width:block.border * 1px; border-color:block.stroke;
@@ -1927,7 +1963,7 @@ export component Desktop inherits Window {
                                                         open-link(url)=>{root.open-link(url);}
                                                     }
                                                     if line.parts[k].runs.length > 0: MailColumn {
-                                                        cell:item; runs:line.parts[k].runs; nested:line.parts[k].nested; compact:line.compact; junk-message:root.junk-message;
+                                                        cell:item; parts:line.parts[k]; compact:line.compact; junk-message:root.junk-message;
                                                         open-link(url)=>{root.open-link(url);}
                                                     }
                                                 }

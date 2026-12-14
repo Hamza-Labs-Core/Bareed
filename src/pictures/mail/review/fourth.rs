@@ -70,6 +70,7 @@ fn band_border() {
     let r = rows(blocks(
         r##"<table width="520" align="center"><tr><td bgcolor="#0050e0" style="border:2px solid #002a73;border-radius:14px;padding:24px"><table width="100%"><tr><td>Row 1</td></tr><tr><td>Row 2</td></tr></table></td></tr></table>"##,
     ));
+    assert_eq!(r[0].radius, 14);
     assert_eq!((r[0].border, r[0].stroke), (2, paint(Some(0x002a73))));
 }
 

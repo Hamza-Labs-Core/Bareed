@@ -1,14 +1,47 @@
 # Newsletter rendering regressions
 
-These synthetic fixtures run in a temporary profile with local images. They model the reported layouts. They do not contain original mailbox data. Run the [snapshot command](README.md) to capture all sixteen messages, or run the checks without writing PNGs.
+These synthetic fixtures run in a temporary profile with local images. They model the reported layouts. They do not contain original mailbox data. Run the [snapshot command](README.md) to capture all seventeen messages, or run the checks without writing PNGs.
 
 ```powershell
 cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
+## Fourth review of `41f3125`
+
+The baseline at `aea2ef7` adds only tests, a synthetic HTML fixture and baseline images. Run the following with the capture directory set to exercise the layout and pixel checks.
+
+```powershell
+cargo test --locked -j 4 -- fourth:: render_reader_fixtures --nocapture
+```
+
+The baseline reported `0 passed; 18 failed`. After the fixes all 103 focused tests pass. The release build produced zero Rust warnings. The full release suite passed all 936 tests, including ignored tests. The previous sixteen PNGs are byte-identical to their baseline captures. Compare [fixture 17 before](before/17-surfaces.png) with [fixture 17 after](after/17-surfaces.png).
+
+| Case | Observed failure | Verified after |
+| --- | --- | --- |
+| A1 inner card | `expected 16px inset, card (686, 311, 945, 337)` | The colored paragraph spans x=702-929, leaving 16px inside each edge of its 260px column. |
+| A2 paired cards | `[1, 1, 1]` | `[1, 2]` for the heading and the two cards on one line. |
+| A2 inner frame | `(true, 12, 2)` | `(false, 0, 2)`. The inner frame owns the inset. The outer row has two columns. |
+| A2 inside a band | `(1, 2, 1)` | One band with one line and two cells. |
+| B contrasting paper | `Color { red: 0, green: 0, blue: 0, alpha: 0 }` | Opaque white survives against navy even with a white outer band. |
+| C rounded band | Border width `0`, transparent stroke, `corner [0, 80, 224]` | 2px #002a73 stroke and 14px radius. The corner outside the curve is white. |
+| D painted wrapper | Both variants gave `(false, Color { red: 0, green: 0, blue: 0, alpha: 0 }, 0)` | The table and div variants keep the #142d54 frame and its 24px inset. |
+| E direction changes | `[2, 0]` | `[1, 1]` for both centered wrappers. |
+| F inherited padding | `[(36, 48, 36, 48), (28, 28, 28, 28), (28, 40, 28, 40)]` | The button and wrapper inset pairs are `[(12, 24, 24, 24), (8, 8, 20, 20), (4, 8, 24, 32)]`. |
+| F placement | `1` | The button is left-aligned by its parent (0), with its own caption centered. |
+| G filtered image | White head with `28, 32, 14, 0` | Both states retain #ddeeff, 24px and 32px insets, 14px radius and one white paragraph. The resolved backdrop is 48px wide. |
+| H1 frame margins | `(0, 0)` | 40px and 20px before the frames. |
+| H2 column margins | `[(30, 0, 30, 0), (10, 10, 10, 10)]` | `[(30, 0, 0, 0), (10, 10, 0, 0)]`. The margin belongs to each enclosing column. |
+| H3 parent and child | `(40, 40)` | Both adjoining margins collapse to 20px. |
+| H4 filtered images | `[6, 40]` | The remaining visible neighbours have gaps of 40px and 20px. |
+| I preheader | `["", "Desktop"]` | Only `["Desktop"]` remains. |
+| J parent and child | `(0, 0)` and `later div backdrop (1280, 800, 0, 0)` | The parent has a 2px border and 12px radius. A separate 10px image strip paints after the paragraph. |
+| J later row | `(80, 0)` | The second row keeps 80px height and its 48px test image. |
+
+The box tree distinguishes the outer band, the column that fixes the row identity, and a nested group of runs with its own paint surface. The presentation remains bounded. Additional arbitrary nesting and merged cells are outside the supported CSS subset. Margins collapse between visible runs after filtering. The picture worker and sender policy continue to control image resolution.
+
 ## Third review of `62ed178`
 
-The [before](before/) and [after](after/) captures use the same sixteen synthetic messages. Run the snapshot command at `62fa808` for the first baseline. Its nine layout tests and one fixture test reported `0 passed; 10 failed`. The additional tests at `e05d854` ran against the same renderer and reported `0 passed; 9 failed` for `neon3_`. All 86 focused checks now pass, including three additional edge cases and the full-window interim comparison. The release build had zero warnings. The full run with ignored tests enabled reported `919 passed; 0 failed; 0 ignored`. All sixteen release PNGs matched their focused captures byte for byte.
+The earlier sixteen-image comparison is available at `41f3125`. Run the snapshot command at `62fa808` for the first baseline. Its nine layout tests and one fixture test reported `0 passed; 10 failed`. The additional tests at `e05d854` ran against the same renderer and reported `0 passed; 9 failed` for `neon3_`. All 86 focused checks now pass, including three additional edge cases and the full-window interim comparison. The release build had zero warnings. The full run with ignored tests enabled reported `919 passed; 0 failed; 0 ignored`. All sixteen release PNGs matched their focused captures byte for byte.
 
 [See the nested frames before](before/16-frames.png) and [after](after/16-frames.png). Measurements below use the Windows software renderer.
 
