@@ -1270,8 +1270,17 @@ pub fn sync_with_options(
         let scan = &previous["scan"];
         // Old checkpoints lack a high-water UID. Bridge must also reapply
         // rebuilt labels to messages above the interrupted mail window.
-        let resume = scan["validity"] == validity && scan["remaining"].is_u64()
-            && scan["top"].is_u64() && scan["labels"] == labels;
+        // During policy backfill, drop checkpoints predating the current
+        // POLICY_EVIDENCE_VERSION once so cached messages above the checkpoint
+        // are not skipped, while keeping compatible v2 checkpoints on later
+        // interruptions.
+        let policy_checkpoint_ok = !policy_backfill
+            || scan["policy"].as_u64() == Some(crate::pictures::POLICY_EVIDENCE_VERSION);
+        let resume = scan["validity"] == validity
+            && scan["remaining"].is_u64()
+            && scan["top"].is_u64()
+            && scan["labels"] == labels
+            && policy_checkpoint_ok;
         let mut high = meta.exists.ok_or("Missing IMAP EXISTS count")?;
         // A completed, uninterrupted pass can be skipped if the server
         // confirms no flag, append or expunge changes. Bridge labels have
@@ -1449,7 +1458,8 @@ pub fn sync_with_options(
             }
             if tail == 0 {
                 io.emit(&json!({"scan":fid,"value":{"validity":validity,"remaining":high,
-                    "top":top,"before":before,"count":count,"labels":labels}}))?;
+                    "top":top,"before":before,"count":count,"labels":labels,
+                    "policy":crate::pictures::POLICY_EVIDENCE_VERSION}}))?;
             }
         }
         let rights = if !proton && cached.is_some() && previous["rights"]["validity"] == validity {

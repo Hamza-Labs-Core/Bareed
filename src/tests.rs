@@ -17552,7 +17552,7 @@ fn imap_policy_backfill_interrupted_sync_and_retry_budget() {
         "INBOX",
         &json!({
             "validity": 42,
-            "scan": {"validity": 42, "remaining": 1, "top": 31, "before": 8, "count": 1, "labels": false}
+            "scan": {"validity": 42, "remaining": 1, "top": 31, "before": 8, "count": 1, "labels": null}
         }),
     )
     .unwrap();
@@ -17828,5 +17828,139 @@ fn change_junk_senders_blocked_full_bumps_picture_policy_epoch() {
         s.picture_policy_epoch(),
         epoch_safe,
         "SAFE_FULL capacity error changes nothing and should not bump epoch"
+    );
+}
+
+#[test]
+fn tdd_old_imap_checkpoint_without_policy_version_does_not_skip_backfill() {
+    use crate::provider::fixtures;
+    let raw_msg = concat!(
+        "Authentication-Results: mx.example.org; dmarc=fail (p=REJECT dis=REJECT) header.from=bank.com\r\n",
+        "Received: from evil.example ([198.51.100.42]) by mx.example.org with ESMTPS;\r\n",
+        "From: Bank <alerts@bank.com>\r\n",
+        "Subject: Alert\r\n",
+        "Content-Type: text/html\r\n\r\n",
+        "<img src=\"https://evil.example/px.png\">",
+    )
+    .as_bytes();
+    let server = std::sync::Arc::new(std::sync::Mutex::new(fixtures::ImapState {
+        extra: vec![(
+            "INBOX".into(),
+            31,
+            raw_msg.to_vec(),
+            fixtures::INVOICE_DATE.into(),
+        )],
+        ..Default::default()
+    }));
+    let cert = fixtures::cert();
+    let port = fixtures::imap(cert.server.clone(), server);
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let account = s
+        .connect_account(json!({
+            "provider": "imap",
+            "email": "me@example.org",
+            "username": "x",
+            "password": "pw",
+            "imapHost": "127.0.0.1",
+            "imapPort": port,
+            "smtpHost": "127.0.0.1",
+            "smtpPort": 1025,
+            "smtpTls": "STARTTLS",
+            "imapTls": "STARTTLS",
+            "certificate": cert.pem,
+            "testPinnedTls": true,
+            "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+        }))
+        .unwrap();
+    let r31 = provider::imap::remote_key("INBOX", 42, 31);
+    let r7 = provider::imap::remote_key("INBOX", 42, 7);
+    for remote in [&r31, &r7] {
+        s.merge_remote(
+            &account,
+            remote,
+            &json!({
+                "remote": remote,
+                "folder": "INBOX",
+                "from": {"emailAddress": {"name": "Bank", "address": "alerts@bank.com"}},
+                "html": "<img src=\"https://evil.example/px.png\">",
+                "pictureHtml": "<img src=\"https://evil.example/px.png\">",
+                "body": {"contentType": "text", "content": "Alert"}
+            }),
+            &[],
+        )
+        .unwrap();
+    }
+    // Pre-upgrade checkpoint with NO pending missing keys: must be treated as incompatible
+    // during policy backfill so UID 31 is NOT skipped before picture-sync completes.
+    s.set_cursor(
+        &account,
+        "INBOX",
+        &json!({
+            "validity": 42,
+            "scan": {"validity": 42, "remaining": 1, "top": 31, "before": 8, "count": 1, "labels": null}
+        }),
+    )
+    .unwrap();
+    assert!(s.pending_policy_headers(&account).unwrap().is_empty());
+
+    jobs::execute(&s, &account, json!({"op": "sync"})).unwrap();
+    assert!(!s.needs_picture_sync(&account).unwrap());
+    let id31 = s.remote_id(&account, &r31).unwrap().unwrap();
+    let rec31 = s.record(&account, "Mail", &id31).unwrap();
+    assert_eq!(
+        rec31["policyEvidenceVersion"],
+        pictures::POLICY_EVIDENCE_VERSION,
+        "old pre-upgrade IMAP scan checkpoint must not skip UID 31 during policy backfill"
+    );
+    assert_eq!(rec31["authHeaders"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn tdd_direct_mail_write_note_meeting_clears_legacy_not_junk_override_in_junk() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let account = s
+        .connect_account(json!({
+            "provider": "outlook",
+            "homeId": "direct-write-clear",
+            "email": "me@outlook.com",
+            "folders": [
+                {"id": "inbox", "name": "Inbox", "role": "inbox"},
+                {"id": "junkemail", "name": "Junk Email", "role": "junk"}
+            ]
+        }))
+        .unwrap();
+    s.ingest(
+        &account,
+        "m-legacy-junk",
+        json!({
+            "folder": "junkemail",
+            "from": {"emailAddress": {"name": "Sender", "address": "s@example.test"}},
+            "html": "<p>Invite</p>",
+            "body": {"contentType": "text", "content": "Invite"}
+        }),
+        &[],
+    )
+    .unwrap();
+    // Simulate a legacy Junk record on disk that still carries `notJunkOverride: true`.
+    let mut raw_rec = s.record(&account, "Mail", "m-legacy-junk").unwrap();
+    raw_rec["notJunkOverride"] = json!(true);
+    let packed = s.pack_for_test(&raw_rec);
+    s.put_raw(&["record", &account, "Mail", "m-legacy-junk"], &packed)
+        .unwrap();
+    assert_eq!(
+        s.record(&account, "Mail", "m-legacy-junk").unwrap()["notJunkOverride"],
+        true
+    );
+
+    // Updating meeting metadata via direct write (`note_meeting`) must clear `notJunkOverride`.
+    s.note_meeting(&account, "m-legacy-junk", &json!({"eventId": "ev-1"}))
+        .unwrap();
+    let updated = s.record(&account, "Mail", "m-legacy-junk").unwrap();
+    assert_eq!(updated["meeting"]["eventId"], "ev-1");
+    assert!(
+        updated.get("notJunkOverride").is_none(),
+        "direct Mail write (note_meeting) must clear legacy notJunkOverride on Junk records"
     );
 }

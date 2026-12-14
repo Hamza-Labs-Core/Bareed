@@ -1663,7 +1663,7 @@ fn authserv_matches_host(id: &str, trusted_host: &str) -> bool {
     if id.is_empty() || host.is_empty() {
         return false;
     }
-    if host_in_domain(&id, &host) || host_in_domain(&host, &id) {
+    if id == host {
         return true;
     }
     let Some(id_reg) = psl::domain_str(&id) else {
@@ -1701,9 +1701,12 @@ pub fn evaluate_auth_with_host(
     let trusted_host = trusted_host.map(str::trim).filter(|s| !s.is_empty());
     let matches_provider = |h: &AuthHeader| -> bool {
         match provider {
-            ReceivingProvider::Generic => trusted_host.is_some_and(|host| {
-                parse_authserv_id(h).is_some_and(|id| authserv_matches_host(&id, host))
-            }),
+            ReceivingProvider::Generic => {
+                h.above_boundary
+                    && trusted_host.is_some_and(|host| {
+                        parse_authserv_id(h).is_some_and(|id| authserv_matches_host(&id, host))
+                    })
+            }
             ReceivingProvider::Microsoft => {
                 h.above_boundary
                     && parse_authserv_id(h)
@@ -1725,12 +1728,18 @@ pub fn evaluate_auth_with_host(
         return AuthOutcome::Missing;
     };
     if provider == ReceivingProvider::Proton {
-        let chosen_id = parse_authserv_id(first);
-        let group: Vec<&AuthHeader> = trusted
-            .into_iter()
-            .filter(|h| parse_authserv_id(h) == chosen_id)
-            .collect();
-        return if auth_headers_failed(&group, provider) {
+        // Group trusted above-boundary headers by authserv-id so split SPF/DKIM/DMARC
+        // headers from one mailin host merge cleanly, then evaluate every group so an
+        // actionable fail on any trusted Proton host (e.g. mailin02) wins.
+        let mut by_id: std::collections::BTreeMap<Option<String>, Vec<&AuthHeader>> =
+            Default::default();
+        for h in trusted {
+            by_id.entry(parse_authserv_id(h)).or_default().push(h);
+        }
+        return if by_id
+            .values()
+            .any(|group| auth_headers_failed(group, provider))
+        {
             AuthOutcome::Fail
         } else {
             AuthOutcome::Pass
@@ -6389,11 +6398,11 @@ Subject: Spoofed flags\r\n\r\nHello";
             folder: "INBOX".into(),
             folder_role: "inbox".into(),
             provider: ReceivingProvider::Generic,
-            trusted_auth_host: "imap.fastmail.com".into(),
+            trusted_auth_host: "imap.example.org".into(),
             has_policy_evidence: true,
             auth_headers: vec![AuthHeader {
                 kind: AuthHeaderKind::Auth,
-                value: "relay.unrelated.org; dmarc=fail (p=REJECT dis=REJECT)".into(),
+                value: "relay.unrelated.test; dmarc=fail (p=REJECT dis=REJECT)".into(),
                 above_boundary: true,
             }],
             ..Default::default()
@@ -6410,11 +6419,11 @@ Subject: Spoofed flags\r\n\r\nHello";
             decide_pictures(&with_spam, |_, _| false),
             Decision::Block(BlockReason::ProviderSpamFlag)
         );
-        // Matching registered domain (`mx1.fastmail.com` matches `imap.fastmail.com`) blocks on fail.
+        // Matching registered domain (`mx1.example.org` matches `imap.example.org`) blocks on fail.
         let mut trusted_fail = untrusted_fail.clone();
         trusted_fail.auth_headers = vec![AuthHeader {
             kind: AuthHeaderKind::Auth,
-            value: "mx1.fastmail.com; dmarc=fail (p=REJECT dis=REJECT)".into(),
+            value: "mx1.example.org; dmarc=fail (p=REJECT dis=REJECT)".into(),
             above_boundary: true,
         }];
         assert_eq!(
@@ -6432,7 +6441,7 @@ Subject: Spoofed flags\r\n\r\nHello";
             },
             AuthHeader {
                 kind: AuthHeaderKind::Auth,
-                value: "mx1.fastmail.com; dmarc=fail (p=REJECT dis=REJECT)".into(),
+                value: "mx1.example.org; dmarc=fail (p=REJECT dis=REJECT)".into(),
                 above_boundary: true,
             },
         ];
@@ -6440,19 +6449,19 @@ Subject: Spoofed flags\r\n\r\nHello";
             evaluate_auth_with_host(
                 &untrusted_pass_before_trusted_fail,
                 ReceivingProvider::Generic,
-                Some("imap.fastmail.com"),
+                Some("imap.example.org"),
             ),
             AuthOutcome::Fail
         );
         let conflicting_trusted = vec![
             AuthHeader {
                 kind: AuthHeaderKind::Auth,
-                value: "mx1.fastmail.com; dmarc=pass".into(),
+                value: "mx1.example.org; dmarc=pass".into(),
                 above_boundary: true,
             },
             AuthHeader {
                 kind: AuthHeaderKind::Auth,
-                value: "mx2.fastmail.com; dmarc=fail (p=REJECT dis=REJECT)".into(),
+                value: "mx2.example.org; dmarc=fail (p=REJECT dis=REJECT)".into(),
                 above_boundary: true,
             },
         ];
@@ -6460,10 +6469,100 @@ Subject: Spoofed flags\r\n\r\nHello";
             evaluate_auth_with_host(
                 &conflicting_trusted,
                 ReceivingProvider::Generic,
-                Some("imap.fastmail.com"),
+                Some("imap.example.org"),
             ),
             AuthOutcome::Fail,
             "conflicting trusted above-boundary results must not suppress fail"
+        );
+    }
+
+    #[test]
+    fn tdd_item1_generic_imap_requires_above_boundary_evidence() {
+        // Item 1: Generic IMAP requires above_boundary=true; below-boundary A-R is Missing -> Allow.
+        let raw = concat!(
+            "Received: from evil.example ([198.51.100.42]) by mx.example.co.uk with ESMTPS;\r\n",
+            "Authentication-Results: mx.example.co.uk; dmarc=fail (p=reject)\r\n",
+            "From: Bank <alerts@bank.com>\r\n",
+            "Subject: Test\r\n",
+            "Content-Type: text/html\r\n\r\n<img src=\"https://evil.example/px.png\">",
+        )
+        .as_bytes();
+        let when = chrono::DateTime::parse_from_rfc3339("2026-12-14T10:00:00+00:00").unwrap();
+        let rec = crate::provider::mime::read(raw, when);
+        let mut pol = policy_input_from_map(
+            "acct",
+            rec.as_object().unwrap(),
+            Some("inbox"),
+            ReceivingProvider::Generic,
+            rec["html"].as_str().unwrap(),
+        );
+        pol.trusted_auth_host = "imap.example.co.uk".into();
+        assert_eq!(
+            evaluate_auth_with_host(
+                &pol.auth_headers,
+                ReceivingProvider::Generic,
+                Some("imap.example.co.uk"),
+            ),
+            AuthOutcome::Missing,
+            "Generic IMAP must ignore below-boundary Authentication-Results"
+        );
+        assert_eq!(
+            decide_pictures(&pol, |_, _| false),
+            Decision::Allow,
+            "Generic IMAP with no above-boundary auth result must allow pictures"
+        );
+    }
+
+    #[test]
+    fn tdd_item3_generic_imap_rejects_public_suffix_authserv_id() {
+        // Item 3: Public-suffix authserv-id ("org" vs imap.example.org, "co.uk" vs imap.example.co.uk) -> Missing.
+        for (id, host) in [("org", "imap.example.org"), ("co.uk", "imap.example.co.uk")] {
+            let hdrs = vec![AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: format!("{id}; dmarc=fail (p=reject)"),
+                above_boundary: true,
+            }];
+            assert_eq!(
+                evaluate_auth_with_host(&hdrs, ReceivingProvider::Generic, Some(host)),
+                AuthOutcome::Missing,
+                "public suffix authserv-id '{id}' must NOT match '{host}'"
+            );
+        }
+    }
+
+    #[test]
+    fn tdd_item4_proton_multiple_above_boundary_headers_let_trusted_fail_win() {
+        // Item 4: Proton with two trusted above-boundary headers (`mailin01` pass, `mailin02` fail) -> Fail!
+        let proton_hdrs = vec![
+            AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "mailin01.protonmail.ch; dmarc=pass".into(),
+                above_boundary: true,
+            },
+            AuthHeader {
+                kind: AuthHeaderKind::Auth,
+                value: "mailin02.protonmail.ch; dmarc=fail (p=reject)".into(),
+                above_boundary: true,
+            },
+        ];
+        assert_eq!(
+            evaluate_auth(&proton_hdrs, ReceivingProvider::Proton),
+            AuthOutcome::Fail,
+            "trusted above-boundary Proton fail on mailin02 must not be suppressed by mailin01 pass"
+        );
+        let proton_pol = PolicyInput {
+            account: "acct".into(),
+            sender: "alerts@bank.com".into(),
+            folder: "0".into(),
+            folder_role: "inbox".into(),
+            provider: ReceivingProvider::Proton,
+            has_policy_evidence: true,
+            auth_headers: proton_hdrs,
+            ..Default::default()
+        };
+        assert_eq!(
+            decide_pictures(&proton_pol, |_, _| false),
+            Decision::Block(BlockReason::AuthFailure)
         );
     }
 }

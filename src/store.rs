@@ -2473,7 +2473,7 @@ impl Store {
                 return Ok(());
             }
             msg["meeting"] = meeting.clone();
-            tx.put(k, self.pack(&msg))?;
+            self.put_mail_record(&tx, account, id, &msg, &mut WriteBatchCtx::default())?;
             self.commit(tx)
         })
     }
@@ -3589,7 +3589,7 @@ impl Store {
             locked.push((account.as_str(), id.as_str(), mk, self.unpack(&data)?));
         }
         let mut ctx = WriteBatchCtx::default();
-        for (account, id, mk, mut msg) in locked {
+        for (account, id, _mk, mut msg) in locked {
             let old_tab = crate::focused::classification_of(&msg);
             let old_tkey = self.tab_key(account, id, &msg);
             let had_tab = tx.get_for_update(&old_tkey, true)?.is_some();
@@ -3657,7 +3657,7 @@ impl Store {
                 }
             }
             if msg_changed {
-                tx.put(&mk, self.pack(&msg))?;
+                self.put_mail_record(&tx, account, id, &msg, &mut ctx)?;
             }
             let entry = ctx.tab_deltas.entry((account.to_owned(), folder, tab)).or_insert((0, 0));
             entry.0 += 1;
@@ -4248,6 +4248,31 @@ impl Store {
         }
         Ok(dirty_adds)
     }
+    /// Normalizes local-only fields before persisting any `Mail` record: clears
+    /// `notJunkOverride` whenever the stored folder is a Junk folder. Shared by
+    /// both full Mail writes (`write_mail_with`) and direct Mail writes
+    /// (`note_meeting`, `reindex_focused_batch`, `cache_reader_html`, `ack_with_folder_outcome`).
+    fn put_mail_record(
+        &self,
+        tx: &Tx,
+        account: &str,
+        id: &str,
+        msg: &Value,
+        ctx: &mut WriteBatchCtx,
+    ) -> Result<()> {
+        let strip_override = msg.get("notJunkOverride").is_some()
+            && self.account_meta(ctx, account).is_junk_folder(&val(msg, "/folder"));
+        let mut cleaned;
+        let to_store = if strip_override {
+            cleaned = msg.clone();
+            cleaned.as_object_mut().unwrap().remove("notJunkOverride");
+            &cleaned
+        } else {
+            msg
+        };
+        tx.put(Self::record_key(account, "Mail", id), self.pack(to_store))?;
+        Ok(())
+    }
     fn write_mail(
         &self,
         tx: &Tx,
@@ -4324,11 +4349,6 @@ impl Store {
                 }
             }
         }
-        // Clear local-only `notJunkOverride` whenever a message's stored folder
-        // is a Junk folder, covering every write path (moves, source_gone, ack
-        // refiling, discard restoration, refused-action rollback, provider merges).
-        let strip_override = msg.get("notJunkOverride").is_some()
-            && self.account_meta(ctx, account).is_junk_folder(&val(msg, "/folder"));
         // This derived cache is local only. Discard it on a body replacement,
         // including partial provider patches and Proton draft invalidation.
         let strip_cache = msg.get("readerCache").is_some()
@@ -4338,20 +4358,14 @@ impl Store {
                     || previous["readerCache"] != msg["readerCache"]
             });
         let mut fresh;
-        let msg = if strip_override || strip_cache {
+        let msg = if strip_cache {
             fresh = msg.clone();
-            let obj = fresh.as_object_mut().unwrap();
-            if strip_override {
-                obj.remove("notJunkOverride");
-            }
-            if strip_cache {
-                obj.remove("readerCache");
-            }
+            fresh.as_object_mut().unwrap().remove("readerCache");
             &fresh
         } else {
             msg
         };
-        tx.put(Self::record_key(account, "Mail", id), self.pack(msg))?;
+        self.put_mail_record(tx, account, id, msg, ctx)?;
         Ok(())
     }
     /// A page of a folder's mail by page number (tests; the reader pages
@@ -7189,7 +7203,7 @@ impl Store {
                 return Ok(());
             }
             msg["readerCache"] = if recovered == html { Value::Bool(true) } else { json!(recovered) };
-            tx.put(key, self.pack(&msg))?;
+            self.put_mail_record(&tx, account, id, &msg, &mut WriteBatchCtx::default())?;
             // The display projection did not change. Do not schedule another refresh.
             tx.commit()?;
             Ok(())
@@ -7756,6 +7770,10 @@ impl Store {
     pub(crate) fn put_raw(&self, parts: &[&str], value: &[u8]) -> Result<()> {
         self.db.put(key(parts), value)?;
         Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn pack_for_test(&self, value: &Value) -> Vec<u8> {
+        self.pack(value)
     }
     /// Reads saved cursors alongside each folder's `sync-scan` invalidation
     /// generation so a concurrent `discard_unplaced` invalidation cannot be
@@ -8410,7 +8428,7 @@ impl Store {
                 } else if renamed || msg["categories"] != old["categories"] {
                     self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
                 } else if msg != old {
-                    tx.put(&mk, self.pack(&msg))?;
+                    self.put_mail_record(&tx, account, id, &msg, &mut ctx)?;
                 }
                 if pending["action"]["type"] == "move" || msg["folder"] != old["folder"] {
                     tx.put(
