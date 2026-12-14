@@ -243,6 +243,42 @@ impl std::fmt::Display for IncompleteAnswer {
     }
 }
 impl std::error::Error for IncompleteAnswer {}
+/// Terminal storage/migration errors that background retry loops (such as
+/// category rename migration) must not keep retrying, detected by downcasting
+/// rather than matching English display strings.
+#[derive(Debug)]
+pub struct TerminalError(pub String);
+impl std::fmt::Display for TerminalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for TerminalError {}
+pub fn terminal_err(msg: impl Into<String>) -> Box<dyn std::error::Error> {
+    Box::new(TerminalError(msg.into()))
+}
+/// Builds a localized display name for auto-generated Sweep and Ignore rules
+/// at render time so stored rules stay language-independent and update on
+/// live language switches.
+pub fn display_rule_name(v: &Value) -> String {
+    if v["sweep"].is_object() {
+        let sender = val(v, "/sweep/sender");
+        let scope = val(v, "/sweep/scope");
+        if !sender.is_empty() && !scope.is_empty() {
+            return crate::i18n::tr2(
+                "Sweep: {} ({})",
+                &crate::bidi::safe_address(&sender),
+                &crate::i18n::tr_str(&scope),
+            );
+        }
+    }
+    if v["ignore"] == true {
+        let raw = val(v, "/name");
+        let subj = raw.strip_prefix("Ignore: ").unwrap_or(&raw);
+        return crate::i18n::tr1("Ignore: {}", &crate::bidi::safe_identity(subj));
+    }
+    val(v, "/name")
+}
 fn counts(bytes: Option<Vec<u8>>) -> (u64, u64) {
     match bytes {
         Some(b) if b.len() == 16 => (
@@ -268,7 +304,9 @@ fn split_key(mut bytes: &[u8]) -> Vec<&[u8]> {
     out
 }
 fn mail_preview(v: &Value) -> String {
-    if v["wakeAt"].is_number() {
+    if v["pendingPurge"] == true {
+        crate::i18n::tr("Waiting to delete").into()
+    } else if v["wakeAt"].is_number() {
         crate::i18n::tr2("Wakes {} - {}", &crate::timed::display(&v["wakeAt"]), &val(v, "/preview"))
     } else {
         val(v, "/preview")
@@ -1794,7 +1832,7 @@ impl Store {
         let plain = Zeroizing::new(
             self.cipher
                 .decrypt(std::str::from_utf8(bytes)?)
-                .map_err(|_| "Cannot authenticate cached record")?,
+                .map_err(|_| terminal_err(crate::i18n::tr("Cannot authenticate cached record")))?,
         );
         Ok(serde_json::from_slice(&plain)?)
     }
@@ -1953,7 +1991,7 @@ impl Store {
         Ok(out)
     }
     pub fn config(&self, account: &str) -> Result<Value> {
-        self.try_config(account)?.ok_or_else(|| "Account not found".into())
+        self.try_config(account)?.ok_or_else(|| terminal_err(crate::i18n::tr("Account not found")))
     }
     pub(crate) fn try_config(&self, account: &str) -> Result<Option<Value>> {
         self.db.get(key(&["account", account]))?.map(|bytes| self.unpack(&bytes)).transpose()
@@ -2043,7 +2081,7 @@ impl Store {
         let _config = self.retrying(|| {
             let tx = self.tx();
             let k = key(&["account", account]);
-            let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or("Account not found")?)?;
+            let config = self.unpack(&tx.get_for_update(&k, true)?.ok_or_else(|| terminal_err(crate::i18n::tr("Account not found")))?)?;
             tx.delete(&k)?;
             for family in ACCOUNT_FAMILIES {
                 for row in self.rows(key(&[family, account])) {
@@ -2143,7 +2181,7 @@ impl Store {
                     .iter()
                     .any(|f| val(f, "/name").eq_ignore_ascii_case(name))
                 {
-                    return Err("Folder already exists".into());
+                    return Err(crate::i18n::tr("Folder already exists.").into());
                 }
                 folders.push(json!({"id":name,"name":name,"role":""}));
                 folders_changed = true;
@@ -2358,7 +2396,7 @@ impl Store {
         self.retrying(|| {
             let tx = self.tx();
             let k = Self::record_key(account, "Mail", id);
-            let mut msg = self.unpack(&tx.get_for_update(&k, true)?.ok_or("This item is no longer available.")?)?;
+            let mut msg = self.unpack(&tx.get_for_update(&k, true)?.ok_or(crate::i18n::tr("This item is no longer available."))?)?;
             if msg["meeting"] == *meeting {
                 return Ok(());
             }
@@ -2371,7 +2409,7 @@ impl Store {
         self.db.get(Self::record_key(account, kind, id))?.map(|raw| self.unpack(&raw)).transpose()
     }
     pub fn record(&self, account: &str, kind: &str, id: &str) -> Result<Value> {
-        self.record_if_present(account, kind, id)?.ok_or_else(|| "This item is no longer available.".into())
+        self.record_if_present(account, kind, id)?.ok_or_else(|| crate::i18n::tr("This item is no longer available.").into())
     }
     fn tokens(&self, text: &str) -> BTreeSet<String> {
         self.trigrams(&crate::search::normalize(text))
@@ -2465,7 +2503,8 @@ impl Store {
             brief["wokeAt"] = json!(woke);
         }
         if msg["pendingPurge"].is_string() {
-            brief["preview"] = json!("Waiting to delete");
+            brief["pendingPurge"] = json!(true);
+            brief["preview"] = json!("");
         }
         let mut keys = vec![
             key(&["list", account, &folder, &sort, id]),
@@ -3401,7 +3440,7 @@ impl Store {
                 self.revision.fetch_add(1, Ordering::Release);
             }
             if let Some(err) = first_error {
-                return Err(format!("Focused Inbox indexing incomplete: {err}").into());
+                return Err(crate::i18n::tr1("Focused Inbox indexing incomplete: {}", &err).into());
             }
             return Ok(indexed);
         }
@@ -3469,11 +3508,11 @@ impl Store {
                 self.revision.fetch_add(1, Ordering::Release);
                 return Ok(indexed);
             }
-            let detail = first_error.unwrap_or_else(|| "one or more messages could not be indexed".into());
-            return Err(format!("Focused Inbox indexing incomplete ({remaining} failed): {detail}").into());
+            let detail = first_error.unwrap_or_else(|| crate::i18n::tr("one or more messages could not be indexed").into());
+            return Err(crate::i18n::tr2("Focused Inbox indexing incomplete ({} failed): {}", &remaining, &detail).into());
         }
         if let Some(err) = first_error {
-            return Err(format!("Focused Inbox indexing encountered an error: {err}").into());
+            return Err(crate::i18n::tr1("Focused Inbox indexing encountered an error: {}", &err).into());
         }
         Ok(indexed)
     }
@@ -3564,7 +3603,11 @@ impl Store {
             }
         }
         if failed != 0 {
-            return Err(format!("Focused Inbox correspondent seeding incomplete ({failed} unreadable messages).").into());
+            return Err(crate::i18n::tr_n(
+                "Focused Inbox correspondent seeding incomplete ({} unreadable message).",
+                "Focused Inbox correspondent seeding incomplete ({} unreadable messages).",
+                failed as i64,
+            ).into());
         }
         Ok(true)
     }
@@ -4007,7 +4050,7 @@ impl Store {
             val(action, "/type").as_str(),
             "mark read" | "mark unread" | "flag" | "unflag" | "pin" | "unpin" | "move" | "classify" | "snooze" | "wake"
         ) {
-            return Err("Unknown conversation action".into());
+            return Err(crate::i18n::tr("Unknown conversation action").into());
         }
         self.edit_mail(account, Some((folder, tag)), ids, action, None, undo_order())
     }
@@ -4021,7 +4064,7 @@ impl Store {
     /// Never match future mail by subject alone.
     pub fn ignore_conversation(&self, account: &str, folder: &str, id: &str, trash: &str) -> Result<usize> {
         let msg = self.record(account, "Mail", id)?;
-        if msg["folder"] != folder || folder == trash { return Err("Select a message outside Trash.".into()); }
+        if msg["folder"] != folder || folder == trash { return Err(crate::i18n::tr("Select a message outside Trash.").into()); }
         let tag = self.group(&self.tx(), account, id, &msg)?;
         let mut ids = Vec::new();
         let mut references = BTreeSet::new();
@@ -4040,7 +4083,7 @@ impl Store {
         } else {
             references.into_iter().map(|r| json!({"field":"reference","op":"equals","value":r})).collect()
         };
-        if conditions.is_empty() || !ids.iter().any(|i| i == id) { return Err("No stable conversation ID.".into()); }
+        if conditions.is_empty() || !ids.iter().any(|i| i == id) { return Err(crate::i18n::tr("No stable conversation ID.").into()); }
         let rule = json!({"id":latest_id(),"ignore":true,"name":format!("Ignore: {}",val(&msg,"/subject")), "mode":"any","enabled":true,"stop":true,
             "conditions":conditions,"actions":[{"type":"move","value":trash}]});
         self.edit_mail(account, Some((folder, &tag)), &ids, &json!({"type":"move","value":trash}),
@@ -4066,7 +4109,7 @@ impl Store {
             let mut locked = Vec::with_capacity(ids.len());
             for id in &ids {
                 let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
-                    if conversation.is_none() { return Err("Message not found".into()); }
+                    if conversation.is_none() { return Err(crate::i18n::tr("Message not found").into()); }
                     continue;
                 };
                 locked.push((id.as_str(), self.unpack(&bytes)?));
@@ -4095,7 +4138,7 @@ impl Store {
                 covered += 1;
                 let mut msg = old.clone();
                 let actions = if action["type"] == "quick" {
-                    action["actions"].as_array().ok_or("Missing actions.")?.as_slice()
+                    action["actions"].as_array().ok_or(crate::i18n::tr("Missing actions."))?.as_slice()
                 } else { std::slice::from_ref(action) };
                 for part in actions {
                     self.apply_with(&tx, account, id, &mut msg, part, &mut ctx)?;
@@ -4107,7 +4150,7 @@ impl Store {
                     self.write_mail_with(&tx, account, id, Some(old), &msg, &mut ctx)?;
                 }
             }
-            if rule.is_some() && changes.is_empty() { return Err("The conversation moved.".into()); }
+            if rule.is_some() && changes.is_empty() { return Err(crate::i18n::tr("The conversation moved.").into()); }
             self.flush_batch_ctx(&tx, &mut ctx)?;
             self.commit(tx)?;
             Ok((covered, changes))
@@ -4156,7 +4199,7 @@ impl Store {
             for change in changes {
                 // Read our own earlier inverse when a quick step touched
                 // several fields of the same locked record.
-                let old = self.unpack(&tx.get(Self::record_key(account, "Mail", &change.id))?.ok_or("Missing message.")?)?;
+                let old = self.unpack(&tx.get(Self::record_key(account, "Mail", &change.id))?.ok_or(crate::i18n::tr("Missing message."))?)?;
                 let mut msg = old.clone();
                 self.apply_with(&tx, account, &change.id, &mut msg, &change.inverse, &mut ctx)?;
                 self.write_mail_with(&tx, account, &change.id, Some(&old), &msg, &mut ctx)?;
@@ -5218,7 +5261,7 @@ impl Store {
     }
     pub fn set_calendars(&self, account: &str, list: &Value) -> Result<()> {
         if !list.is_array() {
-            return Err("Microsoft returned an incomplete calendar list.".into());
+            return Err(crate::i18n::tr("Microsoft returned an incomplete calendar list.").into());
         }
         let tx = self.tx();
         let k = key(&["calendars", account, "list"]);
@@ -5292,7 +5335,7 @@ impl Store {
         })
     }
     pub fn set_sync_minutes(&self,n:i32)->Result<()>{
-        if !matches!(n,0|1|5|15){return Err("Unsupported sync interval".into())}
+        if !matches!(n,0|1|5|15){return Err(crate::i18n::tr("Unsupported sync interval").into())}
         self.db.put(key(&["settings","sync-minutes"]),[n as u8])?;
         Ok(())
     }
@@ -5390,10 +5433,10 @@ impl Store {
     ) -> Result<()> {
         let addr = address.trim().to_lowercase();
         if addr.is_empty() {
-            return Err("Missing sender address.".into());
+            return Err(crate::i18n::tr("Missing sender address.").into());
         }
         let Some(classify_as) = crate::focused::normalize(classify_as) else {
-            return Err("Unknown inbox tab.".into());
+            return Err(crate::i18n::tr("Unknown inbox tab.").into());
         };
         let mut record = json!({
             "address": addr,
@@ -5527,7 +5570,7 @@ impl Store {
     ) -> Result<usize> {
         let addr = address.trim().to_lowercase();
         let Some(target) = crate::focused::normalize(classify_as) else {
-            return Err("Unknown inbox tab.".into());
+            return Err(crate::i18n::tr("Unknown inbox tab.").into());
         };
         if addr.is_empty() || folder.is_empty() {
             return Ok(0);
@@ -5669,13 +5712,13 @@ impl Store {
             let (title, subtitle) = match kind {
                 "drafts" if scheduled => (val(&v, "/subject"), crate::timed::schedule_label(&v)),
                 "Rules" => (
-                    val(&v, "/name"),
+                    display_rule_name(&v),
                     format!(
                         "{} · {}",
                         if v["enabled"] == true {
-                            "Enabled"
+                            crate::i18n::tr("Enabled")
                         } else {
-                            "Disabled"
+                            crate::i18n::tr("Disabled")
                         },
                         val(&v, "/conditions/0/value")
                     ),
@@ -5736,7 +5779,7 @@ impl Store {
         self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
-                return Err("This mailbox is no longer available.".into());
+                return Err(crate::i18n::tr("This mailbox is no longer available.").into());
             }
             let mut list = unpack(tx.get_for_update(&k, true)?)?;
             if allow {
@@ -5846,7 +5889,7 @@ impl Store {
         self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
-                return Err("Account not found".into());
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             let k = key(&["junk-senders", account]);
             let _ = tx.get_for_update(&k, true)?;
@@ -5876,7 +5919,7 @@ impl Store {
         self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
-                return Err("Account not found".into());
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             let k = key(&["junk-senders", account]);
             let mut senders: crate::junk::Senders = match tx.get_for_update(&k, true)? {
@@ -6041,7 +6084,7 @@ impl Store {
             let k = Self::record_key(account, "calendar", event_id);
             let bytes = tx
                 .get_for_update(&k, true)?
-                .ok_or("This item is no longer available.")?;
+                .ok_or(crate::i18n::tr("This item is no longer available."))?;
             let mut ev = self.unpack(&bytes)?;
             ev["categories"] = json!(deduped);
             tx.put(k, self.pack(&ev))?;
@@ -6139,7 +6182,7 @@ impl Store {
         self.retrying(|| {
             let tx = self.tx();
             if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
-                return Err("Account not found".into());
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             tx.put(key(&["cat-rename", account]), self.pack(&serde_json::to_value(migration)?))?;
             self.commit(tx)
@@ -6160,7 +6203,7 @@ impl Store {
         self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
-                return Err("Account not found".into());
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             tx.delete(key(&["cat-rename", account]))?;
             tx.put(key(&["categories", account]), self.pack(&encoded))?;
@@ -6231,7 +6274,7 @@ impl Store {
         let created = self.retrying(|| {
             let tx = self.tx();
             if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
-                return Err("Account not found".into());
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             let k = key(&["categories", account]);
             let mut list: Vec<crate::categories::Category> = match tx.get_for_update(&k, true)? {
@@ -6239,7 +6282,7 @@ impl Store {
                 None => vec![],
             };
             if list.iter().any(|c| crate::categories::same_name(&c.name, &name)) {
-                return Err("A category with that name already exists.".into());
+                return Err(crate::i18n::tr("A category with that name already exists.").into());
             }
             let cat = crate::categories::Category {
                 id: id.filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(uid),
@@ -6261,7 +6304,7 @@ impl Store {
         let updated = self.retrying(|| {
             let tx = self.tx();
             if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
-                return Err("Account not found".into());
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             let k = key(&["categories", account]);
             let mut list: Vec<crate::categories::Category> = match tx.get_for_update(&k, true)? {
@@ -6269,7 +6312,7 @@ impl Store {
                 None => vec![],
             };
             let Some(cat) = list.iter_mut().find(|c| c.id == id) else {
-                return Err("Category not found.".into());
+                return Err(terminal_err(crate::i18n::tr("Category not found.")));
             };
             cat.color = color.clone();
             let result = cat.clone();
@@ -6393,7 +6436,7 @@ impl Store {
         let updated = self.retrying(|| {
             let tx = self.tx();
             if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
-                return Err("Account not found".into());
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             let k = key(&["categories", account]);
             let mut list: Vec<crate::categories::Category> = match tx.get_for_update(&k, true)? {
@@ -6415,14 +6458,14 @@ impl Store {
                     .iter()
                     .position(|c| c.id == migration.old_id || crate::categories::same_name(&c.name, &migration.old_name))
                 else {
-                    return Err("Category not found.".into());
+                    return Err(terminal_err(crate::i18n::tr("Category not found.")));
                 };
                 if list
                     .iter()
                     .enumerate()
                     .any(|(i, c)| i != pos && crate::categories::same_name(&c.name, &new_name))
                 {
-                    return Err("A category with that name already exists.".into());
+                    return Err(crate::i18n::tr("A category with that name already exists.").into());
                 }
                 list[pos].name = new_name.clone();
                 list[pos].color = new_color.clone();
@@ -6706,7 +6749,7 @@ impl Store {
         let new_color = new_color.map(crate::categories::normalize_color).transpose()?;
         let list = self.categories(account)?;
         let Some(old) = list.iter().find(|c| c.id == id).cloned() else {
-            return Err("Category not found.".into());
+            return Err(terminal_err(crate::i18n::tr("Category not found.")));
         };
         let mut migration = CategoryRenameMigration {
             old_id: old.id.clone(),
@@ -6735,7 +6778,7 @@ impl Store {
         let removed = self.retrying(|| {
             let tx = self.tx();
             if account != crate::calendar::LOCAL && tx.get_for_update(key(&["account", account]), true)?.is_none() {
-                return Err("Account not found".into());
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             let k = key(&["categories", account]);
             let mut list: Vec<crate::categories::Category> = match tx.get_for_update(&k, true)? {
@@ -6743,7 +6786,7 @@ impl Store {
                 None => vec![],
             };
             let Some(pos) = list.iter().position(|c| c.id == id) else {
-                return Err("Category not found.".into());
+                return Err(terminal_err(crate::i18n::tr("Category not found.")));
             };
             let gone = list.remove(pos);
             tx.put(k, self.pack(&serde_json::to_value(&list)?))?;
@@ -6759,7 +6802,7 @@ impl Store {
         self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
-                return Err("Account not found".into());
+                return Err(terminal_err(crate::i18n::tr("Account not found")));
             }
             tx.put(key(&[family, account]), self.pack(v))?;
             self.commit(tx)
@@ -6891,7 +6934,7 @@ impl Store {
         ctx: &mut WriteBatchCtx,
     ) -> Result<()> {
         if msg["pendingPurge"].is_string() {
-            return Err("Waiting to delete this message".into());
+            return Err(crate::i18n::tr("Waiting to delete this message").into());
         }
         let action_type = val(action, "/type");
         let mut cleaned;
@@ -6905,7 +6948,7 @@ impl Store {
         let (field, value) = match action_type.as_str() {
             "snooze" => {
                 if msg["folder"] != action["inbox"] {
-                    return Err("Select a message in Inbox.".into());
+                    return Err(crate::i18n::tr("Select a message in Inbox.").into());
                 }
                 self.apply_with(
                     tx,
@@ -6968,11 +7011,11 @@ impl Store {
             }
             "classify" => {
                 let Some(tab) = crate::focused::normalize(&val(action, "/value")) else {
-                    return Err("Unknown inbox tab".into());
+                    return Err(crate::i18n::tr("Unknown inbox tab.").into());
                 };
                 ("inferenceClassification", json!(tab))
             }
-            _ => return Err("Unknown mail action".into()),
+            _ => return Err(crate::i18n::tr("Unknown mail action").into()),
         };
         if field == "folder" && msg[field] != value {
             msg.as_object_mut().unwrap().remove("wokeAt");
@@ -7031,7 +7074,7 @@ impl Store {
                     return self.commit(tx);
                 }
             }
-            let old = self.unpack(&bytes.ok_or("Message not found")?)?;
+            let old = self.unpack(&bytes.ok_or(crate::i18n::tr("Message not found"))?)?;
             let mut msg = old.clone();
             let mut ctx = WriteBatchCtx::default();
             match action["type"].as_str() {
@@ -7078,10 +7121,10 @@ impl Store {
         self.retrying(|| {
             let tx = self.tx();
             let raw = tx.get_for_update(Self::record_key(account, "Mail", id), true)?
-                .ok_or("This message is no longer available.")?;
+                .ok_or(crate::i18n::tr("This message is no longer available."))?;
             let old = self.unpack(&raw)?;
             if old["remote"] != remote || old["protonBody"] != true || !patch["body"].is_object() {
-                return Err("Proton message changed. Refresh and try again.".into());
+                return Err(crate::i18n::tr("Proton message changed. Refresh and try again.").into());
             }
             let mut msg = old.clone();
             for field in [
@@ -7108,10 +7151,10 @@ impl Store {
             let tx = self.tx();
             let bytes = tx
                 .get_for_update(Self::record_key(account, "Mail", id), true)?
-                .ok_or("This message is no longer available.")?;
+                .ok_or(crate::i18n::tr("This message is no longer available."))?;
             let old = self.unpack(&bytes)?;
             if val(&old, "/remote") != remote {
-                return Err("This message moved while its attachments downloaded. Try again.".into());
+                return Err(crate::i18n::tr("This message moved while its attachments downloaded. Try again.").into());
             }
             let mut msg = old.clone();
             msg["attachments"] = files.clone();
@@ -7147,7 +7190,7 @@ impl Store {
                     item["categories"] = json!(crate::categories::names_of(&old));
                 }
                 if old["delivery"].is_string() {
-                    return Err("Check this draft's delivery status before editing.".into());
+                    return Err(crate::i18n::tr("Check this draft's delivery status before editing.").into());
                 }
                 if kind == "drafts" {
                     // A save names the revision its form started from; any other
@@ -7155,7 +7198,7 @@ impl Store {
                     let current = old["revision"].as_u64().unwrap_or(0);
                     if let Some(expected) = item.get("revision") {
                         if expected.as_u64() != Some(current) {
-                            return Err(STALE_DRAFT.into());
+                            return Err(crate::i18n::tr(STALE_DRAFT).into());
                         }
                     }
                     item["revision"] = json!(current + 1);
@@ -7168,7 +7211,7 @@ impl Store {
                     }
                 }
             } else if kind == "drafts" && item["id"].is_string() {
-                return Err("Draft no longer exists.".into());
+                return Err(crate::i18n::tr("Draft no longer exists.").into());
             } else if kind == "drafts" {
                 item["revision"] = json!(1);
             }
@@ -7192,16 +7235,16 @@ impl Store {
             let k = Self::record_key(account, kind, id);
             let bytes = tx
                 .get_for_update(&k, true)?
-                .ok_or("Item no longer exists")?;
+                .ok_or(crate::i18n::tr("Item no longer exists"))?;
             let stored = self.unpack(&bytes)?;
             if stored["sendAt"].is_number() {
-                return Err("Cancel the scheduled delivery first.".into());
+                return Err(crate::i18n::tr("Cancel the scheduled delivery first.").into());
             }
             if crate::timed::checking(&stored) {
-                return Err("Checking delivery with Microsoft. Try again shortly.".into());
+                return Err(crate::i18n::tr("Checking delivery with Microsoft. Try again shortly.").into());
             }
             if stored["delivery"] == "sending" {
-                return Err("Submission is in progress".into());
+                return Err(crate::i18n::tr("Submission is in progress").into());
             }
             tx.delete(k)?;
             self.commit(tx)?;
@@ -9627,9 +9670,9 @@ impl Store {
     ) -> Result<()> {
         let tx = self.tx();
         let k = Self::record_key(account, "drafts", id);
-        let mut d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(STALE_DRAFT)?)?;
+        let mut d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(crate::i18n::tr(STALE_DRAFT))?)?;
         if d["delivery"] != "sending" || remote.is_empty() {
-            return Err(STALE_DRAFT.into());
+            return Err(crate::i18n::tr(STALE_DRAFT).into());
         }
         d[field] = json!(remote);
         tx.put(k, self.pack(&d))?;
@@ -9697,9 +9740,9 @@ impl Store {
     fn expire_schedule_once(&self, account: &str, id: &str, revision: &Value) -> Result<()> {
         let tx = self.tx();
         let k = Self::record_key(account, "drafts", id);
-        let d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(STALE_DRAFT)?)?;
+        let d = self.unpack(&tx.get_for_update(&k, true)?.ok_or(crate::i18n::tr(STALE_DRAFT))?)?;
         if d["revision"] != *revision || !d["serverSchedule"].is_string() {
-            return Err(STALE_DRAFT.into());
+            return Err(crate::i18n::tr(STALE_DRAFT).into());
         }
         tx.delete(k)?;
         tx.delete(Self::record_key(account, "outbox", id))?;
@@ -11274,7 +11317,7 @@ impl Store {
                     || cap["destinationValidity"] != j.destination_validity
             })
         {
-            return Err("Folder access changed. Review again.".into());
+            return Err(crate::i18n::tr("Folder access changed. Review again.").into());
         }
         Ok(())
     }
@@ -11292,7 +11335,7 @@ impl Store {
         let folder = val(b, "/folder");
         let source = folder
             .strip_prefix("provider:")
-            .ok_or("Choose a mail folder")?
+            .ok_or(crate::i18n::tr("Choose a mail folder"))?
             .to_owned();
         let offline = b["offline"] == true || c["provider"] == "sample";
         let cap = self.folder_access(a, &c, &source)?;
@@ -11342,7 +11385,7 @@ impl Store {
                         && (other.folder == j.folder
                             || matches!(other.phase.as_str(), "checking" | "applying")))
                 {
-                    return Err("Folder work is already in progress".into());
+                    return Err(crate::i18n::tr("Folder work is already in progress").into());
                 }
             }
             tx.put(j.key(), self.pack(&json!(j)))?;
@@ -11369,7 +11412,7 @@ impl Store {
             j.checked_at = cap["checkedAt"].as_i64().unwrap_or(0);
             j.destination_name = val(&cap, "/destinationName");
             if let Some(expected) = b["expectedMode"].as_str() {
-                if expected != j.mode { return Err("Folder permissions changed. Review the action again.".into()); }
+                if expected != j.mode { return Err(crate::i18n::tr("Folder permissions changed. Review the action again.").into()); }
             }
             self.capture_folder(&mut j, b["onlyMessage"].as_str())?;
             self.validate_folder(&j)
@@ -11617,7 +11660,7 @@ impl Store {
                 j.reason.clear();
                 j.advance();
             }
-            _ => return Err("Folder action is no longer available".into()),
+            _ => return Err(crate::i18n::tr("Folder action is no longer available").into()),
         }
         self.save_folder_job(&tx, &j)?;
         tx.commit()?;
@@ -11894,7 +11937,7 @@ impl Store {
                     a,
                     p,
                     now,
-                    &json!({"review":true,"error":"Folder access or message identity changed"}),
+                    &json!({"review":true,"error":crate::i18n::tr("Folder access or message identity changed")}),
                 )?;
                 return Ok(vec![]);
             }

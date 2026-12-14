@@ -888,11 +888,12 @@ impl Graph {
                 }
             }
             // Shown in messages only; files on disk get crate::attachments::safe_name.
-            let name: String = val(&a, "/name")
+            let raw_name: String = val(&a, "/name")
                 .chars()
                 .filter(|&c| !c.is_control() && !crate::bidi::is_bidi_control(c))
                 .take(120)
                 .collect();
+            let name = crate::bidi::isolate_auto(&raw_name);
             let size = a["size"].as_u64();
             match val(&a, "/@odata.type").as_str() {
                 "#microsoft.graph.fileAttachment" => {}
@@ -968,7 +969,7 @@ impl Graph {
             }
             total += charge;
             let mut entry = json!({"name":val(&file, "/name"),
-                "contentType":crate::attachments::content_type_or(&val(&file, "/contentType"), &name),
+                "contentType":crate::attachments::content_type_or(&val(&file, "/contentType"), &raw_name),
                 "contentBytes":bytes,"isInline":file["isInline"] == true || a["isInline"] == true});
             if file["contentId"].is_string() {
                 entry["contentId"] = file["contentId"].take();

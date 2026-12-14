@@ -362,7 +362,10 @@ impl<'a> Transport<'a> {
 }
 fn checked(v: Value) -> Result<Value> {
     if let Some(e) = v["error"].as_str() {
-        return Err(e.to_owned().into());
+        if e == crate::categories::NEEDS_CONSENT || e == crate::provider::oauth::EXPIRED {
+            return Err(crate::store::terminal_err(crate::i18n::tr_str(e)));
+        }
+        return Err(crate::i18n::tr_str(e).into());
     }
     Ok(v)
 }
@@ -695,7 +698,14 @@ fn folder_name(config: &Value, id: &str) -> String {
         .into_iter()
         .flatten()
         .find(|f| f["id"] == id)
-        .map(|f| val(f, "/name"))
+        .map(|f| {
+            let name = val(f, "/name");
+            if name.is_empty() {
+                String::new()
+            } else {
+                crate::i18n::format_folder_name(id, &name, &val(f, "/role"))
+            }
+        })
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| id.to_owned())
 }
@@ -1269,7 +1279,7 @@ fn drain_tracking(
                     let response = call(s, config, json!({"op":"folder","name":"Snoozed","ensure":true}))?;
                     s.change_folders(account, Some(&response["folders"]), None)?;
                     crate::timed::folder(&s.config(account)?, "name", "Snoozed")
-                        .ok_or_else(|| "Cannot find Snoozed folder".into())
+                        .ok_or_else(|| crate::i18n::tr("Cannot find Snoozed folder").into())
                 };
                 if (is_move && job["action"]["value"] == "@snoozed") || job["action"]["source"] == "@snoozed" {
                     let target = match resolve() {
@@ -1504,7 +1514,10 @@ fn drain_tracking(
                 } else {
                     s.unplaced(account, &id, why, now)?;
                     if let Some((_, _, line)) = note.filter(|n| !n.2.is_empty()) {
-                        lines.push(format!("{line} Bareed couldn't tell where it is on the server yet and will look again."));
+                        lines.push(crate::i18n::tr1(
+                            "{} Bareed couldn't tell where it is on the server yet and will look again.",
+                            &line,
+                        ));
                     }
                 }
                 if place["disconnected"] == true {
@@ -1544,7 +1557,10 @@ fn drain_tracking(
             let Some((_, target, refused)) = note else {
                 // Otherwise its waiting move replays from where it is now.
                 if let Some(to) = waiting.filter(|_| gone) {
-                    lines.push(format!("A message you moved to {} was deleted on the server first.", folder_name(config, to.as_str().unwrap_or(""))));
+                    lines.push(crate::i18n::tr1(
+                        "A message you moved to {} was deleted on the server first.",
+                        &folder_name(config, to.as_str().unwrap_or("")),
+                    ));
                 }
                 continue;
             };
@@ -1553,16 +1569,23 @@ fn drain_tracking(
             if refused.is_empty() {
                 // The message moved or vanished on the server first.
                 if gone {
-                    lines.push(format!("A message you moved to {target} was deleted on the server first."));
+                    lines.push(crate::i18n::tr1(
+                        "A message you moved to {} was deleted on the server first.",
+                        &target,
+                    ));
                 } else if folder != target && !has_later_move {
-                    lines.push(format!("A message you moved to {target} was moved on the server first. It's in {folder}."));
+                    lines.push(crate::i18n::tr2(
+                        "A message you moved to {} was moved on the server first. It's in {}.",
+                        &target,
+                        &folder,
+                    ));
                 }
             } else if gone {
-                lines.push(format!("{refused} It's no longer on the server."));
+                lines.push(crate::i18n::tr1("{} It's no longer on the server.", &refused));
             } else if has_later_move {
                 lines.push(refused);
             } else {
-                lines.push(format!("{refused} It's in {folder}."));
+                lines.push(crate::i18n::tr2("{} It's in {}.", &refused, &folder));
             }
         }
         if retry_deferred(&mut deferred_acks, &mut deferred_ids, &mut unplaced)? {
@@ -1672,7 +1695,11 @@ fn rename_write(s: &Store, account: &str, request: Value) -> Result<Value> {
     let mut transport = Transport::open(s, &s.config(account)?, request)?;
     let response = transport.read()?;
     if response["uncertain"] == true {
-        return Err(val(&response, "/error").into());
+        let err = val(&response, "/error");
+        if err == crate::categories::NEEDS_CONSENT || err == crate::provider::oauth::EXPIRED {
+            return Err(crate::store::terminal_err(crate::i18n::tr_str(&err)));
+        }
+        return Err(crate::i18n::tr_str(&err).into());
     }
     Ok(response)
 }
@@ -1687,7 +1714,7 @@ fn reconcile_deleted(
 ) -> Result<()> {
     let Some(original) = s.categories(account)?.into_iter().find(|c| c.id == m.old_id) else {
         s.clear_category_rename_migration(account)?;
-        return Err(crate::i18n::tr("Category not found.").into());
+        return Err(crate::store::terminal_err(crate::i18n::tr("Category not found.")));
     };
     let matches = |c: &&crate::categories::Category| {
         !c.id.is_empty() && crate::categories::same_name(&c.name, &original.name)
@@ -2429,7 +2456,7 @@ fn refresh_organizer(s: &Store, account: &str, kind: &str) -> Result<()> {
         let text: Vec<&str> = failed.iter().map(|f| f.1.as_str()).collect();
         return Err(Box::new(CalendarsFailed {
             ids: failed.iter().map(|f| f.0.clone()).collect(),
-            message: format!("Some calendars couldn't be refreshed: {}.", text.join("; ")),
+            message: crate::i18n::tr1("Some calendars couldn't be refreshed: {}.", &text.join("; ")),
         }));
     }
     cal_queue_result?;
@@ -2816,7 +2843,7 @@ pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
         if op == "due" {
             return Ok(json!({}));
         }
-        return Err(crate::i18n::tr("Account not found").into());
+        return Err(crate::store::terminal_err(crate::i18n::tr("Account not found")));
     }
     run(s, account, req)
 }
@@ -2857,7 +2884,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             if !migration.master_updated {
                 let config = if account == crate::calendar::LOCAL { None } else { Some(s.config(account)?) };
                 if config.as_ref().is_some_and(|c| c["categoryConsentMissing"] == true) {
-                    return Err(crate::categories::NEEDS_CONSENT.into());
+                    return Err(crate::store::terminal_err(crate::i18n::tr(crate::categories::NEEDS_CONSENT)));
                 }
                 let (_, affected) = resume_category_rename(s, account, config.as_ref())?;
                 return Ok(json!({"done":s.category_rename_migration(account)?.is_none(),"affected":affected}));
@@ -2990,21 +3017,23 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
             let record = s.record(account, &kind, &id)?;
             // By id: the file the reading pane listed, never whatever is in its place now.
-            let file_id = required(&req, "/file").map_err(|_| "Select an attachment.")?;
+            let file_id = required(&req, "/file").map_err(|_| crate::i18n::tr("Select an attachment."))?;
             let file = crate::attachments::find(&record["attachments"], &file_id).ok_or(if record["attachments"].is_array() {
-                "This attachment is no longer in the message. Select the message again."
+                crate::i18n::tr("This attachment is no longer in the message. Select the message again.")
             } else {
-                "This attachment isn't on this computer. Download the attachments first."
+                crate::i18n::tr("This attachment isn't on this computer. Download the attachments first.")
             })?;
             if op == "open-attachment" {
                 let path = crate::attachments::open(file, &s.root, account)?;
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                return Ok(json!({"message":format!("Opened {name}.")}));
+                let safe_name = crate::bidi::isolate_auto(&crate::bidi::strip_bidi_controls(&name));
+                return Ok(json!({"message": crate::i18n::tr1("Opened {}.", &safe_name)}));
             }
             let path = std::path::PathBuf::from(required(&req, "/path")?);
             let (_, bytes) = crate::attachments::decode(file)?;
             crate::attachments::write(&path, &bytes)?;
-            return Ok(json!({"message":format!("Saved {}.", path.display())}));
+            let shown_path = crate::bidi::isolate_ltr(&path.display().to_string());
+            return Ok(json!({"message": crate::i18n::tr1("Saved {}.", &shown_path)}));
         }
         "due" => {
             let Ok(_guard) = AccountSync::claim(s, &format!("timed/{account}")) else {
@@ -3055,7 +3084,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let mut draft = s.record(account, "drafts", &id)?;
             let now = now + started.elapsed();
             if !draft["sendAt"].is_number() || draft["revision"] != req["revision"] {
-                return Err(crate::store::STALE_DRAFT.into());
+                return Err(crate::i18n::tr(crate::store::STALE_DRAFT).into());
             }
             if req["at"].is_number() {
                 crate::timed::future(&req["at"], now)?;
@@ -3138,7 +3167,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 {
                     return Ok(json!({
                         "ok":true,
-                        "note":"Saved locally only: category name is too long to sync as an IMAP keyword."
+                        "note": crate::i18n::tr("Saved locally only: category name is too long to sync as an IMAP keyword.")
                     }));
                 }
             }
@@ -3357,7 +3386,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             if config.as_ref().is_some_and(|c| c["provider"] == "imap")
                 && crate::provider::mime::category_flag_checked(&name).is_none()
             {
-                out["note"] = json!("Category created locally only: name is too long to sync as an IMAP keyword.");
+                out["note"] = json!(crate::i18n::tr("Category created locally only: name is too long to sync as an IMAP keyword."));
             }
             return Ok(out);
         }
@@ -3373,7 +3402,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
             }
             if !s.categories(account)?.iter().any(|c| c.id == cid) {
-                return Err(crate::i18n::tr("Category not found.").into());
+                return Err(crate::store::terminal_err(crate::i18n::tr("Category not found.")));
             }
             if let Some(cfg) = config.as_ref().filter(|c| c["provider"] == "outlook") {
                 call(s, cfg, json!({"op":"category-recolor","id":cid,"color":color}))?;
@@ -3399,7 +3428,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     if config.as_ref().is_some_and(|c| c["provider"] == "imap")
                         && crate::provider::mime::category_flag_checked(&new_name).is_none()
                     {
-                        out["note"] = json!("Category saved locally only: name is too long to sync as an IMAP keyword.");
+                        out["note"] = json!(crate::i18n::tr("Category saved locally only: name is too long to sync as an IMAP keyword."));
                     }
                     return Ok(out);
                 }
@@ -3412,7 +3441,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
             let list = s.categories(account)?;
             let Some(old) = list.iter().find(|c| c.id == cid).cloned() else {
-                return Err(crate::i18n::tr("Category not found.").into());
+                return Err(crate::store::terminal_err(crate::i18n::tr("Category not found.")));
             };
             if list
                 .iter()
@@ -3458,7 +3487,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             if config.as_ref().is_some_and(|c| c["provider"] == "imap")
                 && crate::provider::mime::category_flag_checked(&new_name).is_none()
             {
-                out["note"] = json!("Category saved locally only: name is too long to sync as an IMAP keyword.");
+                out["note"] = json!(crate::i18n::tr("Category saved locally only: name is too long to sync as an IMAP keyword."));
             }
             return Ok(out);
         }
@@ -3473,7 +3502,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
             }
             if !s.categories(account)?.iter().any(|c| c.id == cid) {
-                return Err(crate::i18n::tr("Category not found.").into());
+                return Err(crate::store::terminal_err(crate::i18n::tr("Category not found.")));
             }
             if let Some(cfg) = config.as_ref().filter(|c| c["provider"] == "outlook") {
                 call(s, cfg, json!({"op":"category-delete","id":cid}))?;
@@ -3688,7 +3717,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         // Microsoft sends the invitations when the event is saved with attendees.
                         if let Some(line) = b["attendees"].as_str() {
                             let typed = crate::provider::mime::graph_recipients(line)
-                                .map_err(|e| format!("Check the invited addresses. {e}"))?;
+                                .map_err(|e| crate::i18n::tr1("Check the invited addresses. {}", &e))?;
                             // People already invited keep their attendee type and response.
                             let existing = match b["id"].as_str() {
                                 Some(id) => s.record(account, "calendar", id).unwrap_or_default(),
@@ -3790,7 +3819,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         return Err(crate::i18n::tr("Check delivery in Scheduled before editing or resending.").into());
                     }
                     if saved["revision"].as_u64().unwrap_or(0) != expected {
-                        return Err(crate::store::STALE_DRAFT.into());
+                        return Err(crate::i18n::tr(crate::store::STALE_DRAFT).into());
                     }
                     if !draft["editorText"].is_string()
                         && !saved["editorText"].is_string()
@@ -3874,7 +3903,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         Ok(v) => v,
                         Err(e) => {
                             return Ok(
-                                json!({"draftId":id,"revision":revision,"error":format!("Draft saved locally. Proton sync failed. {e}")}),
+                                json!({"draftId":id,"revision":revision,"error":crate::i18n::tr1("Draft saved locally. Proton sync failed. {}", &e)}),
                             )
                         }
                     };

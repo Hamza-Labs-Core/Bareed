@@ -81,7 +81,7 @@ pub fn normalize_color(input: &str) -> Result<String> {
     }
     resolve_preset(trimmed)
         .map(|p| p.code.to_owned())
-        .ok_or_else(|| "Choose one of the 25 category colours.".into())
+        .ok_or_else(|| crate::i18n::tr("Choose one of the 25 category colours.").into())
 }
 
 /// RGB colour for a preset code or Proton label; `None` for `"none"` or unknown codes.

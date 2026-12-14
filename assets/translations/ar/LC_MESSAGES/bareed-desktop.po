@@ -2999,3 +2999,234 @@ msgstr "خيار التنظيف مفقود."
 
 msgid "Unknown Sweep option."
 msgstr "خيار تنظيف غير معروف."
+
+
+# --- Review round 25aaf61: runtime errors, category migration, rules, store & attachments ---
+
+msgid "Category renamed. Updated {} message."
+msgid_plural "Category renamed. Updated {} messages."
+msgstr[0] "أُعيدت تسمية الفئة. لم تُحدَّث أي رسائل."
+msgstr[1] "أُعيدت تسمية الفئة. تم تحديث رسالة واحدة."
+msgstr[2] "أُعيدت تسمية الفئة. تم تحديث رسالتَين."
+msgstr[3] "أُعيدت تسمية الفئة. تم تحديث {} رسائل."
+msgstr[4] "أُعيدت تسمية الفئة. تم تحديث {} رسالة."
+msgstr[5] "أُعيدت تسمية الفئة. تم تحديث {} رسالة."
+
+msgid "Renaming category... Updated {} message."
+msgid_plural "Renaming category... Updated {} messages."
+msgstr[0] "جارٍ إعادة تسمية الفئة... لم تُحدَّث أي رسائل."
+msgstr[1] "جارٍ إعادة تسمية الفئة... تم تحديث رسالة واحدة."
+msgstr[2] "جارٍ إعادة تسمية الفئة... تم تحديث رسالتَين."
+msgstr[3] "جارٍ إعادة تسمية الفئة... تم تحديث {} رسائل."
+msgstr[4] "جارٍ إعادة تسمية الفئة... تم تحديث {} رسالة."
+msgstr[5] "جارٍ إعادة تسمية الفئة... تم تحديث {} رسالة."
+
+msgid "Category rename paused. {}"
+msgstr "توقّفت إعادة تسمية الفئة مؤقتًا. {}"
+
+msgid "A message you moved to {} was deleted on the server first."
+msgstr "حُذفت رسالة نقلتها إلى {} على الخادم أولًا."
+
+msgid "A message you moved to {} was moved on the server first. It's in {}."
+msgstr "نُقلت رسالة نقلتها إلى {} على الخادم أولًا. هي الآن في {}."
+
+msgid "{} It's no longer on the server."
+msgstr "{} لم تعد موجودة على الخادم."
+
+msgid "{} It's in {}."
+msgstr "{} هي الآن في {}."
+
+msgid "Some calendars couldn't be refreshed: {}."
+msgstr "تعذّر تحديث بعض التقاويم: {}."
+
+msgid "This attachment is no longer in the message. Select the message again."
+msgstr "لم يعد هذا المرفق موجودًا في الرسالة. اختر الرسالة مرة أخرى."
+
+msgid "This attachment isn't on this computer. Download the attachments first."
+msgstr "هذا المرفق غير موجود على هذا الكمبيوتر. نزّل المرفقات أولًا."
+
+msgid "Opened {}."
+msgstr "تم فتح {}."
+
+msgid "Saved {}."
+msgstr "تم حفظ {}."
+
+msgid "Category created locally only: name is too long to sync as an IMAP keyword."
+msgstr "أُنشئت الفئة محليًا فقط: الاسم طويل جدًا للمزامنة ككلمة مفتاحية في IMAP."
+
+msgid "Category saved locally only: name is too long to sync as an IMAP keyword."
+msgstr "حُفظت الفئة محليًا فقط: الاسم طويل جدًا للمزامنة ككلمة مفتاحية في IMAP."
+
+msgid "Saved locally only: category name is too long to sync as an IMAP keyword."
+msgstr "حُفظ محليًا فقط: اسم الفئة طويل جدًا للمزامنة ككلمة مفتاحية في IMAP."
+
+msgid "Check the invited addresses. {}"
+msgstr "تحقّق من عناوين المدعوّين. {}"
+
+msgid "Draft saved locally. Proton sync failed. {}"
+msgstr "حُفظت المسودة محليًا. فشلت مزامنة Proton. {}"
+
+msgid "Enter dates as YYYY-MM-DD, for example 2026-12-24 (got \"{}\")."
+msgstr "أدخل التواريخ بصيغة YYYY-MM-DD، مثل 2026-12-24 (تم إدخال \"{}\")."
+
+msgid "Enter times as HH:MM, for example 09:30 (got \"{}\")."
+msgstr "أدخل الأوقات بصيغة HH:MM، مثل 09:30 (تم إدخال \"{}\")."
+
+msgid "Sweep: {} ({})"
+msgstr "تنظيف: {} ({})"
+
+msgid "Ignore: {}"
+msgstr "تجاهل: {}"
+
+msgid "Waiting to delete"
+msgstr "بانتظار الحذف"
+
+msgid "Cannot authenticate cached record"
+msgstr "تعذّر التحقق من صحة السجل المخزّن مؤقتًا"
+
+msgid "Unknown conversation action"
+msgstr "إجراء محادثة غير معروف"
+
+msgid "Select a message outside Trash."
+msgstr "اختر رسالة خارج العناصر المحذوفة."
+
+msgid "No stable conversation ID."
+msgstr "لا يوجد معرّف محادثة ثابت."
+
+msgid "Message not found"
+msgstr "لم يتم العثور على الرسالة"
+
+msgid "Missing actions."
+msgstr "الإجراءات مفقودة."
+
+msgid "The conversation moved."
+msgstr "تم نقل المحادثة."
+
+msgid "Missing message."
+msgstr "الرسالة مفقودة."
+
+msgid "Waiting to delete this message"
+msgstr "بانتظار حذف هذه الرسالة"
+
+msgid "Select a message in Inbox."
+msgstr "اختر رسالة في علبة الوارد."
+
+msgid "This item is no longer available."
+msgstr "لم يعد هذا العنصر متاحًا."
+
+msgid "Focused Inbox indexing incomplete: {}"
+msgstr "لم تكتمل فهرسة علبة الوارد المركَّزة: {}"
+
+msgid "one or more messages could not be indexed"
+msgstr "تعذّرت فهرسة رسالة واحدة أو أكثر"
+
+msgid "Focused Inbox indexing incomplete ({} failed): {}"
+msgstr "لم تكتمل فهرسة علبة الوارد المركَّزة (فشل {}): {}"
+
+msgid "Focused Inbox indexing encountered an error: {}"
+msgstr "واجهت فهرسة علبة الوارد المركَّزة خطأً: {}"
+
+msgid "Focused Inbox correspondent seeding incomplete ({} unreadable message)."
+msgid_plural "Focused Inbox correspondent seeding incomplete ({} unreadable messages)."
+msgstr[0] "لم يكتمل تهيئة المراسلين لعلبة الوارد المركَّزة (لا توجد رسائل غير مقروءة)."
+msgstr[1] "لم يكتمل تهيئة المراسلين لعلبة الوارد المركَّزة (رسالة واحدة غير قابلة للقراءة)."
+msgstr[2] "لم يكتمل تهيئة المراسلين لعلبة الوارد المركَّزة (رسالتان غير قابلتَين للقراءة)."
+msgstr[3] "لم يكتمل تهيئة المراسلين لعلبة الوارد المركَّزة ({} رسائل غير قابلة للقراءة)."
+msgstr[4] "لم يكتمل تهيئة المراسلين لعلبة الوارد المركَّزة ({} رسالة غير قابلة للقراءة)."
+msgstr[5] "لم يكتمل تهيئة المراسلين لعلبة الوارد المركَّزة ({} رسالة غير قابلة للقراءة)."
+
+msgid "Microsoft returned an incomplete calendar list."
+msgstr "أرجعت Microsoft قائمة تقاويم غير مكتملة."
+
+msgid "Missing sender address."
+msgstr "عنوان المرسل مفقود."
+
+msgid "This mailbox is no longer available."
+msgstr "لم يعد صندوق البريد هذا متاحًا."
+
+msgid "Unknown mail action"
+msgstr "إجراء بريد غير معروف"
+
+msgid "This message is no longer available."
+msgstr "لم تعد هذه الرسالة متاحة."
+
+msgid "Proton message changed. Refresh and try again."
+msgstr "تغيّرت رسالة Proton. حدّث وحاول مرة أخرى."
+
+msgid "This message moved while its attachments downloaded. Try again."
+msgstr "نُقلت هذه الرسالة أثناء تنزيل مرفقاتها. حاول مرة أخرى."
+
+msgid "Check this draft's delivery status before editing."
+msgstr "تحقّق من حالة تسليم هذه المسودة قبل تحريرها."
+
+msgid "Draft no longer exists."
+msgstr "لم تعد المسودة موجودة."
+
+msgid "Item no longer exists"
+msgstr "لم يعد العنصر موجودًا"
+
+msgid "Cancel the scheduled delivery first."
+msgstr "ألغِ الإرسال المجدول أولًا."
+
+msgid "Checking delivery with Microsoft. Try again shortly."
+msgstr "جارٍ التحقق من التسليم مع Microsoft. حاول مرة أخرى بعد قليل."
+
+msgid "Submission is in progress"
+msgstr "جارٍ الإرسال حاليًا"
+
+msgid "Folder access changed. Review again."
+msgstr "تغيّر الوصول إلى المجلد. راجع الإجراء مرة أخرى."
+
+msgid "Choose a mail folder"
+msgstr "اختر مجلد بريد"
+
+msgid "Folder work is already in progress"
+msgstr "هناك عملية على المجلد قيد التنفيذ بالفعل"
+
+msgid "Folder permissions changed. Review the action again."
+msgstr "تغيّرت أذونات المجلد. راجع الإجراء مرة أخرى."
+
+msgid "Folder action is no longer available"
+msgstr "لم يعد إجراء المجلد متاحًا"
+
+msgid "{} isn't a file."
+msgstr "{} ليس ملفًا."
+
+msgid "{} ({}) would take this message past the {} limit."
+msgstr "سيجعل {} ({}) هذه الرسالة تتجاوز الحد البالغ {}."
+
+msgid "{} grew past the {} limit while attaching."
+msgstr "تجاوز {} الحد البالغ {} أثناء الإرفاق."
+
+msgid "This draft was saved again after you opened it. Close it and open the draft again to see the latest version."
+msgstr "حُفظت هذه المسودة مرة أخرى بعد فتحها. أغلقها وافتحها مجددًا للاطلاع على أحدث إصدار."
+
+msgid "Blocked or safe senders changed while this dialog was open. Reopen Junk email settings to review and save again."
+msgstr "تغيّرت قائمة المرسلين المحظورين أو الآمنين أثناء فتح هذا الحوار. أعد فتح إعدادات البريد العشوائي للمراجعة والحفظ مجددًا."
+
+msgid "Bareed needs your permission to manage Outlook categories. Reconnect this account (Settings → Add account) and allow it, then try again."
+msgstr "يحتاج بريد إلى إذنك لإدارة فئات Outlook. أعد ربط هذا الحساب (الإعدادات ← إضافة حساب) وامنح الإذن، ثم حاول مرة أخرى."
+
+msgid "Bareed needs your permission to manage automatic replies. Reconnect this account (Settings → Add account) and allow it, then try again."
+msgstr "يحتاج بريد إلى إذنك لإدارة الردود التلقائية. أعد ربط هذا الحساب (الإعدادات ← إضافة حساب) وامنح الإذن، ثم حاول مرة أخرى."
+
+msgid "{} would take this message past the {} limit."
+msgstr "سيجعل {} هذه الرسالة تتجاوز الحد البالغ {}."
+
+msgid "{} {} not attached."
+msgstr "{} لم يُرفَق {}."
+
+msgid "Cannot find Snoozed folder"
+msgstr "تعذّر العثور على مجلد المؤجّل"
+
+msgid "{} Bareed couldn't tell where it is on the server yet and will look again."
+msgstr "{} لم يتمكّن بريد من معرفة مكانه على الخادم بعد وسيعاود البحث."
+
+msgid "Unsupported sync interval"
+msgstr "فاصل مزامنة غير مدعوم"
+
+msgid "Folder access or message identity changed"
+msgstr "تغيّر الوصول إلى المجلد أو هوية الرسالة"
+
+msgid "Choose one of the 25 category colours."
+msgstr "اختر واحدًا من ألوان الفئات الـ 25."

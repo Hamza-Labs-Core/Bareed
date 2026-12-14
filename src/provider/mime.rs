@@ -50,7 +50,7 @@ pub(crate) fn stored_html(html: &str) -> (String, String) {
 /// Properly switches the html5ever tokenizer into raw/script/rcdata states for
 /// `<script>`, `<style>`, `<title>`, etc., so `<head><script>...</script></head><body dir="rtl">`
 /// is parsed accurately.
-fn document_dir(html: &str) -> Option<&'static str> {
+pub(crate) fn document_dir(html: &str) -> Option<&'static str> {
     use html5ever::tokenizer::states::{RawKind, Rawtext, Rcdata, ScriptData};
     use html5ever::tokenizer::{
         BufferQueue, EndTag, StartTag, Token, TokenSink, TokenSinkResult, Tokenizer,
@@ -77,11 +77,17 @@ fn document_dir(html: &str) -> Option<&'static str> {
                 }
                 if tag.kind == StartTag {
                     if name == "html" || name == "body" {
-                        let dir = tag
+                        let css_dir = tag
                             .attrs
                             .iter()
-                            .find(|a| &*a.name.local == "dir")
-                            .and_then(|a| crate::bidi::parse_html_dir(&a.value));
+                            .find(|a| &*a.name.local == "style")
+                            .and_then(|a| crate::bidi::parse_css_direction(&a.value));
+                        let dir = css_dir.or_else(|| {
+                            tag.attrs
+                                .iter()
+                                .find(|a| &*a.name.local == "dir")
+                                .and_then(|a| crate::bidi::parse_html_dir(&a.value))
+                        });
                         if name == "body" {
                             if dir.is_some() {
                                 self.body_dir.set(dir);

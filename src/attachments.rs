@@ -536,28 +536,28 @@ pub fn read_picked(paths: &[PathBuf], mut used: u64, count: usize) -> (Vec<Arc<P
     let mut problems = vec![];
     for (i, path) in paths.iter().enumerate() {
         if count + files.len() >= MAX_FILES {
-            problems.push(format!("{} {} not attached.", too_many(), paths.len() - i));
+            problems.push(crate::i18n::tr2("{} {} not attached.", &too_many(), &(paths.len() - i)));
             break;
         }
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let name = safe_name(&name);
+        let safe_name = crate::bidi::isolate_auto(&crate::bidi::strip_bidi_controls(&name));
         let size = match std::fs::metadata(path) {
             Ok(m) if m.is_file() => m.len(),
             Ok(_) => {
-                problems.push(format!("{name} isn't a file."));
+                problems.push(crate::i18n::tr1("{} isn't a file.", &safe_name));
                 continue;
             }
             Err(e) => {
-                problems.push(format!("Couldn't read {name}: {e}"));
+                problems.push(crate::i18n::tr2("Couldn't read {}: {}", &safe_name, &e));
                 continue;
             }
         };
         let allowance = SEND_LIMIT.saturating_sub(used);
         if size > allowance {
-            problems.push(format!(
-                "{name} ({}) would take this message past the {} limit.",
-                size_label(size),
-                size_label(SEND_LIMIT)
+            problems.push(crate::i18n::tr_fmt(
+                "{} ({}) would take this message past the {} limit.",
+                &[&safe_name, &size_label(size), &size_label(SEND_LIMIT)],
             ));
             continue;
         }
@@ -568,8 +568,12 @@ pub fn read_picked(paths: &[PathBuf], mut used: u64, count: usize) -> (Vec<Arc<P
                 used += bytes.len() as u64;
                 files.push(stage(&name, bytes));
             }
-            Ok(_) => problems.push(format!("{name} grew past the {} limit while attaching.", size_label(SEND_LIMIT))),
-            Err(e) => problems.push(crate::i18n::tr2("Couldn't read {}: {}", &name, &e)),
+            Ok(_) => problems.push(crate::i18n::tr2(
+                "{} grew past the {} limit while attaching.",
+                &safe_name,
+                &size_label(SEND_LIMIT),
+            )),
+            Err(e) => problems.push(crate::i18n::tr2("Couldn't read {}: {}", &safe_name, &e)),
         }
     }
     (files, problems)

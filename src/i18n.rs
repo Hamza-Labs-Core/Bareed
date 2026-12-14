@@ -600,32 +600,6 @@ pub fn format_folder_name(id: &str, name: &str, role: &str) -> String {
     }
 }
 
-/// Maps a possibly-localized search filter choice (from a ComboBox) back to
-/// its canonical English token used by `search::apply` / `workspace`.
-pub fn canonical_search_choice(choice: &str) -> &str {
-    for &canon in &[
-        "This folder",
-        "All folders",
-        "Any time",
-        "Today",
-        "Last 7 days",
-        "Last 30 days",
-        "This year",
-        "Custom dates",
-        "Unread",
-        "Flagged",
-        "Attachments",
-        "From",
-        "To",
-        "Subject",
-    ] {
-        if choice == canon || catalog::lookup_ar(canon) == Some(choice) {
-            return canon;
-        }
-    }
-    choice
-}
-
 #[cfg(test)]
 pub mod test_support {
     use super::*;

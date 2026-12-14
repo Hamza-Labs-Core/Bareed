@@ -521,8 +521,165 @@ fn extract_call_arg(src: &str, start: usize) -> String {
     src[start..].trim().to_owned()
 }
 
-/// Extracts static `i18n::tr*("...")` calls from non-test Rust source code.
-fn extract_rust_tr_keys(src: &str) -> Vec<(String, bool)> {
+/// Collects `const NAME: &str = "...";` definitions across production Rust files
+/// so dynamic translation paths like `i18n::tr(STALE_DRAFT)` or
+/// `i18n::tr(crate::categories::NEEDS_CONSENT)` are resolved and checked.
+fn collect_string_consts(files: &[PathBuf]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for file in files {
+        let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name == "i18n_tests.rs" || name == "tests.rs" || name == "search_tests.rs" || name == "fixtures.rs" {
+            continue;
+        }
+        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let src = strip_cfg_test_items(&std::fs::read_to_string(file).unwrap());
+        collect_string_consts_from_src(&src, stem, &mut out);
+    }
+    out
+}
+
+fn collect_string_consts_from_src(src: &str, stem: &str, out: &mut BTreeMap<String, String>) {
+    let bytes = src.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = src[pos..].find("const ") {
+        let before = pos + rel;
+        let prev_is_ident = before > 0
+            && (bytes[before - 1].is_ascii_alphanumeric() || bytes[before - 1] == b'_');
+        pos = before + "const ".len();
+        if prev_is_ident {
+            continue;
+        }
+        let ident_start = skip_ws(src, pos);
+        let mut ident_end = ident_start;
+        while ident_end < bytes.len()
+            && (bytes[ident_end].is_ascii_alphanumeric() || bytes[ident_end] == b'_')
+        {
+            ident_end += 1;
+        }
+        if ident_end == ident_start {
+            continue;
+        }
+        let ident = &src[ident_start..ident_end];
+        let after_ident = skip_ws(src, ident_end);
+        if !src[after_ident..].starts_with(':') {
+            continue;
+        }
+        let ty_start = skip_ws(src, after_ident + 1);
+        if !src[ty_start..].starts_with("&str") && !src[ty_start..].starts_with("&'static str") {
+            continue;
+        }
+        let Some(eq_rel) = src[ty_start..].find('=') else { continue };
+        let val_start = skip_ws(src, ty_start + eq_rel + 1);
+        if let Some((val, end)) = parse_code_string(src, val_start) {
+            out.insert(ident.to_owned(), val.clone());
+            if !stem.is_empty() {
+                out.insert(format!("{stem}::{ident}"), val);
+            }
+            pos = end;
+        }
+    }
+}
+
+/// Extracts all string literals inside value branches of an `if ... { ... } else { ... }`
+/// or `match ... { ... => ... }` expression (ignoring condition strings).
+fn extract_branch_string_literals(expr: &str, consts: &BTreeMap<String, String>) -> Vec<String> {
+    let trimmed = expr.trim();
+    let mut out = Vec::new();
+    if trimmed.starts_with("if ") {
+        let mut i = 0usize;
+        let bytes = trimmed.as_bytes();
+        while i < bytes.len() {
+            if let Some(open_rel) = trimmed[i..].find('{') {
+                let block_start = i + open_rel + 1;
+                let mut depth = 1usize;
+                let mut j = block_start;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'"' => {
+                            if let Some((_, end)) = parse_code_string(trimmed, j) {
+                                j = end;
+                                continue;
+                            }
+                        }
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let inner = trimmed[block_start..j.saturating_sub(1)].trim();
+                if let Some((s, _)) = parse_code_string(inner, 0) {
+                    out.push(s);
+                } else if let Some(resolved) = resolve_const_expr(inner, consts) {
+                    out.push(resolved);
+                } else if inner.starts_with("if ") || inner.starts_with("match ") {
+                    out.extend(extract_branch_string_literals(inner, consts));
+                }
+                i = j;
+            } else {
+                break;
+            }
+        }
+    } else if trimmed.starts_with("match ") {
+        let mut i = 0usize;
+        while let Some(arrow_rel) = trimmed[i..].find("=>") {
+            let val_start = skip_ws(trimmed, i + arrow_rel + 2);
+            if let Some((s, end)) = parse_code_string(trimmed, val_start) {
+                out.push(s);
+                i = end;
+            } else {
+                let mut end = val_start;
+                let bytes = trimmed.as_bytes();
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b':')
+                {
+                    end += 1;
+                }
+                if end > val_start {
+                    if let Some(resolved) = resolve_const_expr(&trimmed[val_start..end], consts) {
+                        out.push(resolved);
+                    }
+                }
+                i = (i + arrow_rel + 2).max(end);
+            }
+        }
+    }
+    out
+}
+
+fn resolve_const_expr(expr: &str, consts: &BTreeMap<String, String>) -> Option<String> {
+    let trimmed = expr.trim().trim_start_matches('&');
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
+    {
+        return None;
+    }
+    let last = trimmed.rsplit("::").next()?;
+    if !last.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+        return None;
+    }
+    if let Some(v) = consts.get(trimmed) {
+        return Some(v.clone());
+    }
+    // Check `<module>::<CONST>` suffix (e.g. `crate::categories::NEEDS_CONSENT` -> `categories::NEEDS_CONSENT`).
+    let parts: Vec<&str> = trimmed.split("::").collect();
+    if parts.len() >= 2 {
+        let mod_key = format!("{}::{}", parts[parts.len() - 2], parts[parts.len() - 1]);
+        if let Some(v) = consts.get(&mod_key) {
+            return Some(v.clone());
+        }
+    }
+    consts.get(last).cloned()
+}
+
+/// Extracts static and dynamic (`const` / `if` / `match`) `i18n::tr*` calls from
+/// non-test Rust source code.
+fn extract_rust_tr_keys_with_consts(
+    src: &str,
+    consts: &BTreeMap<String, String>,
+) -> Vec<(String, bool)> {
     let prod = strip_cfg_test_items(src);
     let mut out = Vec::new();
     for (pat, is_plural) in [
@@ -531,6 +688,7 @@ fn extract_rust_tr_keys(src: &str) -> Vec<(String, bool)> {
         ("i18n::tr2(", false),
         ("i18n::tr_fmt(", false),
         ("i18n::tr_n(", true),
+        ("i18n::tr_str(", false),
     ] {
         let mut pos = 0;
         while let Some(rel) = prod[pos..].find(pat) {
@@ -539,11 +697,260 @@ fn extract_rust_tr_keys(src: &str) -> Vec<(String, bool)> {
                 out.push((msgid, is_plural));
                 pos = end;
             } else {
+                let first_arg = extract_first_arg(&prod, start);
+                if let Some(resolved) = resolve_const_expr(&first_arg, consts) {
+                    out.push((resolved, is_plural));
+                } else if first_arg.starts_with("if ") || first_arg.starts_with("match ") {
+                    for s in extract_branch_string_literals(&first_arg, consts) {
+                        out.push((s, is_plural));
+                    }
+                }
                 pos = pos + rel + pat.len();
             }
         }
     }
     out
+}
+
+/// Extracts the first comma-separated argument (stopping at top-level `,` or `)`).
+fn extract_first_arg(src: &str, start: usize) -> String {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                if let Some((_, end)) = parse_code_string(src, i) {
+                    i = end;
+                    continue;
+                }
+            }
+            b'(' => paren += 1,
+            b')' => {
+                if paren == 0 && brace == 0 && bracket == 0 {
+                    return src[start..i].trim().to_owned();
+                }
+                paren = paren.saturating_sub(1);
+            }
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b',' if paren == 0 && brace == 0 && bracket == 0 => {
+                return src[start..i].trim().to_owned();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    src[start..].trim().to_owned()
+}
+
+/// Unwraps a leading closure (`|...|` or `move |...|`) and outer `{ ... }` block
+/// so formatted/string errors inside closures are inspected identically to direct calls.
+fn unwrap_closure_body(expr: &str) -> &str {
+    let mut s = expr.trim();
+    if let Some(rest) = s.strip_prefix("move") {
+        if rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '|') {
+            s = rest.trim_start();
+        }
+    }
+    if let Some(rest) = s.strip_prefix('|') {
+        if let Some(close) = rest.find('|') {
+            s = rest[close + 1..].trim();
+        }
+    }
+    if let Some(inner) = s.strip_prefix('{').and_then(|t| t.strip_suffix('}')) {
+        s = inner.trim();
+    }
+    s
+}
+
+/// Scans a production Rust source string for untranslated user-visible messages across:
+/// 1. Direct & closure-wrapped error/status/collection calls (`Err`, `ok_or`, `set_status`,
+///    `map_err`, `ok_or_else`, `lines.push`, `problems.push`, `notices.push`, `skipped.push`,
+///    `first_error.get_or_insert_with`), including `if ... { ... } else { ... }` arms;
+/// 2. JSON result messages (`"message":`, `"note":`, `"error":`, `["note"] = json!(`);
+/// 3. Error struct `message: format!(...)` fields and intermediate status variables feeding
+///    `set_status(var...)`.
+fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> Vec<String> {
+    let mut violations = Vec::new();
+    let is_allowed = |expr: &str| {
+        let t = expr.trim();
+        let bare = t.strip_suffix(".into()").unwrap_or(t).trim();
+        allowlist.iter().any(|&a| a == t || a == bare)
+    };
+    let check_expr = |pat: &str, raw: &str, violations: &mut Vec<String>| {
+        let body = unwrap_closure_body(raw);
+        if pat == "set_status(" && (body == "\"\".into()" || body == "\"\"") {
+            return;
+        }
+        if is_allowed(raw) || is_allowed(body) {
+            return;
+        }
+        if body.starts_with('"') || body.starts_with("format!(") {
+            violations.push(format!("{rel}: {pat}...) untranslated literal/format: {body:?}"));
+            return;
+        }
+        if body.starts_with("if ") {
+            let empty = BTreeMap::new();
+            for branch in extract_branch_string_literals(body, &empty) {
+                let quoted = format!("\"{branch}\"");
+                if !branch.is_empty() && !is_allowed(&quoted) {
+                    violations.push(format!("{rel}: {pat}if ...) untranslated branch literal: {branch:?}"));
+                }
+            }
+            if body.contains("format!(") && !body.contains("i18n::tr") {
+                violations.push(format!("{rel}: {pat}if ...) untranslated format!: {body:?}"));
+            }
+        }
+    };
+
+    // Pattern 1: direct + closure-wrapped errors, status setters, and user-facing collections.
+    for pat in [
+        "Err(",
+        "ok_or(",
+        "ok_or_else(",
+        "map_err(",
+        "set_status(",
+        "lines.push(",
+        "problems.push(",
+        "notices.push(",
+        "skipped.push(",
+        "first_error.get_or_insert_with(",
+    ] {
+        let mut pos = 0usize;
+        while let Some(rel_pos) = src[pos..].find(pat) {
+            let before = pos + rel_pos;
+            let prev_is_ident = before > 0
+                && (src.as_bytes()[before - 1].is_ascii_alphanumeric()
+                    || src.as_bytes()[before - 1] == b'_');
+            let arg_start = before + pat.len();
+            pos = arg_start;
+            if prev_is_ident {
+                continue;
+            }
+            let arg = extract_call_arg(src, arg_start);
+            check_expr(pat, &arg, &mut violations);
+        }
+    }
+
+    // Pattern 2: JSON result messages (`"message": "..."` / `format!(...)`, `"note": ...`,
+    // `"error": ...`, and `["note"] = json!(...)`).
+    for key in ["\"message\":", "\"note\":", "\"error\":"] {
+        let mut pos = 0usize;
+        while let Some(rel_pos) = src[pos..].find(key) {
+            let val_start = skip_ws(src, pos + rel_pos + key.len());
+            pos = val_start;
+            if src[val_start..].starts_with("format!(") {
+                let end = (val_start + 80).min(src.len());
+                violations.push(format!(
+                    "{rel}: JSON {key} must route through i18n::tr*: {:?}",
+                    &src[val_start..end]
+                ));
+            } else if let Some((lit, _)) = parse_code_string(src, val_start) {
+                let quoted = format!("\"{lit}\"");
+                if lit.contains(' ') && !is_allowed(&quoted) {
+                    violations.push(format!(
+                        "{rel}: JSON {key} must route through i18n::tr*: {lit:?}"
+                    ));
+                }
+            }
+        }
+    }
+    for pat in [
+        "[\"note\"] = json!(",
+        "[\"note\"] = serde_json::json!(",
+        "[\"message\"] = json!(",
+        "[\"message\"] = serde_json::json!(",
+    ] {
+        let mut pos = 0usize;
+        while let Some(rel_pos) = src[pos..].find(pat) {
+            let arg_start = pos + rel_pos + pat.len();
+            pos = arg_start;
+            let arg = extract_call_arg(src, arg_start);
+            if (arg.starts_with('"') || arg.starts_with("format!(")) && !is_allowed(&arg) {
+                violations.push(format!("{rel}: {pat}...) must route through i18n::tr*: {arg:?}"));
+            }
+        }
+    }
+
+    // Pattern 3: error struct `message: format!(...)` fields and intermediate status variables.
+    {
+        let mut pos = 0usize;
+        while let Some(rel_pos) = src[pos..].find("message:") {
+            let before = pos + rel_pos;
+            let prev_is_ident = before > 0
+                && (src.as_bytes()[before - 1].is_ascii_alphanumeric()
+                    || src.as_bytes()[before - 1] == b'_');
+            let val_start = skip_ws(src, before + "message:".len());
+            pos = val_start;
+            if prev_is_ident {
+                continue;
+            }
+            if src[val_start..].starts_with("format!(") {
+                let end = (val_start + 80).min(src.len());
+                violations.push(format!(
+                    "{rel}: struct `message: format!(...)` must route through i18n::tr*: {:?}",
+                    &src[val_start..end]
+                ));
+            }
+        }
+    }
+    {
+        let mut pos = 0usize;
+        while let Some(rel_pos) = src[pos..].find("set_status(") {
+            let arg_start = pos + rel_pos + "set_status(".len();
+            let arg = extract_call_arg(src, arg_start);
+            pos = arg_start;
+            let var = arg
+                .trim()
+                .strip_suffix(".into()")
+                .unwrap_or(arg.trim())
+                .trim()
+                .strip_suffix(".as_str()")
+                .unwrap_or(arg.trim().strip_suffix(".into()").unwrap_or(arg.trim()).trim())
+                .trim();
+            if !var.is_empty()
+                && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !matches!(var, "e" | "err" | "error" | "msg" | "message" | "text" | "note")
+            {
+                // Look back within the enclosing block (up to 1600 bytes) for `let <var> =`
+                // or `let (<var>, ...) =` containing an untranslated `format!(`.
+                let win_start = (arg_start.saturating_sub(1600)..arg_start)
+                    .find(|&idx| src.is_char_boundary(idx))
+                    .unwrap_or(0);
+                let window = &src[win_start..arg_start];
+                let bind_a = format!("let {var} =");
+                let bind_b = format!("let ({var},");
+                let bind_pos = window.rfind(&bind_a).or_else(|| window.rfind(&bind_b));
+                if let Some(bp) = bind_pos {
+                    let assign = &window[bp..];
+                    if assign.contains("format!(") && !is_allowed(assign) {
+                        // Flag any `format!("...")` inside the assignment whose format string
+                        // has words (not just `{}` / punctuation joining translated parts).
+                        let mut fp = 0usize;
+                        while let Some(fr) = assign[fp..].find("format!(") {
+                            let farg = extract_first_arg(assign, fp + fr + "format!(".len());
+                            fp += fr + "format!(".len();
+                            if let Some((fmt, _)) = parse_code_string(&farg, 0) {
+                                let stripped = fmt.replace("{}", "");
+                                if stripped.chars().any(|c| c.is_ascii_alphabetic()) {
+                                    violations.push(format!(
+                                        "{rel}: intermediate status variable `{var}` uses untranslated format!({fmt:?})"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    violations
 }
 
 // ---------------------------------------------------------------------------
@@ -622,9 +1029,11 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         }
     }
 
-    // 1b. Verify every Rust i18n::tr*("...") call across src/ is present and translated.
+    // 1b. Verify every Rust i18n::tr* call (static + dynamic const/branch paths)
+    // across src/ is present and translated.
     let mut rs_files = Vec::new();
     collect_rs_files(&root.join("src"), &mut rs_files);
+    let string_consts = collect_string_consts(&rs_files);
     let mut rust_keys = BTreeSet::new();
     let mut main_keys_count = 0usize;
     let mut workspace_keys_count = 0usize;
@@ -635,7 +1044,7 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
             continue;
         }
         let src = std::fs::read_to_string(file).unwrap();
-        let file_keys = extract_rust_tr_keys(&src);
+        let file_keys = extract_rust_tr_keys_with_consts(&src, &string_consts);
         if name == "main.rs" {
             main_keys_count = file_keys.len();
         } else if name == "workspace.rs" {
@@ -729,22 +1138,102 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
             pos = arg_start;
         }
     }
-    // 1b-ter. Guard user-visible Err("..."), ok_or("..."), set_status("..."), and format!
-    // error/notice/status literals across UI and core app modules, plus a repo-wide scan
-    // of `src/` for `is_empty() { "..." }` UI fallbacks and user-facing `format!` notices.
+    // 1b-ter. Guard user-visible Err("..."), ok_or("..."), map_err(|...| format!(...)),
+    // ok_or_else, set_status, JSON result messages, and intermediate status variables
+    // across UI and core app modules (including src/store.rs and src/store/ribbon.rs).
     let cli_startup_allowlist = [
         "\"Missing profile directory\"",
         "\"Missing Windows profile\"",
         "\"Missing language code after --lang\"",
-        "\"Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]\".into()",
+        "\"Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]\"",
+        "\"Cannot initialize display\"",
+        "\"Profile directory is required\"",
     ];
     let internal_err_allowlist = [
-        "\"Expected an absolute file path.\".into()",
+        "\"Expected an absolute file path.\"",
     ];
+    let store_internal_err_allowlist = [
+        "\"Cannot open search key\"",
+        "\"Invalid credentials\"",
+        "\"Unexpected credential field\"",
+        "\"Provider did not identify this account\"",
+        "\"Account missing\"",
+        "\"Invalid folders\"",
+        "\"No such message\"",
+        "\"simulated lock conflict\"",
+        "\"Invalid queue sequence\"",
+        "\"Queue sequence overflow\"",
+        "\"Invalid queue count\"",
+        "\"Bad list entry\"",
+        "\"Unsupported sync interval\"",
+        "\"Message disappeared\"",
+        "\"Folder receipt required\"",
+        "\"Malformed message\"",
+        "\"Incorrect queue receipt\"",
+        "\"Invalid purge receipt\"",
+        "\"Invalid message\"",
+        "\"Malformed provider message\"",
+        "\"Missing Bridge label keys\"",
+        "\"Missing Bridge digest\"",
+        "\"Missing retry time\"",
+        "\"Unsupported folder data version\"",
+        "\"Folder list changed\"",
+        "\"Folder missing\"",
+        "\"No adjacent folder\"",
+        "\"Unknown layout action\"",
+        "\"Missing account\"",
+        "\"Missing folders\"",
+        "\"Folder job missing\"",
+        "\"Invalid folder job\"",
+        "\"Folder manifest too large\"",
+        "\"Cancelled\"",
+        "\"Folder check exceeded its limit\"",
+        "\"Invalid list key\"",
+        "\"Missing listed message\"",
+        "\"Message exceeds folder operation limit\"",
+        "\"Folder changed\"",
+        "\"Folder checkpoint changed repeatedly\"",
+        "\"Confirm Keep server version first\"",
+        "\"Missing chunk\"",
+        "\"Missing folder targets\"",
+        "\"Invalid folder targets\"",
+        "\"Duplicate folder target\"",
+        "\"Invalid folder checkpoint\"",
+        "\"Missing folder intent\"",
+        "\"Missing queue sequence\"",
+        "\"Invalid sequence\"",
+        "\"Invalid sealed folder count\"",
+        "\"Missing slot\"",
+        "\"Missing job\"",
+        "\"Missing target\"",
+        "\"Invalid folder receipt\"",
+        "\"Unknown folder operation\"",
+        "\"Invalid folder intent\"",
+        "\"Mixed folder checkpoint\"",
+        "\"Missing sequence\"",
+        "\"Pending action changed\"",
+        "\"Missing pending message\"",
+        "\"Pending identity changed\"",
+        "\"Missing dirty count\"",
+        "\"Invalid dirty count\"",
+        "\"Missing pending index\"",
+        "\"Missing pending edit\"",
+        "\"Invalid pending edit\"",
+        "\"Incomplete pending index\"",
+        "\"Missing deletion evidence\"",
+        "\"Missing remote evidence\"",
+        "\"Ambiguous remote identity\"",
+        "\"Dirty count changed\"",
+        "\"Missing discard confirmation\"",
+        "\"Invalid job count\"",
+    ];
+    let mut scan_violations = Vec::new();
     for rel in [
         "src/workspace.rs",
         "src/jobs.rs",
         "src/main.rs",
+        "src/store.rs",
+        "src/store/ribbon.rs",
         "src/timed.rs",
         "src/autoreply.rs",
         "src/update.rs",
@@ -753,35 +1242,19 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         "src/pictures.rs",
     ] {
         let src = strip_cfg_test_items(&std::fs::read_to_string(root.join(rel)).unwrap());
-        for pat in ["Err(", "ok_or(", "set_status("] {
-            let mut pos = 0usize;
-            while let Some(rel_pos) = src[pos..].find(pat) {
-                let before = pos + rel_pos;
-                let prev_is_ident = before > 0
-                    && (src.as_bytes()[before - 1].is_ascii_alphanumeric()
-                        || src.as_bytes()[before - 1] == b'_');
-                let arg_start = before + pat.len();
-                pos = arg_start;
-                if prev_is_ident {
-                    continue;
-                }
-                let arg = extract_call_arg(&src, arg_start);
-                if pat == "set_status(" && (arg == "\"\".into()" || arg == "\"\"") {
-                    continue;
-                }
-                if rel == "src/main.rs" && cli_startup_allowlist.contains(&arg.as_str()) {
-                    continue;
-                }
-                if rel == "src/attachments.rs" && internal_err_allowlist.contains(&arg.as_str()) {
-                    continue;
-                }
-                assert!(
-                    !arg.starts_with('"') && !arg.starts_with("format!("),
-                    "{rel}: {pat}...) must route user-facing text through i18n::tr*: {arg:?}"
-                );
-            }
-        }
+        let allow: &[&str] = match rel {
+            "src/main.rs" => &cli_startup_allowlist,
+            "src/attachments.rs" => &internal_err_allowlist,
+            "src/store.rs" => &store_internal_err_allowlist,
+            _ => &[],
+        };
+        scan_violations.extend(scan_untranslated_user_strings(rel, &src, allow));
     }
+    assert!(
+        scan_violations.is_empty(),
+        "Untranslated user-visible strings found:\n{}",
+        scan_violations.join("\n")
+    );
     // 1b-quater. Repo-wide scan across all of `src/` for untranslated `is_empty() { "..." }`
     // UI fallbacks (such as "(No title)") and user-facing `format!` notices/errors.
     for file in &rs_files {
@@ -878,7 +1351,6 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         ] {
             let ar = i18n::tr(choice);
             assert_ne!(ar, choice, "search choice {choice:?} missing Arabic translation");
-            assert_eq!(i18n::canonical_search_choice(ar), choice);
         }
         assert_ne!(
             timed::schedule_label(&json!({"recovering": true})),
@@ -3138,7 +3610,20 @@ fn v0625_arabic_rtl_ribbon_mirroring_flyouts_measured_overflow_and_dialogs() {
     .unwrap();
 
     let ui = crate::Desktop::new().unwrap();
-    ui.set_rtl(true);
+    i18n::apply_ui_lang(&ui);
+    // Verify Slint actually switched its bundled translation to Arabic before
+    // measuring ribbon widths and thresholds (not measuring English captions).
+    let compose_caption = ui.invoke_caption("Compose".into());
+    assert!(
+        bidi::has_rtl(compose_caption.as_str()),
+        "Slint must render Arabic captions after apply_ui_lang: got {compose_caption:?}"
+    );
+    assert_ne!(compose_caption.as_str(), "New mail");
+    let sweep_caption = ui.invoke_caption("Sweep".into());
+    assert!(
+        bidi::has_rtl(sweep_caption.as_str()),
+        "Sweep caption must be Arabic: got {sweep_caption:?}"
+    );
     let mut w = workspace::Workspace::new(reader::Reader::manual(), s.accounts().unwrap()).unwrap();
     w.refresh(&ui).unwrap();
     let (lg, lq) = w.reader.take(reader::Lane::List).unwrap();
@@ -3351,4 +3836,359 @@ fn seed_screenshot_profile_when_requested() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn scanner_regression_fixtures_catch_all_four_patterns() {
+    // 1. Formatted error inside a closure (`.map_err(|_| format!(...))` and `.ok_or_else(|| "...")`)
+    let bad_closure = r#"
+        fn f(x: Option<&str>) -> Result<(), String> {
+            let _ = x.ok_or_else(|| format!("Bad value {}", 1))?;
+            Err("x").map_err(|e| format!("Failed: {e}"))
+        }
+    "#;
+    let found = scan_untranslated_user_strings("fixture.rs", bad_closure, &[]);
+    assert!(
+        found.len() >= 2,
+        "scanner must catch closure-wrapped errors, got: {found:?}"
+    );
+    let good_closure = r#"
+        fn f(x: Option<&str>) -> Result<(), String> {
+            let _ = x.ok_or_else(|| crate::i18n::tr1("Bad value {}", &1))?;
+            Err(crate::i18n::tr("x")).map_err(|e| crate::i18n::tr1("Failed: {}", &e))
+        }
+    "#;
+    assert!(
+        scan_untranslated_user_strings("fixture.rs", good_closure, &[]).is_empty(),
+        "translated closure errors must pass"
+    );
+
+    // 2. JSON result messages (`"message": format!(...)`, `out["note"] = json!("...")`)
+    let bad_json = r#"
+        fn g(name: &str) -> serde_json::Value {
+            let mut out = serde_json::json!({"message": format!("Opened {name}.")});
+            out["note"] = serde_json::json!("Saved locally only: too long.");
+            out
+        }
+    "#;
+    let found = scan_untranslated_user_strings("fixture.rs", bad_json, &[]);
+    assert!(
+        found.len() >= 2,
+        "scanner must catch untranslated JSON messages/notes, got: {found:?}"
+    );
+    let good_json = r#"
+        fn g(name: &str) -> serde_json::Value {
+            let mut out = serde_json::json!({"message": crate::i18n::tr1("Opened {}.", name)});
+            out["note"] = serde_json::json!(crate::i18n::tr("Saved locally only."));
+            out
+        }
+    "#;
+    assert!(
+        scan_untranslated_user_strings("fixture.rs", good_json, &[]).is_empty(),
+        "translated JSON messages must pass"
+    );
+
+    // 3. Intermediate status variables (`let (status, done) = ... format!(...) ... ui.set_status(status.into())`)
+    let bad_status_var = r#"
+        fn h(count: u64, ui: &Desktop) {
+            let (status, done) = (format!("Category renamed. Updated {count} messages."), true);
+            if done {
+                ui.set_status(status.into());
+            }
+        }
+    "#;
+    let found = scan_untranslated_user_strings("fixture.rs", bad_status_var, &[]);
+    assert!(
+        !found.is_empty(),
+        "scanner must catch untranslated intermediate status variables, got: {found:?}"
+    );
+    let good_status_var = r#"
+        fn h(count: u64, ui: &Desktop) {
+            let (status, done) = (crate::i18n::tr_n("Updated {} message.", "Updated {} messages.", count as i64), true);
+            if done {
+                ui.set_status(status.into());
+            }
+        }
+    "#;
+    assert!(
+        scan_untranslated_user_strings("fixture.rs", good_status_var, &[]).is_empty(),
+        "translated intermediate status variables must pass"
+    );
+
+    // 4. Dynamic translation paths (const identifiers and if/match branches passed to i18n::tr*)
+    let dyn_src = r#"
+        const MY_ERR: &str = "Dynamic constant error";
+        fn k(flag: bool) -> &'static str {
+            let _ = crate::i18n::tr(MY_ERR);
+            crate::i18n::tr(if flag { "Branch A" } else { "Branch B" })
+        }
+    "#;
+    let mut consts = BTreeMap::new();
+    collect_string_consts_from_src(dyn_src, "fixture", &mut consts);
+    let keys: BTreeSet<String> = extract_rust_tr_keys_with_consts(dyn_src, &consts)
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    assert!(keys.contains("Dynamic constant error"), "must resolve const path: {keys:?}");
+    assert!(keys.contains("Branch A"), "must extract if-branch literal A: {keys:?}");
+    assert!(keys.contains("Branch B"), "must extract else-branch literal B: {keys:?}");
+}
+
+#[test]
+fn review_round_25aaf61_fixes_all_twelve_items() {
+    use crate::reader;
+    use slint::{ComponentHandle, Model};
+    i_slint_backend_testing::init_no_event_loop();
+    let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+
+    // LOW 12: Arabic combining marks must NOT count as strong LTR.
+    for cp in (0x0610..=0x061A)
+        .chain(0x064B..=0x065F)
+        .chain(std::iter::once(0x0670))
+        .chain(0x06D6..=0x06ED)
+    {
+        if let Some(c) = char::from_u32(cp) {
+            assert!(
+                !bidi::is_strong_ltr(c),
+                "Arabic combining mark U+{cp:04X} must not be strong LTR"
+            );
+        }
+    }
+    assert_eq!(
+        bidi::first_strong_dir("\u{0670}\u{064E}مرحبا"),
+        bidi::TextDir::Rtl,
+        "combining marks before Arabic must resolve RTL, not LTR"
+    );
+    assert_eq!(
+        bidi::first_strong_dir("\u{0670}\u{064E}123"),
+        bidi::TextDir::Neutral,
+        "combining marks + digits alone must stay neutral"
+    );
+
+    // MEDIUM 6: dir="auto" resolved ONCE per enclosing auto element, neutral -> LTR,
+    // and CSS `direction: rtl|ltr` honored in pictures.rs, pictures/mail.rs, and mime.rs.
+    let auto_html = r#"<div dir="auto"><p>مرحبا بالعالم</p><img src="https://example.test/a.png"><p>Second English paragraph</p></div>"#;
+    let blocks = pictures::bidi_blocks(auto_html).expect("auto blocks in pictures.rs");
+    assert!(!blocks.is_empty());
+    assert!(
+        blocks.iter().all(|b| b.is_rtl()),
+        "all fragments inside <div dir=auto> starting with Arabic must share RTL: {:?}",
+        blocks.iter().map(|b| b.is_rtl()).collect::<Vec<_>>()
+    );
+    let auto_img_first = r#"<div dir="auto"><img src="https://example.test/a.png"><p>مرحبا بالعالم</p></div>"#;
+    let blocks = pictures::bidi_blocks(auto_img_first).expect("img-first auto blocks");
+    assert!(
+        blocks.iter().all(|b| b.is_rtl()),
+        "image preceding Arabic text in same <div dir=auto> must inherit resolved RTL"
+    );
+    let neutral_auto = r#"<div dir="auto"><p>12345 !!!</p></div>"#;
+    let blocks = pictures::bidi_blocks(neutral_auto).expect("neutral auto blocks");
+    assert!(
+        blocks.iter().all(|b| !b.is_rtl()),
+        "neutral <div dir=auto> must fall back to LTR per HTML spec even in Arabic UI"
+    );
+    let css_rtl_html = r#"<div style="color: #222; direction: rtl"><p>Hello world</p></div>"#;
+    let blocks = pictures::bidi_blocks(css_rtl_html).expect("css direction rtl");
+    assert!(blocks[0].is_rtl(), "CSS direction:rtl must override English text in pictures.rs");
+    assert_eq!(
+        crate::provider::mime::document_dir(r#"<html style="direction: rtl"><body>Hi</body></html>"#),
+        Some("rtl"),
+        "mime::document_dir must honor CSS direction:rtl"
+    );
+    assert_eq!(
+        crate::provider::mime::document_dir(r#"<body style="direction: ltr !important" dir="rtl">مرحبا</body>"#),
+        Some("ltr"),
+        "mime::document_dir must let inline CSS direction override dir attribute"
+    );
+    // Structured table path (pictures/mail.rs): dir="auto" + CSS direction:rtl.
+    let mail_auto = r#"<table><tr><td><div dir="auto"><img src="https://example.test/x.png"><p>مرحبا</p><p>Follow-up</p></div></td></tr></table>"#;
+    let mail_blocks = pictures::mail::layout(mail_auto).expect("mail::layout auto");
+    assert!(
+        mail_blocks.iter().all(|b| b.is_rtl()),
+        "pictures/mail.rs must resolve dir=auto once per enclosing element for text and images"
+    );
+    let mail_neutral = r#"<table><tr><td><div dir="auto"><p>2026-12-14</p></div></td></tr></table>"#;
+    let mail_blocks = pictures::mail::layout(mail_neutral).expect("mail::layout neutral auto");
+    assert!(
+        mail_blocks.iter().all(|b| !b.is_rtl()),
+        "pictures/mail.rs neutral dir=auto must resolve to LTR even in Arabic UI"
+    );
+    let mail_css_table = r#"<table style="direction: rtl"><tr><td>Left</td><td>Right</td></tr></table>"#;
+    let mail_blocks = pictures::mail::layout(mail_css_table).expect("mail::layout css table");
+    let rows = pictures::mail::rows(mail_blocks);
+    assert_eq!(rows.len(), 1);
+    let first_cell = rows[0].cells.row_data(0).unwrap();
+    assert_eq!(first_cell.label.as_str(), "Right", "CSS direction:rtl table must reverse column order");
+
+    // LOW 11: Undo icon has an RTL variant in desktop.slint.
+    let ui = crate::Desktop::new().unwrap();
+    i18n::apply_ui_lang(&ui);
+    let undo_rtl = ui.global::<crate::Toolbar>().invoke_lookup("Undo".into());
+    ui.global::<crate::Dir>().set_rtl(false);
+    let undo_ltr = ui.global::<crate::Toolbar>().invoke_lookup("Undo".into());
+    assert_ne!(undo_rtl.icon, undo_ltr.icon, "Undo icon must switch to undo-rtl.svg in RTL");
+    ui.global::<crate::Dir>().set_rtl(true);
+
+    // HIGH 1, HIGH 2, MEDIUM 3, MEDIUM 4, MEDIUM 7, LOW 9 via a live Arabic Workspace.
+    let tmp = tempfile::tempdir().unwrap();
+    let s = std::sync::Arc::new(store::Store::open(tmp.path()).unwrap());
+    s.save_config(
+        "a",
+        &json!({
+            "id": "a",
+            "email": "me@example.test",
+            "provider": "outlook",
+            "folders": [
+                {"id": "inbox-id", "name": "Inbox", "role": "inbox"},
+                {"id": "archive-id", "name": "Archive", "role": "archive"},
+                {"id": "trash-id", "name": "Deleted Items", "role": "trash"},
+                {"id": "custom-id", "name": "Archive", "role": ""}
+            ]
+        }),
+    )
+    .unwrap();
+    s.ingest(
+        "a",
+        "m1",
+        json!({
+            "folder": "inbox-id",
+            "subject": "Project Alpha",
+            "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
+            "toRecipients": [{"emailAddress": {"name": "Me", "address": "me@example.test"}}],
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "body": {"content": "Hello\nمرحبا"},
+            "pendingPurge": "job-1"
+        }),
+        &[],
+    )
+    .unwrap();
+
+    // MEDIUM 4: "Waiting to delete" list preview & rule display names & "Folder already exists."
+    let list_entries = s.mail("a", "inbox-id", "", 0, false, false, &|| false).unwrap();
+    assert_eq!(list_entries[0].preview, i18n::tr("Waiting to delete"));
+    assert_ne!(list_entries[0].preview, "Waiting to delete");
+    let sweep_rule = json!({"name": "Sweep: alice@example.test (Keep latest)", "sweep": {"sender": "alice@example.test", "scope": "Keep latest"}});
+    let shown_sweep = store::display_rule_name(&sweep_rule);
+    assert!(shown_sweep.contains("تنظيف:"), "Sweep rule display name must be Arabic: {shown_sweep}");
+    assert!(shown_sweep.contains(i18n::tr("Keep latest")), "Sweep scope must be Arabic: {shown_sweep}");
+    let ignore_rule = json!({"name": "Ignore: Hello", "ignore": true});
+    let shown_ignore = store::display_rule_name(&ignore_rule);
+    assert!(shown_ignore.contains("تجاهل:"), "Ignore rule display name must be Arabic: {shown_ignore}");
+    // "Folder already exists." matches catalog in Arabic.
+    let dup_err = s.change_folders("a", None, Some("Inbox")).unwrap_err().to_string();
+    assert_eq!(dup_err, i18n::tr("Folder already exists."));
+    assert_ne!(dup_err, "Folder already exists");
+
+    // MEDIUM 3: Typed TerminalError stops rename_retry in Arabic (no English string matching).
+    let missing_err = crate::jobs::execute(&s, "missing-acct", json!({"op": "continue-rename"})).unwrap_err();
+    assert_ne!(missing_err.to_string(), "Account not found", "error display must be Arabic");
+    assert!(
+        missing_err.downcast_ref::<store::TerminalError>().is_some(),
+        "removed-account error must downcast to store::TerminalError"
+    );
+    assert!(crate::rename_retry(missing_err.as_ref(), 0).is_none());
+
+    // HIGH 1: search_index_ready reruns active search and keeps search_incomplete until result arrives.
+    let mut w = workspace::Workspace::new(reader::Reader::manual(), s.accounts().unwrap()).unwrap();
+    ui.set_search("Project".into());
+    ui.set_search_incomplete(true);
+    w.search_index_ready(&ui);
+    assert!(
+        ui.get_search_incomplete(),
+        "search_incomplete must stay true until the refreshed search response arrives"
+    );
+    let (lg, lq) = w.reader.take(reader::Lane::List).expect("search_index_ready must queue a fresh search");
+    let ld = reader::read(&s, lq, lg, &mut None, || false).unwrap();
+    reader::answer(&mut w, &ui, reader::Lane::List, lg, Ok(ld));
+    assert!(
+        !ui.get_search_incomplete(),
+        "generation-checked search refresh must clear search_incomplete once v2 is ready"
+    );
+    ui.set_search("".into());
+    w.refresh(&ui).unwrap();
+    let (lg, lq) = w.reader.take(reader::Lane::List).unwrap();
+    let ld = reader::read(&s, lq, lg, &mut None, || false).unwrap();
+    reader::answer(&mut w, &ui, reader::Lane::List, lg, Ok(ld));
+    let (dg, dq) = w.reader.take(reader::Lane::Detail).unwrap();
+    let dd = reader::read(&s, dq, dg, &mut None, || false).unwrap();
+    reader::answer(&mut w, &ui, reader::Lane::Detail, dg, Ok(dd));
+
+    // LOW 9: retranslate keeps existing body_blocks until new ones replace them (no blank flash).
+    ui.set_body_blocks(workspace::model(vec![crate::BodyBlock::default()]));
+    w.retranslate(&ui).unwrap();
+    assert_eq!(ui.get_body_blocks().row_count(), 1, "retranslate must keep body_blocks before detail arrives");
+    let (lg, lq) = w.reader.take(reader::Lane::List).unwrap();
+    let ld = reader::read(&s, lq, lg, &mut None, || false).unwrap();
+    reader::answer(&mut w, &ui, reader::Lane::List, lg, Ok(ld));
+    let (dg, dq) = w.reader.take(reader::Lane::Detail).unwrap();
+    let dd = reader::read(&s, dq, dg, &mut None, || false).unwrap();
+    reader::answer(&mut w, &ui, reader::Lane::Detail, dg, Ok(dd));
+    assert!(ui.get_body_blocks().row_count() >= 1, "retranslated detail must populate body_blocks cleanly");
+
+    // HIGH 2: search_scope stays canonical ("This folder" / "All folders") while Slint translates it.
+    assert_eq!(ui.get_search_scope().as_str(), "This folder");
+    ui.set_search_scope("All folders".into());
+    w.retranslate(&ui).unwrap();
+    assert_eq!(ui.get_search_scope().as_str(), "All folders");
+    let (lg, lq) = w.reader.take(reader::Lane::List).unwrap();
+    let ld = reader::read(&s, lq, lg, &mut None, || false).unwrap();
+    reader::answer(&mut w, &ui, reader::Lane::List, lg, Ok(ld));
+    let (dg, dq) = w.reader.take(reader::Lane::Detail).unwrap();
+    let dd = reader::read(&s, dq, dg, &mut None, || false).unwrap();
+    reader::answer(&mut w, &ui, reader::Lane::Detail, dg, Ok(dd));
+
+    // MEDIUM 7: Move, Sweep, and Quick step dialogs show localized system folder names,
+    // keep custom folder names verbatim, and submit canonical folder IDs.
+    w.command("Move", &ui).unwrap();
+    let move_choices: Vec<String> = w.fields[0].choices.iter().map(|s| s.to_string()).collect();
+    let move_keys: Vec<String> = w.fields[0].choice_keys.iter().map(|s| s.to_string()).collect();
+    assert!(
+        move_choices.contains(&i18n::tr("Archive").to_owned()),
+        "system Archive must display Arabic in Move dialog: {move_choices:?}"
+    );
+    assert!(
+        move_choices.contains(&i18n::tr("Trash").to_owned()),
+        "system Trash must display Arabic in Move dialog: {move_choices:?}"
+    );
+    assert!(
+        move_choices.contains(&"Archive".to_owned()),
+        "custom roleless folder named 'Archive' must stay verbatim in Move dialog: {move_choices:?}"
+    );
+    assert!(move_keys.contains(&"archive-id".to_owned()));
+    assert!(move_keys.contains(&"custom-id".to_owned()));
+    workspace::change_field(&mut w.fields, 0, "custom-id".into(), ui.get_fields());
+    let job = w.submit("Apply", &ui).unwrap().unwrap();
+    assert_eq!(job["body"]["value"], "custom-id", "Move must submit canonical custom folder ID");
+    w.close_form(&ui);
+
+    // Quick step editor shows localized Trash and submits canonical folder ID.
+    w.command("Manage quick steps", &ui).unwrap();
+    let qs_choices: Vec<String> = w.fields[2].choices.iter().map(|s| s.to_string()).collect();
+    assert!(qs_choices.contains(&i18n::tr("Trash").to_owned()));
+    assert!(qs_choices.contains(&"Archive".to_owned()));
+    workspace::change_field(&mut w.fields, 0, "File it".into(), ui.get_fields());
+    workspace::change_field(&mut w.fields, 2, "trash-id".into(), ui.get_fields());
+    let qs_job = w.submit("Save", &ui).unwrap().unwrap();
+    assert_eq!(qs_job["body"]["destination"], "trash-id");
+    w.close_form(&ui);
+
+    // Sweep dialog shows localized Trash and submits canonical folder ID.
+    w.command("Sweep", &ui).unwrap();
+    let sw_choices: Vec<String> = w.fields[1].choices.iter().map(|s| s.to_string()).collect();
+    assert!(sw_choices.contains(&i18n::tr("Trash").to_owned()));
+    assert!(sw_choices.contains(&"Archive".to_owned()));
+    workspace::change_field(&mut w.fields, 1, "archive-id".into(), ui.get_fields());
+    let sw_job = w.submit("Sweep", &ui).unwrap().unwrap();
+    assert_eq!(sw_job["body"]["destination"], "archive-id");
+    w.close_form(&ui);
+
+    // LOW 10: Graph skipped-attachment notes wrap attachment name in FSI..PDI (isolate_auto).
+    let isolated = bidi::isolate_auto("invoice\u{202E}fdp.exe"
+        .chars()
+        .filter(|&c| !c.is_control() && !bidi::is_bidi_control(c))
+        .collect::<String>()
+        .as_str());
+    let note = i18n::tr1("{} is an attached Outlook item. Open it in Outlook on the web.", &isolated);
+    assert!(note.contains(bidi::FSI) && note.contains(bidi::PDI));
+    assert!(!note.contains('\u{202E}'));
 }

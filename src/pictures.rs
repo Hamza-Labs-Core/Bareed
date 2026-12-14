@@ -621,15 +621,39 @@ fn is_void_tag(name: &str) -> bool {
     )
 }
 
-fn effective_dir(dir_stack: &[Option<&'static str>]) -> Option<&'static str> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PieceDir {
+    Ltr,
+    Rtl,
+    Auto(usize),
+}
+
+fn effective_dir(dir_stack: &[Option<PieceDir>]) -> Option<PieceDir> {
     dir_stack.iter().rev().flatten().copied().next()
 }
 
-fn resolve_piece_rtl(explicit_dir: Option<&'static str>, plain: &str) -> bool {
+fn tag_explicit_dir(tag: &html5ever::tokenizer::Tag) -> Option<&'static str> {
+    let css = tag
+        .attrs
+        .iter()
+        .find(|a| &*a.name.local == "style")
+        .and_then(|a| crate::bidi::parse_css_direction(&a.value));
+    if css.is_some() {
+        return css;
+    }
+    tag.attrs
+        .iter()
+        .find(|a| &*a.name.local == "dir")
+        .and_then(|a| crate::bidi::parse_html_dir(&a.value))
+}
+
+fn resolve_explicit_rtl(explicit_dir: Option<PieceDir>, auto_dirs: &[Option<bool>]) -> Option<bool> {
     match explicit_dir {
-        Some("rtl") => true,
-        Some("ltr") => false,
-        _ => crate::bidi::is_rtl_paragraph(plain, crate::i18n::is_rtl()),
+        Some(PieceDir::Rtl) => Some(true),
+        Some(PieceDir::Ltr) => Some(false),
+        // Per the HTML spec, a neutral dir="auto" element resolves to LTR.
+        Some(PieceDir::Auto(id)) => Some(auto_dirs.get(id).copied().flatten().unwrap_or(false)),
+        None => None,
     }
 }
 
@@ -650,10 +674,11 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
         fragment: String,
         src: String,
         font_px: i32,
-        explicit_dir: Option<&'static str>,
+        explicit_dir: Option<PieceDir>,
     }
     let mut stack: Vec<(String, String)> = vec![];
-    let mut dir_stack: Vec<Option<&'static str>> = vec![];
+    let mut dir_stack: Vec<Option<PieceDir>> = vec![];
+    let mut auto_dirs: Vec<Option<bool>> = vec![];
     let mut ol_next: Vec<Option<i64>> = vec![];
     let mut part = String::new();
     let mut part_has_text = false;
@@ -670,12 +695,12 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
                        part: &mut String,
                        part_has_text: &mut bool,
                        stack: &[(String, String)],
-                       dir_stack: &[Option<&'static str>],
+                       dir_stack: &[Option<PieceDir>],
                        ol_next: &[Option<i64>],
                        stack_bytes: usize,
                        src: String,
                        font_px: i32,
-                       explicit_dir: Option<&'static str>| {
+                       explicit_dir: Option<PieceDir>| {
         if total_bytes
             .saturating_add(part.len())
             .saturating_add(stack_bytes)
@@ -697,7 +722,13 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
         for (((n, open), &dir), &next_ol) in stack.iter().zip(dir_stack).zip(ol_next) {
             if n == "ol" {
                 if let Some(start) = next_ol {
-                    match (start != 1, dir) {
+                    let dir_attr = match dir {
+                        Some(PieceDir::Rtl) => Some("rtl"),
+                        Some(PieceDir::Ltr) => Some("ltr"),
+                        Some(PieceDir::Auto(_)) => Some("auto"),
+                        None => None,
+                    };
+                    match (start != 1, dir_attr) {
                         (true, Some(d)) => part.push_str(&format!("<ol start=\"{start}\" dir=\"{d}\">")),
                         (true, None) => part.push_str(&format!("<ol start=\"{start}\">")),
                         (false, Some(d)) => part.push_str(&format!("<ol dir=\"{d}\">")),
@@ -719,6 +750,15 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
         }
         match token {
             Token::CharacterTokens(t) => {
+                if let Some(PieceDir::Auto(id)) = effective_dir(&dir_stack) {
+                    if auto_dirs[id].is_none() {
+                        match crate::bidi::first_strong_dir(&t) {
+                            crate::bidi::TextDir::Rtl => auto_dirs[id] = Some(true),
+                            crate::bidi::TextDir::Ltr => auto_dirs[id] = Some(false),
+                            crate::bidi::TextDir::Neutral => {}
+                        }
+                    }
+                }
                 if !part_has_text && t.chars().any(|c| !c.is_whitespace()) {
                     part_has_text = true;
                 }
@@ -739,6 +779,38 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
                         return;
                     }
                     let dir = effective_dir(&dir_stack);
+                    if picture.is_some() && part_has_text {
+                        // Flush preceding text with its own enclosing direction before
+                        // emitting the image so an image with an explicit `dir` doesn't
+                        // override preceding text.
+                        flush_piece(
+                            &mut parts,
+                            &mut total_bytes,
+                            &mut deep,
+                            &mut part,
+                            &mut part_has_text,
+                            &stack,
+                            &dir_stack,
+                            &ol_next,
+                            stack_bytes,
+                            String::new(),
+                            *sizes.last().unwrap(),
+                            dir,
+                        );
+                        if deep {
+                            return;
+                        }
+                    }
+                    let img_dir = if picture.is_some() {
+                        match tag_explicit_dir(&tag) {
+                            Some("rtl") => Some(PieceDir::Rtl),
+                            Some("ltr") => Some(PieceDir::Ltr),
+                            Some("auto") => Some(PieceDir::Ltr),
+                            _ => dir,
+                        }
+                    } else {
+                        dir
+                    };
                     flush_piece(
                         &mut parts,
                         &mut total_bytes,
@@ -751,7 +823,7 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
                         stack_bytes,
                         picture.unwrap_or_default().to_owned(),
                         *sizes.last().unwrap(),
-                        dir,
+                        img_dir,
                     );
                     if deep {
                         return;
@@ -822,14 +894,20 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
                     } else {
                         None
                     };
-                    let tag_dir = tag
-                        .attrs
-                        .iter()
-                        .find(|a| &*a.name.local == "dir")
-                        .and_then(|a| crate::bidi::parse_html_dir(&a.value));
-                    if let Some(dir) = tag_dir {
+                    let tag_dir_str = tag_explicit_dir(&tag)
+                        .or_else(|| (name == "bdi").then_some("auto"));
+                    if let Some(dir) = tag_dir_str {
                         open.push_str(&format!(" dir=\"{dir}\""));
                     }
+                    let tag_dir = tag_dir_str.map(|d| match d {
+                        "rtl" => PieceDir::Rtl,
+                        "ltr" => PieceDir::Ltr,
+                        _ => {
+                            let id = auto_dirs.len();
+                            auto_dirs.push(None);
+                            PieceDir::Auto(id)
+                        }
+                    });
                     open.push('>');
                     if total_bytes.saturating_add(part.len()).saturating_add(open.len()) > SPLIT_ALLOC_LIMIT {
                         deep = true;
@@ -915,13 +993,15 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
             explicit_dir: dir,
         });
     }
-    // Resolve each piece's direction and coalesce adjacent text-only pieces
-    // with matching `(rtl, font_px)` so homogeneous paragraphs stay unified.
+    // Resolve each piece's direction (using the once-per-element `auto_dirs`
+    // results) and coalesce adjacent text-only pieces with matching `(rtl, font_px)`.
     struct MergedPiece {
         fragment: String,
         src: String,
         font_px: i32,
         rtl: bool,
+        explicit: bool,
+        has_text: bool,
     }
     let mut merged: Vec<MergedPiece> = vec![];
     for piece in parts {
@@ -930,15 +1010,28 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
         if piece.src.is_empty() && empty_text {
             continue;
         }
+        let explicit_rtl = resolve_explicit_rtl(piece.explicit_dir, &auto_dirs);
         if empty_text && !piece.src.is_empty() {
+            let rtl = explicit_rtl
+                .unwrap_or_else(|| merged.last().map(|p| p.rtl).unwrap_or_else(crate::i18n::is_rtl));
             if let Some(prev) = merged.last_mut() {
-                if prev.src.is_empty() {
+                if prev.src.is_empty() && (explicit_rtl.is_none() || prev.rtl == rtl) {
                     prev.src = piece.src;
                     continue;
                 }
             }
+            merged.push(MergedPiece {
+                fragment: piece.fragment,
+                src: piece.src,
+                font_px: piece.font_px,
+                rtl,
+                explicit: explicit_rtl.is_some(),
+                has_text: false,
+            });
+            continue;
         }
-        let rtl = resolve_piece_rtl(piece.explicit_dir, &plain);
+        let rtl = explicit_rtl
+            .unwrap_or_else(|| crate::bidi::is_rtl_paragraph(&plain, crate::i18n::is_rtl()));
         if let Some(prev) = merged.last_mut() {
             if prev.src.is_empty() && piece.src.is_empty() && prev.rtl == rtl && prev.font_px == piece.font_px {
                 prev.fragment.push_str(&piece.fragment);
@@ -950,7 +1043,19 @@ fn split_blocks(html: &str, preview: bool, bidi_mode: bool) -> Option<Vec<Block>
             src: piece.src,
             font_px: piece.font_px,
             rtl,
+            explicit: explicit_rtl.is_some(),
+            has_text: true,
         });
+    }
+    if let Some(first_text_rtl) = merged.iter().find(|p| p.has_text).map(|p| p.rtl) {
+        for p in &mut merged {
+            if p.has_text {
+                break;
+            }
+            if !p.src.is_empty() && !p.explicit {
+                p.rtl = first_text_rtl;
+            }
+        }
     }
     if merged.is_empty() || merged.len() > 128 {
         return None;

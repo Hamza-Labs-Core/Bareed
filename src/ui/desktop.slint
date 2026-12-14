@@ -7,7 +7,7 @@ export struct Row { title: string, subtitle: string, meta: string, unread: bool,
 // One message of the conversation in the reading pane, other than the one shown in full.
 export struct ThreadItem { sender: string, info: string, preview: string, text: string, open: bool, unread: bool }
 export struct Nav { name: string, icon-index: int }
-export struct Field { label: string, value: string, secret: bool, multiline: bool, choices:[string], choice-keys:[string] }
+export struct Field { key: string, label: string, value: string, value-key: string, secret: bool, multiline: bool, choices:[string], choice-keys:[string] }
 export struct CalDay { label: string, hijri: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
 export struct CalCol { label: string, sublabel: string, hijri: string, date-label: string, today: bool, selected: bool }
@@ -115,7 +115,7 @@ export global Toolbar {
         if (name == "Mark read") { return { icon: @image-url("icons/read.svg"), hint: @tr("Mark read") + (mac ? " (Cmd+T)" : " (Ctrl+Q)") }; }
         if (name == "Mark unread") { return { icon: @image-url("icons/unread.svg"), hint: @tr("Mark unread") + (mac ? " (Cmd+Shift+T)" : " (Ctrl+U)") }; }
         if (name == "Pin" || name == "Unpin") { return { icon: @image-url("icons/pin.svg"), hint: name == "Pin" ? @tr("Pin") : @tr("Unpin") }; }
-        if (name == "Undo") { return { icon: @image-url("icons/undo.svg"), hint: @tr("Undo") }; }
+        if (name == "Undo") { return { icon: Dir.rtl ? @image-url("icons/undo-rtl.svg") : @image-url("icons/undo.svg"), hint: @tr("Undo") }; }
         if (name == "Snooze" || name == "Unsnooze") { return { icon: @image-url("icons/clock.svg"), hint: name == "Unsnooze" ? @tr("Unsnooze") : @tr("Snooze") }; }
         if (name == "Quick steps") { return { icon: @image-url("icons/quick.svg"), hint: @tr("Quick steps") }; }
         if (name == "Sweep") { return { icon: @image-url("icons/sweep.svg"), hint: @tr("Sweep") }; }
@@ -419,7 +419,7 @@ export component Desktop inherits Window {
         }
         else { root.cmd(item); root.flyout = []; }
     }
-    pure function caption(name: string) -> string {
+    public pure function caption(name: string) -> string {
         if (name == "Compose") { return @tr("New mail"); }
         if (name == "Trash") { return @tr("Delete"); }
         if (name == "Archive") { return @tr("action" => "Archive"); }
@@ -590,9 +590,21 @@ export component Desktop inherits Window {
     // The list scrolls to show a row moved to with the keyboard.
     in property <length> reveal-top; in property <length> reveal-height; in property <int> reveal;
     // Search filters: where to search, and the filter row's state, which
-    // Rust works out from the query. search-filter edits the query.
-    in-out property <string> search-scope: @tr("This folder");
-    in-out property <string> filter-date: @tr("Any time");
+    // Rust works out from the query. Always stored as canonical keys; UI labels
+    // are translated via tr-search-scope / tr-filter-date.
+    in-out property <string> search-scope: "This folder";
+    in-out property <string> filter-date: "Any time";
+    pure function tr-search-scope(key: string) -> string {
+        return key == "All folders" ? @tr("All folders") : @tr("This folder");
+    }
+    pure function tr-filter-date(key: string) -> string {
+        if (key == "Today") { return @tr("Today"); }
+        if (key == "Last 7 days") { return @tr("Last 7 days"); }
+        if (key == "Last 30 days") { return @tr("Last 30 days"); }
+        if (key == "This year") { return @tr("This year"); }
+        if (key == "Custom dates") { return @tr("Custom dates"); }
+        return @tr("Any time");
+    }
     in property <bool> filter-unread; in property <bool> filter-flagged; in property <bool> filter-attachment;
     // Why the list could not be read (a search that does not parse), shown
     // by the list until a read works.
@@ -930,10 +942,32 @@ export component Desktop inherits Window {
                     if root.mode=="Mail" && root.has-account && (root.filters-open || root.search != ""): VerticalLayout {
                         padding:6px; spacing:4px; vertical-stretch:0;
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:32px;
-                            ComboBox { model:[@tr("This folder"),@tr("All folders")]; current-value <=> root.search-scope; accessible-label:@tr("Search in"); horizontal-stretch:1;
-                                selected(s) => { root.search-filter(s); } }
-                            ComboBox { model:[@tr("Any time"),@tr("Today"),@tr("Last 7 days"),@tr("Last 30 days"),@tr("This year")]; current-value <=> root.filter-date; accessible-label:@tr("Received"); horizontal-stretch:1;
-                                selected(s) => { root.search-filter(s); } }
+                            ComboBox {
+                                model: [@tr("This folder"), @tr("All folders")];
+                                property <string> shown-value: root.tr-search-scope(root.search-scope);
+                                current-value: self.shown-value;
+                                changed shown-value => { self.current-value = self.shown-value; }
+                                accessible-label: @tr("Search in"); horizontal-stretch: 1;
+                                selected(_) => {
+                                    root.search-scope = self.current-index == 1 ? "All folders" : "This folder";
+                                    root.search-filter(root.search-scope);
+                                }
+                            }
+                            ComboBox {
+                                model: [@tr("Any time"), @tr("Today"), @tr("Last 7 days"), @tr("Last 30 days"), @tr("This year")];
+                                property <string> shown-value: root.tr-filter-date(root.filter-date);
+                                current-value: self.shown-value;
+                                changed shown-value => { self.current-value = self.shown-value; }
+                                accessible-label: @tr("Received"); horizontal-stretch: 1;
+                                selected(_) => {
+                                    root.search-filter(
+                                        self.current-index == 1 ? "Today" :
+                                        self.current-index == 2 ? "Last 7 days" :
+                                        self.current-index == 3 ? "Last 30 days" :
+                                        self.current-index == 4 ? "This year" : "Any time"
+                                    );
+                                }
+                            }
                         }
                         FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:28px;
                             Action { text:@tr("Unread"); height:28px; primary:root.filter-unread;
@@ -1943,7 +1977,11 @@ export component Desktop inherits Window {
                                 property <string> shown-value: field.value;
                                 current-value: self.shown-value;
                                 changed shown-value => { self.current-value = self.shown-value; }
-                                selected(s) => { root.change-field(i,s); }
+                                selected(s) => {
+                                    root.change-field(i, self.current-index >= 0 && self.current-index < field.choice-keys.length
+                                        ? field.choice-keys[self.current-index]
+                                        : s);
+                                }
                             }
                         }
                         if root.form-attach: VerticalLayout {spacing:5px;

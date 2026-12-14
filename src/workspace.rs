@@ -105,6 +105,7 @@ fn sync_tools(ui: &Desktop, tools: &[&str]) {
 }
 fn field(label: &str, value: String) -> Field {
     Field {
+        key: label.into(),
         label: crate::i18n::tr_str(label).into(),
         value: value.into(),
         ..Default::default()
@@ -125,13 +126,36 @@ fn choose_value(label: &str, options: &[&str], current: String) -> Field {
         .collect();
     let shown = crate::i18n::tr_str(&current);
     Field {
+        value_key: current.into(),
         choices: model(translated),
         choice_keys: strings(options),
         ..field(label, shown)
     }
 }
+/// A choice field backed by explicit `(key, display_label)` pairs, such as
+/// folders where system folder names are localized for display while the
+/// canonical folder ID stays in `choice_keys` / `value_key`.
+fn choose_mapped_value(label: &str, pairs: &[(String, String)], current_key: &str) -> Field {
+    let keys: Vec<SharedString> = pairs.iter().map(|(k, _)| k.as_str().into()).collect();
+    let labels: Vec<SharedString> = pairs.iter().map(|(_, l)| l.as_str().into()).collect();
+    let shown = pairs
+        .iter()
+        .find(|(k, _)| k == current_key)
+        .map(|(_, l)| l.clone())
+        .unwrap_or_default();
+    Field {
+        value_key: current_key.into(),
+        choices: model(labels),
+        choice_keys: model(keys),
+        ..field(label, shown)
+    }
+}
+fn choose_mapped(label: &str, pairs: &[(String, String)]) -> Field {
+    let first = pairs.first().map(|(k, _)| k.as_str()).unwrap_or("");
+    choose_mapped_value(label, pairs, first)
+}
 /// A choice field whose options are user-defined or technical identifiers
-/// (folder names, calendar names, protocol tokens) and must never be translated.
+/// (calendar names, quick step names, protocol tokens) and must never be translated.
 fn choose_raw_value(label: &str, options: &[&str], current: String) -> Field {
     Field {
         choices: strings(options),
@@ -141,12 +165,25 @@ fn choose_raw_value(label: &str, options: &[&str], current: String) -> Field {
 fn choose_raw(label: &str, options: &[&str]) -> Field {
     choose_raw_value(label, options, options[0].into())
 }
-/// Maps a field's displayed value back to its canonical option key when the
-/// field holds translated `choice_keys`.
+/// Maps a field's selected value back to its canonical option key when the
+/// field holds `choice_keys`. Prefers `value_key` when it matches the displayed
+/// `value` so duplicate display labels (e.g. a custom folder sharing a system
+/// folder's translated name) stay unambiguous, while still honoring direct
+/// `field.value` edits in tests.
 fn canonical_field_value(f: &Field) -> String {
     use slint::Model;
     let val = f.value.trim();
     if f.choice_keys.row_count() > 0 && f.choice_keys.row_count() == f.choices.row_count() {
+        let vk = f.value_key.trim();
+        if !vk.is_empty() {
+            for idx in 0..f.choice_keys.row_count() {
+                if f.choice_keys.row_data(idx).is_some_and(|k| k.as_str() == vk)
+                    && f.choices.row_data(idx).is_some_and(|label| label.as_str() == val)
+                {
+                    return vk.to_owned();
+                }
+            }
+        }
         for idx in 0..f.choices.row_count() {
             if f.choices.row_data(idx).is_some_and(|label| label.as_str() == val) {
                 if let Some(canon) = f.choice_keys.row_data(idx) {
@@ -176,16 +213,36 @@ const CUSTOM_TIME: &str = "Custom date and time (YYYY-MM-DD HH:MM)";
 pub fn change_field(fields: &mut [Field], i: usize, value: SharedString, model: ModelRc<Field>) {
     use slint::Model;
     let Some(field) = fields.get_mut(i) else { return };
-    field.value = value;
+    if field.choice_keys.row_count() > 0 && field.choice_keys.row_count() == field.choices.row_count() {
+        if let Some(idx) = (0..field.choice_keys.row_count())
+            .find(|&idx| field.choice_keys.row_data(idx).is_some_and(|k| k == value))
+        {
+            field.value_key = value;
+            if let Some(shown) = field.choices.row_data(idx) {
+                field.value = shown;
+            }
+        } else if let Some(idx) = (0..field.choices.row_count())
+            .find(|&idx| field.choices.row_data(idx).is_some_and(|l| l == value))
+        {
+            field.value = value;
+            field.value_key = field.choice_keys.row_data(idx).unwrap_or_default();
+        } else {
+            field.value = value;
+            field.value_key = SharedString::default();
+        }
+    } else {
+        field.value = value;
+    }
     if field.choices.row_count() > 0 {
         // Keep the source model current even after the widget has changed
         // its own selection, so another change to Custom is observable.
         model.set_row_data(i, field.clone());
     }
-    if (field.label == CUSTOM_TIME || field.label == crate::i18n::tr(CUSTOM_TIME)) && i > 0 {
+    if field.key == CUSTOM_TIME && i > 0 {
         let custom_label = display_choice_for_key(&fields[i - 1], "Custom");
-        if fields[i - 1].value.as_str() != custom_label {
+        if fields[i - 1].value.as_str() != custom_label || fields[i - 1].value_key.as_str() != "Custom" {
             // Update only the combo box so typing keeps focus and the caret.
+            fields[i - 1].value_key = "Custom".into();
             fields[i - 1].value = custom_label.into();
             model.set_row_data(i - 1, fields[i - 1].clone());
         }
@@ -780,6 +837,15 @@ impl Workspace {
         if choices.next().is_some() { return Err(crate::i18n::tr("Choose a folder with a unique name.").into()); }
         Ok(folder.0.clone())
     }
+    /// Resolves a dialog folder choice submitted via `choose_mapped`: matches the
+    /// canonical folder ID directly when present (avoiding name collisions with
+    /// translated system folder labels), falling back to unique name lookup.
+    fn destination_id(&self, action: &str, picked: &str) -> Result<String> {
+        if let Some(folder) = self.destinations(action).into_iter().find(|f| f.0 == picked) {
+            return Ok(folder.0.clone());
+        }
+        self.destination(action, picked)
+    }
 
     fn recent_folders(&self) -> Vec<&(String, String, String, bool)> {
         self.recent_moves.get(&self.current().id).into_iter().flatten()
@@ -1121,7 +1187,7 @@ impl Workspace {
         ui.set_filter_unread(shown.unread);
         ui.set_filter_flagged(shown.flagged);
         ui.set_filter_attachment(shown.attachment);
-        ui.set_filter_date(crate::i18n::tr_str(&shown.date).into());
+        ui.set_filter_date(shown.date.into());
         if self.section == "Calendar" {
             ui.set_cal_view(self.cal_view.as_str().into());
             ui.set_cal_title(self.cal_view.title(self.anchor, self.agenda_days).into());
@@ -1162,7 +1228,7 @@ impl Workspace {
         // Without a mailbox, still read the account list: it supersedes any
         // outstanding read and notices a mailbox connected from this view.
         let disconnected = self.needs_mailbox() && !self.connected();
-        let all_folders = mail && crate::i18n::canonical_search_choice(&ui.get_search_scope()) == "All folders";
+        let all_folders = mail && ui.get_search_scope() == "All folders";
         // What the rows list: actions on rows wait while a list of anything
         // else is on its way (a new query, scope, folder, page or expanded
         // conversation).
@@ -1684,8 +1750,8 @@ impl Workspace {
     /// Refreshes every Rust-supplied localized UI string, calendar grid, and
     /// view after a live language switch in Settings.
     pub fn retranslate(&mut self, ui: &Desktop) -> Result<()> {
-        let canon_scope = crate::i18n::canonical_search_choice(&ui.get_search_scope()).to_owned();
-        ui.set_search_scope(crate::i18n::tr_str(&canon_scope).into());
+        // search_scope and filter_date hold canonical keys; desktop.slint translates
+        // their displayed labels automatically via @tr when the language changes.
         if self.cal_view == CalendarView::WorkWeek {
             self.day = calendar::snap_work_week(self.day);
             self.anchor = calendar::snap_work_week(self.anchor);
@@ -2123,6 +2189,17 @@ impl Workspace {
         self.loading.detail_settled();
         self.show_detail(i, Value::Null, ui)
     }
+    /// Called on the UI thread when background search-v2 indexing completes.
+    /// If a mail search is currently active, reruns it asynchronously so the
+    /// generation-checked result replaces any incomplete rows and clears the
+    /// incomplete-results warning; otherwise clears the warning immediately.
+    pub fn search_index_ready(&mut self, ui: &Desktop) {
+        if self.section == "Mail" && !ui.get_search().trim().is_empty() {
+            let _ = self.refresh(ui);
+        } else {
+            ui.set_search_incomplete(false);
+        }
+    }
     /// A list read answered: shows it if it is the one the view waits on.
     pub fn present_list(
         &mut self,
@@ -2334,6 +2411,12 @@ impl Workspace {
             && ["body", "richBody", "richBlocks", "richRtl", "textPart", "moreText", "pictureKey", "from"]
                 .iter()
                 .all(|key| v[*key] == self.selected[*key]);
+        let keep_blocks = force_retranslate
+            && self.kind() == "Mail"
+            && v.is_object()
+            && v["id"] == self.selected_id
+            && self.detail_account == self.current().id
+            && !self.selected_id.is_empty();
         self.detail_account = self.current().id.clone();
         let prev_id = self.selected_id.clone();
         self.selected = Value::Null;
@@ -2343,7 +2426,9 @@ impl Workspace {
             self.picture_version = None;
             self.bidi_blocks.clear();
             self.structured_text = None;
-            ui.set_body_blocks(model(vec![]));
+            if !keep_blocks {
+                ui.set_body_blocks(model(vec![]));
+            }
             ui.set_blocked_pictures(false);
             ui.set_trusted_pictures(false);
             ui.set_known_sender(false);
@@ -2501,6 +2586,7 @@ impl Workspace {
                         body = crate::bidi::strip_bidi_controls(&val(&v, "/dueDateTime/dateTime"));
                     }
                     "Rules" => {
+                        title = crate::store::display_rule_name(&v);
                         body = format_rule(&v);
                         info = if v["enabled"] == true {
                             crate::i18n::tr("Enabled")
@@ -2562,6 +2648,7 @@ impl Workspace {
                 self.bidi_blocks = blocks.clone();
                 ui.set_body_blocks(model(blocks));
             } else {
+                let mut replaced_blocks = false;
                 match styled {
                     Some(text) => {
                         ui.set_rich_body(text);
@@ -2580,9 +2667,19 @@ impl Workspace {
                                 );
                                 self.bidi_blocks = blocks.clone();
                                 ui.set_body_blocks(model(blocks));
+                                replaced_blocks = true;
                             }
                         }
                     }
+                }
+                if keep_blocks
+                    && !replaced_blocks
+                    && self.selected["pictureKey"].is_null()
+                    && self.selected["html"]
+                        .as_str()
+                        .is_none_or(|h| !crate::pictures::mail::structured(h))
+                {
+                    ui.set_body_blocks(model(vec![]));
                 }
             }
         }
@@ -2738,15 +2835,18 @@ impl Workspace {
     }
     fn step_editor(&mut self, ui: &Desktop, step: Value) -> Result<()> {
         let folders = self.destinations("Quick step");
-        let labels: Vec<_> = folders.iter().map(|f| f.1.as_str()).collect();
-        if labels.is_empty() { return Err(crate::i18n::tr("No destination folder available.").into()); }
+        let pairs: Vec<(String, String)> = folders
+            .iter()
+            .map(|f| (f.0.clone(), crate::i18n::format_folder_name(&f.0, &f.1, &f.2)))
+            .collect();
+        if pairs.is_empty() { return Err(crate::i18n::tr("No destination folder available.").into()); }
         let selected = folders.iter().find(|f| f.0 == step["destination"]);
         let missing = step.is_object() && selected.is_none();
-        let current = selected.map(|f| f.1.as_str()).unwrap_or(if missing { "" } else { labels[0] });
+        let current_id = selected.map(|f| f.0.as_str()).unwrap_or(if missing { "" } else { pairs[0].0.as_str() });
         let fields = vec![field("Name", val(&step, "/name")),
             choose_value("First action", &["Mark read", "Mark unread", "Flag", "Reply"],
                 step["first"].as_str().unwrap_or("Mark read").into()),
-            choose_raw_value("Then move to (choose Trash to delete)", &labels, current.into())];
+            choose_mapped_value("Then move to (choose Trash to delete)", &pairs, current_id)];
         self.draft_base = step;
         self.dialog(ui, "Quick step", fields, None, &["Cancel", "Save"]);
         if missing { ui.set_status(crate::i18n::tr("The previous folder is unavailable. Choose a new destination.").into()); }
@@ -3152,10 +3252,13 @@ impl Workspace {
                 if sender.trim().is_empty() || v["folder"] != self.folder { return Err(crate::i18n::tr("Choose a sender in this folder.").into()); }
                 let mut folders = self.destinations("Sweep");
                 folders.sort_by_key(|f| f.2 != "trash");
-                if folders.is_empty() { return Err(crate::i18n::tr("No destination folder available.").into()); }
-                let labels: Vec<_> = folders.iter().map(|f| f.1.as_str()).collect();
+                let pairs: Vec<(String, String)> = folders
+                    .iter()
+                    .map(|f| (f.0.clone(), crate::i18n::format_folder_name(&f.0, &f.1, &f.2)))
+                    .collect();
+                if pairs.is_empty() { return Err(crate::i18n::tr("No destination folder available.").into()); }
                 let fields = vec![choose("Messages from this sender", &["All messages", "Keep latest", "Older than 10 days"]),
-                    choose_raw("Move to (choose Trash to delete)", &labels), choose("Always do this for future messages", &["No", "Yes"])];
+                    choose_mapped("Move to (choose Trash to delete)", &pairs), choose("Always do this for future messages", &["No", "Yes"])];
                 self.draft_base = json!({"folder":self.folder,"sender":sender});
                 self.dialog(ui, action, fields, None, &["Cancel", "Sweep"]);
                 ui.set_form_title(crate::i18n::tr1("Sweep messages from {}", &crate::bidi::safe_address(&sender)).into());
@@ -3263,14 +3366,18 @@ impl Workspace {
                     if id.is_empty() || v["pendingPurge"].is_string() { return Err(crate::i18n::tr("Select an available message first.").into()); }
                     self.draft_base = json!({"id":id});
                 }
-                let fs: Vec<_> = self.destinations(action).into_iter().map(|f| f.1.as_str()).collect();
-                if fs.is_empty() {
+                let pairs: Vec<(String, String)> = self
+                    .destinations(action)
+                    .into_iter()
+                    .map(|f| (f.0.clone(), crate::i18n::format_folder_name(&f.0, &f.1, &f.2)))
+                    .collect();
+                if pairs.is_empty() {
                     return Err(crate::i18n::tr("No folders available").into());
                 }
                 self.dialog(
                     ui,
                     action,
-                    vec![choose_raw("Folder", &fs)],
+                    vec![choose_mapped("Folder", &pairs)],
                     None,
                     &["Cancel", "Apply"],
                 );
@@ -3289,8 +3396,7 @@ impl Workspace {
                 let people = [to, cc].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; ");
                 self.command("New event", ui)?;
                 self.fields[0].value = crate::bidi::strip_bidi_controls(&val(&v, "/subject")).into();
-                let invite_label = crate::i18n::tr(INVITE);
-                if let Some(invite) = self.fields.iter_mut().find(|f| f.label == invite_label) {
+                if let Some(invite) = self.fields.iter_mut().find(|f| f.key == INVITE) {
                     invite.value = people.into();
                 }
                 ui.set_fields(model(self.fields.clone()));
@@ -3669,14 +3775,14 @@ impl Workspace {
                 return Ok(None);
             }
             "Quick step" => {
-                let folder = self.destination(&form, &f(2))?;
+                let folder = self.destination_id(&form, &f(2))?;
                 let mut step = json!({"name":f(0),"first":f(1),"destination":folder});
                 if self.draft_base["id"].is_string() { step["id"] = self.draft_base["id"].clone(); }
                 return Ok(Some(json!({"op":"save-step","body":step})));
             }
             "Sweep" => {
                 let mut spec = self.draft_base.clone();
-                spec["destination"] = json!(self.destination(&form, &f(1))?);
+                spec["destination"] = json!(self.destination_id(&form, &f(1))?);
                 spec["scope"] = json!(f(0));
                 spec["always"] = json!(f(2) == "Yes");
                 return Ok(Some(json!({"op":"sweep","body":spec})));
@@ -3717,7 +3823,7 @@ impl Workspace {
                 })));
             }
             "Copy to" | "Move" | "Run on folder" => {
-                let target = self.destination(&form, &f(0))?;
+                let target = self.destination_id(&form, &f(0))?;
                 if form == "Copy to" {
                     let id = val(&self.draft_base, "/id");
                     if id.is_empty() { return Err(crate::i18n::tr("Select a message first.").into()); }
@@ -3981,10 +4087,10 @@ impl Workspace {
             "Event" => {
                 let (start, end) = event_times(&f(1), &f(2), &f(3), &f(4), f(6) == "Yes")?;
                 let mut event = json!({"title":f(0),"start":start,"end":end,"location":f(5),"allDay":f(6) == "Yes"});
-                let named = |label: &str| {
+                let named = |key: &str| {
                     self.fields
                         .iter()
-                        .position(|f| f.label == label || f.label == crate::i18n::tr_str(label))
+                        .position(|f| f.key == key)
                         .map(|i| self.form_value(i))
                 };
                 if let Some(choice) = named("Reminder") {
@@ -4000,11 +4106,7 @@ impl Workspace {
                         event["attendees"] = json!(line);
                     }
                 }
-                if let Some(i) = self
-                    .fields
-                    .iter()
-                    .position(|f| f.label == "Calendar" || f.label == crate::i18n::tr("Calendar"))
-                {
+                if let Some(i) = self.fields.iter().position(|f| f.key == "Calendar") {
                     let picked = self.form_value(i);
                     match picked_calendar(&self.draft_base, &picked) {
                         Some(id) => event["calendar"] = json!(id),
@@ -4838,10 +4940,11 @@ impl Workspace {
                 continue;
             }
             if self.compose_bytes + size > crate::attachments::SEND_LIMIT {
-                problems.push(format!(
+                let safe_name = crate::bidi::isolate_auto(&crate::bidi::strip_bidi_controls(&f.name));
+                problems.push(crate::i18n::tr2(
                     "{} would take this message past the {} limit.",
-                    f.name,
-                    crate::attachments::size_label(crate::attachments::SEND_LIMIT)
+                    &safe_name,
+                    &crate::attachments::size_label(crate::attachments::SEND_LIMIT),
                 ));
                 continue;
             }
@@ -4849,7 +4952,11 @@ impl Workspace {
             self.compose_files.push(ComposeFile { quoted_picture:false, id: f.id.clone(), name: f.name.clone(), size, picked: Some(f) });
         }
         if refused > 0 {
-            problems.push(format!("{} {refused} not attached.", crate::attachments::too_many()));
+            problems.push(crate::i18n::tr2(
+                "{} {} not attached.",
+                &crate::attachments::too_many(),
+                &refused,
+            ));
         }
         self.show_compose_files(ui);
         ui.set_status(problems.join(" ").into());
@@ -4966,10 +5073,10 @@ const AUTO_EXTERNAL: &str = "Reply outside your organization (leave empty to sen
 /// when it was edited, so formatting set in Outlook survives other changes.
 fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Result<Value> {
     use crate::autoreply::*;
-    let get = |label: &str| {
+    let get = |key: &str| {
         fields
             .iter()
-            .find(|f| f.label == label || f.label == crate::i18n::tr_str(label))
+            .find(|f| f.key == key)
             .map(canonical_field_value)
             .unwrap_or_default()
     };
@@ -5266,7 +5373,7 @@ pub fn complete_task(id: &str, v: &Value) -> Value {
 fn event_times(date: &str, start: &str, end_date: &str, end: &str, all_day: bool) -> Result<(String, String)> {
     let parse = |d: &str| {
         NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d")
-            .map_err(|_| format!("Enter dates as YYYY-MM-DD, for example 2026-12-24 (got \"{}\").", d.trim()))
+            .map_err(|_| crate::i18n::tr1("Enter dates as YYYY-MM-DD, for example 2026-12-24 (got \"{}\").", &d.trim()))
     };
     let day = parse(date)?;
     let last = if end_date.trim().is_empty() { day } else { parse(end_date)? };
@@ -5275,7 +5382,7 @@ fn event_times(date: &str, start: &str, end_date: &str, end: &str, all_day: bool
     }
     let clock = |t: &str| {
         chrono::NaiveTime::parse_from_str(t.trim(), "%H:%M")
-            .map_err(|_| format!("Enter times as HH:MM, for example 09:30 (got \"{}\").", t.trim()))
+            .map_err(|_| crate::i18n::tr1("Enter times as HH:MM, for example 09:30 (got \"{}\").", &t.trim()))
     };
     let (from, mut to) = if all_day {
         (day.and_time(chrono::NaiveTime::MIN), (last + chrono::Duration::days(1)).and_time(chrono::NaiveTime::MIN))

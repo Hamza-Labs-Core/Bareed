@@ -120,7 +120,9 @@ pub(crate) fn attribute(
 pub(super) enum HtmlDir {
     Ltr,
     Rtl,
-    Auto,
+    /// `dir="auto"` referencing an index in `Flow::auto_dirs` so every fragment
+    /// (text and pictures) inside the same auto element shares one resolved direction.
+    Auto(usize),
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -139,14 +141,16 @@ pub(super) struct Style {
     pub row: usize,
     pub cell: usize,
     pub button: bool,
-    /// Inherited explicit HTML `dir` attribute (`Ltr`, `Rtl`, or `Auto`).
+    /// Inherited explicit HTML `dir` attribute or CSS `direction` (`Ltr`, `Rtl`, or `Auto(id)`).
     pub dir: Option<HtmlDir>,
+    /// Enclosing `<table>`/`<tr>` direction (resolved after tokenization for `Auto`).
+    pub row_dir: Option<HtmlDir>,
     /// True when the enclosing `<table>`/`<tr>` direction is RTL.
     pub row_rtl: bool,
 }
 
 impl Style {
-    fn set(&mut self, key: &str, value: &str) {
+    fn set(&mut self, key: &str, value: &str, auto_dirs: &mut Vec<Option<bool>>) {
         match key {
             "align" | "text-align" => {
                 self.align = match value.trim().to_ascii_lowercase().as_str() {
@@ -161,8 +165,20 @@ impl Style {
                     self.dir = Some(match d {
                         "rtl" => HtmlDir::Rtl,
                         "ltr" => HtmlDir::Ltr,
-                        _ => HtmlDir::Auto,
+                        _ => {
+                            let id = auto_dirs.len();
+                            auto_dirs.push(None);
+                            HtmlDir::Auto(id)
+                        }
                     });
+                }
+            }
+            "direction" => {
+                let v = value.split('!').next().unwrap_or(value).trim();
+                if v.eq_ignore_ascii_case("rtl") {
+                    self.dir = Some(HtmlDir::Rtl);
+                } else if v.eq_ignore_ascii_case("ltr") {
+                    self.dir = Some(HtmlDir::Ltr);
                 }
             }
             "color" => self.fg = color(value),
@@ -188,7 +204,7 @@ impl Style {
         }
     }
 
-    fn child(mut self, tag: &html5ever::tokenizer::Tag) -> Self {
+    fn child(mut self, tag: &html5ever::tokenizer::Tag, auto_dirs: &mut Vec<Option<bool>>) -> Self {
         let name = &*tag.name;
         if name == "th" {
             self.align = 1
@@ -211,19 +227,26 @@ impl Style {
         if name == "blockquote" {
             self.horizontal = (self.horizontal + 16).min(48)
         }
+        let prev_dir = self.dir;
         for attr in &tag.attrs {
-            self.set(&attr.name.local, &attr.value);
+            self.set(&attr.name.local, &attr.value, auto_dirs);
         }
         for key in ["class", "style"] {
             if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == key) {
                 for rule in a.value.split(';') {
                     if let Some((k, v)) = rule.split_once(':') {
-                        self.set(k, v)
+                        self.set(k.trim(), v, auto_dirs)
                     }
                 }
             }
         }
+        if name == "bdi" && self.dir == prev_dir {
+            let id = auto_dirs.len();
+            auto_dirs.push(None);
+            self.dir = Some(HtmlDir::Auto(id));
+        }
         if matches!(name, "table" | "tr") {
+            self.row_dir = self.dir;
             self.row_rtl = matches!(self.dir, Some(HtmlDir::Rtl));
         }
         self.button = name == "a"
@@ -272,6 +295,7 @@ fn ink(style: Style, paper: u32) -> slint::Color {
 #[derive(Default)]
 struct Flow {
     stack: Vec<(String, String, Style, bool)>,
+    auto_dirs: Vec<Option<bool>>,
     html: String,
     blocks: Vec<Block>,
     bytes: usize,
@@ -305,7 +329,8 @@ impl Flow {
             let rtl = match style.dir {
                 Some(HtmlDir::Rtl) => true,
                 Some(HtmlDir::Ltr) => false,
-                Some(HtmlDir::Auto) => crate::bidi::is_rtl_paragraph(&label, false),
+                // Auto(id) is finalized once tokenization completes in `layout`.
+                Some(HtmlDir::Auto(_)) => false,
                 None => crate::bidi::is_rtl_paragraph(&label, crate::i18n::is_rtl()),
             };
             self.blocks.push(Block {
@@ -324,18 +349,9 @@ impl Flow {
             let rtl = match style.dir {
                 Some(HtmlDir::Rtl) => true,
                 Some(HtmlDir::Ltr) => false,
-                Some(HtmlDir::Auto) | None => {
-                    if style.row != 0 && style.row_rtl {
-                        true
-                    } else {
-                        self.blocks
-                            .iter()
-                            .rev()
-                            .find(|b| !b.label.trim().is_empty())
-                            .map(|b| b.rtl)
-                            .unwrap_or_else(crate::i18n::is_rtl)
-                    }
-                }
+                // Auto(id) and None images are finalized in `layout` after all
+                // enclosing auto elements and text blocks have been resolved.
+                Some(HtmlDir::Auto(_)) | None => false,
             };
             self.blocks.push(Block {
                 src: src.to_owned(),
@@ -357,15 +373,26 @@ impl Flow {
     }
     fn push(&mut self, token: Token) -> Option<()> {
         match token {
-            Token::CharacterTokens(t) => self
-                .html
-                .push_str(&t.replace('&', "&amp;").replace('<', "&lt;")),
+            Token::CharacterTokens(t) => {
+                if let Some(HtmlDir::Auto(id)) = self.current().dir {
+                    if self.auto_dirs[id].is_none() {
+                        match crate::bidi::first_strong_dir(&t) {
+                            crate::bidi::TextDir::Rtl => self.auto_dirs[id] = Some(true),
+                            crate::bidi::TextDir::Ltr => self.auto_dirs[id] = Some(false),
+                            crate::bidi::TextDir::Neutral => {}
+                        }
+                    }
+                }
+                self.html
+                    .push_str(&t.replace('&', "&amp;").replace('<', "&lt;"));
+            }
             Token::TagToken(tag) => {
                 let name = &*tag.name;
                 if name == "img" {
                     if let Some(src) = super::source(&tag).filter(|_| self.images < super::COUNT) {
                         self.images += 1;
-                        self.flush(Some((src, self.current().child(&tag))))?;
+                        let style = self.current().child(&tag, &mut self.auto_dirs);
+                        self.flush(Some((src, style)))?;
                     }
                 } else if matches!(name, "br" | "hr") {
                     self.html.push_str(&format!("<{name}>"))
@@ -373,7 +400,7 @@ impl Flow {
                     if self.stack.len() >= 96 {
                         return None;
                     }
-                    let mut style = self.current().child(&tag);
+                    let mut style = self.current().child(&tag, &mut self.auto_dirs);
                     if style.size == 0 {
                         style.size = 14
                     }
@@ -473,25 +500,36 @@ pub(crate) fn layout(html: &str) -> Option<Vec<Block>> {
     });
     ok?;
     flow.flush(None)?;
-    // Images that precede any text block (e.g. a header logo in an English
-    // email opened in Arabic UI) inherit the first text block's direction
-    // unless their enclosing markup specified an explicit `dir` or RTL row.
-    if let Some(first_text_rtl) = flow
+    // 1. Finalize once-per-element `dir="auto"` directions (neutral falls back
+    //    to LTR per the HTML spec) for both row direction and block direction.
+    for b in &mut flow.blocks {
+        if let Some(HtmlDir::Auto(id)) = b.style.row_dir {
+            b.style.row_rtl = flow.auto_dirs.get(id).copied().flatten().unwrap_or(false);
+        }
+        if let Some(HtmlDir::Auto(id)) = b.style.dir {
+            b.rtl = flow.auto_dirs.get(id).copied().flatten().unwrap_or(false);
+        }
+    }
+    // 2. Finalize images with no explicit `dir` (not Ltr/Rtl/Auto): inherit an
+    //    RTL row, else the preceding text block, else the first subsequent text
+    //    block (for header logos), else the UI language.
+    let first_text_rtl = flow
         .blocks
         .iter()
         .find(|b| !b.label.trim().is_empty())
-        .map(|b| b.rtl)
-    {
-        for b in &mut flow.blocks {
-            if !b.label.trim().is_empty() {
-                break;
-            }
-            if !b.src.is_empty()
-                && !matches!(b.style.dir, Some(HtmlDir::Ltr | HtmlDir::Rtl))
-                && !(b.style.row != 0 && b.style.row_rtl)
-            {
-                b.rtl = first_text_rtl;
-            }
+        .map(|b| b.rtl);
+    let mut last_text_rtl: Option<bool> = None;
+    for b in &mut flow.blocks {
+        if !b.label.trim().is_empty() {
+            last_text_rtl = Some(b.rtl);
+        } else if !b.src.is_empty() && b.style.dir.is_none() {
+            b.rtl = if b.style.row != 0 && b.style.row_rtl {
+                true
+            } else {
+                last_text_rtl
+                    .or(first_text_rtl)
+                    .unwrap_or_else(crate::i18n::is_rtl)
+            };
         }
     }
     let bytes: usize = flow.blocks.iter().map(|b| b.text.len()).sum();

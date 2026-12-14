@@ -335,20 +335,21 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
 }
 // One bounded job per account per turn. A restart picks up committed master
 // edits even for local calendars and accounts without automatic sync.
-fn rename_retry(error: &str, attempts: u32) -> Option<std::time::Duration> {
-    match error {
-        categories::NEEDS_CONSENT | provider::oauth::EXPIRED => None,
-        "Account not found" | "Category not found." | "Cannot authenticate cached record" => None,
-        _ => Some(std::time::Duration::from_millis(250 << attempts.min(7))),
+fn rename_retry(error: &(dyn std::error::Error + 'static), attempts: u32) -> Option<std::time::Duration> {
+    if error.downcast_ref::<store::TerminalError>().is_some() {
+        return None;
     }
+    Some(std::time::Duration::from_millis(250 << attempts.min(7)))
 }
 
 #[test]
 fn rename_retry_is_bounded_and_stops_for_removed_accounts() {
-    assert!(rename_retry("busy", 0) < rename_retry("busy", 1));
-    assert_eq!(rename_retry("busy", 7), rename_retry("busy", u32::MAX));
+    let transient: Box<dyn std::error::Error> = "busy".into();
+    assert!(rename_retry(transient.as_ref(), 0) < rename_retry(transient.as_ref(), 1));
+    assert_eq!(rename_retry(transient.as_ref(), 7), rename_retry(transient.as_ref(), u32::MAX));
     for error in ["Account not found", categories::NEEDS_CONSENT, provider::oauth::EXPIRED] {
-        assert!(rename_retry(error, 0).is_none());
+        let err = store::terminal_err(error);
+        assert!(rename_retry(err.as_ref(), 0).is_none());
     }
 }
 
@@ -402,19 +403,33 @@ fn rename_worker(store: Arc<store::Store>, weak: slint::Weak<Desktop>) -> mpsc::
                 Ok(v) => {
                     let count = v["affected"].as_u64().unwrap_or(0);
                     if v["done"] == true {
-                        (format!("Category renamed. Updated {count} messages."), true)
+                        (
+                            i18n::tr_n(
+                                "Category renamed. Updated {} message.",
+                                "Category renamed. Updated {} messages.",
+                                count as i64,
+                            ),
+                            true,
+                        )
                     } else {
                         pending.push_back((account.clone(), Instant::now(), 0));
-                        (format!("Renaming category... Updated {count} messages."), false)
+                        (
+                            i18n::tr_n(
+                                "Renaming category... Updated {} message.",
+                                "Renaming category... Updated {} messages.",
+                                count as i64,
+                            ),
+                            false,
+                        )
                     }
                 }
                 Err(e) => {
                     let active = !matches!(store.category_rename_migration(&account), Ok(None));
-                    let retry = active.then(|| rename_retry(&e.to_string(), attempts)).flatten();
+                    let retry = active.then(|| rename_retry(e.as_ref(), attempts)).flatten();
                     if let Some(delay) = retry {
                         pending.push_back((account.clone(), Instant::now() + delay, attempts.saturating_add(1)));
                     }
-                    (if active { format!("Category rename paused. {e}") } else { e.to_string() }, retry.is_none())
+                    (if active { i18n::tr1("Category rename paused. {}", &e) } else { e.to_string() }, retry.is_none())
                 }
             };
             let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
@@ -1201,7 +1216,14 @@ fn start() -> Result<()> {
                     let _ = indexer_ui.upgrade_in_event_loop(move |ui| {
                         ui.set_search_indexing(false);
                         if v2_ready {
-                            ui.set_search_incomplete(false);
+                            let mut handled = false;
+                            with_state(|w| {
+                                handled = true;
+                                w.search_index_ready(&ui);
+                            });
+                            if !handled {
+                                ui.set_search_incomplete(false);
+                            }
                         }
                     });
                     let mut pause = Duration::from_secs(2);
@@ -1235,7 +1257,7 @@ fn start() -> Result<()> {
                                 // Settings writes stay off the UI thread; prefixed keys name specific settings.
                                 let saved = if let Some(n) = mode.strip_prefix("sync:") {
                                     n.parse()
-                                        .map_err(|_| "Unsupported sync interval".into())
+                                        .map_err(|_| i18n::tr("Unsupported sync interval").into())
                                         .and_then(|n| settings_store.set_sync_minutes(n))
                                 } else if let Some(on) = mode.strip_prefix("conversations:") {
                                     settings_store.set_conversations_view(on == "1")
@@ -2008,9 +2030,9 @@ fn start() -> Result<()> {
             if !workspace_available(&ui) {
                 return;
             }
-            match i18n::canonical_search_choice(choice.as_str()) {
-                "This folder" => ui.set_search_scope(i18n::tr("This folder").into()),
-                "All folders" => ui.set_search_scope(i18n::tr("All folders").into()),
+            match choice.as_str() {
+                "This folder" => ui.set_search_scope("This folder".into()),
+                "All folders" => ui.set_search_scope("All folders".into()),
                 c => ui.set_search(search::apply(&ui.get_search(), c, chrono::Local::now().date_naive()).into()),
             }
             with_state(|w| {
