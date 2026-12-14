@@ -290,3 +290,19 @@ fn completion_proton_documented_capabilities() {
         )
     }
 }
+
+#[test]
+fn completion_proton_wire_contract(){
+ let old=json!({"ID":"a","Name":"Example","Status":1,"Version":2,"Priority":1,"Sieve":"keep;"});
+ let r=old.clone();
+ let(url,log)=http(move|_|(200,json!({"Code":1000,"User":{"Subscribed":1},"Filters":[r,{"ID":"b","Priority":2,"Sieve":"keep;"}]}).to_string()));
+ let c=json!({"provider":"proton-native","testEnv":{"proton":url},"oauth":{"uid":"mock","accessToken":"test"}});
+ for kind in ["check","update","reorder"]{
+ request(c.clone(),json!({"kind":kind,"before":old,"sequence":2,"patch":{"Sieve":"discard;"}})).unwrap();
+ }
+ let log=log.lock().unwrap();
+ let sent=|path:&str|log.iter().find(|r|r.path==path&&r.method=="PUT").map(|r|parts(r).3).unwrap_or_default();
+ assert_eq!(sent("/mail/v4/filters/check")["Sieve"],"discard;");
+ assert_eq!(sent("/mail/v4/filters/a")["Sieve"],"discard;");
+ assert_eq!(sent("/mail/v4/filters/order")["FilterIDs"],json!(["b","a"]));
+}
