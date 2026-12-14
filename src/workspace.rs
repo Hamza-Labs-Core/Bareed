@@ -6720,6 +6720,35 @@ mod view_tests {
     }
 
     #[test]
+    fn neon3_interim_pixels() {
+        use slint::ComponentHandle;
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let html = r##"<table width="520" align="center"><tr><td style="padding:24px 32px;background:#ddeeff;border-radius:14px">Hello<img src="https://example.test/pixel" width="1" height="1"></td></tr><tr><td>Next line</td></tr></table>"##;
+        mail["html"] = json!(crate::provider::mime::safe_html(html));
+        mail["pictureHtml"] = json!(crate::provider::mime::picture_html(html));
+        let mut v = View::new(false, &[("a", mail)]);
+        v.ui.window().set_size(slint::PhysicalSize::new(1500, 800));
+        v.ui.show().unwrap();
+        let before = v.ui.window().take_snapshot().unwrap();
+        assert!(
+            before
+                .as_bytes()
+                .chunks_exact(4)
+                .filter(|px| px[..3] == [0xdd, 0xee, 0xff])
+                .count()
+                > 30000
+        );
+        // The fixture worker supplies a local PNG for the HTTPS identifier.
+        crate::pictures::render_granted_fixture(&mut v.w, &v.ui, v.picture_job.take().unwrap());
+        let after = v.ui.window().take_snapshot().unwrap();
+        assert!(
+            before.as_bytes() == after.as_bytes(),
+            "resolving a tracking pixel moved the reading pane"
+        );
+        v.ui.hide().unwrap();
+    }
+
+    #[test]
     fn render_reader_fixtures() {
         use slint::ComponentHandle;
         let out = std::env::var_os("BAREED_RENDER_DIR");
@@ -6749,8 +6778,12 @@ mod view_tests {
             assert!(v.ui.get_body_blocks().row_count() > 0, "{name}");
             v.ui.set_dark(name.contains("dark"));
             v.ui.window().set_size(slint::PhysicalSize::new(
-                if shipping || weekly || name=="16-frames" { 1500 } else { 1280 },
-                if weekly || name=="16-frames" { 1120 } else { 800 },
+                if shipping || weekly || name == "16-frames" {
+                    1500
+                } else {
+                    1280
+                },
+                if weekly || name == "16-frames" { 1120 } else { 800 },
             ));
             v.ui.show().unwrap();
             let buf = v.ui.window().take_snapshot().unwrap();
@@ -6764,33 +6797,49 @@ mod view_tests {
                 )
                 .unwrap();
             }
-            if name=="16-frames" {
-                let bounds=|color:[u8;3]| {
-                    let mut b=(1500,1120,0,0);
-                    for (i,px) in buf.as_bytes().chunks_exact(4).enumerate(){
-                        let (x,y)=(i%1500,i/1500);
-                        if x>630 && y>204 && px[..3]==color { b=(b.0.min(x),b.1.min(y),b.2.max(x),b.3.max(y)); }
+            if name == "16-frames" {
+                let bounds = |color: [u8; 3]| {
+                    let mut b = (1500, 1120, 0, 0);
+                    for (i, px) in buf.as_bytes().chunks_exact(4).enumerate() {
+                        let (x, y) = (i % 1500, i / 1500);
+                        if x > 630 && y > 204 && px[..3] == color {
+                            b = (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y));
+                        }
                     }
                     b
                 };
-                let outer=bounds([0x14,0x2d,0x54]);
-                let inner=bounds([0x78,0x41,0x20]);
-                let title=bounds([0xfe,0xf3,0xdb]);
-                let trim=bounds([0xff,0xcc,0x66]);
-                if outer.3+1!=outer.1+300 || inner.3+1!=inner.1+120 || title.0!=inner.0+30 || title.1!=inner.1+30 || trim.1!=inner.1 {
-                    failures.push(format!("nested surfaces outer {outer:?}, inner {inner:?}, title {title:?}, trim {trim:?}"));
+                let outer = bounds([0x14, 0x2d, 0x54]);
+                let inner = bounds([0x78, 0x41, 0x20]);
+                let title = bounds([0xfe, 0xf3, 0xdb]);
+                let trim = bounds([0xff, 0xcc, 0x66]);
+                if outer.3 + 1 != outer.1 + 300
+                    || inner.3 + 1 != inner.1 + 120
+                    || title.0 != inner.0 + 30
+                    || title.1 != inner.1 + 30
+                    || trim.1 != inner.1
+                {
+                    failures.push(format!(
+                        "nested surfaces outer {outer:?}, inner {inner:?}, title {title:?}, trim {trim:?}"
+                    ));
                 }
-                let feature=bounds([0xef,0x98,0x44]);
-                let side=bounds([0xcc,0xea,0xdb]);
-                if feature.0!=outer.0 || feature.2+1!=side.0 || feature.1!=side.1 || side.3+1!=side.1+200 || side.2!=outer.2 {
+                let feature = bounds([0xef, 0x98, 0x44]);
+                let side = bounds([0xcc, 0xea, 0xdb]);
+                if feature.0 != outer.0
+                    || feature.2 + 1 != side.0
+                    || feature.1 != side.1
+                    || side.3 + 1 != side.1 + 200
+                    || side.2 != outer.2
+                {
                     failures.push(format!("framed column {feature:?} and sibling {side:?}"));
                 }
-                let sized=bounds([0xdc,0x87,0x7a]);
-                if sized.3+1!=sized.1+28 || sized.2+1!=sized.0+520 || bounds([0xcc,0,0x11]).2!=0 {
+                let sized = bounds([0xdc, 0x87, 0x7a]);
+                if sized.3 + 1 != sized.1 + 28 || sized.2 + 1 != sized.0 + 520 || bounds([0xcc, 0, 0x11]).2 != 0 {
                     failures.push(format!("hidden-only cell bounds {sized:?}"));
                 }
-                let button=bounds([0,0x50,0xe0]);
-                if button.0!=outer.0 { failures.push(format!("button at {} instead of {}",button.0,outer.0)); }
+                let button = bounds([0, 0x50, 0xe0]);
+                if button.0 != outer.0 {
+                    failures.push(format!("button at {} instead of {}", button.0, outer.0));
+                }
             }
             if name == "15-nested" {
                 let lines = |rgb: [u8; 3]| {
@@ -6948,6 +6997,12 @@ mod view_tests {
                         failures.push("hero did not scale down in narrow pane".into());
                     }
                 } else {
+                    if let Some(&(_, bottom)) = hero.last() {
+                        let corner = pixel(1285, bottom);
+                        if corner != 0xf4e6c9 {
+                            failures.push(format!("banner corner #{corner:06x}, expected #f4e6c9"));
+                        }
+                    }
                     let cards = bands(0x0050e0, 845, 855);
                     for &(top, _) in &cards {
                         if pixel(816, top) != 0xffffff {

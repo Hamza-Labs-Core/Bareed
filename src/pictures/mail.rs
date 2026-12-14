@@ -2,6 +2,7 @@
 use super::{tokens, Block, StartTag, Token};
 use std::collections::HashMap;
 
+mod boxes;
 mod css;
 pub(super) use css::background;
 pub(crate) use css::{attribute, classes};
@@ -24,7 +25,9 @@ pub(super) struct Style {
     align_set: bool,
     table_padding: i32,
     spacing: i32,
+    owns_column: bool,
     frame: Option<Frame>,
+    column_frame: Option<Frame>,
     owner: usize,
     pad_bottom: i32,
     pad_right: i32,
@@ -209,6 +212,8 @@ impl Style {
 
     fn child(mut self, tag: &html5ever::tokenizer::Tag) -> Self {
         let name = &*tag.name;
+        let constrained = self.column > 0;
+        let parent_rtl = self.rtl;
         if name == "th" {
             self.align = 1
         }
@@ -313,7 +318,10 @@ impl Style {
                 self.placement = 1
             } else if let Some(align) = box_align {
                 self.placement = align
-            } else if self.percent != 100 && (name == "table" || limit.is_some() || self.rtl) {
+            } else if self.percent != 100
+                && (!constrained || parent_rtl != self.rtl)
+                && (name == "table" || limit.is_some() || self.rtl)
+            {
                 self.placement = if self.rtl { 2 } else { 0 }
             }
             if name == "table" {
@@ -358,14 +366,6 @@ impl Style {
             }
             self.button = false;
         }
-        if name == "img" && self.radius > 0 && self.cell_width == 0 {
-            self.cell_radius = self.radius;
-            self.cell_bg = self.bg;
-            self.cell_width = self.width;
-        }
-        if self.button {
-            self.placement = self.align;
-        }
         self
     }
 }
@@ -404,7 +404,18 @@ fn ink(style: Style, paper: u32) -> slint::Color {
 /// A cell enclosing a nested table owns a single surface behind all its rows.
 #[derive(Clone, Copy, Debug)]
 struct Frame {
+    radius: i32,
+    border: i32,
+    stroke: Option<u32>,
     cell: usize,
+    row: usize,
+    table: usize,
+    fill: bool,
+    rtl: bool,
+    percent: i32,
+    fixed: i32,
+    spacing: i32,
+    table_paper: Option<u32>,
     height: i32,
     backdrop: usize,
     repeat: i32,
@@ -415,98 +426,13 @@ struct Frame {
     valign: i32,
 }
 
-// The parser knows the actual boundaries only at close, after hidden children,
-// empty wrappers and nested tables have all been processed.
-fn finish_box(blocks: &mut [Block], owner: Style, cell: bool) {
-    let mut content = blocks.iter().filter(|b| !b.style.is_backdrop);
-    let Some(first) = content.next() else { return };
-    let nested = cell && first.style.table != owner.table;
-    let container = cell && !nested && content.next().is_some();
-    let frame = (nested && (owner.backdrop != 0 || owner.cell_height != 0)).then_some(Frame {
-        cell: owner.cell,
-        height: owner.cell_height,
-        backdrop: owner.backdrop,
-        repeat: owner.repeat,
-        paper: owner.bg,
-        placement: owner.table_placement,
-        column: owner.table_column,
-        padding: [
-            owner.vertical,
-            owner.pad_right,
-            owner.pad_bottom,
-            owner.horizontal,
-        ],
-        valign: owner.valign,
-    });
-    let mut content = blocks
-        .iter_mut()
-        .filter(|b| !b.style.is_backdrop)
-        .peekable();
-    let mut first = true;
-    while let Some(block) = content.next() {
-        let s = &mut block.style;
-        let last = content.peek().is_none();
-        if let Some(frame) = frame {
-            s.frame = Some(frame);
-            if s.backdrop == owner.backdrop {
-                s.backdrop = 0;
-            }
-            if s.cell_backdrop == owner.backdrop {
-                s.cell_backdrop = 0;
-            }
-            if s.bg == owner.bg {
-                s.cell_bg = None;
-                s.table_paper = None;
-            }
-        }
-        // Multi-run cells get their insets once on the enclosing surface.
-        if s.owner == owner.owner {
-            if !first {
-                s.before = 0;
-                s.vertical = 0;
-            }
-            if !last {
-                s.after = 0;
-                s.pad_bottom = 0;
-            }
-            if container {
-                s.vertical = 0;
-                s.horizontal = 0;
-                s.pad_bottom = 0;
-                s.pad_right = 0;
-            }
-        } else {
-            if first {
-                s.before += owner.before;
-            }
-            if last {
-                s.after += owner.after;
-            }
-            s.left += owner.left;
-            s.right += owner.right;
-            if !container && frame.is_none() {
-                if first {
-                    s.vertical = s.vertical.max(owner.vertical);
-                }
-                if last {
-                    s.pad_bottom = s.pad_bottom.max(owner.pad_bottom);
-                }
-                s.horizontal += owner.horizontal;
-                s.pad_right += owner.pad_right;
-                s.authored_padding |= owner.authored_padding;
-            }
-        }
-        first = false;
-    }
-}
-
 struct OpenBox {
     name: String,
     open: String,
     style: Style,
     boundary: bool,
     start: usize,
-    hidden_child: bool,
+    hidden_at_open: usize,
 }
 
 // Close and reopen inline markup at block boundaries so an image inside
@@ -522,6 +448,8 @@ struct Flow {
     spacers: usize,
     html: String,
     blocks: Vec<Block>,
+    nodes: Vec<boxes::Node>,
+    hidden_nodes: usize,
     bytes: usize,
     lines: usize,
     images: usize,
@@ -531,16 +459,6 @@ struct Flow {
 impl Flow {
     fn current(&self) -> Style {
         self.stack.last().map(|f| f.style).unwrap_or_default()
-    }
-    fn hidden_child(&mut self) {
-        if let Some(cell) = self
-            .stack
-            .iter_mut()
-            .rev()
-            .find(|b| matches!(b.name.as_str(), "td" | "th"))
-        {
-            cell.hidden_child = true;
-        }
     }
     fn flush(&mut self, image: Option<(&str, Style)>) -> Option<()> {
         for OpenBox { name, .. } in self.stack.iter().rev() {
@@ -567,6 +485,7 @@ impl Flow {
             if self.lines > crate::rich::MAX_LINES {
                 return None;
             }
+            self.nodes.push(boxes::Node::Run(self.blocks.len()));
             self.blocks.push(Block {
                 style,
                 font_px: if style.size == 0 { 14 } else { style.size },
@@ -580,6 +499,7 @@ impl Flow {
             });
         }
         if let Some((src, style)) = image {
+            self.nodes.push(boxes::Node::Run(self.blocks.len()));
             self.blocks.push(Block {
                 src: src.to_owned(),
                 style,
@@ -623,7 +543,7 @@ impl Flow {
                     self.owner += 1;
                     image.owner = self.owner;
                     if image.hidden {
-                        self.hidden_child();
+                        self.hidden_nodes += 1;
                         return Some(());
                     }
                     if let Some(src) = super::source(&tag).filter(|_| self.images < super::COUNT) {
@@ -645,7 +565,7 @@ impl Flow {
                     self.owner += 1;
                     style.owner = self.owner;
                     if style.hidden {
-                        self.hidden_child();
+                        self.hidden_nodes += 1;
                     }
                     if !style.hidden && self.images < super::COUNT {
                         if let Some(src) = background(&tag) {
@@ -715,8 +635,8 @@ impl Flow {
                         open,
                         style,
                         boundary,
-                        start: self.blocks.len(),
-                        hidden_child: false,
+                        start: self.nodes.len(),
+                        hidden_at_open: self.hidden_nodes,
                     });
                 } else {
                     if self.stack.last()?.boundary {
@@ -729,21 +649,20 @@ impl Flow {
                         style,
                         boundary,
                         start,
-                        hidden_child,
+                        hidden_at_open,
                         ..
                     } = self.stack.pop()?;
                     let cell = matches!(name, "td" | "th");
                     if cell
-                        && !hidden_child
                         && !style.hidden
                         && (style.cell_height > 0 || style.cell_width > 0)
-                        && self.blocks.len() == start
+                        && self.nodes.len() == start
+                        && (self.hidden_nodes == hidden_at_open || style.cell_height > 0)
+                        && self.spacers < 512
                     {
                         // Bound empty markup independently of real content.
                         self.spacers += 1;
-                        if self.spacers > 512 {
-                            return None;
-                        }
+                        self.nodes.push(boxes::Node::Run(self.blocks.len()));
                         self.blocks.push(Block {
                             style: Style {
                                 spacer: true,
@@ -755,7 +674,7 @@ impl Flow {
                         });
                     }
                     if boundary {
-                        finish_box(&mut self.blocks[start..], style, cell);
+                        boxes::Node::close(&mut self.nodes, start, name, style);
                     }
                     self.html.push_str(&format!("</{name}>"));
                 }
@@ -867,6 +786,26 @@ pub(super) fn layout(html: &str) -> Option<Vec<Block>> {
     });
     ok?;
     flow.flush(None)?;
+    boxes::layout(&flow.nodes, &mut flow.blocks);
+    // Collapse neighbouring positive block margins within the same flow.
+    // Keep table cells independent and leave explicit padding untouched.
+    let mut previous: Option<&mut Style> = None;
+    for block in flow.blocks.iter_mut().filter(|b| !b.style.is_backdrop) {
+        let s = &mut block.style;
+        if let Some(prev) = previous {
+            if prev.cell == s.cell
+                && prev.row == s.row
+                && !prev.inline_box
+                && !s.inline_box
+                && prev.after > 0
+                && s.before > 0
+            {
+                s.before = s.before.max(prev.after);
+                prev.after = 0;
+            }
+        }
+        previous = Some(s);
+    }
     let bytes: usize = flow.blocks.iter().map(|b| b.text.len()).sum();
     (!flow.blocks.is_empty() && bytes <= crate::rich::MAX_LEN).then_some(flow.blocks)
 }
@@ -948,7 +887,10 @@ fn cell(b: Block, share: f32) -> crate::BodyCell {
         align: style.align,
         background: style
             .bg
-            .filter(|bg| !style.frame.is_some_and(|f| f.paper == Some(*bg)))
+            .filter(|bg| {
+                !style.frame.is_some_and(|f| f.paper == Some(*bg))
+                    && !style.column_frame.is_some_and(|f| f.paper == Some(*bg))
+            })
             .map(|rgb| slint::Color::from_argb_encoded(rgb | 0xff000000))
             .unwrap_or_default(),
         light: ink(style, 0xffffff),
@@ -970,12 +912,21 @@ fn render_column(
     backdrops: &HashMap<usize, slint::Image>,
 ) -> (crate::BodyCell, crate::MailParts) {
     let s = col[0].style;
-    let stacked = col.len() > 1;
+    let stacked = col.len() > 1 || (s.owns_column && s.button);
     let mut runs = Vec::with_capacity(col.len());
     for (index, b) in col.into_iter().enumerate() {
         let run = b.style;
         let mut value = cell(b, share);
-        if stacked {
+        if !stacked && run.owns_column && s.column_frame.is_none() {
+            value.pad_x += s.cell_pad_x;
+            value.pad_y += s.cell_pad_y;
+            value.pad_bottom += s.cell_pad_bottom;
+            value.pad_right += s.cell_pad_right;
+            if value.radius == 0 {
+                value.radius = s.cell_radius;
+            }
+        }
+        if stacked && s.column_frame.is_none() {
             if index > 0 {
                 value.cell_height = 0;
             }
@@ -996,7 +947,32 @@ fn render_column(
         }
         runs.push(value);
     }
-    if stacked {
+    if let Some(f) = s.column_frame {
+        let head = crate::BodyCell {
+            cell_height: f.height,
+            fixed: f.fixed,
+            share,
+            valign: f.valign,
+            radius: f.radius,
+            border: f.border,
+            stroke: paint(f.stroke),
+            background: paint(f.paper),
+            backdrop: backdrops.get(&f.backdrop).cloned().unwrap_or_default(),
+            repeat: f.repeat,
+            pad_y: f.padding[0],
+            pad_right: f.padding[1],
+            pad_bottom: f.padding[2],
+            pad_x: f.padding[3],
+            ..Default::default()
+        };
+        (
+            head,
+            crate::MailParts {
+                runs: crate::workspace::model(runs),
+                nested: true,
+            },
+        )
+    } else if stacked {
         let mut head = runs[0].clone();
         head.background = paint(s.cell_bg);
         head.backdrop = backdrops.get(&s.cell_backdrop).cloned().unwrap_or_default();
@@ -1011,7 +987,13 @@ fn render_column(
         head.button = false;
 
         let model = crate::workspace::model(runs);
-        (head, crate::MailParts { runs: model })
+        (
+            head,
+            crate::MailParts {
+                runs: model,
+                nested: false,
+            },
+        )
     } else {
         (runs.pop().unwrap(), crate::MailParts::default())
     }
@@ -1023,7 +1005,7 @@ fn render_line(
     mut row: Vec<Vec<Block>>,
     columns: &mut ColumnWidths,
     backdrops: &HashMap<usize, slint::Image>,
-    is_first: bool,
+    omit_gap: bool,
     previous_bg: Option<u32>,
 ) -> (crate::BodyBlock, crate::MailLine) {
     let frame = row[0][0].style.frame;
@@ -1063,9 +1045,9 @@ fn render_line(
         } else {
             1. / count as f32
         };
-        let stacked = col.len() > 1;
+        let stacked = col.len() > 1 || (s.owns_column && s.button);
         let (head, part) = render_column(col, share, backdrops);
-        if count == 1 && stacked {
+        if count == 1 && stacked && s.column_frame.is_none() {
             single_stack = Some(part.runs.clone());
         }
         heads.push(head);
@@ -1083,7 +1065,9 @@ fn render_line(
     let compact = if count > 1 {
         specified == 0 && !style.table_fill
     } else {
-        single_stack.is_none() && (style.button || style.cell_width > 0)
+        style.column_frame.is_none()
+            && single_stack.is_none()
+            && (style.button || style.cell_width > 0)
     };
     let paper = if single_stack.is_some() {
         None
@@ -1096,12 +1080,11 @@ fn render_line(
     };
     let gap = if style.row != 0 {
         style.spacing
-    } else if is_first || (style.bg.is_some() && style.bg == previous_bg) {
+    } else if omit_gap || style.before > 0 || (style.bg.is_some() && style.bg == previous_bg) {
         0
     } else {
         6
     };
-    let stacked = single_stack.is_some();
     let frame_cell = frame.map(|f| crate::BodyCell {
         cell_height: f.height,
         repeat: f.repeat,
@@ -1116,8 +1099,8 @@ fn render_line(
         single_stack.unwrap_or_else(|| heads.clone())
     };
     let band = crate::BodyBlock {
-        inset_x: frame.map_or(if stacked { style.cell_pad_x } else { 0 }, |f| f.padding[3]),
-        inset_y: frame.map_or(if stacked { style.cell_pad_y } else { 0 }, |f| f.padding[0]),
+        inset_x: frame.map_or(0, |f| f.padding[3]),
+        inset_y: frame.map_or(0, |f| f.padding[0]),
         inset_bottom: frame.map_or(0, |f| f.padding[2]),
         inset_right: frame.map_or(0, |f| f.padding[1]),
         framed: frame.is_some(),
@@ -1142,7 +1125,13 @@ fn render_line(
         cells: heads,
         parts: crate::workspace::model(parts),
         spacing: style.spacing,
-        placement,
+        // The band stays in its containing column. Only the line positions
+        // a compact button within the available width.
+        placement: if compact && count == 1 && style.button {
+            style.align
+        } else {
+            placement
+        },
         compact,
     };
     (band, line)
@@ -1153,6 +1142,7 @@ fn render_line(
 pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
     let mut out = vec![];
     let mut previous_bg = None;
+    let mut previous_margin = false;
     let mut columns = ColumnWidths::new();
     // Backdrops go through the same worker, budget and permission checks as img.
     let mut backdrops = HashMap::new();
@@ -1169,6 +1159,7 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
         .into_iter()
         .filter(|b| {
             !b.style.is_backdrop
+                && !(b.style.width == 1 && b.style.height == 1 && !b.src.is_empty())
                 && (b.style.spacer || !b.text.is_empty() || b.pixels.is_some() || b.failed)
         })
         .peekable();
@@ -1199,6 +1190,12 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
                 }
                 cols.push(vec![b]);
             }
+            // Retain content before allocating any space to empty gutters.
+            // On over-budget rows discard empty cells rather than allowing
+            // hundreds of fixed widths to push the text out of view.
+            if cols.len() > 32 {
+                cols.retain(|col| !col[0].style.spacer);
+            }
             let limit = if cols.iter().filter(|col| !col[0].style.spacer).count() > 12 {
                 1
             } else {
@@ -1208,8 +1205,14 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
             while remaining.len() > 0 {
                 let row: Vec<_> = remaining.by_ref().take(limit).collect();
                 let style = row[0][0].style;
-                let (band, line) =
-                    render_line(row, &mut columns, &backdrops, out.is_empty(), previous_bg);
+                let (band, line) = render_line(
+                    row,
+                    &mut columns,
+                    &backdrops,
+                    out.is_empty() || previous_margin,
+                    previous_bg,
+                );
+                previous_margin = style.after > 0;
                 lines.push(line);
                 if frame.is_none() {
                     out.push(crate::BodyBlock {

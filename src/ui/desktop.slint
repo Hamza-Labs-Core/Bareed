@@ -25,7 +25,7 @@ export struct BodyCell {
     fixed:int, cell-height:int, valign:int, backdrop:image, repeat:int,
     pad-x:int, pad-y:int, pad-right:int, pad-bottom:int, image-width:float, share:float,
 }
-export struct MailParts { runs:[BodyCell] }
+export struct MailParts { runs:[BodyCell], nested:bool }
 export struct MailLine { cells:[BodyCell], parts:[MailParts], placement:int, compact:bool, spacing:int }
 export struct BodyBlock { lines:[MailLine], framed:bool, inset-x:int, inset-y:int, inset-right:int, inset-bottom:int, border:int, stroke:color, column:int, placement:int, compact:bool, paper:color, gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
 export struct Attachment { name: string, size: string, risky: bool }
@@ -564,11 +564,13 @@ component MailCell inherits Rectangle {
                 min-width:0px;
                 preferred-width:cell.image-width * 1px;
                 height:min(self.width,cell.image-width * 1px) * cell.image-height / max(1,cell.image-width);
-                Image {
-                    source:cell.picture; image-fit:fill;
+                Rectangle {
                     width:min(parent.width,cell.image-width * 1px);
                     height:parent.height;
                     x:cell.align == 1 ? (parent.width - self.width) / 2 : cell.align == 2 ? parent.width - self.width : 0px;
+                    border-radius:cell.radius * 1px;
+                    clip:cell.radius > 0;
+                    Image { source:cell.picture; image-fit:fill; width:parent.width; height:parent.height; }
                 }
             }
         }
@@ -578,6 +580,7 @@ component MailCell inherits Rectangle {
 component MailColumn inherits Rectangle {
     in property <BodyCell> cell;
     in property <[BodyCell]> runs;
+    in property <bool> nested;
     in property <bool> compact;
     in property <bool> junk-message;
     callback open-link(string);
@@ -598,7 +601,7 @@ component MailColumn inherits Rectangle {
         for item in root.runs: HorizontalLayout {
             alignment:!item.button ? stretch : item.align == 2 ? end : item.align == 1 ? center : start;
             MailCell {
-                cell:item; compact:item.button; stacked:true; junk-message:root.junk-message;
+                cell:item; compact:item.button; stacked:!root.nested; junk-message:root.junk-message;
                 open-link(url)=>{root.open-link(url);}
             }
         }
@@ -1924,7 +1927,7 @@ export component Desktop inherits Window {
                                                         open-link(url)=>{root.open-link(url);}
                                                     }
                                                     if line.parts[k].runs.length > 0: MailColumn {
-                                                        cell:item; runs:line.parts[k].runs; compact:line.compact; junk-message:root.junk-message;
+                                                        cell:item; runs:line.parts[k].runs; nested:line.parts[k].nested; compact:line.compact; junk-message:root.junk-message;
                                                         open-link(url)=>{root.open-link(url);}
                                                     }
                                                 }

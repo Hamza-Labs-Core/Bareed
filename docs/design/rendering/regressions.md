@@ -1,16 +1,59 @@
 # Newsletter rendering regressions
 
-These synthetic fixtures run in a temporary profile with local images. They model the reported layouts. They do not contain original mailbox data. Run the [snapshot command](README.md) to capture all fifteen messages, or run the checks without writing PNGs.
+These synthetic fixtures run in a temporary profile with local images. They model the reported layouts. They do not contain original mailbox data. Run the [snapshot command](README.md) to capture all sixteen messages, or run the checks without writing PNGs.
 
 ```powershell
-cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels
+cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels neon3_interim_pixels
 ```
 
-## Nested layouts and CSS precedence
+## Third review of `62ed178`
 
-The [before](before/) captures use the `56f2aa1` renderer. The [after](after/) captures use the same fifteen fixtures. The two test-only commits are `7621abd` and `b1be424`. The baseline runs reported `0 passed; 11 failed` for `rereview_` and `0 passed; 9 failed` for `neon_`. The fixture pixel test also failed separately. The same checks pass in the focused suite of 67 tests. The release build had zero warnings. The full run with ignored tests enabled reported `900 passed; 0 failed; 0 ignored`. All fifteen release PNGs matched the focused captures byte for byte. All coordinates below are physical pixels on the Windows headless software renderer.
+The [before](before/) and [after](after/) captures use the same sixteen synthetic messages. Run the snapshot command at `62fa808` for the first baseline. Its nine layout tests and one fixture test reported `0 passed; 10 failed`. The additional tests at `e05d854` ran against the same renderer and reported `0 passed; 9 failed` for `neon3_`. All 86 focused checks now pass, including three additional edge cases and the full-window interim comparison. The release build had zero warnings. The full run with ignored tests enabled reported `919 passed; 0 failed; 0 ignored`. All sixteen release PNGs matched their focused captures byte for byte.
 
-[Shipping before](before/13-shipping.png) / [after](after/13-shipping.png), [career before](before/14-weekly.png) / [after](after/14-weekly.png), [nested before](before/15-nested.png) / [after](after/15-nested.png)
+[See the nested frames before](before/16-frames.png) and [after](after/16-frames.png). Measurements below use the Windows software renderer.
+
+### How the reader handles boxes
+
+The worker builds a tree of styled blocks, tables, rows, cells and inline boxes as it reads the sanitized HTML. Leaves refer to text runs and picture slots. The tree keeps the outer frame and the column surface separate, so a heading, button or avatar cannot supply the dimensions of its parent. A traversal assigns the edges of wrappers to the perimeter of each row. It records the owning box with each run, then the reader builds Slint rows from the visible runs after picture filtering. Picture decoding and permission checks stay on the existing worker path.
+
+The reader preserves a cell with explicit height even when its only content is hidden. A width alone or padding alone does not retain a hidden-only cell. An intentionally empty gutter still keeps its width. In fixture 16 the visible empty band measures 520 by 28 pixels. The padding-only cell below it paints nothing.
+
+### Claude findings and overlapping Neon cases
+
+| Case | Quoted failing value | Passing result |
+| --- | --- | --- |
+| F1 / Neon F2 | `[(600, 0, 0), (600, 2, 2)]` and `button at 636 instead of 796` | Both bands stay centered, with line placement left for LTR and right for RTL. The fixture button starts at x=796. |
+| F2 / Neon F6b | `(20, 20, 10, 10, 20, 0)` | `(0, 0, 0, 0, 20, 20)`. Internal padding and margins are zero. Both columns have equal top insets. |
+| F3 | `(300, 0, 0)` and no trim pixels | `(300, 120, 30)`. The brown panel spans y=299-418, the scalloped edge y=299-308 and the inset title starts at x=850, y=329. |
+| F4 | `[(5, 10), (5, 10), (0, 30)]` and `46` between adjacent blocks | Two authored 30px paddings yield 60px. Two adjacent 20px margins yield 20px. |
+| T1 / Neon F9 | `unframed inset` with `left: 20` | The painted line cell has 20px top padding and the unframed band inset is zero. |
+| N1 | `excess spacers discarded the layout` | 520 empty spacers retain the first 512 and the following text. |
+| N2 | `framed column (796, 521, 1315, 720) and sibling (796, 721, 1315, 739)` | The two columns span x=796-1055 and x=1056-1315, both y=521-720. The image stops at the first column boundary. |
+| R2 | `["Desktop"]` and `hidden-only cell bounds (1500, 1120, 0, 0)` | The sized cell paints its background. The hidden content contributes no text. |
+
+### Additional Neon findings
+
+| Case | Quoted failing value | Passing result |
+| --- | --- | --- |
+| F1 | `(0, 0, 0, 0, 14, 0)` while blocked, then `(32, 24, 32, 24, 14, 2)` | Interim, blocked and loaded geometry all read `(32, 24, 32, 24, 14, 0)`. The whole window remains pixel-identical on resolving the 1x1 tracker from local bytes. |
+| F3a / F3b | `[(600, 2), (600, 0), (600, 0)]` | The RTL wrapper, fixed nested table and unsized nested table all retain `(600, 1)`. |
+| F4 | `[["", "Desktop"], ["", "Desktop"]]` | The second, width-only cell is omitted even with a nested hidden descendant. |
+| F5a | Backdrop width `0` | The column retains the 48px test backdrop across both paragraphs. |
+| F5b | Repeat mode `3` | The inner background shorthand resets to mode `0` (repeat). |
+| F6a | `(3, false, 0, 1)` | `(1, true, 20, 3)` for a single framed body with a 20px inset and three lines of content. |
+| F6c | `(24, 40, 0)` | The outer cell has 24px and 32px insets. Its single button keeps its own 4px and 8px padding. |
+| F7 | `513 columns` | Over-budget rows discard empty gutters and retain the content within the 32-column limit. |
+| F8 | `(48, 24)` | The parent has zero fixed width and radius. Only the avatar has a 24px radius. |
+
+Additional checks caught a one-sided margin of `26` instead of 20, missing stacked-column insets `(0, 0, 0, 0, 0, 20, 20, 20)` and `2` rows when both siblings contained nested tables. All three now pass. Removing the inherited image width also exposed `banner corner #ef9844, expected #f4e6c9`. Clipping now uses the actual image bounds. See [the career fixture](after/14-weekly.png).
+
+The native reader remains a bounded email renderer. The Slint presentation supports a band containing framed columns and their stacked runs. It does not implement arbitrary browser nesting, merged cells or general CSS layout.
+
+## Earlier nested layouts and CSS precedence
+
+The historical comparison at `62ed178` used the `56f2aa1` renderer as its baseline. The two test-only commits are `7621abd` and `b1be424`. The baseline runs reported `0 passed; 11 failed` for `rereview_` and `0 passed; 9 failed` for `neon_`. The fixture pixel test also failed separately. The same checks pass in the focused suite of 67 tests. The release build had zero warnings. The full run with ignored tests enabled reported `900 passed; 0 failed; 0 ignored`. All fifteen release PNGs matched the focused captures byte for byte. All coordinates below are physical pixels on the Windows headless software renderer.
+
+The earlier capture pairs remain available in the `62ed178` commit. The third review above supersedes the earlier nested-padding and hidden-only-cell expectations.
 
 | Review case | Observed before | Passing assertion or measurement |
 | --- | --- | --- |

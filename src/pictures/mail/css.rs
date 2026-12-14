@@ -202,6 +202,9 @@ fn parse_declarations(css: &str, recover: bool) -> String {
                             continue;
                         };
                         if let Some(id) = picture_id(src.trim().trim_matches(['\'', '"'])) {
+                            if key == "background" {
+                                out.push("background-repeat:repeat".to_owned());
+                            }
                             out.push(format!("picture:{id}"));
                         }
                         rest = format!("{} {tail}", &value[..i]);
