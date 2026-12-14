@@ -249,6 +249,27 @@ impl Graph {
         }
         Ok((Some(value), read))
     }
+    pub fn copy_message(&self, remote: &str, destination: &str) -> Result<()> {
+        let result = self.req("POST", &format!("/me/messages/{}/copy", quote(remote)), &[],
+            Some(&json!({"destinationId":destination})))?;
+        if result["id"].as_str().is_none_or(str::is_empty) {
+            return Err("Microsoft did not confirm the copy. Check the destination before retrying.".into());
+        }
+        Ok(())
+    }
+
+    pub fn report_phishing(&self, remote: &str) -> Result<()> {
+        if remote.is_empty() { return Err("No Microsoft message ID.".into()); }
+        // Keep the message in place. Reporting and moving are separate
+        // operations and a submitted report cannot be undone.
+        let result = self.req("POST", &format!("/me/messages/{}/reportMessage", quote(remote)), &[],
+            Some(&json!({"ReportAction":"phish", "IsMessageMoveRequested":false})))?;
+        if result["id"].as_str().is_none_or(str::is_empty) {
+            return Err("Microsoft did not confirm the report.".into());
+        }
+        Ok(())
+    }
+
     pub fn req(&self, method: &str, path: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value> {
         self.req_with_budget(method, path, query, body, None)
     }
@@ -572,6 +593,7 @@ impl Graph {
                 cats.retain(|s| !crate::categories::same_name(s, &value));
                 json!({"categories":cats})
             }
+            "flag" | "unflag" if action["followUp"].is_object() => json!({"flag":action["followUp"]}),
             "flag" => json!({"flag":{"flagStatus":"flagged"}}),
             "unflag" => json!({"flag":{"flagStatus":"notFlagged"}}),
             "mark read" => json!({"isRead":true}),

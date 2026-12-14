@@ -703,6 +703,14 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 }
                 "list-organizer" => g.list_organizer(io, &data),
                 "organizer" => io.emit(&g.organizer(&data)?),
+                "copy-message" => {
+                    g.copy_message(&val(&data, "/remote"), &val(&data, "/destination"))?;
+                    io.emit(&json!({"copied":true}))
+                }
+                "report-phishing" => {
+                    g.report_phishing(&val(&data, "/message"))?;
+                    io.emit(&json!({"reported":true}))
+                }
                 "rsvp" => io.emit(&g.respond(&data)?),
                 "meeting" => io.emit(&g.meeting(&val(&data, "/message"))?),
                 "classification-override" => {
@@ -778,6 +786,11 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 google::with_auth(io, &mut config, env, imap::open)?
             };
             let result = match op.as_str() {
+                "copy-message" => {
+                    let result = imap::apply(&config, &mut c, &val(&data, "/remote"),
+                        &json!({"type":"copy","value":data["destination"]}), |_| Ok(()))?;
+                    io.emit(&result)
+                }
                 "queue" => queue(io, &config, &mut c),
                 "folder" => {
                     let name = val(&data, "/name");
