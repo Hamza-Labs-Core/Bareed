@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     sync::{Condvar, Mutex},
     time::Duration,
 };
@@ -495,6 +495,54 @@ pub struct Store {
     /// and when it is stored; prevents a concurrent sync from wiping it with
     /// a stale list from Microsoft Graph.
     override_versions: Mutex<std::collections::HashMap<String, u64>>,
+    /// Tracks live open `Store` instances so Unix FD budgets account for
+    /// multiple stores in one process (dropped last, after `db` closes).
+    _open_slot: OpenStoreSlot,
+}
+
+const MAX_OPEN_FILES_FLOOR: i32 = 32;
+const MAX_OPEN_FILES_CAP: i32 = 256;
+const NOFILE_HEADROOM: u64 = 128;
+
+static OPEN_STORES: AtomicUsize = AtomicUsize::new(0);
+
+struct OpenStoreSlot;
+
+impl OpenStoreSlot {
+    fn acquire() -> (Self, usize) {
+        let count = OPEN_STORES.fetch_add(1, Ordering::AcqRel) + 1;
+        (Self, count)
+    }
+}
+
+impl Drop for OpenStoreSlot {
+    fn drop(&mut self) {
+        OPEN_STORES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn effective_nofile_limit() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        crate::unix::raise_nofile_limit()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Sizes RocksDB's `max_open_files` from the live soft `RLIMIT_NOFILE` limit
+/// and number of open `Store` instances in this process, reserving headroom
+/// for WAL/manifest/logs, sockets, provider pipes and attachments.
+fn max_open_files_for_limit(soft_limit: Option<u64>, open_stores: usize) -> i32 {
+    let Some(soft) = soft_limit else {
+        return MAX_OPEN_FILES_CAP;
+    };
+    let stores = open_stores.max(1) as u64;
+    let available = (soft / 2).min(soft.saturating_sub(NOFILE_HEADROOM));
+    let per_store = available / stores;
+    per_store.clamp(MAX_OPEN_FILES_FLOOR as u64, MAX_OPEN_FILES_CAP as u64) as i32
 }
 /// Per-transaction / per-batch cache of decrypted account metadata, deferred
 /// `tabstat` counter deltas, and sorted correspondent keys to write once at
@@ -570,6 +618,7 @@ impl Store {
         Self::open_profile(root, true)
     }
     pub fn open_profile(root: &Path, custom: bool) -> Result<Self> {
+        let (open_slot, open_stores) = OpenStoreSlot::acquire();
         #[cfg(windows)]
         let _ = crate::security::windows::prefer_user_owner();
         crate::security::profile(root, custom)?;
@@ -583,8 +632,11 @@ impl Store {
         // RocksDB defaults table_cache_numshardbits to 6 (64 shards); with a
         // small max_open_files that leaves one slot per shard and thrashes SST
         // opens whenever two active files hash to the same shard. Keep the
-        // table cache unsharded with room for a large mailbox's active SSTs.
-        opts.set_max_open_files(256);
+        // table cache unsharded and size max_open_files to the live FD budget.
+        opts.set_max_open_files(max_open_files_for_limit(
+            effective_nofile_limit(),
+            open_stores,
+        ));
         opts.set_table_cache_num_shard_bits(0);
         opts.set_max_total_wal_size(16 << 20);
         let mut table = BlockBasedOptions::default();
@@ -627,6 +679,7 @@ impl Store {
             category_accounts: Default::default(),
             event_locks: Default::default(),
             override_versions: Default::default(),
+            _open_slot: open_slot,
         };
         // Retire only the built-in account. Keep any user-created drafts and
         // organizer records in the encrypted profile, outside the account list.
@@ -7938,17 +7991,21 @@ mod folder_checks {
     #[test]
     fn table_cache_holds_multiple_ssts_per_shard() {
         let d = tempfile::tempdir().unwrap();
-        let _s = Store::open(d.path()).unwrap();
+        let s = Store::open(d.path()).unwrap();
         let options_path = std::fs::read_dir(d.path().join("mail.rocks"))
             .unwrap()
             .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .find(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("OPTIONS-"))
+            .filter_map(|e| {
+                let name = e.file_name();
+                let digits = name.to_str()?.strip_prefix("OPTIONS-")?;
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                Some((digits.parse::<u64>().ok()?, e.path()))
             })
-            .expect("RocksDB writes an OPTIONS file");
+            .max_by_key(|(n, _)| *n)
+            .map(|(_, path)| path)
+            .expect("RocksDB writes an OPTIONS-<digits> file");
         let text = std::fs::read_to_string(options_path).unwrap();
         let opt = |name: &str| -> i64 {
             text.lines()
@@ -7960,15 +8017,43 @@ mod folder_checks {
         };
         let max_open_files = opt("max_open_files");
         let shard_bits = opt("table_cache_numshardbits");
-        assert!((0..=4).contains(&shard_bits), "shard_bits={shard_bits}");
-        if max_open_files != -1 {
-            let table_cache = max_open_files - 10;
-            let shards = 1_i64 << shard_bits;
-            let per_shard = (table_cache + shards - 1) / shards;
-            assert!(
-                per_shard >= 64,
-                "table cache would thrash SST opens: max_open_files={max_open_files}, shard_bits={shard_bits}, per_shard={per_shard}"
-            );
-        }
+        assert_ne!(max_open_files, -1, "max_open_files must remain bounded");
+        assert_eq!(shard_bits, 0, "table cache must be unsharded");
+        let soft = effective_nofile_limit();
+        let ceiling = max_open_files_for_limit(soft, 1) as i64;
+        // RocksDB clips max_open_files to [20, GetMaxOpenFiles()].
+        let floor = soft.map_or(MAX_OPEN_FILES_FLOOR as i64, |limit| {
+            (MAX_OPEN_FILES_FLOOR as i64).min(limit as i64).max(20)
+        });
+        assert!(
+            (floor..=ceiling).contains(&max_open_files),
+            "max_open_files={max_open_files} outside [{floor}, {ceiling}] for soft={soft:?}"
+        );
+        #[cfg(windows)]
+        assert_eq!(max_open_files, MAX_OPEN_FILES_CAP as i64);
+        let table_cache = max_open_files - 10;
+        let shards = 1_i64 << shard_bits;
+        let per_shard = (table_cache + shards - 1) / shards;
+        assert!(
+            per_shard >= floor - 10,
+            "table cache would thrash SST opens: max_open_files={max_open_files}, shard_bits={shard_bits}, per_shard={per_shard}"
+        );
+        drop(s);
+    }
+
+    #[test]
+    fn max_open_files_sizing_respects_fd_budget_and_concurrent_stores() {
+        assert_eq!(max_open_files_for_limit(None, 1), 256);
+        assert_eq!(max_open_files_for_limit(None, 4), 256);
+        assert_eq!(max_open_files_for_limit(Some(4096), 1), 256);
+        assert_eq!(max_open_files_for_limit(Some(1024), 1), 256);
+        assert_eq!(max_open_files_for_limit(Some(1024), 4), 128);
+        assert_eq!(max_open_files_for_limit(Some(256), 1), 128);
+        assert_eq!(max_open_files_for_limit(Some(256), 2), 64);
+        assert_eq!(max_open_files_for_limit(Some(256), 4), 32);
+        assert_eq!(max_open_files_for_limit(Some(128), 1), 32);
+        assert_eq!(max_open_files_for_limit(Some(64), 1), 32);
+        assert_eq!(max_open_files_for_limit(Some(0), 1), 32);
+        assert_eq!(max_open_files_for_limit(Some(256), 0), 128);
     }
 }
