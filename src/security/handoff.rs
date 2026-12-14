@@ -17,6 +17,8 @@ const MARKER: &str = ".bareed-session-v2";
 const PREFIX: &str = "bareed-session-";
 const LIFETIME: Duration = Duration::from_secs(86400);
 const LIMIT: Duration = Duration::from_millis(250);
+#[cfg(windows)]
+const RETRY_LIMIT: Duration = Duration::from_millis(80);
 const BATCH: usize = 256;
 type Slot = Arc<Mutex<Option<Session>>>;
 #[derive(Default)]
@@ -35,18 +37,66 @@ pub fn notice(kept: bool) -> &'static str {
 
 struct Sweep {
     started: Instant,
+    limit: Duration,
+    #[cfg(windows)]
+    retry_left: Duration,
     kept: bool,
 }
 impl Sweep {
     fn new() -> Self {
         Self {
             started: Instant::now(),
+            limit: LIMIT,
+            #[cfg(windows)]
+            retry_left: RETRY_LIMIT,
             kept: false,
         }
     }
     fn expired(&self) -> bool {
-        self.started.elapsed() >= LIMIT
+        self.started.elapsed() >= self.limit
     }
+
+    // Give every copy a first attempt before waiting on scanners or viewers.
+    fn remove_batch(
+        &mut self,
+        copies: impl IntoIterator<Item = (PathBuf, bool)>,
+        mut remove: impl FnMut(&Path, bool, &mut Self) -> Result<bool>,
+    ) {
+        #[cfg(windows)]
+        let mut deferred = Vec::new();
+        for (path, attachment) in copies {
+            let result = remove(&path, attachment, self);
+            #[cfg(windows)]
+            if result.is_err_and(|e| sharing_violation(e.as_ref())) {
+                deferred.push((path, attachment));
+            }
+            #[cfg(unix)]
+            let _ = result;
+            if self.expired() {
+                return;
+            }
+        }
+
+        // One backoff for the whole batch. Other sessions share the remaining allowance.
+        #[cfg(windows)]
+        for ms in [5, 10, 20, 40] {
+            let delay = Duration::from_millis(ms);
+            if deferred.is_empty()
+                || delay > self.retry_left
+                || self.started.elapsed() + delay >= self.limit
+            {
+                break;
+            }
+            let before = Instant::now();
+            std::thread::sleep(delay);
+            self.retry_left = self.retry_left.saturating_sub(before.elapsed().max(delay));
+            deferred.retain(|(path, attachment)| {
+                !self.expired()
+                    && remove(path, *attachment, self).is_err_and(|e| sharing_violation(e.as_ref()))
+            });
+        }
+    }
+
     fn changed(&mut self, path: &Path) {
         static REPORTED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
         let mut paths = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -362,25 +412,24 @@ impl Session {
 
     fn clean(&self, policy: Policy, sweep: &mut Sweep) -> Result<bool> {
         super::verify_private(&self.path, true)?;
-        for entry in sweep.batch(&self.path)? {
-            if sweep.expired() {
-                return Ok(false);
-            }
+        let entries = sweep.batch(&self.path)?;
+        if sweep.expired() {
+            return Ok(false);
+        }
+        let copies = entries.into_iter().filter_map(|entry| {
             let name = entry.file_name();
-            let Some((stem, ext)) = name.to_str().and_then(|n| n.rsplit_once('.')) else {
-                continue;
-            };
+            let (stem, ext) = name.to_str()?.rsplit_once('.')?;
             if ext == "sha256" {
-                continue;
+                return None;
             }
             let attachment =
                 random(stem, "bareed-open-") && attachments::openable(&name.to_string_lossy());
-            if !(attachment || ext == "html" && random(stem, "bareed-print-")) {
-                continue;
-            }
-            let path = entry.path();
-            let _ = remove_copy(&path, attachment, policy, sweep);
-        }
+            (attachment || ext == "html" && random(stem, "bareed-print-"))
+                .then(|| (entry.path(), attachment))
+        });
+        sweep.remove_batch(copies, |path, attachment, sweep| {
+            remove_copy(path, attachment, policy, sweep)
+        });
         // The lease serializes writers. Only discard orphan records when
         // there are no copies (or unrecognized entries) left in the directory.
         let mut records = Vec::new();
@@ -434,13 +483,25 @@ enum Policy<'a> {
     Abandoned,
     Account(&'a str),
 }
+#[cfg(windows)]
+fn sharing_violation(error: &(dyn std::error::Error + 'static)) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    error
+        .downcast_ref::<std::io::Error>()
+        .and_then(|e| e.raw_os_error())
+        == Some(ERROR_SHARING_VIOLATION as i32)
+}
+
 fn remove_copy(path: &Path, attachment: bool, policy: Policy, sweep: &mut Sweep) -> Result<bool> {
     let record = path.with_extension("sha256");
     let mut bytes = [0; 72];
-    if read_private(&record, false)
-        .and_then(|mut f| Ok(f.read_exact(&mut bytes)?))
-        .is_err()
+    if let Err(_error) =
+        read_private(&record, false).and_then(|mut f| Ok(f.read_exact(&mut bytes)?))
     {
+        #[cfg(windows)]
+        if sharing_violation(_error.as_ref()) {
+            return Err(_error);
+        }
         sweep.changed(path);
         return Ok(false);
     }
@@ -494,20 +555,18 @@ fn remove_copy(path: &Path, attachment: bool, policy: Policy, sweep: &mut Sweep)
         fs::remove_file(path)?;
     }
     #[cfg(windows)]
-    if !delete_windows(&file, attachment) {
-        return Ok(false);
-    }
+    delete_windows(&file, attachment)?;
     drop(file);
     let _ = fs::remove_file(record);
     Ok(true)
 }
 
 #[cfg(windows)]
-fn delete_windows(file: &File, attachment: bool) -> bool {
+fn delete_windows(file: &File, attachment: bool) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::*;
-    if attachment && super::windows::attributes(file, 0, FILE_ATTRIBUTE_READONLY).is_err() {
-        return false;
+    if attachment {
+        super::windows::attributes(file, 0, FILE_ATTRIBUTE_READONLY)?;
     }
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     if unsafe {
@@ -519,12 +578,13 @@ fn delete_windows(file: &File, attachment: bool) -> bool {
         )
     } == 0
     {
+        let error = std::io::Error::last_os_error();
         if attachment {
             let _ = super::windows::attributes(file, FILE_ATTRIBUTE_READONLY, 0);
         }
-        return false;
+        return Err(error.into());
     }
-    true
+    Ok(())
 }
 
 fn reclaim(root: &Path, policy: Policy, sweep: &mut Sweep) {
@@ -618,7 +678,7 @@ fn legacy_at(root: &Path, sweep: &mut Sweep, now: std::time::SystemTime) {
         let removed = matches!(super::existing_file(&path), Ok(true))
             && read_private(&path, true).is_ok_and(|file| {
                 file.metadata().and_then(|m| m.modified()).ok() == Some(modified)
-                    && delete_windows(&file, false)
+                    && delete_windows(&file, false).is_ok()
             });
         #[cfg(unix)]
         let removed = fs::remove_file(path).is_ok();
@@ -776,7 +836,7 @@ mod tests {
                 std::time::SystemTime::now() + Duration::from_secs(if edited { 10 } else { 1 });
             file.set_modified(time).unwrap();
             drop(file);
-            let mut sweep = Sweep::new();
+            let mut sweep = policy_sweep();
             legacy_at(
                 root.path(),
                 &mut sweep,
@@ -784,7 +844,7 @@ mod tests {
             );
             assert_eq!(path.exists(), edited || created.is_none());
             assert_eq!(sweep.kept, edited);
-            let mut repeat = Sweep::new();
+            let mut repeat = policy_sweep();
             legacy_at(
                 root.path(),
                 &mut repeat,
@@ -804,11 +864,11 @@ mod tests {
         fs::remove_file(copy).unwrap();
         let other = path.join("keep");
         fs::write(&other, b"keep").unwrap();
-        session.finish(Policy::Exit, &mut Sweep::new());
+        session.finish(Policy::Exit, &mut policy_sweep());
         assert!(path.join(MARKER).exists());
         fs::remove_file(other).unwrap();
         let abandoned = abandoned_soon(&path, &root);
-        abandoned.finish(Policy::Abandoned, &mut Sweep::new());
+        abandoned.finish(Policy::Abandoned, &mut policy_sweep());
         assert!(!path.exists());
     }
 
@@ -848,12 +908,120 @@ mod tests {
     fn abandoned_soon(path: &Path, root: &Path) -> Session {
         (0..100)
             .find_map(|_| {
-                Session::abandoned(path.to_path_buf(), root).ok().or_else(|| {
-                    std::thread::sleep(Duration::from_millis(20));
-                    None
-                })
+                Session::abandoned(path.to_path_buf(), root)
+                    .ok()
+                    .or_else(|| {
+                        std::thread::sleep(Duration::from_millis(20));
+                        None
+                    })
             })
             .expect("the lease comes free")
+    }
+
+    // Policy assertions must not depend on scheduling within the worker's 250 ms slice.
+    fn policy_sweep() -> Sweep {
+        Sweep {
+            limit: Duration::MAX,
+            #[cfg(windows)]
+            retry_left: Duration::MAX,
+            ..Sweep::new()
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn viewers_keep_their_copy_while_closed_siblings_are_deleted() {
+        for (policy, ext) in [(Policy::Account("acct"), "pdf"), (Policy::Exit, "html")] {
+            let base = tempfile::tempdir().unwrap();
+            let session = Session::new(base.path(), &base.path().join("profile")).unwrap();
+            let held = session.write("acct", ext, b"held").unwrap();
+            let viewer = File::open(&held).unwrap();
+            let sibling = session.write("acct", ext, b"closed").unwrap();
+            let print = session.write("acct", "html", b"print").unwrap();
+            session.finish(policy, &mut policy_sweep());
+            assert!(held.try_exists().unwrap());
+            assert!(!sibling.try_exists().unwrap());
+            assert!(!print.try_exists().unwrap());
+            drop(viewer);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retries_follow_first_pass_and_share_one_budget_across_batches() {
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        let mut sweep = policy_sweep();
+        sweep.retry_left = Duration::from_millis(5);
+        let mut attempts = Vec::new();
+        for names in [["a", "b", "closed"], ["c", "d", "closed"]] {
+            sweep.remove_batch(names.map(|n| (PathBuf::from(n), false)), |path, _, _| {
+                attempts.push(path.to_owned());
+                if path == Path::new("closed") {
+                    Ok(true)
+                } else {
+                    Err(std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32).into())
+                }
+            });
+        }
+        assert_eq!(
+            attempts,
+            ["a", "b", "closed", "a", "b", "c", "d", "closed"].map(PathBuf::from)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expired_sweep_and_non_sharing_errors_stop_after_one_attempt() {
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION};
+        for (limit, error) in [
+            (Duration::ZERO, ERROR_SHARING_VIOLATION),
+            (Duration::MAX, ERROR_FILE_NOT_FOUND),
+        ] {
+            let mut sweep = Sweep {
+                limit,
+                ..policy_sweep()
+            };
+            let mut attempts = 0;
+            sweep.remove_batch([(PathBuf::from("copy"), false)], |_, _, _| {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(error as i32).into())
+            });
+            assert_eq!(attempts, 1);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transient_reader_releases_print_or_record_before_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for lock_record in [false, true] {
+            let base = tempfile::tempdir().unwrap();
+            let session = Session::new(base.path(), &base.path().join("profile")).unwrap();
+            let print = session.write("acct", "html", b"mail").unwrap();
+            let locked = if lock_record {
+                print.with_extension("sha256")
+            } else {
+                print.clone()
+            };
+            let mut reader = Some(
+                OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(locked)
+                    .unwrap(),
+            );
+            let mut attempts = 0;
+            let mut sweep = policy_sweep();
+            sweep.remove_batch([(print.clone(), false)], |path, attachment, sweep| {
+                attempts += 1;
+                let result = remove_copy(path, attachment, Policy::Exit, sweep);
+                drop(reader.take());
+                result
+            });
+            assert!(attempts > 1);
+            assert!(!sweep.kept);
+            assert!(!print.try_exists().unwrap());
+        }
     }
 
     #[test]
@@ -876,17 +1044,18 @@ mod tests {
         };
         #[cfg(windows)]
         assert!(read_private(&file, true).is_err());
-        session.finish(Policy::Exit, &mut Sweep::new());
-        assert!(!print.exists() && file.exists());
+        session.finish(Policy::Exit, &mut policy_sweep());
+        assert!(!print.try_exists().unwrap());
+        assert!(file.try_exists().unwrap());
         #[cfg(windows)]
         drop(viewer);
         let abandoned = abandoned_soon(&path, &root);
         assert!(!abandoned
-            .clean(Policy::Abandoned, &mut Sweep::new())
+            .clean(Policy::Abandoned, &mut policy_sweep())
             .unwrap());
         assert!(file.exists());
 
-        abandoned.finish(Policy::Account("acct"), &mut Sweep::new());
-        assert!(!file.exists());
+        abandoned.finish(Policy::Account("acct"), &mut policy_sweep());
+        assert!(!file.try_exists().unwrap());
     }
 }
