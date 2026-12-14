@@ -459,3 +459,190 @@ fn third_frame_sibling() {
     assert_eq!((first.share, first.cell_height), (0.5, 200));
     assert_eq!(line.cells.row_data(1).unwrap().label, "Text");
 }
+
+#[test]
+fn third_one_sided_margin() {
+    let r = rows(edge_blocks(
+        r#"<div style="margin-bottom:20px">A</div><div>B</div>"#,
+    ));
+    assert_eq!(
+        r[0].cells.row_data(0).unwrap().after + r[1].gap + r[1].cells.row_data(0).unwrap().before,
+        20
+    );
+}
+
+#[test]
+fn third_stacked_perimeter() {
+    let r = rows(blocks(
+        r#"<div style="padding:20px"><table width="100%"><tr><td><h2>One</h2><p>Two</p></td><td>B</td></tr></table></div>"#,
+    ));
+    let l = r[0].lines.row_data(0).unwrap();
+    let a = l.cells.row_data(0).unwrap();
+    let b = l.cells.row_data(1).unwrap();
+    assert_eq!(
+        (
+            a.pad_x,
+            a.pad_right,
+            a.pad_y,
+            a.pad_bottom,
+            b.pad_x,
+            b.pad_right,
+            b.pad_y,
+            b.pad_bottom
+        ),
+        (20, 0, 20, 20, 0, 20, 20, 20)
+    );
+    let runs = l.parts.row_data(0).unwrap().runs;
+    assert!(runs.iter().all(|v| v.pad_x == 0 && v.pad_right == 0));
+}
+
+#[test]
+fn third_nested_siblings() {
+    let b = blocks(
+        r#"<table width="100%"><tr><td width="50%" height="200" background="cid:bg"><table><tr><td>Feature</td></tr></table></td><td><table><tr><td>Text</td></tr></table></td></tr></table>"#,
+    );
+    let r = rows(b);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].lines.row_data(0).unwrap().cells.row_count(), 2);
+}
+
+fn resolve_fixture(b: &mut Block) {
+    b.pixels = Some(super::super::CachedImage {
+        pixels: super::super::Pixels::new(48, 48),
+        digest: [0; 32],
+    });
+}
+
+#[test]
+fn neon3_deferred_image() {
+    let html = picture_html(
+        r##"<table><tr><td style="padding:24px 32px;background:#ddeeff;border-radius:14px">Hello<img src="https://example.test/pixel" width="1" height="1"></td></tr></table>"##,
+    );
+    let mut layout = super::super::layout(&html).unwrap();
+    let interim = layout.interim().unwrap();
+    let blocked = layout.blocks.clone();
+    resolve_fixture(layout.blocks.last_mut().unwrap());
+    let geometry = [interim, blocked, layout.blocks].map(|b| {
+        let r = rows(b);
+        let line = r[0].lines.row_data(0).unwrap();
+        let c = line.cells.row_data(0).unwrap();
+        (
+            c.pad_x,
+            c.pad_y,
+            c.pad_right,
+            c.pad_bottom,
+            c.radius,
+            line.parts.row_data(0).unwrap().runs.row_count(),
+        )
+    });
+    assert_eq!(geometry, [(32, 24, 32, 24, 14, 0); 3]);
+}
+
+#[test]
+fn neon3_placement() {
+    let html = [
+        r#"<table dir="rtl" align="center" width="600"><tr><td><div>Arabic</div></td></tr></table>"#,
+        r#"<div style="max-width:600px;margin:0 auto"><table width="600"><tr><td>Fixed</td></tr></table></div>"#,
+        r#"<div style="max-width:600px;margin:0 auto"><table><tr><td>Auto</td></tr></table></div>"#,
+    ];
+    assert_eq!(
+        html.map(|h| {
+            let r = rows(blocks(h));
+            (r[0].column, r[0].placement)
+        }),
+        [(600, 1); 3]
+    );
+}
+
+#[test]
+fn neon3_hidden_descendants() {
+    let labels=["height='60'",""].map(|height|{
+        let b=blocks(&format!("<table><tr><td width='600' {height} bgcolor='#ff0000'><table><tr><td><div style='display:none'>Mobile</div></td></tr></table></td></tr><tr><td>Desktop</td></tr></table>"));
+        b.into_iter().map(|b|b.label).collect::<Vec<_>>()
+    });
+    assert_eq!(labels, [vec!["", "Desktop"], vec!["Desktop"]]);
+}
+
+#[test]
+fn neon3_div_backdrop() {
+    let mut b = blocks(
+        r#"<table><tr><td><div style="background-image:url(cid:bg)"><p>One</p><p>Two</p></div></td></tr></table>"#,
+    );
+    resolve_fixture(&mut b[0]);
+    let r = rows(b);
+    let line = r[0].lines.row_data(0).unwrap();
+    assert_eq!(line.cells.row_data(0).unwrap().backdrop.size().width, 48);
+}
+
+#[test]
+fn neon3_repeat_shorthand() {
+    let b = blocks(
+        r#"<table style="background:url(cid:outer) no-repeat"><tr><td style="background:url(cid:inner)">Body</td></tr></table>"#,
+    );
+    assert_eq!(b.last().unwrap().style.repeat, 0);
+}
+
+#[test]
+fn neon3_intro_table() {
+    let mut b = blocks(
+        r#"<table><tr><td style="padding:20px" background="cid:bg">Intro<table><tr><td>R1</td></tr><tr><td>R2</td></tr></table></td></tr></table>"#,
+    );
+    resolve_fixture(&mut b[0]);
+    let r = rows(b);
+    assert_eq!(
+        (r.len(), r[0].framed, r[0].inset_y, r[0].lines.row_count()),
+        (1, true, 20, 3)
+    );
+    assert_eq!(r[0].cells.row_data(0).unwrap().backdrop.size().width, 48);
+}
+
+#[test]
+fn neon3_padded_button() {
+    let r = rows(blocks(
+        r#"<table><tr><td style="padding:24px 32px"><a href="https://example.test" style="display:inline-block;padding:4px 8px">Go</a></td></tr></table>"#,
+    ));
+    let line = r[0].lines.row_data(0).unwrap();
+    let head = line.cells.row_data(0).unwrap();
+    let runs = line.parts.row_data(0).unwrap().runs;
+    assert_eq!((head.pad_y, head.pad_x, runs.row_count()), (24, 32, 1));
+    let button = runs.row_data(0).unwrap();
+    assert!(button.button);
+    assert_eq!((button.pad_y, button.pad_x), (4, 8));
+}
+
+#[test]
+fn neon3_spacer_columns() {
+    let r = rows(blocks(&format!(
+        "<table><tr>{}<td>End</td></tr></table>",
+        "<td width='200'></td>".repeat(512)
+    )));
+    let line = r[0].lines.row_data(0).unwrap();
+    assert!(
+        line.cells.row_count() <= 32,
+        "{} columns",
+        line.cells.row_count()
+    );
+    assert!(line.cells.iter().any(|c| c.label == "End" && c.share > 0.));
+}
+
+#[test]
+fn neon3_avatar() {
+    let mut b = blocks(
+        r#"<table><tr><td><img src="cid:avatar" width="48" height="48" style="border-radius:24px"><p>Hello world</p></td></tr></table>"#,
+    );
+    resolve_fixture(&mut b[0]);
+    let r = rows(b);
+    let l = r[0].lines.row_data(0).unwrap();
+    let c = l.cells.row_data(0).unwrap();
+    assert_eq!((c.fixed, c.radius), (0, 0));
+    assert_eq!(
+        l.parts
+            .row_data(0)
+            .unwrap()
+            .runs
+            .row_data(0)
+            .unwrap()
+            .radius,
+        24
+    );
+}
