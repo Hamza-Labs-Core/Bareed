@@ -453,6 +453,8 @@ fn workers(
             let archive = work.request["body"]["archiveAll"] == true || work.request["body"]["action"]["archiveAll"] == true;
             let checked_message = store::val(&work.request, "/body/message");
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
+            let people_change = matches!(op.as_str(), "item" | "remove-item" | "refresh-organizer")
+                && work.request["kind"] == "people";
             // A panicking job still reports back, so its in-flight marks
             // (due timers, pending draft writes) are always released.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -511,6 +513,13 @@ fn workers(
                     }
                     // The banner follows the saved or read setting at once.
                     if let Ok(v) = &result {
+                        if people_change && !v["error"].is_string() {
+                            w.purge_account_avatars(&account);
+                            w.request_visible_avatars();
+                        }
+                        if op == "remove-account" && !v["error"].is_string() {
+                            w.purge_account_avatars(&account);
+                        }
                         if let Some(folder) = v["movedTo"].as_str() { w.remember_move(&account, folder); }
                         w.account_setting_saved(&account, &op, v, &ui);
                     }
@@ -1146,7 +1155,12 @@ fn start() -> Result<()> {
                                     (_, Some(on), _, _, _, _) => settings_store.set_conversations_view(on == "1"),
                                     (_, _, Some(on), _, _, _) => settings_store.set_focused_inbox(on == "1"),
                                     (_, _, _, Some(v), _, _) => settings_store.set_calendar_view(calendar::CalendarView::parse(v)),
-                                    (_, _, _, _, Some(on), _) => settings_store.set_show_contact_photos(on == "1"),
+                                    (_, _, _, _, Some(rest), _) => {
+                                        let mut parts = rest.splitn(2, ':');
+                                        let on = parts.next() == Some("1");
+                                        let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                        settings_store.persist_show_contact_photos(on, rev)
+                                    }
                                     (_, _, _, _, _, Some(rest)) => {
                                         let mut parts = rest.splitn(2, ':');
                                         let on = parts.next() == Some("1");
@@ -1226,12 +1240,38 @@ fn start() -> Result<()> {
                 let avatars = Arc::new(avatar::AvatarLoader::new(
                     store.clone(),
                     show_contact_photos,
-                    move |acct, addr, resolved| {
+                    move |acct, addr, resolved, fetched_at| {
                         let _ = avatar_ui.upgrade_in_event_loop(move |ui| {
-                            with_state(|w| w.apply_avatar(&acct, &addr, resolved, &ui));
+                            with_state(|w| w.apply_avatar_with_ts(&acct, &addr, resolved, fetched_at, &ui));
                         });
                     },
                 ));
+                let ac_ui = ui.as_weak();
+                let ac_worker = Arc::new(avatar::AutocompleteWorker::new(
+                    store.clone(),
+                    Duration::from_millis(45),
+                    move |gen, acct, field, query, items| {
+                        let _ = ac_ui.upgrade_in_event_loop(move |ui| {
+                            let cur_gen = AUTOCOMPLETE
+                                .with(|c| c.borrow().as_ref().map(|w| w.current_gen()));
+                            if cur_gen != Some(gen) {
+                                return;
+                            }
+                            with_state(|w| {
+                                if w.current().id != acct
+                                    || ui.get_form() != "New message"
+                                    || w.compose_autocomplete_query(field.max(0) as usize, &ui)
+                                        .as_deref()
+                                        != Some(query.as_str())
+                                {
+                                    return;
+                                }
+                                w.set_autocomplete(field, items, &ui);
+                            });
+                        });
+                    },
+                ));
+                AUTOCOMPLETE.with(|c| *c.borrow_mut() = Some(ac_worker));
                 match Workspace::new(reader, accounts) {
                     Ok(mut w) => {
                         w.set_avatars(avatars, show_contact_photos, &ui);
@@ -1360,8 +1400,14 @@ fn start() -> Result<()> {
                 if !workspace_available(&ui) {
                     return;
                 }
+                let rev = DB.with(|s| {
+                    s.borrow()
+                        .as_ref()
+                        .map(|store| store.publish_show_contact_photos(on))
+                        .unwrap_or(0)
+                });
                 with_state(|w| w.set_show_contact_photos(on, &ui));
-                let _ = theme_tx.send(format!("contact-photos:{}", u8::from(on)));
+                let _ = theme_tx.send(format!("contact-photos:{}:{rev}", u8::from(on)));
             }
         }
     });
@@ -1424,7 +1470,6 @@ fn start() -> Result<()> {
             });
         }
     });
-    let autocomplete_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let fields_ui = ui.as_weak();
     ui.on_change_field(move |i, v| {
         if let Some(ui) = fields_ui.upgrade() {
@@ -1441,22 +1486,15 @@ fn start() -> Result<()> {
                     }
                 }
             });
-            if let Some((acct, query)) = query_job {
-                let gen = autocomplete_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                let gen_ref = autocomplete_gen.clone();
-                let weak = ui.as_weak();
-                let store = DB.with(|s| s.borrow().clone());
-                if let Some(store) = store {
-                    std::thread::spawn(move || {
-                        let items = store.autocomplete_people(&acct, &query, 6).unwrap_or_default();
-                        let _ = weak.upgrade_in_event_loop(move |ui| {
-                            if gen_ref.load(std::sync::atomic::Ordering::SeqCst) == gen {
-                                with_state(|w| w.set_autocomplete(i, items, &ui));
-                            }
-                        });
-                    });
+            AUTOCOMPLETE.with(|c| {
+                if let Some(worker) = c.borrow().as_ref() {
+                    if let Some((acct, query)) = query_job {
+                        worker.submit(acct, i, query);
+                    } else {
+                        worker.clear();
+                    }
                 }
-            }
+            });
         }
     });
     let link_ui = ui.as_weak();
@@ -2232,6 +2270,7 @@ thread_local! {
     static WARNED: RefCell<std::collections::HashMap<String, std::collections::HashSet<String>>> = RefCell::new(Default::default());
     static DB:RefCell<Option<Arc<store::Store>>>=const{RefCell::new(None)};
     static CLOCK: RefCell<Option<reminders::Running>> = const { RefCell::new(None) };
+    static AUTOCOMPLETE: RefCell<Option<Arc<avatar::AutocompleteWorker>>> = const { RefCell::new(None) };
 }
 fn install_diagnostics() {
     std::panic::set_hook(Box::new(|_| {

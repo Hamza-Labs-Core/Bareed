@@ -858,7 +858,7 @@ fn fetch_graph_contact_photo(
     let mut photo_g = graph::Graph::with_timeout(&val(config, "/oauth/accessToken"), env, 10);
     let mut refreshed = false;
 
-    let mut get_with_retry = |path: &str| -> Result<graph::PhotoResponse> {
+    let mut get_contact_photo = |path: &str| -> Result<graph::PhotoResponse> {
         match photo_g.photo_bytes(path, max_bytes) {
             Ok(resp) => Ok(resp),
             Err(e) if !refreshed && graph::status_of(e.as_ref()) == Some(401) => {
@@ -876,34 +876,139 @@ fn fetch_graph_contact_photo(
     let contact_id = val(data, "/contactId");
     if !contact_id.is_empty() {
         let path = format!("/me/contacts/{}/photo/$value", graph::quote(&contact_id));
-        match get_with_retry(&path)? {
-            graph::PhotoResponse::Bytes(bytes) => {
+        match get_contact_photo(&path) {
+            Ok(graph::PhotoResponse::Bytes(bytes)) => {
                 let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
                 return io.emit(&json!({"source":"contact","bytes":encoded}));
             }
-            graph::PhotoResponse::Oversized => {
+            Ok(graph::PhotoResponse::Oversized) => {
                 return io.emit(&json!({"noPhoto":true,"rejected":true}));
             }
-            graph::PhotoResponse::NotFound => {}
+            Ok(graph::PhotoResponse::NotFound) => {}
+            Err(e) if graph::status_of(e.as_ref()) == Some(403) => {}
+            Err(e) => return Err(e),
         }
     }
 
     let upn = val(data, "/directoryUpn");
     if !upn.is_empty() {
-        let path = format!("/users/{}/photos/96x96/$value", graph::quote(&upn));
-        match get_with_retry(&path)? {
-            graph::PhotoResponse::Bytes(bytes) => {
+        if config["directoryConsentMissing"] == true {
+            return io.emit(&json!({"needsConsent":true}));
+        }
+        let lookup_and_fetch = |client: &graph::Graph| -> Result<graph::PhotoResponse> {
+            match client.resolve_directory_user_id(&upn) {
+                Ok(Some(user_id)) => {
+                    let path = format!("/users/{}/photos/96x96/$value", graph::quote(&user_id));
+                    client.photo_bytes(&path, max_bytes)
+                }
+                Ok(None) => Ok(graph::PhotoResponse::NotFound),
+                Err(e) if graph::status_of(e.as_ref()) == Some(404) => {
+                    // Fallback if /users?$filter isn't exposed (e.g. direct UPN endpoint).
+                    let path = format!("/users/{}/photos/96x96/$value", graph::quote(&upn));
+                    client.photo_bytes(&path, max_bytes)
+                }
+                Err(e) => Err(e),
+            }
+        };
+
+        let result = match lookup_and_fetch(&photo_g) {
+            Ok(resp) => Ok(resp),
+            Err(e) if matches!(graph::status_of(e.as_ref()), Some(401 | 403)) => {
+                // Incrementally request `User.ReadBasic.All` on first 401/403.
+                match io.refresh(config, true, |c| oauth::directory_access(c, env)) {
+                    Ok(()) => {
+                        let tok = val(config, "/oauth/accessToken");
+                        *g = graph::Graph::new(&tok, env);
+                        photo_g = graph::Graph::with_timeout(&tok, env, 10);
+                        lookup_and_fetch(&photo_g)
+                    }
+                    Err(refresh_err)
+                        if refresh_err.to_string() == oauth::DIRECTORY_NEEDS_CONSENT
+                            || refresh_err.to_string() == oauth::EXPIRED =>
+                    {
+                        config["directoryConsentMissing"] = json!(true);
+                        let _ = io.emit(&json!({"credentials":{"directoryConsentMissing":true}}));
+                        return io.emit(&json!({"needsConsent":true}));
+                    }
+                    Err(refresh_err) => Err(refresh_err),
+                }
+            }
+            Err(e) => Err(e),
+        };
+
+        match result {
+            Ok(graph::PhotoResponse::Bytes(bytes)) => {
+                if config["directoryConsentMissing"] == true {
+                    config["directoryConsentMissing"] = json!(false);
+                    let _ = io.emit(&json!({"credentials":{"directoryConsentMissing":false}}));
+                }
                 let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
                 return io.emit(&json!({"source":"directory","bytes":encoded}));
             }
-            graph::PhotoResponse::Oversized => {
+            Ok(graph::PhotoResponse::Oversized) => {
                 return io.emit(&json!({"noPhoto":true,"rejected":true}));
             }
-            graph::PhotoResponse::NotFound => {}
+            Ok(graph::PhotoResponse::NotFound) => {
+                return io.emit(&json!({"noPhoto":true}));
+            }
+            Err(e) if graph::status_of(e.as_ref()) == Some(403) => {
+                config["directoryConsentMissing"] = json!(true);
+                let _ = io.emit(&json!({"credentials":{"directoryConsentMissing":true}}));
+                return io.emit(&json!({"needsConsent":true}));
+            }
+            Err(e) => return Err(e),
         }
     }
 
     io.emit(&json!({"noPhoto":true}))
+}
+
+/// Discovers a CardDAV address book URL via RFC 6764 `/.well-known/carddav` on `host`.
+pub fn discover_carddav(host: &str, username: &str, password: &str, env: &Env) -> Option<String> {
+    use base64::Engine;
+    let host = host.trim().trim_end_matches('/');
+    if host.is_empty() {
+        return None;
+    }
+    let start_url = if host.starts_with("http://") || host.starts_with("https://") {
+        format!("{host}/.well-known/carddav")
+    } else if env.https_only {
+        format!("https://{host}/.well-known/carddav")
+    } else {
+        format!("http://{host}/.well-known/carddav")
+    };
+    let parsed_start = url::Url::parse(&start_url).ok()?;
+    if env.https_only && parsed_start.scheme() != "https" {
+        return None;
+    }
+    let start_host = parsed_start.host_str()?.to_ascii_lowercase();
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+    let agent = net::http(8, env.https_only);
+    let resp = agent
+        .get(&start_url)
+        .header("Authorization", &format!("Basic {basic}"))
+        .call()
+        .ok()?;
+    let status = resp.status().as_u16();
+    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        let loc = resp.headers().get("location")?.to_str().ok()?.trim();
+        let resolved = parsed_start.join(loc).ok()?;
+        if env.https_only && resolved.scheme() != "https" {
+            return None;
+        }
+        let target_host = resolved.host_str()?.to_ascii_lowercase();
+        let same_org = target_host == start_host
+            || target_host.ends_with(&format!(".{start_host}"))
+            || start_host.ends_with(&format!(".{target_host}"));
+        if !same_org {
+            return None;
+        }
+        return Some(resolved.to_string());
+    }
+    if (200..300).contains(&status) {
+        return Some(start_url);
+    }
+    None
 }
 
 fn fetch_imap_contact_photo(
@@ -966,6 +1071,15 @@ fn carddav_contact_photo(
     }
     let user = val(config, "/username");
     let pass = val(config, "/password");
+    let target_url = if !url_str.contains("://") || url_str.ends_with("/.well-known/carddav") {
+        let host = url_str.trim_end_matches("/.well-known/carddav");
+        match discover_carddav(host, &user, &pass, env) {
+            Some(found) => found,
+            None => return Ok(None),
+        }
+    } else {
+        url_str.to_owned()
+    };
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
     let query = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -994,7 +1108,7 @@ fn carddav_contact_photo(
         .into();
     let req = ureq::http::Request::builder()
         .method("REPORT")
-        .uri(url_str)
+        .uri(&target_url)
         .header("Authorization", format!("Basic {basic}"))
         .header("Depth", "1")
         .header("Content-Type", "application/xml; charset=utf-8")

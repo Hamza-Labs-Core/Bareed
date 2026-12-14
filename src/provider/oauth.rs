@@ -16,11 +16,17 @@ use std::{
 pub const AUTHORITY: &str = "https://login.microsoftonline.com/common/oauth2/v2.0";
 pub const SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send \
 Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite";
+/// Incremental scope set requested only when first fetching an organisation
+/// directory photo on a Microsoft work/school account.
+pub const DIRECTORY_SCOPES: &str = "offline_access openid profile User.Read User.ReadBasic.All \
+Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite";
+pub const DIRECTORY_NEEDS_CONSENT: &str =
+    "Reconnect this Microsoft account to show organisation directory photos.";
 /// What a new sign-in asks for: everything above, plus managing automatic
-/// replies. Everyday jobs keep asking for `SCOPES` only, so mailboxes signed
-/// in before Bareed managed automatic replies keep working unchanged.
-pub const SIGN_IN_SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send \
-Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite MailboxSettings.ReadWrite";
+/// replies and reading basic directory profiles. Everyday jobs keep asking for
+/// `SCOPES` only, so mailboxes signed in before keep working unchanged.
+pub const SIGN_IN_SCOPES: &str = "offline_access openid profile User.Read User.ReadBasic.All \
+Mail.ReadWrite Mail.Send Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite MailboxSettings.ReadWrite";
 /// How long Bareed waits for the person to finish signing in: long enough
 /// for two-step verification, a new password or an unverified-app notice.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(600);
@@ -290,7 +296,15 @@ pub(super) fn exchange(env: &Env, endpoint: &str, provider: &str, expired: &str,
     }
     Ok(body)
 }
+#[cfg(test)]
 pub(super) fn credentials(token: &Value, previous_refresh: Option<&str>) -> Result<Value> {
+    credentials_with_scope(token, previous_refresh, None)
+}
+pub(crate) fn credentials_with_scope(
+    token: &Value,
+    previous_refresh: Option<&str>,
+    previous_scope: Option<&str>,
+) -> Result<Value> {
     let access = token["access_token"].as_str().filter(|t| !t.is_empty()).ok_or("The provider returned no access token.")?;
     let refresh = token["refresh_token"]
         .as_str()
@@ -298,8 +312,17 @@ pub(super) fn credentials(token: &Value, previous_refresh: Option<&str>) -> Resu
         .or(previous_refresh.filter(|t| !t.is_empty()))
         .ok_or("The provider did not allow Bareed to stay signed in.")?;
     let expires = token["expires_in"].as_i64().unwrap_or(3600);
-    Ok(json!({"refreshToken":refresh,"accessToken":access,
-              "expiresAt":chrono::Utc::now().timestamp() + expires}))
+    let mut out = json!({"refreshToken":refresh,"accessToken":access,
+              "expiresAt":chrono::Utc::now().timestamp() + expires});
+    let scope = token["scope"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| previous_scope.map(str::trim).filter(|s| !s.is_empty()));
+    if let Some(scope) = scope {
+        out["scope"] = json!(scope);
+    }
+    Ok(out)
 }
 fn client_id(config: &Value) -> Result<String> {
     let id = val(config, "/clientId");
@@ -447,9 +470,10 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     let mut out = config.clone();
     let o = out.as_object_mut().ok_or("Invalid account settings.")?;
     o.remove("loginHint");
+    o.remove("directoryConsentMissing");
     o.insert("email".into(), json!(email));
     o.insert("homeId".into(), json!(home));
-    o.insert("oauth".into(), credentials(&token, None)?);
+    o.insert("oauth".into(), credentials_with_scope(&token, None, None)?);
     Ok(out)
 }
 pub(super) fn usable(oauth: &Value) -> bool {
@@ -460,6 +484,7 @@ pub(super) fn usable(oauth: &Value) -> bool {
 pub fn access(config: &Value, env: &Env) -> Result<Value> {
     let oauth = &config["oauth"];
     let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
+    let prev_scope = oauth["scope"].as_str();
     let client = client_id(config)?;
     let token = token_request(
         env,
@@ -470,7 +495,28 @@ pub fn access(config: &Value, env: &Env) -> Result<Value> {
             ("scope", SCOPES),
         ],
     )?;
-    credentials(&token, Some(refresh))
+    credentials_with_scope(&token, Some(refresh), prev_scope)
+}
+
+/// Incrementally requests `User.ReadBasic.All` when fetching an organisation
+/// directory photo. Mailboxes signed in without directory consent receive
+/// `DIRECTORY_NEEDS_CONSENT` without affecting normal mail sync.
+pub fn directory_access(config: &Value, env: &Env) -> Result<Value> {
+    let oauth = &config["oauth"];
+    let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
+    let prev_scope = oauth["scope"].as_str();
+    let client = client_id(config)?;
+    let token = token_request(
+        env,
+        &[
+            ("client_id", &client),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("scope", DIRECTORY_SCOPES),
+        ],
+    )
+    .map_err(|e| if e.to_string() == EXPIRED { DIRECTORY_NEEDS_CONSENT.into() } else { e })?;
+    credentials_with_scope(&token, Some(refresh), prev_scope)
 }
 
 /// A fresh access token that may also manage mailbox settings (automatic
@@ -479,7 +525,9 @@ pub fn access(config: &Value, env: &Env) -> Result<Value> {
 /// before Bareed asked for that permission is told to reconnect with
 /// `needs_consent`; its other work is unaffected.
 pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result<Value> {
-    let refresh = config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
+    let oauth = &config["oauth"];
+    let refresh = oauth["refreshToken"].as_str().ok_or(EXPIRED)?;
+    let prev_scope = oauth["scope"].as_str();
     let client = client_id(config)?;
     let token = token_request(
         env,
@@ -491,7 +539,7 @@ pub fn settings_access(config: &Value, env: &Env, needs_consent: &str) -> Result
         ],
     )
     .map_err(|e| if e.to_string() == EXPIRED { needs_consent.into() } else { e })?;
-    credentials(&token, Some(refresh))
+    credentials_with_scope(&token, Some(refresh), prev_scope)
 }
 
 #[cfg(test)]

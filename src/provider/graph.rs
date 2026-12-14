@@ -153,8 +153,9 @@ pub enum PhotoResponse {
 
 impl Graph {
     /// Downloads raw photo bytes from a Graph photo endpoint, capping reads at `max_bytes`.
-    /// 404 and 403 are treated as `NotFound` (definite "no photo").
-    /// 401 and 429/5xx are returned as `Status` errors so callers can refresh tokens or retry later.
+    /// 404 is treated as `NotFound` (definite "no photo").
+    /// 401, 403 (missing consent), and 429/5xx are returned as `Status` errors so callers can
+    /// refresh tokens, request incremental consent, or treat transient failures without caching.
     pub fn photo_bytes(&self, path: &str, max_bytes: usize) -> Result<PhotoResponse> {
         use std::io::Read;
         let url = self.url(path)?;
@@ -166,12 +167,12 @@ impl Graph {
             .call();
         let mut r = match resp {
             Ok(r) => r,
-            Err(ureq::Error::StatusCode(404 | 403)) => return Ok(PhotoResponse::NotFound),
+            Err(ureq::Error::StatusCode(404)) => return Ok(PhotoResponse::NotFound),
             Err(ureq::Error::StatusCode(code)) => return Err(Box::new(Status(code, String::new()))),
             Err(e) => return Err(Box::new(e)),
         };
         let status = r.status().as_u16();
-        if status == 404 || status == 403 {
+        if status == 404 {
             return Ok(PhotoResponse::NotFound);
         }
         if !(200..300).contains(&status) {
@@ -196,6 +197,37 @@ impl Graph {
             return Ok(PhotoResponse::Oversized);
         }
         Ok(PhotoResponse::Bytes(bytes))
+    }
+
+    /// Resolves a same-tenant SMTP email address (which may differ from UPN) to its Graph
+    /// directory user ID via `mail` or `proxyAddresses` using `ConsistencyLevel: eventual`.
+    pub fn resolve_directory_user_id(&self, email: &str) -> Result<Option<String>> {
+        let clean = crate::avatar::normalize_email(email);
+        if clean.is_empty() || clean.chars().any(char::is_control) {
+            return Ok(None);
+        }
+        let escaped = clean.replace('\'', "''");
+        let filter = format!(
+            "mail eq '{escaped}' or proxyAddresses/any(p:p eq 'smtp:{escaped}')"
+        );
+        let url = self.url("/users")?;
+        let auth = format!("Bearer {}", self.token);
+        let r = self
+            .agent
+            .get(&url)
+            .header("Authorization", &auth)
+            .header("ConsistencyLevel", "eventual")
+            .query("$filter", &filter)
+            .query("$select", "id")
+            .query("$count", "true")
+            .call()?;
+        let value = Self::read(r)?;
+        let id = value["value"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .map(|u| val(u, "/id"))
+            .filter(|s| !s.is_empty());
+        Ok(id)
     }
 
     pub fn new(token: &str, env: &Env) -> Self {

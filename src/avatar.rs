@@ -1,11 +1,13 @@
 //! Shared avatar resolution with strict priority order:
 //! 1. `ContactPhoto` — user-set contact photo (local contact, Microsoft Graph `/me/contacts/{id}/photo/$value`,
 //!    CardDAV/vCard `PHOTO`, or Google People API when Contacts OAuth scope is already granted).
-//! 2. `DirectoryPhoto` — Microsoft 365 work/school same-tenant directory (`/users/{upn}/photos/96x96/$value`).
+//! 2. `DirectoryPhoto` — Microsoft 365 work/school same-tenant directory (incremental `User.ReadBasic.All`
+//!    consent, resolved by `mail`/`proxyAddresses` to user ID, then `/users/{id}/photos/96x96/$value`).
 //! 3. `BrandLogo` — reserved slot for BIMI brand logos (merged from `t3/sender-logos`).
 //! 4. `Initials` — deterministic coloured initials fallback.
 
 use crate::{
+    pictures::{self, ReceivingProvider},
     store::{val, Store},
     Result,
 };
@@ -15,7 +17,11 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Cursor,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+    },
+    time::Duration,
 };
 
 /// Hard security cap on raw downloaded/decoded photo bytes (256 KB).
@@ -24,12 +30,14 @@ pub const MAX_PHOTO_BYTES: usize = 256 * 1024;
 pub const AVATAR_PX: u32 = 96;
 /// Weekly cache refresh interval (7 days).
 pub const CACHE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+/// Short in-memory backoff after a transient network/5xx failure (never 7 days).
+pub const TRANSIENT_BACKOFF_SECS: i64 = 60;
 /// Maximum concurrent background avatar fetches.
 pub const MAX_CONCURRENCY: usize = 4;
-/// Maximum queued visible/recently-visible fetches; scrolling past evicts older unseen entries.
+/// Maximum queued visible/recently-visible fetches.
 pub const MAX_PENDING_QUEUE: usize = 64;
 /// Maximum decoded/negative entries kept in the UI-fast in-memory LRU cache.
-const MAX_MEMORY_CACHE: usize = 512;
+pub const MAX_MEMORY_CACHE: usize = 512;
 /// Microsoft personal/consumer account (MSA) tenant GUID.
 const MSA_TENANT_ID: &str = "9188040d-6c67-4c5b-b112-36a304b66dad";
 
@@ -50,6 +58,37 @@ pub enum AvatarSource {
 /// Extension hook allowing the BIMI branch (`t3/sender-logos`) to plug brand logos
 /// into priority slot #3 (`AvatarSource::BrandLogo`) without altering contact/directory logic.
 pub type BrandLogoLookup = Arc<dyn Fn(&str, &str) -> Option<DecodedAvatar> + Send + Sync>;
+
+/// Picture-policy context passed with an avatar request so junk, suspicious, and
+/// blocked-picture senders never trigger remote photo fetches (while local contact
+/// photos stored in Bareed still display).
+#[derive(Clone, Debug)]
+pub struct AvatarPolicy {
+    pub folder: String,
+    pub folder_role: String,
+    pub suspicious: bool,
+    pub pictures_allowed: bool,
+}
+
+impl Default for AvatarPolicy {
+    fn default() -> Self {
+        Self {
+            folder: String::new(),
+            folder_role: String::new(),
+            suspicious: false,
+            pictures_allowed: true,
+        }
+    }
+}
+
+/// One visible avatar request tagged with its originating account and picture policy.
+#[derive(Clone, Debug)]
+pub struct AvatarRequest {
+    pub account: String,
+    pub name: String,
+    pub address: String,
+    pub policy: AvatarPolicy,
+}
 
 /// Downscaled RGBA8 avatar pixels ready for Slint rendering.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +158,32 @@ impl ResolvedAvatar {
     }
 }
 
+/// Outcome of resolving an avatar, distinguishing definite results from transient
+/// failures and skipped/policy-blocked/disabled lookups.
+#[derive(Clone, Debug)]
+pub enum FetchOutcome {
+    /// Resolved a photo with its original `fetched_at` timestamp (never renewed on promotion).
+    Photo { avatar: ResolvedAvatar, fetched_at: i64 },
+    /// Definite "no photo" from a completed remote lookup (cached for 7 days from `fetched_at`).
+    NoPhoto { fetched_at: i64 },
+    /// Transient failure (5xx, 429, network timeout): short in-memory backoff only, never disk-cached.
+    TransientError,
+    /// Disabled setting, cancelled, picture-policy blocked, no eligible remote source,
+    /// or missing directory consent: NEVER cached as negative in memory or on disk.
+    Skipped { avatar: ResolvedAvatar },
+}
+
+impl FetchOutcome {
+    pub fn into_resolved(self, name: &str, address: &str) -> ResolvedAvatar {
+        match self {
+            FetchOutcome::Photo { avatar, .. } | FetchOutcome::Skipped { avatar } => avatar,
+            FetchOutcome::NoPhoto { .. } | FetchOutcome::TransientError => {
+                ResolvedAvatar::initials_only(name, address)
+            }
+        }
+    }
+}
+
 /// Selects the highest-priority candidate (lowest `AvatarSource` rank), falling back to `Initials`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn select_best(
@@ -145,14 +210,18 @@ pub struct AvatarCacheEntry {
     pub png: Option<String>,
     /// Unix timestamp (seconds) when this result was fetched.
     pub fetched_at: i64,
+    /// Whether a contact record existed when this negative result was cached.
+    #[serde(default)]
+    pub had_contact: bool,
 }
 
 impl AvatarCacheEntry {
-    pub fn no_photo(now: i64) -> Self {
+    pub fn no_photo(now: i64, had_contact: bool) -> Self {
         Self {
             source: None,
             png: None,
             fetched_at: now,
+            had_contact,
         }
     }
 
@@ -168,18 +237,17 @@ pub fn normalize_email(address: &str) -> String {
 
 /// Deterministic accessible background/foreground colours for initials circles (WCAG AA).
 pub fn avatar_colors(address: &str, name: &str) -> ([u8; 3], [u8; 3]) {
-    // Curated deep-tone backgrounds paired with crisp white ink (>= 4.5:1 contrast).
     const PALETTE: [[u8; 3]; 10] = [
-        [0x3a, 0x24, 0x9b], // indigo
-        [0x0f, 0x6c, 0xbd], // azure
-        [0x00, 0x73, 0x67], // teal
-        [0x1e, 0x7a, 0x3b], // forest
-        [0x9a, 0x4b, 0x0a], // amber
-        [0xb1, 0x2a, 0x35], // crimson
-        [0x8a, 0x26, 0x7a], // plum
-        [0x4c, 0x4f, 0x82], // slate
-        [0x24, 0x6b, 0x82], // ocean
-        [0x6d, 0x4c, 0x3d], // bronze
+        [0x3a, 0x24, 0x9b],
+        [0x0f, 0x6c, 0xbd],
+        [0x00, 0x73, 0x67],
+        [0x1e, 0x7a, 0x3b],
+        [0x9a, 0x4b, 0x0a],
+        [0xb1, 0x2a, 0x35],
+        [0x8a, 0x26, 0x7a],
+        [0x4c, 0x4f, 0x82],
+        [0x24, 0x6b, 0x82],
+        [0x6d, 0x4c, 0x3d],
     ];
     let seed = normalize_email(address);
     let key = if seed.is_empty() {
@@ -199,12 +267,12 @@ pub fn avatar_colors(address: &str, name: &str) -> ([u8; 3], [u8; 3]) {
 fn is_rtl_script(c: char) -> bool {
     matches!(
         c as u32,
-        0x0590..=0x05FF // Hebrew
-            | 0x0600..=0x06FF // Arabic
-            | 0x0750..=0x077F // Arabic Supplement
-            | 0x08A0..=0x08FF // Arabic Extended-A
-            | 0xFB50..=0xFDFF // Arabic Presentation Forms-A
-            | 0xFE70..=0xFEFF // Arabic Presentation Forms-B
+        0x0590..=0x05FF
+            | 0x0600..=0x06FF
+            | 0x0750..=0x077F
+            | 0x08A0..=0x08FF
+            | 0xFB50..=0xFDFF
+            | 0xFE70..=0xFEFF
     )
 }
 
@@ -221,7 +289,6 @@ pub fn initials(name: &str, address: &str) -> String {
     if let Some(first_word) = words.first() {
         if let Some(first_char) = first_word.chars().find(|c| c.is_alphanumeric()) {
             if is_rtl_script(first_char) {
-                // Single letter for cursive RTL scripts (Arabic/Hebrew) avoids forming unintended ligatures.
                 return first_char.to_uppercase().collect();
             }
             if words.len() >= 2 {
@@ -286,7 +353,6 @@ pub fn decode_photo(bytes: &[u8]) -> Result<DecodedAvatar> {
         return Err("Avatar decoded size too large.".into());
     }
     let mut img = image::DynamicImage::from_decoder(decoder)?;
-    // Center-crop non-square portraits so circular avatars stay centred.
     if w != h {
         let side = w.min(h);
         let x = (w - side) / 2;
@@ -320,7 +386,6 @@ pub fn encode_png(avatar: &DecodedAvatar) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
-/// Unfolds RFC 2426 / RFC 6350 folded vCard lines.
 fn unfold_vcard(vcard: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for raw in vcard.replace("\r\n", "\n").split('\n') {
@@ -371,24 +436,19 @@ pub fn parse_vcard_photo(vcard: &str) -> Option<Vec<u8>> {
         let val_trimmed = value.trim();
         let lower = val_trimmed.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://") {
-            // Never fetch arbitrary external URLs from vCard PHOTO fields.
             continue;
         }
-        let b64_payload = if let Some(rest) = lower.strip_prefix("data:") {
-            // vCard 4.0: data:image/jpeg;base64,... or data:image/png;base64,...
-            let prefix_len = "data:".len();
-            let rest_orig = &val_trimmed[prefix_len..];
+        let b64_payload = if lower.starts_with("data:") {
+            let rest_orig = &val_trimmed["data:".len()..];
             let (meta, data) = rest_orig.split_once(',')?;
             let meta_lower = meta.to_ascii_lowercase();
             if !(meta_lower.starts_with("image/jpeg") || meta_lower.starts_with("image/png"))
                 || !meta_lower.contains(";base64")
             {
-                let _ = rest;
                 continue;
             }
             data
         } else {
-            // vCard 3.0: PHOTO;ENCODING=b;TYPE=JPEG:... or ENCODING=BASE64
             let is_b64 = head_parts.any(|p| {
                 let p = p.trim();
                 p.eq_ignore_ascii_case("ENCODING=b")
@@ -420,25 +480,8 @@ fn email_domain(addr: &str) -> Option<String> {
     (!domain.is_empty() && !domain.contains('@')).then(|| domain.to_owned())
 }
 
-fn is_consumer_microsoft_domain(domain: &str) -> bool {
-    let d = domain.to_ascii_lowercase();
-    matches!(
-        d.as_str(),
-        "outlook.com"
-            | "hotmail.com"
-            | "live.com"
-            | "msn.com"
-            | "hotmail.co.uk"
-            | "hotmail.fr"
-            | "live.co.uk"
-            | "outlook.co.uk"
-    ) || d.starts_with("outlook.")
-        || d.starts_with("hotmail.")
-        || d.starts_with("live.")
-}
-
-/// Returns true if the account config represents a Microsoft 365 work or school account
-/// (as opposed to a consumer Outlook.com / Hotmail MSA account).
+/// Returns true ONLY when positive tenant evidence confirms a Microsoft 365 work/school account
+/// (non-MSA `homeId` tenant GUID or explicit non-MSA `tenantId`). Fails closed when absent.
 pub fn is_microsoft_work_account(config: &Value) -> bool {
     if val(config, "/provider") != "outlook" {
         return false;
@@ -451,15 +494,15 @@ pub fn is_microsoft_work_account(config: &Value) -> bool {
         }
     }
     let tenant_id = val(config, "/tenantId");
-    if !tenant_id.trim().is_empty() {
-        return !tenant_id.trim().eq_ignore_ascii_case(MSA_TENANT_ID);
+    let tenant_id = tenant_id.trim();
+    if !tenant_id.is_empty() {
+        return !tenant_id.eq_ignore_ascii_case(MSA_TENANT_ID);
     }
-    email_domain(&val(config, "/email"))
-        .is_some_and(|d| !is_consumer_microsoft_domain(&d))
+    false
 }
 
-/// Returns true only when `config` is a Microsoft work/school account AND `sender_email`
-/// belongs to the same organisation tenant.
+/// Returns true only when `config` is a Microsoft work/school account with positive tenant
+/// evidence AND `sender_email` belongs to the same organisation tenant.
 pub fn is_same_tenant_sender(config: &Value, sender_email: &str) -> bool {
     if !is_microsoft_work_account(config) {
         return false;
@@ -508,7 +551,6 @@ fn trace_avatar(account: &str, email: &str, event: &str) {
     }
 }
 
-/// Checks if a locally stored contact carries an embedded photo (`photoPng` or vCard `PHOTO`).
 fn local_contact_photo(contact: &Value) -> Option<DecodedAvatar> {
     if let Some(b64) = contact["photoPng"].as_str().filter(|s| !s.is_empty()) {
         if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
@@ -527,11 +569,45 @@ fn local_contact_photo(contact: &Value) -> Option<DecodedAvatar> {
     None
 }
 
-/// Resolves an avatar for `(account, address)` at timestamp `now`, enforcing:
-/// - `show_contact_photos` setting (zero fetches when OFF)
-/// - Priority order: ContactPhoto > DirectoryPhoto > BrandLogo (optional slot) > Initials
-/// - Encrypted store caching (photos + negative "no photo" results, 7-day TTL)
-/// - Strict JPEG/PNG + 256 KB + downscale security
+/// Checks whether Bareed's picture policy permits remote photo fetches for this sender/message.
+/// Junk, suspicious, blocked-sender, blocked-picture, and untrusted (when ask-before-pictures is on)
+/// messages NEVER make remote photo lookups; local contact photos are checked beforehand.
+fn remote_photo_allowed(
+    store: &Store,
+    account: &str,
+    config: &Value,
+    name: &str,
+    address: &str,
+    policy: &AvatarPolicy,
+) -> bool {
+    if !policy.pictures_allowed || policy.suspicious {
+        return false;
+    }
+    let provider = ReceivingProvider::from_account_config(config);
+    if !policy.folder.is_empty() || !policy.folder_role.is_empty() {
+        if pictures::is_junk_folder(&policy.folder, &policy.folder_role, provider) {
+            return false;
+        }
+    }
+    if pictures::display_name_impersonates(name, address) {
+        return false;
+    }
+    if store.is_blocked_sender(account, address).unwrap_or(false) {
+        return false;
+    }
+    if store.is_picture_blocked(account, address).unwrap_or(false) {
+        return false;
+    }
+    if store.ask_before_pictures().unwrap_or(false)
+        && !pictures::is_own_mail_folder(&policy.folder, &policy.folder_role)
+        && !store.trusted_sender(account, address).unwrap_or(false)
+    {
+        return false;
+    }
+    true
+}
+
+/// Resolves an avatar for `(account, address)` at timestamp `now` with default policy.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn fetch_avatar_at(
     store: &Store,
@@ -540,9 +616,20 @@ pub fn fetch_avatar_at(
     address: &str,
     now: i64,
 ) -> Result<ResolvedAvatar> {
-    fetch_avatar_with_brand(store, account, name, address, now, None)
+    Ok(resolve_avatar(
+        store,
+        account,
+        name,
+        address,
+        now,
+        &AvatarPolicy::default(),
+        None,
+        &|| false,
+    )?
+    .into_resolved(name, address))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn fetch_avatar_with_brand(
     store: &Store,
     account: &str,
@@ -551,12 +638,45 @@ pub fn fetch_avatar_with_brand(
     now: i64,
     brand_logo: Option<&BrandLogoLookup>,
 ) -> Result<ResolvedAvatar> {
+    Ok(resolve_avatar(
+        store,
+        account,
+        name,
+        address,
+        now,
+        &AvatarPolicy::default(),
+        brand_logo,
+        &|| false,
+    )?
+    .into_resolved(name, address))
+}
+
+/// Core priority-ordered avatar resolver returning a rich [`FetchOutcome`]:
+/// - Checks setting & cancellation token (never caches disabled/cancelled results)
+/// - Priority 1a: Local contact photo / vCard `PHOTO` (always allowed, even for junk/Proton)
+/// - Enforces picture policy before any remote lookup
+/// - Runs contact-id check before honoring any negative cache entry
+/// - Preserves original `fetched_at` on cache hit
+/// - Never writes 7-day negative cache for non-fetched, consent-missing, or transient failures
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_avatar(
+    store: &Store,
+    account: &str,
+    name: &str,
+    address: &str,
+    now: i64,
+    policy: &AvatarPolicy,
+    brand_logo: Option<&BrandLogoLookup>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<FetchOutcome> {
     let norm = normalize_email(address);
     if norm.is_empty() {
-        return Ok(ResolvedAvatar::initials_only(name, address));
+        return Ok(FetchOutcome::Skipped {
+            avatar: ResolvedAvatar::initials_only(name, address),
+        });
     }
 
-    let brand_fallback = || -> ResolvedAvatar {
+    let brand_or_initials = || -> ResolvedAvatar {
         if let Some(lookup) = brand_logo {
             if let Some(logo) = lookup(account, &norm) {
                 return ResolvedAvatar::with_photo(AvatarSource::BrandLogo, logo, name, address);
@@ -565,61 +685,88 @@ pub fn fetch_avatar_with_brand(
         ResolvedAvatar::initials_only(name, address)
     };
 
-    // Rule: with "Show contact photos" OFF, zero fetches and no contact/directory photos.
-    if !store.show_contact_photos()? {
-        trace_avatar(account, &norm, "disabled");
-        return Ok(brand_fallback());
+    if cancelled() || !store.show_contact_photos()? {
+        trace_avatar(account, &norm, "skipped=disabled-or-cancelled");
+        return Ok(FetchOutcome::Skipped {
+            avatar: brand_or_initials(),
+        });
     }
 
-    // Priority 1a: Local contact photo or vCard PHOTO stored in Bareed (works for ALL accounts, incl. Proton).
+    // Priority 1a: Local contact photo or vCard PHOTO stored in Bareed (works for ALL accounts,
+    // including Proton, and even when remote pictures are blocked by policy).
     let contact = store.contact_for_email(account, &norm)?;
     if let Some((ref c, _)) = contact {
         if let Some(local_photo) = local_contact_photo(c) {
             trace_avatar(account, &norm, "hit=local-contact");
-            return Ok(ResolvedAvatar::with_photo(
-                AvatarSource::ContactPhoto,
-                local_photo,
-                name,
-                address,
-            ));
+            return Ok(FetchOutcome::Photo {
+                avatar: ResolvedAvatar::with_photo(AvatarSource::ContactPhoto, local_photo, name, address),
+                fetched_at: now,
+            });
         }
     }
 
-    // Check encrypted cache (both positive photos and negative "no photo" results, 7-day TTL).
+    let Some(config) = store.try_config(account)? else {
+        return Ok(FetchOutcome::Skipped {
+            avatar: brand_or_initials(),
+        });
+    };
+
+    // Enforce picture policy: junk, suspicious, blocked-sender, and blocked-picture senders
+    // must make ZERO remote photo lookups.
+    if !remote_photo_allowed(store, account, &config, name, &norm, policy) {
+        trace_avatar(account, &norm, "skipped=picture-policy");
+        return Ok(FetchOutcome::Skipped {
+            avatar: brand_or_initials(),
+        });
+    }
+
+    let provider = val(&config, "/provider");
+    let contact_id = contact
+        .as_ref()
+        .filter(|(_, own)| *own)
+        .map(|(c, _)| val(c, "/id"))
+        .filter(|id| !id.is_empty());
+    let had_contact = contact_id.is_some();
+
+    // Check encrypted cache (preserving original `fetched_at`!).
+    // Run contact-id check before honoring a negative cache entry: if the sender became a
+    // contact since a previous non-contact negative entry, bypass the stale negative cache.
     if let Some(cached) = store.cached_avatar(account, &norm)? {
         if cached.is_fresh(now) {
             if let (Some(source), Some(png_b64)) = (cached.source, cached.png.as_deref()) {
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(png_b64) {
                     if let Ok(decoded) = decode_photo(&bytes) {
                         trace_avatar(account, &norm, &format!("cache-hit={source:?}"));
-                        return Ok(ResolvedAvatar::with_photo(source, decoded, name, address));
+                        return Ok(FetchOutcome::Photo {
+                            avatar: ResolvedAvatar::with_photo(source, decoded, name, address),
+                            fetched_at: cached.fetched_at,
+                        });
                     }
                 }
-            } else {
+            } else if !had_contact || cached.had_contact {
                 trace_avatar(account, &norm, "cache-hit=no-photo");
-                return Ok(brand_fallback());
+                return Ok(FetchOutcome::NoPhoto {
+                    fetched_at: cached.fetched_at,
+                });
             }
         }
     }
 
-    // Account config determines which provider endpoints are allowed (own provider only).
-    let Some(config) = store.try_config(account)? else {
-        return Ok(brand_fallback());
-    };
-    let provider = val(&config, "/provider");
-
+    // Determine eligible remote provider request. If none is eligible, NEVER write a 7-day negative cache.
     let req = match provider.as_str() {
         "outlook" => {
-            let contact_id = contact
-                .as_ref()
-                .filter(|(_, own)| *own)
-                .map(|(c, _)| val(c, "/id"))
-                .filter(|id| !id.is_empty());
-            let directory_upn = is_same_tenant_sender(&config, &norm).then(|| norm.clone());
+            let directory_upn = if is_same_tenant_sender(&config, &norm)
+                && config["directoryConsentMissing"] != true
+            {
+                Some(norm.clone())
+            } else {
+                None
+            };
             if contact_id.is_none() && directory_upn.is_none() {
-                let _ = store.put_cached_avatar(account, &norm, &AvatarCacheEntry::no_photo(now));
-                trace_avatar(account, &norm, "skip=outlook-external-noncontact");
-                return Ok(brand_fallback());
+                trace_avatar(account, &norm, "skipped=outlook-no-eligible-remote");
+                return Ok(FetchOutcome::Skipped {
+                    avatar: brand_or_initials(),
+                });
             }
             json!({
                 "op": "contact-photo",
@@ -630,36 +777,58 @@ pub fn fetch_avatar_with_brand(
         }
         "imap" if config["google"] == true => {
             if !crate::provider::google::has_contacts_scope(&config) {
-                let _ = store.put_cached_avatar(account, &norm, &AvatarCacheEntry::no_photo(now));
-                trace_avatar(account, &norm, "skip=google-no-contacts-scope");
-                return Ok(brand_fallback());
+                trace_avatar(account, &norm, "skipped=google-no-contacts-scope");
+                return Ok(FetchOutcome::Skipped {
+                    avatar: brand_or_initials(),
+                });
             }
             json!({"op": "contact-photo", "email": norm})
         }
         "imap" if !val(&config, "/carddavUrl").trim().is_empty() => {
             json!({"op": "contact-photo", "email": norm})
         }
-        // Proton and generic IMAP without CardDAV have no remote photo source.
         _ => {
-            let _ = store.put_cached_avatar(account, &norm, &AvatarCacheEntry::no_photo(now));
-            trace_avatar(account, &norm, "skip=no-remote-source");
-            return Ok(brand_fallback());
+            trace_avatar(account, &norm, "skipped=no-remote-source");
+            return Ok(FetchOutcome::Skipped {
+                avatar: brand_or_initials(),
+            });
         }
     };
+
+    // Re-check cancellation and setting IMMEDIATELY before provider dispatch.
+    if cancelled() || !store.show_contact_photos()? {
+        trace_avatar(account, &norm, "cancelled-before-dispatch");
+        return Ok(FetchOutcome::Skipped {
+            avatar: brand_or_initials(),
+        });
+    }
 
     let reply = match crate::jobs::provider_contact_photo(store, account, req) {
         Ok(r) => r,
         Err(e) => {
-            // Transient errors (5xx, timeout, offline) are NOT cached as 7-day no-photo.
             trace_avatar(account, &norm, &format!("transient-err={e}"));
-            return Ok(brand_fallback());
+            return Ok(FetchOutcome::TransientError);
         }
     };
 
+    if cancelled() || !store.show_contact_photos()? {
+        trace_avatar(account, &norm, "cancelled-after-dispatch");
+        return Ok(FetchOutcome::Skipped {
+            avatar: brand_or_initials(),
+        });
+    }
+
+    if reply["needsConsent"] == true {
+        trace_avatar(account, &norm, "skipped=needs-consent");
+        return Ok(FetchOutcome::Skipped {
+            avatar: brand_or_initials(),
+        });
+    }
+
     if reply["noPhoto"] == true || reply["rejected"] == true {
-        let _ = store.put_cached_avatar(account, &norm, &AvatarCacheEntry::no_photo(now));
+        let _ = store.put_cached_avatar(account, &norm, &AvatarCacheEntry::no_photo(now, had_contact));
         trace_avatar(account, &norm, "remote=no-photo-or-rejected");
-        return Ok(brand_fallback());
+        return Ok(FetchOutcome::NoPhoto { fetched_at: now });
     }
 
     if let Some(b64) = reply["bytes"].as_str() {
@@ -675,45 +844,59 @@ pub fn fetch_avatar_with_brand(
                         source: Some(source),
                         png: Some(base64::engine::general_purpose::STANDARD.encode(&png)),
                         fetched_at: now,
+                        had_contact,
                     };
                     let _ = store.put_cached_avatar(account, &norm, &entry);
                 }
                 trace_avatar(account, &norm, &format!("remote-ok={source:?}"));
-                return Ok(ResolvedAvatar::with_photo(source, decoded, name, address));
+                return Ok(FetchOutcome::Photo {
+                    avatar: ResolvedAvatar::with_photo(source, decoded, name, address),
+                    fetched_at: now,
+                });
             }
         }
-        // Invalid format (e.g. GIF, WebP, SVG, HTML, corrupt) or oversized -> reject & cache negative.
-        let _ = store.put_cached_avatar(account, &norm, &AvatarCacheEntry::no_photo(now));
+        let _ = store.put_cached_avatar(account, &norm, &AvatarCacheEntry::no_photo(now, had_contact));
         trace_avatar(account, &norm, "remote=rejected-decode");
-        return Ok(brand_fallback());
+        return Ok(FetchOutcome::NoPhoto { fetched_at: now });
     }
 
-    let _ = store.put_cached_avatar(account, &norm, &AvatarCacheEntry::no_photo(now));
-    Ok(brand_fallback())
+    let _ = store.put_cached_avatar(account, &norm, &AvatarCacheEntry::no_photo(now, had_contact));
+    Ok(FetchOutcome::NoPhoto { fetched_at: now })
 }
 
 #[derive(Clone)]
 struct MemEntry {
-    fetched_at: i64,
+    expires_at: i64,
     source: AvatarSource,
     photo: Option<DecodedAvatar>,
+    transient_backoff: bool,
+}
+
+struct PendingJob {
+    account: String,
+    address: String,
+    name: String,
+    policy: AvatarPolicy,
+    gen: u64,
 }
 
 struct LoaderState {
     enabled: bool,
     shutdown: bool,
+    gen: u64,
     mem_cache: HashMap<(String, String), MemEntry>,
     mem_order: VecDeque<(String, String)>,
     in_flight: HashSet<(String, String)>,
-    pending: VecDeque<(String, String, String)>, // (account, normalized_email, display_name)
+    pending: VecDeque<PendingJob>,
     pending_set: HashSet<(String, String)>,
+    purged_accounts: HashMap<String, u64>,
     active_workers: usize,
 }
 
 impl LoaderState {
     fn insert_mem(&mut self, key: (String, String), entry: MemEntry) {
         if !self.mem_cache.contains_key(&key) {
-            if self.mem_order.len() >= MAX_MEMORY_CACHE {
+            while self.mem_order.len() >= MAX_MEMORY_CACHE {
                 if let Some(evicted) = self.mem_order.pop_front() {
                     self.mem_cache.remove(&evicted);
                 }
@@ -722,19 +905,29 @@ impl LoaderState {
         }
         self.mem_cache.insert(key, entry);
     }
+
+    fn purge_account_locked(&mut self, account: &str) {
+        *self.purged_accounts.entry(account.to_owned()).or_default() += 1;
+        self.mem_cache.retain(|(a, _), _| a != account);
+        self.mem_order.retain(|(a, _)| a != account);
+        self.pending.retain(|j| j.account != account);
+        self.pending_set.retain(|(a, _)| a != account);
+    }
 }
 
-/// Bounded background avatar loader with per-address deduplication and visible-window eviction.
-/// Never blocks the UI thread or process shutdown; delivers resolved avatars through `on_ready`.
+/// Bounded background avatar loader with per-address deduplication, cancellation on
+/// disable/account removal, and strict viewport-limited queuing.
 pub struct AvatarLoader {
     shared: Arc<(Mutex<LoaderState>, Condvar)>,
+    enabled_flag: Arc<AtomicBool>,
+    gen_flag: Arc<AtomicU64>,
 }
 
 impl AvatarLoader {
     pub fn new(
         store: Arc<Store>,
         enabled: bool,
-        on_ready: impl Fn(String, String, ResolvedAvatar) + Send + Sync + 'static,
+        on_ready: impl Fn(String, String, ResolvedAvatar, i64) + Send + Sync + 'static,
     ) -> Self {
         Self::with_brand_logo(store, enabled, None, on_ready)
     }
@@ -743,17 +936,21 @@ impl AvatarLoader {
         store: Arc<Store>,
         enabled: bool,
         brand_logo: Option<BrandLogoLookup>,
-        on_ready: impl Fn(String, String, ResolvedAvatar) + Send + Sync + 'static,
+        on_ready: impl Fn(String, String, ResolvedAvatar, i64) + Send + Sync + 'static,
     ) -> Self {
+        let enabled_flag = Arc::new(AtomicBool::new(enabled));
+        let gen_flag = Arc::new(AtomicU64::new(0));
         let shared = Arc::new((
             Mutex::new(LoaderState {
                 enabled,
                 shutdown: false,
+                gen: 0,
                 mem_cache: HashMap::new(),
                 mem_order: VecDeque::new(),
                 in_flight: HashSet::new(),
                 pending: VecDeque::new(),
                 pending_set: HashSet::new(),
+                purged_accounts: HashMap::new(),
                 active_workers: 0,
             }),
             Condvar::new(),
@@ -764,9 +961,11 @@ impl AvatarLoader {
             let store = store.clone();
             let on_ready = on_ready.clone();
             let brand_logo = brand_logo.clone();
+            let enabled_flag = enabled_flag.clone();
+            let gen_flag = gen_flag.clone();
             std::thread::spawn(move || {
                 loop {
-                    let job = {
+                    let (job, purge_ver) = {
                         let (lock, cv) = &*shared;
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
@@ -774,65 +973,117 @@ impl AvatarLoader {
                                 return;
                             }
                             if st.enabled {
-                                if let Some((acct, addr, name)) = st.pending.pop_front() {
-                                    let key = (acct.clone(), addr.clone());
+                                if let Some(job) = st.pending.pop_front() {
+                                    let key = (job.account.clone(), job.address.clone());
                                     st.pending_set.remove(&key);
-                                    if !st.in_flight.insert(key) {
+                                    if job.gen != st.gen || !st.in_flight.insert(key) {
                                         continue;
                                     }
+                                    let pv = st.purged_accounts.get(&job.account).copied().unwrap_or(0);
                                     st.active_workers += 1;
-                                    break (acct, addr, name);
+                                    break (job, pv);
                                 }
                             }
                             st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
                     };
 
-                    let (acct, addr, name) = job;
-                    let now = chrono::Utc::now().timestamp();
-                    let resolved = fetch_avatar_with_brand(
-                        &store,
-                        &acct,
-                        &name,
-                        &addr,
-                        now,
-                        brand_logo.as_ref(),
-                    )
-                    .unwrap_or_else(|_| ResolvedAvatar::initials_only(&name, &addr));
+                    let job_gen = job.gen;
+                    let ef = enabled_flag.clone();
+                    let gf = gen_flag.clone();
+                    let cancel_check = move || !ef.load(Ordering::Acquire) || gf.load(Ordering::Acquire) != job_gen;
 
-                    let should_notify = {
+                    let now = chrono::Utc::now().timestamp();
+                    let outcome = resolve_avatar(
+                        &store,
+                        &job.account,
+                        &job.name,
+                        &job.address,
+                        now,
+                        &job.policy,
+                        brand_logo.as_ref(),
+                        &cancel_check,
+                    )
+                    .unwrap_or(FetchOutcome::TransientError);
+
+                    let notify_payload = {
                         let (lock, cv) = &*shared;
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let key = (acct.clone(), addr.clone());
+                        let key = (job.account.clone(), job.address.clone());
                         st.in_flight.remove(&key);
                         st.active_workers = st.active_workers.saturating_sub(1);
-                        let notify = st.enabled;
-                        if notify {
-                            st.insert_mem(
-                                key,
-                                MemEntry {
-                                    fetched_at: now,
-                                    source: resolved.source,
-                                    photo: resolved.photo.clone(),
-                                },
-                            );
-                        }
+                        let cur_pv = st.purged_accounts.get(&job.account).copied().unwrap_or(0);
+                        let still_valid =
+                            st.enabled && !st.shutdown && st.gen == job_gen && cur_pv == purge_ver;
+                        let payload = if still_valid {
+                            match outcome {
+                                FetchOutcome::Photo { avatar, fetched_at } => {
+                                    st.insert_mem(
+                                        key,
+                                        MemEntry {
+                                            expires_at: fetched_at.saturating_add(CACHE_TTL_SECS),
+                                            source: avatar.source,
+                                            photo: avatar.photo.clone(),
+                                            transient_backoff: false,
+                                        },
+                                    );
+                                    Some((avatar, fetched_at))
+                                }
+                                FetchOutcome::NoPhoto { fetched_at } => {
+                                    st.insert_mem(
+                                        key,
+                                        MemEntry {
+                                            expires_at: fetched_at.saturating_add(CACHE_TTL_SECS),
+                                            source: AvatarSource::Initials,
+                                            photo: None,
+                                            transient_backoff: false,
+                                        },
+                                    );
+                                    Some((ResolvedAvatar::initials_only(&job.name, &job.address), fetched_at))
+                                }
+                                FetchOutcome::TransientError => {
+                                    // Short backoff in memory; NEVER 7 days, NEVER disk-cached.
+                                    st.insert_mem(
+                                        key,
+                                        MemEntry {
+                                            expires_at: now.saturating_add(TRANSIENT_BACKOFF_SECS),
+                                            source: AvatarSource::Initials,
+                                            photo: None,
+                                            transient_backoff: true,
+                                        },
+                                    );
+                                    None
+                                }
+                                FetchOutcome::Skipped { .. } => None,
+                            }
+                        } else {
+                            None
+                        };
                         cv.notify_all();
-                        notify
+                        payload
                     };
 
-                    if should_notify {
-                        on_ready(acct, addr, resolved);
+                    if let Some((resolved, fetched_at)) = notify_payload {
+                        on_ready(job.account, job.address, resolved, fetched_at);
                     }
                 }
             });
         }
-        Self { shared }
+        Self {
+            shared,
+            enabled_flag,
+            gen_flag,
+        }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
+        self.enabled_flag.store(enabled, Ordering::Release);
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.enabled != enabled {
+            st.gen = st.gen.wrapping_add(1);
+            self.gen_flag.store(st.gen, Ordering::Release);
+        }
         st.enabled = enabled;
         if !enabled {
             st.pending.clear();
@@ -843,8 +1094,20 @@ impl AvatarLoader {
         cv.notify_all();
     }
 
-    /// Non-blocking UI-thread cache check. Returns `Some` if already cached in memory and fresh.
+    /// Purges all cached and pending avatar entries for a removed or refreshed account.
+    pub fn purge_account(&self, account: &str) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.purge_account_locked(account);
+        cv.notify_all();
+    }
+
+    /// Non-blocking UI-thread cache check. Returns `Some` only for non-transient fresh entries.
     pub fn get_cached(&self, account: &str, name: &str, address: &str) -> Option<ResolvedAvatar> {
+        self.get_cached_at(account, name, address, chrono::Utc::now().timestamp())
+    }
+
+    pub fn get_cached_at(&self, account: &str, name: &str, address: &str, now: i64) -> Option<ResolvedAvatar> {
         let norm = normalize_email(address);
         if norm.is_empty() {
             return Some(ResolvedAvatar::initials_only(name, address));
@@ -853,9 +1116,8 @@ impl AvatarLoader {
         if !st.enabled {
             return Some(ResolvedAvatar::initials_only(name, address));
         }
-        let now = chrono::Utc::now().timestamp();
         let entry = st.mem_cache.get(&(account.to_owned(), norm))?;
-        if now.saturating_sub(entry.fetched_at) >= CACHE_TTL_SECS {
+        if entry.transient_backoff || now >= entry.expires_at {
             return None;
         }
         Some(match &entry.photo {
@@ -864,38 +1126,52 @@ impl AvatarLoader {
         })
     }
 
-    /// Invalidates an address from the in-memory cache (e.g. after editing a contact's photo).
-    pub fn invalidate(&self, account: &str, address: &str) {
-        let norm = normalize_email(address);
-        if norm.is_empty() {
-            return;
-        }
-        let (lock, _) = &*self.shared;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let key = (account.to_owned(), norm);
-        st.mem_cache.remove(&key);
+    #[cfg(test)]
+    pub fn pending_count(&self) -> usize {
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).pending.len()
     }
 
-    /// Queues visible/recently-visible `(name, address)` entries for `account`.
-    /// Deduplicates per address, skips cached/in-flight addresses, prioritizes the most
-    /// recently visible entries, and bounds the queue to `MAX_PENDING_QUEUE`.
-    pub fn request_visible(&self, account: &str, entries: &[(String, String)]) {
+    /// Replaces the viewport queue for `account` with `entries`:
+    /// - Cancels pending jobs for `account` that are no longer visible;
+    /// - Promotes pending jobs that are visible to the front of the queue;
+    /// - Skips addresses already fresh in `mem_cache` or `in_flight`;
+    /// - Bounds the queue to `MAX_PENDING_QUEUE`.
+    pub fn set_visible(&self, account: &str, entries: &[AvatarRequest]) {
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !st.enabled || st.shutdown {
             return;
         }
         let now = chrono::Utc::now().timestamp();
+        let gen = st.gen;
+
+        let mut visible_set: HashSet<String> = HashSet::new();
+        for req in entries {
+            if req.account == account {
+                let norm = normalize_email(&req.address);
+                if !norm.is_empty() {
+                    visible_set.insert(norm);
+                }
+            }
+        }
+
+        // Cancel stale pending jobs for this account that are no longer visible.
+        st.pending.retain(|j| j.account != account || visible_set.contains(&j.address));
+        st.pending_set.retain(|(a, addr)| a != account || visible_set.contains(addr));
+
         let mut batch_seen = HashSet::new();
-        // Iterate in reverse and push_front so the first visible row stays at the front of the queue.
-        for (name, addr) in entries.iter().rev() {
-            let norm = normalize_email(addr);
+        // Iterate in reverse and push_front so the first visible item sits at the front.
+        for req in entries.iter().rev() {
+            if req.account != account {
+                continue;
+            }
+            let norm = normalize_email(&req.address);
             if norm.is_empty() || !batch_seen.insert(norm.clone()) {
                 continue;
             }
             let key = (account.to_owned(), norm.clone());
             if let Some(cached) = st.mem_cache.get(&key) {
-                if now.saturating_sub(cached.fetched_at) < CACHE_TTL_SECS {
+                if now < cached.expires_at {
                     continue;
                 }
             }
@@ -903,13 +1179,21 @@ impl AvatarLoader {
                 continue;
             }
             if st.pending_set.contains(&key) {
-                continue;
+                // Promote already-pending job to the front with updated policy.
+                st.pending.retain(|j| !(j.account == account && j.address == norm));
+            } else {
+                st.pending_set.insert(key);
             }
-            st.pending_set.insert(key);
-            st.pending.push_front((account.to_owned(), norm, name.clone()));
+            st.pending.push_front(PendingJob {
+                account: account.to_owned(),
+                address: norm,
+                name: req.name.clone(),
+                policy: req.policy.clone(),
+                gen,
+            });
             while st.pending.len() > MAX_PENDING_QUEUE {
-                if let Some((ev_acct, ev_addr, _)) = st.pending.pop_back() {
-                    st.pending_set.remove(&(ev_acct, ev_addr));
+                if let Some(evicted) = st.pending.pop_back() {
+                    st.pending_set.remove(&(evicted.account, evicted.address));
                 }
             }
         }
@@ -918,9 +1202,23 @@ impl AvatarLoader {
         }
     }
 
-    /// Waits until all queued and in-flight fetches finish (primarily for tests).
+    /// Convenience helper queuing visible `(name, address)` pairs with default policy.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn request_visible(&self, account: &str, entries: &[(String, String)]) {
+        let reqs: Vec<AvatarRequest> = entries
+            .iter()
+            .map(|(name, addr)| AvatarRequest {
+                account: account.to_owned(),
+                name: name.clone(),
+                address: addr.clone(),
+                policy: AvatarPolicy::default(),
+            })
+            .collect();
+        self.set_visible(account, &reqs);
+    }
+
     #[cfg(test)]
-    pub fn wait_idle(&self, timeout: std::time::Duration) -> bool {
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -940,11 +1238,219 @@ impl AvatarLoader {
 
 impl Drop for AvatarLoader {
     fn drop(&mut self) {
+        self.enabled_flag.store(false, Ordering::Release);
         let (lock, cv) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         st.shutdown = true;
         st.pending.clear();
         st.pending_set.clear();
+        cv.notify_all();
+    }
+}
+
+/// Bounded LRU avatar cache owned by the UI-thread `Workspace` (max 512 entries, 7-day TTL,
+/// purged on account removal).
+pub struct WorkspaceAvatarCache {
+    entries: HashMap<(String, String), (i64, ResolvedAvatar)>,
+    order: VecDeque<(String, String)>,
+}
+
+impl Default for WorkspaceAvatarCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl WorkspaceAvatarCache {
+    pub fn get(&self, account: &str, norm_addr: &str, now: i64) -> Option<ResolvedAvatar> {
+        let (fetched_at, av) = self.entries.get(&(account.to_owned(), norm_addr.to_owned()))?;
+        if now.saturating_sub(*fetched_at) >= CACHE_TTL_SECS {
+            return None;
+        }
+        Some(av.clone())
+    }
+
+    pub fn insert(&mut self, account: &str, norm_addr: &str, fetched_at: i64, resolved: ResolvedAvatar) {
+        let key = (account.to_owned(), norm_addr.to_owned());
+        if self.entries.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        } else {
+            while self.order.len() >= MAX_MEMORY_CACHE {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.entries.remove(&evicted);
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, (fetched_at, resolved));
+    }
+
+    pub fn purge_account(&mut self, account: &str) {
+        self.entries.retain(|(a, _), _| a != account);
+        self.order.retain(|(a, _)| a != account);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+struct AutocompletePending {
+    gen: u64,
+    account: String,
+    field: i32,
+    query: String,
+}
+
+struct AutocompleteState {
+    shutdown: bool,
+    gen: u64,
+    pending: Option<AutocompletePending>,
+    active: bool,
+}
+
+/// Single debounced background worker for compose recipient autocomplete.
+/// Replaces per-keystroke thread spawning and drops stale or cleared queries cleanly.
+pub struct AutocompleteWorker {
+    shared: Arc<(Mutex<AutocompleteState>, Condvar)>,
+}
+
+impl AutocompleteWorker {
+    pub fn new(
+        store: Arc<Store>,
+        debounce: Duration,
+        on_results: impl Fn(u64, String, i32, String, Vec<(String, String)>) + Send + Sync + 'static,
+    ) -> Self {
+        let shared = Arc::new((
+            Mutex::new(AutocompleteState {
+                shutdown: false,
+                gen: 0,
+                pending: None,
+                active: false,
+            }),
+            Condvar::new(),
+        ));
+        let w_shared = shared.clone();
+        std::thread::spawn(move || {
+            loop {
+                let job = {
+                    let (lock, cv) = &*w_shared;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if st.shutdown {
+                            return;
+                        }
+                        if let Some(p) = st.pending.as_ref() {
+                            let target_gen = p.gen;
+                            if !debounce.is_zero() {
+                                let (next, _) = cv
+                                    .wait_timeout(st, debounce)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                st = next;
+                                if st.shutdown {
+                                    return;
+                                }
+                                if st.gen != target_gen {
+                                    continue;
+                                }
+                            }
+                            if let Some(job) = st.pending.take() {
+                                if job.gen != st.gen {
+                                    continue;
+                                }
+                                st.active = true;
+                                break job;
+                            }
+                        } else {
+                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                    }
+                };
+
+                let items = store
+                    .autocomplete_people(&job.account, &job.query, 6)
+                    .unwrap_or_default();
+
+                let still_current = {
+                    let (lock, cv) = &*w_shared;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active = false;
+                    let ok = !st.shutdown && st.gen == job.gen;
+                    cv.notify_all();
+                    ok
+                };
+
+                if still_current {
+                    on_results(job.gen, job.account, job.field, job.query, items);
+                }
+            }
+        });
+        Self { shared }
+    }
+
+    pub fn submit(&self, account: String, field: i32, query: String) -> u64 {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.gen = st.gen.wrapping_add(1);
+        let gen = st.gen;
+        st.pending = Some(AutocompletePending {
+            gen,
+            account,
+            field,
+            query,
+        });
+        cv.notify_all();
+        gen
+    }
+
+    pub fn clear(&self) -> u64 {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.gen = st.gen.wrapping_add(1);
+        st.pending = None;
+        let gen = st.gen;
+        cv.notify_all();
+        gen
+    }
+
+    pub fn current_gen(&self) -> u64 {
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).gen
+    }
+
+    #[cfg(test)]
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while st.pending.is_some() || st.active {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (next, res) = cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+            st = next;
+            if res.timed_out() && (st.pending.is_some() || st.active) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Drop for AutocompleteWorker {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.shutdown = true;
+        st.pending = None;
         cv.notify_all();
     }
 }

@@ -3980,18 +3980,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
             }
             if op == "remove-item" {
-                let removed_email = if kind == "people" {
-                    s.record(account, "people", &id)
-                        .ok()
-                        .map(|r| val(&r, "/emailAddresses/0/address"))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
                 s.remove(account, &kind, &id)?;
-                if !removed_email.is_empty() {
-                    let _ = s.delete_cached_avatar(account, &removed_email);
-                }
             } else {
                 if kind == "people" {
                     // Preserve or apply local contact photo without altering Graph payloads.
@@ -4012,15 +4001,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                         }
                     }
                 }
-                let saved_email = if kind == "people" {
-                    val(&v, "/emailAddresses/0/address")
-                } else {
-                    String::new()
-                };
                 s.save_item(account, &kind, v)?;
-                if !saved_email.is_empty() {
-                    let _ = s.delete_cached_avatar(account, &saved_email);
-                }
             }
         }
         "send" | "draft" => {

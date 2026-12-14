@@ -712,6 +712,10 @@ pub struct Store {
     /// Monotonic revision of UI-thread Privacy toggle publications so older
     /// background persistence writes never clobber a newer runtime toggle.
     ask_before_pictures_rev: AtomicU64,
+    /// Live in-memory mirror of `settings/contact-photos`, published
+    /// synchronously from the UI thread before background persistence finishes.
+    show_contact_photos: std::sync::atomic::AtomicBool,
+    show_contact_photos_rev: AtomicU64,
     /// Monotonic epoch bumped whenever sender picture permissions, blocked/safe
     /// sender lists, or the Privacy toggle change so active picture downloads
     /// invalidate immediately and recheck authorization before each HTTP fetch.
@@ -1125,6 +1129,10 @@ impl Store {
             .get(key(&["settings", "ask-before-pictures"]))?
             .as_deref()
             == Some(b"1");
+        let contact_photos = db
+            .get(key(&["settings", "contact-photos"]))?
+            .as_deref()
+            != Some(b"0");
         let mut store = Self {
             kept_at_startup: false,
             db,
@@ -1159,6 +1167,8 @@ impl Store {
             override_versions: Default::default(),
             ask_before_pictures: std::sync::atomic::AtomicBool::new(ask_pictures),
             ask_before_pictures_rev: AtomicU64::new(0),
+            show_contact_photos: std::sync::atomic::AtomicBool::new(contact_photos),
+            show_contact_photos_rev: AtomicU64::new(0),
             picture_policy_epoch: AtomicU64::new(0),
             contact_index_ready: std::sync::atomic::AtomicBool::new(false),
             _fd_lease: fd_lease,
@@ -1216,6 +1226,8 @@ impl Store {
                 sync_progress,
                 ask_before_pictures,
                 ask_before_pictures_rev,
+                show_contact_photos,
+                show_contact_photos_rev,
                 picture_policy_epoch,
                 contact_index_ready,
                 _fd_lease,
@@ -1264,6 +1276,8 @@ impl Store {
                 sync_progress,
                 ask_before_pictures,
                 ask_before_pictures_rev,
+                show_contact_photos,
+                show_contact_photos_rev,
                 picture_policy_epoch,
                 contact_index_ready,
                 _fd_lease,
@@ -2080,7 +2094,10 @@ impl Store {
                 }
             }
             for (name, value) in patch.as_object().ok_or("Invalid credentials")? {
-                if name != "oauth" && !(name == "categoryConsentMissing" && value.is_boolean()) {
+                if name != "oauth"
+                    && !((name == "categoryConsentMissing" || name == "directoryConsentMissing")
+                        && value.is_boolean())
+                {
                     return Err("Unexpected credential field".into());
                 }
                 config[name] = value.clone();
@@ -2388,6 +2405,18 @@ impl Store {
                     if kind == "calendar" && tx.get(key(&["cal-dirty", account, id]))?.is_some() {
                         item["categories"] = json!(crate::categories::names_of(old_val));
                     }
+                    if kind == "people" {
+                        if item["photoPng"].as_str().is_none_or(str::is_empty) {
+                            if let Some(p) = old_val["photoPng"].as_str().filter(|s| !s.is_empty()) {
+                                item["photoPng"] = json!(p);
+                            }
+                        }
+                        if item["vcard"].as_str().is_none_or(str::is_empty) {
+                            if let Some(vc) = old_val["vcard"].as_str().filter(|s| !s.is_empty()) {
+                                item["vcard"] = json!(vc);
+                            }
+                        }
+                    }
                     *old_val == item
                 } else {
                     false
@@ -2399,6 +2428,7 @@ impl Store {
                 tx.put(k, self.pack(&item))?;
                 if kind == "people" {
                     self.update_contact_index_tx(&tx, account, id, old_val.as_ref(), Some(&item))?;
+                    self.invalidate_contact_avatars_tx(&tx, account, old_val.as_ref(), Some(&item))?;
                 }
             } else {
                 let old_val = if kind == "people" {
@@ -2411,6 +2441,7 @@ impl Store {
                 tx.delete(k)?;
                 if kind == "people" {
                     self.update_contact_index_tx(&tx, account, id, old_val.as_ref(), None)?;
+                    self.invalidate_contact_avatars_tx(&tx, account, old_val.as_ref(), None)?;
                 }
             }
             self.commit(tx)?;
@@ -4983,16 +5014,55 @@ impl Store {
     }
     /// Show contact photos in avatars (on unless turned off).
     pub fn show_contact_photos(&self) -> Result<bool> {
-        Ok(self.db.get(key(&["settings", "contact-photos"]))?.as_deref() != Some(b"0"))
+        Ok(self.show_contact_photos.load(Ordering::Acquire))
     }
-    pub fn set_show_contact_photos(&self, on: bool) -> Result<()> {
+    /// Synchronously publishes a UI-thread Contact Photos toggle so workers observe it immediately.
+    pub fn publish_show_contact_photos(&self, on: bool) -> u64 {
+        self.show_contact_photos.store(on, Ordering::Release);
+        self.show_contact_photos_rev.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    /// Persists a published Contact Photos toggle off-thread without clobbering newer toggles.
+    pub fn persist_show_contact_photos(&self, on: bool, rev: u64) -> Result<()> {
+        if rev != 0 && self.show_contact_photos_rev.load(Ordering::Acquire) != rev {
+            return Ok(());
+        }
         self.db.put(key(&["settings", "contact-photos"]), if on { b"1" } else { b"0" })?;
         Ok(())
+    }
+    #[cfg(test)]
+    pub fn set_show_contact_photos(&self, on: bool) -> Result<()> {
+        let rev = self.publish_show_contact_photos(on);
+        self.persist_show_contact_photos(on, rev)
     }
     /// Domain-separated HMAC tag for `avatar` cache keys so email addresses never
     /// appear in plaintext in RocksDB keys.
     fn avatar_tag(&self, addr: &str) -> String {
         self.keyed_tag(b"avatar", addr)
+    }
+    /// Invalidates cached avatar entries for every email address in `old` and `new`
+    /// atomically inside the same RocksDB transaction.
+    fn invalidate_contact_avatars_tx(
+        &self,
+        tx: &Tx,
+        account: &str,
+        old: Option<&Value>,
+        new: Option<&Value>,
+    ) -> Result<()> {
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for rec in [old, new].into_iter().flatten() {
+            for addr in Self::contact_emails(rec) {
+                let norm = crate::avatar::normalize_email(&addr);
+                if !norm.is_empty() {
+                    keys.push(key(&["avatar", account, &self.avatar_tag(&norm)]));
+                }
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        for k in keys {
+            tx.delete(k)?;
+        }
+        Ok(())
     }
     /// Reads an encrypted cached avatar entry for `(account, email)`.
     pub fn cached_avatar(&self, account: &str, email: &str) -> Result<Option<crate::avatar::AvatarCacheEntry>> {
@@ -5025,41 +5095,41 @@ impl Store {
             self.commit(tx)
         })
     }
-    /// Removes a cached avatar entry (e.g., after the user edits a contact's photo).
-    pub fn delete_cached_avatar(&self, account: &str, email: &str) -> Result<()> {
-        let addr = crate::avatar::normalize_email(email);
-        if addr.is_empty() {
-            return Ok(());
-        }
-        let k = key(&["avatar", account, &self.avatar_tag(&addr)]);
-        self.db.delete(&k)?;
-        Ok(())
-    }
-    /// Looks up a stored contact matching `email` (case-insensitive).
+    /// Looks up a stored contact matching `email` (case-insensitive) via the O(1)
+    /// keyed HMAC `contact` index instead of decrypting every contact record.
     /// Returns `(contact_json, belongs_to_account)` where `belongs_to_account` is true
     /// when found in `account`'s own contacts (not the fallback `__local__` contacts).
     pub fn contact_for_email(&self, account: &str, email: &str) -> Result<Option<(Value, bool)>> {
         let target = crate::avatar::normalize_email(email);
-        if target.is_empty() {
+        if target.is_empty() || target.len() > 320 || target.chars().any(char::is_control) {
             return Ok(None);
         }
-        let scopes: Vec<(&str, bool)> = if account == crate::calendar::LOCAL {
-            vec![(account, true)]
+        self.ensure_contact_index()?;
+        let tag = self.contact_tag(&target);
+        let scopes: Vec<(&str, bool)> = if account == crate::calendar::LOCAL || account.is_empty() {
+            vec![(crate::calendar::LOCAL, true)]
         } else {
             vec![(account, true), (crate::calendar::LOCAL, false)]
         };
         for (scope, own) in scopes {
-            for hit in self.rows(key(&["record", scope, "people"])) {
-                let v = self.unpack(&hit?.1)?;
-                let matched = v["emailAddresses"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|e| {
-                        crate::avatar::normalize_email(&val(e, "/address")) == target
-                    });
-                if matched {
-                    return Ok(Some((v, own)));
+            for hit in self.rows(key(&["contact", scope, &tag])) {
+                let (k, _) = hit?;
+                let parts = split_key(&k);
+                if parts.len() < 4 {
+                    continue;
+                }
+                let id = String::from_utf8_lossy(parts[3]);
+                let rk = Self::record_key(scope, "people", &id);
+                if let Some(raw) = self.db.get(&rk)? {
+                    let v = self.unpack(&raw)?;
+                    let matched = v["emailAddresses"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|e| crate::avatar::normalize_email(&val(e, "/address")) == target);
+                    if matched {
+                        return Ok(Some((v, own)));
+                    }
                 }
             }
         }
@@ -7510,6 +7580,7 @@ impl Store {
             tx.put(k, self.pack(&item))?;
             if kind == "people" {
                 self.update_contact_index_tx(&tx, account, &id, old_item.as_ref(), Some(&item))?;
+                self.invalidate_contact_avatars_tx(&tx, account, old_item.as_ref(), Some(&item))?;
             }
             self.commit(tx)?;
             self.changed(kind);
@@ -7537,6 +7608,7 @@ impl Store {
             tx.delete(k)?;
             if kind == "people" {
                 self.update_contact_index_tx(&tx, account, id, Some(&stored), None)?;
+                self.invalidate_contact_avatars_tx(&tx, account, Some(&stored), None)?;
             }
             self.commit(tx)?;
             self.changed(kind);

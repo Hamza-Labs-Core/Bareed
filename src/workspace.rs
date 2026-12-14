@@ -501,11 +501,13 @@ pub struct Workspace {
     pub avatars: Option<Arc<AvatarLoader>>,
     /// "Show contact photos" preference (default ON).
     pub show_contact_photos: bool,
-    /// UI-thread cache of resolved avatars keyed by `(account, normalized_email)`.
-    avatar_cache: std::collections::HashMap<(String, String), ResolvedAvatar>,
-    /// Normalized email currently shown in the reading-pane / People detail avatar.
+    /// Bounded LRU UI-thread cache of resolved avatars (max 512 entries, 7-day TTL).
+    avatar_cache: avatar::WorkspaceAvatarCache,
+    /// Account + normalized email + policy currently shown in the reading-pane / People detail avatar.
+    reading_avatar_account: String,
     reading_avatar_addr: String,
     reading_avatar_name: String,
+    reading_avatar_policy: avatar::AvatarPolicy,
     /// Pending local contact photo change in the open Contact dialog:
     /// `None` = untouched, `Some("")` = cleared, `Some(b64)` = new PNG bytes.
     contact_photo_png: Option<String>,
@@ -628,8 +630,10 @@ impl Workspace {
             avatars: None,
             show_contact_photos: true,
             avatar_cache: Default::default(),
+            reading_avatar_account: String::new(),
             reading_avatar_addr: String::new(),
             reading_avatar_name: String::new(),
+            reading_avatar_policy: Default::default(),
             contact_photo_png: None,
             autocomplete_field: -1,
             autocomplete_candidates: Vec::new(),
@@ -647,6 +651,22 @@ impl Workspace {
         self.avatars = Some(loader);
         self.show_contact_photos = show_contact_photos;
         ui.set_show_contact_photos(show_contact_photos);
+    }
+    pub fn purge_account_avatars(&mut self, account: &str) {
+        self.avatar_cache.purge_account(account);
+        if self.reading_avatar_account == account {
+            self.reading_avatar_account.clear();
+            self.reading_avatar_addr.clear();
+            self.reading_avatar_name.clear();
+            self.reading_avatar_policy = Default::default();
+        }
+        if let Some(loader) = &self.avatars {
+            loader.purge_account(account);
+        }
+    }
+    #[cfg(test)]
+    pub fn avatar_cache_len(&self) -> usize {
+        self.avatar_cache.len()
     }
     /// Toggles "Show contact photos" and quietly updates all visible avatar slots.
     pub fn set_show_contact_photos(&mut self, on: bool, ui: &Desktop) {
@@ -673,9 +693,9 @@ impl Workspace {
         if !self.show_contact_photos || norm.is_empty() {
             return ResolvedAvatar::initials_only(name, address);
         }
-        let key = (account.to_owned(), norm);
-        if let Some(cached) = self.avatar_cache.get(&key) {
-            return cached.clone();
+        let now = chrono::Utc::now().timestamp();
+        if let Some(cached) = self.avatar_cache.get(account, &norm, now) {
+            return cached;
         }
         if let Some(loader) = &self.avatars {
             if let Some(cached) = loader.get_cached(account, name, address) {
@@ -703,7 +723,8 @@ impl Workspace {
             _ => None,
         }
     }
-    /// Computes visible row indices (plus a small overscan) and submits them to the bounded loader.
+    /// Computes visible viewport items (tagged with account & picture policy) and
+    /// replaces the viewport queue on the bounded loader (cancelling stale pending jobs).
     pub fn request_visible_avatars(&self) {
         if !self.show_contact_photos {
             return;
@@ -712,9 +733,22 @@ impl Workspace {
             return;
         };
         let acct = self.current().id.clone();
-        let mut targets: Vec<(String, String)> = Vec::new();
-        if !self.reading_avatar_addr.is_empty() {
-            targets.push((self.reading_avatar_name.clone(), self.reading_avatar_addr.clone()));
+        let current_folder = self.folder.clone();
+        let current_role = self
+            .current()
+            .folders
+            .iter()
+            .find(|f| f.0 == current_folder)
+            .map(|f| f.2.clone())
+            .unwrap_or_default();
+        let mut targets: Vec<avatar::AvatarRequest> = Vec::new();
+        if self.reading_avatar_account == acct && !self.reading_avatar_addr.is_empty() {
+            targets.push(avatar::AvatarRequest {
+                account: acct.clone(),
+                name: self.reading_avatar_name.clone(),
+                address: self.reading_avatar_addr.clone(),
+                policy: self.reading_avatar_policy.clone(),
+            });
         }
         if matches!(self.section.as_str(), "Mail" | "People") && !self.entries.is_empty() {
             let mut y = 0.0f32;
@@ -734,42 +768,78 @@ impl Workspace {
                 if y + h >= min_y && y <= bottom {
                     if let Some((name, addr)) = self.entry_avatar_target(e) {
                         if !addr.is_empty() {
-                            targets.push((name, addr));
+                            let (folder, role) = if self.section == "Mail" {
+                                let f = if e.folder.is_empty() { current_folder.clone() } else { e.folder.clone() };
+                                let r = if f == current_folder {
+                                    current_role.clone()
+                                } else {
+                                    self.current()
+                                        .folders
+                                        .iter()
+                                        .find(|fd| fd.0 == f)
+                                        .map(|fd| fd.2.clone())
+                                        .unwrap_or_default()
+                                };
+                                (f, r)
+                            } else {
+                                (String::new(), String::new())
+                            };
+                            targets.push(avatar::AvatarRequest {
+                                account: acct.clone(),
+                                name,
+                                address: addr,
+                                policy: avatar::AvatarPolicy {
+                                    folder,
+                                    folder_role: role,
+                                    suspicious: false,
+                                    pictures_allowed: true,
+                                },
+                            });
                         }
                     }
                 }
                 y += h;
             }
         }
-        for m in &self.thread {
-            let addr = val(m, "/address");
-            if !addr.is_empty() {
-                targets.push((val(m, "/sender"), addr));
+        // Only queue visible compose autocomplete suggestions (never off-screen thread cards).
+        if self.autocomplete_field >= 0 {
+            for (name, addr) in &self.autocomplete_candidates {
+                if !addr.is_empty() {
+                    targets.push(avatar::AvatarRequest {
+                        account: acct.clone(),
+                        name: name.clone(),
+                        address: addr.clone(),
+                        policy: avatar::AvatarPolicy::default(),
+                    });
+                }
             }
         }
-        for (name, addr) in &self.autocomplete_candidates {
-            if !addr.is_empty() {
-                targets.push((name.clone(), addr.clone()));
-            }
-        }
-        if !targets.is_empty() {
-            loader.request_visible(&acct, &targets);
-        }
+        loader.set_visible(&acct, &targets);
     }
     /// Quietly replaces initials with a loaded photo across list rows, reading pane,
     /// thread cards, recipient chips and compose autocomplete without re-laying out the list.
+    /// Drops late callbacks for non-current or removed accounts.
+    #[cfg(test)]
     pub fn apply_avatar(&mut self, account: &str, address: &str, resolved: ResolvedAvatar, ui: &Desktop) {
+        self.apply_avatar_with_ts(account, address, resolved, chrono::Utc::now().timestamp(), ui);
+    }
+    pub fn apply_avatar_with_ts(
+        &mut self,
+        account: &str,
+        address: &str,
+        resolved: ResolvedAvatar,
+        fetched_at: i64,
+        ui: &Desktop,
+    ) {
         let norm = avatar::normalize_email(address);
-        if norm.is_empty() {
+        if norm.is_empty() || !self.show_contact_photos {
             return;
         }
-        if !self.show_contact_photos {
-            return;
-        }
-        self.avatar_cache.insert((account.to_owned(), norm.clone()), resolved.clone());
+        // Drop late callbacks from non-current or removed accounts.
         if self.current().id != account {
             return;
         }
+        self.avatar_cache.insert(account, &norm, fetched_at, resolved.clone());
         let photo = resolved.slint_image();
         let has_photo = resolved.photo.is_some();
         let bg = resolved.slint_bg();
@@ -792,7 +862,7 @@ impl Workspace {
             }
         }
         // 2. Patch reading-pane / People detail header avatar.
-        if self.reading_avatar_addr == norm {
+        if self.reading_avatar_account == account && self.reading_avatar_addr == norm {
             ui.set_reading_avatar_photo(photo.clone());
             ui.set_reading_has_avatar_photo(has_photo);
             ui.set_reading_avatar_initials(avatar::initials(&self.reading_avatar_name, &norm).into());
@@ -877,7 +947,7 @@ impl Workspace {
                 }
             }
         }
-        if !self.reading_avatar_addr.is_empty() {
+        if self.reading_avatar_account == acct && !self.reading_avatar_addr.is_empty() {
             let av = self.resolve_ui_avatar(&acct, &self.reading_avatar_name, &self.reading_avatar_addr);
             ui.set_reading_avatar_photo(av.slint_image());
             ui.set_reading_has_avatar_photo(av.photo.is_some());
@@ -885,8 +955,52 @@ impl Workspace {
             ui.set_reading_avatar_bg(av.slint_bg());
             ui.set_reading_avatar_fg(av.slint_fg());
         }
+        // Also refresh ThreadCard avatars (before and after focus).
+        let focus = ui.get_thread_focus();
+        if focus >= 0 {
+            let at = focus as usize;
+            if let Some(before) = ui.get_thread_before().as_any().downcast_ref::<VecModel<ThreadItem>>() {
+                for (i, m) in self.thread.iter().take(at).enumerate() {
+                    let av = self.resolve_ui_avatar(&acct, &val(m, "/sender"), &val(m, "/address"));
+                    if let Some(mut card) = before.row_data(i) {
+                        card.avatar_photo = av.slint_image();
+                        card.has_avatar_photo = av.photo.is_some();
+                        card.avatar_initials = av.initials.as_str().into();
+                        card.avatar_bg = av.slint_bg();
+                        card.avatar_fg = av.slint_fg();
+                        before.set_row_data(i, card);
+                    }
+                }
+            }
+            if let Some(after) = ui.get_thread_after().as_any().downcast_ref::<VecModel<ThreadItem>>() {
+                for (i, m) in self.thread.iter().skip(at + 1).enumerate() {
+                    let av = self.resolve_ui_avatar(&acct, &val(m, "/sender"), &val(m, "/address"));
+                    if let Some(mut card) = after.row_data(i) {
+                        card.avatar_photo = av.slint_image();
+                        card.has_avatar_photo = av.photo.is_some();
+                        card.avatar_initials = av.initials.as_str().into();
+                        card.avatar_bg = av.slint_bg();
+                        card.avatar_fg = av.slint_fg();
+                        after.set_row_data(i, card);
+                    }
+                }
+            }
+        }
         if ui.get_form() == "New message" {
             self.refresh_recipient_chips(ui);
+            if let Some(sugs) = ui.get_autocomplete_items().as_any().downcast_ref::<VecModel<AutocompleteItem>>() {
+                for i in 0..sugs.row_count() {
+                    if let Some(mut sug) = sugs.row_data(i) {
+                        let av = self.resolve_ui_avatar(&acct, sug.name.as_str(), sug.address.as_str());
+                        sug.avatar_photo = av.slint_image();
+                        sug.has_avatar_photo = av.photo.is_some();
+                        sug.avatar_initials = av.initials.as_str().into();
+                        sug.avatar_bg = av.slint_bg();
+                        sug.avatar_fg = av.slint_fg();
+                        sugs.set_row_data(i, sug);
+                    }
+                }
+            }
         }
     }
     /// Parses completed addresses in `To` / `Cc` / `Bcc` into `RecipientChip`s with avatars.
@@ -1628,9 +1742,18 @@ impl Workspace {
         let aid = self.current().id.clone();
         let had = self.connected();
         let old_categories = self.current().categories.clone();
+        let removed_ids: Vec<String> = self
+            .accounts
+            .iter()
+            .filter(|old| !accounts.iter().any(|n| n.id == old.id))
+            .map(|old| old.id.clone())
+            .collect();
         preserve_newer_junk(&mut accounts, &self.accounts, &mut self.junk_versions);
         self.local.categories = local;
         self.accounts = accounts;
+        for gone in removed_ids {
+            self.purge_account_avatars(&gone);
+        }
         self.account = self.accounts.iter().position(|a| a.id == aid).unwrap_or(0);
         if self.current().id != aid && ui.get_cat_manage_open() {
             self.close_category_dialog(ui);
@@ -2534,6 +2657,14 @@ impl Workspace {
         ui.set_sender("".into());
         ui.set_info("".into());
         ui.set_body("".into());
+        self.reading_avatar_account.clear();
+        self.reading_avatar_addr.clear();
+        self.reading_avatar_name.clear();
+        self.reading_avatar_policy = Default::default();
+        ui.set_show_reading_avatar(false);
+        ui.set_reading_has_avatar_photo(false);
+        ui.set_reading_avatar_photo(slint::Image::default());
+        ui.set_reading_avatar_initials("".into());
         ui.set_rich(false);
         self.picture_version = None;
         self.structured_text = None;
@@ -2890,10 +3021,33 @@ impl Workspace {
         } else {
             (false, String::new(), String::new())
         };
-        self.reading_avatar_addr = avatar::normalize_email(&detail_addr);
-        self.reading_avatar_name = detail_name.clone();
+        let acct = self.current().id.clone();
+        self.reading_avatar_account = if show_reading_avatar { acct.clone() } else { String::new() };
+        self.reading_avatar_addr = if show_reading_avatar {
+            avatar::normalize_email(&detail_addr)
+        } else {
+            String::new()
+        };
+        self.reading_avatar_name = if show_reading_avatar { detail_name.clone() } else { String::new() };
+        self.reading_avatar_policy = if self.kind() == "Mail" && self.selected.is_object() {
+            let folder = val(&self.selected, "/folder");
+            let role = self
+                .current()
+                .folders
+                .iter()
+                .find(|f| f.0 == folder)
+                .map(|f| f.2.clone())
+                .unwrap_or_default();
+            avatar::AvatarPolicy {
+                folder,
+                folder_role: role,
+                suspicious: ui.get_junk_message() || ui.get_picture_block_reason() == "suspicious",
+                pictures_allowed: !ui.get_blocked_pictures(),
+            }
+        } else {
+            avatar::AvatarPolicy::default()
+        };
         if show_reading_avatar {
-            let acct = self.current().id.clone();
             let av = self.resolve_ui_avatar(&acct, &detail_name, &detail_addr);
             ui.set_show_reading_avatar(true);
             ui.set_reading_avatar_photo(av.slint_image());
@@ -4364,10 +4518,6 @@ impl Workspace {
                 if let Some(photo) = &self.contact_photo_png {
                     body["photoPng"] = json!(photo);
                 }
-                if let Some(loader) = &self.avatars {
-                    loader.invalidate(&self.current().id, &email);
-                }
-                self.avatar_cache.remove(&(self.current().id.clone(), avatar::normalize_email(&email)));
                 body
             }
             "Task" => {
@@ -4431,6 +4581,9 @@ impl Workspace {
                 ("smtpPort", field("SMTP port", val(&settings, "/smtpPort"))),
                 ("smtpTls", security("SMTP security", val(&settings, "/smtpTls"))),
             ]);
+            if !proton {
+                rows.push(("carddavUrl", field("CardDAV address book URL (optional)", val(&settings, "/carddavUrl"))));
+            }
         }
         if proton {
             rows.push(("certificateFile", field("Bridge certificate (.pem file exported from Bridge)", String::new())));

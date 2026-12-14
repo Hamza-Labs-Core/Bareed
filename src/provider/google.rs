@@ -16,6 +16,27 @@ pub const PEOPLE_API: &str = "https://people.googleapis.com";
 /// Whether the Google OAuth token already carries a Contacts/People read scope.
 /// Bareed's Gmail sign-in currently requests only `https://mail.google.com/ openid email`
 /// while Google verification is pending; we never add new scopes automatically.
+/// Exact Google People photo hosts allowed for signed photo downloads (no bearer token sent).
+pub fn is_allowed_photo_url(photo_url: &str, https_only: bool, people_base: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(photo_url) else {
+        return false;
+    };
+    if https_only {
+        parsed.scheme() == "https"
+            && parsed.host_str().is_some_and(|h| {
+                matches!(
+                    h.to_ascii_lowercase().as_str(),
+                    "lh3.googleusercontent.com"
+                        | "lh4.googleusercontent.com"
+                        | "lh5.googleusercontent.com"
+                        | "lh6.googleusercontent.com"
+                )
+            })
+    } else {
+        photo_url.starts_with(people_base)
+    }
+}
+
 pub fn has_contacts_scope(config: &Value) -> bool {
     config["oauth"]["scope"]
         .as_str()
@@ -97,23 +118,12 @@ pub fn contact_photo(
         let Some(photo_url) = photo_url else {
             return Ok(None);
         };
-        let parsed = url::Url::parse(&photo_url)?;
-        let allowed_host = if env.https_only {
-            parsed.scheme() == "https"
-                && parsed.host_str().is_some_and(|h| {
-                    h.eq_ignore_ascii_case("lh3.googleusercontent.com")
-                        || h.ends_with(".googleusercontent.com")
-                })
-        } else {
-            photo_url.starts_with(&people_base)
-        };
-        if !allowed_host {
+        if !is_allowed_photo_url(&photo_url, env.https_only, &people_base) {
             return Ok(None);
         }
-        let mut img_resp = agent
-            .get(&photo_url)
-            .header("Authorization", &format!("Bearer {token}"))
-            .call()?;
+        // Google People photo URLs on lh*.googleusercontent.com are signed and must NEVER
+        // receive the user's Gmail OAuth Bearer token.
+        let mut img_resp = agent.get(&photo_url).call()?;
         let img_status = img_resp.status().as_u16();
         if img_status == 403 || img_status == 404 {
             return Ok(None);
@@ -228,7 +238,7 @@ pub fn sign_in(env: &Env, grant: oauth::Grant) -> Result<Value> {
         json!({"provider":"imap","google":true,"email":email,"username":email,
         "imapHost":"imap.gmail.com","imapPort":993,"imapTls":"TLS",
         "smtpHost":"smtp.gmail.com","smtpPort":465,"smtpTls":"TLS",
-        "oauth":oauth::credentials(&reply, None)?}),
+        "oauth":oauth::credentials_with_scope(&reply, None, None)?}),
     )
 }
 
@@ -297,11 +307,12 @@ impl std::error::Error for Rejected {}
 
 fn refresh(config: &Value, env: &Env) -> Result<Value> {
     let previous = config["oauth"]["refreshToken"].as_str().ok_or(EXPIRED)?;
+    let prev_scope = config["oauth"]["scope"].as_str();
     let reply = token(
         env,
         &[("grant_type", "refresh_token"), ("refresh_token", previous)],
     )?;
-    oauth::credentials(&reply, Some(previous))
+    oauth::credentials_with_scope(&reply, Some(previous), prev_scope)
 }
 
 /// Only a rejection during AUTH can trigger a retry. Never replay SMTP DATA.
