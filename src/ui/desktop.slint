@@ -1151,14 +1151,14 @@ export component Desktop inherits Window {
                             // Groups are split by a thin divider: answers, replies,
                             // categorize, filing, more. Invitation answers keep their
                             // words, like Outlook, so they are not misread.
-                            for action[i] in root.tools: HorizontalLayout { spacing: 3px;
+                            for action[i] in root.tools: HorizontalLayout { spacing: 3px; padding-top: 5px; padding-bottom: 5px;
                                 if i > 0 && (action == "Reply" || action == "Categorize" || action == "Archive" || action == "More"
                                     || (action == "Trash" && root.tools[i - 1] != "Archive")): Rectangle {
                                     width: 7px; Rectangle { width: 1px; height: 20px; background: Colors.edge; } }
                                 if action == "Accept" || action == "Tentative" || action == "Decline": Action {
-                                    y: 5px; text: action; show-tip: true; hint: Toolbar.lookup(action).hint; trigger=>{root.cmd(action);} }
+                                    text: action; show-tip: true; hint: Toolbar.lookup(action).hint; trigger=>{root.cmd(action);} }
                                 if action != "Accept" && action != "Tentative" && action != "Decline": IconAction {
-                                    y: 5px; command: action; primary: action == "Compose" || action == "New"; trigger=>{root.cmd(action);} }
+                                    command: action; primary: action == "Compose" || action == "New"; trigger=>{root.cmd(action);} }
                             }
                         }
                     }
