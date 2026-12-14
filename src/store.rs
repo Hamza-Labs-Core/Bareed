@@ -529,6 +529,13 @@ struct WriteBatchCtx {
     correspondents: BTreeSet<Vec<u8>>,
     queued: Vec<(String, String, Value)>,
 }
+#[derive(Default)]
+struct ArchiveEdits {
+    // Whether the edit came from the retiring source, and the action itself.
+    retained: Vec<(bool, Value)>,
+    // Source edits that must receive fresh sequences after a folder job.
+    deferred: Vec<Value>,
+}
 type Tx<'a> = Transaction<'a, TransactionDB>;
 // Length-prefixed components keep arbitrary provider IDs and folder names distinct.
 fn key(parts: &[&str]) -> Vec<u8> {
@@ -2843,10 +2850,25 @@ impl Store {
     }
     /// Applies accumulated correspondent puts (in sorted RocksDB key order),
     /// `tabstat` counter deltas (in sorted `(account, folder, tab)` order), and
-    /// deferred queue writes (`sequence` then sorted `dirty` then `pending`)
+    /// deferred queue writes (`sequence` then sorted `dirty`)
     /// once at the end of a transaction, strictly after all record, alias, and
     /// `convstat` locks have been acquired.
     fn flush_batch_ctx(&self, tx: &Tx, ctx: &mut WriteBatchCtx) -> Result<()> {
+        for (dirty, add) in self.flush_batch_writes(tx, ctx)? {
+            let count = tx
+                .get_for_update(&dirty, true)?
+                .map(|b| b.try_into().map(u64::from_be_bytes))
+                .transpose()
+                .map_err(|_| "Invalid queue count")?
+                .unwrap_or(0);
+            tx.put(dirty, (count + add).to_be_bytes())?;
+        }
+        Ok(())
+    }
+    /// Allocate queue sequences before taking any dirty locks. Archive merges
+    /// replace both counts atomically instead of incrementing one of them.
+    fn flush_batch_writes(&self, tx: &Tx, ctx: &mut WriteBatchCtx) -> Result<std::collections::BTreeMap<Vec<u8>, u64>> {
+        let mut dirty_adds = std::collections::BTreeMap::new();
         for k in &ctx.correspondents {
             if tx.get(k)?.is_none() {
                 tx.put(k, b"1")?;
@@ -2883,7 +2905,6 @@ impl Store {
                     .transpose()
                     .map_err(|_| "Invalid queue sequence")?
                     .unwrap_or(0);
-                let mut dirty_adds: std::collections::BTreeMap<&str, u64> = Default::default();
                 for (id, action) in items {
                     seq = seq.checked_add(1).ok_or("Queue sequence overflow")?;
                     tx.put(
@@ -2894,23 +2915,13 @@ impl Store {
                         key(&["pending-message", account, id, &format!("{seq:016x}")]),
                         key(&["pending", account, &format!("{seq:016x}")]),
                     )?;
-                    *dirty_adds.entry(id).or_insert(0) += 1;
+                    *dirty_adds.entry(key(&["dirty", account, id])).or_insert(0) += 1;
                 }
                 tx.put(seq_key, seq.to_be_bytes())?;
-                for (id, add) in dirty_adds {
-                    let dirty = key(&["dirty", account, id]);
-                    let count = tx
-                        .get_for_update(&dirty, true)?
-                        .map(|b| b.try_into().map(u64::from_be_bytes))
-                        .transpose()
-                        .map_err(|_| "Invalid queue count")?
-                        .unwrap_or(0);
-                    tx.put(dirty, (count + add).to_be_bytes())?;
-                }
             }
             ctx.queued.clear();
         }
-        Ok(())
+        Ok(dirty_adds)
     }
     fn write_mail(
         &self,
@@ -4877,6 +4888,9 @@ impl Store {
             self.commit(tx)
         })
     }
+    fn skip_archive(msg: &Value, action: &Value) -> bool {
+        action["archiveAll"] == true && action["inbox"].is_string() && msg["folder"] != action["inbox"]
+    }
     fn apply_with(
         &self,
         tx: &Tx,
@@ -4890,7 +4904,7 @@ impl Store {
             return Err("Waiting to delete this message".into());
         }
         let action_type = val(action, "/type");
-        if action["archiveAll"] == true && action["inbox"].is_string() && msg["folder"] != action["inbox"] {
+        if Self::skip_archive(msg, action) {
             return Ok(());
         }
         let mut cleaned;
@@ -5710,11 +5724,11 @@ impl Store {
         })
     }
     /// Both Mail rows are locked. Move later edits to the surviving UID,
-    /// keeping sequence numbers so edits on either copy drain in user order.
+    /// preserving sequence numbers unless a folder job must drain first.
     /// With no destination evidence, retire the dead UID and its queue.
     fn archive_edits(
         &self, tx: &Tx, account: &str, id: &str, receipt: &[u8], survivor: Option<&str>,
-    ) -> Result<Vec<(bool, Value)>> {
+    ) -> Result<ArchiveEdits> {
         let mut edits = std::collections::BTreeMap::new();
         for owner in std::iter::once(id).chain(survivor) {
             for index in self.tx_keys(tx, key(&["pending-message", account, owner]))? {
@@ -5722,7 +5736,7 @@ impl Store {
                 edits.insert(pk, (owner, index));
             }
         }
-        let mut actions = Vec::new();
+        let mut pending = Vec::new();
         for (pk, (owner, index)) in edits {
             let bytes = tx.get_for_update(&pk, true)?.ok_or("Missing pending edit")?;
             if owner == id {
@@ -5732,15 +5746,27 @@ impl Store {
                     continue;
                 }
             }
-            let mut edit = self.unpack(&bytes)?;
-            if owner == id {
+            pending.push((owner == id, pk, self.unpack(&bytes)?));
+        }
+        // A folder job owns a snapshot of the destination UID. No imported
+        // edit may change that UID before the job settles.
+        let last_job = pending.iter().rposition(|(source, _, edit)| !*source && edit["action"]["job"].is_string());
+        let mut actions = ArchiveEdits::default();
+        for (pos, (source, pk, mut edit)) in pending.into_iter().enumerate() {
+            if source {
+                // Keep subsequent source edits behind a deferred undo too.
+                if !actions.deferred.is_empty() || last_job.is_some_and(|last| pos < last) {
+                    tx.delete(pk)?;
+                    actions.deferred.push(edit["action"].take());
+                    continue;
+                }
                 let dest = survivor.ok_or("Missing archive destination")?;
                 let seq = edit["sequence"].as_u64().ok_or("Missing sequence")?;
                 edit["message"] = json!(dest);
                 tx.put(&pk, self.pack(&edit))?;
                 tx.put(key(&["pending-message", account, dest, &format!("{seq:016x}")]), &pk)?;
             }
-            actions.push((owner == id, edit["action"].take()));
+            actions.retained.push((source, edit["action"].take()));
         }
         Ok(actions)
     }
@@ -5789,7 +5815,7 @@ impl Store {
             let edits = if retire {
                 self.archive_edits(&tx, account, id, k, other)?
             } else {
-                Vec::new()
+                ArchiveEdits::default()
             };
             let source_key = key(&["remote", account, &old]);
             if archive {
@@ -5836,20 +5862,27 @@ impl Store {
                     }
                     // Reapply optimistic changes without enqueueing them twice.
                     let mut last_move = None;
-                    for (from_source, action) in &edits {
-                        if action["job"].is_string() && action["type"] == "mark read" {
-                            merged["isRead"] = json!(true);
-                        } else if !action["job"].is_string() && !merged["pendingPurge"].is_string() {
-                            if action["type"] == "move" && action["value"] != merged["folder"] {
-                                last_move = Some(*from_source);
-                            }
-                            self.apply_with(&tx, account, dest, &mut merged, action, &mut ctx)?;
+                    let retained = edits.retained.iter().map(|(source, action)| (*source, action));
+                    for (from_source, action) in retained.chain(edits.deferred.iter().map(|a| (true, a))) {
+                        if merged["pendingPurge"].is_string() || Self::skip_archive(&merged, action) {
+                            continue;
+                        }
+                        // Folder-job moves and mark-read entries use the same
+                        // optimistic changes as ordinary edits. A second move
+                        // to the same folder can still replace a snooze timer.
+                        self.apply_with(&tx, account, dest, &mut merged, action, &mut ctx)?;
+                        if action["type"] == "move" {
+                            last_move = Some(from_source);
                         }
                     }
                     ctx.queued.clear();
+                    ctx.queued.extend(edits.deferred.into_iter().map(|a| (account.to_owned(), dest.to_owned(), a)));
                     if let Some(from_source) = last_move {
                         let (owner, timer) = if from_source { (&msg, source_wake) } else { (&existing, dest_wake) };
                         if merged["folder"] == owner["folder"] {
+                            merged.as_object_mut().unwrap().remove("wokeAt");
+                            merged.as_object_mut().unwrap().remove("wakeAt");
+                            tx.delete(Self::record_key(account, "wake", dest))?;
                             if owner["wokeAt"].is_number() {
                                 merged["wokeAt"] = owner["wokeAt"].clone();
                             }
@@ -5865,12 +5898,13 @@ impl Store {
                         self.write_mail_with(&tx, account, dest, Some(&existing), &merged, &mut ctx)?;
                     }
                 }
-                self.flush_batch_ctx(&tx, &mut ctx)?;
-                let mut counts = vec![(dirty, 0_u64)];
+                // Both rows are locked. Count retained and freshly queued
+                // edits together, then write each dirty key once in order.
+                let mut counts = self.flush_batch_writes(&tx, &mut ctx)?;
+                counts.insert(dirty, 0);
                 if let Some(dest) = other {
-                    counts.push((key(&["dirty", account, dest]), edits.len() as u64));
+                    *counts.entry(key(&["dirty", account, dest])).or_default() += edits.retained.len() as u64;
                 }
-                counts.sort_unstable();
                 for (key, count) in counts {
                     if count == 0 {
                         tx.delete(key)?;
@@ -6498,16 +6532,45 @@ mod conversation_write_tests {
     }
 
     #[test]
+    fn imap_archive_same_folder_moves_use_the_last_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut m = mail("<trip@x>", "", 10);
+        store.merge_remote("a", "in", &m, &[]).unwrap();
+        m["folder"] = json!("All");
+        store.merge_remote("a", "all", &m, &[]).unwrap();
+        let id = store.remote_id("a", "in").unwrap().unwrap();
+        let dest = store.remote_id("a", "all").unwrap().unwrap();
+        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        for owner in [&id, &dest] {
+            store.mail_action("a", owner, json!({"type":"move","value":"Inbox"})).unwrap();
+        }
+        for (owner, at) in [(&id, 12345), (&dest, 99999)] {
+            store.mail_action("a", owner, json!({"type":"snooze","inbox":"Inbox","value":"@snoozed","at":at})).unwrap();
+        }
+        store.ack("a", &id, &store.pending("a").unwrap()[0].0, "all").unwrap();
+        let row = store.record("a", "Mail", &dest).unwrap();
+        assert_eq!(row["folder"], "@snoozed");
+        assert_eq!(row["wakeAt"], 99999);
+        assert_eq!(store.due("a", "wake", i64::MAX).unwrap(), [json!({"id":dest,"at":99999,"inbox":"Inbox"})]);
+    }
+
+    #[test]
     fn imap_archive_replay_preserves_destination_snooze() {
-        check_archive_snooze(false);
+        check_archive_snooze(false, false);
     }
 
     #[test]
     fn imap_archive_replay_prefers_the_later_destination_snooze() {
-        check_archive_snooze(true);
+        check_archive_snooze(true, false);
     }
 
-    fn check_archive_snooze(snooze_source: bool) {
+    #[test]
+    fn imap_archive_skipped_after_undo_keeps_destination_timer() {
+        check_archive_snooze(false, true);
+    }
+
+    fn check_archive_snooze(snooze_source: bool, rearchive: bool) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         store.save_config("a", &json!({"provider":"imap"})).unwrap();
@@ -6526,7 +6589,13 @@ mod conversation_write_tests {
         if snooze_source {
             snooze(&id, 12345);
         }
+        if rearchive {
+            store.mail_action("a", &id, json!({"type":"move","value":"Inbox"})).unwrap();
+        }
         snooze(&dest, 99999);
+        if rearchive {
+            store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true,"inbox":"Inbox"})).unwrap();
+        }
         store.ack("a", &id, &receipt, "all").unwrap();
         let survivor = store.record("a", "Mail", &dest).unwrap();
         assert_eq!(survivor["folder"], "@snoozed");

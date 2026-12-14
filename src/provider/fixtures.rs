@@ -165,6 +165,7 @@ pub struct ImapState {
     pub archive_list: Option<Vec<&'static str>>,
     pub omit_copyuid: bool,
     pub gmail_extension: bool,
+    pub omit_gmail_id: bool,
     pub inbox_gone: bool,
     pub archive_missing: bool,
     pub no_uidplus: bool,
@@ -398,7 +399,7 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         c.say(&format!("{tag} OK gone"));
                         continue;
                     }
-                    if rest.contains("X-GM-MSGID") && s.gmail_extension {
+                    if rest.contains("X-GM-MSGID") && s.gmail_extension && !s.omit_gmail_id {
                         c.say(&format!("* 1 FETCH (UID 7 X-GM-MSGID 9876543210123456789 FLAGS ({flags}))"));
                     } else if rest.to_uppercase().contains("BODY.PEEK[]") {
                         c.say(&format!(

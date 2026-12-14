@@ -51,7 +51,7 @@ fn proton(cert: &Cert, imap: u16, smtp: u16) -> Value {
 
 #[derive(Clone, Copy, PartialEq)]
 enum ArchiveCase {
-    Synced, Unsynced, Real, Gmail, MessageId, Replay, Missing, BothDirty, Undo, Newer, Snooze,
+    Synced, Unsynced, Real, Gmail, MessageId, Replay, Missing, BothDirty, Undo, DoubleUndo, Newer, Snooze,
 }
 
 #[test]
@@ -88,6 +88,35 @@ fn imap_archive_undo_then_snooze_transfers_the_wake_timer() {
     check_archive(ArchiveCase::Snooze);
 }
 
+#[test]
+fn imap_archive_coalesced_undo_drains_without_a_same_mailbox_move() {
+    check_archive(ArchiveCase::DoubleUndo);
+}
+
+#[test]
+fn imap_archive_virtual_all_without_gmail_does_not_offer_archive() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        archive_list: Some(vec![r#"* LIST (\All) "/" "virtual/All""#]),
+        ..Default::default()
+    }));
+    let mut config = proton(&cert, imap(cert.server.clone(), state), 1);
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
+    let mut c = imap::open(&config).unwrap();
+    let folders = imap::folders(&config, &mut c).unwrap();
+    let all = folders.iter().find(|f| f["id"] == "virtual/All").unwrap();
+    assert_eq!(all["virtual"], true);
+    assert_eq!(all["role"], "");
+    let account = crate::store::Account {
+        provider: "imap".into(),
+        folders: folders.iter().map(|f| (crate::store::val(f, "/id"), crate::store::val(f, "/name"), crate::store::val(f, "/role"))).collect(),
+        ..Default::default()
+    };
+    assert_eq!(crate::workspace::archive_action(&account, "INBOX").unwrap_err().to_string(),
+               "This mailbox has no matching destination folder");
+}
+
 fn check_archive(case: ArchiveCase) {
     use ArchiveCase::*;
     let real_archive = case == Real;
@@ -111,7 +140,8 @@ fn check_archive(case: ArchiveCase) {
     let state = Arc::new(Mutex::new(ImapState {
         archive_list: Some(rows),
         omit_copyuid: matches!(case, Gmail | MessageId | Missing | Newer),
-        gmail_extension: case == Gmail,
+        gmail_extension: !real_archive,
+        omit_gmail_id: matches!(case, MessageId | Missing),
         inbox_gone: case == Replay,
         archive_missing: case == Missing,
         allow_keywords: true,
@@ -161,6 +191,11 @@ fn check_archive(case: ArchiveCase) {
         db.mail_action(&a, &id, json!({"type":"move","value":"INBOX"})).unwrap();
         db.mail_action(&a, &id, json!({"type":"snooze","inbox":"INBOX","value":"@snoozed","at":12345})).unwrap();
     }
+    if case == DoubleUndo {
+        for owner in [&id, existing.as_ref().unwrap()] {
+            db.mail_action(&a, owner, json!({"type":"move","value":"INBOX"})).unwrap();
+        }
+    }
     if matches!(case, BothDirty | Undo) {
         db.mail_action(&a, existing.as_ref().unwrap(), json!({"type":"mark read"})).unwrap();
         db.mail_action(&a, &id, json!({"type":"flag"})).unwrap();
@@ -184,7 +219,8 @@ fn check_archive(case: ArchiveCase) {
         assert!(commands.iter().any(|cmd| cmd.starts_with("UID STORE 12") && cmd.contains(r"\Flagged")));
         assert!(commands.iter().any(|cmd| cmd.starts_with("UID STORE 12") && cmd.contains(r"\Seen")));
     }
-    if case == Undo {
+    if matches!(case, Undo | DoubleUndo) {
+        assert_eq!(commands.iter().filter(|cmd| cmd.starts_with("UID MOVE")).count(), 2);
         assert!(commands.contains(&r#"UID MOVE 12 "INBOX""#.to_owned()));
         assert_eq!(db.remote_id(&a, &source).unwrap(), existing);
         assert_eq!(mail("INBOX").len(), 1);
@@ -258,6 +294,22 @@ fn imap_archive_legacy_move_rule_reconciles_all_mail_without_copyuid() {
     assert!(store.record_if_present(&a, "Mail", &source).unwrap().is_none());
     assert_eq!(store.remote_id(&a, &all_key).unwrap(), Some(dest));
     assert!(state.lock().unwrap().commands.contains(&r#"UID SEARCH HEADER Message-ID "<same@example.test>""#.to_owned()));
+}
+
+#[test]
+fn imap_archive_guard_skips_reparented_moves_outside_inbox() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState::default()));
+    let mut config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
+    let mut c = imap::open(&config).unwrap();
+    let action = json!({"type":"move","value":"All","archiveAll":true,"inbox":"INBOX"});
+    for folder in ["Folders/Snoozed", "Work"] {
+        let key = imap::remote_key(folder, 99, 12);
+        assert_eq!(imap::apply(&config, &mut c, &key, &action, |_| Ok(())).unwrap(), json!({"remote":key}));
+    }
+    assert!(!state.lock().unwrap().commands.iter().any(|c| c.starts_with("UID MOVE") || c.starts_with("SELECT")));
 }
 
 #[test]

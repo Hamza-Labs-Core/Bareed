@@ -774,7 +774,9 @@ pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
             .unwrap_or("")
             .to_owned();
         let lower = name.to_lowercase();
-        if config["provider"] == "imap" && role.is_empty() && flags.iter().any(|f| f.eq_ignore_ascii_case(r"\All")) {
+        // RFC 6154 allows read-only virtual All mailboxes. Only Gmail's
+        // label model makes moving to All an Inbox removal.
+        if config["provider"] == "imap" && c.has("X-GM-EXT-1") && role.is_empty() && flags.iter().any(|f| f.eq_ignore_ascii_case(r"\All")) {
             role = "all".into();
         }
         if role.is_empty() && ["inbox", "archive", "trash", "drafts", "sent", "spam"].contains(&lower.as_str()) {
@@ -1133,7 +1135,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         };
         return find_copy(c, &inbox, gmail_id, action);
     }
-    if kind == "classify" {
+    if kind == "classify" || (kind == "move" && folder == value) {
         return Ok(json!({"remote":remote}));
     }
     // Proton Mail Bridge has no arbitrary IMAP keyword support and cannot
@@ -1143,6 +1145,9 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     }
     let timed = action["source"].is_string();
     let archive = archive_move(config, action);
+    if archive && action["inbox"].is_string() && action["inbox"] != folder {
+        return Ok(json!({"remote":remote}));
+    }
     if timed && action["source"] != folder {
         return locate(config, c, action);
     }
