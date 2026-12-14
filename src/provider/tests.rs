@@ -1,4 +1,6 @@
 //! Provider behaviour against loopback fixtures: real sockets, real TLS.
+mod server_rules;
+mod visual;
 use super::{fixtures::*, *};
 use base64::Engine;
 use std::{

@@ -6637,6 +6637,22 @@ mod view_tests {
     }
 
     #[test]
+    fn server_rules_sections_and_worker_dispatch() {
+        let mut v = View::new(false, &[]);
+        v.store.save_config("g", &json!({"id":"g","email":"g@gmail.com","provider":"imap","google":true})).unwrap();
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let rows = v.ui.get_rows();
+        assert!(rows.iter().any(|r| r.title == "Bareed rules"));
+        assert!(rows.iter().any(|r| r.subtitle == "Gmail filters: coming soon"));
+        let i = rows.iter().position(|r| r.title.starts_with("Server rules") && r.title.contains("me@x.test")).unwrap();
+        v.w.pick(i, &v.ui).unwrap();
+        let job = v.command("Server rules").unwrap().unwrap();
+        assert_eq!(job["op"], "server-rules");
+        assert_eq!(job["account"], "a");
+    }
+
+    #[test]
     fn ribbon_ignore_conditions_cannot_be_overwritten_by_rule_editor() {
         let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
         v.w.section = "Rules".into();
