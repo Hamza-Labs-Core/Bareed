@@ -622,6 +622,20 @@ fn ipc_connect_timeout_keeps_660s_for_non_grant_and_90s_for_oauth_grant() {
         ipc_read_timeout(&json!({"provider":"imap"}), &json!({"op":"connect","grant":null})),
         Duration::from_secs(660),
     );
+    // Ungranted OAuth and Proton Bridge connects must keep the long timeout
+    // even if the timeout ever branches on the provider.
+    assert_eq!(
+        ipc_read_timeout(&json!({"provider":"outlook"}), &json!({"op":"connect"})),
+        Duration::from_secs(660),
+    );
+    assert_eq!(
+        ipc_read_timeout(&json!({"provider":"imap","google":true}), &json!({"op":"connect"})),
+        Duration::from_secs(660),
+    );
+    assert_eq!(
+        ipc_read_timeout(&json!({"provider":"proton"}), &json!({"op":"connect"})),
+        Duration::from_secs(660),
+    );
     assert_eq!(
         ipc_read_timeout(&json!({}), &json!({"op":"sync"})),
         Duration::from_secs(180),
