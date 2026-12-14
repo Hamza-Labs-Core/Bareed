@@ -131,6 +131,7 @@ const RECLASSIFY_BATCH: usize = 64;
 const ACCOUNT_FAMILIES: &[&str] = &[
     "alias",
     "auto-replies",
+    "avatar",
     "backfill",
     "picture-sync",
     "brief",
@@ -4700,6 +4701,145 @@ impl Store {
         self.db.put(key(&["settings", "focused-inbox"]), if on { b"1" } else { b"0" })?;
         Ok(())
     }
+    /// Show contact photos in avatars (on unless turned off).
+    pub fn show_contact_photos(&self) -> Result<bool> {
+        Ok(self.db.get(key(&["settings", "contact-photos"]))?.as_deref() != Some(b"0"))
+    }
+    pub fn set_show_contact_photos(&self, on: bool) -> Result<()> {
+        self.db.put(key(&["settings", "contact-photos"]), if on { b"1" } else { b"0" })?;
+        Ok(())
+    }
+    /// Domain-separated HMAC tag for `avatar` cache keys so email addresses never
+    /// appear in plaintext in RocksDB keys.
+    fn avatar_tag(&self, addr: &str) -> String {
+        self.keyed_tag(b"avatar", addr)
+    }
+    /// Reads an encrypted cached avatar entry for `(account, email)`.
+    pub fn cached_avatar(&self, account: &str, email: &str) -> Result<Option<crate::avatar::AvatarCacheEntry>> {
+        let addr = crate::avatar::normalize_email(email);
+        if addr.is_empty() {
+            return Ok(None);
+        }
+        let k = key(&["avatar", account, &self.avatar_tag(&addr)]);
+        match self.db.get(&k)? {
+            Some(raw) => Ok(Some(serde_json::from_value(self.unpack(&raw)?)?)),
+            None => Ok(None),
+        }
+    }
+    /// Writes an encrypted avatar cache entry (photo or negative "no photo") for `(account, email)`.
+    pub fn put_cached_avatar(&self, account: &str, email: &str, entry: &crate::avatar::AvatarCacheEntry) -> Result<()> {
+        let addr = crate::avatar::normalize_email(email);
+        if addr.is_empty() {
+            return Ok(());
+        }
+        let k = key(&["avatar", account, &self.avatar_tag(&addr)]);
+        let packed = self.pack(&serde_json::to_value(entry)?);
+        self.retrying(|| {
+            let tx = self.tx();
+            if account != crate::calendar::LOCAL
+                && tx.get_for_update(key(&["account", account]), true)?.is_none()
+            {
+                return Ok(());
+            }
+            tx.put(&k, &packed)?;
+            self.commit(tx)
+        })
+    }
+    /// Removes a cached avatar entry (e.g., after the user edits a contact's photo).
+    pub fn delete_cached_avatar(&self, account: &str, email: &str) -> Result<()> {
+        let addr = crate::avatar::normalize_email(email);
+        if addr.is_empty() {
+            return Ok(());
+        }
+        let k = key(&["avatar", account, &self.avatar_tag(&addr)]);
+        self.db.delete(&k)?;
+        Ok(())
+    }
+    /// Looks up a stored contact matching `email` (case-insensitive).
+    /// Returns `(contact_json, belongs_to_account)` where `belongs_to_account` is true
+    /// when found in `account`'s own contacts (not the fallback `__local__` contacts).
+    pub fn contact_for_email(&self, account: &str, email: &str) -> Result<Option<(Value, bool)>> {
+        let target = crate::avatar::normalize_email(email);
+        if target.is_empty() {
+            return Ok(None);
+        }
+        let scopes: Vec<(&str, bool)> = if account == crate::calendar::LOCAL {
+            vec![(account, true)]
+        } else {
+            vec![(account, true), (crate::calendar::LOCAL, false)]
+        };
+        for (scope, own) in scopes {
+            for hit in self.rows(key(&["record", scope, "people"])) {
+                let v = self.unpack(&hit?.1)?;
+                let matched = v["emailAddresses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|e| {
+                        crate::avatar::normalize_email(&val(e, "/address")) == target
+                    });
+                if matched {
+                    return Ok(Some((v, own)));
+                }
+            }
+        }
+        Ok(None)
+    }
+    /// Lists matching `(display_name, email)` pairs for compose autocomplete from
+    /// saved contacts and recent mail correspondents.
+    pub fn autocomplete_people(&self, account: &str, query: &str, limit: usize) -> Result<Vec<(String, String)>> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() || limit == 0 {
+            return Ok(vec![]);
+        }
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::<String>::new();
+        let scopes: Vec<&str> = if account == crate::calendar::LOCAL {
+            vec![account]
+        } else {
+            vec![account, crate::calendar::LOCAL]
+        };
+        for scope in scopes {
+            for hit in self.rows(key(&["record", scope, "people"])) {
+                let v = self.unpack(&hit?.1)?;
+                let name = val(&v, "/displayName");
+                for e in v["emailAddresses"].as_array().into_iter().flatten() {
+                    let addr = val(e, "/address").trim().to_owned();
+                    let norm = crate::avatar::normalize_email(&addr);
+                    if norm.is_empty() || seen.contains(&norm) {
+                        continue;
+                    }
+                    if name.to_lowercase().contains(&q) || norm.contains(&q) {
+                        seen.insert(norm);
+                        out.push((if name.is_empty() { addr.clone() } else { name.clone() }, addr));
+                        if out.len() >= limit {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+        }
+        // Supplement with recent senders from mail briefs so autocomplete also finds people you emailed with.
+        if account != crate::calendar::LOCAL {
+            for hit in self.rows(key(&["brief", account])).take(400) {
+                let v = self.unpack(&hit?.1)?;
+                let addr = val(&v, "/address").trim().to_owned();
+                let norm = crate::avatar::normalize_email(&addr);
+                if norm.is_empty() || seen.contains(&norm) {
+                    continue;
+                }
+                let name = val(&v, "/sender");
+                if name.to_lowercase().contains(&q) || norm.contains(&q) {
+                    seen.insert(norm);
+                    out.push((if name.is_empty() { addr.clone() } else { name }, addr));
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
     /// Remembered Calendar view (Day, Work week, Week, Month, Agenda; defaults to Month).
     pub fn calendar_view(&self) -> Result<crate::calendar::CalendarView> {
         Ok(match self.db.get(key(&["settings", "calendar-view"]))? {
@@ -5087,10 +5227,17 @@ impl Store {
                 skip -= 1;
                 continue;
             }
+            let (address, sender_name) = if kind == "people" {
+                (subtitle.clone(), title.clone())
+            } else {
+                (String::new(), String::new())
+            };
             out.push(Entry {
                 id: val(&v, "/id"),
                 title,
                 subtitle,
+                address,
+                sender_name,
                 ..Default::default()
             });
             if out.len() > PAGE {

@@ -596,6 +596,10 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
     if op == "autoconfig" {
         return io.emit(&autoconfig::lookup(&val(&data, "/email"))?);
     }
+    if op == "contact-photo" && data["config"]["provider"] == "proton-native" {
+        proton::wipe(&mut data["config"]);
+        return io.emit(&json!({"noPhoto":true}));
+    }
     if data["config"]["provider"] == "proton-native" {
         let result = proton::run(io, &data, env);
         proton::wipe(&mut data["config"]);
@@ -652,6 +656,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"ok":true}))
                 }
                 "attachments" if data["inline"] == true => io.emit(&g.inline_pictures(&val(&data, "/remote"))?),
+                "contact-photo" => fetch_graph_contact_photo(io, &mut g, &mut config, env, &data),
                 "schedule-state" => io.emit(&json!({"state":g.schedule_state(&val(&data,"/remote"))?})),
                 "cancel-schedule" => {
                     let deadline = data["deadline"].as_i64().ok_or("Missing cancellation deadline")?;
@@ -752,6 +757,9 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
             }
         }
         "imap" | "proton" => {
+            if op == "contact-photo" {
+                return fetch_imap_contact_photo(io, &mut config, env, &data);
+            }
             if op == "connect" && config["google"] == true {
                 config = google::sign_in(env, grant(&config)?)?;
             }
@@ -828,4 +836,191 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
         }
         _ => Err("Unknown mail provider.".into()),
     }
+}
+
+fn fetch_graph_contact_photo(
+    io: &mut Io,
+    g: &mut graph::Graph,
+    config: &mut Value,
+    env: &Env,
+    data: &Value,
+) -> Result<()> {
+    use base64::Engine;
+    let max_bytes = crate::avatar::MAX_PHOTO_BYTES;
+    let mut photo_g = graph::Graph::with_timeout(&val(config, "/oauth/accessToken"), env, 10);
+    let mut refreshed = false;
+
+    let mut get_with_retry = |path: &str| -> Result<graph::PhotoResponse> {
+        match photo_g.photo_bytes(path, max_bytes) {
+            Ok(resp) => Ok(resp),
+            Err(e) if !refreshed && graph::status_of(e.as_ref()) == Some(401) => {
+                refreshed = true;
+                io.refresh(config, false, |c| oauth::access(c, env))?;
+                let tok = val(config, "/oauth/accessToken");
+                *g = graph::Graph::new(&tok, env);
+                photo_g = graph::Graph::with_timeout(&tok, env, 10);
+                photo_g.photo_bytes(path, max_bytes)
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    let contact_id = val(data, "/contactId");
+    if !contact_id.is_empty() {
+        let path = format!("/me/contacts/{}/photo/$value", graph::quote(&contact_id));
+        match get_with_retry(&path)? {
+            graph::PhotoResponse::Bytes(bytes) => {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                return io.emit(&json!({"source":"contact","bytes":encoded}));
+            }
+            graph::PhotoResponse::Oversized => {
+                return io.emit(&json!({"noPhoto":true,"rejected":true}));
+            }
+            graph::PhotoResponse::NotFound => {}
+        }
+    }
+
+    let upn = val(data, "/directoryUpn");
+    if !upn.is_empty() {
+        let path = format!("/users/{}/photos/96x96/$value", graph::quote(&upn));
+        match get_with_retry(&path)? {
+            graph::PhotoResponse::Bytes(bytes) => {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                return io.emit(&json!({"source":"directory","bytes":encoded}));
+            }
+            graph::PhotoResponse::Oversized => {
+                return io.emit(&json!({"noPhoto":true,"rejected":true}));
+            }
+            graph::PhotoResponse::NotFound => {}
+        }
+    }
+
+    io.emit(&json!({"noPhoto":true}))
+}
+
+fn fetch_imap_contact_photo(
+    io: &mut Io,
+    config: &mut Value,
+    env: &Env,
+    data: &Value,
+) -> Result<()> {
+    use base64::Engine;
+    if val(config, "/provider") == "proton" {
+        return io.emit(&json!({"noPhoto":true}));
+    }
+    let email = val(data, "/email");
+    if email.trim().is_empty() {
+        return io.emit(&json!({"noPhoto":true}));
+    }
+    if config["google"] == true {
+        if let Some(bytes) =
+            google::contact_photo(io, config, env, &email, crate::avatar::MAX_PHOTO_BYTES)?
+        {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            return io.emit(&json!({"source":"contact","bytes":encoded}));
+        }
+        return io.emit(&json!({"noPhoto":true}));
+    }
+    if !val(config, "/carddavUrl").trim().is_empty() {
+        if let Some(bytes) =
+            carddav_contact_photo(config, env, &email, crate::avatar::MAX_PHOTO_BYTES)?
+        {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            return io.emit(&json!({"source":"contact","bytes":encoded}));
+        }
+    }
+    io.emit(&json!({"noPhoto":true}))
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn carddav_contact_photo(
+    config: &Value,
+    env: &Env,
+    email: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    use base64::Engine;
+    let url_str = val(config, "/carddavUrl");
+    let url_str = url_str.trim();
+    if url_str.is_empty() {
+        return Ok(None);
+    }
+    let target = crate::avatar::normalize_email(email);
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let user = val(config, "/username");
+    let pass = val(config, "/password");
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    let query = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<C:addressbook-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+  <D:prop>
+    <D:getetag/>
+    <C:address-data/>
+  </D:prop>
+  <C:filter>
+    <C:prop-filter name="EMAIL">
+      <C:text-match collation="i;unicode-casemap" match-type="equals">{}</C:text-match>
+    </C:prop-filter>
+  </C:filter>
+</C:addressbook-query>"#,
+        xml_escape(&target)
+    );
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(env.https_only)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .allow_non_standard_methods(true)
+        .timeout_connect(Some(std::time::Duration::from_secs(10)))
+        .timeout_global(Some(std::time::Duration::from_secs(10)))
+        .user_agent(concat!("Bareed/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into();
+    let req = ureq::http::Request::builder()
+        .method("REPORT")
+        .uri(url_str)
+        .header("Authorization", format!("Basic {basic}"))
+        .header("Depth", "1")
+        .header("Content-Type", "application/xml; charset=utf-8")
+        .body(query.into_bytes())?;
+    let mut resp = agent.run(req)?;
+    let status = resp.status().as_u16();
+    if matches!(status, 401 | 403 | 404) {
+        return Ok(None);
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("CardDAV server returned HTTP {status}.").into());
+    }
+    let body = resp
+        .body_mut()
+        .with_config()
+        .limit((max_bytes * 4).max(1024 * 1024) as u64)
+        .read_to_vec()?;
+    let text = String::from_utf8_lossy(&body);
+    let doc = match roxmltree::Document::parse(&text) {
+        Ok(d) => d,
+        Err(_) => return Ok(None),
+    };
+    for node in doc.descendants() {
+        if node.tag_name().name().eq_ignore_ascii_case("address-data") {
+            if let Some(vcard) = node.text() {
+                if crate::avatar::vcard_has_email(vcard, &target) {
+                    if let Some(photo) = crate::avatar::parse_vcard_photo(vcard) {
+                        if photo.len() <= max_bytes {
+                            return Ok(Some(photo));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
 }

@@ -66,6 +66,8 @@ const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(660);
 const IPC_GRANT_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Short IPC deadline for reading-pane inline picture fetches.
 const IPC_INLINE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Short IPC deadline for background contact/directory photo fetches.
+const IPC_AVATAR_TIMEOUT: Duration = Duration::from_secs(15);
 
 enum IpcLine {
     Line(zeroize::Zeroizing<Vec<u8>>),
@@ -109,6 +111,7 @@ fn ipc_read_timeout(config: &Value, request: &Value) -> Duration {
     }
     let _ = config;
     match val(request, "/op").as_str() {
+        "contact-photo" => IPC_AVATAR_TIMEOUT,
         "attachments" if request["inline"] == true => IPC_INLINE_TIMEOUT,
         "send" | "attachments" => IPC_TRANSFER_TIMEOUT,
         "connect" if request["grant"].is_object() => IPC_GRANT_CONNECT_TIMEOUT,
@@ -644,6 +647,17 @@ fn ipc_connect_timeout_keeps_660s_for_non_grant_and_90s_for_oauth_grant() {
 fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
     let mut t = Transport::open(s, c, req)?;
     checked(t.read()?)
+}
+
+/// Executes a single contact/directory photo fetch through the provider transport
+/// under the account lifecycle lock so concurrent account removal never races.
+pub(crate) fn provider_contact_photo(s: &Store, account: &str, req: Value) -> Result<Value> {
+    let lock = account_lock(&s.root, account);
+    let _shared = lock.read().unwrap_or_else(|e| e.into_inner());
+    let Some(config) = s.try_config(account)? else {
+        return Ok(json!({"noPhoto":true}));
+    };
+    call(s, &config, req)
 }
 fn required(v: &Value, path: &str) -> Result<String> {
     let s = val(v, path);
@@ -3777,9 +3791,47 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
             }
             if op == "remove-item" {
+                let removed_email = if kind == "people" {
+                    s.record(account, "people", &id)
+                        .ok()
+                        .map(|r| val(&r, "/emailAddresses/0/address"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 s.remove(account, &kind, &id)?;
+                if !removed_email.is_empty() {
+                    let _ = s.delete_cached_avatar(account, &removed_email);
+                }
             } else {
+                if kind == "people" {
+                    // Preserve or apply local contact photo without altering Graph payloads.
+                    if let Some(photo) = b.get("photoPng") {
+                        if let Some(s_val) = photo.as_str().filter(|p| !p.is_empty()) {
+                            v["photoPng"] = json!(s_val);
+                        } else if let Some(obj) = v.as_object_mut() {
+                            obj.remove("photoPng");
+                        }
+                    } else if let Some(cid) = b["id"].as_str().filter(|s| !s.is_empty()) {
+                        if let Ok(existing) = s.record(account, "people", cid) {
+                            if let Some(p) = existing["photoPng"].as_str().filter(|p| !p.is_empty()) {
+                                v["photoPng"] = json!(p);
+                            }
+                            if let Some(vc) = existing["vcard"].as_str().filter(|p| !p.is_empty()) {
+                                v["vcard"] = json!(vc);
+                            }
+                        }
+                    }
+                }
+                let saved_email = if kind == "people" {
+                    val(&v, "/emailAddresses/0/address")
+                } else {
+                    String::new()
+                };
                 s.save_item(account, &kind, v)?;
+                if !saved_email.is_empty() {
+                    let _ = s.delete_cached_avatar(account, &saved_email);
+                }
             }
         }
         "send" | "draft" => {

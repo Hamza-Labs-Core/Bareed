@@ -138,7 +138,61 @@ fn missing_item(e: &(dyn std::error::Error + 'static)) -> bool {
     e.downcast_ref::<Status>().is_some_and(|s| s.0 == 404 || s.1 == "ErrorItemNotFound")
 }
 
+/// Binary response from a Graph `/photo/$value` or `/photos/96x96/$value` endpoint.
+#[derive(Debug)]
+pub enum PhotoResponse {
+    Bytes(Vec<u8>),
+    NotFound,
+    Oversized,
+}
+
 impl Graph {
+    /// Downloads raw photo bytes from a Graph photo endpoint, capping reads at `max_bytes`.
+    /// 404 and 403 are treated as `NotFound` (definite "no photo").
+    /// 401 and 429/5xx are returned as `Status` errors so callers can refresh tokens or retry later.
+    pub fn photo_bytes(&self, path: &str, max_bytes: usize) -> Result<PhotoResponse> {
+        use std::io::Read;
+        let url = self.url(path)?;
+        let auth = format!("Bearer {}", self.token);
+        let resp = self
+            .agent
+            .get(&url)
+            .header("Authorization", &auth)
+            .call();
+        let mut r = match resp {
+            Ok(r) => r,
+            Err(ureq::Error::StatusCode(404 | 403)) => return Ok(PhotoResponse::NotFound),
+            Err(ureq::Error::StatusCode(code)) => return Err(Box::new(Status(code, String::new()))),
+            Err(e) => return Err(Box::new(e)),
+        };
+        let status = r.status().as_u16();
+        if status == 404 || status == 403 {
+            return Ok(PhotoResponse::NotFound);
+        }
+        if !(200..300).contains(&status) {
+            return Err(Box::new(Status(status, String::new())));
+        }
+        if let Some(len) = r
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            if len > max_bytes {
+                return Ok(PhotoResponse::Oversized);
+            }
+        }
+        let mut bytes = Vec::new();
+        r.body_mut()
+            .as_reader()
+            .take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > max_bytes {
+            return Ok(PhotoResponse::Oversized);
+        }
+        Ok(PhotoResponse::Bytes(bytes))
+    }
+
     pub fn new(token: &str, env: &Env) -> Self {
         Self::with_timeout(token, env, 60)
     }

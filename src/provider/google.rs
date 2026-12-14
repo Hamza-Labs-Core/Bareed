@@ -11,6 +11,138 @@ const UNAVAILABLE: &str =
 const EXPIRED: &str = "Google sign-in expired. Sign in again.";
 const AUTH: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const API: &str = "https://oauth2.googleapis.com";
+pub const PEOPLE_API: &str = "https://people.googleapis.com";
+
+/// Whether the Google OAuth token already carries a Contacts/People read scope.
+/// Bareed's Gmail sign-in currently requests only `https://mail.google.com/ openid email`
+/// while Google verification is pending; we never add new scopes automatically.
+pub fn has_contacts_scope(config: &Value) -> bool {
+    config["oauth"]["scope"]
+        .as_str()
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+        .any(|s| {
+            s == "https://www.googleapis.com/auth/contacts.readonly"
+                || s == "https://www.googleapis.com/auth/contacts"
+        })
+}
+
+/// Fetches a contact's photo from the Google People API ONLY when the account's
+/// already-granted OAuth scopes include Contacts access.
+pub fn contact_photo(
+    io: &mut Io,
+    config: &mut Value,
+    env: &Env,
+    email: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    if !has_contacts_scope(config) {
+        return Ok(None);
+    }
+    let target = crate::avatar::normalize_email(email);
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let people_base = if cfg!(test) && !env.https_only {
+        config["testEnv"]["people"]
+            .as_str()
+            .unwrap_or(PEOPLE_API)
+            .trim_end_matches('/')
+            .to_owned()
+    } else {
+        PEOPLE_API.to_owned()
+    };
+    with_auth(io, config, env, |cfg| {
+        use std::io::Read;
+        let token = val(cfg, "/oauth/accessToken");
+        let agent = net::http(10, env.https_only);
+        let search_url = format!("{people_base}/v1/people:searchContacts");
+        let mut resp = agent
+            .get(&search_url)
+            .header("Authorization", &format!("Bearer {token}"))
+            .query("query", &target)
+            .query("readMask", "emailAddresses,photos")
+            .call()?;
+        let status = resp.status().as_u16();
+        if status == 403 || status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("Google People API returned HTTP {status}.").into());
+        }
+        let body: Value = serde_json::from_slice(
+            &resp.body_mut().with_config().limit(1024 * 1024).read_to_vec()?,
+        )?;
+        let photo_url = body["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("person"))
+            .find(|person| {
+                person["emailAddresses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|e| crate::avatar::normalize_email(&val(e, "/value")) == target)
+            })
+            .and_then(|person| {
+                person["photos"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|p| p["default"] != true)
+                    .and_then(|p| p["url"].as_str())
+                    .map(str::to_owned)
+            });
+        let Some(photo_url) = photo_url else {
+            return Ok(None);
+        };
+        let parsed = url::Url::parse(&photo_url)?;
+        let allowed_host = if env.https_only {
+            parsed.scheme() == "https"
+                && parsed.host_str().is_some_and(|h| {
+                    h.eq_ignore_ascii_case("lh3.googleusercontent.com")
+                        || h.ends_with(".googleusercontent.com")
+                })
+        } else {
+            photo_url.starts_with(&people_base)
+        };
+        if !allowed_host {
+            return Ok(None);
+        }
+        let mut img_resp = agent
+            .get(&photo_url)
+            .header("Authorization", &format!("Bearer {token}"))
+            .call()?;
+        let img_status = img_resp.status().as_u16();
+        if img_status == 403 || img_status == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&img_status) {
+            return Err(format!("Google photo download returned HTTP {img_status}.").into());
+        }
+        if let Some(len) = img_resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        {
+            if len > max_bytes {
+                return Ok(None);
+            }
+        }
+        let mut bytes = Vec::new();
+        img_resp
+            .body_mut()
+            .as_reader()
+            .take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > max_bytes {
+            return Ok(None);
+        }
+        Ok(Some(bytes))
+    })
+}
 
 fn registration(id: &str, secret: &str) -> Result<(String, String)> {
     if id.trim().is_empty() || secret.trim().is_empty() {

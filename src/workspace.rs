@@ -1,15 +1,17 @@
 use crate::{
+    avatar::{self, AvatarLoader, ResolvedAvatar},
     calendar::{self, CalendarRange, CalendarView, Month},
     categories::{self, Category},
     store::{val, Account, Cursor, Entry, PAGE},
-    Agenda, AgendaRow, Attachment, CalAllDay, CalBar, CalBlock, CalCol, CalDay, CalSource,
-    CategoryChip, CategoryOption, ColorPreset, Desktop, Field, MiniDay, Nav, Result, Row,
-    ThreadItem,
+    Agenda, AgendaRow, Attachment, AutocompleteItem, CalAllDay, CalBar, CalBlock, CalCol, CalDay,
+    CalSource, CategoryChip, CategoryOption, ColorPreset, Desktop, Field, MiniDay, Nav,
+    RecipientChip, Result, Row, ThreadItem,
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use serde_json::{json, Value};
 use slint::{Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub fn color_presets() -> ModelRc<ColorPreset> {
     model(
@@ -139,6 +141,35 @@ pub fn change_field(fields: &mut [Field], i: usize, value: SharedString, model: 
         fields[i - 1].value = "Custom".into();
         model.set_row_data(i - 1, fields[i - 1].clone());
     }
+}
+
+fn split_display_and_email(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    if let (Some(lt), Some(gt)) = (trimmed.rfind('<'), trimmed.rfind('>')) {
+        if lt < gt {
+            let name = trimmed[..lt].trim().trim_matches('"').trim().to_owned();
+            let addr = trimmed[lt + 1..gt].trim().to_owned();
+            return (name, addr);
+        }
+    }
+    (String::new(), trimmed.to_owned())
+}
+
+fn parse_recipient_entries(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for part in raw.split([',', ';']) {
+        let (name, addr) = split_display_and_email(part);
+        let norm = avatar::normalize_email(&addr);
+        if norm.contains('@')
+            && !norm.starts_with('@')
+            && !norm.ends_with('@')
+            && seen.insert(norm)
+        {
+            out.push((name, addr));
+        }
+    }
+    out
 }
 
 fn time_fields(at: &Value) -> Vec<Field> {
@@ -463,6 +494,24 @@ pub struct Workspace {
     /// when it opened: its kind and id.
     delete_target: Option<(String, String)>,
     recent_moves: std::collections::HashMap<String, Vec<String>>,
+    /// Background avatar loader (bounded concurrency, encrypted cache, deduplicated).
+    pub avatars: Option<Arc<AvatarLoader>>,
+    /// "Show contact photos" preference (default ON).
+    pub show_contact_photos: bool,
+    /// UI-thread cache of resolved avatars keyed by `(account, normalized_email)`.
+    avatar_cache: std::collections::HashMap<(String, String), ResolvedAvatar>,
+    /// Normalized email currently shown in the reading-pane / People detail avatar.
+    reading_avatar_addr: String,
+    reading_avatar_name: String,
+    /// Pending local contact photo change in the open Contact dialog:
+    /// `None` = untouched, `Some("")` = cleared, `Some(b64)` = new PNG bytes.
+    contact_photo_png: Option<String>,
+    /// Active compose autocomplete field (`0=To, 1=Cc, 2=Bcc`, `-1=none`).
+    autocomplete_field: i32,
+    autocomplete_candidates: Vec<(String, String)>,
+    /// Last reported scroll viewport of the message/people list.
+    viewport_top: f32,
+    viewport_height: f32,
 }
 fn check_draft_action(section: &str, action: &str, pending: usize, stale: bool) -> Result<()> {
     // Only Drafts actions touch a draft; Edit elsewhere opens other items.
@@ -572,12 +621,418 @@ impl Workspace {
             cursor_view: String::new(),
             delete_target: None,
             recent_moves: Default::default(),
+            avatars: None,
+            show_contact_photos: true,
+            avatar_cache: Default::default(),
+            reading_avatar_addr: String::new(),
+            reading_avatar_name: String::new(),
+            contact_photo_png: None,
+            autocomplete_field: -1,
+            autocomplete_candidates: Vec::new(),
+            viewport_top: 0.0,
+            viewport_height: 0.0,
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
     }
     pub fn current(&self) -> &Account {
         self.accounts.get(self.account).unwrap_or(&self.local)
+    }
+    /// Connects the background avatar loader and initial "Show contact photos" setting.
+    pub fn set_avatars(&mut self, loader: Arc<AvatarLoader>, show_contact_photos: bool, ui: &Desktop) {
+        self.avatars = Some(loader);
+        self.show_contact_photos = show_contact_photos;
+        ui.set_show_contact_photos(show_contact_photos);
+    }
+    /// Toggles "Show contact photos" and quietly updates all visible avatar slots.
+    pub fn set_show_contact_photos(&mut self, on: bool, ui: &Desktop) {
+        self.show_contact_photos = on;
+        ui.set_show_contact_photos(on);
+        if let Some(loader) = &self.avatars {
+            loader.set_enabled(on);
+        }
+        if !on {
+            self.avatar_cache.clear();
+            self.refresh_all_visible_avatars(ui);
+        } else {
+            self.request_visible_avatars();
+        }
+    }
+    /// Updates the currently visible viewport of the message/people list and queues visible rows.
+    pub fn set_list_viewport(&mut self, top: f32, height: f32) {
+        self.viewport_top = top.max(0.0);
+        self.viewport_height = height.max(0.0);
+        self.request_visible_avatars();
+    }
+    fn resolve_ui_avatar(&self, account: &str, name: &str, address: &str) -> ResolvedAvatar {
+        let norm = avatar::normalize_email(address);
+        if !self.show_contact_photos || norm.is_empty() {
+            return ResolvedAvatar::initials_only(name, address);
+        }
+        let key = (account.to_owned(), norm);
+        if let Some(cached) = self.avatar_cache.get(&key) {
+            return cached.clone();
+        }
+        if let Some(loader) = &self.avatars {
+            if let Some(cached) = loader.get_cached(account, name, address) {
+                return cached;
+            }
+        }
+        ResolvedAvatar::initials_only(name, address)
+    }
+    fn entry_avatar_target(&self, e: &Entry) -> Option<(String, String)> {
+        match self.section.as_str() {
+            "Mail" => {
+                let addr = if !e.address.is_empty() {
+                    e.address.clone()
+                } else {
+                    e.subtitle.clone()
+                };
+                let name = if !e.sender_name.is_empty() {
+                    e.sender_name.clone()
+                } else {
+                    e.subtitle.clone()
+                };
+                Some((name, addr))
+            }
+            "People" => Some((e.title.clone(), if !e.address.is_empty() { e.address.clone() } else { e.subtitle.clone() })),
+            _ => None,
+        }
+    }
+    /// Computes visible row indices (plus a small overscan) and submits them to the bounded loader.
+    pub fn request_visible_avatars(&self) {
+        if !self.show_contact_photos {
+            return;
+        }
+        let Some(loader) = &self.avatars else {
+            return;
+        };
+        let acct = self.current().id.clone();
+        let mut targets: Vec<(String, String)> = Vec::new();
+        if !self.reading_avatar_addr.is_empty() {
+            targets.push((self.reading_avatar_name.clone(), self.reading_avatar_addr.clone()));
+        }
+        if matches!(self.section.as_str(), "Mail" | "People") && !self.entries.is_empty() {
+            let mut y = 0.0f32;
+            let top = self.viewport_top;
+            let bottom = if self.viewport_height > 0.0 {
+                top + self.viewport_height + 240.0
+            } else {
+                1600.0
+            };
+            let min_y = (top - 240.0).max(0.0);
+            for e in &self.entries {
+                let h = if self.section == "Mail" {
+                    (if e.child { 58.0 } else { 76.0 }) + if e.categories.is_empty() { 0.0 } else { 22.0 }
+                } else {
+                    60.0
+                };
+                if y + h >= min_y && y <= bottom {
+                    if let Some((name, addr)) = self.entry_avatar_target(e) {
+                        if !addr.is_empty() {
+                            targets.push((name, addr));
+                        }
+                    }
+                }
+                y += h;
+            }
+        }
+        for m in &self.thread {
+            let addr = val(m, "/address");
+            if !addr.is_empty() {
+                targets.push((val(m, "/sender"), addr));
+            }
+        }
+        for (name, addr) in &self.autocomplete_candidates {
+            if !addr.is_empty() {
+                targets.push((name.clone(), addr.clone()));
+            }
+        }
+        if !targets.is_empty() {
+            loader.request_visible(&acct, &targets);
+        }
+    }
+    /// Quietly replaces initials with a loaded photo across list rows, reading pane,
+    /// thread cards, recipient chips and compose autocomplete without re-laying out the list.
+    pub fn apply_avatar(&mut self, account: &str, address: &str, resolved: ResolvedAvatar, ui: &Desktop) {
+        let norm = avatar::normalize_email(address);
+        if norm.is_empty() {
+            return;
+        }
+        if !self.show_contact_photos {
+            return;
+        }
+        self.avatar_cache.insert((account.to_owned(), norm.clone()), resolved.clone());
+        if self.current().id != account {
+            return;
+        }
+        let photo = resolved.slint_image();
+        let has_photo = resolved.photo.is_some();
+        let bg = resolved.slint_bg();
+        let fg = resolved.slint_fg();
+        // 1. Patch matching rows in-place via VecModel::set_row_data (no scroll jump, no flicker).
+        if let Some(vec_model) = ui.get_rows().as_any().downcast_ref::<VecModel<Row>>() {
+            for (idx, e) in self.entries.iter().enumerate() {
+                if let Some((name, addr)) = self.entry_avatar_target(e) {
+                    if avatar::normalize_email(&addr) == norm {
+                        if let Some(mut row) = vec_model.row_data(idx) {
+                            row.avatar_photo = photo.clone();
+                            row.has_avatar_photo = has_photo;
+                            row.avatar_initials = avatar::initials(&name, &addr).into();
+                            row.avatar_bg = bg;
+                            row.avatar_fg = fg;
+                            vec_model.set_row_data(idx, row);
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Patch reading-pane / People detail header avatar.
+        if self.reading_avatar_addr == norm {
+            ui.set_reading_avatar_photo(photo.clone());
+            ui.set_reading_has_avatar_photo(has_photo);
+            ui.set_reading_avatar_initials(avatar::initials(&self.reading_avatar_name, &norm).into());
+            ui.set_reading_avatar_bg(bg);
+            ui.set_reading_avatar_fg(fg);
+        }
+        // 3. Patch ThreadCard avatars in-place.
+        let focus = ui.get_thread_focus();
+        if focus >= 0 {
+            let at = focus as usize;
+            if let Some(before) = ui.get_thread_before().as_any().downcast_ref::<VecModel<ThreadItem>>() {
+                for (i, m) in self.thread.iter().take(at).enumerate() {
+                    if avatar::normalize_email(&val(m, "/address")) == norm {
+                        if let Some(mut card) = before.row_data(i) {
+                            card.avatar_photo = photo.clone();
+                            card.has_avatar_photo = has_photo;
+                            card.avatar_bg = bg;
+                            card.avatar_fg = fg;
+                            before.set_row_data(i, card);
+                        }
+                    }
+                }
+            }
+            if let Some(after) = ui.get_thread_after().as_any().downcast_ref::<VecModel<ThreadItem>>() {
+                for (i, m) in self.thread.iter().skip(at + 1).enumerate() {
+                    if avatar::normalize_email(&val(m, "/address")) == norm {
+                        if let Some(mut card) = after.row_data(i) {
+                            card.avatar_photo = photo.clone();
+                            card.has_avatar_photo = has_photo;
+                            card.avatar_bg = bg;
+                            card.avatar_fg = fg;
+                            after.set_row_data(i, card);
+                        }
+                    }
+                }
+            }
+        }
+        // 4. Patch Compose recipient chips and autocomplete suggestions in-place.
+        if ui.get_form() == "New message" {
+            if let Some(chips) = ui.get_recipient_chips().as_any().downcast_ref::<VecModel<RecipientChip>>() {
+                for i in 0..chips.row_count() {
+                    if let Some(mut chip) = chips.row_data(i) {
+                        if avatar::normalize_email(chip.address.as_str()) == norm {
+                            chip.avatar_photo = photo.clone();
+                            chip.has_avatar_photo = has_photo;
+                            chip.avatar_bg = bg;
+                            chip.avatar_fg = fg;
+                            chips.set_row_data(i, chip);
+                        }
+                    }
+                }
+            }
+            if let Some(sugs) = ui.get_autocomplete_items().as_any().downcast_ref::<VecModel<AutocompleteItem>>() {
+                for i in 0..sugs.row_count() {
+                    if let Some(mut sug) = sugs.row_data(i) {
+                        if avatar::normalize_email(sug.address.as_str()) == norm {
+                            sug.avatar_photo = photo.clone();
+                            sug.has_avatar_photo = has_photo;
+                            sug.avatar_bg = bg;
+                            sug.avatar_fg = fg;
+                            sugs.set_row_data(i, sug);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn refresh_all_visible_avatars(&self, ui: &Desktop) {
+        let acct = self.current().id.clone();
+        if let Some(vec_model) = ui.get_rows().as_any().downcast_ref::<VecModel<Row>>() {
+            for (idx, e) in self.entries.iter().enumerate() {
+                if let Some((name, addr)) = self.entry_avatar_target(e) {
+                    let av = self.resolve_ui_avatar(&acct, &name, &addr);
+                    if let Some(mut row) = vec_model.row_data(idx) {
+                        row.avatar_photo = av.slint_image();
+                        row.has_avatar_photo = av.photo.is_some();
+                        row.avatar_initials = av.initials.as_str().into();
+                        row.avatar_bg = av.slint_bg();
+                        row.avatar_fg = av.slint_fg();
+                        vec_model.set_row_data(idx, row);
+                    }
+                }
+            }
+        }
+        if !self.reading_avatar_addr.is_empty() {
+            let av = self.resolve_ui_avatar(&acct, &self.reading_avatar_name, &self.reading_avatar_addr);
+            ui.set_reading_avatar_photo(av.slint_image());
+            ui.set_reading_has_avatar_photo(av.photo.is_some());
+            ui.set_reading_avatar_initials(av.initials.as_str().into());
+            ui.set_reading_avatar_bg(av.slint_bg());
+            ui.set_reading_avatar_fg(av.slint_fg());
+        }
+        if ui.get_form() == "New message" {
+            self.refresh_recipient_chips(ui);
+        }
+    }
+    /// Parses completed addresses in `To` / `Cc` / `Bcc` into `RecipientChip`s with avatars.
+    pub fn refresh_recipient_chips(&self, ui: &Desktop) {
+        let acct = self.current().id.clone();
+        let mut chips = Vec::new();
+        let mut to_fetch = Vec::new();
+        for fi in 0..3 {
+            let Some(f) = self.fields.get(fi) else { continue };
+            for (name, addr) in parse_recipient_entries(f.value.as_str()) {
+                let av = self.resolve_ui_avatar(&acct, &name, &addr);
+                to_fetch.push((name.clone(), addr.clone()));
+                chips.push(RecipientChip {
+                    field_index: fi as i32,
+                    name: name.into(),
+                    address: addr.into(),
+                    avatar_photo: av.slint_image(),
+                    has_avatar_photo: av.photo.is_some(),
+                    avatar_initials: av.initials.as_str().into(),
+                    avatar_bg: av.slint_bg(),
+                    avatar_fg: av.slint_fg(),
+                });
+            }
+        }
+        ui.set_recipient_chips(model(chips));
+        if self.show_contact_photos {
+            if let Some(loader) = &self.avatars {
+                if !to_fetch.is_empty() {
+                    loader.request_visible(&acct, &to_fetch);
+                }
+            }
+        }
+    }
+    /// Returns the active compose autocomplete query if `field_idx` is To/Cc/Bcc in `New message`.
+    pub fn compose_autocomplete_query(&self, field_idx: usize, ui: &Desktop) -> Option<String> {
+        if ui.get_form() != "New message" || field_idx >= 3 {
+            return None;
+        }
+        let text = self.fields.get(field_idx)?.value.as_str();
+        let tail = text.rsplit([',', ';']).next().unwrap_or("").trim();
+        if tail.is_empty() || tail.contains('@') && tail.contains(' ') {
+            return None;
+        }
+        Some(tail.to_owned())
+    }
+    /// Installs compose autocomplete suggestions with their avatars and queues photo fetches.
+    pub fn set_autocomplete(&mut self, field: i32, items: Vec<(String, String)>, ui: &Desktop) {
+        if ui.get_form() != "New message" {
+            self.autocomplete_field = -1;
+            self.autocomplete_candidates.clear();
+            ui.set_autocomplete_field(-1);
+            ui.set_autocomplete_items(model(vec![]));
+            return;
+        }
+        let acct = self.current().id.clone();
+        self.autocomplete_field = if items.is_empty() { -1 } else { field };
+        self.autocomplete_candidates = items.clone();
+        let rows: Vec<AutocompleteItem> = items
+            .iter()
+            .map(|(name, addr)| {
+                let av = self.resolve_ui_avatar(&acct, name, addr);
+                AutocompleteItem {
+                    name: name.clone().into(),
+                    address: addr.clone().into(),
+                    avatar_photo: av.slint_image(),
+                    has_avatar_photo: av.photo.is_some(),
+                    avatar_initials: av.initials.as_str().into(),
+                    avatar_bg: av.slint_bg(),
+                    avatar_fg: av.slint_fg(),
+                }
+            })
+            .collect();
+        ui.set_autocomplete_field(self.autocomplete_field);
+        ui.set_autocomplete_items(model(rows));
+        if self.show_contact_photos {
+            if let Some(loader) = &self.avatars {
+                if !items.is_empty() {
+                    loader.request_visible(&acct, &items);
+                }
+            }
+        }
+    }
+    /// Removes a recipient chip from compose field `field_idx` (`0=To, 1=Cc, 2=Bcc`).
+    pub fn remove_recipient(&mut self, field_idx: usize, address: &str, ui: &Desktop) {
+        if ui.get_form() != "New message" || field_idx >= 3 || field_idx >= self.fields.len() {
+            return;
+        }
+        let target = avatar::normalize_email(address);
+        let kept: Vec<String> = self.fields[field_idx]
+            .value
+            .as_str()
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|entry| {
+                let (_, addr) = split_display_and_email(entry);
+                avatar::normalize_email(&addr) != target
+            })
+            .map(str::to_owned)
+            .collect();
+        let next: SharedString = kept.join(", ").into();
+        change_field(&mut self.fields, field_idx, next, ui.get_fields());
+        ui.get_fields().set_row_data(field_idx, self.fields[field_idx].clone());
+        self.refresh_recipient_chips(ui);
+    }
+    /// Accepts a compose autocomplete suggestion into field `field_idx` (`0=To, 1=Cc, 2=Bcc`).
+    pub fn pick_autocomplete(&mut self, field_idx: usize, address: &str, ui: &Desktop) {
+        if ui.get_form() != "New message" || field_idx >= 3 || field_idx >= self.fields.len() {
+            return;
+        }
+        let current = self.fields[field_idx].value.to_string();
+        let mut parts: Vec<String> = current
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !parts.is_empty() {
+            parts.pop();
+        }
+        let target = avatar::normalize_email(address);
+        if !parts.iter().any(|p| avatar::normalize_email(&split_display_and_email(p).1) == target) {
+            parts.push(address.trim().to_owned());
+        }
+        let next: SharedString = parts.join(", ").into();
+        change_field(&mut self.fields, field_idx, next, ui.get_fields());
+        ui.get_fields().set_row_data(field_idx, self.fields[field_idx].clone());
+        self.set_autocomplete(-1, vec![], ui);
+        self.refresh_recipient_chips(ui);
+    }
+    /// Stages or clears a local contact photo in the open Contact dialog.
+    pub fn set_contact_photo(&mut self, png_b64: Option<String>, ui: &Desktop) {
+        match png_b64 {
+            Some(b64) if !b64.is_empty() => {
+                if let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64) {
+                    if let Ok(decoded) = avatar::decode_photo(&bytes) {
+                        ui.set_contact_photo_preview(decoded.to_slint_image());
+                        ui.set_contact_has_photo(true);
+                        self.contact_photo_png = Some(b64);
+                        return;
+                    }
+                }
+                ui.set_status("Choose a JPEG or PNG photo up to 256 KB.".into());
+            }
+            _ => {
+                self.contact_photo_png = Some(String::new());
+                ui.set_contact_has_photo(false);
+                ui.set_contact_photo_preview(slint::Image::default());
+            }
+        }
     }
     /// A mail sync for `account` went to the background.
     pub fn sync_started(&mut self, account: &str, ui: &Desktop) {
@@ -1852,25 +2307,39 @@ impl Workspace {
         if entries != self.entries || self.row_style.0 != self.expanded || self.row_style.1 != master
             || ui.get_rows().row_count() != entries.len()
         {
+            let acct = self.current().id.clone();
             ui.set_rows(model(
                 entries
                     .iter()
-                    .map(|e| Row {
-                        title: e.title.clone().into(),
-                        subtitle: e.subtitle.clone().into(),
-                        meta: e.meta.clone().into(),
-                        unread: e.unread,
-                        preview: e.preview.clone().into(),
-                        count: e.count.min(i32::MAX as usize) as i32,
-                        child: e.child,
-                        expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
-                        chips: row_chips(&e.categories, &master),
+                    .map(|e| {
+                        let (show_avatar, av) = match self.entry_avatar_target(e) {
+                            Some((name, addr)) => (true, self.resolve_ui_avatar(&acct, &name, &addr)),
+                            None => (false, ResolvedAvatar::initials_only("", "")),
+                        };
+                        Row {
+                            title: e.title.clone().into(),
+                            subtitle: e.subtitle.clone().into(),
+                            meta: e.meta.clone().into(),
+                            unread: e.unread,
+                            preview: e.preview.clone().into(),
+                            count: e.count.min(i32::MAX as usize) as i32,
+                            child: e.child,
+                            expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
+                            chips: row_chips(&e.categories, &master),
+                            show_avatar,
+                            avatar_photo: av.slint_image(),
+                            has_avatar_photo: av.photo.is_some(),
+                            avatar_initials: av.initials.as_str().into(),
+                            avatar_bg: av.slint_bg(),
+                            avatar_fg: av.slint_fg(),
+                        }
                     })
                     .collect(),
             ));
             self.row_style = (self.expanded.clone(), master);
         }
         self.entries = entries;
+        self.request_visible_avatars();
         let idx = self
             .entries
             .iter()
@@ -2326,9 +2795,45 @@ impl Workspace {
             };
         }
         ui.set_subject(title.into());
-        ui.set_sender(sender.into());
+        ui.set_sender(sender.clone().into());
         ui.set_info(info.into());
         ui.set_body(body.into());
+        // Update reading-pane / People detail header avatar.
+        let (show_reading_avatar, detail_name, detail_addr) = if self.entries.get(i).is_some() {
+            match self.kind() {
+                "Mail" if self.selected.is_object() => (
+                    true,
+                    sender.clone(),
+                    val(&self.selected, "/from/emailAddress/address"),
+                ),
+                "people" if self.selected.is_object() => (
+                    true,
+                    val(&self.selected, "/displayName"),
+                    val(&self.selected, "/emailAddresses/0/address"),
+                ),
+                _ => (false, String::new(), String::new()),
+            }
+        } else {
+            (false, String::new(), String::new())
+        };
+        self.reading_avatar_addr = avatar::normalize_email(&detail_addr);
+        self.reading_avatar_name = detail_name.clone();
+        if show_reading_avatar {
+            let acct = self.current().id.clone();
+            let av = self.resolve_ui_avatar(&acct, &detail_name, &detail_addr);
+            ui.set_show_reading_avatar(true);
+            ui.set_reading_avatar_photo(av.slint_image());
+            ui.set_reading_has_avatar_photo(av.photo.is_some());
+            ui.set_reading_avatar_initials(av.initials.as_str().into());
+            ui.set_reading_avatar_bg(av.slint_bg());
+            ui.set_reading_avatar_fg(av.slint_fg());
+            self.request_visible_avatars();
+        } else {
+            ui.set_show_reading_avatar(false);
+            ui.set_reading_has_avatar_photo(false);
+            ui.set_reading_avatar_photo(slint::Image::default());
+            ui.set_reading_avatar_initials("".into());
+        }
         if self.selected_id != prev_id || self.selected_id.is_empty() {
             ui.set_cat_menu_open(false);
         } else if ui.get_cat_menu_open() && self.section == "Mail" {
@@ -2451,6 +2956,16 @@ impl Workspace {
         self.attaching = 0;
         ui.set_form_attach(false);
         ui.set_form_files(model(vec![]));
+        ui.set_recipient_chips(model(vec![]));
+        self.autocomplete_field = -1;
+        self.autocomplete_candidates.clear();
+        ui.set_autocomplete_field(-1);
+        ui.set_autocomplete_items(model(vec![]));
+        self.contact_photo_png = None;
+        ui.set_form_contact_photo(false);
+        ui.set_contact_has_photo(false);
+        ui.set_contact_photo_preview(slint::Image::default());
+        ui.set_contact_photo_initials("".into());
     }
     pub fn close_form(&mut self, ui: &Desktop) {
         if !self.cancel_sign_in(ui) {
@@ -2470,6 +2985,16 @@ impl Workspace {
         self.attaching = 0;
         ui.set_form_attach(false);
         ui.set_form_files(model(vec![]));
+        ui.set_recipient_chips(model(vec![]));
+        self.autocomplete_field = -1;
+        self.autocomplete_candidates.clear();
+        ui.set_autocomplete_field(-1);
+        ui.set_autocomplete_items(model(vec![]));
+        self.contact_photo_png = None;
+        ui.set_form_contact_photo(false);
+        ui.set_contact_has_photo(false);
+        ui.set_contact_photo_preview(slint::Image::default());
+        ui.set_contact_photo_initials("".into());
         ui.set_fields(model(vec![]));
         ui.set_form("".into());
         ui.set_editor_body("".into());
@@ -3159,6 +3684,7 @@ impl Workspace {
                 ui.set_has_quote(self.draft_base["quoteSource"].is_string() || self.draft_base["quoted"] == true);
                 ui.set_form_attach(true);
                 self.show_compose_files(ui);
+                self.refresh_recipient_chips(ui);
                 if action == "Forward" {
                     let skipped: Vec<String> = v["attachmentsSkipped"]
                         .as_array()
@@ -3369,6 +3895,20 @@ impl Workspace {
                     }
                 }
                 self.dialog(ui, name, fields, None, &["Cancel", "Save"]);
+                if name == "Contact" {
+                    let cname = val(&v, "/displayName");
+                    let caddr = val(&v, "/emailAddresses/0/address");
+                    ui.set_form_contact_photo(true);
+                    ui.set_contact_photo_initials(avatar::initials(&cname, &caddr).into());
+                    if let Some(b64) = v["photoPng"].as_str().filter(|s| !s.is_empty()) {
+                        if let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64) {
+                            if let Ok(decoded) = avatar::decode_photo(&bytes) {
+                                ui.set_contact_photo_preview(decoded.to_slint_image());
+                                ui.set_contact_has_photo(true);
+                            }
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -3744,7 +4284,18 @@ impl Workspace {
                 body["sendResponse"] = json!(f(2) != "No");
                 return Ok(Some(json!({"op":"rsvp","body":body})));
             }
-            "Contact" => json!({"name":f(0),"email":f(1),"company":f(2)}),
+            "Contact" => {
+                let email = f(1);
+                let mut body = json!({"name":f(0),"email":email,"company":f(2)});
+                if let Some(photo) = &self.contact_photo_png {
+                    body["photoPng"] = json!(photo);
+                }
+                if let Some(loader) = &self.avatars {
+                    loader.invalidate(&self.current().id, &email);
+                }
+                self.avatar_cache.remove(&(self.current().id.clone(), avatar::normalize_email(&email)));
+                body
+            }
             "Task" => {
                 json!({"title":f(0),"due":f(1),"done":!self.editing.is_empty()&&self.selected["status"]=="completed"})
             }
@@ -4410,6 +4961,7 @@ impl Workspace {
             ui.set_focus_open(true);
             return;
         };
+        let acct = self.current().id.clone();
         let folders = &self.current().folders;
         let card = |m: &Value| {
             let date = chrono::DateTime::parse_from_rfc3339(&val(m, "/date"))
@@ -4419,13 +4971,21 @@ impl Workspace {
             let place = folders.iter().find(|f| f.0 == folder).map(|f| f.1.clone()).unwrap_or_default();
             let info = if place.is_empty() { date } else { format!("{date} · {place}") };
             let text = val(m, "/text");
+            let sender_name = val(m, "/sender");
+            let sender_addr = val(m, "/address");
+            let av = self.resolve_ui_avatar(&acct, &sender_name, &sender_addr);
             ThreadItem {
-                sender: val(m, "/sender").into(),
+                sender: sender_name.into(),
                 info: info.into(),
                 preview: text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect::<String>().into(),
                 text: text.into(),
                 open: self.thread_open.contains(&val(m, "/id")),
                 unread: m["read"] != true,
+                avatar_photo: av.slint_image(),
+                has_avatar_photo: av.photo.is_some(),
+                avatar_initials: av.initials.as_str().into(),
+                avatar_bg: av.slint_bg(),
+                avatar_fg: av.slint_fg(),
             }
         };
         let before: Vec<ThreadItem> = items[..at].iter().map(card).collect();
@@ -5631,6 +6191,7 @@ mod list_target_tests {
                 child: false,
                 expanded: false,
                 chips: model(vec![]),
+                ..Default::default()
             }]));
             ui.set_picked(0);
             ui.set_subject("Focused mail".into());

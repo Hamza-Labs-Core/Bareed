@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod attachments;
 mod autoreply;
+mod avatar;
 mod calendar;
 mod categories;
 mod compose;
@@ -51,7 +52,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { #[edition = "1.19"] export {Desktop, Toolbar, Tool, Row, Nav, Field, CalDay, CalBar, CalCol, CalAllDay, CalBlock, AgendaRow, MiniDay, Agenda, CalSource, Attachment, ThreadItem, BodyBlock, BodyCell, CategoryChip, CategoryOption, ColorPreset, KeyHelp} from "src/ui/desktop.slint"; }
+slint::slint! { #[edition = "1.19"] export {Desktop, Toolbar, Tool, Row, Nav, Field, CalDay, CalBar, CalCol, CalAllDay, CalBlock, AgendaRow, MiniDay, Agenda, CalSource, Attachment, ThreadItem, BodyBlock, BodyCell, CategoryChip, CategoryOption, ColorPreset, KeyHelp, RecipientChip, AutocompleteItem} from "src/ui/desktop.slint"; }
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -1042,22 +1043,24 @@ fn start() -> Result<()> {
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
             let cal_view = store.calendar_view()?;
+            let show_contact_photos = store.show_contact_photos()?;
             #[cfg(windows)]
             let dark = windows_dark();
             #[cfg(unix)]
             let dark = false;
-            Ok((resolved_root, store, accounts, local_categories, theme, dark, (sync, conversations, focused, cal_view)))
+            Ok((resolved_root, store, accounts, local_categories, theme, dark, (sync, conversations, focused, cal_view, show_contact_photos)))
         })()
         .map_err(|e| startup_message(e.as_ref()));
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => ui.set_status(e.into()),
-            Ok((resolved_root, store, accounts, local_categories, theme, system_dark, (sync, conversations, focused, cal_view))) => {
+            Ok((resolved_root, store, accounts, local_categories, theme, system_dark, (sync, conversations, focused, cal_view, show_contact_photos))) => {
                 update::bind(&ui, installed, resolved_root);
                 SYSTEM_DARK.with(|c| c.set(system_dark));
                 ui.set_sync_minutes(sync);
                 ui.set_conversations(conversations);
                 ui.set_focused_enabled(focused);
                 ui.set_cal_view(cal_view.as_str().into());
+                ui.set_show_contact_photos(show_contact_photos);
                 // Mail stored before conversations were kept joins the index
                 // once, off the UI thread; lists group as soon as it is done.
                 let indexer = store.clone();
@@ -1128,14 +1131,16 @@ fn start() -> Result<()> {
                                     mode.strip_prefix("conversations:"),
                                     mode.strip_prefix("focused:"),
                                     mode.strip_prefix("cal-view:"),
+                                    mode.strip_prefix("contact-photos:"),
                                 ) {
-                                    (Some(n), _, _, _) => n
+                                    (Some(n), _, _, _, _) => n
                                         .parse()
                                         .map_err(|_| "Unsupported sync interval".into())
                                         .and_then(|n| settings_store.set_sync_minutes(n)),
-                                    (_, Some(on), _, _) => settings_store.set_conversations_view(on == "1"),
-                                    (_, _, Some(on), _) => settings_store.set_focused_inbox(on == "1"),
-                                    (_, _, _, Some(v)) => settings_store.set_calendar_view(calendar::CalendarView::parse(v)),
+                                    (_, Some(on), _, _, _) => settings_store.set_conversations_view(on == "1"),
+                                    (_, _, Some(on), _, _) => settings_store.set_focused_inbox(on == "1"),
+                                    (_, _, _, Some(v), _) => settings_store.set_calendar_view(calendar::CalendarView::parse(v)),
+                                    (_, _, _, _, Some(on)) => settings_store.set_show_contact_photos(on == "1"),
                                     _ => settings_store.set_theme(&mode),
                                 };
                                 if let Err(error) = saved {
@@ -1205,8 +1210,19 @@ fn start() -> Result<()> {
                 workers(renames.clone(), store.clone(), toggle_rx, ui.as_weak(), 1);
                 workers(renames, store.clone(), rx, ui.as_weak(), 2);
                 let reader = reader::Reader::new(store.clone(), ui.as_weak());
+                let avatar_ui = ui.as_weak();
+                let avatars = Arc::new(avatar::AvatarLoader::new(
+                    store.clone(),
+                    show_contact_photos,
+                    move |acct, addr, resolved| {
+                        let _ = avatar_ui.upgrade_in_event_loop(move |ui| {
+                            with_state(|w| w.apply_avatar(&acct, &addr, resolved, &ui));
+                        });
+                    },
+                ));
                 match Workspace::new(reader, accounts) {
                     Ok(mut w) => {
+                        w.set_avatars(avatars, show_contact_photos, &ui);
                         w.set_local_categories(local_categories);
                         w.conversations = conversations;
                         w.focused_enabled = focused;
@@ -1303,10 +1319,111 @@ fn start() -> Result<()> {
             }
         }
     });
+    ui.on_toggle_contact_photos({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) {
+                    return;
+                }
+                with_state(|w| w.set_show_contact_photos(on, &ui));
+                let _ = theme_tx.send(format!("contact-photos:{}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_list_viewport({
+        move |top, height| {
+            with_state(|w| w.set_list_viewport(top, height));
+        }
+    });
+    ui.on_remove_recipient({
+        let weak = ui.as_weak();
+        move |field_idx, addr| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| w.remove_recipient(field_idx.max(0) as usize, &addr, &ui));
+            }
+        }
+    });
+    ui.on_pick_autocomplete({
+        let weak = ui.as_weak();
+        move |field_idx, addr| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| w.pick_autocomplete(field_idx.max(0) as usize, &addr, &ui));
+            }
+        }
+    });
+    ui.on_pick_contact_photo({
+        let weak = ui.as_weak();
+        move |choose| {
+            let Some(ui) = weak.upgrade() else { return };
+            if !choose {
+                with_state(|w| w.set_contact_photo(None, &ui));
+                return;
+            }
+            let dialog = rfd::AsyncFileDialog::new()
+                .set_title("Choose contact photo")
+                .add_filter("Images", &["png", "jpg", "jpeg"])
+                .set_parent(&ui.window().window_handle())
+                .pick_file();
+            let weak = ui.as_weak();
+            std::thread::spawn(move || {
+                use base64::Engine;
+                use std::io::Read;
+                let Some(file) = attachments::block_on(dialog) else { return };
+                let mut bytes = Vec::new();
+                let encoded = std::fs::File::open(file.path())
+                    .ok()
+                    .and_then(|f| {
+                        f.take((avatar::MAX_PHOTO_BYTES + 1) as u64)
+                            .read_to_end(&mut bytes)
+                            .ok()?;
+                        let decoded = avatar::decode_photo(&bytes).ok()?;
+                        let png = avatar::encode_png(&decoded).ok()?;
+                        Some(base64::engine::general_purpose::STANDARD.encode(png))
+                    });
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    with_state(|w| match encoded {
+                        Some(b64) => w.set_contact_photo(Some(b64), &ui),
+                        None => ui.set_status("Choose a JPEG or PNG photo up to 256 KB.".into()),
+                    });
+                });
+            });
+        }
+    });
+    let autocomplete_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let fields_ui = ui.as_weak();
     ui.on_change_field(move |i, v| {
         if let Some(ui) = fields_ui.upgrade() {
-            with_state(|w| workspace::change_field(&mut w.fields, i as usize, v, ui.get_fields()));
+            let idx = i.max(0) as usize;
+            let mut query_job: Option<(String, String)> = None;
+            with_state(|w| {
+                workspace::change_field(&mut w.fields, idx, v, ui.get_fields());
+                if ui.get_form() == "New message" && idx < 3 {
+                    w.refresh_recipient_chips(&ui);
+                    if let Some(q) = w.compose_autocomplete_query(idx, &ui) {
+                        query_job = Some((w.current().id.clone(), q));
+                    } else {
+                        w.set_autocomplete(-1, vec![], &ui);
+                    }
+                }
+            });
+            if let Some((acct, query)) = query_job {
+                let gen = autocomplete_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let gen_ref = autocomplete_gen.clone();
+                let weak = ui.as_weak();
+                let store = DB.with(|s| s.borrow().clone());
+                if let Some(store) = store {
+                    std::thread::spawn(move || {
+                        let items = store.autocomplete_people(&acct, &query, 6).unwrap_or_default();
+                        let _ = weak.upgrade_in_event_loop(move |ui| {
+                            if gen_ref.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                                with_state(|w| w.set_autocomplete(i, items, &ui));
+                            }
+                        });
+                    });
+                }
+            }
         }
     });
     let link_ui = ui.as_weak();
