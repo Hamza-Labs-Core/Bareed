@@ -53,6 +53,7 @@ struct Writer {
     written: usize,
     /// Plain text instead of markdown: no markers and no escaping.
     plain: bool,
+    caption: bool,
     blocks: Vec<(Kind, String)>,
     /// What the block being written is.
     row: bool,
@@ -105,7 +106,16 @@ fn render_prefix(html: &str, limit: usize) -> String {
 
 /// Converts `html`, or gives up with None as soon as the output passes `limit`.
 fn render(html: &str, plain: bool, limit: usize) -> Option<String> {
-    let mut w = Writer { plain, ..Writer::default() };
+    render_text(html, plain, false, limit)
+}
+
+/// Visible link text for the reader. Replies and search retain destinations.
+pub(crate) fn caption(html: &str) -> String {
+    render_text(html, true, true, MAX_PLAIN).unwrap_or_default()
+}
+
+fn render_text(html: &str, plain: bool, caption: bool, limit: usize) -> Option<String> {
+    let mut w = Writer { plain, caption, ..Writer::default() };
     let mut rest = html;
     while !rest.is_empty() {
         let Some(open) = rest.find('<') else {
@@ -337,7 +347,7 @@ impl Writer {
         let trail = if frame.text.ends_with(' ') { " " } else { "" };
         let span = match frame.style {
             // Plain text keeps where a link goes, unless the label already says it.
-            Style::Link if self.plain => match url(&frame.href) {
+            Style::Link if self.plain && !self.caption => match url(&frame.href) {
                 Some(url) if !same_target(inner, &frame.href) => format!("{inner} ({url})"),
                 _ => inner.to_owned(),
             },
@@ -450,7 +460,7 @@ pub(crate) fn attribute(attrs: &str, name: &str) -> Option<String> {
 
 /// A link target StyledText can hold: http, https or mailto, with the
 /// characters that would end a markdown link destination percent-encoded.
-fn url(href: &str) -> Option<String> {
+pub(crate) fn url(href: &str) -> Option<String> {
     let lower = href.to_ascii_lowercase();
     if !["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
         return None;

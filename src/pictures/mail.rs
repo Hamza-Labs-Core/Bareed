@@ -2,122 +2,38 @@
 use super::{tokens, Block, StartTag, Token};
 use std::collections::HashMap;
 
-fn color(value: &str) -> Option<u32> {
-    match value {
-        "white" => Some(0xffffff),
-        "black" => Some(0),
-        s => {
-            let hex = s.strip_prefix('#')?;
-            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            match hex.len() {
-                6 => u32::from_str_radix(hex, 16).ok(),
-                3 => u32::from_str_radix(&hex.chars().flat_map(|c| [c, c]).collect::<String>(), 16)
-                    .ok(),
-                _ => None,
-            }
-        }
-    }
-}
-
-fn number(value: &str) -> Option<i32> {
-    value
-        .strip_suffix("px")
-        .unwrap_or(value)
-        .parse::<u16>()
-        .ok()
-        .map(i32::from)
-}
-
-fn property(name: &str, value: &str) -> Option<String> {
-    let value = value.trim().to_ascii_lowercase();
-    let v = value.as_str();
-    match name {
-        "color" | "bgcolor" | "background" | "background-color" => {
-            Some(format!("#{:06x}", color(v)?))
-        }
-        "align" | "text-align" if matches!(v, "left" | "right" | "center") => Some(value),
-        "padding-left" => Some(format!("{}px", number(v)?.min(48))),
-        "padding" => {
-            let mut sizes = v.split_ascii_whitespace();
-            let vertical = number(sizes.next()?)?.min(32);
-            let horizontal = sizes.next().and_then(number).unwrap_or(vertical).min(40);
-            Some(format!("{vertical}px {horizontal}px"))
-        }
-        "width" if v.ends_with('%') => Some(format!("{}%", number(v.strip_suffix('%')?)?.min(100))),
-        "width" | "height" => Some(number(v)?.min(1200).to_string()),
-        "font-size" => Some(format!("{}px", number(v)?.clamp(11, 32))),
-        _ => None,
-    }
-}
-fn declarations(css: &str) -> String {
-    css.split(';')
-        .filter_map(|rule| {
-            let (key, value) = rule.split_once(':')?;
-            let key = key.trim().to_ascii_lowercase();
-            Some(format!("{key}:{}", property(&key, value)?))
-        })
-        .take(12)
-        .collect::<Vec<_>>()
-        .join(";")
-}
-
-// Reduce simple class rules to the same allowlist as inline styles. Never
-// retain selector text, imports, URLs, arbitrary strings, or the style element.
-pub(crate) fn classes(html: &str) -> HashMap<String, String> {
-    const CSS_LIMIT: usize = 32 * 1024;
-    let mut css = String::new();
-    let mut inside = false;
-    let mut remaining = CSS_LIMIT;
-    tokens(html, |t| match t {
-        Token::TagToken(t) if &*t.name == "style" => inside = t.kind == StartTag,
-        Token::CharacterTokens(t) if inside && remaining > 0 => {
-            css.push_str(&t[..t.floor_char_boundary(remaining)]);
-            remaining = remaining.saturating_sub(t.len());
-        }
-        _ => (),
-    });
-    css.split_inclusive('}')
-        .filter_map(|rule| {
-            let (selector, body) = rule.strip_suffix('}')?.split_once('{')?;
-            let class = selector.trim().strip_prefix('.')?;
-            if class.is_empty()
-                || class.len() > 64
-                || !class
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            {
-                return None;
-            }
-            let supported = declarations(body);
-            (!supported.is_empty()).then(|| (class.to_owned(), supported))
-        })
-        .take(128)
-        .collect()
-}
-
-pub(crate) fn attribute(
-    classes: &HashMap<String, String>,
-    name: &str,
-    value: &str,
-) -> Option<String> {
-    let attr = match name {
-        "style" => declarations(value),
-        "class" => value
-            .split_ascii_whitespace()
-            .take(8)
-            .filter_map(|c| classes.get(c))
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(";"),
-        _ => property(name, value)?,
-    };
-    (!attr.is_empty() && attr.len() <= 384).then_some(attr)
-}
+mod css;
+pub(super) use css::background;
+pub(crate) use css::{attribute, classes};
+use css::{color, number};
 
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct Style {
+    column: i32,
+    placement: i32,
+    cell_width: i32,
+    cell_height: i32,
+    valign: i32,
+    max_width: i32,
+    centered: bool,
+    hidden: bool,
+    zero_text: bool,
+    zero_line: bool,
+    clipped: bool,
+    collapsed: bool,
+    weight: i32,
+    family: Option<[u8; 64]>,
+    pub(super) undecorated: bool,
+    backdrop: usize,
+    is_backdrop: bool,
+    repeat: i32,
+    inline_box: bool,
+    border: i32,
+    stroke: Option<u32>,
+    radius: i32,
+    outer: Option<u32>,
+    cell_radius: i32,
+    cell_bg: Option<u32>,
     pub size: i32,
     pub align: i32,
     pub bg: Option<u32>,
@@ -145,7 +61,58 @@ impl Style {
             }
             "color" => self.fg = color(value),
             "background" | "background-color" | "bgcolor" => self.bg = color(value),
-            "font-size" => self.size = number(value).unwrap_or(14).clamp(11, 32),
+            "display" => {
+                self.hidden |= value == "none";
+                self.inline_box = value == "inline-block";
+            }
+            "border" => {
+                self.border = value
+                    .split_ascii_whitespace()
+                    .next()
+                    .and_then(number)
+                    .unwrap_or(0);
+                self.stroke = value.split_ascii_whitespace().find_map(color);
+            }
+            "border-radius" => self.radius = number(value).unwrap_or(0),
+            "visibility" => self.hidden |= value == "hidden",
+            "mso-hide" => self.hidden |= value == "all",
+            "line-height" => self.zero_line = number(value) == Some(0),
+            "overflow" => self.clipped = value == "hidden",
+            "max-height" => self.collapsed = number(value) == Some(0),
+            "font-size" => {
+                self.zero_text = number(value) == Some(0);
+                self.size = number(value).unwrap_or(14).clamp(11, 32);
+            }
+            "font-family" if value.len() <= 64 => {
+                let mut family = [0; 64];
+                family[..value.len()].copy_from_slice(value.as_bytes());
+                self.family = Some(family);
+            }
+            "font-weight" => {
+                self.weight = match value {
+                    "bold" | "bolder" => 700,
+                    _ => number(value).unwrap_or(400),
+                }
+            }
+            "background-repeat" => {
+                self.repeat = match value {
+                    "repeat-x" => 1,
+                    "repeat-y" => 2,
+                    "no-repeat" => 3,
+                    _ => 0,
+                }
+            }
+            "text-decoration" => self.undecorated = value == "none",
+            "valign" | "vertical-align" => {
+                self.valign = match value {
+                    "top" => 1,
+                    "bottom" => 2,
+                    _ => 0,
+                }
+            }
+            "margin" => self.centered = value == "auto",
+            "max-width" => self.max_width = number(value).unwrap_or(0),
+
             "padding-left" => self.horizontal = number(value).unwrap_or(0).min(48),
             "padding" => {
                 let mut dims = value.split_ascii_whitespace();
@@ -158,9 +125,15 @@ impl Style {
                     .min(40);
             }
             "width" if value.ends_with('%') => {
-                self.percent = number(value.trim_end_matches('%')).unwrap_or(0).min(100)
+                self.percent = number(value.trim_end_matches('%')).unwrap_or(0).min(100);
+                self.width = 0;
+                self.hidden |= self.percent == 0
             }
-            "width" => self.width = number(value).unwrap_or(0).min(1200),
+            "width" => {
+                self.width = number(value).unwrap_or(0).min(1200);
+                self.percent = 0;
+                self.hidden |= self.width == 0;
+            }
             "height" => self.height = number(value).unwrap_or(0).min(1200),
             _ => (),
         }
@@ -171,11 +144,22 @@ impl Style {
         if name == "th" {
             self.align = 1
         }
-        if matches!(name, "td" | "th" | "img") {
-            self.width = 0;
-            self.height = 0;
+        // Width and clipping belong to the box. Keep the containing column
+        // and cell dimensions separate from the image's intrinsic size.
+        self.hidden |= self.collapsed && self.clipped;
+        self.collapsed = false;
+        self.clipped = false;
+        self.max_width = 0;
+        self.centered = false;
+        self.width = 0;
+        self.height = 0;
+        if matches!(name, "table" | "td" | "th") {
             self.percent = 0;
+            self.cell_width = 0;
+            self.cell_height = 0;
         }
+        let parent_bg = self.bg;
+        self.inline_box = false;
         if name == "p" {
             self.vertical = self.vertical.max(4)
         }
@@ -192,7 +176,7 @@ impl Style {
         for attr in &tag.attrs {
             self.set(&attr.name.local, &attr.value);
         }
-        for key in ["class", "style"] {
+        for key in ["data-reader", "class", "style"] {
             if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == key) {
                 for rule in a.value.split(';') {
                     if let Some((k, v)) = rule.split_once(':') {
@@ -201,12 +185,49 @@ impl Style {
                 }
             }
         }
-        self.button = name == "a"
-            && self.bg.is_some()
-            && self.horizontal > 0
-            && tag.attrs.iter().any(|a| {
-                matches!(&*a.name.local, "class" | "style") && a.value.contains("background")
-            });
+        if matches!(name, "table" | "div") {
+            let limit = [self.width, self.max_width]
+                .into_iter()
+                .filter(|&n| n > 0)
+                .min();
+            if let Some(limit) = limit {
+                self.column = if self.column > 0 {
+                    self.column.min(limit)
+                } else {
+                    limit
+                };
+            }
+            if self.centered || self.align == 1 {
+                self.placement = 1;
+            } else if self.align == 2 {
+                self.placement = 2;
+            }
+            if name == "table" {
+                self.percent = 0;
+            }
+        }
+        if matches!(name, "td" | "th") {
+            self.cell_radius = self.radius;
+            self.cell_bg = self.bg;
+            self.cell_width = self.width;
+            self.cell_height = self.height;
+        }
+        self.hidden |= self.collapsed && self.clipped;
+        if matches!(name, "td" | "th" | "div" | "span" | "a" | "img") {
+            self.outer = parent_bg;
+        }
+        if name == "a" || name == "span" {
+            self.button |=
+                self.inline_box || self.border > 0 || (self.bg != parent_bg && self.horizontal > 0);
+        }
+        if name == "img" && self.radius > 0 && self.cell_width == 0 {
+            self.cell_radius = self.radius;
+            self.cell_bg = self.bg;
+            self.cell_width = self.width;
+        }
+        if self.button && self.align == 1 {
+            self.placement = 1;
+        }
         self
     }
 }
@@ -246,6 +267,9 @@ fn ink(style: Style, paper: u32) -> slint::Color {
 // ancestors so an image inside a link cannot orphan the following text.
 #[derive(Default)]
 struct Flow {
+    run: Option<Style>,
+    active_link: String,
+    link: String,
     stack: Vec<(String, String, Style, bool)>,
     html: String,
     blocks: Vec<Block>,
@@ -267,12 +291,22 @@ impl Flow {
         if self.bytes > super::HTML_LIMIT * 2 {
             return None;
         }
-        let label = crate::rich::plain(&self.html);
+        let label = crate::rich::caption(&self.html);
+        let link = std::mem::take(&mut self.link);
+        let run = self.run.take();
         if !label.trim().is_empty() {
             let md = crate::rich::markdown(&self.html);
-            let style = self.current();
+            let style = if link.is_empty() {
+                self.current()
+            } else {
+                run.unwrap_or_else(|| self.current())
+            };
             let is_markdown = md.is_some();
-            let text = md.unwrap_or_else(|| label.clone());
+            let mut text = md.unwrap_or_else(|| label.clone());
+            if is_markdown && style.weight >= 600 && !text.starts_with("**") && !text.contains('\n')
+            {
+                text = format!("**{text}**");
+            }
             self.lines += 1 + text.matches('\n').count();
             if self.lines > crate::rich::MAX_LINES {
                 return None;
@@ -281,6 +315,7 @@ impl Flow {
                 style,
                 font_px: if style.size == 0 { 14 } else { style.size },
                 label,
+                link,
                 text,
                 is_markdown,
                 src: String::new(),
@@ -308,23 +343,60 @@ impl Flow {
     }
     fn push(&mut self, token: Token) -> Option<()> {
         match token {
-            Token::CharacterTokens(t) => self
-                .html
-                .push_str(&t.replace('&', "&amp;").replace('<', "&lt;")),
+            Token::CharacterTokens(t) => {
+                let style = self.current();
+                if style.hidden || (style.zero_text && style.zero_line) {
+                    return Some(());
+                }
+                if !t.trim().is_empty() {
+                    if self.run.is_none() {
+                        self.run = Some(style);
+                        self.link = self.active_link.clone();
+                    } else if self.link != self.active_link {
+                        self.link.clear();
+                        self.run = Some(self.current());
+                    }
+                }
+                self.html
+                    .push_str(&t.replace('&', "&amp;").replace('<', "&lt;"))
+            }
             Token::TagToken(tag) => {
                 let name = &*tag.name;
                 if name == "img" {
+                    let image = self.current().child(&tag);
+                    if image.hidden {
+                        return Some(());
+                    }
                     if let Some(src) = super::source(&tag).filter(|_| self.images < super::COUNT) {
                         self.images += 1;
-                        self.flush(Some((src, self.current().child(&tag))))?;
+                        self.flush(Some((src, image)))?;
+                        if let Some(alt) = tag.attrs.iter().find(|a| &*a.name.local == "alt") {
+                            self.blocks.last_mut()?.label = alt.value.to_string();
+                        }
                     }
                 } else if matches!(name, "br" | "hr") {
-                    self.html.push_str(&format!("<{name}>"))
+                    if !self.current().hidden {
+                        self.html.push_str(&format!("<{name}>"))
+                    }
                 } else if tag.kind == StartTag {
                     if self.stack.len() >= 96 {
                         return None;
                     }
                     let mut style = self.current().child(&tag);
+                    if !style.hidden && self.images < super::COUNT {
+                        if let Some(src) = background(&tag) {
+                            self.images += 1;
+                            style.backdrop = self.images;
+                            self.blocks.push(Block {
+                                style: Style {
+                                    is_backdrop: true,
+                                    ..style
+                                },
+                                src,
+                                ..Block::plain(String::new())
+                            });
+                        }
+                    }
                     if style.size == 0 {
                         style.size = 14
                     }
@@ -357,6 +429,7 @@ impl Flow {
                     }
                     let mut open = format!("<{name}");
                     if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "href") {
+                        self.active_link = crate::rich::url(&a.value).unwrap_or_default();
                         open.push_str(&format!(
                             " href=\"{}\"",
                             a.value
@@ -372,6 +445,9 @@ impl Flow {
                     if self.stack.last()?.3 {
                         self.flush(None)?
                     }
+                    if name == "a" {
+                        self.active_link.clear()
+                    }
                     self.stack.pop()?;
                     self.html.push_str(&format!("</{name}>"));
                 }
@@ -384,6 +460,8 @@ impl Flow {
 pub(crate) fn structured(html: &str) -> bool {
     [
         "<table",
+        " data-reader=",
+        " background=",
         " style=",
         " class=",
         " bgcolor=",
@@ -400,16 +478,34 @@ pub(crate) fn structured(html: &str) -> bool {
 pub(crate) fn uses_layout(html: &str) -> bool {
     structured(html)
         && layout(html).is_some_and(|blocks| {
-            blocks.iter().any(|b| {
-                let style = b.style;
-                style.row != 0
-                    || style.bg.is_some()
-                    || style.fg.is_some()
-                    || style.align != 0
-                    || style.horizontal != 0
-                    || style.authored_padding
-                    || b.font_px != 14
-            })
+            [
+                "display:none",
+                "mso-hide:all",
+                "visibility:hidden",
+                "max-height:0",
+                "font-size:0",
+                "width:0",
+            ]
+            .iter()
+            .any(|rule| html.contains(rule))
+                || blocks.iter().any(|b| {
+                    let style = b.style;
+                    style.row != 0
+                        || style.is_backdrop
+                        || style.placement != 0
+                        || style.border > 0
+                        || style.radius > 0
+                        || style.button
+                        || style.weight > 0
+                        || style.family.is_some()
+                        || style.undecorated
+                        || style.bg.is_some()
+                        || style.fg.is_some()
+                        || style.align != 0
+                        || style.horizontal != 0
+                        || style.authored_padding
+                        || b.font_px != 14
+                })
         })
 }
 
@@ -429,6 +525,11 @@ pub(super) fn layout(html: &str) -> Option<Vec<Block>> {
 
 fn cell(b: Block, share: f32) -> crate::BodyCell {
     let style = b.style;
+    let link = if style.undecorated || style.button {
+        b.link.clone()
+    } else {
+        String::new()
+    };
     let block = b.display();
     let size = block.picture.size();
     let w = size.width.max(1) as f32;
@@ -441,6 +542,27 @@ fn cell(b: Block, share: f32) -> crate::BodyCell {
         width = width.min(style.height as f32 * w / h)
     }
     crate::BodyCell {
+        link: link.into(),
+        family: style
+            .family
+            .as_ref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("")
+            .trim_end_matches('\0')
+            .into(),
+        weight: style.weight,
+        radius: style.radius,
+        stroke: style
+            .stroke
+            .map(|c| slint::Color::from_argb_encoded(0xff000000 | c))
+            .unwrap_or_default(),
+        border: style.border,
+        authored_ink: style.fg.is_some(),
+        fixed: style.cell_width,
+        cell_height: style.cell_height,
+        valign: style.valign,
+        backdrop: Default::default(),
+        repeat: style.repeat,
         text: block.text,
         label: block.label,
         has_text: block.has_text,
@@ -468,10 +590,20 @@ fn cell(b: Block, share: f32) -> crate::BodyCell {
 pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
     let mut out = vec![];
     let mut previous_bg = None;
+    // Backdrops go through the same worker, budget and permission checks as img.
+    let mut backdrops = HashMap::new();
+    for b in blocks.iter().filter(|b| b.style.is_backdrop) {
+        if let Some(pixels) = &b.pixels {
+            backdrops.insert(
+                b.style.backdrop,
+                slint::Image::from_rgba8(pixels.pixels.clone()),
+            );
+        }
+    }
     // Discard invisible images before counting columns or assigning gaps.
     let mut blocks = blocks
         .into_iter()
-        .filter(|b| !b.text.is_empty() || b.pixels.is_some() || b.failed)
+        .filter(|b| !b.style.is_backdrop && (!b.text.is_empty() || b.pixels.is_some() || b.failed))
         .peekable();
     while let Some(b) = blocks.next() {
         let row = b.style.row;
@@ -485,7 +617,12 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
         let specified: i32 = group.iter().map(|b| b.style.percent).sum();
         let auto = group.iter().filter(|b| b.style.percent == 0).count();
         let mut cells = vec![];
-        for b in group {
+        // Keep multiple runs (such as a pill and a paragraph) inside one
+        // rounded cell. Only the first and last run have exposed corners.
+        let joined = count > 1
+            && group.iter().all(|b| b.style.cell == group[0].style.cell)
+            && group[0].style.cell_radius > 0;
+        for (index, b) in group.into_iter().enumerate() {
             let share = if !simple {
                 1.
             } else if specified > 0 && specified <= 100 && (auto == 0 || specified < 100) {
@@ -497,11 +634,44 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
             } else {
                 1. / count as f32
             };
-            let bg = b.style.bg;
-            cells.push(cell(b, share));
+            let style = b.style;
+            let bg = style.bg;
+            let mut value = cell(b, share);
+            if joined && !style.button && value.picture.size().width == 0 {
+                value.radius = 0;
+                value.background = Default::default();
+            }
+            if let Some(image) = backdrops.get(&style.backdrop) {
+                value.backdrop = image.clone()
+            }
+            cells.push(value);
             if !simple || cells.len() == count {
                 out.push(crate::BodyBlock {
-                    gap: if out.is_empty() || (bg.is_some() && bg == previous_bg) {
+                    column: style.column,
+                    placement: style.placement,
+                    compact: style.button
+                        || (simple && specified == 0 && (count > 1 || style.cell_width > 0)),
+                    round_top: if joined && index == 0 {
+                        style.cell_radius
+                    } else {
+                        0
+                    },
+                    round_bottom: if joined && index + 1 == count {
+                        style.cell_radius
+                    } else {
+                        0
+                    },
+                    paper: if joined {
+                        style.cell_bg
+                    } else if style.button || style.radius > 0 || count > 1 {
+                        style.outer
+                    } else {
+                        None
+                    }
+                    .map(|c| slint::Color::from_argb_encoded(0xff000000 | c))
+                    .unwrap_or_default(),
+                    gap: if style.row != 0 || out.is_empty() || (bg.is_some() && bg == previous_bg)
+                    {
                         0
                     } else {
                         6
@@ -532,73 +702,183 @@ mod tests {
     #[test]
     fn fidelity_safe_links() {
         let blocks = fixture("14-weekly");
-        let link = blocks.into_iter().find(|b| b.label.contains("Unlock")).unwrap();
+        let link = blocks
+            .into_iter()
+            .find(|b| b.label.contains("Unlock"))
+            .unwrap();
         assert!(link.text.contains("_utm_medium_") && link.text.contains("%3D"));
+        let native = cell(link.clone(), 1.);
+        assert_eq!(native.link,"https://na01.safelinks.protection.outlook.com/?url=https%3A%2F%2Fexample.test%2F%3Fa%3D_utm_medium_*mail*&data=abc%3D");
         let displayed = link.display();
         assert_eq!(displayed.label, "Unlock the Hidden Job Market");
+        assert_eq!(
+            displayed.text,
+            slint::StyledText::from_plain_text("Unlock the Hidden Job Market")
+        );
         let mut rejected = Block::plain("Readable _literal_ *label*".into());
         rejected.is_markdown = true;
         rejected.text = "# [label](https://example.test/_utm_medium_%3D)".into();
-        assert_eq!(rejected.display().text,slint::StyledText::from_plain_text("Readable _literal_ *label*"));
+        assert_eq!(
+            rejected.display().text,
+            slint::StyledText::from_plain_text("Readable _literal_ *label*")
+        );
+    }
+
+    #[test]
+    fn literal_characters_and_mixed_links_survive() {
+        let html = r#"<table><tr><td>Some _literal_ and *plain* text</td></tr></table>"#;
+        let cell = layout(html).unwrap().remove(0).display();
+        assert_eq!(
+            cell.text,
+            slint::StyledText::from_plain_text("Some _literal_ and *plain* text")
+        );
+        let html =
+            r#"<p>Read <a href="https://example.test/_utm_medium_%3D*mail*">more</a> today</p>"#;
+        let mixed = layout(html).unwrap().remove(0);
+        assert!(mixed.link.is_empty());
+        assert_eq!(mixed.label, "Read more today");
+        assert_eq!(
+            mixed.display().text,
+            slint::StyledText::from_markdown(
+                "Read [more](https://example.test/_utm_medium_%3D*mail*) today"
+            )
+            .unwrap()
+        );
     }
 
     #[test]
     fn fidelity_heading() {
         let blocks = fixture("14-weekly");
-        let h = blocks.iter().find(|b| b.label.contains("everyone")).unwrap();
-        assert_eq!((h.style.align, h.style.fg, h.font_px), (1,Some(0x0050e0),23));
-        assert_eq!(blocks.iter().find(|b| b.label.contains("weekly")).unwrap().style.align,1);
+        let h = blocks
+            .iter()
+            .find(|b| b.label.contains("everyone"))
+            .unwrap();
+        assert_eq!(
+            (h.style.align, h.style.fg, h.font_px),
+            (1, Some(0x0050e0), 23)
+        );
+        assert_eq!(
+            blocks
+                .iter()
+                .find(|b| b.label.contains("weekly"))
+                .unwrap()
+                .style
+                .align,
+            1
+        );
     }
 
     #[test]
     fn fidelity_button() {
-        let blocks=fixture("14-weekly");
-        let cta=blocks.iter().find(|b| b.label.contains("Unlock")).unwrap();
-        assert!(cta.style.button && cta.style.horizontal==20 && cta.style.vertical==10,"missing padded button");
+        let blocks = fixture("14-weekly");
+        let cta = blocks.iter().find(|b| b.label.contains("Unlock")).unwrap();
+        assert!(
+            cta.style.button && cta.style.horizontal == 20 && cta.style.vertical == 10,
+            "missing padded button"
+        );
     }
 
     #[test]
     fn fidelity_cards() {
-        let blocks=fixture("14-weekly");
-        assert!(blocks.iter().any(|b| b.label=="Career" && b.style.bg==Some(0x002a73)), "missing pill");
-        assert!(blocks.iter().any(|b| b.label=="Grow Your Career" && b.style.bg==Some(0x0050e0) && b.style.align==1));
+        let blocks = fixture("14-weekly");
+        assert!(
+            blocks
+                .iter()
+                .any(|b| b.label == "Career" && b.style.bg == Some(0x002a73)),
+            "missing pill"
+        );
+        assert!(blocks.iter().any(|b| b.label == "Grow Your Career"
+            && b.style.bg == Some(0x0050e0)
+            && b.style.align == 1));
     }
 
     #[test]
     fn fidelity_rounded_images() {
         let copy = picture_html(r#"<img src="cid:hero" style="border-radius:18px">"#);
         assert!(copy.contains("border-radius:18"), "{copy}");
+        assert_eq!(layout(&copy).unwrap()[0].style.radius, 18);
     }
 
     #[test]
     fn fidelity_retry() {
-        let mut b=layout(r#"<table><tr><td><img src="https://example.test/hero" alt="Career guide"></td></tr></table>"#).unwrap().remove(0);
-        b.failed=true;
-        let retry=rows(vec![b]);
-        assert_eq!(retry[0].cells.row_data(0).unwrap().label,"Career guide");
+        let html = r#"<table><tr><td><img src="https://example.test/hero" alt="Career guide"></td></tr></table>"#;
+        let mut b = layout(&picture_html(html)).unwrap().remove(0);
+        b.failed = true;
+        let retry = rows(vec![b]);
+        assert_eq!(retry[0].cells.row_data(0).unwrap().label, "Career guide");
     }
 
     #[test]
     fn fidelity_navigation() {
         let blocks = fixture("13-shipping");
         let link = blocks.iter().find(|b| b.label.contains("Nuts")).unwrap();
-        assert_eq!((link.style.fg,link.font_px), (Some(0xffffff),16));
+        assert_eq!((link.style.fg, link.font_px), (Some(0xffffff), 16));
         assert!(link.text.contains("https://example.test/nuts"));
+        let nav = cell(link.clone(), 1.);
+        assert_eq!(nav.weight, 700);
+        assert_eq!(nav.family, "Arial");
+        assert_eq!(nav.link, "https://example.test/nuts");
+        assert!(
+            blocks
+                .iter()
+                .find(|b| b.label == "Gifts")
+                .unwrap()
+                .style
+                .undecorated
+        );
     }
 
     #[test]
     fn fidelity_css() {
-        let copy = picture_html(r#"<style>a{font-family:Arial}</style><table><tr><td>
+        let copy = picture_html(
+            r#"<style>a{font-family:Arial}</style><table><tr><td>
             <a href="https://example.test" style="font-weight:700;text-decoration:none">Visit</a>
-            </td></tr></table>"#);
-        assert!(copy.contains("font-weight:700") && copy.contains("text-decoration:none")
-            && copy.contains("font-family:Arial"), "{copy}");
+            </td></tr></table>"#,
+        );
+        assert!(
+            copy.contains("font-weight:700")
+                && copy.contains("text-decoration:none")
+                && copy.contains("font-family:Arial"),
+            "{copy}"
+        );
+    }
+
+    #[test]
+    fn desktop_hidden_subtrees_and_backgrounds_obey_picture_policy() {
+        let html = r#"<style>@media screen and (min-width:600px){.mobile{display:none}}</style>
+        <table background="https://example.test/A.png"><tr><td>
+        <div class="mobile"><img src="https://example.test/hidden"></div>
+        <div style="visibility:hidden">hidden</div><div style="mso-hide:all">hidden</div>
+        <div style="width:0">hidden</div><div style="font-size:0;line-height:0">hidden</div>
+        <div style="background-image:url(cid:panel)">Visible</div></td></tr></table>"#;
+        let safe = picture_html(html);
+        assert!(super::super::references(&safe).contains("panel"));
+        let blocks = layout(&safe).unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].src, "https://example.test/A.png");
+        assert_eq!(blocks[1].src, "cid:panel");
+        assert_eq!(blocks[2].label, "Visible");
+        assert!(super::super::Cache::default()
+            .load_with(
+                &serde_json::Value::Null,
+                &blocks[0].src,
+                false,
+                "",
+                || panic!("network")
+            )
+            .is_none());
     }
 
     #[test]
     fn fidelity_hidden() {
-        for (name, hidden) in [("13-shipping","Mobile menu"), ("14-weekly","Preview only")] {
-            assert!(!fixture(name).iter().any(|b| b.label.contains(hidden)), "{hidden} emitted");
+        for (name, hidden) in [
+            ("13-shipping", "Mobile menu"),
+            ("14-weekly", "Preview only"),
+        ] {
+            assert!(
+                !fixture(name).iter().any(|b| b.label.contains(hidden)),
+                "{hidden} emitted"
+            );
         }
     }
 

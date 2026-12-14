@@ -63,10 +63,17 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
         attrs.insert("font", ["size"].into());
     }
     let classes = remote.then(|| crate::pictures::mail::classes(html));
-    ammonia::Builder::new()
+    let elements: Vec<_> = classes.iter().flatten()
+        .filter_map(|(k,v)| Some((k.strip_prefix('@')?.to_owned(), v.clone())))
+        .collect();
+    let mut builder = ammonia::Builder::new();
+    for (tag, value) in &elements {
+        builder.set_tag_attribute_value(tag, "data-reader", value);
+    }
+    builder
         .attribute_filter(move |tag, attr, value| {
             if let Some(classes) = &classes {
-                if matches!(attr, "style" | "class" | "align" | "bgcolor" | "width" | "height") {
+                if matches!(attr, "style" | "class" | "align" | "bgcolor" | "width" | "height" | "background" | "valign" | "alt") {
                     return crate::pictures::mail::attribute(classes, attr, value).map(Into::into);
                 }
             }
@@ -88,7 +95,7 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
         })
         .tags(tags)
         .tag_attributes(attrs)
-        .generic_attributes(if remote { ["style", "class", "align", "bgcolor", "width", "height"].into() } else { HashSet::new() })
+        .generic_attributes(if remote { ["style", "class", "align", "bgcolor", "width", "height", "background", "valign", "alt"].into() } else { HashSet::new() })
         .set_tag_attribute_value("a", "target", "_blank")
         .url_schemes(if remote { ["http", "https", "mailto", "cid", "data"].into() } else { ["http", "https", "mailto", "cid"].into() })
         .url_relative(ammonia::UrlRelative::Deny)

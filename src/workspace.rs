@@ -6432,7 +6432,10 @@ mod view_tests {
                     let mut bounds = (1500i32, -1i32);
                     for (i, pixel) in buf.as_bytes().chunks_exact(4).enumerate() {
                         let x = (i % buf.width() as usize) as i32;
-                        if x > 600 && pixel[..3] == rgb.to_be_bytes()[1..] {
+                        // Include antialiased edges of the footer glyphs on #363636.
+                        let footer_ink = rgb == 0xc7dfab && pixel[1] > 120 && pixel[1] > pixel[0].saturating_add(8)
+                            && pixel[0] > pixel[2].saturating_add(10);
+                        if x > 630 && (pixel[..3] == rgb.to_be_bytes()[1..] || footer_ink) {
                             bounds = (bounds.0.min(x), bounds.1.max(x));
                         }
                     }

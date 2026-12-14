@@ -390,6 +390,7 @@ impl Cache {
 #[derive(Clone)]
 pub struct Block {
     style: mail::Style,
+    link: String,
     text: String,
     is_markdown: bool,
     src: String,
@@ -408,11 +409,13 @@ impl Block {
     }
 
     pub fn display(self) -> crate::BodyBlock {
-        let text = self
-            .is_markdown
+        // A standalone button has a native click target. Never feed its URL
+        // to the Markdown parser or expose generated markup on parse failure.
+        let native = !self.link.is_empty() && (self.style.button || self.style.undecorated);
+        let text = (self.is_markdown && !native)
             .then(|| slint::StyledText::from_markdown(&self.text).ok())
             .flatten()
-            .unwrap_or_else(|| slint::StyledText::from_plain_text(&self.text));
+            .unwrap_or_else(|| slint::StyledText::from_plain_text(if self.is_markdown { &self.label } else { &self.text }));
         crate::BodyBlock {
             gap: 0,
             cells: Default::default(),
@@ -425,11 +428,13 @@ impl Block {
             label: self.label.into(),
             font_px: self.font_px,
             failed: self.failed,
+            ..Default::default()
         }
     }
     pub fn plain(text: String) -> Self {
         Self {
             style: Default::default(),
+            link: String::new(),
             label: text.clone(),
             text,
             font_px: 14,
@@ -475,8 +480,9 @@ pub fn references(html: &str) -> std::collections::HashSet<String> {
     let mut ids = std::collections::HashSet::new();
     tokens(html, |token| {
         if let Token::TagToken(tag) = token {
+            let bg = mail::background(&tag);
             if let Some(src) =
-                source(&tag).filter(|s| s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cid:")))
+                source(&tag).or(bg.as_deref()).filter(|s| s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cid:")))
             {
                 if let Ok(id) = percent_encoding::percent_decode_str(&src[4..]).decode_utf8() {
                     ids.insert(id.trim_matches(['<', '>']).to_ascii_lowercase());
@@ -624,7 +630,8 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
         }
         blocks.push(Block {
             style: Default::default(),
-            label: crate::rich::plain(&fragment),
+            link: String::new(),
+            label: crate::rich::caption(&fragment),
             failed: false,
             font_px,
             text,
@@ -646,6 +653,7 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
         .unwrap_or_else(|| {
             vec![Block {
                 style: Default::default(),
+                link: String::new(),
                 label: String::new(),
                 font_px: 14,
                 failed: false,

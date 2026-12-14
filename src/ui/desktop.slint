@@ -20,9 +20,11 @@ export struct CalSource { id: string, name: string, tint: color, tinted: bool, s
 export struct BodyCell {
     text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool,
     align:int, background:color, light:color, dark:color, tinted:bool, button:bool,
+    link:string, family:string, weight:int, authored-ink:bool, radius:int, stroke:color, border:int,
+    fixed:int, cell-height:int, valign:int, backdrop:image, repeat:int,
     pad-x:int, pad-y:int, image-width:float, share:float,
 }
-export struct BodyBlock { gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
+export struct BodyBlock { round-top:int, round-bottom:int, column:int, placement:int, compact:bool, paper:color, gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
 export struct Attachment { name: string, size: string, risky: bool }
 // One line of the keyboard shortcuts list.
 export struct KeyHelp { keys: string, action: string }
@@ -1472,37 +1474,85 @@ export component Desktop inherits Window {
                                 }
                                 if root.attachment-note != "": Text {text:root.attachment-note;color:Colors.muted;font-size:12px;wrap:word-wrap;}
                             }
-                            if root.focus-open && root.trusted-pictures: Action {text:"Block pictures from this sender";trigger=>{root.cmd("Block pictures");}}
                             if root.focus-open && root.blocked-pictures: VerticalLayout { spacing:2px;
                                 Label {text:"Remote pictures are blocked for your privacy.";wrap:word-wrap;color:Colors.muted;}
                                 Action {text:"Click here to download pictures";trigger=>{root.cmd("Download pictures");}}
                                 if root.known-sender: Action {text:"Always allow from this sender";trigger=>{root.cmd("Always allow pictures");}}
                             }
                             if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
-                                for block in root.body-blocks: HorizontalLayout {
-                                    padding-top: block.gap * 1px;
-                                    alignment: block.cells.length == 1 && block.cells[0].button ? center : stretch;
-                                    for cell in block.cells: Rectangle {
-                                        min-width:0px; preferred-width:cell.button ? 180px : 0px; horizontal-stretch:cell.share * 100;
-                                        background: cell.background; border-radius:cell.button ? 5px : 0px;
-                                        VerticalLayout {
-                                            padding-left: cell.pad-x * 1px;
-                                            padding-right: cell.pad-x * 1px;
-                                            padding-top: cell.pad-y * 1px;
-                                            padding-bottom: cell.pad-y * 1px;
-                                            if cell.has-text: StyledText {
-                                                text:cell.text; default-color:Colors.dark ? cell.dark : cell.light;
-                                                horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : left;
-                                                link-color:cell.tinted ? self.default-color : Colors.accent;
-                                                default-font-size:cell.font-px * 1px; selectable:true;
-                                                accessible-role:text;accessible-label:cell.label;
-                                                link-clicked(url)=>{root.open-link(url);}
-                                            }
-                                            if cell.failed: Action {text:"Picture unavailable. Retry HTTPS pictures";trigger=>{root.cmd("Download pictures");}}
-                                            if cell.picture.width > 0: Image {
-                                                source:cell.picture; image-fit:contain;
-                                                horizontal-alignment:cell.align == 1 ? center : cell.align == 2 ? right : left;
-                                                height:min(cell.image-width * 1px,self.width) * cell.picture.height / max(1,cell.picture.width);
+                                for block in root.body-blocks: Rectangle {
+                                    min-width: 0px;
+                                    height: cells.preferred-height + block.gap * 1px;
+                                    band := Rectangle {
+                                        y: block.gap * 1px;
+                                        width: block.column > 0 ? min(parent.width, block.column * 1px) : parent.width;
+                                        x: block.placement == 1 ? (parent.width - self.width) / 2 : block.placement == 2 ? parent.width - self.width : 0px;
+                                        height: cells.preferred-height;
+                                        background: block.paper;
+                                        border-top-left-radius: block.round-top * 1px;
+                                        border-top-right-radius: block.round-top * 1px;
+                                        border-bottom-left-radius: block.round-bottom * 1px;
+                                        border-bottom-right-radius: block.round-bottom * 1px;
+                                        cells := HorizontalLayout {
+                                            alignment: block.compact ? (block.placement == 2 ? end : block.placement == 1 || block.cells[0].button ? center : start) : stretch;
+                                            for cell in block.cells: Rectangle {
+                                                min-width: 0px;
+                                                min-height: cell.cell-height * 1px;
+                                                preferred-height: content.preferred-height;
+                                                preferred-width: cell.fixed > 0 ? cell.fixed * 1px : block.compact ? content.preferred-width : 0px;
+                                                horizontal-stretch: cell.share * 100;
+                                                background: cell.background;
+                                                border-radius: cell.radius > 0 ? cell.radius * 1px : cell.button ? 5px : 0px;
+                                                border-width:cell.border * 1px; border-color:cell.stroke;
+                                                clip:cell.radius > 0;
+                                                if cell.backdrop.width > 0: Image {
+                                                    source: cell.backdrop;
+                                                    width: parent.width; height: parent.height;
+                                                    horizontal-tiling: cell.repeat == 0 || cell.repeat == 1 ? repeat : none;
+                                                    vertical-tiling: cell.repeat == 0 || cell.repeat == 2 ? repeat : none;
+                                                    image-fit: preserve;
+                                                    horizontal-alignment:left; vertical-alignment:top;
+                                                }
+                                                content := VerticalLayout {
+                                                    alignment: cell.valign == 1 ? start : cell.valign == 2 ? end : center;
+                                                    padding-left: cell.pad-x * 1px;
+                                                    padding-right: cell.pad-x * 1px;
+                                                    padding-top: cell.pad-y * 1px;
+                                                    padding-bottom: cell.pad-y * 1px;
+                                                    if cell.link != "": Text {
+                                                        text: cell.label;
+                                                        color: Colors.dark ? cell.dark : cell.light;
+                                                        font-family: cell.family;
+                                                        font-weight: cell.weight > 0 ? cell.weight : 400;
+                                                        font-size: cell.font-px * 1px;
+                                                        wrap: word-wrap;
+                                                        horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : left;
+                                                        accessible-role:button; accessible-label:cell.label;
+                                                        accessible-action-default => { root.open-link(cell.link); }
+                                                        TouchArea { mouse-cursor:pointer; clicked => { root.open-link(cell.link); } }
+                                                    }
+                                                    if cell.has-text && cell.link == "": StyledText {
+                                                        text:cell.text; default-color:Colors.dark ? cell.dark : cell.light;
+                                                        horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : left;
+                                                        link-color:cell.tinted || cell.authored-ink ? self.default-color : Colors.accent;
+                                                        default-font-family:cell.family;
+                                                        default-font-size:cell.font-px * 1px; selectable:true;
+                                                        accessible-role:text;accessible-label:cell.label;
+                                                        link-clicked(url)=>{root.open-link(url);}
+                                                    }
+                                                    if cell.failed: HorizontalLayout {
+                                                        alignment:center; spacing:6px;
+                                                        Label { text:cell.label == "" ? @tr("Picture unavailable") : cell.label; color:Colors.muted; }
+                                                        Action { text:@tr("Retry"); height:26px; trigger=>{root.cmd("Download pictures");} }
+                                                    }
+                                                    if cell.picture.width > 0: Image {
+                                                        source:cell.picture; image-fit:contain;
+                                                        horizontal-alignment:cell.align == 1 ? center : cell.align == 2 ? right : left;
+                                                        min-width:0px;
+                                                        preferred-width:cell.image-width * 1px;
+                                                        height:min(cell.image-width * 1px,self.width) * cell.picture.height / max(1,cell.picture.width);
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1618,6 +1668,9 @@ export component Desktop inherits Window {
                             root.activate-menu-item(item);
                         }
                     }
+                }
+                if root.flyout[0] == "Compose" && root.focus-open && root.trusted-pictures: Action {
+                    text: @tr("Block pictures from this sender"); trigger => { root.flyout = []; root.cmd("Block pictures"); }
                 }
                 if root.flyout[0] == "Compose" && root.tools.length > 0: Action {
                     text: @tr("Junk email options…"); trigger => { root.flyout = []; root.cmd("Junk email options…"); }
