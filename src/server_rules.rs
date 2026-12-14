@@ -126,25 +126,83 @@ pub struct Script {
     pub nodes: Vec<Node>,
     pub roots: Vec<usize>,
 }
+pub fn number(s: &str) -> Option<u64> {
+    let (digits, factor) = match s.as_bytes().last()?.to_ascii_lowercase() {
+        b'k' => (&s[..s.len() - 1], 1024),
+        b'm' => (&s[..s.len() - 1], 1 << 20),
+        b'g' => (&s[..s.len() - 1], 1 << 30),
+        _ => (s, 1),
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()?.checked_mul(factor)
+}
+pub fn text_literal(s: &str) -> String {
+    let mut out = String::from("text:\r\n");
+    for line in s.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+        if line.starts_with('.') {
+            out.push('.')
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    out.push_str(".\r\n");
+    out
+}
 pub fn quote(s: &str) -> String {
+    if s.contains(['\r', '\n']) {
+        return text_literal(s);
+    }
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 pub fn decode(s: &str) -> String {
-    if s.starts_with('"') && s.ends_with('"') {
-        s[1..s.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-    } else if s.get(..5).is_some_and(|t| t.eq_ignore_ascii_case("text:")) {
-        s.split_once('\n')
-            .map_or("", |(_, v)| v)
-            .trim_end_matches(['\r', '\n'])
-            .strip_suffix('.')
-            .unwrap_or("")
-            .trim_end_matches(['\r', '\n'])
-            .replace("\n..", "\n.")
+    if let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut chars = inner.chars();
+        let mut out = String::new();
+        while let Some(c) = chars.next() {
+            out.push(if c == '\\' {
+                chars.next().unwrap_or('\\')
+            } else {
+                c
+            });
+        }
+        out
+    } else if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("text:")) {
+        let body = s.split_once('\n').map_or("", |(_, v)| v);
+        let body = body
+            .strip_suffix(".\r\n")
+            .or_else(|| body.strip_suffix(".\n"))
+            .unwrap_or(body);
+        let body = body
+            .strip_suffix("\r\n")
+            .or_else(|| body.strip_suffix('\n'))
+            .unwrap_or(body);
+        body.split_inclusive('\n')
+            .map(|line| {
+                if line.starts_with("..") {
+                    &line[1..]
+                } else {
+                    line
+                }
+            })
+            .collect()
     } else {
-        s.to_owned()
+        s.to_string()
     }
+}
+/// Apply the same RFC 2047 decoder to MIME, Graph and older cached raw fields.
+pub fn decode_header(raw: &str) -> String {
+    let unfolded = raw.trim().replace("\r\n", "").replace('\n', "");
+    if !unfolded.contains("=?") {
+        return unfolded;
+    }
+    let input = format!("{unfolded}\n");
+    mail_parser::parsers::MessageStream::new(input.as_bytes())
+        .parse_unstructured()
+        .as_text()
+        .unwrap_or(&unfolded)
+        .to_string()
 }
 fn lex(s: &str) -> Result<Vec<Range<usize>>> {
     let b = s.as_bytes();
@@ -186,7 +244,7 @@ fn lex(s: &str) -> Result<Vec<Range<usize>>> {
                         break;
                     }
                     Some(b'\\') => i += 2,
-                    Some(b'\r' | b'\n') | None => return Err("Unclosed quoted string".into()),
+                    None => return Err("Unclosed quoted string".into()),
                     _ => i += 1,
                 }
             }
@@ -382,9 +440,6 @@ impl Script {
             roots,
         })
     }
-    pub fn generate(&self) -> String {
-        self.source.clone()
-    }
     pub fn advanced(&self) -> usize {
         self.nodes.iter().filter(|n| n.advanced).count()
     }
@@ -461,33 +516,21 @@ fn graph_match(c: &Value, m: &Value, any: bool) -> std::result::Result<bool, &'s
             "sentOnlyToMe" => to_me && to.len() == 1 && cc.is_empty(),
             "sentToOrCcMe" => to_me || cc_me,
             "notSentToMe" => !to_me,
-            "headerContains" => {
-                m["internetMessageHeaders"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|h| find(&format!("{}: {}", val(h, "/name"), val(h, "/value"))))
-                    || m["ruleHeaders"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|h| find(&format!("{}: {}", val(h, "/0"), val(h, "/1"))))
-                    || [
-                        "From",
-                        "To",
-                        "Cc",
-                        "Subject",
-                        "List-Id",
-                        "Message-Id",
-                        "Date",
-                    ]
-                    .iter()
-                    .any(|name| {
-                        evaluate::headers(m, name)
-                            .iter()
-                            .any(|s| find(&format!("{name}: {s}")))
-                    })
+            "headerContains" if !m["internetMessageHeaders"].is_array() => {
+                pending = Err("server");
+                continue;
             }
+            "headerContains" => m["internetMessageHeaders"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|h| {
+                    find(&format!(
+                        "{}: {}",
+                        val(h, "/name"),
+                        decode_header(&val(h, "/value"))
+                    ))
+                }),
             "categories" => m[k]
                 .as_array()
                 .into_iter()
@@ -502,7 +545,23 @@ fn graph_match(c: &Value, m: &Value, any: bool) -> std::result::Result<bool, &'s
                 kb >= v["minimumSize"].as_u64().unwrap_or(0)
                     && kb <= v["maximumSize"].as_u64().unwrap_or(u64::MAX)
             }
+            "importance" | "sensitivity" => {
+                let Some(actual) = m[k].as_str() else {
+                    pending = Err("server");
+                    continue;
+                };
+                v.as_str()
+                    .is_some_and(|wanted| actual.eq_ignore_ascii_case(wanted))
+            }
             _ if !m[k].is_null() => m[k] == *v,
+            _ if k.starts_with("is")
+                && !m["internetMessageHeaders"].is_array()
+                && !m["ruleHeaders"].is_array() =>
+            {
+                pending = Err("server");
+                continue;
+            }
+
             "isAutomaticReply" => has("Auto-Submitted", "auto-replied") || has("X-Autoreply", ""),
             "isAutomaticForward" => {
                 has("X-MS-Exchange-Organization-AutoForwarded", "true") || has("X-Forwarded-To", "")
@@ -530,12 +589,6 @@ fn graph_match(c: &Value, m: &Value, any: bool) -> std::result::Result<bool, &'s
             }
             "isApprovalRequest" => has("X-MS-Exchange-Organization-Approval-Requestor", ""),
             "isPermissionControlled" => has("Content-Class", "rpmsg"),
-            "importance" | "sensitivity" => v.as_str().is_some_and(|value| {
-                evaluate::headers(m, k)
-                    .first()
-                    .map_or("normal", String::as_str)
-                    .eq_ignore_ascii_case(value)
-            }),
             "messageActionFlag" => v.as_str().is_some_and(|value| has("X-Message-Flag", value)),
             "hasAttachments" => m["attachments"].as_array().is_some_and(|a| !a.is_empty()),
             _ => {
@@ -543,6 +596,12 @@ fn graph_match(c: &Value, m: &Value, any: bool) -> std::result::Result<bool, &'s
                 continue;
             }
         };
+        // Positive evidence can establish a message type, but missing
+        // provider metadata is insufficient to exclude it.
+        if !result && k.starts_with("is") && m[k].is_null() {
+            pending = Err("server");
+            continue;
+        }
         if result == any {
             return Ok(any);
         }

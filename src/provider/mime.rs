@@ -370,7 +370,25 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
     // Keep the local preview independent of the network, even for custom
     // fields not otherwise projected into the message summary.
     record["size"]=json!(raw.len());
-    record["ruleHeaders"]=json!(header_pairs.iter().map(|(k,v)|(*k,v.trim())).collect::<Vec<_>>());
+    // Budget complete fields, never a prefix that would change :is results.
+    let mut budget=32768;
+    let mut rule_headers=Vec::new();
+    for &(name,value) in &header_pairs {
+        let lower=name.to_ascii_lowercase();
+        if matches!(lower.as_str(),"received"|"dkim-signature"|"authentication-results")
+            || lower.starts_with("arc-") {continue}
+        if value.len()>8192 || name.len()>256 {
+            record["ruleHeadersPartial"]=json!(true);
+            continue;
+        }
+        let field=json!([name,crate::server_rules::decode_header(value)]);
+        let size=field.to_string().len()+1;
+        if size+2>budget{record["ruleHeadersPartial"]=json!(true);continue}
+        budget-=size;
+        rule_headers.push(field)
+    }
+    record["ruleHeaders"]=Value::Array(rule_headers);
+    record["ruleHeadersDecoded"]=json!(true);
     crate::pictures::apply_policy_headers(&mut record, header_pairs);
     record
 }

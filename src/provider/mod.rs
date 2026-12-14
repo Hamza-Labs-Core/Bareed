@@ -494,7 +494,7 @@ fn with_settings<T>(
             io.refresh(config, true, |c| oauth::settings_access(c, env, needs_consent))?;
             *g = graph::Graph::new(&val(config, "/oauth/accessToken"), env);
             f(g).map_err(|err| {
-                if graph::status_of(err.as_ref()) == Some(403) {
+                if graph::status_of(err.as_ref()) == Some(403) || (needs_consent == crate::server_rules::CONSENT && graph::status_of(err.as_ref()) == Some(401)) {
                     needs_consent.to_owned().into()
                 } else {
                     err
@@ -622,7 +622,9 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 let setting = if op == "auto-replies" { g.auto_replies()? } else { g.set_auto_replies(&data["setting"])? };
                 return io.emit(&json!({"autoReplies":setting}));
             }
-            if op != "connect" && !oauth::usable(&config["oauth"]) {
+            if op=="server-rules" && data["change"]["kind"]!="list" {
+                io.refresh(&mut config,true,|c|oauth::settings_access(c,env,crate::server_rules::CONSENT))?;
+            } else if op != "connect" && !oauth::usable(&config["oauth"]) {
                 io.refresh(&mut config, false, |c| oauth::access(c, env))?;
             }
             let token = val(&config, "/oauth/accessToken");
@@ -675,19 +677,13 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     io.emit(&json!({"folders":g.folders()?}))
                 }
                 "server-rules" => {
-                    // Retry only authorization failures before a write. A list
-                    // failure after a successful POST must never replay it.
-                    let consent = crate::server_rules::CONSENT;
-                    let mut adapter = server::Microsoft(&g);
-                    let change = &data["change"];
-                    let mut result = if change["kind"] == "list" {
-                        with_settings(io, &mut config, &mut g, env, consent,
-                            |g| server::execute(&mut server::Microsoft(g), change))?
-                    } else {
-                        server::execute(&mut adapter, change).map_err(|e| -> Box<dyn std::error::Error> {
-                            if matches!(graph::status_of(e.as_ref()),Some(401|403)){consent.into()}else{e}
-                        })?
-                    };
+                    let consent=crate::server_rules::CONSENT;
+                    let change=&data["change"];
+                    // A failed refetch may retry GET, never replay a successful mutation.
+                    let conflict=with_settings(io,&mut config,&mut g,env,consent,
+                        |g|server::mutate(&mut server::Microsoft(g),change))?;
+                    let mut result=with_settings(io,&mut config,&mut g,env,consent,
+                        |g|server::reload(&mut server::Microsoft(g),conflict))?;
                     // This header isn't normally synced. Fetch it only for
                     // the message explicitly chosen as a template.
                     let remote=val(change,"/sourceMessage");
@@ -783,7 +779,8 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 config = google::sign_in(env, grant(&config)?)?;
             }
             if op == "server-rules" {
-                return io.emit(&server::manage::run(&config, &data["change"])?);
+                let rules=server::manage::run(&mut config, &data["change"],io,env)?;
+                return io.emit(&rules);
             }
             imap::check(&mut config)?;
             if op == "send" {

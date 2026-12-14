@@ -320,8 +320,52 @@ impl Editor {
             )
         }
     }
+    fn clear_conflicts(&self, fields: &mut [Field], index: usize, ui: Option<&Desktop>) {
+        use slint::Model;
+        let Some(Binding::Option(opt)) = self.bindings.get(index) else {
+            return;
+        };
+        if fields[index].value == opt.clear_value() {
+            return;
+        }
+        for (j, (binding, field)) in self.bindings.iter().zip(fields).enumerate() {
+            if let Binding::Option(other) = binding {
+                if j != index && opt.conflicts(other) && field.value != other.clear_value() {
+                    field.value = other.clear_value().into();
+                    if let Some(ui) = ui {
+                        ui.get_fields().set_row_data(j, field.clone())
+                    }
+                }
+            }
+        }
+    }
     fn collect(&mut self, fields: &[Field], a: &Account, action: &str) -> Result<()> {
         let mut edits = vec![];
+        let src = source(&self.draft);
+        let variables = a.provider != "outlook"
+            && Script::parse(src)?
+                .required()
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case("variables"));
+        let dollar = sieve::literal_name(src);
+        let mut needs_dollar = false;
+        let mut literal = |s: &str| {
+            if variables && s.contains("${") {
+                needs_dollar = true;
+                sieve::literal(s, &dollar)
+            } else {
+                s.to_owned()
+            }
+        };
+        let mut controls = fields.to_vec();
+        for (i, (b, f)) in self.bindings.iter().zip(fields).enumerate() {
+            if let Binding::Option(opt) = b {
+                if f.value != opt.initial.as_str() {
+                    self.clear_conflicts(&mut controls, i, None)
+                }
+            }
+        }
+        let fields = controls.as_slice();
         let mut add = None;
         let mut target = 0;
         let mut removed_end = 0;
@@ -359,7 +403,7 @@ impl Editor {
                 Binding::Condition(index) if remove => remove_condition = Some(*index),
                 Binding::Option(opt) if opt.span.start >= removed_end => {
                     if let Some(text) = opt.change(f)? {
-                        edits.push((opt.span.clone(), text))
+                        edits.push((opt.span.clone(), literal(&text)))
                     }
                 }
                 Binding::Token(span, kind) => {
@@ -379,22 +423,11 @@ impl Editor {
                     }
                     let new = match kind {
                         Token::Number => {
-                            s.trim_end_matches(['k', 'K', 'M', 'm', 'g', 'G'])
-                                .parse::<u64>()?;
+                            number(s).ok_or("Invalid number")?;
                             s.to_string()
                         }
-                        Token::Quoted if !s.contains(['\n', '\r']) => quote(s),
-                        Token::Text | Token::Quoted => format!(
-                            "text:\r\n{}\r\n.\r\n",
-                            s.lines()
-                                .map(|l| if l.starts_with('.') {
-                                    format!(".{l}")
-                                } else {
-                                    l.to_string()
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\r\n")
-                        ),
+                        Token::Quoted => quote(&literal(s)),
+                        Token::Text => text_literal(&literal(s)),
                         _ => s.to_string(),
                     };
                     edits.push((span.clone(), new))
@@ -437,25 +470,29 @@ impl Editor {
                 }
             }
         } else {
-            let mut s = source(&self.draft).to_owned();
+            let src = source(&self.draft);
+            let mut s = src.to_owned();
             edits.sort_by_key(|(span, _)| (span.start, span.end));
-            for (span, text) in edits.into_iter().rev() {
-                s.replace_range(span, &text)
+            for (span, text) in edits.iter().rev() {
+                s.replace_range(span.clone(), text)
             }
             if let Some(index) = remove_condition {
-                s = sieve::remove_test(&s, index)?;
-            }
-            if let Some((_, key)) = add {
-                s = sieve::insert(&s, target, &key, &val(&self.caps, "/sieve"))?
-            }
-            if s != source(&self.draft) {
-                s = sieve::requirements(s, &val(&self.caps, "/sieve"))?;
-            }
-            if let Some((dir, index)) = action
+                s = sieve::remove_test(&s, sieve::remap(src, &s, &edits, index)?)?;
+            } else if let Some((_, key)) = add {
+                let target = sieve::remap(src, &s, &edits, target)?;
+                s = sieve::insert(&s, target, &key, &val(&self.caps, "/sieve"))?;
+            } else if let Some((dir, index)) = action
                 .split_once(' ')
                 .filter(|(d, _)| matches!(*d, "Up" | "Down"))
             {
-                s = sieve::reorder(&s, index.parse()?, dir == "Up")?;
+                let index = sieve::remap(src, &s, &edits, index.parse()?)?;
+                s = sieve::reorder(&s, index, dir == "Up")?;
+            }
+            if needs_dollar {
+                sieve::define_dollar(&mut s, &dollar)?
+            }
+            if s != src {
+                s = sieve::requirements(s, &val(&self.caps, "/sieve"))?
             }
             self.draft[if a.provider == "proton-native" {
                 "Sieve"
@@ -468,7 +505,10 @@ impl Editor {
 }
 impl Workspace {
     pub(crate) fn rule_edited(&mut self, index: i32, ui: &Desktop) -> Option<u64> {
-        self.server.editor.as_ref()?;
+        self.server
+            .editor
+            .as_ref()?
+            .clear_conflicts(&mut self.fields, index as usize, Some(ui));
         self.server.revision += 1;
         ui.set_rule_error_index(index);
         ui.set_rule_error("".into());
@@ -577,7 +617,13 @@ impl Workspace {
                         "displayName" | "actions" | "conditions" | "exceptions"
                     )
                 });
-                draft["sequence"] = json!(rules.len() + 1);
+                draft["sequence"] = json!(rules
+                    .iter()
+                    .filter_map(|r| r["sequence"].as_u64())
+                    .max()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or("Invalid position")?);
                 draft["isEnabled"] = json!(action == "New");
             }
             before = Value::Null;

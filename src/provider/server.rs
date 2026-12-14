@@ -37,8 +37,6 @@ impl std::fmt::Display for Changed {
 impl std::error::Error for Changed {}
 pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
     let kind = val(c, "/kind");
-    let old = &c["before"];
-    let id = identity(old);
     let patch = &c["patch"];
     if kind == "check" {
         p.check(
@@ -49,6 +47,15 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
         )?;
         return Ok(json!({"checked":true}));
     }
+    let conflict = mutate(p, c)?;
+    reload(p, conflict)
+}
+// Keep post-write reads out of the authorization retry boundary.
+pub(super) fn mutate(p: &mut dyn ServerRules, c: &Value) -> Result<bool> {
+    let old = &c["before"];
+    let id = identity(old);
+    let patch = &c["patch"];
+    let kind = val(c, "/kind");
     let mutation = (|| -> Result<()> {
         if kind == "list" {
             return Ok(());
@@ -99,6 +106,9 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
             return Err(e);
         }
     }
+    Ok(conflict)
+}
+pub(super) fn reload(p: &mut dyn ServerRules, conflict: bool) -> Result<Value> {
     let rules = p.list()?;
     Ok(json!({"rules":rules,"capabilities":p.capabilities(),"conflict":conflict}))
 }
@@ -180,7 +190,13 @@ impl ServerRules for Microsoft<'_> {
         Ok(())
     }
     fn reorder(&mut self, id: &str, n: u64) -> Result<()> {
-        self.write(id, json!({"sequence":n}))
+        let rules = self.list()?;
+        let to = usize::try_from(n.checked_sub(1).ok_or(Changed)?)?;
+        let sequence = rules
+            .get(to)
+            .and_then(|r| r["sequence"].as_u64())
+            .ok_or(Changed)?;
+        self.write(id, json!({"sequence":sequence}))
     }
     fn set_enabled(&mut self, id: &str, on: bool) -> Result<()> {
         self.write(id, json!({"isEnabled":on}))

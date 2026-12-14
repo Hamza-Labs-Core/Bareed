@@ -6886,153 +6886,285 @@ mod view_tests {
         }
     }
 
-// Adapted from the public examples, using synthetic addresses.
-// https://www.fastmail.help/hc/en-us/articles/360058753794-Sieve-examples
-// https://doc.dovecot.org/main/howto/sieve.html
-// https://proton.me/support/sieve-advanced-custom-filters
-// Generated spam guard: https://www.reddit.com/r/ProtonMail/comments/1vjz2c4/
-#[test]
-fn review_real_world_roundtrip() {
-    for (name,script) in [
- ("Fastmail",r#"require ["fileinto","copy"];
+    #[test]
+    fn sieve_corpus() {
+        for (source,old) in [
+            r#"# Fastmail
+require ["fileinto","imap4flags"];
+if anyof (address :is "from" "boss@example.org", header :contains "Subject" "urgent") { addflag "\\Flagged"; fileinto "Work"; stop; }"#,
+            r#"require ["envelope", "fileinto", "mailbox", "copy"];
+/* Dovecot */ if envelope :matches "to" "*+*@example.org" { fileinto :copy :create "Lists"; }"#,
+            r#"require ["variables", "include", "imap4flags"];
+set "label" "Work"; include :personal "shared"; if string :is "${label}" "Work" { setflag ["\\Seen","foo"]; }"#,
+            r#"require ["vacation"];
+vacation :days 5 :subject "Away" :from "me@example.org" :addresses ["one@x","two@x"] text:
+Out of office
+.
+;"#,
+            r#"require ["body", "regex", "date", "relational"];
+if not exists "Subject" { discard; } elsif body :regex "sale.*" { if currentdate :is "weekday" "1" { keep; } else { stop; } } else { redirect "a@x"; }"#,
+            r#"require ["spamtest","virustest","duplicate","editheader","enotify","reject"];
+if anyof (duplicate, spamtest :is "9", virustest :is "5") { addheader "X-Test" "yes"; notify "mailto:a@x"; reject "No"; }"#,
+        ].into_iter().zip(["urgent","Lists","shared","Away","sale.*","yes"]){
+            let mut view=completion_editor(source);
+            assert!(!view.w.fields.iter().any(|f|f.advanced),"{source}");
+            let field=view.w.fields.iter_mut().find(|f|f.value==old).unwrap();
+            field.value="changed".into();
+            assert_eq!(review_save(&mut view),source.replacen(old,"changed",1));
+        }
+    }
+    // Adapted from the public examples, using synthetic addresses.
+    // https://www.fastmail.help/hc/en-us/articles/360058753794-Sieve-examples
+    // https://doc.dovecot.org/main/howto/sieve.html
+    // https://proton.me/support/sieve-advanced-custom-filters
+    // Generated spam guard: https://www.reddit.com/r/ProtonMail/comments/1vjz2c4/
+    #[test]
+    fn review_real_world_roundtrip() {
+        for (name,script) in [
+     ("Fastmail",r#"require ["fileinto","copy"];
 # domain filing
 if address :domain :is "From" "domain.com" { fileinto :copy "INBOX.Folder Name"; }"#),
- ("Pigeonhole",r#"require ["comparator-i;ascii-numeric","relational","fileinto"];
+     ("Pigeonhole",r#"require ["comparator-i;ascii-numeric","relational","fileinto"];
 if allof (not header :matches "X-Spam-Score" "-*", /* score */ header :value "ge" :comparator "i;ascii-numeric" "X-Spam-Score" "10") { fileinto "spam"; stop; }"#),
- ("Proton",r#"require ["include","environment","variables","relational","comparator-i;ascii-numeric","fileinto","imap4flags"];
+     ("Proton",r#"require ["include","environment","variables","relational","comparator-i;ascii-numeric","fileinto","imap4flags"];
 # Generated: skip spam
 if allof (environment :matches "vnd.proton.spam-threshold" "*", spamtest :value "ge" :comparator "i;ascii-numeric" "${1}") { return; }
 if address :all :comparator "i;unicode-casemap" :contains "From" "store" { addflag "\\Seen"; fileinto "Purchases"; }"#),
- ("Vacation","require [\"vacation\",\"vacation-seconds\"];\r\nvacation :seconds 7200 :subject \"Holiday\" :from \"u@example.org\" :addresses [\"a@x\",\"b@x\"] :mime :handle \"out\" text:\r\nContent-Type: text/plain\r\n\r\n..hello\r\n.\r\n;"),
- ("Nested",r#"require ["include","enotify","variables","mailbox","duplicate","editheader","foreverypart"];
+     ("Vacation","require [\"vacation\",\"vacation-seconds\"];\r\nvacation :seconds 7200 :subject \"Holiday\" :from \"u@example.org\" :addresses [\"a@x\",\"b@x\"] :mime :handle \"out\" text:\r\nContent-Type: text/plain\r\n\r\n..hello\r\n.\r\n;"),
+     ("Nested",r#"require ["include","enotify","variables","mailbox","duplicate","editheader","foreverypart"];
 global "result"; include :optional :once :personal "common";
 if duplicate :header "message-id" :seconds 90 :last { discard; }
 elsif mailboxexists "Shop" { if valid_notify_method "mailto:x@y" { notify :importance "1" :message "New" "mailto:x@y"; } else { keep; } }
 else { deleteheader :last :index 1 "X-Old"; stop; }"#)
- ] {
+     ] {
 
-    let (old,new)=match name{
-        "Fastmail"=>("domain.com","example.net"),
-        "Pigeonhole"=>("10","11"),
-        "Proton"=>("store","shop"),
-        "Vacation"=>("Holiday","Rest"),
-        _=>("New","Alert")
-    };
-    let mut view=completion_editor(script);
-    assert!(!view.w.fields.iter().any(|f|f.advanced),"{name}");
-    let field=view.w.fields.iter_mut().find(|f|f.value==old).unwrap_or_else(||panic!("{name}: missing {old}"));
-    field.value=new.into();
-    assert_eq!(review_save(&mut view),script.replacen(old,new,1),"{name}");
- }
-}
+        let (old,new)=match name{
+            "Fastmail"=>("domain.com","example.net"),
+            "Pigeonhole"=>("10","11"),
+            "Proton"=>("store","shop"),
+            "Vacation"=>("Holiday","Rest"),
+            _=>("New","Alert")
+        };
+        let mut view=completion_editor(script);
+        assert!(!view.w.fields.iter().any(|f|f.advanced),"{name}");
+        let field=view.w.fields.iter_mut().find(|f|f.value==old).unwrap_or_else(||panic!("{name}: missing {old}"));
+        field.value=new.into();
+        assert_eq!(review_save(&mut view),script.replacen(old,new,1),"{name}");
+     }
+    }
 
-    fn review_save(v:&mut View)->String{
-        v.w.submit_server("Save",&v.ui).unwrap().unwrap()["change"]["patch"]["script"].as_str().unwrap().to_string()
+    fn review_save(v: &mut View) -> String {
+        v.w.submit_server("Save", &v.ui).unwrap().unwrap()["change"]["patch"]["script"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
     #[test]
-    fn review_dot_twice(){
-        let mut src="vacation text:\r\n..x\r\n.\r\n;".to_string();
-        for suffix in ["1","2"]{
-            let mut v=completion_editor(&src);
-            let f=v.w.fields.iter_mut().find(|f|f.label.trim()=="Message").unwrap();
-            f.value=format!("{}{suffix}",f.value).into();
-            src=review_save(&mut v);
+    fn review_dot_twice() {
+        let mut src = "vacation text:\r\n..x\r\n.\r\n;".to_string();
+        for suffix in ["1", "2"] {
+            let mut v = completion_editor(&src);
+            let f =
+                v.w.fields
+                    .iter_mut()
+                    .find(|f| f.label.trim() == "Message")
+                    .unwrap();
+            f.value = format!("{}{suffix}", f.value).into();
+            src = review_save(&mut v);
         }
-        assert_eq!(src,"vacation text:\r\n..x12\r\n.\r\n;");
+        assert_eq!(src, "vacation text:\r\n..x12\r\n.\r\n;");
     }
     #[test]
-    fn review_option_newline(){
-        let mut v=completion_editor("vacation :subject \"old\" \"away\";");
-        v.w.fields.iter_mut().find(|f|f.label.trim()=="Subject").unwrap().value="first\n.second".into();
+    fn review_option_newline() {
+        let mut v = completion_editor("vacation :subject \"old\" \"away\";");
+        v.w.fields
+            .iter_mut()
+            .find(|f| f.label.trim() == "Subject")
+            .unwrap()
+            .value = "first\n.second".into();
         assert!(review_save(&mut v).contains("text:\r\nfirst\r\n..second\r\n.\r\n"));
     }
     #[test]
-    fn review_general_escape_roundtrip(){
-        let src=r#"if header :is "Subject" "\a" { keep; }"#;
-        let mut v=completion_editor(src);
-        assert!(v.w.fields.iter().any(|f|f.value=="a"),"escape not decoded");
-        assert_eq!(review_save(&mut v),src);
+    fn review_general_escape_roundtrip() {
+        let src = r#"if header :is "Subject" "\a" { keep; }"#;
+        let mut v = completion_editor(src);
+        assert!(
+            v.w.fields.iter().any(|f| f.value == "a"),
+            "escape not decoded"
+        );
+        assert_eq!(review_save(&mut v), src);
     }
     #[test]
-    fn review_remove_after_advanced(){
-        let mut v=completion_editor(r#"x-test; if allof (exists "From", exists "To") { discard; }"#);
-        v.w.fields.iter_mut().find(|f|f.advanced).unwrap().value="x-test; x-extra;".into();
-        let i=v.w.fields.iter().position(|f|f.heading && f.node_index==3).unwrap();
-        v.w.submit_server(&format!("Remove {i}"),&v.ui).unwrap();
-        assert_eq!(review_save(&mut v),r#"x-test; x-extra; if allof ( exists "To") { discard; }"#);
+    fn review_remove_after_advanced() {
+        let mut v = completion_editor(r#"x-test; if allof (exists "From", exists "To") { discard; }"#);
+        v.w.fields.iter_mut().find(|f| f.advanced).unwrap().value = "x-test; x-extra;".into();
+        let i =
+            v.w.fields
+                .iter()
+                .position(|f| f.heading && f.node_index == 3)
+                .unwrap();
+        v.w.submit_server(&format!("Remove {i}"), &v.ui).unwrap();
+        assert_eq!(
+            review_save(&mut v),
+            r#"x-test; x-extra; if allof ( exists "To") { discard; }"#
+        );
     }
     #[test]
-    fn review_move_after_regex(){
-        let mut v=completion_editor(r#"if allof (header :contains "Subject" "sale", exists "To") { discard; }"#);
-        v.w.fields.iter_mut().find(|f|f.label.trim()=="Match type").unwrap().value="Regular expression".into();
-        v.w.submit_server("Down 2",&v.ui).unwrap();
+    fn review_move_after_regex() {
+        let mut v = completion_editor(
+            r#"if allof (header :contains "Subject" "sale", exists "To") { discard; }"#,
+        );
+        v.w.fields
+            .iter_mut()
+            .find(|f| f.label.trim() == "Match type")
+            .unwrap()
+            .value = "Regular expression".into();
+        v.w.submit_server("Down 2", &v.ui).unwrap();
         assert!(review_save(&mut v).contains(r#"allof (exists "To", header :regex "Subject" "sale")"#));
     }
     #[test]
-    fn review_last_condition(){
-        let mut v=completion_editor(r#"if exists "To" { discard; }"#);
-        let i=v.w.fields.iter().position(|f|f.heading && f.node_index==1).unwrap();
-        assert!(v.w.submit_server(&format!("Remove {i}"),&v.ui).is_err(),"removed the final condition");
-        assert_eq!(review_save(&mut v),r#"if exists "To" { discard; }"#);
+    fn review_last_condition() {
+        let mut v = completion_editor(r#"if exists "To" { discard; }"#);
+        let i =
+            v.w.fields
+                .iter()
+                .position(|f| f.heading && f.node_index == 1)
+                .unwrap();
+        assert!(
+            v.w.submit_server(&format!("Remove {i}"), &v.ui).is_err(),
+            "removed the final condition"
+        );
+        assert_eq!(review_save(&mut v), r#"if exists "To" { discard; }"#);
     }
-    fn neon_edit(src:&str,label:&str,value:&str)->Result<String>{
-        let mut v=completion_editor(src);
-        v.w.fields.iter_mut().find(|f|f.label.trim()==label).unwrap_or_else(||panic!("missing {label}")).value=value.into();
-        Ok(v.w.submit_server("Save",&v.ui)?.unwrap()["change"]["patch"]["script"].as_str().unwrap().to_owned())
+    fn neon_edit(src: &str, label: &str, value: &str) -> Result<String> {
+        let mut v = completion_editor(src);
+        v.w.fields
+            .iter_mut()
+            .find(|f| f.label.trim() == label)
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .value = value.into();
+        Ok(
+            v.w.submit_server("Save", &v.ui)?.unwrap()["change"]["patch"]["script"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
     }
-    #[test] fn neon_literals(){
-        let src=neon_edit(r#"require "variables"; if header :is "Subject" "old" { discard; }"#,"Value","${x}").unwrap();
-        assert_eq!(crate::server_rules::outcome(&json!({"script":src}),&json!({"ruleHeaders":[["Subject","${x}"]]})),Ok(true),"{src}");
+    #[test]
+    fn neon_literals() {
+        let src = neon_edit(
+            r#"require "variables"; if header :is "Subject" "old" { discard; }"#,
+            "Value",
+            "${x}",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::server_rules::outcome(
+                &json!({"script":src}),
+                &json!({"ruleHeaders":[["Subject","${x}"]]})
+            ),
+            Ok(true),
+            "{src}"
+        );
     }
-    #[test] fn neon_cr(){
-        let src=neon_edit("vacation \"out\";","Message","a\r.x").unwrap();
-        assert!(src.contains("a\r\n..x"),"{src:?}");
+    #[test]
+    fn neon_cr() {
+        let src = neon_edit("vacation \"out\";", "Message", "a\r.x").unwrap();
+        assert!(src.contains("a\r\n..x"), "{src:?}");
     }
-    #[test] fn neon_newline(){
-        let src=neon_edit("vacation \"out\";","Subject","Out\nnow").unwrap();
+    #[test]
+    fn neon_newline() {
+        let src = neon_edit("vacation \"out\";", "Subject", "Out\nnow").unwrap();
         assert!(crate::server_rules::Script::parse(&src).is_ok())
     }
-    #[test] fn neon_ui_numbers(){
-        for n in ["10KK","+100"]{assert!(neon_edit("if size :over 10K {keep;}","Value",n).is_err(),"{n}")}
-    }
-    #[test] fn neon_exclusive(){
-        let mut bad=vec![];
-        for (src,label,val,remove) in [
-            (r#"if body :raw "x" {keep;}"#,"Content types","text/plain",":raw"),
-            (r#"if body :content "image" "x" {keep;}"#,"Body format","Raw content",":content"),
-            (r#"if date :originalzone "Date" "year" "2026" {keep;}"#,"Time zone","+0200",":originalzone"),
-            (r#"if date :zone "+0200" "Date" "year" "2026" {keep;}"#,"Original zone","On",":zone"),
-            (r#"set :lower "x" "a";"#,"Uppercase","On",":lower"),
-            (r#"set :upperfirst "x" "a";"#,"Lowercase first","On",":upperfirst"),
-        ]{
-            let result=neon_edit(src,label,val).unwrap();
-            if result.contains(remove){bad.push(result)}
+    #[test]
+    fn neon_ui_numbers() {
+        for n in ["10KK", "+100"] {
+            assert!(
+                neon_edit("if size :over 10K {keep;}", "Value", n).is_err(),
+                "{n}"
+            )
         }
-        assert!(bad.is_empty(),"{bad:?}");
     }
-    #[test] fn neon_last(){
-        let src=neon_edit(r#"if header "From" "x" {keep;}"#,"Last","On").unwrap();
-        assert!(src.contains("require \"index\""),"{src}");
+    #[test]
+    fn neon_exclusive() {
+        let mut bad = vec![];
+        for (src, label, val, remove) in [
+            (
+                r#"if body :raw "x" {keep;}"#,
+                "Content types",
+                "text/plain",
+                ":raw",
+            ),
+            (
+                r#"if body :content "image" "x" {keep;}"#,
+                "Body format",
+                "Raw content",
+                ":content",
+            ),
+            (
+                r#"if date :originalzone "Date" "year" "2026" {keep;}"#,
+                "Time zone",
+                "+0200",
+                ":originalzone",
+            ),
+            (
+                r#"if date :zone "+0200" "Date" "year" "2026" {keep;}"#,
+                "Original zone",
+                "On",
+                ":zone",
+            ),
+            (r#"set :lower "x" "a";"#, "Uppercase", "On", ":lower"),
+            (
+                r#"set :upperfirst "x" "a";"#,
+                "Lowercase first",
+                "On",
+                ":upperfirst",
+            ),
+        ] {
+            let result = neon_edit(src, label, val).unwrap();
+            if result.contains(remove) {
+                bad.push(result)
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
     }
-    #[test] fn neon_seed(){
-        let mail=message("Briefing","Ada","2026-12-09T09:00:00Z","<a@x>","");
-        let mut v=View::new(false,&[("a",mail)]);
-        v.command("Create rule from this message").unwrap();v.run(Lane::List);
-        v.w.server_result("a",Err("offline".into()),&v.ui);
-        v.w.server_result("a",Ok(json!({"rules":[],"capabilities":{"sieve":"fileinto"}})),&v.ui);
-        assert!(v.ui.get_form().is_empty(),"stale seed opened an editor");
+    #[test]
+    fn neon_last() {
+        let src = neon_edit(r#"if header "From" "x" {keep;}"#, "Last", "On").unwrap();
+        assert!(src.contains("require \"index\""), "{src}");
     }
-    #[test] fn neon_sparse_create(){
-        let mut v=View::new(false,&[]);
+    #[test]
+    fn neon_seed() {
+        let mail = message("Briefing", "Ada", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let mut v = View::new(false, &[("a", mail)]);
+        v.command("Create rule from this message").unwrap();
+        v.run(Lane::List);
+        v.w.server_result("a", Err("offline".into()), &v.ui);
+        v.w.server_result(
+            "a",
+            Ok(json!({"rules":[],"capabilities":{"sieve":"fileinto"}})),
+            &v.ui,
+        );
+        assert!(v.ui.get_form().is_empty(), "stale seed opened an editor");
+    }
+    #[test]
+    fn neon_sparse_create() {
+        let mut v = View::new(false, &[]);
         v.store.save_config("a",&json!({"id":"a","provider":"outlook","email":"me@x.test","folders":[{"id":"i","name":"Inbox","role":"inbox"}]})).unwrap();
-        v.command("Rules").unwrap();v.run(Lane::List);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
         v.w.server_result("a",Ok(json!({"capabilities":{"graph":true,"reorder":true},"rules":[{"id":"one","displayName":"one","actions":{"delete":true},"sequence":1},{"id":"two","sequence":5},{"id":"three","sequence":10}]})),&v.ui);
         v.run(Lane::List);
-        let i=v.ui.get_rows().iter().position(|r|r.title=="one").unwrap();
-        v.w.pick(i,&v.ui).unwrap();
+        let i =
+            v.ui.get_rows()
+                .iter()
+                .position(|r| r.title == "one")
+                .unwrap();
+        v.w.pick(i, &v.ui).unwrap();
         v.command("Duplicate").unwrap();
-        let req=v.w.submit_server("Save",&v.ui).unwrap().unwrap();
-        assert_eq!(req["change"]["patch"]["sequence"],11);
+        let req = v.w.submit_server("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["patch"]["sequence"], 11);
     }
     fn completion_editor(script:&str)->View {completion_localized_editor(script,false)}
     fn completion_localized_editor(script:&str,rtl:bool)->View {
@@ -7123,7 +7255,7 @@ if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3
                 let p=shots[shot].as_slice()[i];p.r<180 && p.g<180 && p.b<180
             }).count()
         };
-        for y in [220,510] {
+        for y in [220,640] {
             assert!(ink(0,286,y,13,16)>18 && ink(1,792,y,13,16)>18,"grip at {y}");
         }
         for y in [281,346] {

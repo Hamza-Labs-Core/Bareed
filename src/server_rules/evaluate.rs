@@ -8,17 +8,36 @@ type Decision = std::result::Result<bool, &'static str>;
 const SERVER: &str = "server";
 type Vars = HashMap<String, String>;
 
+fn complete_headers(m: &Value, name: &str) -> bool {
+    let key = name.to_ascii_lowercase();
+    if m["ruleHeadersDecoded"] == true
+        && (matches!(
+            key.as_str(),
+            "received" | "dkim-signature" | "authentication-results"
+        ) || key.starts_with("arc-"))
+    {
+        return false;
+    }
+
+    m["internetMessageHeaders"].is_array()
+        || (m["ruleHeaders"].is_array() && m["ruleHeadersPartial"] != true)
+}
 pub(super) fn headers(m: &Value, name: &str) -> Vec<String> {
     let key = name.to_ascii_lowercase();
     let mut values = vec![];
     for h in m["internetMessageHeaders"].as_array().into_iter().flatten() {
         if val(h, "/name").eq_ignore_ascii_case(name) {
-            values.push(val(h, "/value"))
+            values.push(decode_header(&val(h, "/value")))
         }
     }
     for h in m["ruleHeaders"].as_array().into_iter().flatten() {
         if h[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case(name)) {
-            values.push(val(h, "/1"))
+            let value = val(h, "/1");
+            values.push(if m["ruleHeadersDecoded"] == true {
+                value
+            } else {
+                decode_header(&value)
+            })
         }
     }
     if !values.is_empty() {
@@ -103,6 +122,17 @@ fn expand(s: &str, vars: &Vars) -> String {
             break;
         };
         out.push_str(left);
+        let valid = !name.is_empty()
+            && (name.bytes().all(|c| c.is_ascii_digit())
+                || name.split('.').all(|part| {
+                    part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                }));
+        if !valid {
+            out.push_str("${");
+            rest = right;
+            continue;
+        }
         if let Some(v) = vars.get(&name.to_ascii_lowercase()) {
             out.push_str(v)
         }
@@ -120,13 +150,20 @@ struct Args {
     pos: Vec<Vec<String>>,
 }
 impl Args {
-    fn new(ast: &Script, n: &Node, vars: &Vars) -> Self {
+    fn new(ast: &Script, n: &Node, vars: &Vars, variables: bool) -> Self {
         let mut a = Self::default();
         let mut groups = n.operands.iter();
         let read = |r: &Range<usize>| {
             n.args[r.clone()]
                 .iter()
-                .map(|span| expand(&decode(&ast.source[span.clone()]), vars))
+                .map(|span| {
+                    let value = decode(&ast.source[span.clone()]);
+                    if variables {
+                        expand(&value, vars)
+                    } else {
+                        value
+                    }
+                })
                 .collect::<Vec<_>>()
         };
         while let Some(group) = groups.next() {
@@ -160,6 +197,14 @@ impl Args {
                 a.tags.insert(tag, v);
             } else {
                 a.pos.push(read(group))
+            }
+        }
+        if n.key == "hasflag" {
+            if let Some(keys) = a.pos.last_mut() {
+                *keys = keys
+                    .iter()
+                    .flat_map(|s| s.split_ascii_whitespace().map(str::to_owned))
+                    .collect();
             }
         }
         a
@@ -209,7 +254,7 @@ impl Args {
                             continue;
                         }
                         if !escaped && c == '*' {
-                            p.push_str("(.*?)")
+                            p.push_str("(.*)")
                         } else if !escaped && c == '?' {
                             p.push_str("(.)")
                         } else {
@@ -306,7 +351,7 @@ fn date_part(mut d: DateTime<FixedOffset>, part: &str, a: &Args) -> Option<Strin
         "second" => "%S",
         "zone" => "%z",
         "weekday" => "%w",
-        "julian" => return Some((d.num_days_from_ce() + 1721425).to_string()),
+        "julian" => return Some((d.num_days_from_ce() - 678576).to_string()),
         "iso8601" => return Some(d.to_rfc3339()),
         "std11" => return Some(d.to_rfc2822()),
         _ => return None,
@@ -314,6 +359,7 @@ fn date_part(mut d: DateTime<FixedOffset>, part: &str, a: &Args) -> Option<Strin
     Some(d.format(f).to_string())
 }
 struct Context<'a> {
+    variables: bool,
     ast: &'a Script,
     m: &'a Value,
     vars: Vars,
@@ -323,8 +369,9 @@ impl Context<'_> {
     fn test(&mut self, i: usize) -> Decision {
         let n = &self.ast.nodes[i];
         let m = self.m;
-        let a = Args::new(self.ast, n, &self.vars);
+        let a = Args::new(self.ast, n, &self.vars, self.variables);
         let names = a.pos.first().map(Vec::as_slice).unwrap_or_default();
+        let mut incomplete = false;
         let hay = match n.key.as_str() {
             "true" => return Ok(true),
             "false" => return Ok(false),
@@ -341,7 +388,18 @@ impl Context<'_> {
                 }
                 return result;
             }
-            "exists" => return Ok(names.iter().all(|k| !headers(m, k).is_empty())),
+            "exists" => {
+                let mut result = Ok(true);
+                for name in names {
+                    if headers(m, name).is_empty() {
+                        if complete_headers(m, name) {
+                            return Ok(false);
+                        }
+                        result = Err(SERVER)
+                    }
+                }
+                return result;
+            }
             "mailboxexists" => {
                 return Ok(names.iter().all(|k| {
                     m["ruleFolders"]
@@ -351,18 +409,7 @@ impl Context<'_> {
             }
             "size" => {
                 let q = a.scalar(0);
-                let v = q
-                    .trim_end_matches(['K', 'M', 'G', 'k', 'm', 'g'])
-                    .parse::<u64>()
-                    .map_err(|_| SERVER)?;
-                let limit = v
-                    .checked_mul(match q.to_ascii_uppercase().chars().last() {
-                        Some('K') => 1024,
-                        Some('M') => 1 << 20,
-                        Some('G') => 1 << 30,
-                        _ => 1,
-                    })
-                    .ok_or(SERVER)?;
+                let limit = number(q).ok_or(SERVER)?;
                 let size = m["size"].as_u64().ok_or(SERVER)?;
                 return Ok(if a.has(":over") {
                     size > limit
@@ -378,7 +425,7 @@ impl Context<'_> {
                         .iter()
                         .flat_map(|k| {
                             self.vars
-                                .get(k)
+                                .get(&k.to_ascii_lowercase())
                                 .into_iter()
                                 .flat_map(|s| s.split_whitespace().map(str::to_owned))
                         })
@@ -420,6 +467,9 @@ impl Context<'_> {
                     } else {
                         headers(m, name)
                     };
+                    if values.is_empty() && !complete_headers(m, name) {
+                        incomplete = true
+                    }
                     if a.has(":last") {
                         values.reverse()
                     }
@@ -475,13 +525,17 @@ impl Context<'_> {
                 )
                 .into_iter()
                 .next()
-                .unwrap_or_else(|| {
-                    if spam && m["isJunk"] == true {
-                        "10".into()
-                    } else {
-                        "0".into()
+                .ok_or(SERVER)?;
+                let score = if spam && a.has(":percent") {
+                    let raw = score.parse::<u32>().map_err(|_| SERVER)?;
+                    match raw {
+                        0 => "0".to_owned(),
+                        1..=10 => (1 + 11 * (raw - 1)).to_string(),
+                        _ => return Err(SERVER),
                     }
-                });
+                } else {
+                    score
+                };
                 vec![score]
             }
             "environment" => {
@@ -493,7 +547,11 @@ impl Context<'_> {
             "duplicate" => return m["duplicate"].as_bool().ok_or(SERVER),
             _ => return Err(SERVER),
         };
-        a.matches(hay, &mut self.vars)
+        let result = a.matches(hay, &mut self.vars)?;
+        if incomplete && (!result || a.has(":count")) {
+            return Err(SERVER);
+        }
+        Ok(result)
     }
     fn block(&mut self, indices: &[usize]) -> Decision {
         let mut taken = false;
@@ -522,13 +580,32 @@ impl Context<'_> {
                     }
                 }
                 "set" => {
-                    let a = Args::new(self.ast, n, &self.vars);
+                    let a = Args::new(self.ast, n, &self.vars, self.variables);
                     let mut v = a.scalar(1).to_owned();
                     if a.has(":lower") {
                         v = v.to_lowercase()
                     }
                     if a.has(":upper") {
                         v = v.to_uppercase()
+                    }
+                    if a.has(":lowerfirst") || a.has(":upperfirst") {
+                        if let Some(first) = v.chars().next() {
+                            let replacement = if a.has(":lowerfirst") {
+                                first.to_lowercase().to_string()
+                            } else {
+                                first.to_uppercase().to_string()
+                            };
+                            v.replace_range(..first.len_utf8(), &replacement);
+                        }
+                    }
+                    if a.has(":quotewildcard") {
+                        v = v
+                            .replace('\\', "\\\\")
+                            .replace('*', "\\*")
+                            .replace('?', "\\?");
+                    }
+                    if a.has(":quoteregex") {
+                        v = regex::escape(&v)
                     }
                     if a.has(":length") {
                         v = v.chars().count().to_string()
@@ -564,6 +641,10 @@ pub(super) fn sieve(ast: &Script, m: &Value) -> Decision {
         flags.push("$Junk".into())
     }
     Context {
+        variables: ast
+            .required()
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("variables")),
         ast,
         m,
         vars: Vars::new(),

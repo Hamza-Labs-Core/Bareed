@@ -1,4 +1,58 @@
 use super::*;
+/// RFC 5229 section 3.1. Backslashes are resolved before variable expansion.
+pub(super) fn literal_name(src: &str) -> String {
+    let lower = src.to_ascii_lowercase();
+    let longest = lower
+        .split("bareed_dollar")
+        .skip(1)
+        .map(|rest| rest.bytes().take_while(|&c| c == b'_').count() + 1)
+        .max()
+        .unwrap_or(0);
+    format!("bareed_dollar{}", "_".repeat(longest))
+}
+pub(super) fn literal(value: &str, name: &str) -> String {
+    value.replace("${", &format!("${{{name}}}{{"))
+}
+pub(super) fn define_dollar(s: &mut String, name: &str) -> Result<()> {
+    let ast = Script::parse(s)?;
+    let at = ast
+        .roots
+        .iter()
+        .map(|i| &ast.nodes[*i])
+        .find(|n| n.key != "require")
+        .map_or(s.len(), |n| n.span.start);
+    s.insert_str(at, &format!("set \"{name}\" \"$\";\r\n"));
+    Ok(())
+}
+/// Locate a node after edits by source position. Refuse an ambiguous target.
+pub(super) fn remap(
+    before: &str,
+    after: &str,
+    edits: &[(Range<usize>, String)],
+    index: usize,
+) -> Result<usize> {
+    if index == usize::MAX {
+        return Ok(index);
+    }
+    let original = Script::parse(before)?;
+    let node = original
+        .nodes
+        .get(index)
+        .ok_or("Select a condition or action")?;
+    let mut offset = node.span.start;
+    for (span, text) in edits {
+        if span.end <= node.span.start {
+            offset = offset - span.len() + text.len()
+        } else if span.start <= node.span.start {
+            return Err("Select a condition or action".into());
+        }
+    }
+    Script::parse(after)?
+        .nodes
+        .iter()
+        .position(|n| n.span.start == offset && n.key == node.key && n.depth == node.depth)
+        .ok_or_else(|| "Select a condition or action".into())
+}
 pub(super) mod options;
 pub(super) fn requirements(mut s: String, caps: &str) -> Result<String> {
     let ast = Script::parse(&s)?;
@@ -13,7 +67,10 @@ pub(super) fn requirements(mut s: String, caps: &str) -> Result<String> {
                 ":copy" | ":create" | ":regex" => extension(&tag),
                 ":seconds" if n.key == "vacation" => "vacation-seconds",
                 ":user" | ":detail" => "subaddress",
-                ":index" if n.key != "deleteheader" => "index",
+                ":index" | ":last" if matches!(n.key.as_str(), "header" | "address" | "date") => {
+                    "index"
+                }
+                ":quoteregex" => "regex",
                 ":list" => "extlists",
                 ":percent" => "spamtestplus",
                 _ => continue,
@@ -128,7 +185,7 @@ fn template(k: &str) -> String {
 }
 pub(super) fn insert(s: &str, target: usize, k: &str, caps: &str) -> Result<String> {
     let ast = Script::parse(s)?;
-    let mut out = ast.generate();
+    let mut out = s.to_owned();
     let n = ast.nodes.get(target);
     let mut text = template(k);
     let mut need = extension(k);
@@ -184,7 +241,24 @@ pub(super) fn insert(s: &str, target: usize, k: &str, caps: &str) -> Result<Stri
         if !available(k, caps) {
             return Err("Unsupported extension".into());
         }
-        out.insert_str(0, &format!("require {};\r\n", quote(need)))
+        out.insert_str(0, &format!("require {};\r\n", quote(need)));
+        if need == "variables" && out.contains("${") {
+            let parsed = Script::parse(&out)?;
+            let name = literal_name(&out);
+            let mut changed = false;
+            for n in parsed.nodes.iter().rev() {
+                for span in n.args.iter().rev() {
+                    let token = &parsed.source[span.clone()];
+                    if token.contains("${") {
+                        out.replace_range(span.clone(), &literal(token, &name));
+                        changed = true
+                    }
+                }
+            }
+            if changed {
+                define_dollar(&mut out, &name)?
+            }
+        }
     }
     Ok(out)
 }
@@ -214,7 +288,7 @@ pub(super) fn remove_test(source: &str, index: usize) -> Result<String> {
             out.remove(comma);
         }
     } else {
-        out.replace_range(node.span.clone(), "true");
+        return Err("Keep at least one condition in this group".into());
     }
     Ok(out)
 }
@@ -468,16 +542,23 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-fn neon_initial(){
-    let source=initial(&json!({"subjectContains":["line1\nline2"]}));
+fn neon_initial() {
+    let source = initial(&json!({"subjectContains":["line1\nline2"]}));
     Script::parse(&source).unwrap();
     assert!(source.contains("text:\r\nline1\r\nline2\r\n.\r\n"));
 }
 
 #[cfg(test)]
 #[test]
-fn neon_prefill(){
-    let s=initial(&json!({"subjectContains":["Cost ${x}"]}));
-    let updated=insert(&s,0,"set","variables").unwrap();
-    assert_eq!(outcome(&json!({"script":updated}),&json!({"ruleHeaders":[["Subject","Cost 5"]]})),Ok(false),"{updated}");
+fn neon_prefill() {
+    let s = initial(&json!({"subjectContains":["Cost ${x}"]}));
+    let updated = insert(&s, 0, "set", "variables").unwrap();
+    assert_eq!(
+        outcome(
+            &json!({"script":updated}),
+            &json!({"ruleHeaders":[["Subject","Cost 5"]]})
+        ),
+        Ok(false),
+        "{updated}"
+    );
 }

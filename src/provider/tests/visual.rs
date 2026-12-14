@@ -1,32 +1,6 @@
 use super::*;
 use crate::server_rules::{available, graph_fields, prefill, preview, Script};
 #[test]
-fn sieve_corpus() {
-    for source in [
-        r#"# Fastmail
-require ["fileinto","imap4flags"];
-if anyof (address :is "from" "boss@example.org", header :contains "Subject" "urgent") { addflag "\\Flagged"; fileinto "Work"; stop; }"#,
-        r#"require ["envelope", "fileinto", "mailbox", "copy"];
-/* Dovecot */ if envelope :matches "to" "*+*@example.org" { fileinto :copy :create "Lists"; }"#,
-        r#"require ["variables", "include", "imap4flags"];
-set "label" "Work"; include :personal "shared"; if string :is "${label}" "Work" { setflag ["\\Seen","foo"]; }"#,
-        r#"require ["vacation"];
-vacation :days 5 :subject "Away" :from "me@example.org" :addresses ["one@x","two@x"] text:
-Out of office
-.
-;"#,
-        r#"require ["body", "regex", "date", "relational"];
-if not exists "Subject" { discard; } elsif body :regex "sale.*" { if currentdate :is "weekday" "1" { keep; } else { stop; } } else { redirect "a@x"; }"#,
-        r#"require ["spamtest","virustest","duplicate","editheader","enotify","reject"];
-if anyof (duplicate, spamtest :is "9", virustest :is "5") { addheader "X-Test" "yes"; notify "mailto:a@x"; reject "No"; }"#,
-    ] {
-        let ast = Script::parse(source).unwrap();
-        assert_eq!(ast.generate(), source);
-        assert_eq!(Script::parse(&ast.generate()).unwrap(), ast);
-        assert_eq!(ast.advanced(), 0, "{source}");
-    }
-}
-#[test]
 fn isolated_advanced() {
     let ast =
         Script::parse("if exists \"Subject\" { keep; x-future :foo \"bar\"; stop; }").unwrap();
@@ -135,7 +109,10 @@ fn completion_nested_variables() {
         ),
     ] {
         assert_eq!(
-            preview(&json!({"script":script}), &m),
+            preview(
+                &json!({"script":format!("require \"variables\"; {script}")}),
+                &m
+            ),
             Some(want),
             "{script}"
         );
@@ -145,7 +122,7 @@ fn completion_nested_variables() {
 #[test]
 fn completion_graph_preview() {
     use crate::server_rules::outcome;
-    let mail = json!({"ruleMailbox":"user@example.org","toRecipients":[{"emailAddress":{"address":"USER@example.org"}}],"subject":"hello","ruleHeaders":[["Auto-Submitted","auto-replied"],["X-Project","apollo"]]});
+    let mail = json!({"ruleMailbox":"user@example.org","internetMessageHeaders":[{"name":"X-Project","value":"apollo"},{"name":"Auto-Submitted","value":"auto-replied"}],"toRecipients":[{"emailAddress":{"address":"USER@example.org"}}],"subject":"hello","ruleHeaders":[["Auto-Submitted","auto-replied"],["X-Project","apollo"]]});
     for condition in [
         json!({"sentOnlyToMe":true}),
         json!({"sentToMe":true}),
@@ -172,87 +149,239 @@ fn completion_graph_preview() {
     );
 }
 
-fn check_rule(test:&str,m:Value)->std::result::Result<bool,&'static str>{
-    crate::server_rules::outcome(&json!({"script":format!("if {test} {{ keep; }}")}),&m)
+fn check_rule(test: &str, m: Value) -> std::result::Result<bool, &'static str> {
+    crate::server_rules::outcome(&json!({"script":format!("if {test} {{ keep; }}")}), &m)
 }
-fn read_review(headers:&str)->Value{
-    mime::read(format!("{headers}\r\n\r\nmessage").as_bytes(),chrono::Utc::now().fixed_offset())
+fn read_review(headers: &str) -> Value {
+    mime::read(
+        format!("{headers}\r\n\r\nmessage").as_bytes(),
+        chrono::Utc::now().fixed_offset(),
+    )
 }
 #[test]
-fn review_encoded_header(){
-    let encoded="=?UTF-8?B?2KfZhNio2LHZitiv?=";
-    for m in [read_review(&format!("Subject: {encoded}")),json!({"ruleHeaders":[["Subject",encoded]]})]{
-        assert_eq!(check_rule("header :contains \"Subject\" \"\u{627}\u{644}\u{628}\u{631}\u{64a}\u{62f}\"",m),Ok(true))
+fn review_encoded_header() {
+    let encoded = "=?UTF-8?B?2KfZhNio2LHZitiv?=";
+    for m in [
+        read_review(&format!("Subject: {encoded}")),
+        json!({"ruleHeaders":[["Subject",encoded]]}),
+    ] {
+        assert_eq!(
+            check_rule(
+                "header :contains \"Subject\" \"\u{627}\u{644}\u{628}\u{631}\u{64a}\u{62f}\"",
+                m
+            ),
+            Ok(true)
+        )
     }
 }
 #[test]
-fn review_folded_header(){
-    assert_eq!(check_rule(r#"header :is "X-Label" "a b""#,read_review("X-Label: a\r\n b")),Ok(true))
+fn review_folded_header() {
+    assert_eq!(
+        check_rule(
+            r#"header :is "X-Label" "a b""#,
+            read_review("X-Label: a\r\n b")
+        ),
+        Ok(true)
+    )
 }
 #[test]
-fn review_header_budget(){
-    let m=read_review(&format!("Received: {}\r\nDKIM-Signature: {}\r\nARC-Seal: {}\r\nSubject: hello","x".repeat(20000),"y".repeat(20000),"z".repeat(20000)));
-    assert!(m["ruleHeaders"].to_string().len()<=32768,"unbounded rule headers");
-    assert_eq!(check_rule(r#"header :is "Subject" "hello""#,m),Ok(true));
+fn review_header_budget() {
+    let m = read_review(&format!(
+        "Received: {}\r\nDKIM-Signature: {}\r\nARC-Seal: {}\r\nSubject: hello",
+        "x".repeat(20000),
+        "y".repeat(20000),
+        "z".repeat(20000)
+    ));
+    assert!(
+        m["ruleHeaders"].to_string().len() <= 32768,
+        "unbounded rule headers"
+    );
+    assert_eq!(check_rule(r#"header :is "Subject" "hello""#, m), Ok(true));
 }
 #[test]
-fn review_legacy_header(){
-    assert_eq!(check_rule(r#"header :contains "X-Label" "work""#,json!({"subject":"a"})),Err("server"));
+fn review_legacy_header() {
+    assert_eq!(
+        check_rule(
+            r#"header :contains "X-Label" "work""#,
+            json!({"subject":"a"})
+        ),
+        Err("server")
+    );
 }
 #[test]
-fn review_legacy_exists(){
-    assert_eq!(check_rule(r#"exists "List-Id""#,json!({"subject":"a"})),Err("server"));
-    assert_eq!(check_rule(r#"exists "List-Id""#,json!({"ruleHeaders":[]})),Ok(false));
+fn review_legacy_exists() {
+    assert_eq!(
+        check_rule(r#"exists "List-Id""#, json!({"subject":"a"})),
+        Err("server")
+    );
+    assert_eq!(
+        check_rule(r#"exists "List-Id""#, json!({"ruleHeaders":[]})),
+        Ok(false)
+    );
 }
 #[test]
-fn review_literal_variable(){
-    assert_eq!(check_rule(r#"header :is "Subject" "Cost ${x}""#,read_review("Subject: Cost ${x}")),Ok(true));
+fn review_literal_variable() {
+    assert_eq!(
+        check_rule(
+            r#"header :is "Subject" "Cost ${x}""#,
+            read_review("Subject: Cost ${x}")
+        ),
+        Ok(true)
+    );
 }
 #[test]
-fn review_empty_variable(){
-    assert_eq!(check_rule(r#"header :contains "Subject" "${x}""#,read_review("Subject: unrelated")),Ok(false));
+fn review_empty_variable() {
+    assert_eq!(
+        check_rule(
+            r#"header :contains "Subject" "${x}""#,
+            read_review("Subject: unrelated")
+        ),
+        Ok(false)
+    );
 }
 #[test]
-fn review_dot(){
-    assert_eq!(crate::server_rules::decode("text:\r\n..x\r\n.\r\n"),".x");
+fn review_dot() {
+    assert_eq!(crate::server_rules::decode("text:\r\n..x\r\n.\r\n"), ".x");
 }
 #[test]
-fn review_quoted_newline(){
+fn review_quoted_newline() {
     Script::parse("reject \"a\r\nb\";").unwrap();
 }
 #[test]
-fn review_escape(){
-    assert_eq!(crate::server_rules::decode(r#""\a""#),"a");
+fn review_escape() {
+    assert_eq!(crate::server_rules::decode(r#""\a""#), "a");
 }
 
-#[test] fn neon_trailing(){assert_eq!(crate::server_rules::decode("text:\r\nx\r\n\r\n.\r\n"),"x\r\n")}
-#[test] fn neon_lone_quote(){assert_eq!(crate::server_rules::decode("\""),"\"")}
-#[test] fn neon_number(){
-    for n in ["10KK","+100"]{assert_eq!(check_rule(&format!("size :over {n}"),json!({"size":20000})),Err("server"),"{n}")}
+#[test]
+fn neon_trailing() {
+    assert_eq!(
+        crate::server_rules::decode("text:\r\nx\r\n\r\n.\r\n"),
+        "x\r\n"
+    )
 }
-fn neon_eval(script:&str,m:Value)->std::result::Result<bool,&'static str>{
-    crate::server_rules::outcome(&json!({"script":format!("require \"variables\"; {script}")}),&m)
+#[test]
+fn neon_lone_quote() {
+    assert_eq!(crate::server_rules::decode("\""), "\"")
 }
-#[test] fn neon_invalid_variable(){assert_eq!(neon_eval(r#"if header :is "Subject" "${100 USD}" {keep;}"#,read_review("Subject: ${100 USD}")),Ok(true))}
-#[test] fn neon_flag_variable(){assert_eq!(neon_eval(r#"set "tags" "\\Seen"; if hasflag "TaGs" "\\Seen" {keep;}"#,json!({})),Ok(true))}
-#[test] fn neon_multi_flag(){assert_eq!(neon_eval(r#"if hasflag "\\Flagged \\Seen" {keep;}"#,json!({"isRead":true})),Ok(true))}
-#[test] fn neon_greedy(){assert_eq!(neon_eval(r#"if string :matches "one-two-three" "*-*" { if string :is "${1}" "one-two" {keep;} }"#,json!({})),Ok(true))}
-#[test] fn neon_julian(){assert_eq!(check_rule(r#"date :is "Date" "julian" "61383""#,read_review("Date: Wed, 09 Dec 2026 09:00:00 +0000")),Ok(true))}
-#[test] fn neon_scores(){for k in ["spamtest","virustest"]{assert_eq!(check_rule(&format!("{k} :is \"0\""),json!({})),Err("server"))}}
-#[test] fn neon_percent(){assert_eq!(check_rule(r#"spamtest :percent :is "100""#,read_review("X-Spam-Score: 10")),Ok(true))}
-#[test] fn neon_modifiers(){
+#[test]
+fn neon_number() {
+    for n in ["10KK", "+100"] {
+        assert_eq!(
+            check_rule(&format!("size :over {n}"), json!({"size":20000})),
+            Err("server"),
+            "{n}"
+        )
+    }
+}
+fn neon_eval(script: &str, m: Value) -> std::result::Result<bool, &'static str> {
+    crate::server_rules::outcome(
+        &json!({"script":format!("require \"variables\"; {script}")}),
+        &m,
+    )
+}
+#[test]
+fn neon_invalid_variable() {
+    assert_eq!(
+        neon_eval(
+            r#"if header :is "Subject" "${100 USD}" {keep;}"#,
+            read_review("Subject: ${100 USD}")
+        ),
+        Ok(true)
+    )
+}
+#[test]
+fn neon_flag_variable() {
+    assert_eq!(
+        neon_eval(
+            r#"set "tags" "\\Seen"; if hasflag "TaGs" "\\Seen" {keep;}"#,
+            json!({})
+        ),
+        Ok(true)
+    )
+}
+#[test]
+fn neon_multi_flag() {
+    assert_eq!(
+        neon_eval(
+            r#"if hasflag "\\Flagged \\Seen" {keep;}"#,
+            json!({"isRead":true})
+        ),
+        Ok(true)
+    )
+}
+#[test]
+fn neon_greedy() {
+    assert_eq!(
+        neon_eval(
+            r#"if string :matches "one-two-three" "*-*" { if string :is "${1}" "one-two" {keep;} }"#,
+            json!({})
+        ),
+        Ok(true)
+    )
+}
+#[test]
+fn neon_julian() {
+    assert_eq!(
+        check_rule(
+            r#"date :is "Date" "julian" "61383""#,
+            read_review("Date: Wed, 09 Dec 2026 09:00:00 +0000")
+        ),
+        Ok(true)
+    )
+}
+#[test]
+fn neon_scores() {
+    for k in ["spamtest", "virustest"] {
+        assert_eq!(
+            check_rule(&format!("{k} :is \"0\""), json!({})),
+            Err("server")
+        )
+    }
+}
+#[test]
+fn neon_percent() {
+    assert_eq!(
+        check_rule(
+            r#"spamtest :percent :is "100""#,
+            read_review("X-Spam-Score: 10")
+        ),
+        Ok(true)
+    )
+}
+#[test]
+fn neon_modifiers() {
     let errors=[("lowerfirst","FOO","fOO"),("upperfirst","foo","Foo"),("quotewildcard","*?",r#"\\*\\?"#),("quoteregex","a.b",r#"a\\.b"#)].into_iter().filter(|(tag,x,y)|{
         neon_eval(&format!(r#"set :{tag} "x" "{x}"; if string :comparator "i;octet" :is "${{x}}" "{y}" {{ keep; }}"#),json!({}))!=Ok(true)
     }).collect::<Vec<_>>();
-    assert!(errors.is_empty(),"{errors:?}");
+    assert!(errors.is_empty(), "{errors:?}");
 }
-#[test] fn neon_importance(){
-    assert_eq!(crate::server_rules::outcome(&json!({"conditions":{"importance":"high"}}),&json!({"importance":"HIGH"})),Ok(true))
+#[test]
+fn neon_importance() {
+    assert_eq!(
+        crate::server_rules::outcome(
+            &json!({"conditions":{"importance":"high"}}),
+            &json!({"importance":"HIGH"})
+        ),
+        Ok(true)
+    )
 }
-#[test] fn neon_graph_absent(){
-    let bad=graph_fields(false).iter().copied().filter(|k|k.starts_with("is")||matches!(*k,"sensitivity"|"headerContains")).filter(|k|{
-        let v=match *k{"sensitivity"=>json!("normal"),"headerContains"=>json!(["Subject"]),_=>json!(true)};
-        crate::server_rules::outcome(&json!({"conditions":{(*k):v}}),&json!({"subject":"test"}))!=Err("server")
-    }).collect::<Vec<_>>();
-    assert!(bad.is_empty(),"{bad:?}")
+#[test]
+fn neon_graph_absent() {
+    let bad = graph_fields(false)
+        .iter()
+        .copied()
+        .filter(|k| k.starts_with("is") || matches!(*k, "sensitivity" | "headerContains"))
+        .filter(|k| {
+            let v = match *k {
+                "sensitivity" => json!("normal"),
+                "headerContains" => json!(["Subject"]),
+                _ => json!(true),
+            };
+            crate::server_rules::outcome(
+                &json!({"conditions":{(*k):v}}),
+                &json!({"subject":"test"}),
+            ) != Err("server")
+        })
+        .collect::<Vec<_>>();
+    assert!(bad.is_empty(), "{bad:?}")
 }

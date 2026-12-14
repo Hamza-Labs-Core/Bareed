@@ -4,7 +4,9 @@ use super::*;
 #[derive(Clone)]
 pub(in crate::workspace::server::editor) struct OptionField {
     pub span: Range<usize>,
-    initial: String,
+    pub initial: String,
+    family: Option<(usize, u8)>,
+    clear: String,
     tag: String,
     kind: Kind,
     choices: Vec<String>,
@@ -18,6 +20,12 @@ enum Kind {
     Number,
 }
 impl OptionField {
+    pub fn conflicts(&self, other: &Self) -> bool {
+        self.family.is_some() && self.family == other.family
+    }
+    pub fn clear_value(&self) -> &str {
+        &self.clear
+    }
     pub fn change(&self, f: &Field) -> Result<Option<String>> {
         let value = f.value.as_str();
         if value == self.initial {
@@ -35,7 +43,12 @@ impl OptionField {
             Kind::Switch | Kind::Choice => selected()?,
             _ if value.is_empty() => std::string::String::new(),
             Kind::String => format!("{} {}", self.tag, quote(value)),
-            Kind::Number => format!("{} {}", self.tag, value.parse::<u32>()?),
+            Kind::Number => {
+                if !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("Invalid number".into());
+                }
+                format!("{} {}", self.tag, value.parse::<u32>()?)
+            }
             Kind::List => {
                 let items = value
                     .split(',')
@@ -101,6 +114,7 @@ pub(super) fn render(
                     ":localpart" => "Local part",
                     ":personal" => "Personal",
                     ":global" => "Global",
+                    "" if label == "Body format" => "Content types",
                     ":text" => "Text",
                     ":raw" => "Raw content",
                     _ => return s.clone(),
@@ -144,6 +158,18 @@ pub(super) fn render(
             }
             used[i] = true;
         }
+        let family = match label {
+            "Body format" | "Content types" => Some((at, 0)),
+            "Original zone" | "Time zone" => Some((at, 1)),
+            "Lowercase" | "Uppercase" => Some((at, 2)),
+            "Lowercase first" | "Uppercase first" => Some((at, 3)),
+            _ => None,
+        };
+        let clear = values
+            .iter()
+            .position(|x| x.is_empty())
+            .map(|i| labels[i].clone())
+            .unwrap_or_default();
         let f = pick(
             &format!("{indent}  {}", tr(ui, label)),
             labels,
@@ -154,6 +180,8 @@ pub(super) fn render(
             f,
             Binding::Option(OptionField {
                 span,
+                family,
+                clear,
                 initial,
                 kind,
                 tag: tag.into(),
@@ -259,7 +287,17 @@ pub(super) fn render(
             }
         }
         "body" => {
-            control("Body format", "", Choice, &[":text", ":raw"], "");
+            control(
+                "Body format",
+                "",
+                Choice,
+                if has(":content").is_some() {
+                    &["", ":text", ":raw"]
+                } else {
+                    &[":text", ":raw", ""]
+                },
+                "",
+            );
             control("Content types", ":content", List, &[], "")
         }
         "include" => {
@@ -268,6 +306,13 @@ pub(super) fn render(
             control("Optional", ":optional", Switch, &[], "")
         }
         "set" => {
+            control(
+                "Escape regular expression",
+                ":quoteregex",
+                Switch,
+                &[],
+                "regex",
+            );
             for (l, t) in [
                 ("Lowercase", ":lower"),
                 ("Uppercase", ":upper"),

@@ -562,6 +562,17 @@ export component Desktop inherits Window {
     in property <bool> can-create-rule;
     in property <bool> rule-arabic;
     public pure function rule-tr(key:string) -> string {
+        if root.rule-arabic && key == "Index" { return @tr("الفهرس"); }
+        if root.rule-arabic && key == "Last" { return @tr("الأخير"); }
+        if key == "Keep at least one condition in this group" { return @tr("Keep at least one condition in this group"); }
+        if key == "Invalid number" { return @tr("Invalid number"); }
+        if key == "Escape regular expression" { return @tr("Escape regular expression"); }
+        if key == "Unexpected data before STARTTLS" { return @tr("Unexpected data before STARTTLS"); }
+        if key == "ManageSieve authentication failed" { return @tr("ManageSieve authentication failed"); }
+        if key == "Missing refresh token" { return @tr("Missing refresh token"); }
+        if key == "Missing OAuth token endpoint" { return @tr("Missing OAuth token endpoint"); }
+        if key == "Missing client ID" { return @tr("Missing client ID"); }
+        if key == "Reconnect this account" { return @tr("Reconnect this account"); }
         if key == "Inbox missing" { return @tr("Inbox missing"); }
         if key == "Missing condition group" { return @tr("Missing condition group"); }
         if key == "Proton did not return this filter's Sieve source." { return @tr("Proton did not return this filter's Sieve source."); }

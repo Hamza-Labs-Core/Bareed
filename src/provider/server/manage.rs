@@ -2,6 +2,7 @@ use super::*;
 use crate::provider::{imap, net::Stream};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::io::{BufRead, BufReader, Read, Write};
+use zeroize::Zeroizing;
 const LIMIT: usize = 8 * 1024 * 1024;
 struct Session {
     io: BufReader<Stream>,
@@ -37,7 +38,13 @@ fn string(s: &str) -> Result<(String, &str)> {
     }
     Err("Incomplete Sieve string".into())
 }
-pub(in crate::provider) fn run(c: &Value, change: &Value) -> Result<Value> {
+pub(in crate::provider) fn run(
+    c: &mut Value,
+    change: &Value,
+    io: &mut super::super::Io,
+    env: &super::super::Env,
+) -> Result<Value> {
+    use super::super::oauth;
     let host = val(c, "/imapHost");
     if c["google"] == true
         || matches!(
@@ -47,12 +54,53 @@ pub(in crate::provider) fn run(c: &Value, change: &Value) -> Result<Value> {
     {
         return Ok(json!({"unsupported":true}));
     }
+    if (c["oauth"]["expiresAt"].is_number() || c["oauth"]["refreshToken"].is_string())
+        && !oauth::usable(&c["oauth"])
+    {
+        io.refresh(c, false, |config| {
+            let refresh = config["oauth"]["refreshToken"]
+                .as_str()
+                .ok_or("Missing refresh token")?;
+            // Use only the issuer configured for this account. Never send an
+            // arbitrary IMAP credential to the Microsoft or Google endpoints.
+            let endpoint = config["oauth"]["tokenEndpoint"]
+                .as_str()
+                .ok_or("Missing OAuth token endpoint")?;
+            let client = config["clientId"].as_str().ok_or("Missing client ID")?;
+            let token = oauth::exchange(
+                env,
+                endpoint,
+                "IMAP",
+                "Reconnect this account",
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", refresh),
+                    ("client_id", client),
+                ],
+            )?;
+            let mut fresh = oauth::credentials(&token, Some(refresh))?;
+            fresh["tokenEndpoint"] = json!(endpoint);
+            Ok(fresh)
+        })?;
+    }
     let port = 4190;
     #[cfg(test)]
     let port = c["testEnv"]["sievePort"].as_u64().unwrap_or(port as u64) as u16;
-    let Ok(tcp) = Stream::connect(&host, port) else {
-        return Ok(json!({"unsupported":true}));
-    };
+    let mut connection = Stream::connect(&host, port);
+    for delay in [100, 300] {
+        if connection.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        connection = Stream::connect(&host, port);
+    }
+    let tcp = connection.map_err(|e| -> Box<dyn std::error::Error> {
+        if c["provider"] == "proton" {
+            "Manage filters in Proton".into()
+        } else {
+            e
+        }
+    })?;
     let mut s = Session {
         io: BufReader::new(Stream::Plain(tcp)),
         extensions: String::new(),
@@ -64,7 +112,13 @@ pub(in crate::provider) fn run(c: &Value, change: &Value) -> Result<Value> {
     {
         return Ok(json!({"unsupported":true}));
     }
+    if !s.io.buffer().is_empty() {
+        return Err("Unexpected data before STARTTLS".into());
+    }
     s.command("STARTTLS")?;
+    if !s.io.buffer().is_empty() {
+        return Err("Unexpected data before STARTTLS".into());
+    }
     let tcp = s.io.into_inner().into_plain()?;
     s.io = BufReader::new(Stream::tls(tcp, &host, imap::tls(c)?)?);
     let mut sasl = String::new();
@@ -77,7 +131,7 @@ pub(in crate::provider) fn run(c: &Value, change: &Value) -> Result<Value> {
         }
     }
     let user = val(c, "/username");
-    let token = val(c, "/oauth/accessToken");
+    let token = c["oauth"]["accessToken"].as_str().unwrap_or_default();
     let supports = |m: &str| sasl.split_whitespace().any(|x| x == m);
     let (mech, auth) = if !token.is_empty() && supports("XOAUTH2") {
         (
@@ -93,14 +147,26 @@ pub(in crate::provider) fn run(c: &Value, change: &Value) -> Result<Value> {
             ),
         )
     } else if supports("PLAIN") && c["password"].is_string() {
-        ("PLAIN", format!("\0{user}\0{}", val(c, "/password")))
+        (
+            "PLAIN",
+            format!("\0{user}\0{}", c["password"].as_str().unwrap_or_default()),
+        )
     } else {
         return Err("No compatible ManageSieve sign-in method".into());
     };
-    s.command(&format!(
-        "AUTHENTICATE \"{mech}\" \"{}\"",
-        STANDARD.encode(auth)
-    ))?;
+    {
+        let auth = Zeroizing::new(auth);
+        let encoded = Zeroizing::new(STANDARD.encode(auth.as_bytes()));
+        let w = s.io.get_mut();
+        write!(w, "AUTHENTICATE \"{mech}\" ")?;
+        if encoded.len() > 1024 {
+            write!(w, "{{{}+}}\r\n{}\r\n", encoded.len(), encoded.as_str())?;
+        } else {
+            write!(w, "\"{}\"\r\n", encoded.as_str())?;
+        }
+        w.flush()?;
+    }
+    s.responses(true)?;
     execute(&mut s, change)
 }
 impl Session {
@@ -112,6 +178,9 @@ impl Session {
             .to_owned())
     }
     fn response(&mut self) -> Result<Vec<String>> {
+        self.responses(false)
+    }
+    fn responses(&mut self, auth: bool) -> Result<Vec<String>> {
         let mut lines = vec![];
         let mut size = 0;
         loop {
@@ -121,32 +190,45 @@ impl Session {
                 .next()
                 .unwrap_or("")
                 .to_ascii_uppercase();
-            if let Some(n) = l
+            // Canonicalize each literal to a single quoted token, including
+            // capabilities and inactive script names. Preserve literal bodies
+            // beginning with quotes without interpreting their contents.
+            while let Some((prefix, len)) = l
                 .strip_suffix('}')
-                .and_then(|s| s.rsplit_once('{'))
-                .and_then(|(_, n)| n.trim_end_matches('+').parse::<usize>().ok())
+                .and_then(|v| v.rsplit_once('{'))
+                .filter(|(p, _)| p.is_empty() || p.ends_with(' '))
+                .and_then(|(p, n)| {
+                    n.trim_end_matches('+')
+                        .parse::<usize>()
+                        .ok()
+                        .map(|len| (p, len))
+                })
             {
-                if n > LIMIT {
+                if len > LIMIT || prefix.len() + len + size > LIMIT {
                     return Err("Script too large".into());
                 }
-                let mut bytes = vec![0; n];
-                self.io.read_exact(&mut bytes)?;
-                let tail = self.line()?;
-                if l.starts_with('{') {
-                    status.clear();
-                    l = String::from_utf8(bytes)?;
-                    if !tail.is_empty() {
-                        l = format!("{} {tail}", quoted(&l)?)
-                    }
-                } else {
-                    l.push_str(&String::from_utf8(bytes)?);
-                    l.push_str(&tail)
+                if prefix.is_empty() {
+                    status.clear()
                 }
+                let mut bytes = vec![0; len];
+                self.io.read_exact(&mut bytes)?;
+                let value = String::from_utf8(bytes)?;
+                let tail = self.line()?;
+                l = format!(
+                    "{prefix}\"{}\"{tail}",
+                    value.replace('\\', "\\\\").replace('"', "\\\"")
+                );
             }
             match status.as_str() {
                 "OK" => return Ok(lines),
                 "NO" | "BYE" => return Err(l.into()),
                 _ => {}
+            }
+            if auth {
+                let w = self.io.get_mut();
+                w.write_all(b"\"*\"\r\n")?;
+                w.flush()?;
+                return Err("ManageSieve authentication failed".into());
             }
             size += l.len() + 1;
             if size > LIMIT {

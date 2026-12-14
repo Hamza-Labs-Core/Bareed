@@ -12,13 +12,21 @@ fn graph_case(kind: &str) {
     let old = json!({"id":"r","displayName":"old","sequence":1,"isEnabled":true,"conditions":{"future":["x"]},"actions":{"delete":true},"isReadOnly":kind=="locked"});
     let r = old.clone();
     let (url, log) = http(move |req| {
+        if req.path == "/token" {
+            return review_token();
+        }
         if req.method == "GET" && req.path.ends_with("/r") {
             return (200, r.to_string());
         }
-        (200, json!({"value":[r]}).to_string())
+        (
+            200,
+            json!({"value":[r,{"id":"second","sequence":2}]}).to_string(),
+        )
     });
     let mut change = json!({"kind":if kind=="locked" {"update"} else {kind},"before":old,"patch":{"displayName":"new","isEnabled":true},"sequence":2});
-    if kind=="update"{change["patch"]["conditions"]=json!({"subjectContains":["new"]});}
+    if kind == "update" {
+        change["patch"]["conditions"] = json!({"subjectContains":["new"]});
+    }
     let result = request(outlook(&url, &url), change);
     if kind == "locked" {
         assert!(result.unwrap_err().to_string().contains("read-only"));
@@ -31,7 +39,10 @@ fn graph_case(kind: &str) {
     if kind == "list" {
         return;
     }
-    let m = log.iter().find(|r| r.method != "GET").unwrap();
+    let m = log
+        .iter()
+        .find(|r| r.method != "GET" && r.path != "/token")
+        .unwrap();
     assert_eq!(
         m.path,
         if kind == "create" {
@@ -49,7 +60,10 @@ fn graph_case(kind: &str) {
         }
     );
     if kind == "update" {
-        assert_eq!(parts(m).3, json!({"displayName":"new","conditions":{"future":["x"],"subjectContains":["new"]}}))
+        assert_eq!(
+            parts(m).3,
+            json!({"displayName":"new","conditions":{"future":["x"],"subjectContains":["new"]}})
+        )
     }
     if kind == "reorder" {
         assert_eq!(parts(m).3, json!({"sequence":2}))
@@ -222,6 +236,9 @@ fn graph_predicate_update_preserves_siblings_and_conflicts_reload() {
             fresh["displayName"] = json!("remote")
         }
         let (url, log) = http(move |r| {
+            if r.path == "/token" {
+                return review_token();
+            }
             if r.path.ends_with("/r") {
                 (200, fresh.to_string())
             } else {
@@ -248,12 +265,22 @@ fn graph_error_and_readonly_do_not_write() {
     for reason in ["isReadOnly", "hasError"] {
         let rule = json!({"id":"a",reason:true});
         let r = rule.clone();
-        let (url, log) = http(move |_| (200, r.to_string()));
+        let (url, log) = http(move |req| {
+            if req.path == "/token" {
+                review_token()
+            } else {
+                (200, r.to_string())
+            }
+        });
         for kind in ["toggle", "update", "delete", "reorder"] {
             let err = request(outlook(&url, &url), json!({"kind":kind,"before":rule})).unwrap_err();
             assert!(err.to_string().contains("read-only"));
         }
-        assert!(log.lock().unwrap().iter().all(|r| r.method == "GET"));
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.method == "GET" || r.path == "/token"));
     }
 }
 
@@ -323,134 +350,263 @@ fn completion_proton_wire_contract() {
     );
 }
 
-fn review_sasl(challenge:bool){
-    let cert=cert();
-    let (tx,rx)=std::sync::mpsc::channel();
-    let port=serve(cert.server.clone(),false,move|mut c|{
-        c.say("\"STARTTLS\"");c.say("OK");
-        if c.line().is_none(){return}
-        c.say("OK");c.secure();c.say("\"SASL\" \"XOAUTH2\"");c.say("OK");
-        let command=c.line().unwrap();
-        if challenge{
+fn review_sasl(challenge: bool) {
+    let cert = cert();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let port = serve(cert.server.clone(), false, move |mut c| {
+        c.say("\"STARTTLS\"");
+        c.say("OK");
+        if c.line().is_none() {
+            return;
+        }
+        c.say("OK");
+        c.secure();
+        c.say("\"SASL\" \"XOAUTH2\"");
+        c.say("OK");
+        let command = c.line().unwrap();
+        if challenge {
             c.say("\"e30=\"");
-            let _=tx.send(c.line().unwrap_or_default()=="\"*\"\r\n");
+            let _ = tx.send(c.line().unwrap_or_default() == "\"*\"\r\n");
             c.say("NO \"authentication failed\"");
-        }else{
-            let literal=command.trim().strip_prefix("AUTHENTICATE \"XOAUTH2\" {").and_then(|v|v.strip_suffix("+}")).and_then(|s|s.parse::<usize>().ok());
-            let ok=literal.is_some_and(|n|n>2048 && c.line().unwrap().len()==n+2);
-            let _=tx.send(ok);c.say("NO \"fixture\"");
+        } else {
+            let literal = command
+                .trim()
+                .strip_prefix("AUTHENTICATE \"XOAUTH2\" {")
+                .and_then(|v| v.strip_suffix("+}"))
+                .and_then(|s| s.parse::<usize>().ok());
+            let ok = literal.is_some_and(|n| n > 2048 && c.line().unwrap().len() == n + 2);
+            let _ = tx.send(ok);
+            c.say("NO \"fixture\"");
         }
     });
-    let mut config=proton(&cert,port,port);
-    config["testEnv"]=json!({"sievePort":port});
-    config["oauth"]=json!({"accessToken":if challenge{"short".into()}else{"x".repeat(2048)}});
-    let worker=std::thread::spawn(move||request(config,json!({"kind":"list"})).is_err());
-    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(3)),Ok(true));
+    let mut config = proton(&cert, port, port);
+    config["testEnv"] = json!({"sievePort":port});
+    config["oauth"] = json!({"accessToken":if challenge{"short".into()}else{"x".repeat(2048)}});
+    let worker = std::thread::spawn(move || request(config, json!({"kind":"list"})).is_err());
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(3)), Ok(true));
     assert!(worker.join().unwrap());
 }
 #[test]
-fn review_long_token(){review_sasl(false)}
+fn review_long_token() {
+    review_sasl(false)
+}
 #[test]
-fn review_challenge(){review_sasl(true)}
+fn review_challenge() {
+    review_sasl(true)
+}
 #[test]
-fn review_connect_retry(){
-    let cert=cert();
-    let socket=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port=socket.local_addr().unwrap().port();
+fn review_connect_retry() {
+    let cert = cert();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
     drop(socket);
-    let mut c=proton(&cert,port,port);c["provider"]=json!("imap");c["testEnv"]=json!({"sievePort":port});
-    let start=std::time::Instant::now();
-    let result=request(c,json!({"kind":"list"}));
-    assert!(result.is_err(),"transient failure cached as {result:?}");
-    assert!(start.elapsed()>=std::time::Duration::from_millis(100),"no backoff");
+    let mut c = proton(&cert, port, port);
+    c["provider"] = json!("imap");
+    c["testEnv"] = json!({"sievePort":port});
+    let start = std::time::Instant::now();
+    let result = request(c, json!({"kind":"list"}));
+    assert!(result.is_err(), "transient failure cached as {result:?}");
+    assert!(
+        start.elapsed() >= std::time::Duration::from_millis(100),
+        "no backoff"
+    );
 }
-fn review_token()->(u16,String){(200,json!({"access_token":"settings","refresh_token":"r2","expires_in":3600}).to_string())}
+fn review_token() -> (u16, String) {
+    (
+        200,
+        json!({"access_token":"settings","refresh_token":"r2","expires_in":3600}).to_string(),
+    )
+}
 #[test]
-fn review_graph_sparse(){
-    let rules=json!([{"id":"a","sequence":1},{"id":"b","sequence":5},{"id":"c","sequence":10}]);
-    let old=rules[0].clone();
-    let(url,log)=http(move|r|{
-        if r.path=="/token"{return review_token()}
-        if r.path.ends_with("/a"){return (200,rules[0].to_string())}
-        (200,json!({"value":rules}).to_string())
+fn review_graph_sparse() {
+    let rules = json!([{"id":"a","sequence":1},{"id":"b","sequence":5},{"id":"c","sequence":10}]);
+    let old = rules[0].clone();
+    let (url, log) = http(move |r| {
+        if r.path == "/token" {
+            return review_token();
+        }
+        if r.path.ends_with("/a") {
+            return (200, rules[0].to_string());
+        }
+        (200, json!({"value":rules}).to_string())
     });
-    request(outlook(&url,&url),json!({"kind":"reorder","before":old,"sequence":2})).unwrap();
-    let log=log.lock().unwrap();
-    assert_eq!(parts(log.iter().find(|r|r.method=="PATCH").unwrap()).3,json!({"sequence":5}));
+    request(
+        outlook(&url, &url),
+        json!({"kind":"reorder","before":old,"sequence":2}),
+    )
+    .unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!(
+        parts(log.iter().find(|r| r.method == "PATCH").unwrap()).3,
+        json!({"sequence":5})
+    );
 }
 #[test]
-fn review_graph_scoped_write(){
-    let(url,log)=http(|r|if r.path=="/token"{review_token()}else{(200,r#"{"value":[]}"#.into())});
-    request(outlook(&url,&url),json!({"kind":"create","patch":{"displayName":"a"}})).unwrap();
-    let log=log.lock().unwrap();
-    assert_eq!(log[0].path,"/token");
+fn review_graph_scoped_write() {
+    let (url, log) = http(|r| {
+        if r.path == "/token" {
+            review_token()
+        } else {
+            (200, r#"{"value":[]}"#.into())
+        }
+    });
+    request(
+        outlook(&url, &url),
+        json!({"kind":"create","patch":{"displayName":"a"}}),
+    )
+    .unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!(log[0].path, "/token");
     assert!(log[0].body.contains("MailboxSettings.ReadWrite"));
     assert!(log[1].headers.contains("Bearer settings"));
 }
 #[test]
-fn review_graph_retry(){
-    for code in [401,403]{
-        let attempts=std::sync::atomic::AtomicUsize::new(0);
-        let(url,log)=http(move|r|{
-            if r.path=="/token"{return review_token()}
-            if r.method=="POST" && attempts.fetch_add(1,std::sync::atomic::Ordering::SeqCst)==0{return(code,"{}".into())}
-            (200,r#"{"value":[]}"#.into())
+fn review_graph_retry() {
+    for code in [401, 403] {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let (url, log) = http(move |r| {
+            if r.path == "/token" {
+                return review_token();
+            }
+            if r.method == "POST" && attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+            {
+                return (code, "{}".into());
+            }
+            (200, r#"{"value":[]}"#.into())
         });
-        request(outlook(&url,&url),json!({"kind":"create","patch":{"displayName":"a"}})).unwrap();
-        let log=log.lock().unwrap();
-        assert_eq!(log.iter().filter(|r|r.path=="/token").count(),2);
-        assert_eq!(log.iter().filter(|r|r.method=="POST" && r.path!="/token").count(),2);
+        request(
+            outlook(&url, &url),
+            json!({"kind":"create","patch":{"displayName":"a"}}),
+        )
+        .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.iter().filter(|r| r.path == "/token").count(), 2);
+        assert_eq!(
+            log.iter()
+                .filter(|r| r.method == "POST" && r.path != "/token")
+                .count(),
+            2
+        );
     }
 }
 #[test]
-fn review_graph_no_replay(){
-    let(url,log)=http(|r|{
-        if r.path=="/token"{return review_token()}
-        if r.method=="GET"{return (403,"{}".into())}
-        (200,"{}".into())
+fn review_graph_no_replay() {
+    let (url, log) = http(|r| {
+        if r.path == "/token" {
+            return review_token();
+        }
+        if r.method == "GET" {
+            return (403, "{}".into());
+        }
+        (200, "{}".into())
     });
-    let err=request(outlook(&url,&url),json!({"kind":"create","patch":{"displayName":"a"}})).unwrap_err();
+    let err = request(
+        outlook(&url, &url),
+        json!({"kind":"create","patch":{"displayName":"a"}}),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("Reconnect"));
-    let log=log.lock().unwrap();
-    assert_eq!(log.iter().filter(|r|r.method=="POST" && r.path!="/token").count(),1);
-    assert_eq!(log.iter().filter(|r|r.method=="GET").count(),2);
+    let log = log.lock().unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|r| r.method == "POST" && r.path != "/token")
+            .count(),
+        1
+    );
+    assert_eq!(log.iter().filter(|r| r.method == "GET").count(), 2);
 }
 
-fn neon_protocol(case:&'static str)->Result<Value>{
-    let cert=cert();
-    let port=serve(cert.server.clone(),false,move|mut c|{
-        if case=="missing"{c.say("OK");return}
-        c.say("\"STARTTLS\"");c.say("OK");if c.line().is_none(){return}
-        if case=="buffer"{c.send(b"OK\r\ninjected\r\n");return}
-        c.say("OK");c.secure();
-        if case=="cap"{c.say("\"SASL\" {5}");c.say("PLAIN")}else{c.say("\"SASL\" \"PLAIN XOAUTH2\"")}
+fn neon_protocol(case: &'static str) -> Result<Value> {
+    let cert = cert();
+    let port = serve(cert.server.clone(), false, move |mut c| {
+        if case == "missing" {
+            c.say("OK");
+            return;
+        }
+        c.say("\"STARTTLS\"");
         c.say("OK");
-        let Some(auth)=c.line()else{return};
-        if case=="refresh"{
-            let expected=base64::engine::general_purpose::STANDARD.encode("user=local\x01auth=Bearer settings\x01\x01");
-            if !auth.contains(&expected){c.say("NO \"stale token\"");return}
+        if c.line().is_none() {
+            return;
+        }
+        if case == "buffer" {
+            c.send(b"OK\r\ninjected\r\n");
+            return;
         }
         c.say("OK");
-        if c.line().is_none(){return}
-        if case=="name"{c.say("{4}");c.say("main")}else{c.say("\"main\"")}
+        c.secure();
+        if case == "cap" {
+            c.say("\"SASL\" {5}");
+            c.say("PLAIN")
+        } else {
+            c.say("\"SASL\" \"PLAIN XOAUTH2\"")
+        }
         c.say("OK");
-        if c.line().is_none(){return}
-        let script="\"quoted\"; stop;";
-        c.say(&format!("{{{}}}",script.len()));c.say(script);c.say("OK");
+        let Some(auth) = c.line() else { return };
+        if case == "refresh" {
+            let expected = base64::engine::general_purpose::STANDARD
+                .encode("user=local\x01auth=Bearer settings\x01\x01");
+            if !auth.contains(&expected) {
+                c.say("NO \"stale token\"");
+                return;
+            }
+        }
+        c.say("OK");
+        if c.line().is_none() {
+            return;
+        }
+        if case == "name" {
+            c.say("{4}");
+            c.say("main")
+        } else {
+            c.say("\"main\"")
+        }
+        c.say("OK");
+        if c.line().is_none() {
+            return;
+        }
+        let script = "\"quoted\"; stop;";
+        c.say(&format!("{{{}}}", script.len()));
+        c.say(script);
+        c.say("OK");
     });
-    let mut config=proton(&cert,port,port);
-    config["testEnv"]=json!({"sievePort":port});
-    if case=="refresh"{
-        let(url,_)=http(|_|review_token());
-        config["provider"]=json!("imap");
-        config["oauth"]=json!({"tokenEndpoint":format!("{url}/token"),"accessToken":"expired","expiresAt":1,"refreshToken":"r1"});
-        config["clientId"]=json!("fixture");config["testPinnedTls"]=json!(true);
+    let mut config = proton(&cert, port, port);
+    config["testEnv"] = json!({"sievePort":port});
+    if case == "refresh" {
+        let (url, _) = http(|_| review_token());
+        config["provider"] = json!("imap");
+        config["oauth"] = json!({"tokenEndpoint":format!("{url}/token"),"accessToken":"expired","expiresAt":1,"refreshToken":"r1"});
+        config["clientId"] = json!("fixture");
+        config["testPinnedTls"] = json!(true);
     }
-    request(config,json!({"kind":"list"}))
+    request(config, json!({"kind":"list"}))
 }
-#[test] fn neon_missing_tls(){assert_eq!(neon_protocol("missing").unwrap()["unsupported"],true)}
-#[test] fn neon_buffer(){assert!(neon_protocol("buffer").unwrap_err().to_string().contains("STARTTLS"))}
-#[test] fn neon_capability(){assert_eq!(neon_protocol("cap").unwrap()["rules"][0]["id"],"main")}
-#[test] fn neon_name(){assert_eq!(neon_protocol("name").unwrap()["rules"][0]["enabled"],false)}
-#[test] fn neon_body(){assert_eq!(neon_protocol("body").unwrap()["rules"][0]["script"],"\"quoted\"; stop;")}
-#[test] fn neon_refresh(){neon_protocol("refresh").unwrap();}
+#[test]
+fn neon_missing_tls() {
+    assert_eq!(neon_protocol("missing").unwrap()["unsupported"], true)
+}
+#[test]
+fn neon_buffer() {
+    assert!(neon_protocol("buffer")
+        .unwrap_err()
+        .to_string()
+        .contains("STARTTLS"))
+}
+#[test]
+fn neon_capability() {
+    assert_eq!(neon_protocol("cap").unwrap()["rules"][0]["id"], "main")
+}
+#[test]
+fn neon_name() {
+    assert_eq!(neon_protocol("name").unwrap()["rules"][0]["enabled"], false)
+}
+#[test]
+fn neon_body() {
+    assert_eq!(
+        neon_protocol("body").unwrap()["rules"][0]["script"],
+        "\"quoted\"; stop;"
+    )
+}
+#[test]
+fn neon_refresh() {
+    neon_protocol("refresh").unwrap();
+}

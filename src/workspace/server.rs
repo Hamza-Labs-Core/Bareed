@@ -301,6 +301,14 @@ impl Workspace {
     ) {
         let data = match result {
             Err(e) => {
+                if self
+                    .server
+                    .seed
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == account)
+                {
+                    self.server.seed = None
+                }
                 if e == CONSENT && ui.get_form().is_empty() {
                     if let Some(a) = self
                         .accounts
