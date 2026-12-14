@@ -341,6 +341,40 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
     if let Some(a) = m.header_raw("Auto-Submitted").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
         record["autoSubmitted"] = json!(a);
     }
+    let auth_results: Vec<String> = m
+        .headers()
+        .iter()
+        .filter(|h| {
+            let name = h.name.as_str();
+            name.eq_ignore_ascii_case("Authentication-Results")
+                || name.eq_ignore_ascii_case("ARC-Authentication-Results")
+        })
+        .filter_map(|h| {
+            m.raw_message()
+                .get(h.offset_start as usize..h.offset_end as usize)
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(2048).collect::<String>())
+        })
+        .take(16)
+        .collect();
+    if !auth_results.is_empty() {
+        record["authResults"] = json!(auth_results);
+    }
+    if let Some(flag) = m
+        .header_raw("X-Spam-Flag")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        record["spamFlag"] = json!(flag.chars().take(64).collect::<String>());
+    }
+    if let Some(scl) = m
+        .header_raw("X-MS-Exchange-Organization-SCL")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+    {
+        record["exchangeScl"] = json!(scl);
+    }
     record
 }
 
@@ -410,8 +444,15 @@ pub fn flags(marks: &[String]) -> Value {
     let categories: Vec<String> = crate::categories::dedupe_names(
         sorted.iter().filter_map(|m| decode_category_flag(m)),
     );
-    json!({"isRead":lower.iter().any(|m| m == "\\seen"),"flagged":lower.iter().any(|m| m == "\\flagged"),
-           "categories":categories})
+    let is_junk = lower
+        .iter()
+        .any(|m| matches!(m.as_str(), "$junk" | "\\junk" | "junk"));
+    let mut out = json!({"isRead":lower.iter().any(|m| m == "\\seen"),"flagged":lower.iter().any(|m| m == "\\flagged"),
+           "categories":categories});
+    if is_junk {
+        out["isJunk"] = json!(true);
+    }
+    out
 }
 
 /// Builds the outgoing message for SMTP. Bcc recipients go in the envelope only.

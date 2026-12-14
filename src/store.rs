@@ -120,6 +120,7 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "alias",
     "auto-replies",
     "backfill",
+    "blocked-senders",
     "picture-sync",
     "brief",
     "cal-dirty",
@@ -158,6 +159,8 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "sequence",
     "signature",
     "pictures",
+    "pictures-blocked",
+    "safe-senders",
     "tablist",
     "tabstat",
     "tabthread",
@@ -3590,6 +3593,41 @@ impl Store {
         self.db.put(key(&["settings", "calendar-view"]), view.as_str().as_bytes())?;
         Ok(())
     }
+    /// Global privacy setting: ask before downloading remote pictures for
+    /// untrusted senders. Defaults to `false` (normal Inbox mail loads pictures
+    /// automatically unless the message is junk, blocked, or suspicious).
+    pub fn ask_before_pictures(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .get(key(&["settings", "ask-before-pictures"]))?
+            .as_deref()
+            == Some(b"1"))
+    }
+    pub fn set_ask_before_pictures(&self, ask: bool) -> Result<()> {
+        self.db.put(
+            key(&["settings", "ask-before-pictures"]),
+            if ask { b"1" } else { b"0" },
+        )?;
+        Ok(())
+    }
+    /// Returns the normalized folder role (e.g. "inbox", "junk", "spam", "sent")
+    /// for `folder` in `account`, or an empty string if unknown.
+    pub fn folder_role(&self, account: &str, folder: &str) -> Result<String> {
+        if account.is_empty() || folder.is_empty() {
+            return Ok(String::new());
+        }
+        let Some(raw) = self.db.get(key(&["account", account]))? else {
+            return Ok(String::new());
+        };
+        let cfg = self.unpack(&raw)?;
+        Ok(cfg["folders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|f| val(f, "/id") == folder)
+            .map(|f| val(f, "/role").to_lowercase())
+            .unwrap_or_default())
+    }
     /// The provider name of an account ("outlook", "imap", "proton", ...), if stored.
     fn provider_of(&self, account: &str) -> Option<String> {
         self.db
@@ -3868,13 +3906,42 @@ impl Store {
         Ok(total_changed)
     }
     /// True if the user has previously sent mail to `address` from `account`.
-    #[cfg(test)]
     pub fn is_correspondent(&self, account: &str, address: &str) -> Result<bool> {
         let addr = address.trim().to_lowercase();
         if addr.is_empty() {
             return Ok(false);
         }
         Ok(self.db.get(key(&["correspondent", account, &self.correspondent_tag(&addr)]))?.is_some())
+    }
+    /// True if `address` appears in the address book (`people`) for `account`
+    /// or in the local profile address book.
+    pub fn is_contact(&self, account: &str, address: &str) -> Result<bool> {
+        let addr = address.trim().to_lowercase();
+        if addr.is_empty() || addr.len() > 320 || addr.chars().any(char::is_control) {
+            return Ok(false);
+        }
+        let scopes: &[&str] = if account == crate::calendar::LOCAL || account.is_empty() {
+            &[crate::calendar::LOCAL]
+        } else {
+            &[account, crate::calendar::LOCAL]
+        };
+        for scope in scopes {
+            for hit in self.rows(key(&["record", scope, "people"])) {
+                let v = self.unpack(&hit?.1)?;
+                if v["emailAddresses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|e| val(e, "/address").trim().eq_ignore_ascii_case(&addr))
+                {
+                    return Ok(true);
+                }
+                if val(&v, "/email").trim().eq_ignore_ascii_case(&addr) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
     fn is_correspondent_tx(&self, tx: &Tx, account: &str, address: &str) -> Result<bool> {
         let addr = address.trim().to_lowercase();
@@ -3978,6 +4045,101 @@ impl Store {
         }
         Ok(out)
     }
+    fn address_list_contains(&self, family: &str, account: &str, sender: &str) -> Result<bool> {
+        let sender = sender.trim().to_lowercase();
+        if sender.is_empty() || sender.len() > 320 || sender.chars().any(char::is_control) {
+            return Ok(false);
+        }
+        let Some(raw) = self.db.get(key(&[family, account]))? else {
+            return Ok(false);
+        };
+        let list: std::collections::BTreeSet<String> = serde_json::from_value(self.unpack(&raw)?)?;
+        Ok(list.contains(&sender))
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn set_address_list_member(
+        &self,
+        family: &str,
+        account: &str,
+        sender: &str,
+        present: bool,
+        limit: usize,
+    ) -> Result<bool> {
+        let sender = sender.trim().to_lowercase();
+        if sender.is_empty() || sender.len() > 320 || sender.chars().any(char::is_control) {
+            return Ok(false);
+        }
+        let k = key(&[family, account]);
+        let unpack = |raw: Option<Vec<u8>>| -> Result<std::collections::BTreeSet<String>> {
+            match raw {
+                Some(raw) => Ok(serde_json::from_value(self.unpack(&raw)?)?),
+                None => Ok(Default::default()),
+            }
+        };
+        self.retrying(|| {
+            let tx = self.tx();
+            if tx.get_for_update(key(&["account", account]), true)?.is_none() {
+                return Err("This mailbox is no longer available.".into());
+            }
+            let mut list = unpack(tx.get_for_update(&k, true)?)?;
+            if present {
+                if list.len() >= limit && !list.contains(&sender) {
+                    return Ok(false);
+                }
+                list.insert(sender.clone());
+            } else {
+                list.remove(&sender);
+            }
+            tx.put(&k, self.pack(&json!(list)))?;
+            self.commit(tx)?;
+            Ok(present)
+        })
+    }
+    /// True if `sender` is on `account`'s blocked-senders list.
+    pub fn is_blocked_sender(&self, account: &str, sender: &str) -> Result<bool> {
+        self.address_list_contains("blocked-senders", account, sender)
+    }
+    /// Adds or removes `sender` on `account`'s blocked-senders list.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_blocked_sender(&self, account: &str, sender: &str, blocked: bool) -> Result<bool> {
+        self.set_address_list_member("blocked-senders", account, sender, blocked, 2048)
+    }
+    /// True if the user explicitly chose "Block pictures" for `sender`.
+    pub fn is_picture_blocked(&self, account: &str, sender: &str) -> Result<bool> {
+        self.address_list_contains("pictures-blocked", account, sender)
+    }
+    /// Extension point for synced safe-senders lists (e.g. Outlook safe-senders
+    /// sync from `t3/junk-email-controls`).
+    pub fn is_safe_sender(&self, account: &str, sender: &str) -> Result<bool> {
+        self.address_list_contains("safe-senders", account, sender)
+    }
+    #[cfg(test)]
+    pub fn set_safe_sender(&self, account: &str, sender: &str, safe: bool) -> Result<bool> {
+        self.set_address_list_member("safe-senders", account, sender, safe, 2048)
+    }
+    /// Hook deciding whether `address` is a trusted sender for `account`.
+    /// Checks explicitly allowed picture senders, addresses the user has sent
+    /// mail to, the user's contacts/address book, and synced safe senders.
+    /// Future safe-senders sync can plug directly into this method.
+    pub fn trusted_sender(&self, account: &str, address: &str) -> Result<bool> {
+        let addr = address.trim().to_lowercase();
+        if addr.is_empty() || addr.len() > 320 || addr.chars().any(char::is_control) {
+            return Ok(false);
+        }
+        if self.pictures_allowed(account, &addr, false)? {
+            return Ok(true);
+        }
+        if self.is_correspondent(account, &addr)? {
+            return Ok(true);
+        }
+        if self.is_contact(account, &addr)? {
+            return Ok(true);
+        }
+        if self.is_safe_sender(account, &addr)? {
+            return Ok(true);
+        }
+        Ok(false)
+    }
     /// Accessed by the single picture worker. Keep sender addresses encrypted.
     pub fn pictures_allowed(&self, account: &str, sender: &str, remember: bool) -> Result<bool> {
         self.picture_permission(account, sender, remember.then_some(true))
@@ -3992,7 +4154,8 @@ impl Store {
         if sender.is_empty() || sender.len() > 320 || sender.chars().any(char::is_control) {
             return Ok(false);
         }
-        let k = key(&["pictures", account]);
+        let k_allow = key(&["pictures", account]);
+        let k_block = key(&["pictures-blocked", account]);
         let unpack = |raw: Option<Vec<u8>>| -> Result<std::collections::BTreeSet<String>> {
             match raw {
                 Some(raw) => Ok(serde_json::from_value(self.unpack(&raw)?)?),
@@ -4000,21 +4163,30 @@ impl Store {
             }
         };
         let Some(allow) = change else {
-            return Ok(unpack(self.db.get(&k)?)?.contains(&sender));
+            return Ok(unpack(self.db.get(&k_allow)?)?.contains(&sender));
         };
         self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
                 return Err("This mailbox is no longer available.".into());
             }
-            let mut list = unpack(tx.get_for_update(&k, true)?)?;
+            // Lock in strict byte order: account < pictures < pictures-blocked.
+            let mut allowed = unpack(tx.get_for_update(&k_allow, true)?)?;
+            let mut blocked = unpack(tx.get_for_update(&k_block, true)?)?;
             if allow {
-                if list.len() >= 1024 { return Ok(list.contains(&sender)); }
-                list.insert(sender.clone());
+                if allowed.len() >= 1024 && !allowed.contains(&sender) {
+                    return Ok(false);
+                }
+                allowed.insert(sender.clone());
+                blocked.remove(&sender);
             } else {
-                list.remove(&sender);
+                allowed.remove(&sender);
+                if blocked.len() < 1024 {
+                    blocked.insert(sender.clone());
+                }
             }
-            tx.put(&k, self.pack(&json!(list)))?;
+            tx.put(&k_allow, self.pack(&json!(allowed)))?;
+            tx.put(&k_block, self.pack(&json!(blocked)))?;
             self.commit(tx)?;
             Ok(allow)
         })

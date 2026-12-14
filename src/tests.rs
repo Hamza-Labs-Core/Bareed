@@ -8222,7 +8222,7 @@ mod toolbar {
     use std::time::Duration;
     slint::slint! {
         #[edition = "1.19"]
-        import { ToolbarToggle, IconAction, Tips } from "src/ui/desktop.slint";
+        import { ToolbarToggle, IconAction, InfoBar, Tips } from "src/ui/desktop.slint";
         export component Probe inherits Window {
             in property <bool> active;
             in property <string> action;
@@ -8236,6 +8236,34 @@ mod toolbar {
             refresh := IconAction { x: 40px; y: 0px; command: "Refresh"; }
             named := ToolbarToggle { x: 80px; y: 0px; command: "Focused"; name: "Focused Inbox"; hint: "Turn off Focused Inbox"; selected: true; }
             out property <string> named-label: named.accessible-label;
+        }
+        export component InfoBarProbe inherits Window {
+            in property <bool> rtl;
+            in property <string> sender: "alice@example.test";
+            out property <length> bar-h: bar.bar-height;
+            out property <length> icon-x: bar.icon-x;
+            out property <length> icon-w: bar.icon-width;
+            out property <length> msg-x: bar.message-x;
+            out property <length> msg-w: bar.message-width;
+            out property <length> a1-x: bar.action1-x;
+            out property <length> a1-w: bar.action1-width;
+            out property <length> a2-x: bar.action2-x;
+            out property <length> a2-w: bar.action2-width;
+            out property <string> bar-label: bar.accessible-label;
+            out property <string> a1-label: bar.action1-label;
+            out property <string> a2-label: bar.action2-label;
+            out property <string> tip: Tips.message;
+            bar := InfoBar {
+                x: 0px;
+                y: 0px;
+                width: 640px;
+                rtl: root.rtl;
+                message: @tr("Pictures were blocked to protect your privacy");
+                action1-text: @tr("Download pictures");
+                action1-hint: @tr("Download pictures for this message");
+                action2-text: @tr("Always allow from {}", root.sender);
+                action2-hint: @tr("Always allow pictures from {}", root.sender);
+            }
         }
     }
 
@@ -8319,6 +8347,66 @@ mod toolbar {
         assert_eq!(ui.get_tip(), "Focused");
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: slint::platform::Key::Escape.into() });
         assert_eq!(ui.get_tip(), "");
+    }
+
+    #[test]
+    fn picture_infobar_headless_geometry_ltr_and_rtl() {
+        use i_slint_backend_testing::mock_elapsed_time;
+        use slint::{platform::WindowEvent, LogicalPosition};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = InfoBarProbe::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(640., 40.));
+        ui.show().unwrap();
+
+        // LTR: single thin row (28..=32px), leading icon on left, compact actions on trailing right.
+        ui.set_rtl(false);
+        let h = ui.get_bar_h();
+        assert!((28.0..=32.0).contains(&h), "bar height should be 28-32px, got {h}");
+        assert_eq!(ui.get_bar_label(), "Pictures were blocked to protect your privacy");
+        assert_eq!(ui.get_a1_label(), "Download pictures for this message");
+        assert_eq!(ui.get_a2_label(), "Always allow pictures from alice@example.test");
+
+        let (ltr_icon_x, icon_w) = (ui.get_icon_x(), ui.get_icon_w());
+        let (ltr_msg_x, ltr_msg_w) = (ui.get_msg_x(), ui.get_msg_w());
+        let (ltr_a1_x, a1_w) = (ui.get_a1_x(), ui.get_a1_w());
+        let (ltr_a2_x, a2_w) = (ui.get_a2_x(), ui.get_a2_w());
+        assert!(ltr_icon_x < ltr_msg_x, "icon leads message in LTR");
+        assert!(ltr_msg_w > 120.0, "message has room in LTR: {ltr_msg_w}");
+        assert!(ltr_msg_x + ltr_msg_w <= ltr_a1_x, "message does not overlap action1 in LTR");
+        assert!(ltr_a1_x > 300.0, "actions sit on the trailing (right) side in LTR: {ltr_a1_x}");
+        assert!(ltr_a1_x + a1_w <= ltr_a2_x, "action1 precedes action2 in LTR");
+        assert!(ltr_a2_x + a2_w <= 640.0, "action2 stays inside bar width");
+        assert!(a1_w < 200.0 && a2_w < 260.0, "actions stay compact (not full-width)");
+
+        // Hover tooltip on action1 works with delayed hint.
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(ltr_a1_x + a1_w / 2.0, 15.0),
+        });
+        mock_elapsed_time(Duration::from_millis(520));
+        assert_eq!(ui.get_tip(), "Download pictures for this message");
+        ui.window().dispatch_event(WindowEvent::PointerExited);
+        mock_elapsed_time(Duration::from_millis(10));
+        assert_eq!(ui.get_tip(), "");
+
+        // RTL: mirrored across the 640px bar — icon on right, actions on trailing (left) side.
+        ui.set_rtl(true);
+        assert_eq!(ui.get_bar_h(), h, "RTL stays one single row");
+        let rtl_icon_x = ui.get_icon_x();
+        let (rtl_msg_x, rtl_msg_w) = (ui.get_msg_x(), ui.get_msg_w());
+        let rtl_a1_x = ui.get_a1_x();
+        let rtl_a2_x = ui.get_a2_x();
+        assert!(rtl_a2_x < rtl_a1_x, "action2 sits at outermost trailing (left) edge in RTL");
+        assert!(rtl_a1_x + a1_w <= rtl_msg_x, "actions precede message on left in RTL");
+        assert!(rtl_msg_x + rtl_msg_w <= rtl_icon_x, "message precedes icon in RTL");
+        assert!(rtl_icon_x > 600.0, "icon sits on leading (right) edge in RTL: {rtl_icon_x}");
+        assert!(
+            ((ltr_icon_x + icon_w) - (640.0 - rtl_icon_x)).abs() < 1.0,
+            "icon mirrors symmetrically: ltr={ltr_icon_x} rtl={rtl_icon_x}"
+        );
+        assert!(
+            ((ltr_a2_x + a2_w) - (640.0 - rtl_a2_x)).abs() < 1.0,
+            "trailing action mirrors symmetrically: ltr={ltr_a2_x} rtl={rtl_a2_x}"
+        );
     }
 }
 
@@ -8543,4 +8631,103 @@ fn large_sync_graph_410_drops_prior_moves_and_keeps_mid_scan_receipts() {
     assert!(s.remote_id(&a, "deleted-before-rebuild").unwrap().is_none());
     assert!(s.remote_id(&a, "moved-during-rebuild").unwrap().is_some());
     assert_eq!(s.cursors(&a).unwrap()["Inbox"], format!("{url}/v1.0/complete"));
+}
+
+#[test]
+fn capture_picture_screenshots() {
+    let Some(prefix) = std::env::var_os("BAREED_CAPTURE_PICTURES") else {
+        return;
+    };
+    let prefix = prefix.to_string_lossy().into_owned();
+    use slint::platform::{
+        software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
+        Platform, WindowAdapter,
+    };
+    let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    struct Headless(std::rc::Rc<MinimalSoftwareWindow>);
+    impl Platform for Headless {
+        fn create_window_adapter(
+            &self,
+        ) -> std::result::Result<std::rc::Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+    let _ = slint::platform::set_platform(Box::new(Headless(win.clone())));
+    let ui = Desktop::new().unwrap();
+    let (w, h) = (1180u32, 740u32);
+    win.set_size(slint::PhysicalSize::new(w, h));
+    ui.set_has_account(true);
+    ui.set_mode("Mail".into());
+    ui.set_heading("Inbox".into());
+    ui.set_account_name("alex@contoso.com".into());
+    ui.set_account_provider("Outlook".into());
+    ui.set_account_names(workspace::strings(&["alex@contoso.com"]));
+    ui.set_folders(workspace::model(vec![
+        Nav { name: "Inbox".into(), icon_index: 0 },
+        Nav { name: "Sent Items".into(), icon_index: 2 },
+        Nav { name: "Drafts".into(), icon_index: 3 },
+        Nav { name: "Archive".into(), icon_index: 4 },
+        Nav { name: "Junk Email".into(), icon_index: 5 },
+    ]));
+    ui.set_rows(workspace::model(vec![
+        Row {
+            title: "Action required: verify your account".into(),
+            subtitle: "Security Alert".into(),
+            meta: "10:24".into(),
+            unread: true,
+            preview: "Please confirm your recent sign-in from an unrecognized device...".into(),
+            count: 1,
+            child: false,
+            expanded: false,
+            chips: workspace::model(vec![]),
+        },
+        Row {
+            title: "Q4 Design Review notes".into(),
+            subtitle: "Priya Patel".into(),
+            meta: "09:15".into(),
+            unread: false,
+            preview: "Attached the finalized mockups and feedback from yesterday...".into(),
+            count: 2,
+            child: false,
+            expanded: false,
+            chips: workspace::model(vec![]),
+        },
+    ]));
+    ui.set_picked(0);
+    ui.set_tools(workspace::strings(&[
+        "Reply", "Reply all", "Forward", "Categorize", "Archive", "Trash", "More",
+    ]));
+    ui.set_subject("Action required: verify your account".into());
+    ui.set_sender("Security Alert".into());
+    ui.set_info("alerts@untrusted-sender.test   ·   Dec 14, 2026 · 10:24".into());
+    ui.set_body(
+        "Hello,\n\nWe detected a sign-in attempt on your account. Remote images in this message were blocked until you confirm you trust this sender.\n\nReview the details carefully before downloading images or clicking links.".into(),
+    );
+    ui.set_focus_open(true);
+    ui.set_blocked_pictures(true);
+    ui.set_known_sender(true);
+    ui.set_picture_sender("alerts@untrusted-sender.test".into());
+    ui.show().unwrap();
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/design/pictures");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (suffix, dark, rtl) in [
+        ("light", false, false),
+        ("dark", true, false),
+        ("rtl-light", false, true),
+    ] {
+        ui.set_dark(dark);
+        ui.set_rtl(rtl);
+        slint::platform::update_timers_and_animations();
+        let mut buf = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
+        win.draw_if_needed(|renderer| {
+            renderer.render(&mut buf, w as usize);
+        });
+        let rgba: Vec<u8> = buf
+            .iter()
+            .flat_map(|p| [p.red, p.green, p.blue, p.alpha])
+            .collect();
+        let path = dir.join(format!("{prefix}-{suffix}.png"));
+        image::save_buffer(&path, &rgba, w, h, image::ColorType::Rgba8).unwrap();
+    }
 }

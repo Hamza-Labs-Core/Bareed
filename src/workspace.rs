@@ -1892,6 +1892,7 @@ impl Workspace {
         ui.set_blocked_pictures(false);
         ui.set_trusted_pictures(false);
         ui.set_known_sender(false);
+        ui.set_picture_sender("".into());
         ui.set_text_previous(false);
         ui.set_text_next(false);
         ui.set_attachments(model(vec![]));
@@ -1940,6 +1941,7 @@ impl Workspace {
         ui.set_blocked_pictures(false);
         ui.set_trusted_pictures(false);
         ui.set_known_sender(false);
+        ui.set_picture_sender("".into());
         ui.set_text_previous(false);
         ui.set_text_next(false);
         ui.set_picked(-1);

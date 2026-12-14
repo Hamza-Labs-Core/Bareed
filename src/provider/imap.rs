@@ -288,6 +288,7 @@ pub struct Fetched {
     /// None when the response carried no FLAGS item at all, which is not
     /// the same answer as an explicit empty "FLAGS ()".
     pub flags: Option<Vec<String>>,
+    pub gmail_labels: Option<Vec<String>>,
     pub body: Option<Vec<u8>>,
     pub internal_date: Option<String>,
 }
@@ -611,6 +612,11 @@ impl Imap {
                             f.flags = Some(l.iter().map(Item::text).collect());
                         }
                     }
+                    "X-GM-LABELS" => {
+                        if let Item::List(l) = value {
+                            f.gmail_labels = Some(l.iter().map(Item::text).collect());
+                        }
+                    }
                     "INTERNALDATE" => f.internal_date = Some(value.text()),
                     "BODY[]" | "RFC822" => {
                         if let Item::Str(s) = value {
@@ -624,6 +630,9 @@ impl Imap {
                 let entry: &mut Fetched = out.entry(uid as u32).or_default();
                 if f.flags.is_some() {
                     entry.flags = f.flags;
+                }
+                if f.gmail_labels.is_some() {
+                    entry.gmail_labels = f.gmail_labels;
                 }
                 entry.size = f.size.or(entry.size);
                 entry.body = f.body.or(entry.body.take());
@@ -1012,7 +1021,12 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
             // Bound aggregate literals, not just the number of UIDs. A large
             // message travels alone. Servers omitting SIZE get small batches.
             for batch in body_batches(&uids, &fetched) {
-                let bodies=c.fetch(batch, "(BODY.PEEK[] FLAGS INTERNALDATE)")?;
+                let items = if c.has("X-GM-EXT-1") {
+                    "(BODY.PEEK[] FLAGS INTERNALDATE X-GM-LABELS)"
+                } else {
+                    "(BODY.PEEK[] FLAGS INTERNALDATE)"
+                };
+                let bodies = c.fetch(batch, items)?;
                 if !batch.iter().all(|id|bodies.contains_key(id)) {return Err("Incomplete IMAP body list".into());}
                 for (uid, row) in bodies.into_iter().rev().filter(|(uid,_)| batch.contains(uid)) {
                     let raw = row.body.as_ref().ok_or("Missing IMAP body")?;
@@ -1020,6 +1034,12 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
                     let state = mime::flags(row.flags.as_deref().unwrap_or_default());
                     for k in ["isRead", "flagged"] {
                         msg[k] = state[k].clone();
+                    }
+                    if state["isJunk"] == true {
+                        msg["isJunk"] = json!(true);
+                    }
+                    if let Some(gm) = row.gmail_labels.as_ref().filter(|l| !l.is_empty()) {
+                        msg["gmailLabels"] = json!(gm);
                     }
                     if !proton {
                         if no_keywords {

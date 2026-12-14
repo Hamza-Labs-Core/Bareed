@@ -329,6 +329,37 @@ impl Client {
             patch["pictureHtml"] = json!(mime::picture_html(&body));
             patch["body"]["content"] = json!(crate::rich::plain(&val(&patch, "/html")));
         }
+        if let Some(headers) = m["ParsedHeaders"].as_object() {
+            let mut auth = vec![];
+            for (k, v) in headers {
+                let vals: Vec<&str> = match v {
+                    Value::String(s) => vec![s.as_str()],
+                    Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+                    _ => vec![],
+                };
+                if k.eq_ignore_ascii_case("Authentication-Results")
+                    || k.eq_ignore_ascii_case("ARC-Authentication-Results")
+                {
+                    for s in vals {
+                        let s = s.trim();
+                        if !s.is_empty() && auth.len() < 16 {
+                            auth.push(s.chars().take(2048).collect::<String>());
+                        }
+                    }
+                } else if k.eq_ignore_ascii_case("X-Spam-Flag") {
+                    if let Some(s) = vals.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        patch["spamFlag"] = json!(s.chars().take(64).collect::<String>());
+                    }
+                } else if k.eq_ignore_ascii_case("X-MS-Exchange-Organization-SCL") {
+                    if let Some(scl) = vals.first().and_then(|s| s.trim().parse::<i64>().ok()) {
+                        patch["exchangeScl"] = json!(scl);
+                    }
+                }
+            }
+            if !auth.is_empty() {
+                patch["authResults"] = json!(auth);
+            }
+        }
         Ok(patch)
     }
 

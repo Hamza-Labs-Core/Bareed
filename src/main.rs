@@ -1004,22 +1004,24 @@ fn start() -> Result<()> {
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
             let cal_view = store.calendar_view()?;
+            let ask_pictures = store.ask_before_pictures()?;
             #[cfg(windows)]
             let dark = windows_dark();
             #[cfg(unix)]
             let dark = false;
-            Ok((resolved_root, store, accounts, local_categories, theme, dark, (sync, conversations, focused, cal_view)))
+            Ok((resolved_root, store, accounts, local_categories, theme, dark, (sync, conversations, focused, cal_view, ask_pictures)))
         })()
         .map_err(|e| startup_message(e.as_ref()));
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => ui.set_status(e.into()),
-            Ok((resolved_root, store, accounts, local_categories, theme, system_dark, (sync, conversations, focused, cal_view))) => {
+            Ok((resolved_root, store, accounts, local_categories, theme, system_dark, (sync, conversations, focused, cal_view, ask_pictures))) => {
                 update::bind(&ui, installed, resolved_root);
                 SYSTEM_DARK.with(|c| c.set(system_dark));
                 ui.set_sync_minutes(sync);
                 ui.set_conversations(conversations);
                 ui.set_focused_enabled(focused);
                 ui.set_cal_view(cal_view.as_str().into());
+                ui.set_ask_before_pictures(ask_pictures);
                 // Mail stored before conversations were kept joins the index
                 // once, off the UI thread; lists group as soon as it is done.
                 let indexer = store.clone();
@@ -1090,14 +1092,16 @@ fn start() -> Result<()> {
                                     mode.strip_prefix("conversations:"),
                                     mode.strip_prefix("focused:"),
                                     mode.strip_prefix("cal-view:"),
+                                    mode.strip_prefix("ask-pictures:"),
                                 ) {
-                                    (Some(n), _, _, _) => n
+                                    (Some(n), _, _, _, _) => n
                                         .parse()
                                         .map_err(|_| "Unsupported sync interval".into())
                                         .and_then(|n| settings_store.set_sync_minutes(n)),
-                                    (_, Some(on), _, _) => settings_store.set_conversations_view(on == "1"),
-                                    (_, _, Some(on), _) => settings_store.set_focused_inbox(on == "1"),
-                                    (_, _, _, Some(v)) => settings_store.set_calendar_view(calendar::CalendarView::parse(v)),
+                                    (_, Some(on), _, _, _) => settings_store.set_conversations_view(on == "1"),
+                                    (_, _, Some(on), _, _) => settings_store.set_focused_inbox(on == "1"),
+                                    (_, _, _, Some(v), _) => settings_store.set_calendar_view(calendar::CalendarView::parse(v)),
+                                    (_, _, _, _, Some(on)) => settings_store.set_ask_before_pictures(on == "1"),
                                     _ => settings_store.set_theme(&mode),
                                 };
                                 if let Err(error) = saved {
@@ -1203,6 +1207,17 @@ fn start() -> Result<()> {
                 if !workspace_available(&ui) { return; }
                 ui.set_sync_minutes(n);
                 let _ = theme_tx.send(format!("sync:{n}"));
+            }
+        }
+    });
+    ui.on_toggle_ask_pictures({
+        let theme_tx = theme_tx.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                ui.set_ask_before_pictures(on);
+                let _ = theme_tx.send(format!("ask-pictures:{}", u8::from(on)));
             }
         }
     });

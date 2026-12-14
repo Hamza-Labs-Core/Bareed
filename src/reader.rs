@@ -371,9 +371,20 @@ fn read_selected(
                             if html.contains("<img ") {
                                 let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
                                     .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+                                let folder = fields.get("folder").and_then(Value::as_str).unwrap_or("");
+                                let folder_role = store.folder_role(&account, folder).unwrap_or_default();
+                                let raw_html = fields.get("html").and_then(Value::as_str).unwrap_or("");
+                                let check_html = if raw_html.is_empty() { html.as_str() } else { raw_html };
+                                let policy = crate::pictures::policy_input_from_map(
+                                    &account,
+                                    fields,
+                                    &folder_role,
+                                    check_html,
+                                );
                                 let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
                                 *job = Some(crate::pictures::Request {
                                     account, id, sender, html, generation, files: files.unwrap_or_default(),
+                                    policy,
                                     once: permission,
                                 });
                             }
