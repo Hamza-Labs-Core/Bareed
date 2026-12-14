@@ -255,3 +255,38 @@ fn graph_error_and_readonly_do_not_write() {
         assert!(log.lock().unwrap().iter().all(|r| r.method == "GET"));
     }
 }
+
+#[test]
+fn completion_proton_documented_capabilities() {
+    let (url, _) = http(|_| {
+        (
+            200,
+            json!({"Code":1000,"Filters":[],"User":{"Subscribed":0}}).to_string(),
+        )
+    });
+    let data=request(json!({"provider":"proton-native","testEnv":{"proton":url},"oauth":{"uid":"mock","accessToken":"test"}}),json!({"kind":"list"})).unwrap();
+    let caps = val(&data, "/capabilities/sieve");
+    for yes in [
+        "fileinto",
+        "regex",
+        "extlists",
+        "vnd.proton.expire",
+        "comparator-i;ascii-numeric",
+    ] {
+        assert!(caps.split_whitespace().any(|x| x == yes), "missing {yes}")
+    }
+    for no in [
+        "body",
+        "vacation",
+        "enotify",
+        "mailbox",
+        "editheader",
+        "copy",
+        "virustest",
+    ] {
+        assert!(
+            !caps.split_whitespace().any(|x| x == no),
+            "unsupported {no}"
+        )
+    }
+}
