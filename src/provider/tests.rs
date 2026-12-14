@@ -230,6 +230,31 @@ fn check_archive(case: ArchiveCase) {
 }
 
 #[test]
+fn imap_archive_falls_back_to_message_id_only_when_label_examine_is_refused() {
+    for failure in ["examine", "disconnect"] {
+        let cert = cert();
+        let state = Arc::new(Mutex::new(ImapState {
+            gmail_extension: true, scan_failure: failure, ..Default::default()
+        }));
+        let mut config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+        config["provider"] = json!("imap");
+        config["testPinnedTls"] = json!(true);
+        config["folders"] = json!([{"id":"INBOX","role":"inbox"}]);
+        let mut c = imap::open(&config).unwrap();
+        let action = json!({"type":"find inbox","messageId":"<same@example.test>"});
+        let result = imap::apply(&config, &mut c, &imap::remote_key("Old/Snoozed", 99, 18), &action, |_| Ok(()));
+        let commands = state.lock().unwrap().commands.clone();
+        assert!(commands.contains(&r#"EXAMINE "Old/Snoozed""#.to_owned()));
+        if failure == "disconnect" {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap()["remote"], imap::remote_key("INBOX", 42, 7));
+            assert!(commands.contains(&r#"UID SEARCH HEADER Message-ID "<same@example.test>""#.to_owned()));
+        }
+    }
+}
+
+#[test]
 fn imap_archive_from_labels_only_moves_the_inbox_uid() {
     for folder in ["[Gmail]/Starred", "[Gmail]/Important", "[Gmail]/Sent Mail", "Work"] {
         let cert = cert();

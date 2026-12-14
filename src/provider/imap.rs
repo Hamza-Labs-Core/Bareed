@@ -1112,8 +1112,14 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     let value = val(action, "/value");
     if kind == "find inbox" && config["provider"] == "imap" {
         let inbox = crate::timed::folder(config, "role", "inbox").ok_or("No Inbox for this account.")?;
-        let gmail_id = if c.has("X-GM-EXT-1") && c.select(&folder, true)?.validity == validity {
-            c.fetch(&[uid], "(UID X-GM-MSGID)")?.get(&uid).and_then(|f| f.gmail_id)
+        let gmail_id = if c.has("X-GM-EXT-1") {
+            match c.select(&folder, true) {
+                Ok(meta) if meta.validity == validity => c.fetch(&[uid], "(UID X-GM-MSGID)")?.get(&uid).and_then(|f| f.gmail_id),
+                Ok(_) => None,
+                // A deleted or renamed label no longer supplies a Gmail ID.
+                Err(e) if e.is::<Refused>() => None,
+                Err(e) => return Err(e),
+            }
         } else {
             None
         };

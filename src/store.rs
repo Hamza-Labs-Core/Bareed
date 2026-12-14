@@ -5683,7 +5683,7 @@ impl Store {
     /// With no destination evidence, retire the dead UID and its queue.
     fn archive_edits(
         &self, tx: &Tx, account: &str, id: &str, receipt: &[u8], survivor: Option<&str>,
-    ) -> Result<Vec<Value>> {
+    ) -> Result<Vec<(bool, Value)>> {
         let mut edits = std::collections::BTreeMap::new();
         for owner in std::iter::once(id).chain(survivor) {
             for index in self.tx_keys(tx, key(&["pending-message", account, owner]))? {
@@ -5709,7 +5709,7 @@ impl Store {
                 tx.put(&pk, self.pack(&edit))?;
                 tx.put(key(&["pending-message", account, dest, &format!("{seq:016x}")]), &pk)?;
             }
-            actions.push(edit["action"].take());
+            actions.push((owner == id, edit["action"].take()));
         }
         Ok(actions)
     }
@@ -5771,13 +5771,13 @@ impl Store {
                 }
             }
             if retire {
-                // Snooze queues an ordinary conditional move. Its deadline
-                // lives on the Mail row and in a separate wake record.
-                let wake = if msg["wakeAt"].is_number() {
-                    tx.get(Self::record_key(account, "wake", id))?.map(|b| self.unpack(&b)).transpose()?
-                } else {
-                    None
+                // Snooze queues a plain move. Save both timers before erasing
+                // the source or replaying a move that clears the destination.
+                let wake = |owner: &str| -> Result<Option<Value>> {
+                    tx.get(Self::record_key(account, "wake", owner))?.map(|b| self.unpack(&b)).transpose()
                 };
+                let source_wake = wake(id)?;
+                let dest_wake = other.map(wake).transpose()?.flatten();
                 let mut ctx = WriteBatchCtx::default();
                 self.erase_mail(&tx, account, id, &msg, &mut ctx)?;
                 if let Some(dest) = other {
@@ -5803,15 +5803,23 @@ impl Store {
                         merged["categories"] = json!(categories);
                     }
                     // Reapply optimistic changes without enqueueing them twice.
-                    for action in &edits {
+                    let mut last_move = None;
+                    for (from_source, action) in &edits {
                         if action["job"].is_string() && action["type"] == "mark read" {
                             merged["isRead"] = json!(true);
                         } else if !action["job"].is_string() && !merged["pendingPurge"].is_string() {
+                            if action["type"] == "move" && action["value"] != merged["folder"] {
+                                last_move = Some(*from_source);
+                            }
                             self.apply_with(&tx, account, dest, &mut merged, action, &mut ctx)?;
                         }
                     }
                     ctx.queued.clear();
-                    if let Some(mut timer) = wake.filter(|t| t["at"] == msg["wakeAt"] && merged["folder"] == msg["folder"]) {
+                    let restore = last_move.and_then(|from_source| {
+                        let (owner, timer) = if from_source { (&msg, source_wake) } else { (&existing, dest_wake) };
+                        timer.filter(|t| t["at"] == owner["wakeAt"] && merged["folder"] == owner["folder"])
+                    });
+                    if let Some(mut timer) = restore {
                         merged["wakeAt"] = timer["at"].clone();
                         timer["id"] = json!(dest);
                         tx.put(Self::record_key(account, "wake", dest), self.pack(&timer))?;
@@ -6375,6 +6383,47 @@ mod conversation_write_tests {
     }
 
     #[test]
+    fn imap_archive_replay_preserves_destination_snooze() {
+        check_archive_snooze(false);
+    }
+
+    #[test]
+    fn imap_archive_replay_prefers_the_later_destination_snooze() {
+        check_archive_snooze(true);
+    }
+
+    fn check_archive_snooze(snooze_source: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save_config("a", &json!({"provider":"imap"})).unwrap();
+        let mut m = mail("<trip@x>", "", 10);
+        store.merge_remote("a", "in", &m, &[]).unwrap();
+        m["folder"] = json!("All");
+        store.merge_remote("a", "all", &m, &[]).unwrap();
+        let id = store.remote_id("a", "in").unwrap().unwrap();
+        let dest = store.remote_id("a", "all").unwrap().unwrap();
+        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        let receipt = store.pending("a").unwrap()[0].0.clone();
+        let snooze = |owner: &str, at: i64| {
+            store.mail_action("a", owner, json!({"type":"move","value":"Inbox"})).unwrap();
+            store.mail_action("a", owner, json!({"type":"snooze","inbox":"Inbox","value":"@snoozed","at":at})).unwrap();
+        };
+        if snooze_source {
+            snooze(&id, 12345);
+        }
+        snooze(&dest, 99999);
+        store.ack("a", &id, &receipt, "all").unwrap();
+        let survivor = store.record("a", "Mail", &dest).unwrap();
+        assert_eq!(survivor["folder"], "@snoozed");
+        assert_eq!(survivor["wakeAt"], 99999);
+        assert!(store.due("a", "wake", 12345).unwrap().is_empty());
+        assert_eq!(store.due("a", "wake", i64::MAX).unwrap(), [json!({"id":dest,"at":99999,"inbox":"Inbox"})]);
+        store.mail_action("a", &dest, json!({"type":"wake","at":99999,"inbox":"Inbox","now":99999})).unwrap();
+        assert_eq!(store.record("a", "Mail", &dest).unwrap()["folder"], "Inbox");
+        assert!(store.due("a", "wake", i64::MAX).unwrap().is_empty());
+    }
+
+    #[test]
     fn imap_archive_retries_when_sync_installs_mapping_between_lookup_and_lock() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -6403,6 +6452,9 @@ mod conversation_write_tests {
         assert!(store.pending("a").unwrap().is_empty());
         assert!(store.db.get(key(&["dirty", "a", &id])).unwrap().is_none());
         assert!(store.db.get(key(&["dirty", "a", &survivor])).unwrap().is_none());
+        // This snapshot started before MOVE and did not list the new UID.
+        store.prune_snapshot("a", "All", "All").unwrap();
+        assert_eq!(store.remote_id("a", "all").unwrap().as_ref(), Some(&survivor));
         store.merge_remote("a", "all", &m, &[]).unwrap();
         assert_eq!(store.record("a", "Mail", &survivor).unwrap()["categories"], json!(["Blue", local]));
     }
