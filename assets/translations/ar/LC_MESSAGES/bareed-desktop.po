@@ -2637,3 +2637,365 @@ msgstr "توقيع غير صالح"
 
 msgid "Signature could not be verified"
 msgstr "تعذّر التحقق من التوقيع"
+
+# --- Outlook Mail Ribbon (v0.6.25) ---
+
+msgid "New mail"
+msgstr "بريد جديد"
+
+msgid "Copy to..."
+msgstr "نسخ إلى..."
+
+msgid "Copy to"
+msgstr "نسخ إلى"
+
+msgid "Move to"
+msgstr "نقل إلى"
+
+msgid "Quick steps"
+msgstr "خطوات سريعة"
+
+msgid "Manage quick steps"
+msgstr "إدارة الخطوات السريعة"
+
+msgid "Quick step"
+msgstr "خطوة سريعة"
+
+msgid "Sweep"
+msgstr "تنظيف"
+
+msgid "Report phishing"
+msgstr "إبلاغ عن تصيّد"
+
+msgid "Report junk"
+msgstr "إبلاغ عن بريد عشوائي"
+
+msgid "Forward as attachment"
+msgstr "إعادة التوجيه كمرفق"
+
+msgid "Reply with meeting"
+msgstr "الرد باجتماع"
+
+msgid "Read"
+msgstr "مقروءة"
+
+msgid "Tomorrow"
+msgstr "غدًا"
+
+msgid "This week"
+msgstr "هذا الأسبوع"
+
+msgid "Next week"
+msgstr "الأسبوع المقبل"
+
+msgid "No date"
+msgstr "بلا تاريخ"
+
+msgid "Custom..."
+msgstr "مخصّص..."
+
+msgid "Mark complete"
+msgstr "تعيين كمكتمل"
+
+msgid "Clear flag"
+msgstr "إزالة العلامة"
+
+msgid "Unflag"
+msgstr "إزالة العلامة"
+
+msgid "Flag"
+msgstr "وضع علامة"
+
+msgid "Pin"
+msgstr "تثبيت"
+
+msgid "Unpin"
+msgstr "إلغاء التثبيت"
+
+msgid "Undo"
+msgstr "تراجع"
+
+msgid "New contact"
+msgstr "جهة اتصال جديدة"
+
+msgid "New task"
+msgstr "مهمة جديدة"
+
+msgid "Ignore conversation"
+msgstr "تجاهل المحادثة"
+
+msgid "More actions"
+msgstr "مزيد من الإجراءات"
+
+msgid "Other folder..."
+msgstr "مجلد آخر..."
+
+msgid "More message actions"
+msgstr "مزيد من إجراءات الرسالة"
+
+msgid "{} options"
+msgstr "خيارات {}"
+
+msgid "Report"
+msgstr "إبلاغ"
+
+msgid "Move to Junk"
+msgstr "نقل إلى البريد العشوائي"
+
+msgid "Move to Trash"
+msgstr "نقل إلى المهملات"
+
+msgid "Ignore"
+msgstr "تجاهل"
+
+msgid "Phishing reported to Microsoft."
+msgstr "تم الإبلاغ عن التصيّد إلى Microsoft."
+
+msgid "Action undone."
+msgstr "تم التراجع عن الإجراء."
+
+msgid "First action"
+msgstr "الإجراء الأول"
+
+msgid "Then move to (choose Trash to delete)"
+msgstr "ثم النقل إلى (اختر المهملات للحذف)"
+
+msgid "Flag custom"
+msgstr "علامة مخصّصة"
+
+msgid "Messages from this sender"
+msgstr "رسائل هذا المرسل"
+
+msgid "All messages"
+msgstr "جميع الرسائل"
+
+msgid "Keep latest"
+msgstr "الاحتفاظ بالأحدث"
+
+msgid "Older than 10 days"
+msgstr "أقدم من 10 أيام"
+
+msgid "Move to (choose Trash to delete)"
+msgstr "نقل إلى (اختر المهملات للحذف)"
+
+msgid "Always do this for future messages"
+msgstr "تطبيق هذا دائمًا على الرسائل المستقبلية"
+
+msgid "Sweep messages from {}"
+msgstr "تنظيف الرسائل من {}"
+
+msgid "Choose an available folder."
+msgstr "اختر مجلدًا متاحًا."
+
+msgid "Choose a folder with a unique name."
+msgstr "اختر مجلدًا باسم فريد."
+
+msgid "No destination folder available."
+msgstr "لا يتوفر مجلد وجهة."
+
+msgid "The previous folder is unavailable. Choose a new destination."
+msgstr "المجلد السابق غير متاح. اختر وجهة جديدة."
+
+msgid "Quick step no longer exists."
+msgstr "لم تعد الخطوة السريعة موجودة."
+
+msgid "Quick steps changed. Choose the step again."
+msgstr "تغيّرت الخطوات السريعة. اختر الخطوة مرة أخرى."
+
+msgid "Select a message first."
+msgstr "اختر رسالة أولًا."
+
+msgid "Quick step destination is unavailable. Choose a new folder in Manage quick steps."
+msgstr "وجهة الخطوة السريعة غير متاحة. اختر مجلدًا جديدًا في إدارة الخطوات السريعة."
+
+msgid "The original folder is unavailable."
+msgstr "المجلد الأصلي غير متاح."
+
+msgid "The original will move only after the reply is sent."
+msgstr "لن تُنقل الرسالة الأصلية إلا بعد إرسال الرد."
+
+msgid "Report phishing in your provider's webmail. No Junk folder is available."
+msgstr "أبلغ عن التصيّد من بريد الويب لمزوّدك. لا يتوفر مجلد للبريد العشوائي."
+
+msgid "Report phishing in your provider's webmail."
+msgstr "أبلغ عن التصيّد من بريد الويب لمزوّدك."
+
+msgid "Report this message to Microsoft as phishing? It will stay in this folder. Reports cannot be undone."
+msgstr "هل تريد الإبلاغ عن هذه الرسالة إلى Microsoft كتصيّد؟ ستبقى في هذا المجلد ولا يمكن التراجع عن الإبلاغ."
+
+msgid "This provider requires webmail to report phishing. Move this message to Junk without sending a report?"
+msgstr "يتطلب هذا المزوّد استخدام بريد الويب للإبلاغ عن التصيّد. هل تريد نقل هذه الرسالة إلى البريد العشوائي دون إرسال بلاغ؟"
+
+msgid "Choose a physical folder to Sweep."
+msgstr "اختر مجلدًا فعليًا لتنظيفه."
+
+msgid "Choose a sender in this folder."
+msgstr "اختر مرسلًا في هذا المجلد."
+
+msgid "Disable or delete this Ignore rule and create a new one from Mail."
+msgstr "عطّل قاعدة التجاهل هذه أو احذفها وأنشئ قاعدة جديدة من البريد."
+
+msgid "Disable or delete this Sweep rule and create a new one from Mail."
+msgstr "عطّل قاعدة التنظيف هذه أو احذفها وأنشئ قاعدة جديدة من البريد."
+
+msgid "This mailbox has no Trash folder."
+msgstr "لا يحتوي صندوق البريد هذا على مجلد للمهملات."
+
+msgid "Move this conversation in this folder and future Inbox replies to Trash? You can disable the rule in Rules."
+msgstr "هل تريد نقل هذه المحادثة في هذا المجلد والردود المستقبلية في الوارد إلى المهملات؟ يمكنك تعطيل القاعدة من القواعد."
+
+msgid "Choose a message in Trash or Junk."
+msgstr "اختر رسالة في المهملات أو البريد العشوائي."
+
+msgid "Choose Trash or Spam in Proton Mail."
+msgstr "اختر المهملات أو البريد العشوائي في Proton Mail."
+
+msgid "Permanently delete \"{}\"? This cannot be undone."
+msgstr "هل تريد حذف \"{}\" نهائيًا؟ لا يمكن التراجع عن هذا الإجراء."
+
+msgid "Permanently delete every message in this Proton Mail folder?"
+msgstr "هل تريد حذف جميع الرسائل في مجلد Proton Mail هذا نهائيًا؟"
+
+msgid "Permanently delete all messages cached in this folder? This cannot be undone."
+msgstr "هل تريد حذف جميع الرسائل المحفوظة في هذا المجلد نهائيًا؟ لا يمكن التراجع عن هذا الإجراء."
+
+msgid "Move every message cached in this folder to Trash?"
+msgstr "هل تريد نقل جميع الرسائل المحفوظة في هذا المجلد إلى المهملات؟"
+
+msgid "Folder is no longer available."
+msgstr "لم يعد المجلد متاحًا."
+
+msgid "Recent folders changed. Choose the folder again."
+msgstr "تغيّرت المجلدات الأخيرة. اختر المجلد مرة أخرى."
+
+msgid "Select an available message first."
+msgstr "اختر رسالة متاحة أولًا."
+
+msgid "Sending meeting invitations needs a Microsoft account."
+msgstr "يتطلب إرسال دعوات الاجتماعات حساب Microsoft."
+
+msgid "The attached .eml is rebuilt from the saved message when you send or save."
+msgstr "يُعاد بناء ملف .eml المرفق من الرسالة المحفوظة عند الإرسال أو الحفظ."
+
+msgid "Step no longer available."
+msgstr "لم تعد الخطوة متاحة."
+
+msgid "Enter a date as YYYY-MM-DD."
+msgstr "أدخل التاريخ بصيغة YYYY-MM-DD."
+
+msgid "Confirm the action first."
+msgstr "أكّد الإجراء أولًا."
+
+msgid "Choose a follow-up date."
+msgstr "اختر تاريخ متابعة."
+
+msgid "Unknown follow-up action."
+msgstr "إجراء متابعة غير معروف."
+
+msgid "Some original files are unavailable. Cannot attach the full message."
+msgstr "بعض الملفات الأصلية غير متاحة. تعذّر إرفاق الرسالة كاملة."
+
+msgid "Invalid original sender."
+msgstr "المرسل الأصلي غير صالح."
+
+msgid "Attached message exceeds the size limit."
+msgstr "تتجاوز الرسالة المرفقة الحد الأقصى للحجم."
+
+msgid "Reply sent and original filed."
+msgstr "تم إرسال الرد ونقل الرسالة الأصلية."
+
+msgid "Reply sent. The original was already in the destination folder."
+msgstr "تم إرسال الرد. كانت الرسالة الأصلية في المجلد الوجهة بالفعل."
+
+msgid "Reply sent. Could not file the original: {}"
+msgstr "تم إرسال الرد. تعذّر نقل الرسالة الأصلية: {}"
+
+msgid "Name the quick step."
+msgstr "سمِّ الخطوة السريعة."
+
+msgid "A quick step with this name already exists."
+msgstr "توجد خطوة سريعة بهذا الاسم بالفعل."
+
+msgid "Sweep moved {} message."
+msgid_plural "Sweep moved {} messages."
+msgstr[0] "لم ينقل التنظيف أي رسائل."
+msgstr[1] "نقل التنظيف رسالة واحدة."
+msgstr[2] "نقل التنظيف رسالتين."
+msgstr[3] "نقل التنظيف {} رسائل."
+msgstr[4] "نقل التنظيف {} رسالة."
+msgstr[5] "نقل التنظيف {} رسالة."
+
+msgid "Moved {} message. Manage future replies in Rules."
+msgid_plural "Moved {} messages. Manage future replies in Rules."
+msgstr[0] "لم تُنقل أي رسائل. يمكنك إدارة الردود المستقبلية من القواعد."
+msgstr[1] "نُقلت رسالة واحدة. يمكنك إدارة الردود المستقبلية من القواعد."
+msgstr[2] "نُقلت رسالتان. يمكنك إدارة الردود المستقبلية من القواعد."
+msgstr[3] "نُقلت {} رسائل. يمكنك إدارة الردود المستقبلية من القواعد."
+msgstr[4] "نُقلت {} رسالة. يمكنك إدارة الردود المستقبلية من القواعد."
+msgstr[5] "نُقلت {} رسالة. يمكنك إدارة الردود المستقبلية من القواعد."
+
+msgid "Folder action {}. {} processed, {} skipped."
+msgstr "إجراء المجلد: {}. تمت معالجة {} وتخطّي {}."
+
+msgid "No supported destination for this copy."
+msgstr "لا توجد وجهة مدعومة لهذا النسخ."
+
+msgid "This message is being deleted."
+msgstr "جاري حذف هذه الرسالة."
+
+msgid "Copy not confirmed. Check the destination before retrying."
+msgstr "لم يتأكد النسخ. تحقّق من الوجهة قبل إعادة المحاولة."
+
+msgid "Message copied."
+msgstr "تم نسخ الرسالة."
+
+msgid "Message copied. Sync to update this folder."
+msgstr "تم نسخ الرسالة. زامِن لتحديث هذا المجلد."
+
+msgid "This provider does not support Microsoft phishing reports."
+msgstr "لا يدعم هذا المزوّد بلاغات التصيّد إلى Microsoft."
+
+msgid "Microsoft did not confirm the report."
+msgstr "لم تؤكّد Microsoft البلاغ."
+
+msgid "Microsoft did not confirm the copy. Check the destination before retrying."
+msgstr "لم تؤكّد Microsoft النسخ. تحقّق من الوجهة قبل إعادة المحاولة."
+
+msgid "No Microsoft message ID."
+msgstr "لا يوجد معرّف رسالة من Microsoft."
+
+msgid "Quick step replies must be sent immediately."
+msgstr "يجب إرسال ردود الخطوات السريعة فورًا."
+
+msgid "The message has moved since the reply was started."
+msgstr "نُقلت الرسالة منذ بدء الرد."
+
+msgid "Nothing to undo."
+msgstr "لا يوجد شيء للتراجع عنه."
+
+msgid "The original folder no longer exists."
+msgstr "لم يعد المجلد الأصلي موجودًا."
+
+msgid "The message changed. This action could not be undone."
+msgstr "تغيّرت الرسالة. تعذّر التراجع عن هذا الإجراء."
+
+msgid "Unknown quick step."
+msgstr "خطوة سريعة غير معروفة."
+
+msgid "Quick step destination is unavailable."
+msgstr "وجهة الخطوة السريعة غير متاحة."
+
+msgid "The original folder is unknown."
+msgstr "المجلد الأصلي غير معروف."
+
+msgid "Choose a sender and a different destination."
+msgstr "اختر مرسلًا ووجهة مختلفة."
+
+msgid "Sweep folder no longer exists."
+msgstr "لم يعد مجلد التنظيف موجودًا."
+
+msgid "Missing Sweep option."
+msgstr "خيار التنظيف مفقود."
+
+msgid "Unknown Sweep option."
+msgstr "خيار تنظيف غير معروف."

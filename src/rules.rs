@@ -41,6 +41,10 @@ fn matches(c: &Value, m: &Value) -> bool {
         }
     };
     match c["field"].as_str() {
+        Some("conversationId") => m["conversationId"].is_string() && m["conversationId"] == c["value"],
+        Some("reference") => ["references", "inReplyTo"].iter().any(|key| {
+            crate::store::message_ids(m[*key].as_str().unwrap_or("")).iter().any(|id| id == &pattern)
+        }),
         Some("to" | "cc") => m[format!("{}Recipients", c["field"].as_str().unwrap())]
             .as_array()
             .into_iter()
@@ -79,7 +83,8 @@ fn matches(c: &Value, m: &Value) -> bool {
 pub fn actions(rules: &[Value], message: &Value) -> Vec<Value> {
     let mut out = vec![];
     for r in rules {
-        if r["enabled"] != true {
+        // Sweep needs the whole folder after sync to determine the newest message.
+        if r["enabled"] != true || r["sweep"].is_object() {
             continue;
         }
         let Some(c) = r["conditions"].as_array() else {

@@ -183,12 +183,15 @@ struct WorkQueues {
     toggles: mpsc::SyncSender<Work>,
 }
 impl WorkQueues {
-    fn submit(&self, work: Work, provider: &str) -> bool {
+    fn submit(&self, mut work: Work, provider: &str) -> bool {
+        if work.request["op"] == "send" && work.request["body"]["afterReply"].is_object() {
+            work.request["replyOrder"] = json!(store::undo_order());
+        }
         if work.sign_in.is_some() {
             return self.sign_in.try_send(work).is_ok();
         }
         // Preserve click order even when provider workers finish out of order.
-        if work.category_toggle.is_some() {
+        if work.category_toggle.is_some() || matches!(work.request["op"].as_str(), Some("mail" | "conversation" | "undo-mail" | "sweep" | "ignore-conversation" | "run-step")) {
             return self.toggles.try_send(work).is_ok();
         }
         let network = match work.request["op"].as_str() {
@@ -200,7 +203,7 @@ impl WorkQueues {
                 "categories-create" | "categories-recolor" | "categories-rename"
                 | "categories-delete" | "categories-sync" | "event-categories",
             ) => provider == "outlook",
-            Some("proton-purge" | "remove-account") => true,
+            Some("copy-message" | "proton-purge" | "ribbon-delete" | "remove-account" | "report-phishing") => true,
             Some("draft" | "print-message" | "print-conversation") => provider == "proton-native",
             Some("classification-override") => provider == "outlook",
             Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => provider != "local",
@@ -536,6 +539,7 @@ fn workers(
                     }
                     // The banner follows the saved or read setting at once.
                     if let Ok(v) = &result {
+                        if let Some(folder) = v["movedTo"].as_str() { w.remember_move(&account, folder); }
                         w.account_setting_saved(&account, &op, v, &ui);
                     }
                     // A background check that fails (offline, or a mailbox signed
@@ -676,9 +680,12 @@ fn workers(
                             if !op.starts_with("categories-") {
                                 w.close_form(&ui);
                             }
+                            ui.set_show_undo(v["undoable"] == true);
                             let result = w.refresh(&ui);
                             let note = v["note"].as_str().filter(|s| !s.is_empty());
-                            let status = if let Some(note) = note {
+                            let status = if op == "send" && note.is_some() {
+                                submission_status(&v)
+                            } else if let Some(note) = note {
                                 note.to_owned()
                             } else {
                                 match op.as_str() {
@@ -709,6 +716,9 @@ fn workers(
                                         "{} messages matched.",
                                         v["matched"].as_i64().unwrap_or(0),
                                     ),
+                                    "report-phishing" => i18n::tr("Phishing reported to Microsoft.").to_owned(),
+                                    "undo-mail" => i18n::tr("Action undone.").to_owned(),
+                                    "conversation" if v["undoable"] == true => i18n::tr("Saved.").to_owned(),
                                     "conversation" | "event-categories" => String::new(),
                                     "categories-create" => i18n::tr("Category created.").to_owned(),
                                     "categories-recolor" => i18n::tr("Category updated.").to_owned(),
@@ -2202,8 +2212,10 @@ pub(crate) fn background(account: &str, request: Value) -> bool {
     })
 }
 fn submission_status(v: &Value) -> String {
-    let status = if v["cancelled"] == true { "Returned to Drafts." } else { "Message submitted." };
-    match v["notice"].as_str() {
+    let status = v["note"].as_str().filter(|text| !text.is_empty()).unwrap_or(
+        if v["cancelled"] == true { "Returned to Drafts." } else { "Message submitted." }
+    );
+    match v["notice"].as_str().filter(|text| !text.is_empty()) {
         Some(note) => format!("{status} {note}"),
         None => status.into(),
     }

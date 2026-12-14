@@ -1732,7 +1732,7 @@ fn identity_display_builders_strip_and_isolate_everywhere() {
         id: "a".into(),
         email: "me@example.test".into(),
         provider: "fixture".into(),
-        folders: vec![("Inbox".into(), "Inbox".into(), "inbox".into())],
+        folders: vec![("Inbox".into(), "Inbox".into(), "inbox".into(), false)],
         ..Default::default()
     }];
     let mut w = workspace::Workspace::new(reader, accounts.clone()).unwrap();
@@ -2068,7 +2068,7 @@ fn notifications_and_account_addresses_strip_isolate_and_translate() {
             id: "a1".into(),
             email: spoof_acct.into(),
             provider: "imap".into(),
-            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into())],
+            folders: vec![("INBOX".into(), "Inbox".into(), "inbox".into(), false)],
             ..Default::default()
         }];
         let mut w = workspace::Workspace::new(reader, accounts).unwrap();
@@ -3096,6 +3096,124 @@ fn review_round_c30c45a2_fixes_sync_busy_all_day_bidi_dir_auto_retranslate_toolb
             2
         ).contains("افتحهما"));
     }
+}
+
+#[test]
+fn v0625_arabic_rtl_ribbon_mirroring_flyouts_measured_overflow_and_dialogs() {
+    use crate::reader;
+    use slint::{ComponentHandle, Model};
+    i_slint_backend_testing::init_no_event_loop();
+    let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = std::sync::Arc::new(store::Store::open(tmp.path()).unwrap());
+    s.save_config(
+        "a",
+        &json!({
+            "id": "a",
+            "email": "me@example.test",
+            "provider": "outlook",
+            "folders": [
+                {"id": "Inbox", "name": "Inbox", "role": "inbox"},
+                {"id": "Archive", "name": "Archive", "role": "archive"},
+                {"id": "Trash", "name": "Deleted Items", "role": "trash"},
+                {"id": "Junk", "name": "Junk Email", "role": "junk"}
+            ]
+        }),
+    )
+    .unwrap();
+    s.ingest(
+        "a",
+        "m1",
+        json!({
+            "folder": "Inbox",
+            "subject": "Ribbon \u{202E}Test",
+            "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
+            "toRecipients": [{"emailAddress": {"name": "Me", "address": "me@example.test"}}],
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "body": {"content": "Hello"}
+        }),
+        &[],
+    )
+    .unwrap();
+
+    let ui = crate::Desktop::new().unwrap();
+    ui.set_rtl(true);
+    let mut w = workspace::Workspace::new(reader::Reader::manual(), s.accounts().unwrap()).unwrap();
+    w.refresh(&ui).unwrap();
+    let (lg, lq) = w.reader.take(reader::Lane::List).unwrap();
+    let ld = reader::read(&s, lq, lg, &mut None, || false).unwrap();
+    reader::answer(&mut w, &ui, reader::Lane::List, lg, Ok(ld));
+    let (dg, dq) = w.reader.take(reader::Lane::Detail).unwrap();
+    let dd = reader::read(&s, dq, dg, &mut None, || false).unwrap();
+    reader::answer(&mut w, &ui, reader::Lane::Detail, dg, Ok(dd));
+
+    // 1. RTL flyout anchor aligns menu right edge to button right edge (`x + width - menu_width`).
+    assert!(ui.get_rtl());
+    let anchored_rtl = ui.invoke_menu_start(900.0, 80.0);
+    assert!(
+        (anchored_rtl - (900.0 + 80.0 - 216.0)).abs() < 0.01,
+        "RTL menu_start must right-align flyout to button: got {anchored_rtl}"
+    );
+    ui.set_rtl(false);
+    assert!(
+        (ui.invoke_menu_start(900.0, 80.0) - 900.0).abs() < 0.01,
+        "LTR menu_start must left-align flyout to button"
+    );
+    ui.set_rtl(true);
+
+    // 2. Measured-label overflow at narrow (870px), medium (1180px), and wide (2400px) widths
+    //    must keep thresholds strictly monotonic, never exceed ribbon_count, and keep More unclipped.
+    for width in [870u32, 1180u32, 1440u32, 2400u32] {
+        ui.window().set_size(slint::PhysicalSize::new(width, 740));
+        let count = ui.get_ribbon_count();
+        let labels = ui.get_ribbon_labels();
+        let total = ui.get_ribbon_commands().row_count() as i32;
+        assert!(count >= 1 && count <= total, "width={width}: count={count} out of 1..={total}");
+        assert!(labels >= 1 && labels <= count, "width={width}: labels={labels} out of 1..={count}");
+        let thresholds: Vec<f32> = ui.get_ribbon_thresholds().iter().collect();
+        assert_eq!(thresholds.len(), 15);
+        for pair in thresholds.windows(2) {
+            assert!(pair[1] >= pair[0], "width={width}: ribbon thresholds must be monotonic: {thresholds:?}");
+        }
+        if labels > 1 {
+            let needed = thresholds[(labels - 2) as usize];
+            assert!(
+                needed <= width as f32,
+                "width={width}: {labels} Arabic ribbon labels require {needed}px (> {width}px, would clip More)"
+            );
+        }
+    }
+
+    // 3. New 0.6.25 dialogs work cleanly in Arabic (Sweep, Reply with meeting, Report phishing, Ignore).
+    w.command("Sweep", &ui).unwrap();
+    assert!(ui.get_form_title().as_str().contains("تنظيف"), "Sweep title must be Arabic: {:?}", ui.get_form_title());
+    assert!(ui.get_form_title().as_str().contains("alice@example.test"));
+    w.close_form(&ui);
+
+    w.command("Report phishing", &ui).unwrap();
+    assert!(ui.get_status().as_str().contains("Microsoft"));
+    assert_ne!(
+        ui.get_status().as_str(),
+        "Report this message to Microsoft as phishing? It will stay in this folder. Reports cannot be undone."
+    );
+    w.close_form(&ui);
+
+    w.command("Ignore conversation", &ui).unwrap();
+    assert_ne!(
+        ui.get_status().as_str(),
+        "Move this conversation in this folder and future Inbox replies to Trash? You can disable the rule in Rules."
+    );
+    w.close_form(&ui);
+
+    w.command("Reply with meeting", &ui).unwrap();
+    assert!(!w.fields[0].value.as_str().contains('\u{202E}'), "Reply with meeting must strip RLO from subject");
+    let invite_field = w.fields.iter().find(|f| f.value.as_str().contains("alice@example.test"));
+    assert!(
+        invite_field.is_some(),
+        "Reply with meeting must prefill invitees even when field labels are translated in Arabic"
+    );
+    w.close_form(&ui);
 }
 
 #[test]
