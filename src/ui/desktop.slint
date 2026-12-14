@@ -17,7 +17,12 @@ export struct AgendaRow { is-header: bool, header: string, is-today: bool, id: s
 export struct MiniDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, in-range: bool, has-events: bool }
 export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
 export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool }
-export struct BodyBlock { text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
+export struct BodyCell {
+    text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool,
+    align:int, background:color, light:color, dark:color, tinted:bool, button:bool,
+    pad-x:int, pad-y:int, image-width:float, share:float,
+}
+export struct BodyBlock { gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
 export struct Attachment { name: string, size: string, risky: bool }
 // One line of the keyboard shortcuts list.
 export struct KeyHelp { keys: string, action: string }
@@ -1406,14 +1411,34 @@ export component Desktop inherits Window {
                                 Action {text:"Click here to download pictures";trigger=>{root.cmd("Download pictures");}}
                                 if root.known-sender: Action {text:"Always allow from this sender";trigger=>{root.cmd("Always allow pictures");}}
                             }
-                            if root.focus-open && root.body-blocks.length > 0: VerticalLayout {spacing:6px;
-                                for block in root.body-blocks: VerticalLayout {spacing:4px;
-                                    if block.has-text: StyledText { text:block.text;default-color:Colors.body;link-color:Colors.accent;default-font-size:14px;selectable:true;
-                                        accessible-role:text;accessible-label:block.label;
-                                        link-clicked(url)=>{root.open-link(url);} }
-                                    if block.failed: Action {text:"Picture unavailable. Retry HTTPS pictures";trigger=>{root.cmd("Download pictures");}}
-                                    if block.picture.width > 0: Image {source:block.picture;image-fit:contain;
-                                        height:min(block.picture.height * 1px,self.width * block.picture.height / max(1,block.picture.width));}
+                            if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
+                                for block in root.body-blocks: HorizontalLayout {
+                                    padding-top: block.gap * 1px;
+                                    alignment: block.cells.length == 1 && block.cells[0].button ? center : stretch;
+                                    for cell in block.cells: Rectangle {
+                                        min-width:0px; preferred-width:cell.button ? 180px : 0px; horizontal-stretch:cell.share * 100;
+                                        background: cell.background; border-radius:cell.button ? 5px : 0px;
+                                        VerticalLayout {
+                                            padding-left: cell.pad-x * 1px;
+                                            padding-right: cell.pad-x * 1px;
+                                            padding-top: cell.pad-y * 1px;
+                                            padding-bottom: cell.pad-y * 1px;
+                                            if cell.has-text: StyledText {
+                                                text:cell.text; default-color:Colors.dark ? cell.dark : cell.light;
+                                                horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : left;
+                                                link-color:cell.tinted ? self.default-color : Colors.accent;
+                                                default-font-size:cell.font-px * 1px; selectable:true;
+                                                accessible-role:text;accessible-label:cell.label;
+                                                link-clicked(url)=>{root.open-link(url);}
+                                            }
+                                            if cell.failed: Action {text:"Picture unavailable. Retry HTTPS pictures";trigger=>{root.cmd("Download pictures");}}
+                                            if cell.picture.width > 0: Image {
+                                                source:cell.picture; image-fit:contain;
+                                                horizontal-alignment:cell.align == 1 ? center : cell.align == 2 ? right : left;
+                                                height:min(cell.image-width * 1px,self.width) * cell.picture.height / max(1,cell.picture.width);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             if root.focus-open && root.body-blocks.length == 0 && !root.rich: Text{text:root.body;color:Colors.body;font-size:14px;wrap:word-wrap;}

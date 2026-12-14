@@ -8,7 +8,7 @@ use crate::{
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use serde_json::{json, Value};
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 
 pub fn color_presets() -> ModelRc<ColorPreset> {
@@ -338,6 +338,9 @@ pub struct Workspace {
     folder: String,
     page: usize,
     entries: Vec<Entry>,
+    row_style: (String, Vec<Category>),
+    detail_account: String,
+    pub picture_version: Option<[u8; 32]>,
     pub selected: Value,
     selected_id: String,
     text_part: usize,
@@ -405,6 +408,8 @@ pub struct Workspace {
     thread: Vec<Value>,
     thread_tag: String,
     thread_open: std::collections::HashSet<String>,
+    /// A row pick can reset expansion before the same message arrives again.
+    shown_thread_open: std::collections::HashSet<String>,
     focus: String,
     focus_open: bool,
     /// The account the open signature or automatic replies form is for.
@@ -467,6 +472,9 @@ impl Workspace {
             folder: String::new(),
             page: 0,
             entries: vec![],
+            row_style: Default::default(),
+            detail_account: String::new(),
+            picture_version: None,
             selected: Value::Null,
             selected_id: String::new(),
             text_part: 0,
@@ -517,6 +525,7 @@ impl Workspace {
             thread: vec![],
             thread_tag: String::new(),
             thread_open: Default::default(),
+            shown_thread_open: Default::default(),
             focus: String::new(),
             focus_open: true,
             settings_account: String::new(),
@@ -901,6 +910,15 @@ impl Workspace {
         }
         self.refresh(ui)
     }
+    fn show_account_names(&self, ui: &Desktop) {
+        let names = ui.get_account_names();
+        if names.row_count() != self.accounts.len()
+            || names.iter().zip(&self.accounts).any(|(name, account)| name.as_str() != account.email)
+        {
+            ui.set_account_names(model(self.accounts.iter().map(|a| a.email.clone().into()).collect()));
+        }
+    }
+
     pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
         let acc = self.current();
         ui.set_account_name(acc.email.clone().into());
@@ -908,29 +926,22 @@ impl Workspace {
         ui.set_has_account(self.connected());
         self.show_sync_state(ui);
         ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
-        ui.set_account_names(model(
-            self.accounts
-                .iter()
-                .map(|a| a.email.clone().into())
-                .collect(),
-        ));
+        self.show_account_names(ui);
         let folders = self.sidebar();
-        ui.set_folders(model(
-            folders
-                .iter()
-                .map(|f| Nav {
-                    name: f.1.clone().into(),
-                    icon_index: match f.2.as_str() {
-                        "inbox" => 0,
-                        "starred" => 1,
-                        "sent" => 2,
-                        "draft" | "drafts" => 3,
-                        "trash" => 5,
-                        _ => 4,
-                    },
-                })
-                .collect(),
-        ));
+        let nav = folders.iter().map(|f| Nav {
+            name: f.1.clone().into(),
+            icon_index: match f.2.as_str() {
+                "inbox" => 0,
+                "starred" => 1,
+                "sent" => 2,
+                "draft" | "drafts" => 3,
+                "trash" => 5,
+                _ => 4,
+            },
+        });
+        if !ui.get_folders().iter().eq(nav.clone()) {
+            ui.set_folders(model(nav.collect()));
+        }
         ui.set_mode(self.section.clone().into());
         self.show_auto_replies(ui);
         let mail = self.section == "Mail";
@@ -1044,6 +1055,7 @@ impl Workspace {
     fn set_accounts(&mut self, accounts: Vec<Account>, local: Vec<Category>, ui: &Desktop) -> bool {
         let aid = self.current().id.clone();
         let had = self.connected();
+        let old_categories = self.current().categories.clone();
         self.local.categories = local;
         self.accounts = accounts;
         self.account = self.accounts.iter().position(|a| a.id == aid).unwrap_or(0);
@@ -1051,13 +1063,10 @@ impl Workspace {
             self.close_category_dialog(ui);
         }
         self.show_auto_replies(ui);
-        self.sync_category_ui(ui);
-        ui.set_account_names(model(
-            self.accounts
-                .iter()
-                .map(|a| a.email.clone().into())
-                .collect(),
-        ));
+        if self.current().id != aid || self.current().categories != old_categories {
+            self.sync_category_ui(ui);
+        }
+        self.show_account_names(ui);
         if self.folder=="@snoozed" && self.current().id==aid {
             if let Some(f)=self.current().folders.iter().find(|f|f.1.eq_ignore_ascii_case("Snoozed") || (self.current().provider=="proton" && f.1.eq_ignore_ascii_case("Folders/Snoozed"))) {
                 self.folder=f.0.clone();
@@ -1763,22 +1772,28 @@ impl Workspace {
             self.expanded.clear();
         }
         let master = self.current().categories.clone();
-        ui.set_rows(model(
-            entries
-                .iter()
-                .map(|e| Row {
-                    title: e.title.clone().into(),
-                    subtitle: e.subtitle.clone().into(),
-                    meta: e.meta.clone().into(),
-                    unread: e.unread,
-                    preview: e.preview.clone().into(),
-                    count: e.count.min(i32::MAX as usize) as i32,
-                    child: e.child,
-                    expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
-                    chips: row_chips(&e.categories, &master),
-                })
-                .collect(),
-        ));
+        // Keep the ListView delegates (and their scroll position) across sync ticks.
+        if entries != self.entries || self.row_style.0 != self.expanded || self.row_style.1 != master
+            || ui.get_rows().row_count() != entries.len()
+        {
+            ui.set_rows(model(
+                entries
+                    .iter()
+                    .map(|e| Row {
+                        title: e.title.clone().into(),
+                        subtitle: e.subtitle.clone().into(),
+                        meta: e.meta.clone().into(),
+                        unread: e.unread,
+                        preview: e.preview.clone().into(),
+                        count: e.count.min(i32::MAX as usize) as i32,
+                        child: e.child,
+                        expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
+                        chips: row_chips(&e.categories, &master),
+                    })
+                    .collect(),
+            ));
+            self.row_style = (self.expanded.clone(), master);
+        }
         self.entries = entries;
         let idx = self
             .entries
@@ -1845,6 +1860,8 @@ impl Workspace {
                 if id != self.selected_id {
                     self.text_part = 0;
                 }
+                let same = self.kind() == "Mail" && id == self.selected_id
+                    && self.detail_account == self.current().id && self.selected.is_object();
                 let token = self.reader.request(crate::reader::Query::Detail {
                     account: self.current().id.clone(),
                     kind: self.kind().into(),
@@ -1856,7 +1873,9 @@ impl Workspace {
                 });
                 self.loading.detail_asked(token);
                 ui.set_picked(i as i32);
-                ui.set_tools(strings(&[]));
+                if !same {
+                    ui.set_tools(strings(&[]));
+                }
                 return Ok(());
             }
         }
@@ -1924,6 +1943,7 @@ impl Workspace {
         ui.set_info("".into());
         ui.set_body("".into());
         ui.set_rich(false);
+        self.picture_version = None;
         ui.set_body_blocks(model(vec![]));
         ui.set_blocked_pictures(false);
         ui.set_trusted_pictures(false);
@@ -1968,17 +1988,50 @@ impl Workspace {
         }
         Ok(())
     }
+    /// Return to the selected message's text without discarding its page state.
+    pub(crate) fn restore_text(&self, ui: &Desktop) {
+        if ui.get_body_blocks().row_count() > 0 {
+            ui.set_body_blocks(model(vec![]));
+        }
+        ui.set_text_next(!ui.get_rich() && self.selected["moreText"] == true);
+    }
+
     pub fn show_detail(&mut self, i: usize, v: Value, ui: &Desktop) -> Result<()> {
+        // Each successful read still settles its generation. Compare the projected
+        // record (including pending category edits) before touching any delegates.
+        let mut v = v;
+        let same_mail = self.kind() == "Mail" && v.is_object() && self.selected.is_object()
+            && !self.selected_id.is_empty() && self.entries.get(i).is_some()
+            && self.detail_account == self.current().id && v["id"] == self.selected_id;
+        if same_mail {
+            v["categories"] = json!(self.overlay_pending(categories::names_of(&v)));
+            if v == self.selected && ui.get_picked() == i as i32 && ui.get_tools().row_count() != 0
+                && self.entries.get(i).is_some_and(|e| e.conversation == self.thread_tag)
+            {
+                if self.thread_open != self.shown_thread_open {
+                    self.show_thread(&self.thread_tag.clone(), &v, ui);
+                } else if ui.get_focus_open() != self.focus_open {
+                    ui.set_focus_open(self.focus_open);
+                }
+                return Ok(());
+            }
+        }
+        let same_body = same_mail && ["body", "richBody", "textPart", "moreText", "pictureKey", "from"]
+            .iter().all(|key| v[*key] == self.selected[*key]);
+        self.detail_account = self.current().id.clone();
         let prev_id = self.selected_id.clone();
         self.selected = Value::Null;
         self.selected_id.clear();
-        ui.set_body_blocks(model(vec![]));
-        ui.set_blocked_pictures(false);
-        ui.set_trusted_pictures(false);
-        ui.set_known_sender(false);
-        ui.set_text_previous(false);
-        ui.set_text_next(false);
-        ui.set_picked(-1);
+        if !same_body {
+            self.picture_version = None;
+            ui.set_body_blocks(model(vec![]));
+            ui.set_blocked_pictures(false);
+            ui.set_trusted_pictures(false);
+            ui.set_known_sender(false);
+            ui.set_text_previous(false);
+            ui.set_text_next(false);
+        }
+        ui.set_picked(if i < self.entries.len() { i as i32 } else { -1 });
         ui.set_attachments(model(vec![]));
         ui.set_attachment_note("".into());
         ui.set_attachment_download(false);
@@ -1996,7 +2049,6 @@ impl Workspace {
         let mut styled: Option<slint::StyledText> = None;
         if let Some(row) = self.entries.get(i).cloned() {
             self.selected_id = row.id.clone();
-            ui.set_picked(i as i32);
             title = row.title.clone();
             sender = row.subtitle.clone();
             if self.kind() == "Mail" && v.is_object() {
@@ -2108,9 +2160,11 @@ impl Workspace {
                 }
                 // Formatted mail is shown whole. Plain text, including mail whose
                 // formatting StyledText refused, is paged.
-                styled = rich.as_deref().and_then(|md| slint::StyledText::from_markdown(md).ok());
-                ui.set_text_previous(styled.is_none() && v["textPart"].as_u64().unwrap_or(0) > 0);
-                ui.set_text_next(styled.is_none() && v["moreText"] == true);
+                if !same_body {
+                    styled = rich.as_deref().and_then(|md| slint::StyledText::from_markdown(md).ok());
+                    ui.set_text_previous(styled.is_none() && v["textPart"].as_u64().unwrap_or(0) > 0);
+                    ui.set_text_next(styled.is_none() && v["moreText"] == true);
+                }
                 self.selected = v;
                 if self.section == "Mail" && self.selected.is_object() {
                     let cats = self.overlay_pending(categories::names_of(&self.selected));
@@ -2143,12 +2197,14 @@ impl Workspace {
             ui.set_cat_options(model(category_options(&assigned, &self.current().categories)));
         }
         // A message whose HTML StyledText cannot hold still reads as plain text.
-        match styled {
-            Some(text) => {
-                ui.set_rich_body(text);
-                ui.set_rich(true);
+        if !same_body {
+            match styled {
+                Some(text) => {
+                    ui.set_rich_body(text);
+                    ui.set_rich(true);
+                }
+                None => ui.set_rich(false),
             }
-            None => ui.set_rich(false),
         }
         let has = !self.selected_id.is_empty() || (self.section == "Accounts" && !self.picked_account.is_empty());
         if self.needs_mailbox() && !self.connected() {
@@ -2376,6 +2432,10 @@ impl Workspace {
                         self.consent = Some((id, sender));
                     } else {
                         self.reader.picture_permission(self.current().id.clone(), sender, action == "Always allow pictures")?;
+                        if action == "Block pictures" {
+                            self.picture_version = None;
+                            self.restore_text(ui);
+                        }
                     }
                     self.open_row(i, ui)?;
                     self.consent = None;
@@ -4108,6 +4168,7 @@ impl Workspace {
         self.thread.clear();
         self.thread_tag.clear();
         self.thread_open.clear();
+        self.shown_thread_open.clear();
         self.focus.clear();
         self.focus_open = true;
         ui.set_thread_before(model(vec![]));
@@ -4122,6 +4183,7 @@ impl Workspace {
             self.thread_open.clear();
             self.focus_open = true;
         }
+        self.shown_thread_open.clone_from(&self.thread_open);
         self.thread_tag = tag.to_owned();
         let id = val(shown, "/id");
         let at = items.iter().position(|m| val(m, "/id") == id);
@@ -5718,6 +5780,7 @@ mod view_tests {
 
     struct View {
         _tmp: tempfile::TempDir,
+        picture_job: Option<crate::pictures::Request>,
         store: Store,
         ui: Desktop,
         w: Workspace,
@@ -5739,7 +5802,7 @@ mod view_tests {
             let mut w = Workspace::new(Reader::manual(), vec![account]).unwrap();
             w.conversations = conversations;
             w.refresh(&ui).unwrap();
-            let mut v = Self { _tmp: tmp, store, ui, w };
+            let mut v = Self { _tmp: tmp, picture_job: None, store, ui, w };
             v.run(Lane::List);
             v.run(Lane::Detail);
             v
@@ -5749,6 +5812,7 @@ mod view_tests {
             let Some((generation, q)) = self.w.reader.take(lane) else { return false };
             let mut pictures = None;
             let result = crate::reader::read(&self.store, q, generation, &mut pictures, || false).map_err(|e| e.to_string());
+            self.picture_job = pictures;
             crate::reader::answer(&mut self.w, &self.ui, lane, generation, result);
             true
         }
@@ -5772,6 +5836,72 @@ mod view_tests {
             "body":{"content":format!("{subject} from {from}")},"receivedDateTime":at,
             "internetMessageId":own,"inReplyTo":in_reply_to,"references":in_reply_to})
     }
+    #[test]
+    fn sync_ticks_preserve_reader_and_list_models_until_content_changes() {
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let html = "<table><tr><td>Original</td></tr></table>";
+        mail["pictureHtml"] = json!(html);
+        mail["html"] = json!(html);
+        let mut v = View::new(false, &[("a", mail)]);
+        crate::pictures::render_local(&mut v.w, &v.ui, &v.picture_job.take().unwrap().html);
+        let rows = v.ui.get_rows();
+        let folders = v.ui.get_folders();
+        let accounts = v.ui.get_account_names();
+        let blocks = v.ui.get_body_blocks();
+        let tools = v.ui.get_tools();
+        let chips = v.ui.get_reading_chips();
+        let files = v.ui.get_attachments();
+        assert_eq!(blocks.row_count(), 1);
+        for _ in 0..4 {
+            v.w.refresh(&v.ui).unwrap();
+            assert!(v.run(Lane::List));
+            assert_eq!(v.ui.get_picked(), 0);
+            assert!(v.ui.get_rows() == rows && v.ui.get_tools() == tools);
+            assert!(v.ui.get_folders() == folders && v.ui.get_account_names() == accounts);
+            assert!(v.run(Lane::Detail));
+            assert!(v.ui.get_body_blocks() == blocks);
+            crate::pictures::render_local(&mut v.w, &v.ui, &v.picture_job.take().unwrap().html);
+            assert!(v.ui.get_body_blocks() == blocks && v.ui.get_attachments() == files);
+            assert!(v.ui.get_reading_chips() == chips && v.ui.get_tools() == tools);
+        }
+        let mut changed = v.w.selected.clone();
+        changed["body"]["content"] = json!("Corrected");
+        changed["richBody"] = Value::Null;
+        changed["pictureKey"] = Value::Null;
+        v.w.show_detail(0, changed, &v.ui).unwrap();
+        assert_eq!(v.ui.get_body(), "Corrected");
+        assert_eq!(v.ui.get_body_blocks().row_count(), 0);
+    }
+
+    #[test]
+    fn render_reader_fixtures() {
+        use slint::ComponentHandle;
+        let Some(out) = std::env::var_os("BAREED_RENDER_DIR") else { return };
+        let out = std::path::PathBuf::from(out);
+        std::fs::create_dir_all(&out).unwrap();
+        for fixture in std::fs::read_dir("docs/design/rendering/fixtures").unwrap() {
+            let path = fixture.unwrap().path();
+            let html = std::fs::read_to_string(&path).unwrap();
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+            let safe = crate::provider::mime::safe_html(&html);
+            let pictures = crate::provider::mime::picture_html(&html);
+            mail["body"]["content"] = json!(crate::rich::plain(&safe));
+            mail["html"] = json!(safe);
+            mail["pictureHtml"] = json!(pictures);
+            let mut v = View::new(false, &[("a", mail)]);
+            let job = v.picture_job.take().expect("fixture must reach the picture worker");
+            crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
+            assert!(v.ui.get_body_blocks().row_count() > 0, "{name}");
+            v.ui.set_dark(name.contains("dark"));
+            v.ui.window().set_size(slint::PhysicalSize::new(1280, 800));
+            v.ui.show().unwrap();
+            let buf = v.ui.window().take_snapshot().unwrap();
+            image::save_buffer(out.join(format!("{name}.png")), buf.as_bytes(), buf.width(), buf.height(), image::ColorType::Rgba8).unwrap();
+            v.ui.hide().unwrap();
+        }
+    }
+
     const LIST_WAIT: &str = "Wait for the list to finish loading.";
     const ITEM_WAIT: &str = "Wait for the item to finish loading.";
 
@@ -6455,6 +6585,33 @@ mod view_tests {
     }
 
     #[test]
+    fn picking_the_focused_child_collapses_previously_open_thread_cards() {
+        let mut v = View::new(true, &[
+            ("m2", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<m2@x>", "")),
+            ("m3", message("Re: Trip", "Bo", "2026-12-10T09:00:00Z", "<m3@x>", "<m2@x>")),
+        ]);
+        v.w.pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::List) && v.run(Lane::Detail));
+        assert_eq!(v.rows(), ["m3", "m3", "m2"]);
+        v.w.pick(2, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        // Focus m3 through the thread, leaving m2 expanded below it.
+        v.w.thread_pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected_id, "m3");
+        assert!(v.ui.get_thread_after().row_data(0).unwrap().open);
+        let body = v.ui.get_body_blocks();
+        v.w.pick(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert!(v.w.thread_open.is_empty());
+        assert!(!v.ui.get_thread_after().row_data(0).unwrap().open);
+        assert!(v.ui.get_body_blocks() == body);
+        v.w.thread_pick(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected_id, "m2");
+    }
+
+    #[test]
     fn a_detail_that_fails_leaves_nothing_of_the_item_before_it() {
         let mut v = View::new(true, &[
             ("a1", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a1@x>", "")),
@@ -6481,6 +6638,31 @@ mod view_tests {
         assert!(v.tools().is_empty());
         assert_eq!(v.command("Reply"), Err("Select an item first.".into()));
         assert!(v.w.attachment_job(0, None).is_none());
+    }
+
+    #[test]
+    fn blocking_or_losing_the_last_picture_restores_plain_text_paging() {
+        let mut mail = message("Long", "Ann", "2026-12-10T09:00:00Z", "<a@x>", "");
+        mail["body"]["content"] = json!("x".repeat(9000));
+        let mut v = View::new(false, &[("a", mail)]);
+        assert!(v.ui.get_text_next() && !v.ui.get_rich());
+        for action in ["empty layout", "Block pictures"] {
+            v.ui.set_body_blocks(model(vec![crate::BodyBlock::default()]));
+            v.ui.set_text_next(false);
+            v.w.picture_version = Some([1; 32]);
+            if action == "Block pictures" {
+                v.command(action).unwrap();
+                assert!(v.w.picture_version.is_none());
+            } else {
+                let html = r#"<img width="1" src="https://example.test/pixel">"#;
+                crate::pictures::render_local(&mut v.w, &v.ui, html);
+                assert!(v.ui.get_blocked_pictures());
+            }
+            assert_eq!(v.ui.get_body_blocks().row_count(), 0);
+            assert!(v.ui.get_text_next());
+        }
+        assert!(v.run(Lane::Detail));
+        assert!(v.ui.get_text_next());
     }
 
     #[test]
