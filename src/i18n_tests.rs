@@ -952,7 +952,7 @@ fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> V
                 let var = var.strip_suffix(".as_str()").unwrap_or(var).trim();
                 if !var.is_empty()
                     && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    && !matches!(var, "e" | "err" | "error")
+                    && !matches!(var, "e" | "err")
                 {
                     let win_start = (arg_start.saturating_sub(1600)..arg_start)
                         .find(|&idx| src.is_char_boundary(idx))
@@ -1362,8 +1362,6 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         "\"Dirty count changed\"",
         "\"Missing discard confirmation\"",
         "\"Invalid job count\"",
-        "\"Missing All Mail copy\"",
-        "\"Ambiguous All Mail identity\"",
         "\"Missing archive destination\"",
     ];
     let workspace_key_allowlist = [
@@ -4064,7 +4062,7 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
         found.iter().any(|v| v.contains("`status`") && v.contains("set_status(")),
         "scanner must catch formatted intermediate status variable, got: {found:?}"
     );
-    for var_name in ["status", "msg", "message", "text", "note"] {
+    for var_name in ["status", "msg", "message", "text", "note", "error"] {
         let lit_src = format!(
             "fn h(ui: &Desktop) {{ let {var_name} = \"Operation finished.\"; ui.set_status({var_name}.into()); }}"
         );
@@ -4074,6 +4072,17 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
             "scanner must catch literal assignment to `{var_name}` fed to set_status, got: {found:?}"
         );
     }
+    let bad_error_fmt = r#"
+        fn read_perm(e: &str, ui: &Desktop) {
+            let error = format!("Could not read picture permission. {e}");
+            ui.set_status(error.into());
+        }
+    "#;
+    let found = scan_untranslated_user_strings("fixture.rs", bad_error_fmt, &[]);
+    assert!(
+        found.iter().any(|v| v.contains("`error`") && v.contains("set_status(")),
+        "scanner must catch locally built `error` format! variable passed to set_status, got: {found:?}"
+    );
     let bad_err_note = r#"
         fn err_note() -> Result<(), Box<dyn std::error::Error>> {
             let note = "Could not check the Inbox.";
@@ -4624,32 +4633,83 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
             }),
         )
         .unwrap();
-        s.ingest(
-            "u",
-            "p1",
-            json!({
+        for (idx, (id, purging)) in [("p1", true), ("n1", false), ("p2", true), ("p3", true)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut msg = json!({
                 "folder": "INBOX",
-                "subject": "Purging",
+                "subject": format!("Subject {id}"),
                 "from": {"emailAddress": {"name": "Ann", "address": "ann@example.test"}},
-                "receivedDateTime": "2026-12-10T10:00:00Z",
-                "body": {"content": "Body"},
-                "pendingPurge": "job-99"
-            }),
-            &[],
-        )
-        .unwrap();
-        // Rewrite the brief to simulate a pre-upgrade cache (no pendingPurge bool, English preview)
-        // and remove the one-time migration marker so reopening runs the upgrade.
-        s.simulate_legacy_pending_purge_brief("u", "p1").unwrap();
+                "receivedDateTime": format!("2026-12-10T10:0{idx}:00Z"),
+                "body": {"content": format!("Body {id}")}
+            });
+            if purging {
+                msg["pendingPurge"] = json!(format!("job-{idx}"));
+            }
+            s.ingest("u", id, msg, &[]).unwrap();
+            if purging {
+                // Rewrite the brief to simulate a pre-upgrade cache (no pendingPurge bool, English preview)
+                // and remove the one-time migration marker so background maintenance runs the upgrade.
+                s.simulate_legacy_pending_purge_brief("u", id).unwrap();
+            }
+        }
     }
     {
         let reopened = store::Store::open(upgrade_dir.path()).unwrap();
-        let entries = reopened.mail("u", "INBOX", "", 0, false, false, &|| false).unwrap();
-        assert_eq!(
-            entries[0].preview,
-            i18n::tr("Waiting to delete"),
-            "upgraded pending-purge brief must translate dynamically in Arabic"
+        // Store::open must NOT eagerly scan/migrate briefs on startup.
+        assert!(
+            !reopened.pending_purge_briefs_migrated().unwrap(),
+            "Store::open must defer pending-purge brief migration to background maintenance"
         );
+        let before = reopened.mail("u", "INBOX", "", 0, false, false, &|| false).unwrap();
+        for id in ["p1", "p2", "p3"] {
+            let preview = before.iter().find(|e| e.id == id).unwrap().preview.as_str();
+            assert_eq!(
+                preview, "Waiting to delete",
+                "Store::open must return without scanning or rewriting legacy brief {id}"
+            );
+        }
+        // Bounded first batch processes 2 of the 4 briefs without writing the completion marker.
+        assert!(
+            !reopened.migrate_pending_purge_briefs_in(2, 1, &|| false).unwrap(),
+            "first bounded batch must pause before reaching the end"
+        );
+        assert!(
+            !reopened.pending_purge_briefs_migrated().unwrap(),
+            "completion marker must NOT be written until all batches succeed"
+        );
+        // Cancelled run must pause cleanly without writing the completion marker.
+        assert!(
+            !reopened.migrate_pending_purge_briefs_in(2, 1, &|| true).unwrap(),
+            "cancelled migration must stop without completing"
+        );
+        assert!(
+            !reopened.pending_purge_briefs_migrated().unwrap(),
+            "cancelled migration must not write completion marker"
+        );
+        // Remaining batches finish and write the completion marker.
+        assert!(
+            reopened.migrate_pending_purge_briefs(&|| false).unwrap(),
+            "background migration must finish remaining batches"
+        );
+        assert!(
+            reopened.pending_purge_briefs_migrated().unwrap(),
+            "completion marker must be written once all batches succeed"
+        );
+        let entries = reopened.mail("u", "INBOX", "", 0, false, false, &|| false).unwrap();
+        let by_id: std::collections::BTreeMap<&str, &str> = entries
+            .iter()
+            .map(|e| (e.id.as_str(), e.preview.as_str()))
+            .collect();
+        for id in ["p1", "p2", "p3"] {
+            assert_eq!(
+                by_id[id],
+                i18n::tr("Waiting to delete"),
+                "upgraded pending-purge brief {id} must translate dynamically in Arabic"
+            );
+        }
+        assert_eq!(by_id["n1"], "Body n1", "non-purging brief must keep its preview");
     }
 
     // HIGH 2: Rule editor uses mapped localized folder choices with canonical IDs for move rules,
@@ -4811,4 +4871,158 @@ fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_an
     };
     pictures::render_granted_fixture(&mut w, &ui, job_en);
     assert!(has_decoded_picture(&ui), "re-rendered decoded pictures must be installed");
+}
+
+#[test]
+fn review_round_1cd2a73_retranslate_clears_stale_blocks_on_oversized_html() {
+    use crate::reader;
+    use slint::Model;
+    i_slint_backend_testing::init_no_event_loop();
+    let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = std::sync::Arc::new(store::Store::open(tmp.path()).unwrap());
+    s.save_config(
+        "g",
+        &json!({
+            "id": "g",
+            "email": "me@example.test",
+            "provider": "imap",
+            "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+        }),
+    )
+    .unwrap();
+    let initial_html = r#"<table><tr><td><img src="https://example.test/hero.png" width="40" height="20"></td><td><p>Original structured mail</p></td></tr></table>"#;
+    s.merge_remote(
+        "g",
+        "r1",
+        &json!({
+            "folder": "INBOX",
+            "subject": "Newsletter",
+            "from": {"emailAddress": {"name": "News", "address": "news@example.test"}},
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "html": initial_html,
+            "pictureHtml": initial_html,
+            "body": {"content": "Original structured mail"}
+        }),
+        &[],
+    )
+    .unwrap();
+    let msg_id = s.remote_id("g", "r1").unwrap().unwrap();
+
+    let ui = crate::Desktop::new().unwrap();
+    i18n::apply_ui_lang(&ui);
+    let mut w = workspace::Workspace::new(reader::Reader::manual(), s.accounts().unwrap()).unwrap();
+    let drain = |w: &mut workspace::Workspace, ui: &crate::Desktop| -> Option<pictures::Request> {
+        let mut job = None;
+        if let Some((lg, lq)) = w.reader.take(reader::Lane::List) {
+            let ld = reader::read(&s, lq, lg, &mut None, || false).unwrap();
+            reader::answer(w, ui, reader::Lane::List, lg, Ok(ld));
+        }
+        if let Some((dg, dq)) = w.reader.take(reader::Lane::Detail) {
+            let dd = reader::read(&s, dq, dg, &mut job, || false).unwrap();
+            reader::answer(w, ui, reader::Lane::Detail, dg, Ok(dd));
+        }
+        job
+    };
+
+    // Initial open renders decoded structured blocks with picture_version set.
+    w.command("Mail", &ui).unwrap();
+    let job = drain(&mut w, &ui).expect("initial structured HTML must schedule picture job");
+    pictures::render_granted_fixture(&mut w, &ui, job);
+    assert!(ui.get_body_blocks().row_count() > 0, "initial message must display body blocks");
+    assert!(w.picture_version.is_some());
+
+    // Update the same message with HTML that exceeds HTML_LIMIT so pictures::layout returns None,
+    // no pictureKey is emitted, and the replacement plain body has no bidi blocks.
+    let oversized_html = format!(
+        "<table><tr><td><img src=\"https://example.test/big.png\"></td><td>{}</td></tr></table>",
+        "a".repeat(pictures::HTML_LIMIT + 1024)
+    );
+    assert!(
+        pictures::layout(&oversized_html).is_none(),
+        "test fixture HTML must exceed the layout budget"
+    );
+    s.merge_remote(
+        "g",
+        "r1",
+        &json!({
+            "folder": "INBOX",
+            "subject": "Newsletter",
+            "from": {"emailAddress": {"name": "News", "address": "news@example.test"}},
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "html": oversized_html,
+            "pictureHtml": oversized_html,
+            "body": {"content": "Oversized fallback plain text"}
+        }),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        s.record("g", "Mail", &msg_id).unwrap()["body"]["content"],
+        "Oversized fallback plain text"
+    );
+
+    // Switch language and retranslate; old blocks must be cleared instead of staying visible.
+    i18n::set_lang(i18n::Lang::En);
+    i18n::apply_ui_lang(&ui);
+    w.retranslate(&ui).unwrap();
+    let job_after = drain(&mut w, &ui);
+    assert!(job_after.is_none(), "oversized HTML must not schedule a picture job");
+    assert!(w.picture_version.is_none(), "picture_version must clear when content changed");
+    assert_eq!(
+        ui.get_body_blocks().row_count(),
+        0,
+        "stale body_blocks must be cleared when HTML changes to exceed layout budget"
+    );
+    assert!(
+        ui.get_body().as_str().contains("Oversized fallback plain text"),
+        "fallback plain text must replace stale blocks, got: {:?}",
+        ui.get_body()
+    );
+
+    // Also verify changing only the sender clears keep_blocks/picture_version during retranslate.
+    s.merge_remote(
+        "g",
+        "r1",
+        &json!({
+            "folder": "INBOX",
+            "subject": "Newsletter",
+            "from": {"emailAddress": {"name": "News", "address": "news@example.test"}},
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "html": initial_html,
+            "pictureHtml": initial_html,
+            "body": {"content": "Original structured mail"}
+        }),
+        &[],
+    )
+    .unwrap();
+    w.refresh(&ui).unwrap();
+    let job2 = drain(&mut w, &ui).expect("restored structured HTML must schedule picture job");
+    pictures::render_granted_fixture(&mut w, &ui, job2);
+    assert!(w.picture_version.is_some());
+
+    s.merge_remote(
+        "g",
+        "r1",
+        &json!({
+            "folder": "INBOX",
+            "subject": "Newsletter",
+            "from": {"emailAddress": {"name": "Other", "address": "other@example.test"}},
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "html": initial_html,
+            "pictureHtml": initial_html,
+            "body": {"content": "Original structured mail"}
+        }),
+        &[],
+    )
+    .unwrap();
+    i18n::set_lang(i18n::Lang::Ar);
+    i18n::apply_ui_lang(&ui);
+    w.retranslate(&ui).unwrap();
+    let _job3 = drain(&mut w, &ui);
+    assert!(
+        w.picture_version.is_none(),
+        "changing sender must invalidate picture_version during retranslate"
+    );
 }

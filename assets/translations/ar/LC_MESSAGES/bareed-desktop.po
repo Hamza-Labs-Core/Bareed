@@ -3109,7 +3109,7 @@ msgid "Waiting to delete this message"
 msgstr "بانتظار حذف هذه الرسالة"
 
 msgid "Select a message in Inbox."
-msgstr "اختر رسالة في علبة الوارد."
+msgstr "اختر رسالة في البريد الوارد."
 
 msgid "This item is no longer available."
 msgstr "لم يعد هذا العنصر متاحًا."
@@ -3244,10 +3244,10 @@ msgid "No All Mail folder for this account."
 msgstr "لا يوجد مجلد كل البريد لهذا الحساب."
 
 msgid "Not in the Inbox."
-msgstr "ليست في علبة الوارد."
+msgstr "ليست في البريد الوارد."
 
 msgid "Could not check the Inbox for messages selected outside it. Check your connection and try again."
-msgstr "تعذّر التحقق من علبة الوارد للرسائل المحددة خارجها. تحقّق من اتصالك وحاول مرة أخرى."
+msgstr "تعذّر التحقق من البريد الوارد للرسائل المحددة خارجه. تحقّق من اتصالك وحاول مرة أخرى."
 
 msgid "Queued for archive: {}."
 msgid_plural "Queued for archive: {}."
@@ -3311,3 +3311,9 @@ msgstr "رسالة Proton غير مكتملة."
 
 msgid "Proton event cursor did not advance."
 msgstr "لم يتقدّم مؤشر أحداث Proton."
+
+msgid "Check the sender address or the 1024-sender limit."
+msgstr "تحقّق من عنوان المرسِل أو من حدّ 1024 مرسِلًا."
+
+msgid "Could not read picture permission. {}"
+msgstr "تعذّر قراءة إذن الصور. {}"

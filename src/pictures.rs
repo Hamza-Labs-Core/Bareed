@@ -1312,7 +1312,7 @@ impl Worker {
                             denied.remove(&key);
                             continue;
                         }
-                        Ok(_) => "Check the sender address or the 1024-sender limit.".to_owned(),
+                        Ok(_) => crate::i18n::tr("Check the sender address or the 1024-sender limit.").to_owned(),
                         Err(e) => e.to_string(),
                     };
                     if !allow {
@@ -1341,7 +1341,7 @@ impl Worker {
                         && store
                             .pictures_allowed(&job.account, &job.sender, false)
                             .unwrap_or_else(|e| {
-                                let error = format!("Could not read picture permission. {e}");
+                                let error = crate::i18n::tr1("Could not read picture permission. {}", &e);
                                 let _ =
                                     ui.upgrade_in_event_loop(move |ui| ui.set_status(error.into()));
                                 false

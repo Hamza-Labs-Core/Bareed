@@ -404,13 +404,13 @@ fn read_selected(
                         if pictures.contains("<img ") || crate::pictures::mail::structured(&pictures) {
                             let html = pictures;
                             use sha2::{Digest, Sha256};
-                            fields.insert("pictureKey".into(), Value::String(format!("{:x}", Sha256::digest(html.as_bytes()))));
                             let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
                                 .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
                             let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
                             // Install the text in the same event-loop turn as the
                             // detail. Never wait for permission I/O or a decoder.
                             if let Some(prepared) = crate::pictures::layout(&html) {
+                                fields.insert("pictureKey".into(), Value::String(format!("{:x}", Sha256::digest(html.as_bytes()))));
                                 interim = prepared.interim();
                                 *job = Some(crate::pictures::Request {
                                     prepared,

@@ -1192,6 +1192,24 @@ fn start() -> Result<()> {
                             }
                         }
                     }
+                    let mut pause = Duration::from_secs(2);
+                    for attempt in 1..=4 {
+                        let cancelled = || stop_indexing.load(std::sync::atomic::Ordering::Relaxed);
+                        if cancelled() {
+                            return;
+                        }
+                        match indexer.migrate_pending_purge_briefs(&cancelled) {
+                            Ok(_) => break,
+                            Err(e) if attempt == 4 => {
+                                let message = e.to_string();
+                                let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_status(message.into()));
+                            }
+                            Err(_) => {
+                                std::thread::sleep(pause);
+                                pause *= 3;
+                            }
+                        }
+                    }
                     let mut pause = Duration::from_millis(500);
                     for attempt in 1..=4 {
                         let cancelled = || stop_indexing.load(std::sync::atomic::Ordering::Relaxed);

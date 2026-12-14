@@ -2402,9 +2402,14 @@ impl Workspace {
         // record (including pending category edits) before touching any delegates.
         let mut v = v;
         let force_retranslate = std::mem::take(&mut self.retranslating_detail);
-        let same_mail = !force_retranslate && self.kind() == "Mail" && v.is_object() && self.selected.is_object()
-            && !self.selected_id.is_empty() && self.entries.get(i).is_some()
-            && self.detail_account == self.current().id && v["id"] == self.selected_id;
+        let same_record = self.kind() == "Mail"
+            && v.is_object()
+            && self.selected.is_object()
+            && !self.selected_id.is_empty()
+            && self.entries.get(i).is_some()
+            && self.detail_account == self.current().id
+            && v["id"] == self.selected_id;
+        let same_mail = !force_retranslate && same_record;
         if same_mail {
             v["categories"] = json!(self.overlay_pending(categories::names_of(&v)));
             if v == self.selected && ui.get_picked() == i as i32 && ui.get_tools().row_count() != 0
@@ -2419,19 +2424,17 @@ impl Workspace {
                 return Ok(());
             }
         }
-        let same_body = same_mail
-            && ["body", "richBody", "richBlocks", "richRtl", "textPart", "moreText", "pictureKey", "from"]
+        let same_content = same_record
+            && ["body", "richBody", "textPart", "moreText", "pictureKey", "from"]
                 .iter()
                 .all(|key| v[*key] == self.selected[*key]);
-        let keep_blocks = force_retranslate
-            && self.kind() == "Mail"
-            && v.is_object()
-            && v["id"] == self.selected_id
-            && self.detail_account == self.current().id
-            && !self.selected_id.is_empty();
+        let same_body = same_mail
+            && same_content
+            && v["richBlocks"] == self.selected["richBlocks"]
+            && v["richRtl"] == self.selected["richRtl"];
+        let keep_blocks = force_retranslate && same_content;
         let keep_pictures = keep_blocks
-            && self.selected.is_object()
-            && v["pictureKey"] == self.selected["pictureKey"]
+            && v["pictureKey"].is_string()
             && self.picture_version.is_some();
         self.detail_account = self.current().id.clone();
         let prev_id = self.selected_id.clone();
@@ -2698,9 +2701,6 @@ impl Workspace {
                     && !keep_pictures
                     && !replaced_blocks
                     && self.selected["pictureKey"].is_null()
-                    && self.selected["html"]
-                        .as_str()
-                        .is_none_or(|h| !crate::pictures::mail::structured(h))
                 {
                     ui.set_body_blocks(model(vec![]));
                 }

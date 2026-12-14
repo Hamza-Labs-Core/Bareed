@@ -1173,7 +1173,6 @@ impl Store {
         store.index_queue()?;
         store.plan_outlook_conversations()?;
         store.migrate_focused_tag_domains()?;
-        store.migrate_pending_purge_briefs()?;
         if store.migrate_junk_filtered()? {
             // Physically compact tombstones of unkeyed legacy hashes out of SSTs
             // (TransactionDB doesn't expose compact_range directly in rocksdb 0.24).
@@ -1287,6 +1286,10 @@ impl Store {
             store.db.put(key(&["settings", "focused-correspondents-done"]), b"1")?;
             store.db.put(focused_indexed, b"1")?;
         }
+        let purge_briefs = key(&["settings", "pending-purge-briefs-v1"]);
+        if store.db.get(&purge_briefs)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
+            store.db.put(purge_briefs, b"1")?;
+        }
         // Clean up expired print files from earlier runs at startup (Store::open runs off the UI thread).
         store.kept_at_startup = crate::print::sweep_root(root, crate::print::PRINT_LIFETIME);
         // Open runs on the storage worker before any provider job can claim a draft.
@@ -1318,71 +1321,6 @@ impl Store {
     /// is written once all batches finish, and `Store::open` writes `"1"` only
     /// after `compact_range` completes.
     /// Returns whether `Store::open` must run compaction.
-    /// One-time upgrade for cached briefs created before `brief["pendingPurge"]`
-    /// existed: legacy briefs stored the literal English `"Waiting to delete"`
-    /// preview without a boolean marker. Rebuild those briefs from any Mail
-    /// record whose `pendingPurge` is active so they translate dynamically.
-    fn migrate_pending_purge_briefs(&self) -> Result<()> {
-        let marker = key(&["settings", "pending-purge-briefs-v1"]);
-        if self.db.get(&marker)?.is_some() {
-            return Ok(());
-        }
-        let mut candidates: Vec<(String, String)> = Vec::new();
-        for row in self.rows(key(&["brief"])) {
-            let (k, raw) = row?;
-            let Ok(brief) = self.unpack(&raw) else { continue };
-            if brief["pendingPurge"] != true && brief["preview"] == "Waiting to delete" {
-                let parts = split_key(&k);
-                if parts.len() == 3 {
-                    if let (Ok(account), Ok(id)) = (std::str::from_utf8(parts[1]), std::str::from_utf8(parts[2])) {
-                        candidates.push((account.to_owned(), id.to_owned()));
-                    }
-                }
-            }
-        }
-        candidates.sort_by(|(a1, id1), (a2, id2)| {
-            Self::record_key(a1, "Mail", id1).cmp(&Self::record_key(a2, "Mail", id2))
-        });
-        candidates.dedup();
-        if !candidates.is_empty() {
-            self.retrying(|| {
-                let tx = self.tx();
-                for (account, id) in &candidates {
-                    let mk = Self::record_key(account, "Mail", id);
-                    let Some(mraw) = tx.get_for_update(&mk, true)? else { continue };
-                    let Ok(msg) = self.unpack(&mraw) else { continue };
-                    if !msg["pendingPurge"].is_string() {
-                        continue;
-                    }
-                    let bk = key(&["brief", account, id]);
-                    let Some(braw) = tx.get_for_update(&bk, true)? else { continue };
-                    let Ok(mut brief) = self.unpack(&braw) else { continue };
-                    if brief["pendingPurge"] != true {
-                        brief["pendingPurge"] = json!(true);
-                        brief["preview"] = json!("");
-                        tx.put(bk, self.pack(&brief))?;
-                    }
-                }
-                tx.put(&marker, b"1")?;
-                self.commit(tx)
-            })?;
-        } else {
-            self.db.put(&marker, b"1")?;
-        }
-        Ok(())
-    }
-    #[cfg(test)]
-    pub fn simulate_legacy_pending_purge_brief(&self, account: &str, id: &str) -> Result<()> {
-        let bk = key(&["brief", account, id]);
-        let mut brief = self.unpack(&self.db.get(&bk)?.ok_or("Missing brief")?)?;
-        if let Some(obj) = brief.as_object_mut() {
-            obj.remove("pendingPurge");
-            obj.insert("preview".into(), json!("Waiting to delete"));
-        }
-        self.db.put(&bk, self.pack(&brief))?;
-        self.db.delete(key(&["settings", "pending-purge-briefs-v1"]))?;
-        Ok(())
-    }
     fn migrate_junk_filtered(&self) -> Result<bool> {
         let done = key(&["settings", "junk-filtered-hmac"]);
         let existing = self.db.get(&done)?;
@@ -1772,6 +1710,158 @@ impl Store {
     #[cfg(test)]
     pub fn focused_tag_reseed_pending(&self) -> Result<bool> {
         Ok(self.db.get(key(&["settings", "focused-tag-domains"]))?.as_deref() == Some(b"reseed"))
+    }
+    /// One-time background upgrade for cached briefs created before
+    /// `brief["pendingPurge"]` existed: legacy briefs stored the literal English
+    /// `"Waiting to delete"` preview without a boolean marker. Scans briefs in
+    /// bounded batches off the startup path, locks `Mail` records in encoded-key
+    /// order before `brief` locks, updates matching briefs so they translate
+    /// dynamically, and writes the completion marker only after the full scan
+    /// succeeds. Returns `true` when complete, `false` if paused early.
+    pub fn migrate_pending_purge_briefs(&self, cancelled: &impl Fn() -> bool) -> Result<bool> {
+        self.migrate_pending_purge_briefs_in(INDEX_BATCH, usize::MAX, cancelled)
+    }
+    /// Like [`Self::migrate_pending_purge_briefs`], bounded by scan `batch_size`
+    /// and `max_batches` so tests can verify incremental progress and deferred
+    /// completion-marker writes.
+    pub fn migrate_pending_purge_briefs_in(
+        &self,
+        batch_size: usize,
+        max_batches: usize,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<bool> {
+        let marker = key(&["settings", "pending-purge-briefs-v1"]);
+        if self.db.get(&marker)?.is_some() {
+            return Ok(true);
+        }
+        let checkpoint = key(&["settings", "pending-purge-briefs-v1-at"]);
+        let batch_size = batch_size.max(1);
+        let prefix = key(&["brief"]);
+        let mut resume: Option<Vec<u8>> = self.db.get(&checkpoint)?;
+        let mut batches_done = 0usize;
+
+        loop {
+            if cancelled() || batches_done >= max_batches {
+                return Ok(false);
+            }
+            let mut bounds = ReadOptions::default();
+            bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+            let mode = match &resume {
+                Some(at) => IteratorMode::From(at, Direction::Forward),
+                None => IteratorMode::Start,
+            };
+            let mut scanned = 0usize;
+            let mut last_key: Option<Vec<u8>> = None;
+            let mut candidates: Vec<(String, String)> = Vec::new();
+            let mut reached_end = true;
+
+            for row in self.db.iterator_opt(mode, bounds) {
+                let (k, raw) = row?;
+                if resume.as_deref() == Some(&*k) {
+                    continue;
+                }
+                if scanned >= batch_size {
+                    reached_end = false;
+                    break;
+                }
+                scanned += 1;
+                last_key = Some(k.to_vec());
+                let Ok(brief) = self.unpack(&raw) else { continue };
+                if brief["pendingPurge"] != true && brief["preview"] == "Waiting to delete" {
+                    let parts = split_key(&k);
+                    if parts.len() == 3 {
+                        if let (Ok(account), Ok(id)) = (std::str::from_utf8(parts[1]), std::str::from_utf8(parts[2])) {
+                            candidates.push((account.to_owned(), id.to_owned()));
+                        }
+                    }
+                }
+            }
+
+            if !candidates.is_empty() {
+                let mut acct_names: Vec<&str> = candidates.iter().map(|(a, _)| a.as_str()).collect();
+                acct_names.sort();
+                acct_names.dedup();
+                let locks: Vec<_> = acct_names
+                    .iter()
+                    .map(|a| crate::jobs::account_lock(&self.root, a))
+                    .collect();
+                let _guards: Vec<_> = locks
+                    .iter()
+                    .map(|l| l.read().unwrap_or_else(|e| e.into_inner()))
+                    .collect();
+                let keyed = Self::ordered_index_batch(&candidates);
+                self.retrying(|| {
+                    let tx = self.tx();
+                    // Phase 1: lock every Mail record in encoded-key order before any brief lock.
+                    let mut brief_keys: Vec<Vec<u8>> = Vec::new();
+                    for (mk, account, id) in &keyed {
+                        let Some(mraw) = tx.get_for_update(mk, true)? else { continue };
+                        let Ok(msg) = self.unpack(&mraw) else { continue };
+                        if msg["pendingPurge"].is_string() {
+                            brief_keys.push(key(&["brief", account, id]));
+                        }
+                    }
+                    // Phase 2: lock and update matching briefs in encoded-key order.
+                    brief_keys.sort();
+                    let mut updated_any = false;
+                    for bk in brief_keys {
+                        let Some(braw) = tx.get_for_update(&bk, true)? else { continue };
+                        let Ok(mut brief) = self.unpack(&braw) else { continue };
+                        if brief["pendingPurge"] != true {
+                            brief["pendingPurge"] = json!(true);
+                            brief["preview"] = json!("");
+                            tx.put(bk, self.pack(&brief))?;
+                            updated_any = true;
+                        }
+                    }
+                    if reached_end {
+                        tx.delete(&checkpoint)?;
+                        tx.put(&marker, b"1")?;
+                    } else if let Some(ref k) = last_key {
+                        tx.put(&checkpoint, k)?;
+                    }
+                    if updated_any {
+                        self.commit(tx)
+                    } else {
+                        tx.commit()?;
+                        Ok(())
+                    }
+                })?;
+            } else if reached_end {
+                self.retrying(|| {
+                    let tx = self.tx();
+                    tx.delete(&checkpoint)?;
+                    tx.put(&marker, b"1")?;
+                    tx.commit()?;
+                    Ok(())
+                })?;
+            } else if let Some(ref k) = last_key {
+                self.db.put(&checkpoint, k)?;
+            }
+
+            batches_done += 1;
+            if reached_end {
+                return Ok(true);
+            }
+            resume = last_key;
+        }
+    }
+    #[cfg(test)]
+    pub fn pending_purge_briefs_migrated(&self) -> Result<bool> {
+        Ok(self.db.get(key(&["settings", "pending-purge-briefs-v1"]))?.is_some())
+    }
+    #[cfg(test)]
+    pub fn simulate_legacy_pending_purge_brief(&self, account: &str, id: &str) -> Result<()> {
+        let bk = key(&["brief", account, id]);
+        let mut brief = self.unpack(&self.db.get(&bk)?.ok_or("Missing brief")?)?;
+        if let Some(obj) = brief.as_object_mut() {
+            obj.remove("pendingPurge");
+            obj.insert("preview".into(), json!("Waiting to delete"));
+        }
+        self.db.put(&bk, self.pack(&brief))?;
+        self.db.delete(key(&["settings", "pending-purge-briefs-v1"]))?;
+        self.db.delete(key(&["settings", "pending-purge-briefs-v1-at"]))?;
+        Ok(())
     }
     /// Older sanitized HTML has lost image sources. Refresh Graph bodies once
     /// through normal background sync. IMAP uses its UID inventory instead.
