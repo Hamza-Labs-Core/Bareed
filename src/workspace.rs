@@ -359,6 +359,9 @@ pub struct Workspace {
     row_style: (String, Vec<Category>),
     detail_account: String,
     pub picture_version: Option<[u8; 32]>,
+    /// Monotonic selection lifetime incremented on every navigation away from
+    /// the current message (including plain-text and coalesced navigations).
+    selection_id: u64,
     /// Only text delegates, never decoded pictures. Reuse on permission revocation.
     pub(crate) structured_text: Option<ModelRc<crate::BodyBlock>>,
     pub selected: Value,
@@ -506,6 +509,7 @@ impl Workspace {
             row_style: Default::default(),
             detail_account: String::new(),
             picture_version: None,
+            selection_id: 1,
             structured_text: None,
             selected: Value::Null,
             selected_id: String::new(),
@@ -641,16 +645,49 @@ impl Workspace {
             .find(|f| f.2 == role)
             .map(|f| f.0.clone())
     }
-    /// Whether the folder shown is the account's Junk folder.
+    fn receiving_provider(&self) -> crate::pictures::ReceivingProvider {
+        let acc = self.current();
+        if acc.receiving_provider != crate::pictures::ReceivingProvider::Generic {
+            return acc.receiving_provider;
+        }
+        crate::pictures::ReceivingProvider::from_account_config(&json!({
+            "provider": acc.provider
+        }))
+    }
+    fn folder_role_of(&self, folder: &str) -> &str {
+        self.current()
+            .folders
+            .iter()
+            .find(|f| f.0 == folder)
+            .map(|f| f.2.as_str())
+            .unwrap_or("")
+    }
+    fn selected_is_hard_junk(&self) -> bool {
+        self.selected.is_object()
+            && crate::pictures::record_is_hard_junk(
+                &self.selected,
+                self.folder_role_of(&val(&self.selected, "/folder")),
+                self.receiving_provider(),
+            )
+    }
+    /// Whether the folder shown is the account's Junk folder (or a junk subfolder).
     fn in_junk(&self) -> bool {
-        self.section == "Mail" && !self.folder.is_empty() && self.role(crate::junk::ROLE).as_deref() == Some(self.folder.as_str())
+        if self.section != "Mail" || self.folder.is_empty() {
+            return false;
+        }
+        self.role(crate::junk::ROLE).as_deref() == Some(self.folder.as_str())
+            || crate::pictures::is_junk_folder(
+                &self.folder,
+                self.folder_role_of(&self.folder),
+                self.receiving_provider(),
+            )
     }
     /// Whether the current view is a virtual folder (`@star` or a Proton label)
     /// where `Block sender` cannot move messages from the view's folder.
     fn in_virtual_folder(&self) -> bool {
         is_virtual_folder(&self.folder, &self.current().folders)
     }
-    /// Junk, Not junk, Block sender and Never block sender on the picked
+    /// Junk, Not junk, Block sender, Unblock sender and Never block sender on the picked
     /// list row; the sender is the one of the message the reading pane shows.
     fn junk_command(&self, action: &str) -> Result<Option<Value>> {
         let target = self.list_target().ok_or("Select an item first.")?;
@@ -663,7 +700,7 @@ impl Workspace {
                 target.job(&self.folder, crate::junk::move_to(&junk, Some("junk")))
             }
             "Not junk" => {
-                if !self.in_junk() {
+                if !self.in_junk() && !self.selected_is_hard_junk() {
                     return Err("Not junk moves mail out of the Junk folder. Open Junk first.".into());
                 }
                 let inbox = self.role("inbox").ok_or("This mailbox has no inbox.")?;
@@ -677,7 +714,12 @@ impl Workspace {
                 if address.is_empty() {
                     return Err(crate::junk::NO_ADDRESS.into());
                 }
-                json!({"op":"sender","body":{"address":address,"list":if action == "Block sender" {"blocked"} else {"safe"},
+                let list = match action {
+                    "Block sender" => "blocked",
+                    "Unblock sender" => "unblock",
+                    _ => "safe",
+                };
+                json!({"op":"sender","body":{"address":address,"list":list,
                     "folder":self.folder,"messages":target.messages}})
             }
         }))
@@ -1949,6 +1991,9 @@ impl Workspace {
                 }
                 let same = self.kind() == "Mail" && id == self.selected_id
                     && self.detail_account == self.current().id && self.selected.is_object();
+                if !same {
+                    self.selection_id = self.selection_id.saturating_add(1);
+                }
                 let token = self.reader.request(crate::reader::Query::Detail {
                     account: self.current().id.clone(),
                     kind: self.kind().into(),
@@ -1956,6 +2001,7 @@ impl Workspace {
                     index: i,
                     part: self.text_part,
                     consent: self.consent.take(),
+                    selection: self.selection_id,
                     thread,
                 });
                 self.loading.detail_asked(token);
@@ -2025,6 +2071,7 @@ impl Workspace {
         ui.set_cat_menu_open(false);
         self.selected = Value::Null;
         self.selected_id.clear();
+        self.selection_id = self.selection_id.saturating_add(1);
         self.clear_thread(ui);
         ui.set_subject("".into());
         ui.set_sender("".into());
@@ -2036,7 +2083,11 @@ impl Workspace {
         ui.set_body_blocks(model(vec![]));
         ui.set_blocked_pictures(false);
         ui.set_trusted_pictures(false);
+        ui.set_failed_pictures(false);
         ui.set_known_sender(false);
+        ui.set_picture_sender("".into());
+        ui.set_picture_block_reason("".into());
+        ui.set_junk_message(false);
         ui.set_text_previous(false);
         ui.set_text_next(false);
         ui.set_attachments(model(vec![]));
@@ -2117,7 +2168,7 @@ impl Workspace {
         ui.set_ribbon_unread(target.as_ref().is_some_and(|t| t.unread));
         ui.set_ribbon_pinned(self.picked_row().and_then(|i| self.entries.get(i)).is_some_and(|e| e.pinned));
         ui.set_ribbon_flagged(target.is_some_and(|t| t.flagged));
-        ui.set_ribbon_junk(self.in_junk());
+        ui.set_ribbon_junk(self.in_junk() || self.selected_is_hard_junk());
         ui.set_ribbon_virtual(self.in_virtual_folder());
         let recent = self.recent_folders();
         let names = recent.iter().map(|f| SharedString::from(f.1.as_str()));
@@ -2162,8 +2213,15 @@ impl Workspace {
                 return Ok(());
             }
         }
-        let same_body = same_mail && ["body", "richBody", "textPart", "moreText", "pictureKey", "from"]
-            .iter().all(|key| v[*key] == self.selected[*key]);
+        // Only body fields decide `same_body` so policy-only enrichment (Graph
+        // policy-headers, Proton body headers, IMAP backfill, Gmail label refresh)
+        // never clears rendered blocks to plain text and causes flicker. Policy
+        // changes still run a fresh picture job whose `install_with_banner` updates
+        // the InfoBar and atomically replaces blocks if the decision tightened.
+        let same_body = same_mail
+            && ["body", "richBody", "textPart", "moreText", "pictureKey", "from"]
+                .iter()
+                .all(|key| v[*key] == self.selected[*key]);
         self.detail_account = self.current().id.clone();
         let prev_id = self.selected_id.clone();
         self.selected = Value::Null;
@@ -2174,7 +2232,11 @@ impl Workspace {
             ui.set_body_blocks(model(vec![]));
             ui.set_blocked_pictures(false);
             ui.set_trusted_pictures(false);
+            ui.set_failed_pictures(false);
             ui.set_known_sender(false);
+            ui.set_picture_sender("".into());
+            ui.set_picture_block_reason("".into());
+            ui.set_junk_message(false);
             ui.set_text_previous(false);
             ui.set_text_next(false);
         }
@@ -2260,6 +2322,18 @@ impl Workspace {
                             }
                         }
                         body = val(&v, "/body/content");
+                        let msg_folder = val(&v, "/folder");
+                        let is_junk = crate::pictures::record_is_hard_junk(
+                            &v,
+                            self.folder_role_of(&msg_folder),
+                            self.receiving_provider(),
+                        );
+                        ui.set_junk_message(is_junk);
+                        if is_junk {
+                            ui.set_picture_block_reason("junk".into());
+                        } else if ui.get_picture_block_reason() == "junk" {
+                            ui.set_picture_block_reason("".into());
+                        }
                         self.show_attachments(&v, ui);
                         let formatted = val(&v, "/richBody");
                         if !formatted.is_empty() {
@@ -2895,7 +2969,7 @@ impl Workspace {
                 }
                 return Ok(Some(target.job(source, change)));
             }
-            "Junk" | "Not junk" | "Block sender" | "Never block sender" => return self.junk_command(action),
+            "Junk" | "Not junk" | "Block sender" | "Unblock sender" | "Never block sender" => return self.junk_command(action),
             "Retry placing" | "Discard waiting changes" => {
                 if self.kind() != "Mail" || unplaced_note(&self.selected).is_empty() {
                     return Err("This message isn't waiting to be found on the server.".into());
@@ -4344,6 +4418,10 @@ impl Workspace {
         }
         Ok(())
     }
+    /// Cancels any in-flight or queued picture load (called when Privacy is tightened).
+    pub fn cancel_pending_pictures(&self) {
+        self.reader.cancel_pictures();
+    }
     /// The list row picked, by its message and kind.
     fn picked_row(&self) -> Option<usize> {
         self.entries
@@ -5236,7 +5314,7 @@ const DETAIL_ACTIONS: &[&str] = &[
     "Cancel send", "Cancel & edit",
     "Print",
     "Move to Focused", "Move to Other", "Always move to Focused", "Always move to Other",
-    "Block sender", "Never block sender", "Retry placing", "Discard waiting changes",
+    "Block sender", "Unblock sender", "Never block sender", "Retry placing", "Discard waiting changes",
 ];
 /// The reads the view waits on. Reads finish on the reader's threads and
 /// arrive on the UI thread, which never waits for them: until they do, the
@@ -6427,6 +6505,148 @@ mod view_tests {
         v.w.show_detail(0, changed, &v.ui).unwrap();
         assert_eq!(v.ui.get_body(), "Corrected");
         assert_eq!(v.ui.get_body_blocks().row_count(), 0);
+    }
+
+    #[test]
+    fn policy_only_change_updates_banner_without_reinstalling_body_and_policy_fields_break_same_body() {
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let html = r#"<table><tr><td>Original</td><td><img src="https://cdn.x.test/hero.png"></td></tr></table>"#;
+        mail["pictureHtml"] = json!(html);
+        mail["html"] = json!(html);
+        let mut v = View::new(false, &[("a", mail)]);
+        let job_html = v.picture_job.take().unwrap().html;
+        crate::pictures::render_local_with_banner(
+            &mut v.w,
+            &v.ui,
+            &job_html,
+            crate::pictures::BannerState {
+                blocked: true,
+                trusted: false,
+                known_sender: true,
+                sender: "studio@x.test".into(),
+                block_reason: "privacy",
+                is_junk: false,
+                failed_pictures: false,
+                enriched_policy: None,
+            },
+        );
+        let blocks = v.ui.get_body_blocks();
+        let ver = v.w.picture_version;
+        assert!(ver.is_some());
+        assert_eq!(blocks.row_count(), 1);
+        assert!(v.ui.get_blocked_pictures());
+        assert_eq!(v.ui.get_picture_block_reason(), "privacy");
+
+        // 1. Policy-only change (e.g. reason changes to suspicious, or sender becomes trusted,
+        // or failed_pictures flag changes) updates the InfoBar banner state BEFORE install()'s
+        // picture_version early return, without reinstalling body_blocks.
+        crate::pictures::render_local_with_banner(
+            &mut v.w,
+            &v.ui,
+            &job_html,
+            crate::pictures::BannerState {
+                blocked: true,
+                trusted: false,
+                known_sender: true,
+                sender: "studio@x.test".into(),
+                block_reason: "suspicious",
+                is_junk: false,
+                failed_pictures: false,
+                enriched_policy: Some(json!({
+                    "authHeaders": [{"kind": "auth", "value": "spf=pass; dmarc=pass; compauth=pass"}],
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION
+                })),
+            },
+        );
+        assert!(v.ui.get_body_blocks() == blocks, "policy-only change must not reinstall body_blocks");
+        assert_eq!(v.w.picture_version, ver);
+        assert!(v.ui.get_blocked_pictures());
+        assert_eq!(v.ui.get_picture_block_reason(), "suspicious");
+        // Enriched Graph evidence is reconciled onto w.selected so the next sync tick sees an identical record.
+        assert_eq!(
+            v.w.selected["policyEvidenceVersion"],
+            crate::pictures::POLICY_EVIDENCE_VERSION
+        );
+
+        crate::pictures::render_local_with_banner(
+            &mut v.w,
+            &v.ui,
+            &job_html,
+            crate::pictures::BannerState {
+                blocked: false,
+                trusted: true,
+                known_sender: true,
+                sender: "studio@x.test".into(),
+                block_reason: "",
+                is_junk: false,
+                failed_pictures: true,
+                enriched_policy: None,
+            },
+        );
+        assert!(v.ui.get_body_blocks() == blocks, "trust/failed update must not reinstall body_blocks");
+        assert!(!v.ui.get_blocked_pictures());
+        assert!(v.ui.get_trusted_pictures());
+        assert!(v.ui.get_failed_pictures(), "single message-level failed_pictures banner flag updates");
+        assert_eq!(v.ui.get_picture_block_reason(), "");
+
+        // 2. Policy-only record updates (Graph evidence enrichment, folder/isJunk/spam/label
+        // changes) do NOT clear rendered body_blocks to plain text (no flicker); instead
+        // show_detail keeps body_blocks steady while updating junk banner state and letting
+        // the fresh picture job atomically replace blocks if the decision tightened.
+        for (label, mutate) in [
+            ("Graph enrichment", Box::new(|m: &mut Value| {
+                m["policyEvidenceVersion"] = json!(crate::pictures::POLICY_EVIDENCE_VERSION);
+                m["authHeaders"] = json!([{"kind": "auth", "value": "spf=pass; dmarc=pass; compauth=pass"}]);
+            }) as Box<dyn Fn(&mut Value)>),
+            ("moved to Junk", Box::new(|m: &mut Value| { m["folder"] = json!("Junk"); })),
+            ("isJunk set", Box::new(|m: &mut Value| { m["isJunk"] = json!(true); })),
+            ("gmailLabels changed", Box::new(|m: &mut Value| { m["gmailLabels"] = json!(["\\Junk"]); })),
+        ] {
+            let mut mutated = v.w.selected.clone();
+            mutate(&mut mutated);
+            v.w.show_detail(0, mutated, &v.ui).unwrap();
+            assert!(
+                v.ui.get_body_blocks() == blocks,
+                "{label} must NOT clear body_blocks to plain text (prevents flicker)"
+            );
+            assert_eq!(v.w.picture_version, ver, "{label} keeps steady picture_version until worker replaces it");
+            if matches!(label, "moved to Junk" | "isJunk set" | "gmailLabels changed") {
+                assert!(v.ui.get_junk_message(), "{label} must mark junk_message");
+                assert_eq!(v.ui.get_picture_block_reason(), "junk", "{label} must show junk reason");
+            }
+        }
+    }
+
+    #[test]
+    fn one_time_consent_selection_advances_across_plain_text_intermediate_navigation() {
+        let mut msg_a = message("Has Image", "Alice", "2026-12-10T10:00:00Z", "<a@x>", "");
+        let html = r#"<img src="https://cdn.x.test/pic.png">"#;
+        msg_a["pictureHtml"] = json!(html);
+        msg_a["html"] = json!(html);
+        let msg_b = message("Plain Only", "Bob", "2026-12-10T09:00:00Z", "<b@x>", "");
+        let mut v = View::new(false, &[("a", msg_a), ("b", msg_b)]);
+        let job_a1 = v.picture_job.take().expect("message A emits a picture job");
+        let sel_a1 = job_a1.selection;
+
+        // Same-selection refresh on A keeps the same selection lifetime.
+        v.w.open_row(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        let job_a_refresh = v.picture_job.take().unwrap();
+        assert_eq!(job_a_refresh.selection, sel_a1, "same-selection refresh keeps selection id");
+
+        // Navigate to plain-text B (emits NO picture job!), then back to A.
+        v.w.pick(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert!(v.picture_job.take().is_none(), "plain-text B produces no picture job");
+        v.w.pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        let job_a2 = v.picture_job.take().unwrap();
+        assert!(
+            job_a2.selection > sel_a1,
+            "returning to A after plain-text B must advance selection lifetime ({} > {})",
+            job_a2.selection,
+            sel_a1
+        );
     }
 
     #[test]

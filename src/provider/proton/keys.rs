@@ -330,6 +330,7 @@ impl Client {
             patch["pictureHtml"] = json!(pictures);
             patch["body"]["content"] = json!(crate::rich::plain(&val(&patch, "/html")));
         }
+        apply_proton_headers(m, &mut patch);
         Ok(patch)
     }
 
@@ -383,8 +384,47 @@ impl Client {
             crate::attachments::ensure_ids(files);
             patch["hasAttachments"] = json!(!files.is_empty());
         }
+        // Always discard policy evidence from the inner decrypted MIME and extract
+        // only from the outer transport `Header` (which preserves wire order).
+        apply_proton_headers(m, &mut patch);
         Ok(patch)
     }
+}
+
+fn apply_proton_headers(m: &Value, patch: &mut Value) {
+    if let Some(obj) = patch.as_object_mut() {
+        for field in [
+            "authHeaders",
+            "authResults",
+            "spamFlag",
+            "exchangeScl",
+            "policyEvidenceVersion",
+        ] {
+            obj.remove(field);
+        }
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    // Only raw RFC 5322 `Header` preserves top-to-bottom wire order and the
+    // external-Received boundary. Unordered `ParsedHeaders` maps are treated as missing.
+    if let Some(raw_header) = m["Header"].as_str().filter(|s| !s.trim().is_empty()) {
+        let mut raw = raw_header.as_bytes().to_vec();
+        raw.extend_from_slice(b"\r\n\r\n");
+        if let Some(parsed) = mail_parser::MessageParser::default().parse_headers(&raw) {
+            for h in parsed.headers() {
+                if let Some(val) = parsed
+                    .raw_message()
+                    .get(h.offset_start as usize..h.offset_end as usize)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                {
+                    pairs.push((h.name.as_str().to_owned(), val.to_owned()));
+                }
+            }
+        }
+    }
+    crate::pictures::apply_policy_headers(
+        patch,
+        pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+    );
 }
 
 fn attachment_signature(file: &Value, addresses: &[SignedSecretKey]) -> Result<DetachedSignature> {
@@ -537,5 +577,56 @@ mod tests {
         assert!(!detached(std::slice::from_ref(&public), &sig, b"file"));
         public.public_subkeys[0].signatures = vec![original, sig.signature.clone()];
         assert!(!detached(&[public], &sig, b"file"));
+    }
+
+    #[test]
+    fn proton_mime_body_uses_outer_header_only_and_treats_parsed_headers_as_missing() {
+        let client = Client::new(&json!({"provider": "proton-native", "session": {}}), &crate::provider::Env::default());
+        // Inner decrypted MIME attempts to forge passing auth and X-Spam-Flag: NO.
+        let raw_mime = b"Authentication-Results: mailin01.protonmail.ch; spf=pass; dkim=pass; dmarc=pass\r\nX-Spam-Flag: NO\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>PGP/MIME<img src=\"https://cdn.example.test/a.png\"></p>\r\n--b1--\r\n";
+
+        // 1. With no outer Header (only unordered ParsedHeaders), inner MIME evidence is
+        //    discarded and ParsedHeaders is treated as missing.
+        let parsed_only = json!({
+            "Sender": {"Address": "sender@example.test"},
+            "ParsedHeaders": {
+                "Authentication-Results": "mailin01.protonmail.ch; spf=pass; dkim=pass; dmarc=pass",
+                "X-Spam-Flag": "YES"
+            }
+        });
+        let patch = client.mime_body(&parsed_only, raw_mime, "Unsigned").unwrap();
+        assert_eq!(patch["policyEvidenceVersion"], crate::pictures::POLICY_EVIDENCE_VERSION);
+        assert!(patch["authHeaders"].as_array().unwrap().is_empty());
+        assert!(patch["spamFlag"].is_null());
+        let policy = crate::pictures::policy_input_from_map(
+            "acct",
+            patch.as_object().unwrap(),
+            Some("inbox"),
+            crate::pictures::ReceivingProvider::Proton,
+            "",
+        );
+        assert_eq!(
+            crate::pictures::evaluate_auth(&policy.auth_headers, crate::pictures::ReceivingProvider::Proton),
+            crate::pictures::AuthOutcome::Missing
+        );
+
+        // 2. With ordered outer transport Header, outer headers win over inner MIME.
+        let with_outer = json!({
+            "Sender": {"Address": "sender@example.test"},
+            "Header": "Received: from mailin01.protonmail.ch (185.70.40.10) by mail.proton.ch\r\nAuthentication-Results: mailin01.protonmail.ch; dmarc=fail (p=reject dis=reject)\r\nX-Spam-Flag: YES\r\nReceived: from mail.evil.example (198.51.100.9) by mailin01.protonmail.ch\r\n"
+        });
+        let outer_patch = client.mime_body(&with_outer, raw_mime, "Unsigned").unwrap();
+        assert_eq!(outer_patch["spamFlag"], "YES");
+        let outer_policy = crate::pictures::policy_input_from_map(
+            "acct",
+            outer_patch.as_object().unwrap(),
+            Some("inbox"),
+            crate::pictures::ReceivingProvider::Proton,
+            "",
+        );
+        assert_eq!(
+            crate::pictures::evaluate_auth(&outer_policy.auth_headers, crate::pictures::ReceivingProvider::Proton),
+            crate::pictures::AuthOutcome::Fail
+        );
     }
 }

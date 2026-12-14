@@ -1035,6 +1035,8 @@ fn start() -> Result<()> {
     let send = WorkQueues { local, provider, toggles, sign_in };
     QUEUES.with(|q| *q.borrow_mut() = Some(send.clone()));
     let (theme_tx, theme_rx) = mpsc::channel::<String>();
+    let live_store: Arc<Mutex<Option<Arc<store::Store>>>> = Arc::new(Mutex::new(None));
+    let startup_store = live_store.clone();
     ui.set_status("Opening mailbox...".into());
     let weak = ui.as_weak();
     let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1054,22 +1056,25 @@ fn start() -> Result<()> {
             let conversations = store.conversations_view()?;
             let focused = store.focused_inbox()?;
             let cal_view = store.calendar_view()?;
+            let ask_pictures = store.ask_before_pictures()?;
             #[cfg(windows)]
             let dark = windows_dark();
             #[cfg(unix)]
             let dark = false;
-            Ok((resolved_root, store, accounts, local_categories, theme, dark, (sync, conversations, focused, cal_view)))
+            Ok((resolved_root, store, accounts, local_categories, theme, dark, (sync, conversations, focused, cal_view, ask_pictures)))
         })()
         .map_err(|e| startup_message(e.as_ref()));
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => ui.set_status(e.into()),
-            Ok((resolved_root, store, accounts, local_categories, theme, system_dark, (sync, conversations, focused, cal_view))) => {
+            Ok((resolved_root, store, accounts, local_categories, theme, system_dark, (sync, conversations, focused, cal_view, ask_pictures))) => {
+                *startup_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store.clone());
                 update::bind(&ui, installed, resolved_root);
                 SYSTEM_DARK.with(|c| c.set(system_dark));
                 ui.set_sync_minutes(sync);
                 ui.set_conversations(conversations);
                 ui.set_focused_enabled(focused);
                 ui.set_cal_view(cal_view.as_str().into());
+                ui.set_ask_before_pictures(ask_pictures);
                 // Mail stored before conversations were kept joins the index
                 // once, off the UI thread; lists group as soon as it is done.
                 let indexer = store.clone();
@@ -1140,14 +1145,21 @@ fn start() -> Result<()> {
                                     mode.strip_prefix("conversations:"),
                                     mode.strip_prefix("focused:"),
                                     mode.strip_prefix("cal-view:"),
+                                    mode.strip_prefix("ask-pictures:"),
                                 ) {
-                                    (Some(n), _, _, _) => n
+                                    (Some(n), _, _, _, _) => n
                                         .parse()
                                         .map_err(|_| "Unsupported sync interval".into())
                                         .and_then(|n| settings_store.set_sync_minutes(n)),
-                                    (_, Some(on), _, _) => settings_store.set_conversations_view(on == "1"),
-                                    (_, _, Some(on), _) => settings_store.set_focused_inbox(on == "1"),
-                                    (_, _, _, Some(v)) => settings_store.set_calendar_view(calendar::CalendarView::parse(v)),
+                                    (_, Some(on), _, _, _) => settings_store.set_conversations_view(on == "1"),
+                                    (_, _, Some(on), _, _) => settings_store.set_focused_inbox(on == "1"),
+                                    (_, _, _, Some(v), _) => settings_store.set_calendar_view(calendar::CalendarView::parse(v)),
+                                    (_, _, _, _, Some(rest)) => {
+                                        let mut parts = rest.splitn(2, ':');
+                                        let on = parts.next() == Some("1");
+                                        let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                        settings_store.persist_ask_before_pictures(on, rev)
+                                    }
                                     _ => settings_store.set_theme(&mode),
                                 };
                                 if let Err(error) = saved {
@@ -1253,6 +1265,27 @@ fn start() -> Result<()> {
                 if !workspace_available(&ui) { return; }
                 ui.set_sync_minutes(n);
                 let _ = theme_tx.send(format!("sync:{n}"));
+            }
+        }
+    });
+    ui.on_toggle_ask_pictures({
+        let theme_tx = theme_tx.clone();
+        let live_store = live_store.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                ui.set_ask_before_pictures(on);
+                let rev = live_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|store| store.publish_ask_before_pictures(on))
+                    .unwrap_or(0);
+                if on {
+                    with_state(|w| w.cancel_pending_pictures());
+                }
+                let _ = theme_tx.send(format!("ask-pictures:{}:{rev}", u8::from(on)));
             }
         }
     });
