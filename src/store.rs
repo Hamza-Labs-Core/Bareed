@@ -5055,6 +5055,11 @@ impl Store {
             }
             let mut msg = old.clone().unwrap_or_else(|| {
                 let mut copy = selected.clone();
+                if let Some(fields) = copy.as_object_mut() {
+                    for field in ["wakeAt", "wokeAt", "localEdit"] {
+                        fields.remove(field);
+                    }
+                }
                 copy["id"] = json!(id);
                 copy["remote"] = json!(remote);
                 copy["folder"] = action["inbox"].clone();
@@ -6507,6 +6512,25 @@ mod conversation_write_tests {
         assert!(store.remote_id("a", "new").unwrap().is_none());
         assert_eq!(store.record("a", "Mail", &picked).unwrap()["remote"], "latest");
         assert_eq!(store.pending("a").unwrap()[0].1["message"], picked);
+    }
+
+    #[test]
+    fn imap_archive_new_inbox_copy_has_its_own_edit_and_no_label_timer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut label = mail("<trip@x>", "", 10);
+        label["folder"] = json!("Work");
+        label["wakeAt"] = json!(12345);
+        label["wokeAt"] = json!(123);
+        label["localEdit"] = json!("label-edit");
+        let action = json!({"type":"move","value":"All","archiveAll":true,"inbox":"Inbox"});
+        assert!(store.archive_inbox_copy("a", "in", &label, &action).unwrap());
+        let id = store.remote_id("a", "in").unwrap().unwrap();
+        let row = store.record("a", "Mail", &id).unwrap();
+        assert_eq!(row["folder"], "All");
+        assert!(row["wakeAt"].is_null() && row["wokeAt"].is_null());
+        assert!(row["localEdit"].is_string());
+        assert_ne!(row["localEdit"], label["localEdit"]);
     }
 
     #[test]

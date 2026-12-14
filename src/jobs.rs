@@ -1907,6 +1907,7 @@ fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
     let action = json!({"type":"move","value":all,"archiveAll":true,"inbox":inbox});
     let mut transport = None;
     let mut covered = 0;
+    let mut lookup_failed = false;
     for id in req["messages"].as_array().ok_or("Select a message first.")? {
         let id = id.as_str().ok_or("Invalid selection")?;
         let Some(msg) = s.record_if_present(account, "Mail", id)? else { continue };
@@ -1917,19 +1918,37 @@ fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
             covered += usize::from(s.archive_inbox_id(account, id, &action)?);
             continue;
         }
-        if transport.is_none() {
-            let mut t = Transport::open(s, &config, json!({"op":"queue"}))?;
-            checked(t.read()?)?;
-            transport = Some(t);
+        // A disconnected label lookup must not discard the result of local
+        // Inbox picks or prevent later Inbox picks from being queued.
+        if lookup_failed {
+            continue;
         }
-        let t = transport.as_mut().unwrap();
-        t.write(&json!({"remote":msg["remote"],"action":{"type":"find inbox","messageId":msg["internetMessageId"]}}))?;
-        let found = checked(t.read()?)?;
+        let lookup = (|| -> Result<Value> {
+            if transport.is_none() {
+                let mut t = Transport::open(s, &config, json!({"op":"queue"}))?;
+                checked(t.read()?)?;
+                transport = Some(t);
+            }
+            let t = transport.as_mut().unwrap();
+            t.write(&json!({"remote":msg["remote"],"action":{"type":"find inbox","messageId":msg["internetMessageId"]}}))?;
+            checked(t.read()?)
+        })();
+        let Ok(found) = lookup else {
+            lookup_failed = true;
+            continue;
+        };
         if found["gone"] == true { continue; }
         let remote = required(&found, "/remote")?;
         if s.archive_inbox_copy(account, &remote, &msg, &action)? {
             covered += 1;
         }
+    }
+    if lookup_failed {
+        let note = "Could not check the Inbox for messages selected outside it. Check your connection and try again.";
+        if covered == 0 {
+            return Err(note.into());
+        }
+        return Ok(json!({"messages":covered,"note":format!("Queued for archive: {covered}. {note}")}));
     }
     if let Some(mut t) = transport {
         t.write(&Value::Null)?;

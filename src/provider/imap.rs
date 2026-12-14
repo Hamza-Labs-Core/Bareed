@@ -1082,8 +1082,7 @@ fn locate(config: &Value, c: &mut Imap, action: &Value) -> Result<Value> {
     Ok(json!({"gone":true}))
 }
 /// Never choose between multiple copies of the same Message-ID.
-fn find_copy(c: &mut Imap, target: &str, gmail_id: Option<u64>, action: &Value) -> Result<Value> {
-    let meta = c.select(target, true)?;
+fn find_copy(c: &mut Imap, target: &str, meta: Mailbox, gmail_id: Option<u64>, action: &Value) -> Result<Value> {
     let ids = if let Some(id) = gmail_id {
         c.search(&[Arg::Raw(&format!("UID SEARCH X-GM-MSGID {id}"))])?
     } else if let Some(mid) = action["messageId"].as_str().filter(|s| !s.is_empty()) {
@@ -1096,9 +1095,14 @@ fn find_copy(c: &mut Imap, target: &str, gmail_id: Option<u64>, action: &Value) 
 }
 
 /// MOVE already succeeded (or the source vanished before a replay).
-/// Even a failed lookup must never retry MOVE against a dead UID.
-fn archived(c: &mut Imap, target: &str, gmail_id: Option<u64>, action: &Value) -> Value {
-    find_copy(c, target, gmail_id, action).unwrap_or_else(|_| json!({"gone":true}))
+/// An interrupted lookup must leave the receipt and later edits queued.
+/// On retry, a missing source UID leads straight back to this lookup.
+fn archived(c: &mut Imap, target: &str, gmail_id: Option<u64>, action: &Value) -> Result<Value> {
+    match c.select(target, true) {
+        Ok(meta) => find_copy(c, target, meta, gmail_id, action),
+        Err(e) if e.is::<Refused>() => Ok(json!({"gone":true})),
+        Err(e) => Err(e),
+    }
 }
 
 /// Older queued moves may predate the explicit All Mail marker.
@@ -1133,7 +1137,8 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         } else {
             None
         };
-        return find_copy(c, &inbox, gmail_id, action);
+        let meta = c.select(&inbox, true)?;
+        return find_copy(c, &inbox, meta, gmail_id, action);
     }
     if kind == "classify" || (kind == "move" && folder == value) {
         return Ok(json!({"remote":remote}));
@@ -1178,7 +1183,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     };
     let Some(current) = fetched.get(&uid) else {
         if archive {
-            return Ok(archived(c, &value, None, action));
+            return archived(c, &value, None, action);
         }
         if timed {
             return locate(config, c, action);
@@ -1195,7 +1200,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         }
         let mut ack = match c.move_to(uid, &value)? {
             Some((v, new)) => json!({"remote":remote_key(&value, v, new)}),
-            None if archive => archived(c, &value, current.gmail_id, action),
+            None if archive => archived(c, &value, current.gmail_id, action)?,
             None => return Err("Move was submitted without a destination UID. Check the destination folder.".into()),
         };
         if archive {

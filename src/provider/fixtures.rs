@@ -168,6 +168,7 @@ pub struct ImapState {
     pub omit_gmail_id: bool,
     pub inbox_gone: bool,
     pub archive_missing: bool,
+    pub disconnect_archive_search_once: bool,
     pub no_uidplus: bool,
     pub no_move: bool,
     pub expunged: bool,
@@ -361,6 +362,11 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 ("UID", "SEARCH") if selected == "Papierkorb" => {
                     c.say(if s.expunged { "* SEARCH" } else { "* SEARCH 7" })
                 }
+                ("UID", "SEARCH") if selected == "[Gmail]/Alle Nachrichten" && s.disconnect_archive_search_once => {
+                    s.disconnect_archive_search_once = false;
+                    c.drop_connection();
+                    return;
+                }
                 ("UID", "SEARCH") if selected == "[Gmail]/Alle Nachrichten" && !s.archive_missing => {
                     c.say("* SEARCH 12")
                 }
@@ -457,7 +463,9 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                 }
                 ("UID", "MOVE") => {
                     s.moved_to = Some(rest.rsplit(' ').next().unwrap_or("").trim_matches('"').to_owned());
-                    if !s.omit_copyuid {
+                    if s.disconnect_archive_search_once && selected == "INBOX" {
+                        s.inbox_gone = true;
+                    } else if !s.omit_copyuid {
                         if selected == "Folders/Snoozed" && s.large_inbox > 0 {
                             s.large_inbox += 1;
                             c.say(&format!("* OK [COPYUID 42 12 {}] moved", s.large_inbox));

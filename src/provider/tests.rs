@@ -51,7 +51,7 @@ fn proton(cert: &Cert, imap: u16, smtp: u16) -> Value {
 
 #[derive(Clone, Copy, PartialEq)]
 enum ArchiveCase {
-    Synced, Unsynced, Real, Gmail, MessageId, Replay, Missing, BothDirty, Undo, DoubleUndo, Newer, Snooze,
+    Synced, Unsynced, Real, Gmail, MessageId, Replay, Missing, BothDirty, Undo, DoubleUndo, RetryUndo, Newer, Snooze,
 }
 
 #[test]
@@ -86,6 +86,11 @@ fn imap_archive_uses_pre_move_flags_after_all_mail_edits_drain() {
 #[test]
 fn imap_archive_undo_then_snooze_transfers_the_wake_timer() {
     check_archive(ArchiveCase::Snooze);
+}
+
+#[test]
+fn imap_archive_retries_interrupted_all_mail_search_without_losing_undo() {
+    check_archive(ArchiveCase::RetryUndo);
 }
 
 #[test]
@@ -144,6 +149,7 @@ fn check_archive(case: ArchiveCase) {
         omit_gmail_id: matches!(case, MessageId | Missing),
         inbox_gone: case == Replay,
         archive_missing: case == Missing,
+        disconnect_archive_search_once: case == RetryUndo,
         allow_keywords: true,
         ..Default::default()
     }));
@@ -205,6 +211,14 @@ fn check_archive(case: ArchiveCase) {
     }
     drop(c);
     assert_eq!(db.has_pending_moves(&a).unwrap(), !real_archive);
+    if case == RetryUndo {
+        db.mail_action(&a, &id, json!({"type":"move","value":"INBOX"})).unwrap();
+        let queued = db.pending(&a).unwrap();
+        assert_eq!(queued.len(), 2);
+        assert!(crate::jobs::drain(&db, &a, &db.config(&a).unwrap()).is_err());
+        assert!(state.lock().unwrap().inbox_gone);
+        assert_eq!(db.pending(&a).unwrap(), queued);
+    }
     crate::jobs::drain(&db, &a, &db.config(&a).unwrap()).unwrap();
     assert!(db.pending(&a).unwrap().is_empty());
     let commands = state.lock().unwrap().commands.clone();
@@ -212,14 +226,14 @@ fn check_archive(case: ArchiveCase) {
     if case == Gmail {
         assert!(commands.contains(&"UID SEARCH X-GM-MSGID 9876543210123456789".to_owned()));
     }
-    if matches!(case, MessageId | Missing | Replay) {
+    if matches!(case, MessageId | Missing | Replay | RetryUndo) {
         assert!(commands.contains(&r#"UID SEARCH HEADER Message-ID "<same@example.test>""#.to_owned()));
     }
     if matches!(case, BothDirty | Undo) {
         assert!(commands.iter().any(|cmd| cmd.starts_with("UID STORE 12") && cmd.contains(r"\Flagged")));
         assert!(commands.iter().any(|cmd| cmd.starts_with("UID STORE 12") && cmd.contains(r"\Seen")));
     }
-    if matches!(case, Undo | DoubleUndo) {
+    if matches!(case, Undo | DoubleUndo | RetryUndo) {
         assert_eq!(commands.iter().filter(|cmd| cmd.starts_with("UID MOVE")).count(), 2);
         assert!(commands.contains(&r#"UID MOVE 12 "INBOX""#.to_owned()));
         assert_eq!(db.remote_id(&a, &source).unwrap(), existing);
@@ -335,6 +349,36 @@ fn imap_archive_falls_back_to_message_id_only_when_label_examine_is_refused() {
             assert!(commands.contains(&r#"UID SEARCH HEADER Message-ID "<same@example.test>""#.to_owned()));
         }
     }
+}
+
+#[test]
+fn imap_archive_reports_partial_success_when_label_lookup_disconnects() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        scan_failure: "disconnect", gmail_extension: true, ..Default::default()
+    }));
+    let mut config = proton(&cert, imap(cert.server.clone(), state), 1);
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
+    config["folders"] = json!([{"id":"INBOX","role":"inbox"},{"id":"All","role":"all"},{"id":"Work"}]);
+    let tmp = tempfile::tempdir().unwrap();
+    let db = crate::store::Store::open(tmp.path()).unwrap();
+    let a = db.connect_account(config).unwrap();
+    let add = |folder: &str, uid| {
+        let remote = imap::remote_key(folder, 42, uid);
+        db.merge_remote(&a, &remote, &json!({"folder":folder,"subject":"Offline"}), &[]).unwrap();
+        db.remote_id(&a, &remote).unwrap().unwrap()
+    };
+    let label = add("Work", 18);
+    let first = add("INBOX", 7);
+    let last = add("INBOX", 8);
+    let archive = |messages| crate::jobs::execute(&db, &a, json!({"op":"archive-inbox","messages":messages}));
+    assert!(archive(json!([label])).unwrap_err().to_string().contains("Check your connection"));
+    let result = archive(json!([first, label, last])).unwrap();
+    assert_eq!(result["messages"], 2);
+    assert!(result["note"].as_str().unwrap().contains("Check your connection"));
+    assert_eq!(db.pending(&a).unwrap().len(), 2);
+    assert_eq!(db.record(&a, "Mail", &label).unwrap()["folder"], "Work");
 }
 
 #[test]
