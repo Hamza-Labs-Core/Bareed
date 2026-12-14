@@ -50,6 +50,93 @@ fn proton(cert: &Cert, imap: u16, smtp: u16) -> Value {
 }
 
 #[test]
+fn imap_archive_moves_to_localized_all_mail_without_duplicating_the_synced_uid() {
+    check_archive(false, false);
+    check_archive(false, true);
+}
+
+#[test]
+fn imap_archive_prefers_real_archive_over_all_mail() {
+    check_archive(true, false);
+}
+
+fn check_archive(real_archive: bool, later_edit: bool) {
+    let cert = cert();
+    let mut rows = vec![
+        r#"* LIST () "/" "[Gmail]/All Mail""#,
+        r#"* LIST (\All) "/" "[Gmail]/Alle Nachrichten""#,
+        r#"* LIST (\Sent) "/" "[Gmail]/Sent Mail""#,
+        r#"* LIST (\Drafts) "/" "[Gmail]/Drafts""#,
+        r#"* LIST (\Junk) "/" "[Gmail]/Spam""#,
+        r#"* LIST (\Trash) "/" "[Gmail]/Trash""#,
+        r#"* LIST (\Important) "/" "[Gmail]/Important""#,
+        r#"* LIST (\Flagged) "/" "[Gmail]/Starred""#,
+    ];
+    if real_archive {
+        rows.push(r#"* LIST (\Archive) "/" "Archiv""#);
+    }
+    let state = Arc::new(Mutex::new(ImapState { archive_list: Some(rows), ..Default::default() }));
+    let port = imap(cert.server.clone(), state.clone());
+    let mut c = imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap()).unwrap();
+    c.login("user", "pw").unwrap();
+    let mut config = json!({"provider":"imap","email":"user@example.test"});
+    config["folders"] = json!(imap::folders(&config, &mut c).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::store::Store::open(dir.path()).unwrap();
+    let a = db.connect_account(config.clone()).unwrap();
+    let account = db.accounts().unwrap().pop().unwrap();
+    let dest = if real_archive { "Archiv" } else { "[Gmail]/Alle Nachrichten" };
+    let source = imap::remote_key("INBOX", 42, 7);
+    let target = imap::remote_key(dest, 99, 12);
+    let sync = |remote: &str, folder: &str| {
+        db.merge_remote(&a, remote, &json!({"folder":folder,"internetMessageId":"<same@example.test>",
+            "receivedDateTime":"2026-12-01T10:00:00Z","subject":"Archive me"}), &[]).unwrap();
+        db.remote_id(&a, remote).unwrap().unwrap()
+    };
+    let id = sync(&source, "INBOX");
+    let existing = (!real_archive).then(|| sync(&target, dest));
+    let mail = |folder| db.mail(&a, folder, "", 0, false, false, &|| false).unwrap();
+    assert_eq!(mail("INBOX").len(), 1);
+    let action = crate::workspace::archive_action(&account, "INBOX").unwrap().unwrap();
+    db.mail_action(&a, &id, action).unwrap();
+    assert!(mail("INBOX").is_empty());
+    if later_edit {
+        db.mail_action(&a, &id, json!({"type":"flag"})).unwrap();
+    }
+    let (k, job) = &db.pending(&a).unwrap()[0];
+    let ack = imap::apply(&config, &mut c, &source, &job["action"], |_| Ok(())).unwrap();
+    assert!(state.lock().unwrap().commands.contains(&format!(r#"UID MOVE 7 "{dest}""#)));
+    assert_eq!(ack["remote"], target);
+    db.ack(&a, &id, k, &target).unwrap();
+    assert!(db.remote_id(&a, &source).unwrap().is_none());
+    let survivor = sync(&target, dest);
+    assert!(mail("INBOX").is_empty());
+    assert_eq!(mail(dest).len(), 1);
+    assert_eq!(mail(dest)[0].id, survivor);
+    if let Some(existing) = existing {
+        let retired = if later_edit { &existing } else { &id };
+        assert!(db.record_if_present(&a, "Mail", retired).unwrap().is_none());
+    }
+    assert_eq!(db.pending(&a).unwrap().len(), usize::from(later_edit));
+    if later_edit {
+        assert_eq!(survivor, id);
+        assert_eq!(db.record(&a, "Mail", &id).unwrap()["flagged"], true);
+    }
+}
+
+#[test]
+fn imap_archive_from_all_mail_is_a_noop_and_names_alone_do_not_qualify() {
+    let mut account = crate::store::Account {
+        provider: "imap".into(),
+        folders: vec![("x".into(), "[Gmail]/All Mail".into(), String::new())],
+        ..Default::default()
+    };
+    assert!(crate::workspace::archive_action(&account, "INBOX").is_err());
+    account.folders[0].2 = "all".into();
+    assert!(crate::workspace::archive_action(&account, "x").unwrap().is_none());
+}
+
+#[test]
 fn imap_uses_starttls_pinned_certificate_and_confirms_changes() {
     let cert = cert();
     let state = Arc::new(Mutex::new(ImapState::default()));

@@ -2476,9 +2476,14 @@ impl Workspace {
                     "Mark read" => json!({"type":"mark read"}),
                     "Mark unread" => json!({"type":"mark unread"}),
                     "Toggle star" => json!({"type":if target.flagged{"unflag"}else{"flag"}}),
-                    _ => {
-                        json!({"type":"move","value":self.role(if action=="Trash"{"trash"}else{"archive"}).ok_or("This mailbox has no matching destination folder")?})
-                    }
+                    "Archive" => match archive_action(self.current(), &self.folder)? {
+                        Some(change) => change,
+                        None => {
+                            ui.set_status("This message is already in All Mail.".into());
+                            return Ok(None);
+                        }
+                    },
+                    _ => json!({"type":"move","value":self.role("trash").ok_or("This mailbox has no matching destination folder")?}),
                 };
                 return Ok(Some(target.job(&self.folder, change)));
             }
@@ -4255,6 +4260,19 @@ fn format_rule(v: &Value) -> String {
     }
     lines.join("\n")
 }
+pub(crate) fn archive_action(account: &Account, source: &str) -> Result<Option<Value>> {
+    let by_role = |role: &str| account.folders.iter().find(|f| f.2 == role).map(|f| &f.0);
+    if let Some(dest) = by_role("archive") {
+        return Ok(Some(json!({"type":"move","value":dest})));
+    }
+    if account.provider == "imap" {
+        if let Some(dest) = by_role("all") {
+            return Ok((source != dest).then(|| json!({"type":"move","value":dest,"archiveAll":true})));
+        }
+    }
+    Err("This mailbox has no matching destination folder".into())
+}
+
 /// What the toolbar's folder actions (read, star, archive, delete, move)
 /// act on: the list row picked. Clicking another message of a conversation
 /// in the reading pane changes which message replies answer, never this.

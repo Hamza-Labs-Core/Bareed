@@ -741,6 +741,9 @@ pub fn folders(config: &Value, c: &mut Imap) -> Result<Vec<Value>> {
             .unwrap_or("")
             .to_owned();
         let lower = name.to_lowercase();
+        if config["provider"] == "imap" && role.is_empty() && flags.iter().any(|f| f.eq_ignore_ascii_case(r"\All")) {
+            role = "all".into();
+        }
         if role.is_empty() && ["inbox", "archive", "trash", "drafts", "sent", "spam"].contains(&lower.as_str()) {
             role = lower.clone();
         }

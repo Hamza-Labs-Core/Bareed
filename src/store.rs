@@ -5613,8 +5613,24 @@ impl Store {
     pub fn ack(&self, account: &str, id: &str, k: &[u8], remote: &str) -> Result<()> {
         self.retrying(|| {
             let tx = self.tx();
+            // COPYUID may point at an already synced All Mail row. Discover
+            // both identities before locking Mail, then recheck the mapping.
+            let rk = key(&["remote", account, remote]);
+            let mapping = tx.get(&rk)?;
+            let other = mapping.as_deref().filter(|ptr| *ptr != id.as_bytes())
+                .map(std::str::from_utf8).transpose()?;
             let mk = Self::record_key(account, "Mail", id);
-            let row = tx.get_for_update(&mk, true)?;
+            let (row, copy) = if let Some(other) = other {
+                let dest = Self::record_key(account, "Mail", other);
+                if dest < mk {
+                    let copy = tx.get_for_update(dest, true)?;
+                    (tx.get_for_update(&mk, true)?, copy)
+                } else {
+                    (tx.get_for_update(&mk, true)?, tx.get_for_update(dest, true)?)
+                }
+            } else {
+                (tx.get_for_update(&mk, true)?, None)
+            };
             let Some(bytes) = tx.get_for_update(k, true)? else { return Ok(()) };
             let p = self.unpack(&bytes)?;
             if p["message"] != id || p["action"]["job"].is_string() {
@@ -5622,13 +5638,39 @@ impl Store {
             }
             let mut msg = self.unpack(&row.ok_or("Pending message disappeared")?)?;
             let old = val(&msg, "/remote");
-            if old != remote {
-                tx.delete(key(&["remote", account, &old]))?;
-                tx.put(key(&["remote", account, remote]), id.as_bytes())?;
-                msg["remote"] = json!(remote);
-                tx.put(mk, self.pack(&msg))?;
-            }
             let dirty = key(&["dirty", account, id]);
+            if old != remote {
+                let archive_all = p["action"]["archiveAll"] == true;
+                if archive_all && tx.get_for_update(&rk, true)? != mapping {
+                    return Err(Box::new(RemoteChanged));
+                }
+                tx.delete(key(&["remote", account, &old]))?;
+                let mut keep_source = true;
+                if let Some(other) = other.filter(|_| archive_all) {
+                    let existing = self.unpack(&copy.ok_or("Missing All Mail copy")?)?;
+                    if existing["remote"] != remote {
+                        return Err("Ambiguous All Mail identity".into());
+                    }
+                    // Mail locks stabilize the queue counts. Preserve the synced
+                    // copy unless later edits must follow the source to its new UID.
+                    let mut ctx = WriteBatchCtx::default();
+                    if tx.get(&dirty)?.as_deref() == Some(1_u64.to_be_bytes().as_slice()) {
+                        self.erase_mail(&tx, account, id, &msg, &mut ctx)?;
+                        keep_source = false;
+                    } else {
+                        if tx.get(key(&["dirty", account, other]))?.is_some() {
+                            return Err("Both copies have pending changes".into());
+                        }
+                        self.erase_mail(&tx, account, other, &existing, &mut ctx)?;
+                    }
+                    self.flush_batch_ctx(&tx, &mut ctx)?;
+                }
+                if keep_source {
+                    tx.put(&rk, id.as_bytes())?;
+                    msg["remote"] = json!(remote);
+                    tx.put(mk, self.pack(&msg))?;
+                }
+            }
             let bytes = tx
                 .get_for_update(&dirty, true)?
                 .ok_or("Missing queue count")?;

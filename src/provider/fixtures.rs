@@ -156,6 +156,7 @@ pub struct ImapState {
     pub stored: Vec<String>,
     pub commands: Vec<String>,
     pub bulk_trash: bool,
+    pub archive_list: Option<Vec<&'static str>>,
     pub no_uidplus: bool,
     pub no_move: bool,
     pub expunged: bool,
@@ -239,7 +240,13 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                         c.say(r#"* LIST () "/" "Labels/Work""#);
                     }
                     c.say(r#"* LIST (\HasNoChildren) "/" "INBOX""#);
-                    c.say(r#"* LIST (\HasNoChildren \Archive) "/" "Archive""#);
+                    if let Some(rows) = &s.archive_list {
+                        for row in rows {
+                            c.say(row);
+                        }
+                    } else {
+                        c.say(r#"* LIST (\HasNoChildren \Archive) "/" "Archive""#);
+                    }
                     c.say(r#"* LIST (\Noselect) "/" "Labels""#);
                 }
                 ("SELECT", _) if !s.scan_failure.is_empty() => {
