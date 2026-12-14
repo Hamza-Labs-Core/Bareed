@@ -58,10 +58,12 @@ impl Drop for AccountSync {
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(180);
 /// Longer IPC deadline for large uploads/downloads (`send`, full `attachments`).
 const IPC_TRANSFER_TIMEOUT: Duration = Duration::from_secs(960);
-/// IPC deadline for provider connect and post-grant sign-in setup (`connect`).
-/// Interactive OAuth browser sign-in (`oauth::browser_grant`, 600 s) runs
-/// outside the provider worker before `connect` is opened.
-const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+/// IPC deadline for interactive/non-grant `connect` (native Proton human
+/// verification/2FA/mailbox password prompts, password IMAP, Bridge).
+const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(660);
+/// IPC deadline for post-grant browser OAuth `connect` requests. The 600 s
+/// browser sign-in window (`oauth::browser_grant`) runs outside the worker.
+const IPC_GRANT_CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Short IPC deadline for reading-pane inline picture fetches.
 const IPC_INLINE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -109,6 +111,7 @@ fn ipc_read_timeout(config: &Value, request: &Value) -> Duration {
     match val(request, "/op").as_str() {
         "attachments" if request["inline"] == true => IPC_INLINE_TIMEOUT,
         "send" | "attachments" => IPC_TRANSFER_TIMEOUT,
+        "connect" if request["grant"].is_object() => IPC_GRANT_CONNECT_TIMEOUT,
         "connect" => IPC_CONNECT_TIMEOUT,
         _ => IPC_READ_TIMEOUT,
     }
@@ -580,6 +583,48 @@ fn handoff_stalled_provider_is_bounded_and_cancel_prevents_commit() {
     let account = json!({"account":{"provider":"imap","email":"late@example.test","username":"late@example.test"}});
     assert!(attempt.save(&store, account).is_err());
     assert!(store.accounts().unwrap().is_empty());
+}
+
+#[test]
+fn ipc_connect_timeout_keeps_660s_for_non_grant_and_90s_for_oauth_grant() {
+    assert_eq!(
+        ipc_read_timeout(
+            &json!({"provider":"outlook"}),
+            &json!({"op":"connect","grant":{"code":"abc","verifier":"xyz","redirect":"http://127.0.0.1"}}),
+        ),
+        Duration::from_secs(90),
+    );
+    assert_eq!(
+        ipc_read_timeout(&json!({"provider":"proton-native"}), &json!({"op":"connect"})),
+        Duration::from_secs(660),
+    );
+    assert_eq!(
+        ipc_read_timeout(&json!({"provider":"imap"}), &json!({"op":"connect"})),
+        Duration::from_secs(660),
+    );
+    assert_eq!(
+        ipc_read_timeout(&json!({"provider":"imap"}), &json!({"op":"connect","grant":null})),
+        Duration::from_secs(660),
+    );
+    assert_eq!(
+        ipc_read_timeout(&json!({}), &json!({"op":"sync"})),
+        Duration::from_secs(180),
+    );
+    assert_eq!(
+        ipc_read_timeout(&json!({}), &json!({"op":"send"})),
+        Duration::from_secs(960),
+    );
+    assert_eq!(
+        ipc_read_timeout(&json!({}), &json!({"op":"attachments","inline":true})),
+        Duration::from_secs(30),
+    );
+    assert_eq!(
+        ipc_read_timeout(
+            &json!({"testEnv":{"ipcTimeoutMs":250}}),
+            &json!({"op":"connect","grant":{"code":"abc"}}),
+        ),
+        Duration::from_millis(250),
+    );
 }
 
 fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
