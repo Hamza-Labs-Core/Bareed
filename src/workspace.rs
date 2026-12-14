@@ -643,11 +643,13 @@ impl Workspace {
             .map(|f| f.0.clone())
     }
     fn receiving_provider(&self) -> crate::pictures::ReceivingProvider {
-        match self.current().provider.as_str() {
-            "outlook" => crate::pictures::ReceivingProvider::Microsoft,
-            "proton-native" => crate::pictures::ReceivingProvider::Proton,
-            _ => crate::pictures::ReceivingProvider::Generic,
+        let acc = self.current();
+        if acc.receiving_provider != crate::pictures::ReceivingProvider::Generic {
+            return acc.receiving_provider;
         }
+        crate::pictures::ReceivingProvider::from_account_config(&json!({
+            "provider": acc.provider
+        }))
     }
     fn folder_role_of(&self, folder: &str) -> &str {
         self.current()
@@ -709,7 +711,12 @@ impl Workspace {
                 if address.is_empty() {
                     return Err(crate::junk::NO_ADDRESS.into());
                 }
-                json!({"op":"sender","body":{"address":address,"list":if action == "Block sender" {"blocked"} else {"safe"},
+                let list = match action {
+                    "Block sender" => "blocked",
+                    "Unblock sender" => "unblock",
+                    _ => "safe",
+                };
+                json!({"op":"sender","body":{"address":address,"list":list,
                     "folder":self.folder,"messages":target.messages}})
             }
         }))

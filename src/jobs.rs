@@ -2106,18 +2106,15 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
             snapshot.progress(if graph_page { saved["count"].as_u64() } else { event["count"].as_u64() }.unwrap_or_default());
         } else if let Some(heads) = event["heads"].as_array() {
             let mut need = vec![];
+            let mut need_headers = vec![];
             for h in heads {
                 let remote = required(h, "/remote")?;
                 if let Some(id) = s.remote_id(account, &remote)? {
                     let mut patch = h.clone();
                     if bridge || recover_images {
                         let old = s.record(account, "Mail", &id)?;
-                        if recover_images
-                            && (!old["pictureHtml"].is_string()
-                                || old["policyEvidenceVersion"].as_u64()
-                                    != Some(crate::pictures::POLICY_EVIDENCE_VERSION))
-                        {
-                            // Legacy HTML/MIME parts lost image sources or lack policy headers.
+                        if recover_images && !old["pictureHtml"].is_string() {
+                            // Legacy HTML/MIME parts lost image sources: need full body.
                             need.push(remote);
                             continue;
                         }
@@ -2128,6 +2125,13 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                             };
                             patch["categories"] = s.bridge_categories(account, &bridge_label_folders, key)?;
                         }
+                        if recover_images
+                            && old["policyEvidenceVersion"].as_u64()
+                                != Some(crate::pictures::POLICY_EVIDENCE_VERSION)
+                        {
+                            // Cached message already has pictureHtml: backfill only bounded policy headers.
+                            need_headers.push(remote.clone());
+                        }
                     }
                     let id = s.merge_synced(account, &remote, &patch, &[], &bridge_label_folders, &meta)?;
                     snapshot.mark(id)?;
@@ -2135,7 +2139,17 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
                     need.push(remote);
                 }
             }
-            t.write(&json!(need))?;
+            if need_headers.is_empty() {
+                t.write(&json!(need))?;
+            } else {
+                t.write(&json!({"bodies": need, "headers": need_headers}))?;
+            }
+        } else if let Some(policy) = event.get("policy") {
+            let remote = required(policy, "/remote")?;
+            if let Some(id) = s.remote_id(account, &remote)? {
+                let _ = s.cache_policy_headers(account, &id, &remote, policy);
+                snapshot.mark(id)?;
+            }
         } else if let Some(msg) = event.get_mut("message") {
             if bridge {
                 msg["categories"] = s.bridge_categories(account, &bridge_label_folders, &required(msg, "/bridgeKey")?)?;
@@ -2248,7 +2262,15 @@ fn placement(s: &Store, account: &str, b: &Value) -> Result<Value> {
 /// server through the change queue.
 fn junk_sender(s: &Store, account: &str, b: &Value) -> Result<Value> {
     let address = crate::junk::normalize_address(&val(b, "/address")).ok_or(crate::junk::NO_ADDRESS)?;
-    let block = match val(b, "/list").as_str() {
+    let list_name = val(b, "/list");
+    if list_name == "unblock" {
+        let _ = s.config(account)?;
+        s.set_blocked_sender(account, &address, false)?;
+        let senders = s.junk_senders(account)?;
+        let version = s.junk_senders_version(account)?;
+        return Ok(json!({"ok":true,"junk":senders,"version":version,"status":format!("Unblocked {address}.")}));
+    }
+    let block = match list_name.as_str() {
         "blocked" => true,
         "safe" => false,
         _ => return Err("Unknown sender list.".into()),

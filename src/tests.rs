@@ -15739,7 +15739,6 @@ fn graph_sync_requests_bounded_policy_headers_and_bumps_schema() {
     )
     .unwrap();
     let job = job.unwrap();
-    assert!(job.policy.folder_resolved);
     assert!(job.policy.has_policy_evidence);
     assert_eq!(job.policy.provider, pictures::ReceivingProvider::Microsoft);
     assert_eq!(
@@ -15747,13 +15746,34 @@ fn graph_sync_requests_bounded_policy_headers_and_bumps_schema() {
         pictures::Decision::Block(pictures::BlockReason::AuthFailure)
     );
 
-    // Empty Graph response must NOT persist policyEvidenceVersion (stays retryable & fails closed before trust).
+    // Empty Graph response caches negative evidence (`policyEvidenceVersion` set,
+    // empty `authHeaders`, null spam/SCL flags) so reopening does not re-fetch every time.
     let id_empty = s.remote_id(&a, "m-empty").unwrap().unwrap();
-    assert!(jobs::policy_headers(&s, &a, &id_empty, (&epoch, 1)).is_err());
+    let empty_calls_before = seen_policy_query.lock().unwrap().len();
+    let empty_fetched = jobs::policy_headers(&s, &a, &id_empty, (&epoch, 1)).unwrap();
+    assert_eq!(
+        empty_fetched["policyEvidenceVersion"],
+        pictures::POLICY_EVIDENCE_VERSION
+    );
+    assert_eq!(empty_fetched["authHeaders"], json!([]));
+    assert!(empty_fetched["spamFlag"].is_null());
+    assert!(empty_fetched["exchangeScl"].is_null());
     let empty_rec = s.record(&a, "Mail", &id_empty).unwrap();
-    assert!(
-        empty_rec.get("policyEvidenceVersion").is_none(),
-        "empty Graph header response must stay retryable"
+    assert_eq!(
+        empty_rec["policyEvidenceVersion"],
+        pictures::POLICY_EVIDENCE_VERSION,
+        "empty Graph response must persist negative evidence so reopen does not re-fetch"
+    );
+    // Subsequent call sees cached policyEvidenceVersion and does not hit Graph again.
+    let empty_again = jobs::policy_headers(&s, &a, &id_empty, (&epoch, 1)).unwrap();
+    assert_eq!(
+        empty_again["policyEvidenceVersion"],
+        pictures::POLICY_EVIDENCE_VERSION
+    );
+    assert_eq!(
+        seen_policy_query.lock().unwrap().len(),
+        empty_calls_before + 1,
+        "cached negative policy evidence must prevent repeat Graph fetches"
     );
 
     // Fallback when $expand=singleValueExtendedProperties returns HTTP 400 -> internetMessageHeaders succeeds.
@@ -15904,7 +15924,7 @@ fn proton_body_cache_preserves_policy_headers_and_fails_closed_when_legacy() {
 }
 
 #[test]
-fn reader_fails_closed_when_folder_role_is_unresolved() {
+fn reader_allows_when_folder_role_is_unresolved_unless_junk_marked() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(dir.path()).unwrap();
     let a = s
@@ -15916,7 +15936,7 @@ fn reader_fails_closed_when_folder_role_is_unresolved() {
         }))
         .unwrap();
     let mut msg = json!({
-        "folder": "AQMkOpaqueJunkIdNotInFolders",
+        "folder": "AQMkOpaqueFolderNotInMetadata",
         "from": {"emailAddress": {"name": "Alice", "address": "alice@example.com"}},
         "html": "<p>Hi</p>",
         "pictureHtml": "<img src=\"https://cdn.example.com/a.png\">",
@@ -15931,7 +15951,7 @@ fn reader_fails_closed_when_folder_role_is_unresolved() {
     reader::read(
         &s,
         reader::Query::Detail {
-            account: a,
+            account: a.clone(),
             kind: "Mail".into(),
             id: "m-opaque".into(),
             index: 0,
@@ -15946,10 +15966,49 @@ fn reader_fails_closed_when_folder_role_is_unresolved() {
     )
     .unwrap();
     let job = job.unwrap();
-    assert!(!job.policy.folder_resolved, "unresolved opaque folder must not look like Inbox");
+    assert_eq!(job.policy.folder_role, "", "unresolved folder defaults to empty role");
     assert_eq!(
-        pictures::decide_pictures(&job.policy, |_, _| true),
-        pictures::Decision::Block(pictures::BlockReason::Unverified)
+        pictures::decide_pictures(&job.policy, |_, _| false),
+        pictures::Decision::Allow,
+        "unresolved folder without positive junk evidence must allow pictures"
+    );
+
+    // Unresolved folder with positive junk evidence (isJunk / junk label) still blocks.
+    s.ingest(
+        &a,
+        "m-opaque-junk",
+        json!({
+            "folder": "AQMkOpaqueJunkIdNotInFolders",
+            "isJunk": true,
+            "from": {"emailAddress": {"name": "Spam", "address": "spam@evil.test"}},
+            "html": "<p>Hi</p>",
+            "pictureHtml": "<img src=\"https://evil.test/a.png\">",
+            "body": {"contentType": "text", "content": "Hi"}
+        }),
+        &[],
+    )
+    .unwrap();
+    let mut junk_job = None;
+    reader::read(
+        &s,
+        reader::Query::Detail {
+            account: a,
+            kind: "Mail".into(),
+            id: "m-opaque-junk".into(),
+            index: 0,
+            part: 0,
+            consent: None,
+            selection: 2,
+            thread: String::new(),
+        },
+        8,
+        &mut junk_job,
+        || false,
+    )
+    .unwrap();
+    assert_eq!(
+        pictures::decide_pictures(&junk_job.unwrap().policy, |_, _| true),
+        pictures::Decision::Block(pictures::BlockReason::Junk)
     );
 }
 
@@ -16094,7 +16153,8 @@ fn reader_cancel_pictures_and_workspace_block_sender_and_not_junk_actions() {
     assert_eq!(req["body"]["value"], "INBOX");
     assert_eq!(req["body"]["report"], "notJunk");
 
-    // Block sender and Unblock sender both go through main's junk_command ("op": "sender").
+    // Block sender, Unblock sender (plain unblock), and Never block sender (safe list)
+    // all go through main's junk_command ("op": "sender").
     let block_req = w.command("Block sender", &ui).unwrap().unwrap();
     assert_eq!(block_req["op"], "sender");
     assert_eq!(block_req["body"]["address"], "spam@evil.test");
@@ -16102,11 +16162,16 @@ fn reader_cancel_pictures_and_workspace_block_sender_and_not_junk_actions() {
     let unblock_req = w.command("Unblock sender", &ui).unwrap().unwrap();
     assert_eq!(unblock_req["op"], "sender");
     assert_eq!(unblock_req["body"]["address"], "spam@evil.test");
-    assert_eq!(unblock_req["body"]["list"], "safe");
+    assert_eq!(unblock_req["body"]["list"], "unblock");
+    let safe_req = w.command("Never block sender", &ui).unwrap().unwrap();
+    assert_eq!(safe_req["op"], "sender");
+    assert_eq!(safe_req["body"]["address"], "spam@evil.test");
+    assert_eq!(safe_req["body"]["list"], "safe");
 
     // Unified source of truth: blocking via jobs::execute("sender") updates junk-senders,
     // revokes prior explicit picture allow, and blocks remote images via BlockedSender;
-    // trusting ("safe" / Never block sender) trusts for pictures under ask_before_downloading,
+    // "Unblock sender" performs a plain unblock without adding to the safe list;
+    // "Never block sender" ("safe") trusts for pictures under ask_before_downloading,
     // but NEVER overrides Junk.
     store.pictures_allowed(&account, "spam@evil.test", true).unwrap();
     jobs::execute(&store, &account, block_req).unwrap();
@@ -16117,7 +16182,6 @@ fn reader_cancel_pictures_and_workspace_block_sender_and_not_junk_actions() {
         sender: "spam@evil.test".into(),
         folder: "INBOX".into(),
         folder_role: "inbox".into(),
-        folder_resolved: true,
         has_policy_evidence: true,
         sender_blocked: store.is_blocked_sender(&account, "spam@evil.test").unwrap(),
         ask_before_downloading: true,
@@ -16129,6 +16193,14 @@ fn reader_cancel_pictures_and_workspace_block_sender_and_not_junk_actions() {
     );
 
     jobs::execute(&store, &account, unblock_req).unwrap();
+    assert!(!store.is_blocked_sender(&account, "spam@evil.test").unwrap());
+    assert!(
+        !store.is_safe_sender(&account, "spam@evil.test").unwrap(),
+        "plain Unblock sender must NOT add sender to the safe list"
+    );
+    assert!(!store.trusted_sender(&account, "spam@evil.test").unwrap());
+
+    jobs::execute(&store, &account, safe_req).unwrap();
     assert!(!store.is_blocked_sender(&account, "spam@evil.test").unwrap());
     assert!(store.is_safe_sender(&account, "spam@evil.test").unwrap());
     assert!(store.trusted_sender(&account, "spam@evil.test").unwrap());
@@ -16641,4 +16713,191 @@ fn discard_unplaced_imap_beats_concurrent_checkpoint_and_unchanged_writes() {
         "server Junk copy remains in Junk"
     );
     assert_eq!(store.cursors(&id).unwrap()["INBOX"]["scan"]["modseq"], 902);
+}
+
+#[test]
+fn not_junk_override_suppresses_stale_scl_and_clears_in_place_inbox_marks() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+
+    // 1. Outlook: message moved from Junk to Inbox with "Not junk" keeps stale MAPI SCL 9,
+    //    but local `notJunkOverride` suppresses ProviderSpamFlag so pictures allow.
+    let outlook = s
+        .connect_account(json!({
+            "provider": "outlook",
+            "homeId": "not-junk-outlook",
+            "email": "me@outlook.com",
+            "folders": [
+                {"id": "inbox", "name": "Inbox", "role": "inbox"},
+                {"id": "junkemail", "name": "Junk Email", "role": "junk"}
+            ]
+        }))
+        .unwrap();
+    s.ingest(
+        &outlook,
+        "m-scl",
+        json!({
+            "folder": "junkemail",
+            "isJunk": true,
+            "exchangeScl": 9,
+            "policyEvidenceVersion": pictures::POLICY_EVIDENCE_VERSION,
+            "from": {"emailAddress": {"name": "Newsletter", "address": "news@example.com"}},
+            "html": "<img src=\"https://cdn.example.com/a.png\">",
+            "pictureHtml": "<img src=\"https://cdn.example.com/a.png\">",
+            "body": {"contentType": "text", "content": "News"}
+        }),
+        &[],
+    )
+    .unwrap();
+    s.mail_action(
+        &outlook,
+        "m-scl",
+        json!({"type": "move", "value": "inbox", "report": "notJunk"}),
+    )
+    .unwrap();
+    let after_not_junk = s.record(&outlook, "Mail", "m-scl").unwrap();
+    assert_eq!(after_not_junk["folder"], "inbox");
+    assert_eq!(after_not_junk["isJunk"], false);
+    assert_eq!(after_not_junk["notJunkOverride"], true);
+    let policy = pictures::policy_input_from_map(
+        &outlook,
+        after_not_junk.as_object().unwrap(),
+        Some("inbox"),
+        pictures::ReceivingProvider::Microsoft,
+        after_not_junk["html"].as_str().unwrap(),
+    );
+    assert_eq!(
+        pictures::decide_pictures(&policy, |_, _| false),
+        pictures::Decision::Allow,
+        "Not junk override must suppress stale MAPI SCL >= 5 outside Junk"
+    );
+    // Moving back to Junk clears `notJunkOverride` and blocks as Junk again.
+    s.mail_action(
+        &outlook,
+        "m-scl",
+        json!({"type": "move", "value": "junkemail", "report": "junk"}),
+    )
+    .unwrap();
+    let back_in_junk = s.record(&outlook, "Mail", "m-scl").unwrap();
+    assert!(back_in_junk.get("notJunkOverride").is_none());
+    let policy_junk = pictures::policy_input_from_map(
+        &outlook,
+        back_in_junk.as_object().unwrap(),
+        Some("junk"),
+        pictures::ReceivingProvider::Microsoft,
+        back_in_junk["html"].as_str().unwrap(),
+    );
+    assert_eq!(
+        pictures::decide_pictures(&policy_junk, |_, _| true),
+        pictures::Decision::Block(pictures::BlockReason::Junk)
+    );
+
+    // 2. Proton / Gmail: message already in Inbox with `isJunk: true` (e.g. Proton SpamScore >= 100)
+    //    or Gmail `\Spam` label: in-place Inbox -> Inbox "Not junk" clears marks locally!
+    let proton = s
+        .connect_account(json!({
+            "provider": "proton-native",
+            "homeId": "not-junk-proton",
+            "email": "me@proton.me",
+            "folders": [
+                {"id": "0", "name": "Inbox", "role": "inbox"},
+                {"id": "4", "name": "Spam", "role": "junk"}
+            ]
+        }))
+        .unwrap();
+    s.ingest(
+        &proton,
+        "p-inbox-junk",
+        json!({
+            "folder": "0",
+            "isJunk": true,
+            "labels": ["0", "\\Spam"],
+            "from": {"emailAddress": {"name": "Sender", "address": "s@example.com"}},
+            "html": "<img src=\"https://cdn.example.com/a.png\">",
+            "body": {"contentType": "text", "content": "Hi"}
+        }),
+        &[],
+    )
+    .unwrap();
+    let before = s.record(&proton, "Mail", "p-inbox-junk").unwrap();
+    assert!(pictures::record_is_hard_junk(
+        &before,
+        "inbox",
+        pictures::ReceivingProvider::Proton
+    ));
+    s.mail_action(
+        &proton,
+        "p-inbox-junk",
+        json!({"type": "move", "value": "0", "report": "notJunk"}),
+    )
+    .unwrap();
+    let cleared = s.record(&proton, "Mail", "p-inbox-junk").unwrap();
+    assert_eq!(cleared["isJunk"], false);
+    assert_eq!(cleared["notJunkOverride"], true);
+    assert!(
+        !pictures::record_is_hard_junk(&cleared, "inbox", pictures::ReceivingProvider::Proton),
+        "in-place Inbox Not junk must clear Proton/Gmail junk marks locally"
+    );
+    let p_in = pictures::policy_input_from_map(
+        &proton,
+        cleared.as_object().unwrap(),
+        Some("inbox"),
+        pictures::ReceivingProvider::Proton,
+        cleared["html"].as_str().unwrap(),
+    );
+    assert_eq!(
+        pictures::decide_pictures(&p_in, |_, _| false),
+        pictures::Decision::Allow
+    );
+}
+
+#[test]
+fn account_and_workspace_receiving_provider_uses_from_account_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path()).unwrap();
+    let gmail_id = s
+        .connect_account(json!({
+            "provider": "imap",
+            "google": true,
+            "imapHost": "imap.gmail.com",
+            "email": "me@gmail.com",
+            "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+        }))
+        .unwrap();
+    let outlook_id = s
+        .connect_account(json!({
+            "provider": "outlook",
+            "homeId": "rp-outlook",
+            "email": "me@outlook.com",
+            "folders": [{"id": "inbox", "name": "Inbox", "role": "inbox"}]
+        }))
+        .unwrap();
+    let proton_id = s
+        .connect_account(json!({
+            "provider": "proton-native",
+            "homeId": "rp-proton",
+            "email": "me@proton.me",
+            "folders": [{"id": "0", "name": "Inbox", "role": "inbox"}]
+        }))
+        .unwrap();
+    let generic_id = s
+        .connect_account(json!({
+            "provider": "imap",
+            "imapHost": "mail.fastmail.com",
+            "email": "me@fastmail.com",
+            "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+        }))
+        .unwrap();
+    let accounts = s.accounts().unwrap();
+    let by_id = |id: &str| {
+        accounts
+            .iter()
+            .find(|a| a.id == id)
+            .unwrap()
+            .receiving_provider
+    };
+    assert_eq!(by_id(&gmail_id), pictures::ReceivingProvider::Gmail);
+    assert_eq!(by_id(&outlook_id), pictures::ReceivingProvider::Microsoft);
+    assert_eq!(by_id(&proton_id), pictures::ReceivingProvider::Proton);
+    assert_eq!(by_id(&generic_id), pictures::ReceivingProvider::Generic);
 }

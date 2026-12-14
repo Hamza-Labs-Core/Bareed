@@ -890,7 +890,9 @@ impl Imap {
                         }
                     }
                     "INTERNALDATE" => f.internal_date = Some(value.text()),
-                    "BODY[]" | "RFC822" | "BODY[HEADER]" => {
+                    k if matches!(k, "BODY[]" | "RFC822" | "BODY[HEADER]")
+                        || (k.starts_with("BODY[HEADER.FIELDS") && k.ends_with(']')) =>
+                    {
                         if let Item::Str(s) = value {
                             f.body = Some(s.clone());
                         }
@@ -1340,14 +1342,57 @@ pub fn sync_with_options(
                 .collect();
             io.emit(&json!({"heads":heads}))?;
             let needed = io.receive()?;
-            let uids: Vec<u32> = needed
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|r| serde_json::from_str::<Value>(r.as_str()?).ok())
-                .filter(|r| r[0] == json!(fid) && r[1].as_u64() == Some(validity))
-                .filter_map(|r| r[2].as_u64().map(|u| u as u32))
-                .collect();
+            let parse_uids = |arr: Option<&Vec<Value>>| -> Vec<u32> {
+                arr.into_iter()
+                    .flatten()
+                    .filter_map(|r| serde_json::from_str::<Value>(r.as_str()?).ok())
+                    .filter(|r| r[0] == json!(fid) && r[1].as_u64() == Some(validity))
+                    .filter_map(|r| r[2].as_u64().map(|u| u as u32))
+                    .collect()
+            };
+            let (uids, header_uids) = match &needed {
+                Value::Array(arr) => (parse_uids(Some(arr)), Vec::new()),
+                Value::Object(obj) => (
+                    parse_uids(obj.get("bodies").and_then(Value::as_array)),
+                    parse_uids(obj.get("headers").and_then(Value::as_array)),
+                ),
+                _ => (Vec::new(), Vec::new()),
+            };
+            // Backfill only bounded policy headers for already-cached messages instead
+            // of re-downloading entire bodies (`BODY.PEEK[]`).
+            const POLICY_HEADER_FETCH: &str = "(BODY.PEEK[HEADER.FIELDS (Received Authentication-Results ARC-Authentication-Results X-Spam-Flag X-MS-Exchange-Organization-SCL)])";
+            for batch in header_uids.chunks(64) {
+                let rows = c.fetch(batch, POLICY_HEADER_FETCH)?;
+                for (uid, row) in rows.into_iter().rev().filter(|(uid, _)| batch.contains(uid)) {
+                    let mut patch = json!({
+                        "remote": remote_key(&fid, validity, uid as u64),
+                        "folder": fid,
+                    });
+                    let mut pairs: Vec<(String, String)> = Vec::new();
+                    if let Some(raw) = row.body.as_deref() {
+                        let mut buf = raw.to_vec();
+                        if !buf.ends_with(b"\r\n\r\n") {
+                            buf.extend_from_slice(b"\r\n\r\n");
+                        }
+                        if let Some(parsed) = mail_parser::MessageParser::default().parse_headers(&buf) {
+                            for h in parsed.headers() {
+                                if let Some(val) = parsed
+                                    .raw_message()
+                                    .get(h.offset_start as usize..h.offset_end as usize)
+                                    .and_then(|b| std::str::from_utf8(b).ok())
+                                {
+                                    pairs.push((h.name.as_str().to_owned(), val.to_owned()));
+                                }
+                            }
+                        }
+                    }
+                    crate::pictures::apply_policy_headers(
+                        &mut patch,
+                        pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
+                    );
+                    io.emit(&json!({"policy": patch}))?;
+                }
+            }
             // Bound aggregate literals, not just the number of UIDs. A large
             // message travels alone. Servers omitting SIZE get small batches.
             for batch in body_batches(&uids, &fetched) {

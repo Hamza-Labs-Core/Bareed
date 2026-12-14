@@ -887,7 +887,9 @@ impl Graph {
         };
         let mut patch = json!({});
         if !extract_policy_headers(&msg, &mut patch) {
-            return Err("Microsoft did not return message policy headers.".into());
+            // Graph returned HTTP 200 with no policy headers (e.g. intra-tenant/draft);
+            // cache the negative result so opening this message does not re-fetch every time.
+            crate::pictures::apply_policy_headers(&mut patch, std::iter::empty());
         }
         Ok(patch)
     }

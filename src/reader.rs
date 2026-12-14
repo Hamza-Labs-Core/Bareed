@@ -436,8 +436,9 @@ fn read_selected(
                         if pictures.contains("<img ") || crate::pictures::mail::structured(&pictures) {
                             let check_html = if html.is_empty() { pictures.as_str() } else { html };
                             let folder = fields.get("folder").and_then(Value::as_str).unwrap_or("");
-                            // Fail closed: any store lookup error or missing folder metadata leaves
-                            // folder_role as None so pictures never auto-load on unresolved folders.
+                            // Resolve folder role when available; an unresolved folder defaults to
+                            // empty role "" so positive junk signals (names, flags, labels) still
+                            // block while missing folder metadata does not block legitimate mail.
                             let folder_role = store.folder_role(&account, folder).ok().flatten();
                             let provider = store
                                 .receiving_provider(&account)

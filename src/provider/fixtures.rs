@@ -587,7 +587,16 @@ pub fn imap(tls: Arc<ServerConfig>, state: Arc<Mutex<ImapState>>) -> u16 {
                     for (i, (_, uid, raw, date)) in msgs.into_iter().filter(|m| m.0 == selected && set.contains(&m.1)).enumerate() {
                         let flags = if raw == INVOICE { current_flags(&s) } else { String::new() };
                         let n = i + 1;
-                        if upper.contains("BODY.PEEK[HEADER]") && s.undated.contains(&uid) {
+                        if upper.contains("BODY.PEEK[HEADER.FIELDS") {
+                            let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
+                            let hdr = &raw[..end];
+                            c.say(&format!(
+                                "* {n} FETCH (UID {uid} BODY[HEADER.FIELDS (RECEIVED AUTHENTICATION-RESULTS ARC-AUTHENTICATION-RESULTS X-SPAM-FLAG X-MS-EXCHANGE-ORGANIZATION-SCL)] {{{}}}",
+                                hdr.len()
+                            ));
+                            c.send(hdr);
+                            c.say(")");
+                        } else if upper.contains("BODY.PEEK[HEADER]") && s.undated.contains(&uid) {
                             let end = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
                             c.say(&format!("* {n} FETCH (UID {uid} BODY[HEADER] {{{end}}}"));
                             c.send(&raw[..end]);

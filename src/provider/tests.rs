@@ -4207,9 +4207,11 @@ fn imap_policy_backfill_scans_unchanged_modseq_folder_and_not_junk_clears_server
         "normal sync skips unchanged-MODSEQ folder"
     );
 
-    // Policy backfill MUST scan unchanged-MODSEQ INBOX and emit heads so legacy bodies
-    // missing policyEvidenceVersion are refetched before picture-sync v2 is marked.
-    let (mut io, out) = capture(&[json!([])]);
+    // Policy backfill MUST scan unchanged-MODSEQ INBOX and emit heads; when the store
+    // requests header-only backfill (`{"bodies": [], "headers": [...]}`), IMAP fetches
+    // ONLY `BODY.PEEK[HEADER.FIELDS ...]` (never `BODY.PEEK[]`) and emits `{"policy": ...}`.
+    let remote = imap::remote_key("INBOX", 42, 7);
+    let (mut io, out) = capture(&[json!({"bodies": [], "headers": [remote]})]);
     imap::sync_with_options(
         &mut io,
         &config,
@@ -4219,13 +4221,35 @@ fn imap_policy_backfill_scans_unchanged_modseq_folder_and_not_junk_clears_server
         true,
     )
     .unwrap();
+    let evs = events(&out);
     assert!(
-        events(&out).iter().any(|e| e["heads"].is_array()),
+        evs.iter().any(|e| e["heads"].is_array()),
         "policy backfill must scan unchanged-MODSEQ folder"
     );
+    let policy_ev = evs
+        .iter()
+        .find(|e| e.get("policy").is_some())
+        .expect("header-only backfill must emit policy event");
+    assert_eq!(
+        policy_ev["policy"]["policyEvidenceVersion"],
+        crate::pictures::POLICY_EVIDENCE_VERSION
+    );
+    assert_eq!(policy_ev["policy"]["remote"], remote);
+    {
+        let srv = state.lock().unwrap();
+        assert!(
+            srv.commands.iter().any(|cmd| cmd.contains("BODY.PEEK[HEADER.FIELDS")),
+            "policy backfill must use BODY.PEEK[HEADER.FIELDS ...]: {:?}",
+            srv.commands
+        );
+        assert!(
+            !srv.commands.iter().any(|cmd| cmd.contains("BODY.PEEK[]")),
+            "header-only policy backfill must NOT fetch full BODY.PEEK[]: {:?}",
+            srv.commands
+        );
+    }
 
     // Not junk on IMAP clears server-side $Junk keyword before moving.
-    let remote = imap::remote_key("INBOX", 42, 7);
     let reply = imap::apply(
         &config,
         &mut c,

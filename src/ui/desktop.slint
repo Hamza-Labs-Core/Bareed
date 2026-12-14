@@ -1755,18 +1755,10 @@ export component Desktop inherits Window {
                                 action1-hint: @tr("Download pictures for this message");
                                 action1 => { root.cmd("Download pictures"); }
                             }
-                            if root.focus-open && !root.junk-message && root.blocked-pictures && root.picture-block-reason == "unverified": InfoBar {
-                                message: @tr("Pictures were blocked until this message can be verified.");
-                                rtl: root.rtl;
-                                action1-text: @tr("Download pictures");
-                                action1-hint: @tr("Download pictures for this message");
-                                action1 => { root.cmd("Download pictures"); }
-                            }
                             if root.focus-open && !root.junk-message && root.blocked-pictures
                                 && root.picture-block-reason != "junk"
                                 && root.picture-block-reason != "blocked-sender"
-                                && root.picture-block-reason != "suspicious"
-                                && root.picture-block-reason != "unverified": InfoBar {
+                                && root.picture-block-reason != "suspicious": InfoBar {
                                 message: root.picture-block-reason == "picture-blocked"
                                     ? @tr("Pictures from this sender are blocked.")
                                     : @tr("Pictures blocked for your privacy");

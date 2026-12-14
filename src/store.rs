@@ -412,6 +412,7 @@ pub struct Account {
     pub id: String,
     pub email: String,
     pub provider: String,
+    pub receiving_provider: crate::pictures::ReceivingProvider,
     /// Provider id, display name, role and virtual mailbox marker.
     pub folders: Vec<(String, String, String, bool)>,
     /// The signature new messages, replies and forwards start with.
@@ -1925,6 +1926,7 @@ impl Store {
                 id,
                 email: val(&v, "/email"),
                 provider: val(&v, "/provider"),
+                receiving_provider: crate::pictures::ReceivingProvider::from_account_config(&v),
                 folders: v["folders"]
                     .as_array()
                     .into_iter()
@@ -5457,9 +5459,6 @@ impl Store {
                 }
             } else {
                 senders.blocked.retain(|b| b != &sender);
-                if senders.is_blocked(&sender) {
-                    senders.trust(&sender)?;
-                }
             }
             let next = current + 1;
             tx.put(&k_allow, self.pack(&json!(allowed)))?;
@@ -5573,6 +5572,7 @@ impl Store {
                     if revoked {
                         tx.put(&k_allow, self.pack(&json!(allowed)))?;
                         self.commit(tx)?;
+                        self.bump_picture_policy_epoch();
                     }
                     return Err(PictureLimitReached.into());
                 }
@@ -5644,7 +5644,6 @@ impl Store {
         }
     }
     /// Monotonic version of `account`'s blocked/safe sender lists.
-    #[cfg(test)]
     pub fn junk_senders_version(&self, account: &str) -> Result<u64> {
         Ok(self
             .db
@@ -6794,12 +6793,17 @@ impl Store {
             "move" => {
                 if action["report"] == "notJunk" || action["notJunk"] == true {
                     msg["isJunk"] = json!(false);
+                    msg["notJunkOverride"] = json!(true);
                     for field in ["gmailLabels", "labels", "flags"] {
                         if let Some(arr) = msg.get_mut(field).and_then(Value::as_array_mut) {
                             arr.retain(|v| {
                                 !v.as_str().is_some_and(crate::pictures::is_junk_label)
                             });
                         }
+                    }
+                } else if action["report"] == "junk" {
+                    if let Some(obj) = msg.as_object_mut() {
+                        obj.remove("notJunkOverride");
                     }
                 }
                 ("folder", action["value"].clone())
@@ -6840,7 +6844,10 @@ impl Store {
         });
         let changed_date = follow_up.as_ref().is_some_and(|flag| UndoEdit::state(msg, "flag") != *flag);
         let changed = UndoEdit::state(msg, field) != value;
-        if changed || changed_date {
+        let in_place_not_junk = action_type == "move"
+            && !changed
+            && (action["report"] == "notJunk" || action["notJunk"] == true);
+        if changed || changed_date || in_place_not_junk {
             if let Some(flag) = follow_up { msg["flag"] = flag; }
             if matches!(field, "folder" | "isRead") {
                 msg["localEdit"] = json!(uid());
@@ -6848,6 +6855,10 @@ impl Store {
             msg[field] = value;
             let should_queue = if account == "sample" {
                 false
+            } else if in_place_not_junk {
+                // In-place Not junk (already in Inbox, e.g. IMAP $Junk / Gmail label / Proton SpamScore):
+                // local marks are already cleared; only IMAP needs server keyword clearing.
+                self.account_meta(ctx, account).provider.as_deref() == Some("imap")
             } else if matches!(action_type.as_str(), "categorize" | "uncategorize") {
                 let provider = self.provider_of_tx(tx, account)?;
                 Self::should_queue_mail_category(&provider, &val(action, "/value"))
