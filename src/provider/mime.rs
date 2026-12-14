@@ -438,7 +438,7 @@ pub fn flags(marks: &[String]) -> Value {
     );
     let is_junk = lower
         .iter()
-        .any(|m| matches!(m.as_str(), "$junk" | "\\junk" | "junk"));
+        .any(|m| crate::pictures::is_junk_label(m));
     json!({
         "isRead": lower.iter().any(|m| m == "\\seen"),
         "flagged": lower.iter().any(|m| m == "\\flagged"),

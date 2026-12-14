@@ -15984,6 +15984,11 @@ fn imap_versioned_policy_backfill_and_explicit_flag_and_gmail_label_clears() {
     let id = s.remote_id(&a, "r1").unwrap().unwrap();
     assert_eq!(s.record(&a, "Mail", &id).unwrap()["isJunk"], true);
 
+    // Both Spam and \Spam (as well as $Junk / \Junk / Junk) mark isJunk=true in mime::flags.
+    for kw in ["Spam", "\\Spam", "$Spam", "$Junk", "\\Junk", "Junk"] {
+        let flagged = provider::mime::flags(&[kw.into()]);
+        assert_eq!(flagged["isJunk"], true, "mime::flags must mark {kw} as junk");
+    }
     // Explicit false and empty gmailLabels from metadata heads overwrite stale junk flags.
     let mut cleared = provider::mime::flags(&["\\Seen".into()]);
     assert_eq!(cleared["isJunk"], false);

@@ -442,7 +442,7 @@ fn read_selected(
                             let provider = store
                                 .receiving_provider(&account)
                                 .unwrap_or(crate::pictures::ReceivingProvider::Generic);
-                            let mut policy = crate::pictures::policy_input_from_map(
+                            let policy = crate::pictures::policy_input_from_map(
                                 &account,
                                 fields,
                                 folder_role.as_deref(),
@@ -451,7 +451,6 @@ fn read_selected(
                             );
                             let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
                                 .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
-                            policy.own_sender = store.is_own_address(&account, &sender).unwrap_or(false);
                             let html = pictures;
                             use sha2::{Digest, Sha256};
                             fields.insert("pictureKey".into(), Value::String(format!("{:x}", Sha256::digest(html.as_bytes()))));

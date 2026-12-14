@@ -626,6 +626,10 @@ pub struct Store {
     /// Monotonic revision of UI-thread Privacy toggle publications so older
     /// background persistence writes never clobber a newer runtime toggle.
     ask_before_pictures_rev: AtomicU64,
+    /// Monotonic epoch bumped whenever sender picture permissions, blocked/safe
+    /// sender lists, or the Privacy toggle change so active picture downloads
+    /// invalidate immediately and recheck authorization before each HTTP fetch.
+    picture_policy_epoch: AtomicU64,
     /// True once `settings/contact-index-done` has been verified or backfilled.
     contact_index_ready: std::sync::atomic::AtomicBool,
     /// Holds this store's share of the process-wide RocksDB open-file budget
@@ -1001,6 +1005,7 @@ impl Store {
             override_versions: Default::default(),
             ask_before_pictures: std::sync::atomic::AtomicBool::new(ask_pictures),
             ask_before_pictures_rev: AtomicU64::new(0),
+            picture_policy_epoch: AtomicU64::new(0),
             contact_index_ready: std::sync::atomic::AtomicBool::new(false),
             _fd_lease: fd_lease,
         };
@@ -1056,6 +1061,7 @@ impl Store {
                 sync_progress,
                 ask_before_pictures,
                 ask_before_pictures_rev,
+                picture_policy_epoch,
                 contact_index_ready,
                 _fd_lease,
             } = store;
@@ -1102,6 +1108,7 @@ impl Store {
                 sync_progress,
                 ask_before_pictures,
                 ask_before_pictures_rev,
+                picture_policy_epoch,
                 contact_index_ready,
                 _fd_lease,
             };
@@ -4608,8 +4615,15 @@ impl Store {
     /// thread (no disk I/O) and returns the monotonic publication revision so
     /// the background persistence worker rejects superseded writes and never
     /// clobbers the live runtime atomic.
+    pub(crate) fn picture_policy_epoch(&self) -> u64 {
+        self.picture_policy_epoch.load(Ordering::Acquire)
+    }
+    pub(crate) fn bump_picture_policy_epoch(&self) {
+        self.picture_policy_epoch.fetch_add(1, Ordering::AcqRel);
+    }
     pub fn publish_ask_before_pictures(&self, ask: bool) -> u64 {
         self.ask_before_pictures.store(ask, Ordering::Release);
+        self.bump_picture_policy_epoch();
         self.ask_before_pictures_rev.fetch_add(1, Ordering::AcqRel) + 1
     }
     /// Persists a previously published Privacy toggle to disk ONLY (never
@@ -4630,6 +4644,7 @@ impl Store {
         self.persist_ask_before_pictures(ask, rev)
     }
     /// True if `address` is one of `account`'s own configured addresses or aliases.
+    #[allow(dead_code)]
     pub fn is_own_address(&self, account: &str, address: &str) -> Result<bool> {
         let addr = address.trim().to_lowercase();
         if account.is_empty() || addr.is_empty() {
@@ -5178,27 +5193,29 @@ impl Store {
     }
     /// Adds or removes `sender` on `account`'s unified `junk-senders` blocked list.
     /// Blocking a sender also revokes any prior explicit picture allow in strict
-    /// sorted key order (`account` < `junk-senders` < `junk-version` < `pictures`).
+    /// encoded-key order (`account` (len 7) < `pictures` (len 8) < `junk-senders` (len 12) < `junk-version` (len 12)).
     #[allow(dead_code)]
     pub fn set_blocked_sender(&self, account: &str, sender: &str, blocked: bool) -> Result<bool> {
         let Some(sender) = crate::junk::normalize_address(sender) else {
             return Ok(false);
         };
+        let k_allow = key(&["pictures", account]);
         let k_junk = key(&["junk-senders", account]);
         let k_ver = key(&["junk-version", account]);
-        let k_allow = key(&["pictures", account]);
         let unpack = |raw: Option<Vec<u8>>| -> Result<std::collections::BTreeSet<String>> {
             match raw {
                 Some(raw) => Ok(serde_json::from_value(self.unpack(&raw)?)?),
                 None => Ok(Default::default()),
             }
         };
-        self.retrying(|| {
+        let out = self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
                 return Err("This mailbox is no longer available.".into());
             }
-            // Strict sorted key order: account < junk-senders < junk-version < pictures.
+            // Encoded keys are 4-byte length-prefixed:
+            // account (7) < pictures (8) < junk-senders (12) < junk-version (12).
+            let mut allowed = unpack(tx.get_for_update(&k_allow, true)?)?;
             let mut senders: crate::junk::Senders = match tx.get_for_update(&k_junk, true)? {
                 Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
                 None => Default::default(),
@@ -5208,13 +5225,13 @@ impl Store {
                 .and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok())
                 .map(u64::from_be_bytes)
                 .unwrap_or(0);
-            let mut allowed = unpack(tx.get_for_update(&k_allow, true)?)?;
             if blocked {
                 let revoked = allowed.remove(&sender);
                 if let Err(err) = senders.block(&sender) {
                     if revoked {
                         tx.put(&k_allow, self.pack(&json!(allowed)))?;
                         self.commit(tx)?;
+                        self.bump_picture_policy_epoch();
                     }
                     return Err(err.into());
                 }
@@ -5225,12 +5242,14 @@ impl Store {
                 }
             }
             let next = current + 1;
+            tx.put(&k_allow, self.pack(&json!(allowed)))?;
             tx.put(&k_junk, self.pack(&serde_json::to_value(&senders)?))?;
             tx.put(&k_ver, next.to_be_bytes())?;
-            tx.put(&k_allow, self.pack(&json!(allowed)))?;
             self.commit(tx)?;
             Ok(blocked)
-        })
+        })?;
+        self.bump_picture_policy_epoch();
+        Ok(out)
     }
     /// True if the user explicitly chose "Block pictures" for `sender`.
     pub fn is_picture_blocked(&self, account: &str, sender: &str) -> Result<bool> {
@@ -5342,6 +5361,7 @@ impl Store {
             tx.put(&k_allow, self.pack(&json!(allowed)))?;
             tx.put(&k_block, self.pack(&json!(blocked)))?;
             self.commit(tx)?;
+            self.bump_picture_policy_epoch();
             Ok(allow)
         })
     }
@@ -5431,6 +5451,9 @@ impl Store {
     /// Saves an account's sender lists under a retrying, deadlock-detecting
     /// transaction. When `expected` is given, refuses a stale overwrite if
     /// another change landed meanwhile. Returns the new version.
+    ///
+    /// Locks in strict length-prefixed encoded-key order:
+    /// `account` (len 7) < `pictures` (len 8) < `junk-senders` (len 12) < `junk-version` (len 12).
     pub fn set_junk_senders_checked(
         &self,
         account: &str,
@@ -5438,11 +5461,13 @@ impl Store {
         expected: Option<u64>,
     ) -> Result<u64> {
         let encoded = serde_json::to_value(senders)?;
-        self.retrying(|| {
+        let next = self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
                 return Err("Account not found".into());
             }
+            let pk = key(&["pictures", account]);
+            let pictures_raw = tx.get_for_update(&pk, true)?;
             let k = key(&["junk-senders", account]);
             let _ = tx.get_for_update(&k, true)?;
             let vk = key(&["junk-version", account]);
@@ -5455,10 +5480,7 @@ impl Store {
                 return Err(STALE_JUNK_SENDERS.into());
             }
             let next = current + 1;
-            tx.put(&k, self.pack(&encoded))?;
-            tx.put(&vk, next.to_be_bytes())?;
-            let pk = key(&["pictures", account]);
-            if let Some(raw) = tx.get_for_update(&pk, true)? {
+            if let Some(raw) = pictures_raw {
                 let mut allowed: std::collections::BTreeSet<String> =
                     serde_json::from_value(self.unpack(&raw)?)?;
                 let before = allowed.len();
@@ -5467,22 +5489,31 @@ impl Store {
                     tx.put(&pk, self.pack(&json!(allowed)))?;
                 }
             }
+            tx.put(&k, self.pack(&encoded))?;
+            tx.put(&vk, next.to_be_bytes())?;
             self.commit(tx)?;
             Ok(next)
-        })
+        })?;
+        self.bump_picture_policy_epoch();
+        Ok(next)
     }
     /// Changes an account's sender lists in one transaction, so two changes
     /// made at once both stay; returns the lists as stored and their new version.
+    ///
+    /// Locks in strict length-prefixed encoded-key order:
+    /// `account` (len 7) < `pictures` (len 8) < `junk-senders` (len 12) < `junk-version` (len 12).
     pub fn change_junk_senders(
         &self,
         account: &str,
         change: impl Fn(&mut crate::junk::Senders) -> std::result::Result<(), &'static str>,
     ) -> Result<(crate::junk::Senders, u64)> {
-        self.retrying(|| {
+        let out = self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
                 return Err("Account not found".into());
             }
+            let pk = key(&["pictures", account]);
+            let pictures_raw = tx.get_for_update(&pk, true)?;
             let k = key(&["junk-senders", account]);
             let mut senders: crate::junk::Senders = match tx.get_for_update(&k, true)? {
                 Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
@@ -5496,10 +5527,7 @@ impl Store {
                 .unwrap_or(0);
             change(&mut senders)?;
             let next = current + 1;
-            tx.put(&k, self.pack(&serde_json::to_value(&senders)?))?;
-            tx.put(&vk, next.to_be_bytes())?;
-            let pk = key(&["pictures", account]);
-            if let Some(raw) = tx.get_for_update(&pk, true)? {
+            if let Some(raw) = pictures_raw {
                 let mut allowed: std::collections::BTreeSet<String> =
                     serde_json::from_value(self.unpack(&raw)?)?;
                 let before = allowed.len();
@@ -5508,9 +5536,13 @@ impl Store {
                     tx.put(&pk, self.pack(&json!(allowed)))?;
                 }
             }
+            tx.put(&k, self.pack(&serde_json::to_value(&senders)?))?;
+            tx.put(&vk, next.to_be_bytes())?;
             self.commit(tx)?;
             Ok((senders, next))
-        })
+        })?;
+        self.bump_picture_policy_epoch();
+        Ok(out)
     }
     /// Moves the messages from `address` in `folders` to the Junk folder
     /// `junk`, each through the change queue; returns how many moved.
@@ -6689,7 +6721,9 @@ impl Store {
                 }
             }
             self.write_mail(&tx, account, id, Some(&old), &msg)?;
-            self.commit(tx)?;
+            // Quietly cache policy evidence without bumping `store.revision`;
+            // callers reconcile clean evidence or tighten immediately without flicker.
+            tx.commit()?;
             Ok(msg)
         })
     }
@@ -6719,7 +6753,9 @@ impl Store {
                 }
             }
             self.write_mail(&tx, account, id, Some(&old), &msg)?;
-            self.commit(tx)?;
+            // Quietly cache policy evidence without bumping `store.revision`;
+            // callers reconcile clean evidence or tighten immediately without flicker.
+            tx.commit()?;
             Ok(msg)
         })
     }
@@ -11679,5 +11715,72 @@ mod folder_checks {
             .is_err()
         );
         assert_eq!(TEST_POOL.snapshot(), (0, 0));
+    }
+
+    #[test]
+    fn junk_and_picture_sender_lock_order_matches_encoded_keys_without_deadlock() {
+        let a = "acct-1";
+        let k_account = key(&["account", a]);
+        let k_pictures = key(&["pictures", a]);
+        let k_junk = key(&["junk-senders", a]);
+        let k_ver = key(&["junk-version", a]);
+        let k_pic_blocked = key(&["pictures-blocked", a]);
+        assert!(k_account < k_pictures, "len 7 < len 8");
+        assert!(k_pictures < k_junk, "len 8 < len 12");
+        assert!(k_junk < k_ver, "same len 12, 's' < 'v'");
+        assert!(k_ver < k_pic_blocked, "len 12 < len 16");
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(Store::open(dir.path()).unwrap());
+        let account = store
+            .connect_account(json!({
+                "provider": "imap",
+                "email": "me@example.test",
+                "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+            }))
+            .unwrap();
+        store.pictures_allowed(&account, "race@example.test", true).unwrap();
+
+        let s1 = store.clone();
+        let a1 = account.clone();
+        let t1 = std::thread::spawn(move || {
+            for i in 0..40 {
+                let addr = format!("s{i}@example.test");
+                let _ = s1.picture_permission(&a1, &addr, Some(i % 2 == 0));
+            }
+        });
+        let s2 = store.clone();
+        let a2 = account.clone();
+        let t2 = std::thread::spawn(move || {
+            for i in 0..40 {
+                let addr = format!("s{i}@example.test");
+                let _ = s2.change_junk_senders(&a2, |list| {
+                    if i % 2 == 0 {
+                        list.block(&addr)
+                    } else {
+                        list.trust(&addr)
+                    }
+                });
+            }
+        });
+        let s3 = store.clone();
+        let a3 = account.clone();
+        let t3 = std::thread::spawn(move || {
+            for i in 0..20 {
+                let senders = crate::junk::Senders {
+                    blocked: vec![format!("b{i}@example.test")],
+                    safe: vec![format!("ok{i}@example.test")],
+                };
+                let _ = s3.set_junk_senders_checked(&a3, &senders, None);
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        t3.join().unwrap();
+        assert_eq!(
+            store.deadlocks.load(Ordering::Acquire),
+            0,
+            "lock order account -> pictures -> junk-senders -> junk-version must never deadlock"
+        );
     }
 }
