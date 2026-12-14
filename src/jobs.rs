@@ -1278,7 +1278,12 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
     let mut t = Transport::open(
         s,
         &config,
-        json!({"op":"sync","cursors":cursors,"backfill":s.conversation_backfill(account)?}),
+        json!({
+            "op": "sync",
+            "cursors": cursors,
+            "backfill": s.conversation_backfill(account)?,
+            "policyBackfill": recover_images
+        }),
     )?;
     loop {
         let mut event = checked(t.read()?)?;

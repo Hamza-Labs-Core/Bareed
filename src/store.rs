@@ -507,6 +507,9 @@ pub struct Store {
     /// Live in-memory mirror of `settings/ask-before-pictures`, published
     /// synchronously from the UI thread before background persistence finishes.
     ask_before_pictures: std::sync::atomic::AtomicBool,
+    /// Monotonic revision of UI-thread Privacy toggle publications so older
+    /// background persistence writes never clobber a newer runtime toggle.
+    ask_before_pictures_rev: AtomicU64,
     /// True once `settings/contact-index-done` has been verified or backfilled.
     contact_index_ready: std::sync::atomic::AtomicBool,
     /// Holds this store's share of the process-wide RocksDB open-file budget
@@ -851,6 +854,7 @@ impl Store {
             event_locks: Default::default(),
             override_versions: Default::default(),
             ask_before_pictures: std::sync::atomic::AtomicBool::new(ask_pictures),
+            ask_before_pictures_rev: AtomicU64::new(0),
             contact_index_ready: std::sync::atomic::AtomicBool::new(false),
             _fd_lease: fd_lease,
         };
@@ -2058,7 +2062,9 @@ impl Store {
         Ok(())
     }
     /// One-time backfill of `contact/<scope>/<tag>/<id>` for profiles created
-    /// before the contact address index existed.
+    /// before the contact address index existed. Runs in bounded transactions
+    /// that lock and reread each contact record in encoded-key order so a
+    /// concurrent delete/edit can never be resurrected.
     fn ensure_contact_index(&self) -> Result<()> {
         if self.contact_index_ready.load(Ordering::Acquire) {
             return Ok(());
@@ -2068,28 +2074,45 @@ impl Store {
             self.contact_index_ready.store(true, Ordering::Release);
             return Ok(());
         }
-        let mut keys_to_put: Vec<Vec<u8>> = Vec::new();
+        let mut records: Vec<(Vec<u8>, String, String)> = Vec::new();
         for row in self.rows(key(&["record"])) {
-            let (k, raw) = row?;
+            let (k, _) = row?;
             let parts = split_key(&k);
             if parts.len() != 4 || parts[2] != b"people" {
                 continue;
             }
-            let scope = String::from_utf8_lossy(parts[1]);
-            let id = String::from_utf8_lossy(parts[3]);
-            if let Ok(v) = self.unpack(&raw) {
-                for addr in Self::contact_emails(&v) {
-                    keys_to_put.push(key(&["contact", &scope, &self.contact_tag(&addr), &id]));
-                }
-            }
+            let scope = String::from_utf8_lossy(parts[1]).into_owned();
+            let id = String::from_utf8_lossy(parts[3]).into_owned();
+            records.push((k.to_vec(), scope, id));
         }
-        keys_to_put.sort();
-        keys_to_put.dedup();
+        records.sort_by(|a, b| a.0.cmp(&b.0));
+        const BACKFILL_CHUNK: usize = 64;
+        for chunk in records.chunks(BACKFILL_CHUNK) {
+            self.retrying(|| {
+                let tx = self.tx();
+                let mut contact_keys: Vec<Vec<u8>> = Vec::new();
+                for (rk, scope, id) in chunk {
+                    // Lock and reread in sorted record-key order (matching store_item/remove).
+                    let Some(raw) = tx.get_for_update(rk, true)? else {
+                        continue;
+                    };
+                    if let Ok(v) = self.unpack(&raw) {
+                        for addr in Self::contact_emails(&v) {
+                            contact_keys.push(key(&["contact", scope, &self.contact_tag(&addr), id]));
+                        }
+                    }
+                }
+                contact_keys.sort();
+                contact_keys.dedup();
+                for ck in contact_keys {
+                    tx.put(ck, b"1")?;
+                }
+                tx.commit()?;
+                Ok(())
+            })?;
+        }
         self.retrying(|| {
             let tx = self.tx();
-            for k in &keys_to_put {
-                tx.put(k, b"1")?;
-            }
             tx.put(&done, b"1")?;
             tx.commit()?;
             Ok(())
@@ -3943,17 +3966,69 @@ impl Store {
         Ok(self.ask_before_pictures.load(Ordering::Acquire))
     }
     /// Publishes the Privacy toggle synchronously to shared state on the UI
-    /// thread (no disk I/O) so mail opened immediately after sees the change.
-    pub fn publish_ask_before_pictures(&self, ask: bool) {
+    /// thread (no disk I/O) and returns the monotonic publication revision so
+    /// the background persistence worker rejects superseded writes and never
+    /// clobbers the live runtime atomic.
+    pub fn publish_ask_before_pictures(&self, ask: bool) -> u64 {
         self.ask_before_pictures.store(ask, Ordering::Release);
+        self.ask_before_pictures_rev.fetch_add(1, Ordering::AcqRel) + 1
     }
-    pub fn set_ask_before_pictures(&self, ask: bool) -> Result<()> {
-        self.ask_before_pictures.store(ask, Ordering::Release);
+    /// Persists a previously published Privacy toggle to disk ONLY (never
+    /// writes the runtime atomic), skipping writes superseded by a newer UI toggle.
+    pub fn persist_ask_before_pictures(&self, ask: bool, rev: u64) -> Result<()> {
+        if rev != 0 && self.ask_before_pictures_rev.load(Ordering::Acquire) != rev {
+            return Ok(());
+        }
         self.db.put(
             key(&["settings", "ask-before-pictures"]),
             if ask { b"1" } else { b"0" },
         )?;
         Ok(())
+    }
+    #[cfg(test)]
+    pub fn set_ask_before_pictures(&self, ask: bool) -> Result<()> {
+        let rev = self.publish_ask_before_pictures(ask);
+        self.persist_ask_before_pictures(ask, rev)
+    }
+    /// True if `address` is one of `account`'s own configured addresses or aliases.
+    pub fn is_own_address(&self, account: &str, address: &str) -> Result<bool> {
+        let addr = address.trim().to_lowercase();
+        if account.is_empty() || addr.is_empty() {
+            return Ok(false);
+        }
+        let Some(raw) = self.db.get(key(&["account", account]))? else {
+            return Ok(false);
+        };
+        let cfg = self.unpack(&raw)?;
+        if val(&cfg, "/email").trim().eq_ignore_ascii_case(&addr) {
+            return Ok(true);
+        }
+        let username = val(&cfg, "/username");
+        if username.contains('@') && username.trim().eq_ignore_ascii_case(&addr) {
+            return Ok(true);
+        }
+        for field in ["aliases", "addresses", "Addresses"] {
+            if let Some(arr) = cfg.get(field).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        if s.trim().eq_ignore_ascii_case(&addr) {
+                            return Ok(true);
+                        }
+                    } else if item.is_object() {
+                        for key_name in ["address", "email", "Email"] {
+                            if item
+                                .get(key_name)
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s.trim().eq_ignore_ascii_case(&addr))
+                            {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
     /// Returns `Ok(Some(role))` when `folder` is found in `account`'s folder
     /// metadata (with `role` normalized to lowercase, inheriting `"junk"` for
@@ -4630,7 +4705,7 @@ impl Store {
             let mut blocked = unpack(tx.get_for_update(&k_block, true)?)?;
             if allow {
                 if allowed.len() >= 1024 && !allowed.contains(&sender) {
-                    return Ok(false);
+                    return Err(PictureLimitReached.into());
                 }
                 allowed.insert(sender.clone());
                 blocked.remove(&sender);
@@ -5576,12 +5651,12 @@ impl Store {
             "move" => {
                 if action["notJunk"] == true {
                     msg["isJunk"] = json!(false);
-                    if let Some(arr) = msg.get_mut("gmailLabels").and_then(Value::as_array_mut) {
-                        arr.retain(|v| {
-                            !v.as_str().is_some_and(|s| {
-                                s.eq_ignore_ascii_case("\\junk") || s.eq_ignore_ascii_case("$junk")
-                            })
-                        });
+                    for field in ["gmailLabels", "labels", "flags"] {
+                        if let Some(arr) = msg.get_mut(field).and_then(Value::as_array_mut) {
+                            arr.retain(|v| {
+                                !v.as_str().is_some_and(crate::pictures::is_junk_label)
+                            });
+                        }
                     }
                 }
                 ("folder", action["value"].clone())
@@ -6839,7 +6914,8 @@ mod outlook_html_tests {
         s.db.put(key(&["account","a"]),s.pack(&json!({}))).unwrap();
         let list:Vec<_>=(0..1024).map(|i|format!("{i}@test")).collect();
         s.db.put(key(&["pictures","a"]),s.pack(&json!(list))).unwrap();
-        assert!(!s.pictures_allowed("a","new@test",true).unwrap());
+        let err = s.pictures_allowed("a", "new@test", true).unwrap_err();
+        assert!(err.is::<PictureLimitReached>(), "expected PictureLimitReached, got {err:?}");
         let held = s.db.transaction();
         held.get_for_update(key(&["account","a"]), true).unwrap();
         held.get_for_update(key(&["pictures","a"]), true).unwrap();

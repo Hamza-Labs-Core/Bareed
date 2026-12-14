@@ -341,6 +341,9 @@ pub struct Workspace {
     row_style: (String, Vec<Category>),
     detail_account: String,
     pub picture_version: Option<[u8; 32]>,
+    /// Monotonic selection lifetime incremented on every navigation away from
+    /// the current message (including plain-text and coalesced navigations).
+    selection_id: u64,
     pub selected: Value,
     selected_id: String,
     text_part: usize,
@@ -474,6 +477,7 @@ impl Workspace {
             row_style: Default::default(),
             detail_account: String::new(),
             picture_version: None,
+            selection_id: 1,
             selected: Value::Null,
             selected_id: String::new(),
             text_part: 0,
@@ -1826,6 +1830,9 @@ impl Workspace {
                 }
                 let same = self.kind() == "Mail" && id == self.selected_id
                     && self.detail_account == self.current().id && self.selected.is_object();
+                if !same {
+                    self.selection_id = self.selection_id.saturating_add(1);
+                }
                 let token = self.reader.request(crate::reader::Query::Detail {
                     account: self.current().id.clone(),
                     kind: self.kind().into(),
@@ -1833,6 +1840,7 @@ impl Workspace {
                     index: i,
                     part: self.text_part,
                     consent: self.consent.take(),
+                    selection: self.selection_id,
                     thread,
                 });
                 self.loading.detail_asked(token);
@@ -1901,6 +1909,7 @@ impl Workspace {
         ui.set_cat_menu_open(false);
         self.selected = Value::Null;
         self.selected_id.clear();
+        self.selection_id = self.selection_id.saturating_add(1);
         self.clear_thread(ui);
         ui.set_subject("".into());
         ui.set_sender("".into());
@@ -1911,6 +1920,7 @@ impl Workspace {
         ui.set_body_blocks(model(vec![]));
         ui.set_blocked_pictures(false);
         ui.set_trusted_pictures(false);
+        ui.set_failed_pictures(false);
         ui.set_known_sender(false);
         ui.set_picture_sender("".into());
         ui.set_picture_block_reason("".into());
@@ -1983,28 +1993,15 @@ impl Workspace {
                 return Ok(());
             }
         }
+        // Only body fields decide `same_body` so policy-only enrichment (Graph
+        // policy-headers, Proton body headers, IMAP backfill, Gmail label refresh)
+        // never clears rendered blocks to plain text and causes flicker. Policy
+        // changes still run a fresh picture job whose `install_with_banner` updates
+        // the InfoBar and atomically replaces blocks if the decision tightened.
         let same_body = same_mail
-            && [
-                "body",
-                "richBody",
-                "textPart",
-                "moreText",
-                "pictureKey",
-                "from",
-                "folder",
-                "isJunk",
-                "junk",
-                "authHeaders",
-                "authResults",
-                "spamFlag",
-                "exchangeScl",
-                "gmailLabels",
-                "labels",
-                "flags",
-                "policyEvidenceVersion",
-            ]
-            .iter()
-            .all(|key| v[*key] == self.selected[*key]);
+            && ["body", "richBody", "textPart", "moreText", "pictureKey", "from"]
+                .iter()
+                .all(|key| v[*key] == self.selected[*key]);
         self.detail_account = self.current().id.clone();
         let prev_id = self.selected_id.clone();
         self.selected = Value::Null;
@@ -2014,6 +2011,7 @@ impl Workspace {
             ui.set_body_blocks(model(vec![]));
             ui.set_blocked_pictures(false);
             ui.set_trusted_pictures(false);
+            ui.set_failed_pictures(false);
             ui.set_known_sender(false);
             ui.set_picture_sender("".into());
             ui.set_picture_block_reason("".into());
@@ -2111,20 +2109,12 @@ impl Workspace {
                         } else {
                             crate::pictures::ReceivingProvider::Generic
                         };
-                        let is_junk = v["isJunk"] == true
-                            || v["junk"] == true
-                            || crate::pictures::is_junk_folder(&msg_folder, folder_role, provider)
-                            || v["gmailLabels"].as_array().is_some_and(|arr| {
-                                arr.iter().any(|l| {
-                                    l.as_str().is_some_and(|s| {
-                                        s.eq_ignore_ascii_case("\\junk")
-                                            || s.eq_ignore_ascii_case("$junk")
-                                    })
-                                })
-                            });
+                        let is_junk = crate::pictures::record_is_hard_junk(&v, folder_role, provider);
                         ui.set_junk_message(is_junk);
                         if is_junk {
                             ui.set_picture_block_reason("junk".into());
+                        } else if ui.get_picture_block_reason() == "junk" {
+                            ui.set_picture_block_reason("".into());
                         }
                         self.show_attachments(&v, ui);
                         let formatted = val(&v, "/richBody");
@@ -5726,6 +5716,8 @@ mod view_tests {
                 sender: "studio@x.test".into(),
                 block_reason: "privacy",
                 is_junk: false,
+                failed_pictures: false,
+                enriched_policy: None,
             },
         );
         let blocks = v.ui.get_body_blocks();
@@ -5735,9 +5727,9 @@ mod view_tests {
         assert!(v.ui.get_blocked_pictures());
         assert_eq!(v.ui.get_picture_block_reason(), "privacy");
 
-        // 1. Policy-only change (e.g. reason changes to suspicious, or sender becomes trusted)
-        // updates the InfoBar banner state BEFORE install()'s picture_version early return,
-        // without reinstalling body_blocks.
+        // 1. Policy-only change (e.g. reason changes to suspicious, or sender becomes trusted,
+        // or failed_pictures flag changes) updates the InfoBar banner state BEFORE install()'s
+        // picture_version early return, without reinstalling body_blocks.
         crate::pictures::render_local_with_banner(
             &mut v.w,
             &v.ui,
@@ -5749,12 +5741,22 @@ mod view_tests {
                 sender: "studio@x.test".into(),
                 block_reason: "suspicious",
                 is_junk: false,
+                failed_pictures: false,
+                enriched_policy: Some(json!({
+                    "authHeaders": [{"kind": "auth", "value": "spf=pass; dmarc=pass; compauth=pass"}],
+                    "policyEvidenceVersion": crate::pictures::POLICY_EVIDENCE_VERSION
+                })),
             },
         );
         assert!(v.ui.get_body_blocks() == blocks, "policy-only change must not reinstall body_blocks");
         assert_eq!(v.w.picture_version, ver);
         assert!(v.ui.get_blocked_pictures());
         assert_eq!(v.ui.get_picture_block_reason(), "suspicious");
+        // Enriched Graph evidence is reconciled onto w.selected so the next sync tick sees an identical record.
+        assert_eq!(
+            v.w.selected["policyEvidenceVersion"],
+            crate::pictures::POLICY_EVIDENCE_VERSION
+        );
 
         crate::pictures::render_local_with_banner(
             &mut v.w,
@@ -5767,59 +5769,74 @@ mod view_tests {
                 sender: "studio@x.test".into(),
                 block_reason: "",
                 is_junk: false,
+                failed_pictures: true,
+                enriched_policy: None,
             },
         );
-        assert!(v.ui.get_body_blocks() == blocks, "trust update must not reinstall body_blocks");
+        assert!(v.ui.get_body_blocks() == blocks, "trust/failed update must not reinstall body_blocks");
         assert!(!v.ui.get_blocked_pictures());
         assert!(v.ui.get_trusted_pictures());
+        assert!(v.ui.get_failed_pictures(), "single message-level failed_pictures banner flag updates");
         assert_eq!(v.ui.get_picture_block_reason(), "");
 
-        // 2. Unchanged show_detail keeps body_blocks and picture_version steady (no flicker).
-        let unchanged = v.w.selected.clone();
-        v.w.show_detail(0, unchanged, &v.ui).unwrap();
-        assert!(v.ui.get_body_blocks() == blocks);
-        assert_eq!(v.w.picture_version, ver);
-
-        // 3. Reclassifying folder, isJunk, or policy/auth evidence breaks same_body so
-        // previously loaded pictures are dropped and re-evaluated with the new state.
+        // 2. Policy-only record updates (Graph evidence enrichment, folder/isJunk/spam/label
+        // changes) do NOT clear rendered body_blocks to plain text (no flicker); instead
+        // show_detail keeps body_blocks steady while updating junk banner state and letting
+        // the fresh picture job atomically replace blocks if the decision tightened.
         for (label, mutate) in [
-            ("moved to Junk", Box::new(|m: &mut Value| { m["folder"] = json!("Junk"); }) as Box<dyn Fn(&mut Value)>),
+            ("Graph enrichment", Box::new(|m: &mut Value| {
+                m["policyEvidenceVersion"] = json!(crate::pictures::POLICY_EVIDENCE_VERSION);
+                m["authHeaders"] = json!([{"kind": "auth", "value": "spf=pass; dmarc=pass; compauth=pass"}]);
+            }) as Box<dyn Fn(&mut Value)>),
+            ("moved to Junk", Box::new(|m: &mut Value| { m["folder"] = json!("Junk"); })),
             ("isJunk set", Box::new(|m: &mut Value| { m["isJunk"] = json!(true); })),
-            ("spamFlag set", Box::new(|m: &mut Value| { m["spamFlag"] = json!("YES"); })),
-            ("exchangeScl set", Box::new(|m: &mut Value| { m["exchangeScl"] = json!(9); })),
-            ("authHeaders changed", Box::new(|m: &mut Value| {
-                m["authHeaders"] = json!([{"kind": "auth", "value": "mx.google.com; dmarc=fail"}]);
-            })),
             ("gmailLabels changed", Box::new(|m: &mut Value| { m["gmailLabels"] = json!(["\\Junk"]); })),
         ] {
-            // Re-install blocks before each policy-field mutation check.
-            v.w.picture_version = None;
-            crate::pictures::render_local_with_banner(
-                &mut v.w,
-                &v.ui,
-                &job_html,
-                crate::pictures::BannerState {
-                    blocked: false,
-                    trusted: false,
-                    known_sender: true,
-                    sender: "studio@x.test".into(),
-                    block_reason: "",
-                    is_junk: false,
-                },
-            );
-            assert!(v.w.picture_version.is_some(), "{label}");
-            assert_eq!(v.ui.get_body_blocks().row_count(), 1, "{label}");
-
             let mut mutated = v.w.selected.clone();
             mutate(&mut mutated);
             v.w.show_detail(0, mutated, &v.ui).unwrap();
-            assert!(v.w.picture_version.is_none(), "{label} must invalidate picture_version");
-            assert_eq!(v.ui.get_body_blocks().row_count(), 0, "{label} must drop prior body_blocks");
+            assert!(
+                v.ui.get_body_blocks() == blocks,
+                "{label} must NOT clear body_blocks to plain text (prevents flicker)"
+            );
+            assert_eq!(v.w.picture_version, ver, "{label} keeps steady picture_version until worker replaces it");
             if matches!(label, "moved to Junk" | "isJunk set" | "gmailLabels changed") {
                 assert!(v.ui.get_junk_message(), "{label} must mark junk_message");
                 assert_eq!(v.ui.get_picture_block_reason(), "junk", "{label} must show junk reason");
             }
         }
+    }
+
+    #[test]
+    fn one_time_consent_selection_advances_across_plain_text_intermediate_navigation() {
+        let mut msg_a = message("Has Image", "Alice", "2026-12-10T10:00:00Z", "<a@x>", "");
+        let html = r#"<img src="https://cdn.x.test/pic.png">"#;
+        msg_a["pictureHtml"] = json!(html);
+        msg_a["html"] = json!(html);
+        let msg_b = message("Plain Only", "Bob", "2026-12-10T09:00:00Z", "<b@x>", "");
+        let mut v = View::new(false, &[("a", msg_a), ("b", msg_b)]);
+        let job_a1 = v.picture_job.take().expect("message A emits a picture job");
+        let sel_a1 = job_a1.selection;
+
+        // Same-selection refresh on A keeps the same selection lifetime.
+        v.w.open_row(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        let job_a_refresh = v.picture_job.take().unwrap();
+        assert_eq!(job_a_refresh.selection, sel_a1, "same-selection refresh keeps selection id");
+
+        // Navigate to plain-text B (emits NO picture job!), then back to A.
+        v.w.pick(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert!(v.picture_job.take().is_none(), "plain-text B produces no picture job");
+        v.w.pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        let job_a2 = v.picture_job.take().unwrap();
+        assert!(
+            job_a2.selection > sel_a1,
+            "returning to A after plain-text B must advance selection lifetime ({} > {})",
+            job_a2.selection,
+            sel_a1
+        );
     }
 
     #[test]

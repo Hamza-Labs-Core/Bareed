@@ -597,7 +597,14 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 "sync" => {
                     let folders = imap::folders(&config, &mut c)?;
                     io.emit(&json!({"folders":folders}))?;
-                    imap::sync(io, &config, &mut c, &folders, &data["cursors"])?;
+                    imap::sync_with_options(
+                        io,
+                        &config,
+                        &mut c,
+                        &folders,
+                        &data["cursors"],
+                        data["policyBackfill"] == true,
+                    )?;
                     io.emit(&json!({"ok":true}))
                 }
                 _ => Err("Unknown provider operation.".into()),

@@ -8810,6 +8810,14 @@ fn graph_sync_requests_bounded_policy_headers_and_bumps_schema() {
                             "body": {"contentType": "html", "content": "<p>Hi<img src=\"https://cdn.vendor.test/px.png\"></p>"},
                             "receivedDateTime": "2026-12-14T10:01:00Z",
                             "isRead": false
+                        },
+                        {
+                            "id": "m-empty",
+                            "subject": "Empty headers initially",
+                            "from": {"emailAddress": {"name": "Contact", "address": "contact@vendor.test"}},
+                            "body": {"contentType": "html", "content": "<p>Hi<img src=\"https://cdn.vendor.test/px2.png\"></p>"},
+                            "receivedDateTime": "2026-12-14T10:02:00Z",
+                            "isRead": false
                         }
                     ],
                     "@odata.deltaLink": format!("{base}/v1.0/complete")
@@ -8825,7 +8833,7 @@ fn graph_sync_requests_bounded_policy_headers_and_bumps_schema() {
                     "singleValueExtendedProperties": [
                         {
                             "id": "String 0x007D",
-                            "value": "Authentication-Results: mail.protection.outlook.com; spf=pass; dkim=pass; dmarc=fail (p=REJECT)\r\nReceived: from evil.relay.test ([198.51.100.9]) by edge.protection.outlook.com\r\nX-MS-Exchange-Organization-SCL: -1\r\nX-Custom-Bloat: drop-me\r\n"
+                            "value": "Authentication-Results: spf=pass (sender IP is 198.51.100.9) smtp.mailfrom=bank.test; dkim=pass; dmarc=fail action=oreject header.from=bank.test; compauth=fail reason=001\r\nReceived: from evil.relay.test ([198.51.100.9]) by edge.protection.outlook.com\r\nX-MS-Exchange-Organization-SCL: -1\r\nX-Custom-Bloat: drop-me\r\n"
                         },
                         {
                             "id": "Integer 0x4076",
@@ -8845,16 +8853,20 @@ fn graph_sync_requests_bounded_policy_headers_and_bumps_schema() {
                 json!({
                     "id": "m-fallback",
                     "internetMessageHeaders": [
-                        {"name": "Authentication-Results", "value": "mail.protection.outlook.com; spf=pass; dkim=pass; dmarc=pass"}
+                        {"name": "Authentication-Results", "value": "spf=pass (sender IP is 209.85.221.42) smtp.mailfrom=vendor.test; dkim=pass; dmarc=pass action=none header.from=vendor.test; compauth=pass reason=100"}
                     ]
                 }),
             )
+        }
+        ("GET", "/v1.0/me/messages/m-empty") => {
+            seen_policy.lock().unwrap().push(query.to_owned());
+            (200, json!({"id": "m-empty", "internetMessageHeaders": []}))
         }
         _ => graph_error(404, "ErrorItemNotFound"),
     });
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(dir.path()).unwrap();
-    assert!(provider::graph::SYNC_SCHEMA_VERSION >= 3);
+    assert_eq!(provider::graph::SYNC_SCHEMA_VERSION, 2, "unchanged SYNC_FIELDS keeps schema version 2");
     let a = outlook_account(&s, &url);
     jobs::execute(&s, &a, json!({"op": "sync"})).unwrap();
     assert!(
@@ -8874,6 +8886,7 @@ fn graph_sync_requests_bounded_policy_headers_and_bumps_schema() {
             index: 0,
             part: 0,
             consent: None,
+            selection: 1,
             thread: String::new(),
         },
         1,
@@ -8915,6 +8928,7 @@ fn graph_sync_requests_bounded_policy_headers_and_bumps_schema() {
             index: 0,
             part: 0,
             consent: None,
+            selection: 1,
             thread: String::new(),
         },
         2,
@@ -8931,6 +8945,15 @@ fn graph_sync_requests_bounded_policy_headers_and_bumps_schema() {
         pictures::Decision::Block(pictures::BlockReason::AuthFailure)
     );
 
+    // Empty Graph response must NOT persist policyEvidenceVersion (stays retryable & fails closed before trust).
+    let id_empty = s.remote_id(&a, "m-empty").unwrap().unwrap();
+    assert!(jobs::policy_headers(&s, &a, &id_empty, (&epoch, 1)).is_err());
+    let empty_rec = s.record(&a, "Mail", &id_empty).unwrap();
+    assert!(
+        empty_rec.get("policyEvidenceVersion").is_none(),
+        "empty Graph header response must stay retryable"
+    );
+
     // Fallback when $expand=singleValueExtendedProperties returns HTTP 400 -> internetMessageHeaders succeeds.
     let id_fb = s.remote_id(&a, "m-fallback").unwrap().unwrap();
     let fb = jobs::policy_headers(&s, &a, &id_fb, (&epoch, 1)).unwrap();
@@ -8945,6 +8968,7 @@ fn graph_sync_requests_bounded_policy_headers_and_bumps_schema() {
             index: 0,
             part: 0,
             consent: None,
+            selection: 1,
             thread: String::new(),
         },
         3,
@@ -8998,6 +9022,7 @@ fn proton_body_cache_preserves_policy_headers_and_fails_closed_when_legacy() {
             index: 0,
             part: 0,
             consent: None,
+            selection: 1,
             thread: String::new(),
         },
         1,
@@ -9109,6 +9134,7 @@ fn reader_fails_closed_when_folder_role_is_unresolved() {
             index: 0,
             part: 0,
             consent: None,
+            selection: 1,
             thread: String::new(),
         },
         7,
@@ -9193,22 +9219,30 @@ fn reader_cancel_pictures_and_workspace_block_sender_and_not_junk_actions() {
         index: 0,
         part: 0,
         consent: None,
+        selection: 1,
         thread: String::new(),
     });
     assert!(reader.take(reader::Lane::Detail).is_some());
-    let _g2 = reader.request(reader::Query::Detail {
+    let g2 = reader.request(reader::Query::Detail {
         account: account.clone(),
         kind: "Mail".into(),
         id: "m2".into(),
         index: 0,
         part: 0,
         consent: None,
+        selection: 2,
         thread: String::new(),
     });
+    let pic_before = reader.picture_generation();
     reader.cancel_pictures();
     assert!(
-        reader.take(reader::Lane::Detail).is_none(),
-        "tightening privacy must cancel queued detail/picture generation {g1}"
+        reader.picture_generation() > pic_before,
+        "tightening privacy must advance picture cancellation epoch ({g1})"
+    );
+    let taken = reader.take(reader::Lane::Detail);
+    assert!(
+        taken.is_some_and(|(gen, _)| gen == g2),
+        "tightening privacy must NOT strand a pending Lane::Detail request"
     );
 
     // Verify Workspace handles Not junk (moves to Inbox with notJunk: true) and Junk UI state.

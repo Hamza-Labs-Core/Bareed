@@ -453,6 +453,7 @@ export component Desktop inherits Window {
     in property <[BodyBlock]> body-blocks;
     in property <bool> blocked-pictures;
     in property <bool> trusted-pictures;
+    in property <bool> failed-pictures;
     in property <bool> known-sender;
     in property <string> picture-sender;
     in property <string> picture-block-reason;
@@ -1527,6 +1528,13 @@ export component Desktop inherits Window {
                                 action1 => { root.cmd("Download pictures"); }
                                 action2 => { root.cmd("Always allow pictures"); }
                             }
+                            if root.focus-open && root.failed-pictures && !root.junk-message && !root.blocked-pictures: InfoBar {
+                                message: @tr("Some pictures couldn't be downloaded");
+                                rtl: root.rtl;
+                                action1-text: @tr("Retry");
+                                action1-hint: @tr("Retry downloading HTTPS pictures");
+                                action1 => { root.cmd("Download pictures"); }
+                            }
                             if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
                                 for block in root.body-blocks: HorizontalLayout {
                                     padding-top: block.gap * 1px;
@@ -1547,12 +1555,23 @@ export component Desktop inherits Window {
                                                 accessible-role:text;accessible-label:cell.label;
                                                 link-clicked(url)=>{ if (!root.junk-message) { root.open-link(url); } }
                                             }
-                                            if cell.failed: InfoBar {
-                                                message: @tr("Picture unavailable");
-                                                rtl: root.rtl;
-                                                action1-text: @tr("Retry");
-                                                action1-hint: @tr("Retry downloading HTTPS pictures");
-                                                action1 => { root.cmd("Download pictures"); }
+                                            if cell.failed: Rectangle {
+                                                height: 22px;
+                                                border-radius: 4px;
+                                                border-width: 1px;
+                                                border-color: Colors.edge;
+                                                background: Colors.list;
+                                                accessible-role: text;
+                                                accessible-label: @tr("Image unavailable");
+                                                HorizontalLayout {
+                                                    padding-left: 6px;
+                                                    padding-right: 6px;
+                                                    spacing: 5px;
+                                                    alignment: root.rtl ? end : start;
+                                                    if !root.rtl: Image { width: 12px; height: 12px; y: 5px; source: @image-url("icons/picture.svg"); colorize: Colors.muted; }
+                                                    Label { text: @tr("Image unavailable"); font-size: 11px; color: Colors.muted; }
+                                                    if root.rtl: Image { width: 12px; height: 12px; y: 5px; source: @image-url("icons/picture.svg"); colorize: Colors.muted; }
+                                                }
                                             }
                                             if cell.picture.width > 0: Image {
                                                 source:cell.picture; image-fit:contain;

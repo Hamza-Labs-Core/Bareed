@@ -1104,7 +1104,12 @@ fn start() -> Result<()> {
                                     (_, Some(on), _, _, _) => settings_store.set_conversations_view(on == "1"),
                                     (_, _, Some(on), _, _) => settings_store.set_focused_inbox(on == "1"),
                                     (_, _, _, Some(v), _) => settings_store.set_calendar_view(calendar::CalendarView::parse(v)),
-                                    (_, _, _, _, Some(on)) => settings_store.set_ask_before_pictures(on == "1"),
+                                    (_, _, _, _, Some(rest)) => {
+                                        let mut parts = rest.splitn(2, ':');
+                                        let on = parts.next() == Some("1");
+                                        let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                        settings_store.persist_ask_before_pictures(on, rev)
+                                    }
                                     _ => settings_store.set_theme(&mode),
                                 };
                                 if let Err(error) = saved {
@@ -1221,13 +1226,16 @@ fn start() -> Result<()> {
             if let Some(ui) = weak.upgrade() {
                 if !workspace_available(&ui) { return; }
                 ui.set_ask_before_pictures(on);
-                if let Some(store) = live_store.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                    store.publish_ask_before_pictures(on);
-                }
+                let rev = live_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|store| store.publish_ask_before_pictures(on))
+                    .unwrap_or(0);
                 if on {
                     with_state(|w| w.cancel_pending_pictures());
                 }
-                let _ = theme_tx.send(format!("ask-pictures:{}", u8::from(on)));
+                let _ = theme_tx.send(format!("ask-pictures:{}:{rev}", u8::from(on)));
             }
         }
     });

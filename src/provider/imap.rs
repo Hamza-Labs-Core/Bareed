@@ -844,7 +844,22 @@ fn body_batches<'a>(mut rest: &'a [u32], sizes: &'a BTreeMap<u32, Fetched>) -> i
 }
 
 /// Streams every folder to the desktop process, asking which bodies it lacks.
+#[cfg(test)]
 pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursors: &Value) -> Result<()> {
+    sync_with_options(io, config, c, folders, cursors, false)
+}
+
+/// Streams every folder to the desktop process. When `policy_backfill` is true,
+/// unchanged-MODSEQ folders are still scanned so cached messages lacking current
+/// picture-policy header evidence are backfilled before the marker advances.
+pub fn sync_with_options(
+    io: &mut Io,
+    config: &Value,
+    c: &mut Imap,
+    folders: &[Value],
+    cursors: &Value,
+    policy_backfill: bool,
+) -> Result<()> {
     let proton = config["provider"] == "proton";
     let mut labels = Sha256::new();
     // Bridge exposes each label as another mailbox. Ask the parent for
@@ -951,7 +966,7 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         let unchanged = if !proton && !resume && meta.modseq.is_some() {
             json!({"validity":validity,"modseq":meta.modseq,"exists":high,"keywords":keywords})
         } else { Value::Null };
-        if !unchanged.is_null() && scan == &unchanged && cached.is_some() {
+        if !policy_backfill && !unchanged.is_null() && scan == &unchanged && cached.is_some() {
             continue;
         }
         let old_top = scan["top"].as_u64().unwrap_or_default();
@@ -1159,6 +1174,31 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     if kind == "move" {
         if !c.has("MOVE") || !c.has("UIDPLUS") {
             return Err("This server lacks MOVE or UIDPLUS. Move the message in webmail.".into());
+        }
+        if action["notJunk"] == true && !meta.readonly {
+            // Clear server-side junk keywords (e.g. $Junk, Junk, Spam) before
+            // moving so the message does not come back marked as junk on sync.
+            let any_keyword = allows_arbitrary_keywords(&meta.permanent_flags);
+            for kw in existing_flags
+                .iter()
+                .filter(|f| crate::pictures::is_junk_label(f))
+            {
+                let supported = any_keyword
+                    || meta
+                        .permanent_flags
+                        .iter()
+                        .any(|pf| pf.eq_ignore_ascii_case(kw));
+                if !supported {
+                    continue;
+                }
+                match c.store(uid, false, kw) {
+                    Ok(_) => {}
+                    Err(e)
+                        if e.downcast_ref::<Refused>()
+                            .is_some_and(|r| r.keyword_denied() || r.vanished()) => {}
+                    Err(e) => return Err(e),
+                }
+            }
         }
         let Some((v, new)) = c.move_to(uid, &value)? else {
             return Err("Move was submitted without a destination UID. Check the destination folder.".into());

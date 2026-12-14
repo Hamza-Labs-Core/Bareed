@@ -38,6 +38,9 @@ pub enum Query {
         index: usize,
         part: usize,
         consent: Option<(String, String)>,
+        /// Monotonic selection lifetime; advances on every navigation so
+        /// one-time picture consent never survives plain-text or coalesced visits.
+        selection: u64,
         /// The conversation to list with the message; empty for none.
         thread: String,
     },
@@ -94,6 +97,9 @@ impl Query {
 pub struct Generations {
     list: AtomicU64,
     detail: Arc<AtomicU64>,
+    /// Separate picture cancellation counter so tightening Privacy cancels
+    /// in-flight/queued picture loads without stranding a pending Detail read.
+    pictures: Arc<AtomicU64>,
 }
 impl Generations {
     /// The generation of a new request in `lane`, superseding older ones.
@@ -103,6 +109,14 @@ impl Generations {
             Lane::Detail => detail,
             Lane::List => self.list.fetch_add(1, Ordering::AcqRel) + 1,
         }
+    }
+    /// Advances only the picture-cancellation generation, leaving pending
+    /// `Lane::Detail` and `Lane::List` reads intact.
+    pub fn cancel_pictures(&self) -> u64 {
+        self.pictures.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    pub fn picture_epoch(&self) -> Arc<AtomicU64> {
+        self.pictures.clone()
     }
     /// Whether `generation` is still the newest request of `lane`.
     pub fn current(&self, lane: Lane, generation: u64) -> bool {
@@ -146,8 +160,12 @@ impl Drop for Reader {
 impl Reader {
     pub fn new(store: Arc<Store>, ui: slint::Weak<Desktop>) -> Self {
         let generations = Arc::new(Generations::default());
-        let (pictures, picture_thread) =
-            crate::pictures::Worker::new(store.clone(), ui.clone(), generations.detail_epoch());
+        let (pictures, picture_thread) = crate::pictures::Worker::new(
+            store.clone(),
+            ui.clone(),
+            generations.detail_epoch(),
+            generations.picture_epoch(),
+        );
         let mut threads = vec![picture_thread];
         let mut lane = |lane: Lane, dispatcher: Option<crate::pictures::Worker>| {
             let (wake, rx) = mpsc::sync_channel(1);
@@ -158,11 +176,13 @@ impl Reader {
                 while rx.recv().is_ok() {
                     let job = requests.lock().unwrap_or_else(|e| e.into_inner()).take();
                     let Some((generation, request)) = job else { continue };
+                    let picture_generation = current.pictures.load(Ordering::Acquire);
                     let mut picture_job = None;
                     let result = read_selected(
                         &store,
                         request,
                         generation,
+                        picture_generation,
                         &mut picture_job,
                         Some(&current.detail),
                         || !current.current(lane, generation),
@@ -204,12 +224,17 @@ impl Reader {
             None => Ok(()),
         }
     }
-    /// Cancels any in-flight or queued picture load (e.g. when privacy is tightened).
+    /// Cancels any in-flight or queued picture load (e.g. when privacy is tightened)
+    /// without advancing `Lane::Detail`, so a pending detail read is never stranded.
     pub fn cancel_pictures(&self) {
-        self.generations.next(Lane::Detail);
+        self.generations.cancel_pictures();
         if let Some(pictures) = &self.pictures {
             pictures.cancel();
         }
+    }
+    #[cfg(test)]
+    pub fn picture_generation(&self) -> u64 {
+        self.generations.pictures.load(Ordering::Acquire)
     }
     /// Asks for a read; returns its generation, which the answer carries
     /// back to the workspace.
@@ -278,12 +303,13 @@ pub(crate) fn read(
     job: &mut Option<crate::pictures::Request>,
     cancelled: impl Fn() -> bool,
 ) -> Result<Data> {
-    read_selected(store, q, generation, job, None, cancelled)
+    read_selected(store, q, generation, 0, job, None, cancelled)
 }
 fn read_selected(
     store: &Store,
     q: Query,
     generation: u64,
+    picture_generation: u64,
     job: &mut Option<crate::pictures::Request>,
     epoch: Option<&Arc<AtomicU64>>,
     cancelled: impl Fn() -> bool,
@@ -322,6 +348,7 @@ fn read_selected(
             index,
             part,
             consent,
+            selection,
             thread,
         } => {
             let mut record = store.record(&account, &kind, &id)?;
@@ -397,21 +424,29 @@ fn read_selected(
                             let provider = store
                                 .receiving_provider(&account)
                                 .unwrap_or(crate::pictures::ReceivingProvider::Generic);
-                            let policy = crate::pictures::policy_input_from_map(
+                            let mut policy = crate::pictures::policy_input_from_map(
                                 &account,
                                 fields,
                                 folder_role.as_deref(),
                                 provider,
                                 check_html,
                             );
+                            let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
+                                .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+                            policy.own_sender = store.is_own_address(&account, &sender).unwrap_or(false);
                             let html = pictures;
                             use sha2::{Digest, Sha256};
                             fields.insert("pictureKey".into(), Value::String(format!("{:x}", Sha256::digest(html.as_bytes()))));
-                            let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
-                                .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
                             let permission = consent.is_some_and(|(message, from)| message == id && from == sender);
                             *job = Some(crate::pictures::Request {
-                                account, id, sender, html, generation, files: files.unwrap_or_default(),
+                                account,
+                                id,
+                                sender,
+                                html,
+                                generation,
+                                picture_generation,
+                                selection,
+                                files: files.unwrap_or_default(),
                                 policy,
                                 once: permission,
                             });
@@ -615,7 +650,7 @@ mod tests {
         let mut job = None;
         let result = read(&store, Query::Detail {
             account: "a".into(), kind: "Mail".into(), id: "m".into(),
-            index: 0, part: 0, consent: None, thread: String::new(),
+            index: 0, part: 0, consent: None, selection: 1, thread: String::new(),
         }, 42, &mut job, || false).unwrap();
         let job = job.unwrap();
         assert_eq!(job.generation, 42);
@@ -641,7 +676,7 @@ mod tests {
             let mut job = None;
             read(&store, Query::Detail {
                 account: "a".into(), kind: "Mail".into(), id: id.into(),
-                index: 0, part: 0, consent: None, thread: String::new(),
+                index: 0, part: 0, consent: None, selection: 1, thread: String::new(),
             }, 42, &mut job, || false).unwrap();
             assert_eq!(job.is_some(), expected, "{id}");
         }
@@ -670,7 +705,7 @@ mod tests {
         let store = Arc::new(Store::open(tmp.path()).unwrap());
         let mut reader = Reader::new(store.clone(), slint::Weak::default());
         // Both lanes have run a read (answered to no window).
-        reader.request(Query::Detail { account: "a".into(), kind: "Mail".into(), id: "x".into(), index: 0, part: 0, consent: None, thread: String::new() });
+        reader.request(Query::Detail { account: "a".into(), kind: "Mail".into(), id: "x".into(), index: 0, part: 0, consent: None, selection: 1, thread: String::new() });
         reader.request(Query::Month { account: "a".into(), anchor: chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), query: String::new() });
         let threads = reader.take_threads();
         assert_eq!(threads.len(), 3);
@@ -719,6 +754,7 @@ mod tests {
             index: 0,
             part: 0,
             consent: None,
+            selection: 1,
             thread: String::new(),
         });
         assert!(reader.generations.current(Lane::List, list_gen));

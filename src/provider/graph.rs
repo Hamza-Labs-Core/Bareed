@@ -15,7 +15,7 @@ isRead,flag,categories,importance,hasAttachments,internetMessageId,conversationI
 /// Version of `SYNC_FIELDS`. Bump whenever fields are added to `SYNC_FIELDS`
 /// so saved Graph delta URLs (which encode the old `$select` server-side) are
 /// dropped and the next sync re-selects the new fields.
-pub const SYNC_SCHEMA_VERSION: u32 = 3;
+pub const SYNC_SCHEMA_VERSION: u32 = 2;
 /// A message whose request, files in base64 included, stays under this
 /// travels in one Graph request (Graph refuses bodies over about 4 MB);
 /// larger ones go through a draft.
@@ -652,7 +652,7 @@ impl Graph {
         };
         let mut patch = json!({});
         if !extract_policy_headers(&msg, &mut patch) {
-            crate::pictures::apply_policy_headers(&mut patch, std::iter::empty::<(&str, &str)>());
+            return Err("Microsoft did not return message policy headers.".into());
         }
         Ok(patch)
     }
@@ -1553,14 +1553,12 @@ fn html_body(m: &mut Value) {
 fn extract_policy_headers(source: &Value, target: &mut Value) -> bool {
     let mut pairs: Vec<(String, String)> = Vec::new();
     let mut mapi_scl: Option<i64> = None;
-    let mut had_source = false;
 
     if let Some(props) = source["singleValueExtendedProperties"].as_array() {
         for prop in props {
             let id = prop["id"].as_str().unwrap_or("").trim();
             if id.eq_ignore_ascii_case("String 0x007D") || id.eq_ignore_ascii_case("String 0x7D") {
                 if let Some(raw_headers) = prop["value"].as_str().filter(|s| !s.trim().is_empty()) {
-                    had_source = true;
                     let mut raw = raw_headers.as_bytes().to_vec();
                     raw.extend_from_slice(b"\r\n\r\n");
                     if let Some(parsed) = mail_parser::MessageParser::default().parse_headers(&raw) {
@@ -1580,7 +1578,6 @@ fn extract_policy_headers(source: &Value, target: &mut Value) -> bool {
                     .as_i64()
                     .or_else(|| prop["value"].as_str().and_then(|s| s.trim().parse::<i64>().ok()));
                 if let Some(scl) = parsed {
-                    had_source = true;
                     mapi_scl = Some(scl);
                 }
             }
@@ -1589,16 +1586,17 @@ fn extract_policy_headers(source: &Value, target: &mut Value) -> bool {
 
     if pairs.is_empty() {
         if let Some(headers) = source["internetMessageHeaders"].as_array() {
-            had_source = true;
             for h in headers {
                 if let (Some(n), Some(v)) = (h.get("name").and_then(Value::as_str), h.get("value").and_then(Value::as_str)) {
-                    pairs.push((n.to_owned(), v.to_owned()));
+                    if !v.trim().is_empty() {
+                        pairs.push((n.to_owned(), v.to_owned()));
+                    }
                 }
             }
         }
     }
 
-    if !had_source {
+    if pairs.is_empty() && mapi_scl.is_none() {
         return false;
     }
 

@@ -2892,3 +2892,76 @@ fn large_sync_condstore_validity_reset_prunes_flushed_move_before_unchanged_skip
     assert!(!state.lock().unwrap().commands.iter().any(|cmd| cmd.starts_with("UID SEARCH")));
     assert_eq!(s.mail(&a, "INBOX", "", 0, false, false, &|| false).unwrap().len(), 2);
 }
+
+#[test]
+fn imap_policy_backfill_scans_unchanged_modseq_folder_and_not_junk_clears_server_keyword() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        allow_keywords: true,
+        modseq: Some(777),
+        keywords: std::collections::BTreeSet::from(["$Junk".into()]),
+        ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), state.clone());
+    let config = json!({"provider": "imap"});
+    let mut c =
+        imap::Imap::connect("127.0.0.1", port, "STARTTLS", net::pinned_tls(&cert.pem).unwrap())
+            .unwrap();
+    c.login("user", "pw").unwrap();
+
+    // Build a matching completed scan cursor for INBOX with modseq=777.
+    let cursor = json!({
+        "INBOX": {
+            "validity": 42,
+            "keywords": true,
+            "rights": {"validity": 42, "writable": true},
+            "checkedAt": chrono::Utc::now().timestamp(),
+            "scan": {"validity": 42, "modseq": 777, "exists": 1, "keywords": true}
+        }
+    });
+
+    // Normal sync skips unchanged-MODSEQ INBOX without emitting heads.
+    let (mut io, out) = capture(&[]);
+    imap::sync(&mut io, &config, &mut c, &[json!({"id": "INBOX"})], &cursor).unwrap();
+    assert!(
+        !events(&out).iter().any(|e| e["heads"].is_array()),
+        "normal sync skips unchanged-MODSEQ folder"
+    );
+
+    // Policy backfill MUST scan unchanged-MODSEQ INBOX and emit heads so legacy bodies
+    // missing policyEvidenceVersion are refetched before picture-sync v2 is marked.
+    let (mut io, out) = capture(&[json!([])]);
+    imap::sync_with_options(
+        &mut io,
+        &config,
+        &mut c,
+        &[json!({"id": "INBOX"})],
+        &cursor,
+        true,
+    )
+    .unwrap();
+    assert!(
+        events(&out).iter().any(|e| e["heads"].is_array()),
+        "policy backfill must scan unchanged-MODSEQ folder"
+    );
+
+    // Not junk on IMAP clears server-side $Junk keyword before moving.
+    let remote = imap::remote_key("INBOX", 42, 7);
+    let reply = imap::apply(
+        &config,
+        &mut c,
+        &remote,
+        &json!({"type": "move", "value": "Archive", "notJunk": true}),
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert!(!reply["remote"].as_str().unwrap_or("").is_empty());
+    let srv = state.lock().unwrap();
+    assert!(
+        srv.stored.iter().any(|cmd| cmd.contains("-FLAGS ($Junk)")),
+        "Not junk must clear $Junk on the server before moving: {:?}",
+        srv.stored
+    );
+    assert_eq!(srv.moved_to.as_deref(), Some("Archive"));
+    c.logout();
+}
