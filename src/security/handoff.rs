@@ -35,17 +35,52 @@ pub fn notice(kept: bool) -> &'static str {
 
 struct Sweep {
     started: Instant,
+    limit: Duration,
     kept: bool,
 }
 impl Sweep {
     fn new() -> Self {
         Self {
             started: Instant::now(),
+            limit: LIMIT,
             kept: false,
         }
     }
     fn expired(&self) -> bool {
-        self.started.elapsed() >= LIMIT
+        self.started.elapsed() >= self.limit
+    }
+
+    // A scanner can briefly prevent the exclusive open required for deletion.
+    // Retry only sharing violations, keeping the same checks and sweep budget.
+    #[cfg(windows)]
+    fn retry_sharing(&self, mut open: impl FnMut() -> Result<File>) -> Result<File> {
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        let mut result = open();
+        for ms in [5, 10, 20, 40] {
+            let Err(error) = &result else { break };
+            let delay = Duration::from_millis(ms);
+            if error
+                .downcast_ref::<std::io::Error>()
+                .and_then(|e| e.raw_os_error())
+                != Some(ERROR_SHARING_VIOLATION as i32)
+                || self.started.elapsed() + delay >= self.limit
+            {
+                break;
+            }
+            std::thread::sleep(delay);
+            if self.expired() {
+                break;
+            }
+            result = open();
+        }
+        result
+    }
+
+    fn open_private(&self, path: &Path, delete: bool) -> Result<File> {
+        #[cfg(windows)]
+        return self.retry_sharing(|| read_private(path, delete));
+        #[cfg(unix)]
+        read_private(path, delete)
     }
     fn changed(&mut self, path: &Path) {
         static REPORTED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
@@ -437,7 +472,8 @@ enum Policy<'a> {
 fn remove_copy(path: &Path, attachment: bool, policy: Policy, sweep: &mut Sweep) -> Result<bool> {
     let record = path.with_extension("sha256");
     let mut bytes = [0; 72];
-    if read_private(&record, false)
+    if sweep
+        .open_private(&record, false)
         .and_then(|mut f| Ok(f.read_exact(&mut bytes)?))
         .is_err()
     {
@@ -456,7 +492,7 @@ fn remove_copy(path: &Path, attachment: bool, policy: Policy, sweep: &mut Sweep)
         Policy::Abandoned => crate::print::PRINT_LIFETIME,
         _ => Duration::ZERO,
     };
-    let mut file = read_private(path, true)?;
+    let mut file = sweep.open_private(path, true)?;
     let meta = file.metadata()?;
     if !age.is_zero() && !meta.modified()?.elapsed().is_ok_and(|d| d >= age) {
         return Ok(false);
@@ -848,12 +884,44 @@ mod tests {
     fn abandoned_soon(path: &Path, root: &Path) -> Session {
         (0..100)
             .find_map(|_| {
-                Session::abandoned(path.to_path_buf(), root).ok().or_else(|| {
-                    std::thread::sleep(Duration::from_millis(20));
-                    None
-                })
+                Session::abandoned(path.to_path_buf(), root)
+                    .ok()
+                    .or_else(|| {
+                        std::thread::sleep(Duration::from_millis(20));
+                        None
+                    })
             })
             .expect("the lease comes free")
+    }
+
+    // Policy assertions must not depend on scheduling within the worker's 250 ms slice.
+    fn policy_sweep() -> Sweep {
+        Sweep {
+            limit: Duration::MAX,
+            ..Sweep::new()
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transient_reader_releases_print_before_retry() {
+        let base = tempfile::tempdir().unwrap();
+        let session = Session::new(base.path(), &base.path().join("profile")).unwrap();
+        let print = session.write("acct", "html", b"mail").unwrap();
+        let mut reader = Some(File::open(&print).unwrap());
+        let mut attempts = 0;
+        let file = policy_sweep()
+            .retry_sharing(|| {
+                attempts += 1;
+                let result = read_private(&print, true);
+                drop(reader.take());
+                result
+            })
+            .unwrap();
+        assert!(attempts > 1);
+        drop(file);
+        session.finish(Policy::Exit, &mut policy_sweep());
+        assert!(!print.try_exists().unwrap());
     }
 
     #[test]
@@ -876,17 +944,18 @@ mod tests {
         };
         #[cfg(windows)]
         assert!(read_private(&file, true).is_err());
-        session.finish(Policy::Exit, &mut Sweep::new());
-        assert!(!print.exists() && file.exists());
+        session.finish(Policy::Exit, &mut policy_sweep());
+        assert!(!print.try_exists().unwrap());
+        assert!(file.try_exists().unwrap());
         #[cfg(windows)]
         drop(viewer);
         let abandoned = abandoned_soon(&path, &root);
         assert!(!abandoned
-            .clean(Policy::Abandoned, &mut Sweep::new())
+            .clean(Policy::Abandoned, &mut policy_sweep())
             .unwrap());
         assert!(file.exists());
 
-        abandoned.finish(Policy::Account("acct"), &mut Sweep::new());
-        assert!(!file.exists());
+        abandoned.finish(Policy::Account("acct"), &mut policy_sweep());
+        assert!(!file.try_exists().unwrap());
     }
 }
