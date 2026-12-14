@@ -63,39 +63,40 @@ pub(super) fn query(q: &str) -> Vec<(String, String)> {
 }
 /// What the browser tab shows when the provider sends it back to Bareed.
 #[derive(Clone, Copy)]
-enum Outcome {
+pub(crate) enum Outcome {
     Received,
     Stopped,
     Unknown,
 }
 /// A small self-contained page: no scripts, no outside requests, light and
 /// dark, in Bareed's colours.
-fn sign_in_page(provider: &str, outcome: Outcome, reason: &str) -> String {
+pub(crate) fn sign_in_page(provider: &str, outcome: Outcome, reason: &str) -> String {
     let escape = |t: &str| {
         t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
     };
     let (mark, title, text) = match outcome {
         Outcome::Received => (
             "<path d='M7 12.5l3.2 3.2L17 9' fill='none' stroke='currentColor' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/>",
-            "Sign-in received",
-            "You can close this tab and go back to Bareed to check whether your mailbox was added.".to_owned(),
+            crate::i18n::tr("Sign-in received"),
+            crate::i18n::tr("You can close this tab and go back to Bareed to check whether your mailbox was added.").to_owned(),
         ),
         Outcome::Stopped => (
             "<path d='M8.5 8.5l7 7M15.5 8.5l-7 7' fill='none' stroke='currentColor' stroke-width='2.4' stroke-linecap='round'/>",
-            "Sign-in didn't finish",
+            crate::i18n::tr("Sign-in didn't finish"),
             if reason.is_empty() {
-                "Nothing was changed. Close this tab, go back to Bareed and try again.".to_owned()
+                crate::i18n::tr("Nothing was changed. Close this tab, go back to Bareed and try again.").to_owned()
             } else {
-                format!(
-                    "{provider} said: <q>{}</q><br>Nothing was changed. Close this tab, go back to Bareed and try again.",
-                    escape(reason)
+                crate::i18n::tr2(
+                    "{} said: <q>{}</q><br>Nothing was changed. Close this tab, go back to Bareed and try again.",
+                    &provider,
+                    &escape(reason),
                 )
             },
         ),
         Outcome::Unknown => (
             "<path d='M12 7.5v5.5M12 16.5v.1' fill='none' stroke='currentColor' stroke-width='2.4' stroke-linecap='round'/>",
-            "This page isn't part of the current sign-in",
-            "It may come from an older sign-in. Close this tab and use the one Bareed opened most recently.".to_owned(),
+            crate::i18n::tr("This page isn't part of the current sign-in"),
+            crate::i18n::tr("It may come from an older sign-in. Close this tab and use the one Bareed opened most recently.").to_owned(),
         ),
     };
     let tone = match outcome {
@@ -104,9 +105,14 @@ fn sign_in_page(provider: &str, outcome: Outcome, reason: &str) -> String {
         Outcome::Unknown => "info",
     };
     let logo = include_str!("../../website/logo-small.svg");
+    let lang = crate::i18n::current_lang();
+    let html_lang = lang.code();
+    let html_dir = lang.html_dir();
+    let app_name = crate::i18n::tr("Bareed");
+    let footer = crate::i18n::tr1("Bareed never sees your {} password.", &provider);
     format!(
-        "<!doctype html><html lang=en><meta charset=utf-8>\
-<meta name=viewport content='width=device-width,initial-scale=1'><title>{title} - Bareed</title>\
+        "<!doctype html><html lang={html_lang} dir={html_dir}><meta charset=utf-8>\
+<meta name=viewport content='width=device-width,initial-scale=1'><title>{title} - {app_name}</title>\
 <style>\
 :root{{color-scheme:light dark;--paper:#fff;--page:#eeecf2;--ink:#0a090d;--body:#2c2a31;--edge:#bcb6c8;--ok:#0d7a3e;--bad:#b3261e;--info:#2a00e0}}\
 @media (prefers-color-scheme:dark){{:root{{--paper:#211f28;--page:#17161c;--ink:#f8f6fc;--body:#e0dce8;--edge:#55505f;--ok:#5fd58e;--bad:#ff8a80;--info:#b3a2ff}}}}\
@@ -120,9 +126,9 @@ box-shadow:0 12px 40px rgba(20,10,60,.12)}}\
 background:color-mix(in srgb,var(--{tone}) 14%,transparent);border:2px solid var(--{tone})}}\
 .mark svg{{width:36px;height:36px}}h1{{font-size:22px;margin:0 0 10px}}p{{margin:0;color:var(--body)}}\
 q{{font-style:italic}}small{{display:block;margin-top:22px;color:var(--body);font-size:13px}}\
-</style><main role=main><div class=brand aria-hidden=true>{logo}<span>Bareed</span></div>\
+</style><main role=main><div class=brand aria-hidden=true>{logo}<span>{app_name}</span></div>\
 <div class=mark aria-hidden=true><svg viewBox='0 0 24 24'>{mark}</svg></div>\
-<h1>{title}</h1><p>{text}</p><small>Bareed never sees your {provider} password.</small></main></html>"
+<h1>{title}</h1><p>{text}</p><small>{footer}</small></main></html>"
     )
 }
 fn page(provider: &str, stream: &mut TcpStream, status: &str, outcome: Outcome, reason: &str) {
@@ -294,7 +300,13 @@ pub(super) fn exchange(env: &Env, endpoint: &str, provider: &str, expired: &str,
         }
         let detail = val(&body, "/error_description");
         let detail = detail.lines().next().unwrap_or("");
-        return Err(format!("{provider} sign-in failed (HTTP {status}). {detail}").trim().to_owned().into());
+        return Err(crate::i18n::tr_fmt(
+            "{} sign-in failed (HTTP {}). {}",
+            &[&provider, &status, &detail],
+        )
+        .trim()
+        .to_owned()
+        .into());
     }
     Ok(body)
 }
@@ -311,7 +323,8 @@ pub(super) fn credentials(token: &Value, previous_refresh: Option<&str>) -> Resu
 }
 fn client_id(config: &Value) -> Result<String> {
     let id = val(config, "/clientId");
-    uuid::Uuid::parse_str(&id).map_err(|_| "Microsoft sign-in isn't available in this build of Bareed yet.")?;
+    uuid::Uuid::parse_str(&id)
+        .map_err(|_| crate::i18n::tr("Microsoft sign-in isn't available in this build of Bareed yet."))?;
     Ok(id)
 }
 /// Passed only on the private provider pipe, never saved in account settings.
@@ -343,7 +356,13 @@ fn loopback(microsoft: bool, mut bind_v6: impl FnMut(u16) -> std::io::Result<Tcp
         match bind_v6(v4.local_addr()?.port()) {
             Ok(v6) => return Ok(vec![v4, v6]),
             Err(e) if ipv6_unavailable(&e) => return Ok(vec![v4]),
-            Err(e) if retries == 0 => return Err(format!("Could not listen on both localhost addresses for Microsoft sign-in. {e}").into()),
+            Err(e) if retries == 0 => {
+                return Err(crate::i18n::tr1(
+                    "Could not listen on both localhost addresses for Microsoft sign-in. {}",
+                    &e,
+                )
+                .into());
+            }
             Err(_) => {
                 // Hold the old socket until the OS has allocated a different port.
                 v4 = TcpListener::bind(("127.0.0.1", 0))?;
@@ -384,7 +403,7 @@ pub(super) fn authorize(env: &Env, provider: &str, endpoint: &str, client: &str,
         url.push_str(&format!("&login_hint={}", enc(hint.trim())));
     }
     if cancelled() {
-        return Err("Sign-in was cancelled.".into());
+        return Err(crate::i18n::tr("Sign-in was cancelled.").into());
     }
     // ShellExecute may wait for an existing browser. Service the listener
     // and honor Cancel even while the OS is still opening the URL.
@@ -439,7 +458,7 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
         (Some(u), Some(t)) => format!("{u}.{t}"),
         _ => match (id["oid"].as_str(), id["tid"].as_str()) {
             (Some(o), Some(t)) => format!("{o}.{t}"),
-            _ => return Err("Microsoft did not identify the account.".into()),
+            _ => return Err(crate::i18n::tr("Microsoft did not identify the account.").into()),
         },
     };
     let mut email = val(&id, "/preferred_username");
@@ -452,7 +471,7 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
             .unwrap_or_default();
     }
     if email.is_empty() {
-        return Err("Microsoft did not share this account's address.".into());
+        return Err(crate::i18n::tr("Microsoft did not share this account's address.").into());
     }
     let mut out = config.clone();
     let o = out.as_object_mut().ok_or("Invalid account settings.")?;

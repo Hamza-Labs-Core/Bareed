@@ -1648,7 +1648,7 @@ msgid "Found settings published by {}. Enter your password."
 msgstr "تم العثور على الإعدادات المنشورة من {}. أدخل كلمة المرور."
 
 msgid "Couldn't find settings for this address automatically. These are common defaults; check them with your email provider."
-msgstr "تعذر العثور على إعدادات هذا العنوان تلقائيًا. هذه إعدادات افتراضية شائعة؛ تحقق منها مع مزوّد البريد الإلكتروني."
+msgstr "تعذّر العثور على إعدادات هذا العنوان تلقائيًا. هذه إعدادات افتراضية شائعة؛ تحقق منها مع مزوّد البريد الإلكتروني."
 
 msgid "Gmail: enter a Google app password (Google Account → Security → 2-Step Verification → App passwords at myaccount.google.com/apppasswords). Your normal Google password won't work here."
 msgstr "Gmail: أدخل كلمة مرور تطبيق Google (حساب Google ← الأمان ← التحقق بخطوتين ← كلمات مرور التطبيقات عبر myaccount.google.com/apppasswords). كلمة مرور Google العادية لن تعمل هنا."
@@ -1772,7 +1772,7 @@ msgid "Bareed Setup is waiting to update. Finish sign-in or choose Cancel."
 msgstr "مثبّت بريد بانتظار التحديث. أكمل تسجيل الدخول أو اختر إلغاء."
 
 msgid "Could not start sign-in. Try again shortly."
-msgstr "تعذر بدء تسجيل الدخول. حاول مرة أخرى بعد قليل."
+msgstr "تعذّر بدء تسجيل الدخول. حاول مرة أخرى بعد قليل."
 
 msgid "Waiting for sign-in in your browser. Choose Cancel to stop."
 msgstr "بانتظار تسجيل الدخول في المتصفح. اختر إلغاء للإيقاف."
@@ -1790,10 +1790,68 @@ msgid "The mail provider closed before confirming sign-in."
 msgstr "أغلق مزوّد البريد الاتصال قبل تأكيد تسجيل الدخول."
 
 msgid "Could not open your web browser."
-msgstr "تعذر فتح متصفح الويب."
+msgstr "تعذّر فتح متصفح الويب."
 
 msgid "{} sign-in did not complete in time. Try again."
 msgstr "لم يكتمل تسجيل الدخول إلى {} في الوقت المحدد. حاول مرة أخرى."
 
 msgid "{} sign-in did not complete: {}"
 msgstr "لم يكتمل تسجيل الدخول إلى {}: {}"
+
+# --- Browser OAuth Confirmation Page & Errors ---
+msgid "Sign-in received"
+msgstr "تم استلام تسجيل الدخول"
+
+msgid "You can close this tab and go back to Bareed to check whether your mailbox was added."
+msgstr "يمكنك إغلاق علامة التبويب هذه والعودة إلى بريد للتحقق من إضافة صندوق البريد."
+
+msgid "Sign-in didn't finish"
+msgstr "لم يكتمل تسجيل الدخول"
+
+msgid "Nothing was changed. Close this tab, go back to Bareed and try again."
+msgstr "لم يتغير شيء. أغلق علامة التبويب هذه وعُد إلى بريد وحاول مرة أخرى."
+
+msgid "{} said: <q>{}</q><br>Nothing was changed. Close this tab, go back to Bareed and try again."
+msgstr "أفاد {}: <q>{}</q><br>لم يتغير شيء. أغلق علامة التبويب هذه وعُد إلى بريد وحاول مرة أخرى."
+
+msgid "This page isn't part of the current sign-in"
+msgstr "هذه الصفحة ليست جزءًا من عملية تسجيل الدخول الحالية"
+
+msgid "It may come from an older sign-in. Close this tab and use the one Bareed opened most recently."
+msgstr "قد تكون من محاولة تسجيل دخول سابقة. أغلق علامة التبويب هذه واستخدم أحدث صفحة فتحها بريد."
+
+msgid "Bareed never sees your {} password."
+msgstr "لا يطّلع بريد أبدًا على كلمة مرور {} الخاصة بك."
+
+msgid "{} sign-in failed (HTTP {}). {}"
+msgstr "فشل تسجيل الدخول إلى {} (HTTP {}). {}"
+
+msgid "Microsoft sign-in isn't available in this build of Bareed yet."
+msgstr "تسجيل الدخول عبر Microsoft غير متوفر في هذا الإصدار من بريد بعد."
+
+msgid "Could not listen on both localhost addresses for Microsoft sign-in. {}"
+msgstr "تعذّر الاستماع على عنوانَي localhost لتسجيل الدخول إلى Microsoft. {}"
+
+msgid "Microsoft did not identify the account."
+msgstr "لم تحدد Microsoft هوية الحساب."
+
+msgid "Microsoft did not share this account's address."
+msgstr "لم تشارك Microsoft عنوان هذا الحساب."
+
+msgid "The provider returned no access token."
+msgstr "لم يُعِد المزوّد رمز وصول."
+
+msgid "The provider did not allow Bareed to stay signed in."
+msgstr "لم يسمح المزوّد لبريد بالبقاء مسجّلًا للدخول."
+
+msgid "Sign in with Google isn't available in this build yet. Use an app password."
+msgstr "تسجيل الدخول عبر Google غير متوفر في هذا الإصدار بعد. استخدم كلمة مرور للتطبيق."
+
+msgid "Google sign-in expired. Sign in again."
+msgstr "انتهت صلاحية تسجيل الدخول إلى Google. سجّل الدخول مرة أخرى."
+
+msgid "Google did not grant Gmail access. Sign in again and allow mail access."
+msgstr "لم تمنح Google إذن الوصول إلى Gmail. سجّل الدخول مرة أخرى واسمح بالوصول إلى البريد."
+
+msgid "Google did not share a verified email address."
+msgstr "لم تشارك Google عنوان بريد إلكتروني موثّقًا."

@@ -266,11 +266,260 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Advances past a Rust comment (`//...` or nested `/*...*/`) starting at `i`.
+fn skip_rust_comment(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i..i + 2) == Some(b"//") {
+        let mut j = i + 2;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    if bytes.get(i..i + 2) == Some(b"/*") {
+        let mut j = i + 2;
+        let mut depth = 1usize;
+        while j + 1 < bytes.len() && depth > 0 {
+            if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                depth += 1;
+                j += 2;
+            } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                depth -= 1;
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        return Some(j);
+    }
+    None
+}
+
+/// Advances past a Rust string, raw string, byte string, or char literal at `i`.
+fn skip_rust_literal(src: &str, i: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    // Raw string: r"...", r#"..."#, br"...", br#"..."#
+    let is_ident_before = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+    if !is_ident_before {
+        let raw_start = if bytes.get(i..i + 2) == Some(b"br") {
+            Some(i + 2)
+        } else if bytes.get(i) == Some(&b'r') {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_start {
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'"') {
+                j += 1;
+                while j < bytes.len() {
+                    if bytes[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            return Some(k);
+                        }
+                    }
+                    j += 1;
+                }
+                return Some(bytes.len());
+            }
+        }
+        // Byte string b"..." or c-string c"..."
+        if matches!(bytes.get(i), Some(b'b' | b'c')) && bytes.get(i + 1) == Some(&b'"') {
+            let mut j = i + 2;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(bytes.len());
+                } else if bytes[j] == b'"' {
+                    return Some(j + 1);
+                } else {
+                    j += 1;
+                }
+            }
+            return Some(bytes.len());
+        }
+    }
+    // Normal string "..."
+    if bytes.get(i) == Some(&b'"') {
+        let mut j = i + 1;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                j = (j + 2).min(bytes.len());
+            } else if bytes[j] == b'"' {
+                return Some(j + 1);
+            } else {
+                j += 1;
+            }
+        }
+        return Some(bytes.len());
+    }
+    // Char literal (not a lifetime `'a`)
+    if bytes.get(i) == Some(&b'\'') {
+        if bytes.get(i + 1) == Some(&b'\\') {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'\'') {
+                return Some(j + 1);
+            }
+        } else if let Some(ch) = src[i + 1..].chars().next() {
+            let next = i + 1 + ch.len_utf8();
+            if ch != '\'' && ch != '\n' && bytes.get(next) == Some(&b'\'') {
+                return Some(next + 1);
+            }
+        }
+    }
+    None
+}
+
+/// Strips comments and every `#[cfg(test)]`-annotated item (whether a single
+/// statement/declaration ending in `;`/`,` or a brace-delimited module/fn/block),
+/// preserving all surrounding production code.
+fn strip_cfg_test_items(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_rust_comment(bytes, i) {
+            out.push(' ');
+            i = next;
+            continue;
+        }
+        if let Some(next) = skip_rust_literal(src, i) {
+            out.push_str(&src[i..next]);
+            i = next;
+            continue;
+        }
+        if bytes[i..].starts_with(b"#[cfg(test)]") {
+            i += "#[cfg(test)]".len();
+            let mut paren = 0usize;
+            let mut bracket = 0usize;
+            let mut brace = 0usize;
+            let mut saw_block = false;
+            while i < bytes.len() {
+                if let Some(next) = skip_rust_comment(bytes, i) {
+                    i = next;
+                    continue;
+                }
+                if let Some(next) = skip_rust_literal(src, i) {
+                    i = next;
+                    continue;
+                }
+                match bytes[i] {
+                    b'(' => {
+                        paren += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        paren = paren.saturating_sub(1);
+                        i += 1;
+                    }
+                    b'[' => {
+                        bracket += 1;
+                        i += 1;
+                    }
+                    b']' => {
+                        bracket = bracket.saturating_sub(1);
+                        i += 1;
+                    }
+                    b'{' => {
+                        brace += 1;
+                        if paren == 0 && bracket == 0 {
+                            saw_block = true;
+                        }
+                        i += 1;
+                    }
+                    b'}' => {
+                        brace = brace.saturating_sub(1);
+                        i += 1;
+                        if saw_block && brace == 0 && paren == 0 && bracket == 0 {
+                            // Also skip a trailing `else { ... }` / `else if ... { ... }`
+                            // or trailing `;` (e.g. `let ... else { ... };`).
+                            let mut probe = i;
+                            while probe < bytes.len() {
+                                if bytes[probe].is_ascii_whitespace() {
+                                    probe += 1;
+                                } else if let Some(next) = skip_rust_comment(bytes, probe) {
+                                    probe = next;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if bytes.get(probe) == Some(&b';') {
+                                i = probe + 1;
+                                break;
+                            }
+                            if bytes[probe..].starts_with(b"else")
+                                && !bytes
+                                    .get(probe + 4)
+                                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                            {
+                                saw_block = false;
+                                i = probe + 4;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                    b';' | b',' if brace == 0 && paren == 0 && bracket == 0 => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            out.push('\n');
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Extracts the argument slice inside `(...)` starting right after the opening `(`,
+/// balancing nested parentheses and skipping string/char literals and comments.
+fn extract_call_arg(src: &str, start: usize) -> String {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        if let Some(next) = skip_rust_comment(bytes, i) {
+            i = next;
+            continue;
+        }
+        if let Some(next) = skip_rust_literal(src, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return src[start..i].trim().to_owned();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    src[start..].trim().to_owned()
+}
+
 /// Extracts static `i18n::tr*("...")` calls from non-test Rust source code.
 fn extract_rust_tr_keys(src: &str) -> Vec<(String, bool)> {
-    // Exclude inline `#[cfg(test)]` sections at the bottom of modules so test
-    // fixtures don't pollute production translation key extraction.
-    let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+    let prod = strip_cfg_test_items(src);
     let mut out = Vec::new();
     for (pat, is_plural) in [
         ("i18n::tr(", false),
@@ -281,8 +530,8 @@ fn extract_rust_tr_keys(src: &str) -> Vec<(String, bool)> {
     ] {
         let mut pos = 0;
         while let Some(rel) = prod[pos..].find(pat) {
-            let start = skip_ws(prod, pos + rel + pat.len());
-            if let Some((msgid, end)) = parse_code_string(prod, start) {
+            let start = skip_ws(&prod, pos + rel + pat.len());
+            if let Some((msgid, end)) = parse_code_string(&prod, start) {
                 out.push((msgid, is_plural));
                 pos = end;
             } else {
@@ -373,19 +622,35 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
     let mut rs_files = Vec::new();
     collect_rs_files(&root.join("src"), &mut rs_files);
     let mut rust_keys = BTreeSet::new();
+    let mut main_keys_count = 0usize;
+    let mut workspace_keys_count = 0usize;
     for file in &rs_files {
         let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if name == "i18n_tests.rs" || name == "tests.rs" || name == "search_tests.rs" {
             continue;
         }
         let src = std::fs::read_to_string(file).unwrap();
-        for (msgid, is_plural) in extract_rust_tr_keys(&src) {
+        let file_keys = extract_rust_tr_keys(&src);
+        if name == "main.rs" {
+            main_keys_count = file_keys.len();
+        } else if name == "workspace.rs" {
+            workspace_keys_count = file_keys.len();
+        }
+        for (msgid, is_plural) in file_keys {
             rust_keys.insert((msgid, is_plural));
         }
     }
     assert!(
-        rust_keys.len() >= 80,
-        "expected >=80 Rust i18n::tr* keys, found {}",
+        main_keys_count >= 40,
+        "expected >=40 Rust i18n::tr* keys in main.rs (must not stop at early #[cfg(test)] mod), found {main_keys_count}"
+    );
+    assert!(
+        workspace_keys_count >= 50,
+        "expected >=50 Rust i18n::tr* keys in workspace.rs, found {workspace_keys_count}"
+    );
+    assert!(
+        rust_keys.len() >= 130,
+        "expected >=130 Rust i18n::tr* keys total, found {}",
         rust_keys.len()
     );
     for (msgid, is_plural) in &rust_keys {
@@ -415,23 +680,42 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         }
     }
 
-    // 1b-bis. Guard sign-in status call sites against bypassing `i18n::tr*`.
-    for rel in ["src/main.rs", "src/workspace.rs"] {
-        let src = std::fs::read_to_string(root.join(rel)).unwrap();
-        for (line_no, line) in src.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            if let Some(after) = trimmed.split("set_sign_in_status(").nth(1) {
-                let arg = after.trim_start();
-                assert!(
-                    !arg.starts_with("format!(")
-                        && (!arg.starts_with('"') || arg.starts_with("\"\".into()")),
-                    "{rel}:{}: set_sign_in_status must route non-empty text through i18n::tr*: {trimmed}",
-                    line_no + 1
-                );
-            }
+    // 1b-bis. Guard sign-in status (strict allowlist) and OAuth error/page call sites
+    // against bypassing `i18n::tr*`, handling multiline calls and early `#[cfg(test)]` items.
+    for (rel, min_sites) in [("src/main.rs", 2usize), ("src/workspace.rs", 4usize)] {
+        let src = strip_cfg_test_items(&std::fs::read_to_string(root.join(rel)).unwrap());
+        let mut pos = 0usize;
+        let mut found = 0usize;
+        while let Some(rel_pos) = src[pos..].find("set_sign_in_status(") {
+            let arg_start = pos + rel_pos + "set_sign_in_status(".len();
+            let arg = extract_call_arg(&src, arg_start);
+            found += 1;
+            let allowed = arg == "\"\".into()"
+                || arg.starts_with("i18n::tr")
+                || arg.starts_with("crate::i18n::tr");
+            assert!(
+                allowed,
+                "{rel}: set_sign_in_status must use i18n::tr*, crate::i18n::tr*, or \"\".into(), got: {arg:?}"
+            );
+            pos = arg_start;
+        }
+        assert!(
+            found >= min_sites,
+            "{rel}: expected >= {min_sites} set_sign_in_status sites, found {found}"
+        );
+    }
+    {
+        let oauth_src =
+            strip_cfg_test_items(&std::fs::read_to_string(root.join("src/provider/oauth.rs")).unwrap());
+        let mut pos = 0usize;
+        while let Some(rel_pos) = oauth_src[pos..].find("Err(") {
+            let arg_start = pos + rel_pos + "Err(".len();
+            let arg = extract_call_arg(&oauth_src, arg_start);
+            assert!(
+                !arg.starts_with('"') && !arg.starts_with("format!("),
+                "src/provider/oauth.rs: Err(...) must route user-facing text through i18n::tr*: {arg:?}"
+            );
+            pos = arg_start;
         }
     }
 
@@ -1686,7 +1970,7 @@ fn notifications_and_account_addresses_strip_isolate_and_translate() {
         w.autoconfig_done(Err("not found".into()), &ui);
         let setup_status = ui.get_status().to_string();
         assert!(
-            setup_status.contains("تعذر العثور على إعدادات هذا العنوان"),
+            setup_status.contains("تعذّر العثور على إعدادات هذا العنوان"),
             "Expected translated setup status, got: {setup_status}"
         );
     }
@@ -2112,8 +2396,9 @@ fn woken_message_dedups_across_v1_and_remainder_and_legacy_corrupt_merge_skips_c
         "merged conversation containing m_woke must sort first at its promoted wokeAt position: {convs:?}"
     );
 
-    // 4. Indexing batch orders records by encoded length-prefixed `record_key`
-    // (`"z"` before `"aa"`), matching folder jobs so different-length IDs never deadlock.
+    // 4. Indexing batch and every single-account multi-record Mail lock site order
+    // records by encoded length-prefixed `record_key` (`"z"` before `"aa"`), matching
+    // folder jobs so different-length IDs never deadlock.
     let ordered = store::Store::ordered_index_ids_for_test(&[
         ("a".into(), "aa".into()),
         ("a".into(), "z".into()),
@@ -2121,6 +2406,389 @@ fn woken_message_dedups_across_v1_and_remainder_and_legacy_corrupt_merge_skips_c
         ("a".into(), "a".into()),
     ]);
     assert_eq!(ordered, vec!["a", "z", "aa", "bbb"]);
+    assert_eq!(
+        store::Store::sort_mail_ids_for_test("a", &["aa", "z", "bbb", "a", "z"]),
+        vec!["a", "z", "aa", "bbb"]
+    );
+}
+
+#[test]
+fn multi_record_lock_paths_handle_different_length_ids_and_corrupt_child_merge_keeps_convstat_consistent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store::Store::open(tmp.path()).unwrap();
+    s.save_config(
+        "a",
+        &json!({
+            "id": "a",
+            "email": "me@example.test",
+            "provider": "imap",
+            "folders": [{"id": "Inbox", "name": "Inbox", "role": "inbox"}]
+        }),
+    )
+    .unwrap();
+    let cat = s.create_category("a", "OldCat", "preset0", None).unwrap();
+
+    // 1. Exercise different-length IDs ("aa", "z", "bbb", "a") across set_conversation_ids,
+    // index_focused, conversation_action, reclassify_sender_in_folder, category rename, and index_search.
+    for (id, remote, idx) in [("aa", "r-aa", 1), ("z", "r-z", 2), ("bbb", "r-bbb", 3), ("a", "r-a", 4)] {
+        s.ingest(
+            "a",
+            id,
+            json!({
+                "folder": "Inbox",
+                "remote": remote,
+                "subject": "Shared thread",
+                "from": {"emailAddress": {"name": "Alice", "address": "alice@example.test"}},
+                "receivedDateTime": format!("2026-03-0{idx}T10:00:00Z"),
+                "isRead": false,
+                "categories": ["OldCat"],
+                "body": {"content": "body"},
+                "internetMessageId": format!("<{id}@example.test>"),
+                "inReplyTo": if id == "aa" { "" } else { "<aa@example.test>" }
+            }),
+            &[],
+        )
+        .unwrap();
+        s.bind_remote_for_test("a", remote, id).unwrap();
+    }
+    let changed = s
+        .set_conversation_ids(
+            "a",
+            &[
+                json!({"id": "r-aa", "conversationId": "c1"}),
+                json!({"id": "r-z", "conversationId": "c1"}),
+                json!({"id": "r-bbb", "conversationId": "c1"}),
+                json!({"id": "r-a", "conversationId": "c1"}),
+            ],
+        )
+        .unwrap();
+    assert_eq!(changed, 4);
+    let convs = s.conversations("a", "Inbox", 0, "", &|| false).unwrap();
+    let c1_row = convs.iter().find(|c| c.count == 4).unwrap();
+    let covered = s
+        .conversation_action(
+            "a",
+            "Inbox",
+            &c1_row.conversation,
+            &["aa".into(), "z".into(), "bbb".into(), "a".into()],
+            &json!({"type": "mark read"}),
+        )
+        .unwrap();
+    assert_eq!(covered, 4);
+    let moved_tab = s
+        .reclassify_sender_in_inbox("a", "Inbox", "alice@example.test", "other", false)
+        .unwrap();
+    assert_eq!(moved_tab, 4);
+    let (_, renamed_count) = s
+        .rename_category("a", &cat.id, "NewCat", None, None)
+        .unwrap();
+    assert_eq!(renamed_count, 4);
+    s.index_focused().unwrap();
+    s.simulate_v1_search_index().unwrap();
+    s.index_search_in(4, &|| false).unwrap();
+    assert!(s.search_v2_ready());
+
+    // 2. Mixed readable + corrupt woken child conversation merge:
+    // Case A: woken child member's Mail record is corrupt, but `woke`/brief index is intact ->
+    // `merge_conversation` recovers its promoted position and moves ALL members + convstat cleanly.
+    let woke_at = chrono::DateTime::parse_from_rfc3339("2026-04-20T10:00:00Z")
+        .unwrap()
+        .timestamp_micros();
+    for (id, mid, reply, ts, woke) in [
+        ("r1", "<r1@t>", "", "2026-04-01T10:00:00Z", None),
+        ("r2", "<r2@t>", "<r1@t>", "2026-04-02T10:00:00Z", None),
+        ("r3", "<r3@t>", "<r2@t>", "2026-04-03T10:00:00Z", None),
+        ("c_ok", "<c_ok@t>", "<missing-a@t>", "2026-04-04T10:00:00Z", None),
+        ("c_woke", "<c_woke@t>", "<missing-a@t>", "2026-04-05T10:00:00Z", Some(woke_at)),
+    ] {
+        let mut m = json!({
+            "folder": "Inbox",
+            "subject": "Merge A",
+            "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
+            "receivedDateTime": ts,
+            "isRead": false,
+            "categories": [],
+            "body": {"content": id},
+            "internetMessageId": mid,
+            "inReplyTo": reply
+        });
+        if let Some(w) = woke {
+            m["wokeAt"] = json!(w);
+        }
+        s.ingest("a", id, m, &[]).unwrap();
+    }
+    s.corrupt_mail_record_for_test("a", "c_woke").unwrap();
+    // Missing parent arrives replying to `<r3@t>`, triggering `reconcile` -> `merge_conversation`.
+    s.ingest(
+        "a",
+        "p_a",
+        json!({
+            "folder": "Inbox",
+            "subject": "Merge A",
+            "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
+            "receivedDateTime": "2026-04-06T10:00:00Z",
+            "isRead": false,
+            "categories": [],
+            "body": {"content": "parent A"},
+            "internetMessageId": "<missing-a@t>",
+            "inReplyTo": "<r3@t>"
+        }),
+        &[],
+    )
+    .unwrap();
+    for (tag, stat, conv_n, mem_n) in s.conv_consistency_for_test("a", "Inbox").unwrap() {
+        assert_eq!(
+            (stat as usize, conv_n, mem_n),
+            (mem_n, mem_n, mem_n),
+            "Case A: convstat/conv/members diverged for tag {tag}"
+        );
+    }
+    assert!(
+        s.conversations("a", "Inbox", 0, "", &|| false)
+            .unwrap()
+            .iter()
+            .any(|c| c.count == 6),
+        "Case A must complete the 6-message merge using recovered woke index"
+    );
+
+    // Case B: woken child member has corrupt Mail, corrupt brief, AND missing woke index ->
+    // `merge_conversation` defers before publishing alias, keeping all counts/members consistent
+    // and still storing the arriving message cleanly.
+    let woke_b = chrono::DateTime::parse_from_rfc3339("2026-04-25T10:00:00Z")
+        .unwrap()
+        .timestamp_micros();
+    for (id, mid, reply, ts, woke) in [
+        ("rb1", "<rb1@t>", "", "2026-04-10T10:00:00Z", None),
+        ("rb2", "<rb2@t>", "<rb1@t>", "2026-04-11T10:00:00Z", None),
+        ("rb3", "<rb3@t>", "<rb2@t>", "2026-04-12T10:00:00Z", None),
+        ("cb_ok", "<cb_ok@t>", "<missing-b@t>", "2026-04-13T10:00:00Z", None),
+        ("cb_lost", "<cb_lost@t>", "<missing-b@t>", "2026-04-14T10:00:00Z", Some(woke_b)),
+    ] {
+        let mut m = json!({
+            "folder": "Inbox",
+            "subject": "Merge B",
+            "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
+            "receivedDateTime": ts,
+            "isRead": false,
+            "categories": [],
+            "body": {"content": id},
+            "internetMessageId": mid,
+            "inReplyTo": reply
+        });
+        if let Some(w) = woke {
+            m["wokeAt"] = json!(w);
+        }
+        s.ingest("a", id, m, &[]).unwrap();
+    }
+    s.corrupt_mail_record_for_test("a", "cb_lost").unwrap();
+    s.delete_woke_and_corrupt_brief_for_test("a", "cb_lost").unwrap();
+    s.ingest(
+        "a",
+        "p_b",
+        json!({
+            "folder": "Inbox",
+            "subject": "Merge B",
+            "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
+            "receivedDateTime": "2026-04-15T10:00:00Z",
+            "isRead": false,
+            "categories": [],
+            "body": {"content": "parent B"},
+            "internetMessageId": "<missing-b@t>",
+            "inReplyTo": "<rb3@t>"
+        }),
+        &[],
+    )
+    .unwrap();
+    for (tag, stat, conv_n, mem_n) in s.conv_consistency_for_test("a", "Inbox").unwrap() {
+        assert_eq!(
+            (stat as usize, conv_n, mem_n),
+            (mem_n, mem_n, mem_n),
+            "Case B: deferred merge must keep convstat/conv/members consistent for tag {tag}"
+        );
+    }
+
+    // Case C (F3): corrupt `refby` member is skipped without failing a bridging ingest,
+    // while readable `refby` members still merge cleanly (fresh store so Case B's corrupt brief
+    // doesn't affect Inbox listing).
+    let tmp_c = tempfile::tempdir().unwrap();
+    let sc = store::Store::open(tmp_c.path()).unwrap();
+    sc.save_config(
+        "a",
+        &json!({
+            "id": "a",
+            "email": "me@example.test",
+            "provider": "imap",
+            "folders": [{"id": "Inbox", "name": "Inbox", "role": "inbox"}]
+        }),
+    )
+    .unwrap();
+    sc.ingest(
+        "a",
+        "ref_bad",
+        json!({
+            "folder": "Inbox",
+            "subject": "RefBy Bad",
+            "from": {"emailAddress": {"name": "Dana", "address": "dana@example.test"}},
+            "receivedDateTime": "2026-04-21T10:00:00Z",
+            "isRead": false,
+            "categories": [],
+            "body": {"content": "bad"},
+            "internetMessageId": "<ref_bad@t>",
+            "references": "<bad_root@t> <bridge_ref@t>"
+        }),
+        &[],
+    )
+    .unwrap();
+    sc.ingest(
+        "a",
+        "ref_good",
+        json!({
+            "folder": "Inbox",
+            "subject": "RefBy Good",
+            "from": {"emailAddress": {"name": "Dana", "address": "dana@example.test"}},
+            "receivedDateTime": "2026-04-22T10:00:00Z",
+            "isRead": false,
+            "categories": [],
+            "body": {"content": "good"},
+            "internetMessageId": "<ref_good@t>",
+            "references": "<other_root@t> <bridge_ref@t>"
+        }),
+        &[],
+    )
+    .unwrap();
+    sc.corrupt_mail_record_for_test("a", "ref_bad").unwrap();
+    sc.ingest(
+        "a",
+        "bridge_msg",
+        json!({
+            "folder": "Inbox",
+            "subject": "Bridge",
+            "from": {"emailAddress": {"name": "Dana", "address": "dana@example.test"}},
+            "receivedDateTime": "2026-04-23T10:00:00Z",
+            "isRead": false,
+            "categories": [],
+            "body": {"content": "bridge"},
+            "internetMessageId": "<bridge_ref@t>"
+        }),
+        &[],
+    )
+    .unwrap();
+    let bridge_convs = sc.conversations("a", "Inbox", 0, "", &|| false).unwrap();
+    let bridge_row = bridge_convs
+        .iter()
+        .find(|c| c.members.iter().any(|m| m == "bridge_msg"))
+        .expect("bridging ingest must succeed and list conversation");
+    assert_eq!(
+        bridge_row.count, 2,
+        "readable refby member must merge with bridge while corrupt refby member is skipped"
+    );
+
+    // Case D (F3): deleting a woken child member's Mail record (leaving a readable sibling
+    // plus brief/woke intact) still lets `merge_conversation` recover its promoted position
+    // and publish the alias.
+    for (id, mid, reply, ts, woke) in [
+        ("d1", "<d1@t>", "", "2026-05-01T10:00:00Z", None),
+        ("d2", "<d2@t>", "<d1@t>", "2026-05-02T10:00:00Z", None),
+        ("d3", "<d3@t>", "<d2@t>", "2026-05-03T10:00:00Z", None),
+        ("d4", "<d4@t>", "<d3@t>", "2026-05-04T10:00:00Z", None),
+        ("d_ok", "<d_ok@t>", "<missing-del@t>", "2026-05-04T12:00:00Z", None),
+        ("dw_del", "<dw_del@t>", "<missing-del@t>", "2026-05-05T10:00:00Z", Some(woke_at)),
+    ] {
+        let mut m = json!({
+            "folder": "Inbox",
+            "subject": "Merge Deleted Woken",
+            "from": {"emailAddress": {"name": "Eve", "address": "eve@example.test"}},
+            "receivedDateTime": ts,
+            "isRead": false,
+            "categories": [],
+            "body": {"content": id},
+            "internetMessageId": mid,
+            "inReplyTo": reply
+        });
+        if let Some(w) = woke {
+            m["wokeAt"] = json!(w);
+        }
+        sc.ingest("a", id, m, &[]).unwrap();
+    }
+    sc.delete_mail_record_for_test("a", "dw_del").unwrap();
+    let moved_before_d = sc.moved.load(std::sync::atomic::Ordering::Relaxed);
+    sc.ingest(
+        "a",
+        "d_bridge",
+        json!({
+            "folder": "Inbox",
+            "subject": "Merge Deleted Woken",
+            "from": {"emailAddress": {"name": "Eve", "address": "eve@example.test"}},
+            "receivedDateTime": "2026-05-06T10:00:00Z",
+            "isRead": false,
+            "categories": [],
+            "body": {"content": "bridge"},
+            "internetMessageId": "<missing-del@t>",
+            "inReplyTo": "<d4@t>"
+        }),
+        &[],
+    )
+    .unwrap();
+    assert!(
+        sc.moved.load(std::sync::atomic::Ordering::Relaxed) > moved_before_d,
+        "Case D: alias must still merge when woken member Mail record is deleted"
+    );
+    for (tag, stat, conv_n, mem_n) in sc.conv_consistency_for_test("a", "Inbox").unwrap() {
+        assert_eq!(
+            (stat as usize, conv_n, mem_n),
+            (mem_n, mem_n, mem_n),
+            "Case D: convstat/conv/members must stay consistent for tag {tag}"
+        );
+    }
+}
+
+#[test]
+fn oauth_sign_in_page_translates_and_sets_rtl_in_arabic() {
+    use crate::provider::oauth::{sign_in_page, Outcome};
+    {
+        let _en = i18n::test_support::ScopedLang::new(i18n::Lang::En);
+        let ok = sign_in_page("Microsoft", Outcome::Received, "");
+        assert!(ok.contains("<html lang=en dir=ltr>"), "{ok}");
+        assert!(ok.contains("Sign-in received"));
+        assert!(ok.contains("Bareed never sees your Microsoft password."));
+    }
+    {
+        let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+        let ok = sign_in_page("Microsoft", Outcome::Received, "");
+        assert!(ok.contains("<html lang=ar dir=rtl>"), "{ok}");
+        assert!(ok.contains("تم استلام تسجيل الدخول"), "{ok}");
+        assert!(ok.contains("يمكنك إغلاق علامة التبويب هذه"), "{ok}");
+        assert!(ok.contains("لا يطّلع بريد أبدًا على كلمة مرور Microsoft"), "{ok}");
+
+        let stopped = sign_in_page("Google", Outcome::Stopped, "access_denied");
+        assert!(stopped.contains("<html lang=ar dir=rtl>"));
+        assert!(stopped.contains("لم يكتمل تسجيل الدخول"));
+        assert!(stopped.contains("أفاد Google: <q>access_denied</q>"));
+
+        let unknown = sign_in_page("Google", Outcome::Unknown, "");
+        assert!(unknown.contains("<html lang=ar dir=rtl>"));
+        assert!(unknown.contains("هذه الصفحة ليست جزءًا من عملية تسجيل الدخول الحالية"));
+
+        // Provider-process sign-in errors mapped via `i18n::tr_str` must have Arabic entries.
+        for err in [
+            "The provider returned no access token.",
+            "The provider did not allow Bareed to stay signed in.",
+            "Microsoft sign-in isn't available in this build of Bareed yet.",
+            "Microsoft sign-in expired. Reconnect this account.",
+            "Microsoft did not identify the account.",
+            "Microsoft did not share this account's address.",
+            "Sign in with Google isn't available in this build yet. Use an app password.",
+            "Google sign-in expired. Sign in again.",
+            "Google did not grant Gmail access. Sign in again and allow mail access.",
+            "Google did not share a verified email address.",
+        ] {
+            assert_ne!(
+                i18n::tr_str(err),
+                err,
+                "provider sign-in error missing Arabic catalog entry: {err}"
+            );
+        }
+    }
 }
 
 #[test]

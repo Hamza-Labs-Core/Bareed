@@ -1001,10 +1001,10 @@ impl Store {
                     found.push((String::from_utf8(id)?, remote, conversation));
                 }
             }
-            found.sort();
+            found.sort_by_cached_key(|(id, _, _)| Self::record_key(account, "Mail", id));
             found.dedup_by(|a, b| a.0 == b.0);
-            // Lock all record keys up front in sorted order before acquiring any
-            // shared index/counter locks so concurrent single-message writers cannot AB-BA deadlock.
+            // Lock all record keys up front in encoded record_key order before acquiring any
+            // shared index/counter locks so concurrent writers cannot AB-BA deadlock.
             let mut locked = Vec::with_capacity(found.len());
             for (id, remote, conversation) in &found {
                 let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
@@ -2171,45 +2171,87 @@ impl Store {
         }
         let (ta, tb) = (self.tag(&a), self.tag(&b));
         let (root, child, to) = if self.fewer_members(tx, account, &ta, &tb)? { (b, ta, tb) } else { (a, tb, ta) };
-        tx.put(key(&["alias", account, &child]), self.pack(&json!({"conversation":root})))?;
-        let mut folders = BTreeSet::new();
-        for k in self.tx_keys(tx, key(&["members", account, &child]))? {
-            let parts: Vec<String> = split_key(&k).iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+        // Phase 1 (unlocked): resolve every child member's thread sort key
+        // BEFORE publishing the alias or moving any entries/convstat. If a
+        // woken member's Mail record is corrupt, recover its promoted timestamp
+        // from `brief["wokeAt"]` or the `woke` index; if its thread position
+        // cannot be recovered at all, defer the merge cleanly before writing
+        // `alias` so `convstat`, `members`, and `conv` never diverge.
+        let member_keys = self.tx_keys(tx, key(&["members", account, &child]))?;
+        let mut woke_by_id: Option<std::collections::HashMap<String, String>> = None;
+        let mut plan: Vec<(String, String, String, String)> = Vec::with_capacity(member_keys.len());
+        for k in &member_keys {
+            let parts: Vec<String> = split_key(k).iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect();
             let [_, _, _, sort, id, folder] = parts.as_slice() else {
                 continue;
             };
-            let summary = key(&["brief", account, id]);
-            // Members are chronological, but a wake promotes the thread.
-            // Never take a late record(Mail) lock after holding alias/thread
-            // locks: read the committed record unlocked to learn the promoted
-            // timestamp, then lock the promoted thread key at the thread tier.
             let ordinary = key(&["thread", account, folder, sort, &child, id]);
-            let (old_thread, new_thread, list_sort, has_old) = if tx.get_for_update(&ordinary, true)?.is_some() {
-                (ordinary, key(&["thread", account, folder, sort, &to, id]), sort.clone(), true)
-            } else {
-                let Some(bytes) = tx.get(Self::record_key(account, "Mail", id))? else {
-                    continue;
+            if tx.get(&ordinary)?.is_some() {
+                plan.push((sort.clone(), id.clone(), folder.clone(), sort.clone()));
+                continue;
+            }
+            // Ordinary thread key absent: recover promoted wake sort key
+            // unlocked from Mail -> brief["wokeAt"] -> woke index.
+            let mut promoted: Option<String> = None;
+            if let Some(bytes) = tx.get(Self::record_key(account, "Mail", id))? {
+                if let Ok(msg) = self.unpack(&bytes) {
+                    promoted = Some(sort_key(list_stamp(&msg)));
+                }
+            }
+            if promoted.is_none() {
+                if let Some(bytes) = tx.get(key(&["brief", account, id]))? {
+                    if let Ok(brief) = self.unpack(&bytes) {
+                        if let Some(woke) = brief["wokeAt"].as_i64() {
+                            let received = DateTime::parse_from_rfc3339(&val(&brief, "/date"))
+                                .map(|d| d.timestamp_micros())
+                                .unwrap_or(0);
+                            promoted = Some(sort_key(woke.max(received)));
+                        }
+                    }
+                }
+            }
+            if promoted.is_none() {
+                let map = match woke_by_id.as_ref() {
+                    Some(m) => m,
+                    None => {
+                        let mut m = std::collections::HashMap::new();
+                        for wk in self.tx_keys(tx, key(&["woke", account]))? {
+                            if let [_, _, sort_b, id_b] = split_key(&wk).as_slice() {
+                                m.insert(
+                                    String::from_utf8_lossy(id_b).into_owned(),
+                                    String::from_utf8_lossy(sort_b).into_owned(),
+                                );
+                            }
+                        }
+                        woke_by_id.insert(m)
+                    }
                 };
-                let Ok(msg) = self.unpack(&bytes) else {
-                    continue;
-                };
-                let promoted = sort_key(list_stamp(&msg));
-                let old = key(&["thread", account, folder, &promoted, &child, id]);
-                let present = tx.get_for_update(&old, true)?.is_some();
-                (
-                    old,
-                    key(&["thread", account, folder, &promoted, &to, id]),
-                    promoted,
-                    present,
-                )
+                if let Some(s) = map.get(id) {
+                    promoted = Some(s.clone());
+                }
+            }
+            let Some(list_sort) = promoted else {
+                // Unrecoverable thread position for a child member: defer
+                // merging this child before writing `alias` so `convstat`,
+                // `members`, and `conv` remain consistent.
+                return Ok(());
             };
-            if has_old {
+            plan.push((sort.clone(), id.clone(), folder.clone(), list_sort));
+        }
+        // Phase 2: publish alias and move every planned member + convstat atomically.
+        tx.put(key(&["alias", account, &child]), self.pack(&json!({"conversation":root})))?;
+        let mut folders = BTreeSet::new();
+        for (sort, id, folder, list_sort) in plan {
+            let summary = key(&["brief", account, &id]);
+            let old_thread = key(&["thread", account, &folder, &list_sort, &child, &id]);
+            let new_thread = key(&["thread", account, &folder, &list_sort, &to, &id]);
+            if tx.get_for_update(&old_thread, true)?.is_some() {
                 tx.delete(old_thread)?;
                 tx.put(new_thread, &summary)?;
             }
             for (old, new) in [
-                (key(&["members", account, &child, sort, id, folder]), key(&["members", account, &to, sort, id, folder])),
-                (key(&["conv", account, folder, &child, sort, id]), key(&["conv", account, folder, &to, sort, id])),
+                (key(&["members", account, &child, &sort, &id, &folder]), key(&["members", account, &to, &sort, &id, &folder])),
+                (key(&["conv", account, &folder, &child, &sort, &id]), key(&["conv", account, &folder, &to, &sort, &id])),
             ] {
                 if tx.get_for_update(&old, true)?.is_some() {
                     tx.delete(old)?;
@@ -2217,14 +2259,14 @@ impl Store {
                 }
             }
             for tab in [crate::focused::FOCUSED, crate::focused::OTHER] {
-                let old = key(&["tabthread", account, folder, tab, &list_sort, &child, id]);
-                let new = key(&["tabthread", account, folder, tab, &list_sort, &to, id]);
+                let old = key(&["tabthread", account, &folder, tab, &list_sort, &child, &id]);
+                let new = key(&["tabthread", account, &folder, tab, &list_sort, &to, &id]);
                 if tx.get_for_update(&old, true)?.is_some() {
                     tx.delete(old)?;
                     tx.put(new, &summary)?;
                 }
             }
-            folders.insert(folder.clone());
+            folders.insert(folder);
             #[cfg(test)]
             self.moved.fetch_add(1, Ordering::Relaxed);
         }
@@ -2525,6 +2567,13 @@ impl Store {
         }
         Ok(indexed)
     }
+    /// Sorts and deduplicates single-account Mail IDs in encoded length-prefixed
+    /// `record_key` order so every multi-record transaction locks Mail records
+    /// identically (preventing AB-BA deadlocks on different-length IDs like `"aa"` vs `"z"`).
+    fn sort_mail_ids_by_key(account: &str, ids: &mut Vec<String>) {
+        ids.sort_by_cached_key(|id| Self::record_key(account, "Mail", id));
+        ids.dedup();
+    }
     /// Orders indexing batch entries by their encoded (length-prefixed)
     /// `record_key`, matching folder jobs and other bulk writers so different-
     /// length IDs (e.g. `"aa"` vs `"z"`) are always locked in the exact same order.
@@ -2543,6 +2592,12 @@ impl Store {
             .into_iter()
             .map(|(_, _, id)| id.to_owned())
             .collect()
+    }
+    #[cfg(test)]
+    pub fn sort_mail_ids_for_test(account: &str, ids: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+        Self::sort_mail_ids_by_key(account, &mut out);
+        out
     }
     /// Indexes messages in one transaction, holding per-account lifecycle read
     /// locks in canonical sorted order so account removal cannot race this batch
@@ -2845,12 +2900,10 @@ impl Store {
     /// unrelated indexes or rewriting unchanged encrypted records), and runs
     /// the local IMAP classifier for legacy IMAP/Proton messages.
     fn index_focused_batch(&self, batch: &[(String, String)]) -> Result<()> {
-        let mut batch = batch.to_vec();
-        batch.sort();
-        batch.dedup();
-        // Hold shared lifecycle locks in sorted account order so account removal
-        // cannot race this batch and leave orphan tab index entries behind.
+        // Hold shared lifecycle locks in canonical sorted account order so
+        // account removal cannot race this batch and leave orphan tab entries.
         let mut acct_names: Vec<&str> = batch.iter().map(|(a, _)| a.as_str()).collect();
+        acct_names.sort();
         acct_names.dedup();
         let locks: Vec<_> = acct_names
             .iter()
@@ -2860,16 +2913,16 @@ impl Store {
             .iter()
             .map(|l| l.read().unwrap_or_else(|e| e.into_inner()))
             .collect();
+        let keyed = Self::ordered_index_batch(batch);
         let tx = self.tx();
-        // Lock all record keys up front in sorted order before acquiring any
-        // shared index/tabstat locks.
-        let mut locked = Vec::with_capacity(batch.len());
-        for (account, id) in &batch {
-            let mk = Self::record_key(account, "Mail", id);
-            let Some(data) = tx.get_for_update(&mk, true)? else {
+        // Lock all record keys up front in encoded record_key order before
+        // acquiring any shared index/tabstat locks.
+        let mut locked = Vec::with_capacity(keyed.len());
+        for (mk, account, id) in &keyed {
+            let Some(data) = tx.get_for_update(mk, true)? else {
                 continue;
             };
-            locked.push((account.as_str(), id.as_str(), mk, self.unpack(&data)?));
+            locked.push((*account, *id, mk.clone(), self.unpack(&data)?));
         }
         let mut ctx = WriteBatchCtx::default();
         for (account, id, mk, mut msg) in locked {
@@ -3224,11 +3277,10 @@ impl Store {
             return Err("Unknown conversation action".into());
         }
         let mut ids = ids.to_vec();
-        ids.sort();
-        ids.dedup();
+        Self::sort_mail_ids_by_key(account, &mut ids);
         self.retrying(|| {
             let tx = self.tx();
-            // Lock all record keys up front in sorted order before acquiring any
+            // Lock all record keys up front in encoded record_key order before acquiring any
             // alias, convstat, sequence or tabstat locks to prevent AB-BA deadlocks.
             let mut locked = Vec::with_capacity(ids.len());
             for id in &ids {
@@ -4587,8 +4639,7 @@ impl Store {
         if ids.is_empty() {
             return Ok(0);
         }
-        ids.sort();
-        ids.dedup();
+        Self::sort_mail_ids_by_key(account, &mut ids);
         let mut total_changed = 0usize;
         for chunk in ids.chunks(batch_size.max(1)) {
             let moved = self.retrying(|| {
@@ -5290,7 +5341,7 @@ impl Store {
                 next.messages_done = true;
                 next.cursor = None;
             }
-            msg_ids.sort();
+            Self::sort_mail_ids_by_key(account, &mut msg_ids);
             let batch_affected = self.retrying(|| {
                 let tx = self.tx();
                 let provider = self.provider_of_tx(&tx, account)?;
@@ -6033,8 +6084,18 @@ impl Store {
         Ok(self.rows(key(&[namespace])).count())
     }
     #[cfg(test)]
+    pub fn bind_remote_for_test(&self, account: &str, remote: &str, id: &str) -> Result<()> {
+        self.db.put(key(&["remote", account, remote]), id.as_bytes())?;
+        Ok(())
+    }
+    #[cfg(test)]
     pub fn corrupt_mail_record_for_test(&self, account: &str, id: &str) -> Result<()> {
         self.db.put(Self::record_key(account, "Mail", id), b"not a valid record")?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn delete_mail_record_for_test(&self, account: &str, id: &str) -> Result<()> {
+        self.db.delete(Self::record_key(account, "Mail", id))?;
         Ok(())
     }
     #[cfg(test)]
@@ -6054,6 +6115,64 @@ impl Store {
             self.db.put(bk, self.pack(&v))?;
         }
         Ok(())
+    }
+    #[cfg(test)]
+    pub fn delete_woke_and_corrupt_brief_for_test(&self, account: &str, id: &str) -> Result<()> {
+        self.db.put(key(&["brief", account, id]), b"corrupt brief")?;
+        let to_del: Vec<Box<[u8]>> = self
+            .rows(key(&["woke", account]))
+            .filter_map(|r| r.ok().map(|(k, _)| k))
+            .filter(|k| split_key(k).get(3).copied() == Some(id.as_bytes()))
+            .collect();
+        for k in to_del {
+            self.db.delete(k)?;
+        }
+        Ok(())
+    }
+    /// Verifies that for every conversation tag in `(account, folder)`, the
+    /// `convstat` total equals the exact count of `conv` keys and `members`
+    /// keys in that folder, returning `(tag, convstat_total, conv_count, members_count)`.
+    #[cfg(test)]
+    pub fn conv_consistency_for_test(&self, account: &str, folder: &str) -> Result<Vec<(String, u64, usize, usize)>> {
+        let mut tags = BTreeSet::new();
+        let mut stat_map = std::collections::HashMap::<String, u64>::new();
+        for row in self.rows(key(&["convstat", account, folder])) {
+            let (k, v) = row?;
+            if let Some(tag) = split_key(&k).get(3).map(|p| String::from_utf8_lossy(p).into_owned()) {
+                let (total, _) = counts(Some(v.to_vec()));
+                tags.insert(tag.clone());
+                stat_map.insert(tag, total);
+            }
+        }
+        let mut conv_map = std::collections::HashMap::<String, usize>::new();
+        for row in self.rows(key(&["conv", account, folder])) {
+            let (k, _) = row?;
+            if let Some(tag) = split_key(&k).get(3).map(|p| String::from_utf8_lossy(p).into_owned()) {
+                tags.insert(tag.clone());
+                *conv_map.entry(tag).or_default() += 1;
+            }
+        }
+        let mut mem_map = std::collections::HashMap::<String, usize>::new();
+        for row in self.rows(key(&["members", account])) {
+            let (k, _) = row?;
+            let parts = split_key(&k);
+            if parts.len() == 6 && parts[5] == folder.as_bytes() {
+                let tag = String::from_utf8_lossy(parts[2]).into_owned();
+                tags.insert(tag.clone());
+                *mem_map.entry(tag).or_default() += 1;
+            }
+        }
+        Ok(tags
+            .into_iter()
+            .map(|t| {
+                (
+                    t.clone(),
+                    stat_map.get(&t).copied().unwrap_or(0),
+                    conv_map.get(&t).copied().unwrap_or(0),
+                    mem_map.get(&t).copied().unwrap_or(0),
+                )
+            })
+            .collect())
     }
     #[cfg(test)]
     pub fn search_candidate_namespaces(
