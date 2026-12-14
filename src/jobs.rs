@@ -1361,13 +1361,7 @@ fn drain_tracking(
                 if aborted_missing {
                     continue;
                 }
-                if archive && ack.get("error").is_none() {
-                    let remote = if ack["gone"] == true { String::new() } else { required(&ack, "/remote")? };
-                    s.ack_with_flags(account, &id, &key, &remote, &ack["flags"])?;
-                    // Re-read later actions after the merge changes their owner.
-                    break;
-                }
-                if timed && ack["gone"] == true && ack.get("error").is_none() {
+                if timed && !archive && ack["gone"] == true && ack.get("error").is_none() {
                     if s.source_gone(account, &id, &key, &ack)? {
                         unplaced.insert(id.clone());
                     } else {
@@ -1376,9 +1370,14 @@ fn drain_tracking(
                     continue;
                 }
                 let Some(raw) = ack["error"].as_str() else {
-                    let remote = required(&ack, "/remote")?;
+                    let remote = if archive && ack["gone"] == true { String::new() } else { required(&ack, "/remote")? };
                     let folder = ack["folder"].as_str();
-                    match s.ack_with_folder_outcome(account, &id, &key, &remote, folder, None)? {
+                    let outcome = if archive {
+                        s.ack_with_flags(account, &id, &key, &remote, &ack["flags"])?
+                    } else {
+                        s.ack_with_folder_outcome(account, &id, &key, &remote, folder, None)?
+                    };
+                    match outcome {
                         AckOutcome::Applied => {}
                         AckOutcome::Deferred {
                             owner,
@@ -1397,6 +1396,10 @@ fn drain_tracking(
                         AckOutcome::Revalidate => {
                             unplaced.insert(id);
                         }
+                    }
+                    if archive {
+                        // Re-read later actions after the merge changes their owner.
+                        break;
                     }
                     continue;
                 };
