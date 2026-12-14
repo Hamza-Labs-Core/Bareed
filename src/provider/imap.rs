@@ -840,7 +840,9 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
     let mut labels = Sha256::new();
     // Bridge exposes each label as another mailbox. Ask the parent for
     // cached digests one window at a time, keeping both IPC directions bounded.
-    for folder in folders.iter().filter(|f| f["role"] == "label") {
+    let mut label_folders: Vec<_> = folders.iter().filter(|f| f["role"] == "label").collect();
+    label_folders.sort_by_key(|f| f["id"].as_str());
+    for folder in label_folders {
         let id = val(folder, "/id");
         let meta = c.select(&id, true)?;
         let validity = meta.validity;
@@ -951,7 +953,8 @@ pub fn sync(io: &mut Io, config: &Value, c: &mut Imap, folders: &[Value], cursor
         if resume {
             top = old_top;
             tail = high;
-            high = high.min(scan["remaining"].as_u64().unwrap() as u32);
+            let remaining = scan["remaining"].as_u64().and_then(|n| u32::try_from(n).ok());
+            high = high.min(remaining.unwrap_or(u32::MAX));
             before = scan["before"].as_u64().unwrap_or(before);
             count = scan["count"].as_u64().unwrap_or_default();
         }

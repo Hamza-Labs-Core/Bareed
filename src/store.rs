@@ -5607,12 +5607,6 @@ impl Store {
                     }
                 }
             }
-            let dirty = key(&["dirty", account, id]);
-            if remaining == 0 {
-                tx.delete(dirty)?;
-            } else {
-                tx.put(dirty, remaining.to_be_bytes())?;
-            }
             tx.delete(Self::record_key(account, "wake", id))?;
             tx.delete(key(&["remote", account, &val(&old, "/remote")]))?;
             if keep {
@@ -5627,6 +5621,7 @@ impl Store {
                 }
                 tx.put(rk, id.as_bytes())?;
                 self.write_mail(&tx, account, id, Some(&old), &msg)?;
+                tx.put(self.move_mark(account, &msg, id), b"")?;
             } else {
                 self.unlist(&tx, account, id, &old)?;
                 for k in self.refby_keys(account, id, &old) {
@@ -5634,6 +5629,12 @@ impl Store {
                 }
                 tx.delete(mk)?;
                 tx.delete(key(&["brief", account, id]))?;
+            }
+            let dirty = key(&["dirty", account, id]);
+            if remaining == 0 {
+                tx.delete(dirty)?;
+            } else {
+                tx.put(dirty, remaining.to_be_bytes())?;
             }
             self.commit(tx)
         })
@@ -5657,7 +5658,7 @@ impl Store {
                 tx.put(mk, self.pack(&msg))?;
             }
             if p["action"]["type"] == "move" {
-                tx.put(self.move_mark(account, &msg, id), b"move")?;
+                tx.put(self.move_mark(account, &msg, id), b"")?;
             }
             let dirty = key(&["dirty", account, id]);
             let bytes = tx
@@ -5865,12 +5866,14 @@ impl Store {
     pub fn mark_seen(&self, account: &str, scope: &str, ids: &[String]) -> Result<()> {
         if ids.is_empty() { return Ok(()); }
         let prefix = key(&["sync-seen", account, scope]);
-        let tx = self.tx();
-        for id in ids {
-            tx.put([prefix.as_slice(), &key(&["brief", account, id])].concat(), b"")?;
-        }
-        tx.commit()?;
-        Ok(())
+        self.retrying(|| {
+            let tx = self.tx();
+            for id in ids {
+                tx.put([prefix.as_slice(), &key(&["brief", account, id])].concat(), b"")?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
     // A successful MOVE can precede the provider's first page, or land
     // behind a saved Graph continuation. Publish proof with the receipt,
@@ -5883,31 +5886,29 @@ impl Store {
         };
         [key(&["sync-seen", account, scope]), key(&["brief", account, id])].concat()
     }
-    pub fn restart_seen(&self, account: &str, scope: &str) -> Result<()> {
-        self.reset_sync_index("sync-seen", account, scope, true)
-    }
     pub fn clear_seen(&self, account: &str, scope: &str) -> Result<()> {
-        self.reset_sync_index("sync-seen", account, scope, false)
+        self.reset_sync_index("sync-seen", account, scope)
     }
     pub fn clear_bridge_members(&self, account: &str, folder: &str) -> Result<()> {
-        self.reset_sync_index("bridge-member", account, folder, false)
+        self.reset_sync_index("bridge-member", account, folder)
     }
-    fn reset_sync_index(&self, family: &str, account: &str, scope: &str, keep_moves: bool) -> Result<()> {
-        let mut tx = self.tx();
-        for (i, row) in self.rows(key(&[family, account, scope])).enumerate() {
-            let (k, value) = row?;
-            if keep_moves && &*value == b"move" {
-                tx.put(k, b"")?;
-            } else {
-                tx.delete(k)?;
+    fn reset_sync_index(&self, family: &str, account: &str, scope: &str) -> Result<()> {
+        let mut rows = self.rows(key(&[family, account, scope]));
+        loop {
+            // Retry only the uncommitted batch, preserving bounded memory.
+            let batch = rows.by_ref().take(512).collect::<std::result::Result<Vec<_>, _>>()?;
+            if batch.is_empty() {
+                return Ok(());
             }
-            if i % 512 == 511 {
+            self.retrying(|| {
+                let tx = self.tx();
+                for (k, _) in &batch {
+                    tx.delete(k)?;
+                }
                 tx.commit()?;
-                tx = self.tx();
-            }
+                Ok(())
+            })?;
         }
-        tx.commit()?;
-        Ok(())
     }
     #[cfg(test)]
     pub fn prune(&self, account: &str, folder: &str, seen: &std::collections::HashSet<String>) -> Result<()> {
@@ -7910,6 +7911,9 @@ impl Store {
                     }
                 }
                 self.write_mail_with(&tx, a, &id, Some(&old), &msg, &mut ctx)?;
+                if msg["folder"] != old["folder"] {
+                    tx.put(self.move_mark(a, &msg, &id), b"")?;
+                }
             } else {
                 let new = r["remote"]
                     .as_str()
@@ -7931,7 +7935,7 @@ impl Store {
                     tx.put(mk, self.pack(&msg))?;
                 }
                 if let Some(mark) = moved {
-                    tx.put(mark, b"move")?;
+                    tx.put(mark, b"")?;
                 }
             }
             self.flush_batch_ctx(&tx, &mut ctx)?;

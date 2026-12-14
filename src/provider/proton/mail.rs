@@ -90,7 +90,7 @@ impl Client {
             if messages.len() < 100 || one.is_some_and(|id| ids.contains(id)) {
                 break;
             }
-            end = required(&messages[99], "/ID")?;
+            end = required(&messages[messages.len() - 1], "/ID")?;
             if before == ids.len() {
                 return Err("Proton repeated a message page.".into());
             }

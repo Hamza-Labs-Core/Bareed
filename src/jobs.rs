@@ -1191,7 +1191,9 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
                     } else if saved["scan"].is_object() {
                         s.set_scan(account, fid, &Value::Null)?;
                     }
-                    s.restart_seen(account, fid)?;
+                    // A new snapshot supersedes all earlier MOVE receipts.
+                    // Resumes retain theirs, and later receipts mark this pass.
+                    s.clear_seen(account, fid)?;
                 }
                 s.folder_coverage(account,fid,&Value::Null)?;
             }

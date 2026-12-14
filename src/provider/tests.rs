@@ -2844,3 +2844,37 @@ fn large_sync_bridge_rebuilds_interrupted_membership_and_bounds_large_bodies() {
     assert_eq!(bodies.len(), 132);
     assert!(bodies.iter().all(|c| !c.contains(',')));
 }
+
+#[test]
+fn large_sync_condstore_validity_reset_prunes_flushed_move_before_unchanged_skip() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState {
+        large_inbox: 1, snoozed_folder: true, modseq: Some(900), ..Default::default()
+    }));
+    let port = imap(cert.server.clone(), state.clone());
+    let mut config = proton(&cert, port, 1025);
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
+    config["folders"] = json!([]);
+    let dir = tempfile::tempdir().unwrap();
+    let s = crate::store::Store::open(dir.path()).unwrap();
+    let a = s.connect_account(config).unwrap();
+    crate::jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    let source = imap::remote_key("Folders/Snoozed", 99, 12);
+    s.merge_remote(&a, &source, &json!({"folder":"Folders/Snoozed","subject":"Moved"}), &[]).unwrap();
+    let id = s.remote_id(&a, &source).unwrap().unwrap();
+    s.mail_action(&a, &id, json!({"type":"move","source":"Folders/Snoozed","value":"INBOX"})).unwrap();
+    crate::jobs::flush_moves(&s, &a).unwrap();
+    let old = imap::remote_key("INBOX", 42, 2);
+    assert_eq!(s.remote_id(&a, &old).unwrap(), Some(id));
+    assert!(s.pending(&a).unwrap().is_empty());
+    state.lock().unwrap().inbox_validity = Some(43);
+    crate::jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    assert!(s.remote_id(&a, &old).unwrap().is_none());
+    assert!(s.remote_id(&a, &imap::remote_key("INBOX", 43, 2)).unwrap().is_some());
+    assert_eq!(s.cursors(&a).unwrap()["INBOX"]["scan"]["validity"], 43);
+    state.lock().unwrap().commands.clear();
+    crate::jobs::execute(&s, &a, json!({"op":"sync"})).unwrap();
+    assert!(!state.lock().unwrap().commands.iter().any(|cmd| cmd.starts_with("UID SEARCH")));
+    assert_eq!(s.mail(&a, "INBOX", "", 0, false, false, &|| false).unwrap().len(), 2);
+}
