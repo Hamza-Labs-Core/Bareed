@@ -87,6 +87,9 @@ pub fn is_strong_ltr(c: char) -> bool {
         || cp == 0x0670                    // Arabic letter superscript alef (NSM)
         || (0x06D6..=0x06ED).contains(&cp) // Arabic small high/low combining marks
         || (0x06F0..=0x06F9).contains(&cp) // Extended Arabic-Indic digits
+        || (0x0898..=0x089F).contains(&cp) // Arabic Extended-B combining marks
+        || (0x08CA..=0x08E1).contains(&cp) // Arabic Extended-A combining marks
+        || (0x08E3..=0x08FF).contains(&cp) // Arabic Extended-A combining marks
         || (0x2000..=0x206F).contains(&cp) // General punctuation & bidi controls
         || (0xFE00..=0xFE0F).contains(&cp) // Variation selectors
     {
@@ -339,6 +342,19 @@ pub fn parse_html_dir(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// Parses a single CSS `direction` property value (`rtl` or `ltr`, stripping
+/// any trailing `!important`), shared across all HTML renderers.
+pub fn parse_css_direction_value(value: &str) -> Option<&'static str> {
+    let v = value.split('!').next().unwrap_or(value).trim();
+    if v.eq_ignore_ascii_case("rtl") {
+        Some("rtl")
+    } else if v.eq_ignore_ascii_case("ltr") {
+        Some("ltr")
+    } else {
+        None
+    }
+}
+
 /// Extracts an explicit CSS `direction: rtl` or `direction: ltr` declaration
 /// from an inline HTML `style="..."` attribute value (last valid declaration wins).
 pub fn parse_css_direction(style: &str) -> Option<&'static str> {
@@ -348,11 +364,8 @@ pub fn parse_css_direction(style: &str) -> Option<&'static str> {
         if !k.trim().eq_ignore_ascii_case("direction") {
             continue;
         }
-        let v = v.split('!').next().unwrap_or(v).trim();
-        if v.eq_ignore_ascii_case("rtl") {
-            found = Some("rtl");
-        } else if v.eq_ignore_ascii_case("ltr") {
-            found = Some("ltr");
+        if let Some(dir) = parse_css_direction_value(v) {
+            found = Some(dir);
         }
     }
     found

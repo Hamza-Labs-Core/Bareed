@@ -954,18 +954,22 @@ export component Desktop inherits Window {
                                 }
                             }
                             ComboBox {
-                                model: [@tr("Any time"), @tr("Today"), @tr("Last 7 days"), @tr("Last 30 days"), @tr("This year")];
+                                model: root.filter-date == "Custom dates"
+                                    ? [@tr("Any time"), @tr("Today"), @tr("Last 7 days"), @tr("Last 30 days"), @tr("This year"), @tr("Custom dates")]
+                                    : [@tr("Any time"), @tr("Today"), @tr("Last 7 days"), @tr("Last 30 days"), @tr("This year")];
                                 property <string> shown-value: root.tr-filter-date(root.filter-date);
                                 current-value: self.shown-value;
                                 changed shown-value => { self.current-value = self.shown-value; }
                                 accessible-label: @tr("Received"); horizontal-stretch: 1;
                                 selected(_) => {
-                                    root.search-filter(
-                                        self.current-index == 1 ? "Today" :
-                                        self.current-index == 2 ? "Last 7 days" :
-                                        self.current-index == 3 ? "Last 30 days" :
-                                        self.current-index == 4 ? "This year" : "Any time"
-                                    );
+                                    if (self.current-index < 5) {
+                                        root.search-filter(
+                                            self.current-index == 1 ? "Today" :
+                                            self.current-index == 2 ? "Last 7 days" :
+                                            self.current-index == 3 ? "Last 30 days" :
+                                            self.current-index == 4 ? "This year" : "Any time"
+                                        );
+                                    }
                                 }
                             }
                         }

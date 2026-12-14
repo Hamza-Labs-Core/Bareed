@@ -150,8 +150,8 @@ pub(super) struct Style {
 }
 
 impl Style {
-    fn set(&mut self, key: &str, value: &str, auto_dirs: &mut Vec<Option<bool>>) {
-        match key {
+    fn set(&mut self, key: &str, value: &str, auto_dirs: &mut Vec<Option<bool>>, explicit_dir: &mut bool) {
+        match key.trim().to_ascii_lowercase().as_str() {
             "align" | "text-align" => {
                 self.align = match value.trim().to_ascii_lowercase().as_str() {
                     "center" => 1,
@@ -162,6 +162,7 @@ impl Style {
             }
             "dir" => {
                 if let Some(d) = crate::bidi::parse_html_dir(value) {
+                    *explicit_dir = true;
                     self.dir = Some(match d {
                         "rtl" => HtmlDir::Rtl,
                         "ltr" => HtmlDir::Ltr,
@@ -174,11 +175,9 @@ impl Style {
                 }
             }
             "direction" => {
-                let v = value.split('!').next().unwrap_or(value).trim();
-                if v.eq_ignore_ascii_case("rtl") {
-                    self.dir = Some(HtmlDir::Rtl);
-                } else if v.eq_ignore_ascii_case("ltr") {
-                    self.dir = Some(HtmlDir::Ltr);
+                if let Some(d) = crate::bidi::parse_css_direction_value(value) {
+                    *explicit_dir = true;
+                    self.dir = Some(if d == "rtl" { HtmlDir::Rtl } else { HtmlDir::Ltr });
                 }
             }
             "color" => self.fg = color(value),
@@ -227,20 +226,20 @@ impl Style {
         if name == "blockquote" {
             self.horizontal = (self.horizontal + 16).min(48)
         }
-        let prev_dir = self.dir;
+        let mut explicit_dir = false;
         for attr in &tag.attrs {
-            self.set(&attr.name.local, &attr.value, auto_dirs);
+            self.set(&attr.name.local, &attr.value, auto_dirs, &mut explicit_dir);
         }
         for key in ["class", "style"] {
             if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == key) {
                 for rule in a.value.split(';') {
                     if let Some((k, v)) = rule.split_once(':') {
-                        self.set(k.trim(), v, auto_dirs)
+                        self.set(k, v, auto_dirs, &mut explicit_dir)
                     }
                 }
             }
         }
-        if name == "bdi" && self.dir == prev_dir {
+        if name == "bdi" && !explicit_dir {
             let id = auto_dirs.len();
             auto_dirs.push(None);
             self.dir = Some(HtmlDir::Auto(id));

@@ -1759,12 +1759,12 @@ impl Workspace {
         self.cal_range = None;
         self.cal_range_view = None;
         self.month = None;
-        // Force rows, detail, and bidi/picture blocks to re-render in the new language
-        // while keeping `selected`, `detail_account`, and `selected_id` intact so
-        // `open_row` never hides the toolbar between list and detail deliveries.
+        // Force rows, detail, and bidi blocks to re-render in the new language
+        // while keeping `selected`, `detail_account`, `selected_id`, and any
+        // finished `picture_version` intact so neither the toolbar nor rendered
+        // pictures flash away between list, detail, and picture deliveries.
         self.entries.clear();
         self.retranslating_detail = true;
-        self.picture_version = None;
         self.bidi_blocks.clear();
         self.structured_text = None;
         self.show_sync_state(ui);
@@ -2321,8 +2321,20 @@ impl Workspace {
         Ok(())
     }
     pub(crate) fn install_interim(&mut self, ui: &Desktop, blocks: Vec<crate::pictures::Block>) {
-        // A sync refresh must never replace a completed layout with text.
-        if self.structured_text.is_some() || self.picture_version.is_some() {
+        // A sync refresh or retranslate must never replace a completed picture
+        // layout with text-only interim blocks. When retranslating a message
+        // whose pictures are already rendered, silently refresh `structured_text`
+        // (for "Block pictures") without touching the displayed `body_blocks`.
+        if self.picture_version.is_some() {
+            if self.structured_text.is_none() {
+                let rows = crate::pictures::mail::rows(blocks);
+                if !rows.is_empty() {
+                    self.structured_text = Some(model(rows));
+                }
+            }
+            return;
+        }
+        if self.structured_text.is_some() {
             return;
         }
         let rows = crate::pictures::mail::rows(blocks);
@@ -2417,21 +2429,27 @@ impl Workspace {
             && v["id"] == self.selected_id
             && self.detail_account == self.current().id
             && !self.selected_id.is_empty();
+        let keep_pictures = keep_blocks
+            && self.selected.is_object()
+            && v["pictureKey"] == self.selected["pictureKey"]
+            && self.picture_version.is_some();
         self.detail_account = self.current().id.clone();
         let prev_id = self.selected_id.clone();
         self.selected = Value::Null;
         self.selected_id.clear();
         self.retranslating_detail = false;
         if !same_body {
-            self.picture_version = None;
+            if !keep_pictures {
+                self.picture_version = None;
+                ui.set_blocked_pictures(false);
+                ui.set_trusted_pictures(false);
+                ui.set_known_sender(false);
+            }
             self.bidi_blocks.clear();
             self.structured_text = None;
             if !keep_blocks {
                 ui.set_body_blocks(model(vec![]));
             }
-            ui.set_blocked_pictures(false);
-            ui.set_trusted_pictures(false);
-            ui.set_known_sender(false);
             ui.set_text_previous(false);
             ui.set_text_next(false);
         }
@@ -2646,7 +2664,9 @@ impl Workspace {
             if let Some(blocks) = rich_blocks {
                 ui.set_rich(false);
                 self.bidi_blocks = blocks.clone();
-                ui.set_body_blocks(model(blocks));
+                if !keep_pictures {
+                    ui.set_body_blocks(model(blocks));
+                }
             } else {
                 let mut replaced_blocks = false;
                 match styled {
@@ -2666,13 +2686,16 @@ impl Workspace {
                                         .collect(),
                                 );
                                 self.bidi_blocks = blocks.clone();
-                                ui.set_body_blocks(model(blocks));
+                                if !keep_pictures {
+                                    ui.set_body_blocks(model(blocks));
+                                }
                                 replaced_blocks = true;
                             }
                         }
                     }
                 }
                 if keep_blocks
+                    && !keep_pictures
                     && !replaced_blocks
                     && self.selected["pictureKey"].is_null()
                     && self.selected["html"]
@@ -2823,6 +2846,43 @@ impl Workspace {
     }
     fn form_value(&self, i: usize) -> String {
         self.fields.get(i).map(canonical_field_value).unwrap_or_default()
+    }
+    /// Returns `(folder_id, display_name)` pairs for every folder in the active
+    /// account (system folders localized, custom folders verbatim) for rule pickers.
+    fn rule_folder_pairs(&self) -> Vec<(String, String)> {
+        self.current()
+            .folders
+            .iter()
+            .map(|f| (f.0.clone(), crate::i18n::format_folder_name(&f.0, &f.1, &f.2)))
+            .collect()
+    }
+    /// Handles a field edit from the UI, updating dependent fields such as
+    /// switching the rule editor's destination between a mapped folder picker
+    /// (for `move` rules) and free text (for `categorize` rules).
+    pub fn edit_field(&mut self, i: usize, value: SharedString, ui: &Desktop) {
+        use slint::Model;
+        let model = ui.get_fields();
+        change_field(&mut self.fields, i, value, model.clone());
+        let form = ui.get_form();
+        if matches!(form.as_str(), "New rule" | "Edit rule") && i == 4 && self.fields.len() > 5 {
+            let action = canonical_field_value(&self.fields[4]);
+            let pairs = self.rule_folder_pairs();
+            if action == "move" && !pairs.is_empty() {
+                if self.fields[5].choices.row_count() == 0 {
+                    let prev = canonical_field_value(&self.fields[5]);
+                    let current = pairs
+                        .iter()
+                        .find(|(id, _)| id == &prev)
+                        .map(|(id, _)| id.as_str())
+                        .unwrap_or_else(|| pairs[0].0.as_str());
+                    self.fields[5] = choose_mapped_value("Destination folder or category", &pairs, current);
+                    model.set_row_data(5, self.fields[5].clone());
+                }
+            } else if self.fields[5].choices.row_count() > 0 {
+                self.fields[5] = field("Destination folder or category", String::new());
+                model.set_row_data(5, self.fields[5].clone());
+            }
+        }
     }
     #[cfg(test)]
     pub fn settle_loading_for_test(&mut self) {
@@ -3721,30 +3781,30 @@ impl Workspace {
                 };
                 if name == "Edit rule" {
                     let target = val(&v, "/actions/0/value");
-                    let destination = if v["actions"][0]["type"] == "move" {
-                        self.current()
-                            .folders
-                            .iter()
-                            .find(|f| f.0 == target)
-                            .map(|f| f.1.clone())
-                            .unwrap_or(target)
-                    } else {
-                        target
-                    };
+                    let is_move = v["actions"][0]["type"] == "move";
+                    let pairs = self.rule_folder_pairs();
+                    if is_move && !pairs.is_empty() {
+                        fields[5] = choose_mapped_value(
+                            "Destination folder or category",
+                            &pairs,
+                            &target,
+                        );
+                    }
                     let current = [
                         val(&v, "/name"),
                         val(&v, "/conditions/0/field"),
                         val(&v, "/conditions/0/op"),
                         val(&v, "/conditions/0/value"),
                         val(&v, "/actions/0/type"),
-                        destination,
+                        target,
                     ];
                     for (field, value) in fields.iter_mut().zip(current) {
-                        field.value = if field.choice_keys.row_count() > 0 {
-                            display_choice_for_key(field, &value).into()
+                        if field.choice_keys.row_count() > 0 {
+                            field.value_key = value.clone().into();
+                            field.value = display_choice_for_key(field, &value).into();
                         } else {
-                            value.into()
-                        };
+                            field.value = value.into();
+                        }
                     }
                 }
                 self.dialog(ui, name, fields, None, &["Cancel", "Save"]);
@@ -4072,7 +4132,13 @@ impl Workspace {
             "New rule" | "Edit rule" => {
                 let mut change = json!({"type":f(4)});
                 if f(4) == "move" {
-                    let target = self.current().folders.iter().find(|v| v.1 == f(5))
+                    let picked = f(5);
+                    let target = self
+                        .current()
+                        .folders
+                        .iter()
+                        .find(|v| v.0 == picked)
+                        .or_else(|| self.current().folders.iter().find(|v| v.1 == picked))
                         .ok_or(crate::i18n::tr("Enter an existing folder name"))?;
                     change = move_action(self.current(), &target.0);
                 }

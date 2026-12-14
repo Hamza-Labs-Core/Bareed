@@ -1480,7 +1480,7 @@ fn start() -> Result<()> {
     let fields_ui = ui.as_weak();
     ui.on_change_field(move |i, v| {
         if let Some(ui) = fields_ui.upgrade() {
-            with_state(|w| workspace::change_field(&mut w.fields, i as usize, v, ui.get_fields()));
+            with_state(|w| w.edit_field(i as usize, v, &ui));
         }
     });
     let link_ui = ui.as_weak();
@@ -2238,7 +2238,11 @@ pub(crate) fn background(account: &str, request: Value) -> bool {
 }
 fn submission_status(v: &Value) -> String {
     let status = v["note"].as_str().filter(|text| !text.is_empty()).unwrap_or(
-        if v["cancelled"] == true { "Returned to Drafts." } else { "Message submitted." }
+        if v["cancelled"] == true {
+            i18n::tr("Returned to Drafts.")
+        } else {
+            i18n::tr("Message submitted.")
+        },
     );
     match v["notice"].as_str().filter(|text| !text.is_empty()) {
         Some(note) => format!("{status} {note}"),

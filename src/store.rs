@@ -1167,6 +1167,7 @@ impl Store {
         store.index_queue()?;
         store.plan_outlook_conversations()?;
         store.migrate_focused_tag_domains()?;
+        store.migrate_pending_purge_briefs()?;
         if store.migrate_junk_filtered()? {
             // Physically compact tombstones of unkeyed legacy hashes out of SSTs
             // (TransactionDB doesn't expose compact_range directly in rocksdb 0.24).
@@ -1311,6 +1312,71 @@ impl Store {
     /// is written once all batches finish, and `Store::open` writes `"1"` only
     /// after `compact_range` completes.
     /// Returns whether `Store::open` must run compaction.
+    /// One-time upgrade for cached briefs created before `brief["pendingPurge"]`
+    /// existed: legacy briefs stored the literal English `"Waiting to delete"`
+    /// preview without a boolean marker. Rebuild those briefs from any Mail
+    /// record whose `pendingPurge` is active so they translate dynamically.
+    fn migrate_pending_purge_briefs(&self) -> Result<()> {
+        let marker = key(&["settings", "pending-purge-briefs-v1"]);
+        if self.db.get(&marker)?.is_some() {
+            return Ok(());
+        }
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        for row in self.rows(key(&["brief"])) {
+            let (k, raw) = row?;
+            let Ok(brief) = self.unpack(&raw) else { continue };
+            if brief["pendingPurge"] != true && brief["preview"] == "Waiting to delete" {
+                let parts = split_key(&k);
+                if parts.len() == 3 {
+                    if let (Ok(account), Ok(id)) = (std::str::from_utf8(parts[1]), std::str::from_utf8(parts[2])) {
+                        candidates.push((account.to_owned(), id.to_owned()));
+                    }
+                }
+            }
+        }
+        candidates.sort_by(|(a1, id1), (a2, id2)| {
+            Self::record_key(a1, "Mail", id1).cmp(&Self::record_key(a2, "Mail", id2))
+        });
+        candidates.dedup();
+        if !candidates.is_empty() {
+            self.retrying(|| {
+                let tx = self.tx();
+                for (account, id) in &candidates {
+                    let mk = Self::record_key(account, "Mail", id);
+                    let Some(mraw) = tx.get_for_update(&mk, true)? else { continue };
+                    let Ok(msg) = self.unpack(&mraw) else { continue };
+                    if !msg["pendingPurge"].is_string() {
+                        continue;
+                    }
+                    let bk = key(&["brief", account, id]);
+                    let Some(braw) = tx.get_for_update(&bk, true)? else { continue };
+                    let Ok(mut brief) = self.unpack(&braw) else { continue };
+                    if brief["pendingPurge"] != true {
+                        brief["pendingPurge"] = json!(true);
+                        brief["preview"] = json!("");
+                        tx.put(bk, self.pack(&brief))?;
+                    }
+                }
+                tx.put(&marker, b"1")?;
+                self.commit(tx)
+            })?;
+        } else {
+            self.db.put(&marker, b"1")?;
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn simulate_legacy_pending_purge_brief(&self, account: &str, id: &str) -> Result<()> {
+        let bk = key(&["brief", account, id]);
+        let mut brief = self.unpack(&self.db.get(&bk)?.ok_or("Missing brief")?)?;
+        if let Some(obj) = brief.as_object_mut() {
+            obj.remove("pendingPurge");
+            obj.insert("preview".into(), json!("Waiting to delete"));
+        }
+        self.db.put(&bk, self.pack(&brief))?;
+        self.db.delete(key(&["settings", "pending-purge-briefs-v1"]))?;
+        Ok(())
+    }
     fn migrate_junk_filtered(&self) -> Result<bool> {
         let done = key(&["settings", "junk-filtered-hmac"]);
         let existing = self.db.get(&done)?;
@@ -12533,7 +12599,7 @@ impl Store {
             j.paused |= review;
             j.reason = r["error"]
                 .as_str()
-                .unwrap_or("Waiting for server verification")
+                .unwrap_or(crate::i18n::tr("Waiting for server verification"))
                 .into();
             j.advance();
             if review {

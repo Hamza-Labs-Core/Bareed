@@ -3359,8 +3359,22 @@ fn due_work_is_coalesced_until_completion_and_retried_after_full_queue() {
 
 #[test]
 fn sent_copy_notices_report_submission_and_preserve_cancellation_warnings() {
-    assert_eq!(submission_status(&json!({"notice":"Copy failed"})), "Message submitted. Copy failed");
-    assert_eq!(submission_status(&json!({"cancelled":true,"notice":"Check Sent"})), "Returned to Drafts. Check Sent");
+    {
+        let _en = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+        assert_eq!(submission_status(&json!({"notice":"Copy failed"})), "Message submitted. Copy failed");
+        assert_eq!(submission_status(&json!({"cancelled":true,"notice":"Check Sent"})), "Returned to Drafts. Check Sent");
+    }
+    {
+        let _ar = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        assert_eq!(
+            submission_status(&json!({"notice":"Copy failed"})),
+            format!("{} Copy failed", crate::i18n::tr("Message submitted."))
+        );
+        assert_eq!(
+            submission_status(&json!({"cancelled":true,"notice":"Check Sent"})),
+            format!("{} Check Sent", crate::i18n::tr("Returned to Drafts."))
+        );
+    }
 }
 
 /// An IMAP account with an inbox, an archive and a Junk folder, and no server.

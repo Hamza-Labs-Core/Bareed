@@ -1156,7 +1156,7 @@ fn version(html: &str, blocks: &[Block]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(html.as_bytes());
     for b in blocks {
-        hash.update([b.failed as u8, b.pixels.is_some() as u8]);
+        hash.update([b.failed as u8, b.pixels.is_some() as u8, b.rtl as u8, b.style.row_rtl as u8]);
         if let Some(image) = &b.pixels {
             hash.update(image.pixels.width().to_le_bytes());
             hash.update(image.pixels.height().to_le_bytes());

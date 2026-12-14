@@ -768,13 +768,120 @@ fn unwrap_closure_body(expr: &str) -> &str {
     s
 }
 
+/// Inspects a local variable's `let <var> = ...` / `let (<var>, ...) = ...`
+/// assignment in `window` (preceding a sink such as `set_status(var)`, `Err(var)`,
+/// or `"note": var`) for untranslated string literals or `format!(...)` calls.
+fn check_intermediate_var_binding(
+    rel: &str,
+    sink: &str,
+    var: &str,
+    window: &str,
+    is_allowed: &dyn Fn(&str) -> bool,
+    violations: &mut Vec<String>,
+) {
+    let bind_a = format!("let {var} =");
+    let bind_b = format!("let ({var},");
+    let bind_c = format!("let mut {var} =");
+    let bind_pos = [
+        window.rfind(&bind_a).map(|p| (p, bind_a.len())),
+        window.rfind(&bind_b).map(|p| (p, bind_b.len())),
+        window.rfind(&bind_c).map(|p| (p, bind_c.len())),
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|(p, _)| *p);
+    let Some((bp, blen)) = bind_pos else { return };
+    // Limit inspection to the statement itself (up to the terminating `;` at depth 0).
+    let rhs_start = bp + blen;
+    let tail = &window[rhs_start..];
+    let bytes = tail.as_bytes();
+    let mut i = 0usize;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut stmt_end = tail.len();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                if let Some((_, end)) = parse_code_string(tail, i) {
+                    i = end;
+                    continue;
+                }
+            }
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b';' if paren == 0 && brace == 0 => {
+                stmt_end = i;
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let rhs = tail[..stmt_end].trim();
+    if rhs.is_empty() || is_allowed(rhs) {
+        return;
+    }
+    // Check direct string literal assignment: `let note = "English...";`
+    if let Some((lit, _)) = parse_code_string(rhs, 0) {
+        let quoted = format!("\"{lit}\"");
+        if !lit.is_empty() && !is_allowed(&quoted) {
+            violations.push(format!(
+                "{rel}: intermediate variable `{var}` passed to {sink} holds untranslated literal {lit:?}"
+            ));
+        }
+        return;
+    }
+    // Check `format!("...")` inside the assignment whose template has English words.
+    let mut fp = 0usize;
+    while let Some(fr) = rhs[fp..].find("format!(") {
+        let farg = extract_first_arg(rhs, fp + fr + "format!(".len());
+        fp += fr + "format!(".len();
+        if let Some((fmt, _)) = parse_code_string(&farg, 0) {
+            let stripped = fmt.replace("{}", "");
+            if stripped.chars().any(|c| c.is_ascii_alphabetic()) {
+                violations.push(format!(
+                    "{rel}: intermediate variable `{var}` passed to {sink} uses untranslated format!({fmt:?})"
+                ));
+            }
+        }
+    }
+    // Check `if ... { "..." } else { "..." }` literal branches assigned to `var` without `i18n::tr`.
+    if rhs.starts_with("if ") && !rhs.contains("i18n::tr") {
+        let empty = BTreeMap::new();
+        for branch in extract_branch_string_literals(rhs, &empty) {
+            let quoted = format!("\"{branch}\"");
+            if !branch.is_empty() && branch.contains(' ') && !is_allowed(&quoted) {
+                violations.push(format!(
+                    "{rel}: intermediate variable `{var}` passed to {sink} has untranslated branch literal {branch:?}"
+                ));
+            }
+        }
+    }
+}
+
+fn looks_like_user_sentence(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Skip technical tokens (paths, protocols, single identifiers, JSON pointers).
+    if trimmed.starts_with('/') || trimmed.starts_with("http") || trimmed.starts_with('<') {
+        return false;
+    }
+    trimmed.contains(' ') || trimmed.ends_with('.')
+}
+
 /// Scans a production Rust source string for untranslated user-visible messages across:
 /// 1. Direct & closure-wrapped error/status/collection calls (`Err`, `ok_or`, `set_status`,
 ///    `map_err`, `ok_or_else`, `lines.push`, `problems.push`, `notices.push`, `skipped.push`,
 ///    `first_error.get_or_insert_with`), including `if ... { ... } else { ... }` arms;
-/// 2. JSON result messages (`"message":`, `"note":`, `"error":`, `["note"] = json!(`);
-/// 3. Error struct `message: format!(...)` fields and intermediate status variables feeding
-///    `set_status(var...)`.
+/// 2. `.unwrap_or("...")` and `.unwrap_or(if ... { "..." })` user-facing fallbacks;
+/// 3. JSON result messages (`"message":`, `"note":`, `"error":`, `["note"] = json!(...)`),
+///    including intermediate variables (`"note": var`);
+/// 4. Error struct `message: format!(...)` fields and intermediate variables (including
+///    `status`, `msg`, `message`, `text`, `note`) feeding `set_status(var)` or `Err(var)`.
 fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> Vec<String> {
     let mut violations = Vec::new();
     let is_allowed = |expr: &str| {
@@ -834,11 +941,66 @@ fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> V
             }
             let arg = extract_call_arg(src, arg_start);
             check_expr(pat, &arg, &mut violations);
+
+            // Trace intermediate variable bindings for `set_status(var)` and `Err(var.into())`.
+            if matches!(pat, "set_status(" | "Err(") {
+                let trimmed = arg.trim();
+                let var = trimmed
+                    .strip_suffix(".into()")
+                    .unwrap_or(trimmed)
+                    .trim();
+                let var = var.strip_suffix(".as_str()").unwrap_or(var).trim();
+                if !var.is_empty()
+                    && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && !matches!(var, "e" | "err" | "error")
+                {
+                    let win_start = (arg_start.saturating_sub(1600)..arg_start)
+                        .find(|&idx| src.is_char_boundary(idx))
+                        .unwrap_or(0);
+                    check_intermediate_var_binding(
+                        rel,
+                        pat,
+                        var,
+                        &src[win_start..arg_start],
+                        &is_allowed,
+                        &mut violations,
+                    );
+                }
+            }
         }
     }
 
-    // Pattern 2: JSON result messages (`"message": "..."` / `format!(...)`, `"note": ...`,
-    // `"error": ...`, and `["note"] = json!(...)`).
+    // Pattern 1b: `.unwrap_or("...")` and `.unwrap_or(if ... { "..." } else { "..." })`
+    // fallbacks holding user-facing sentences.
+    {
+        let mut pos = 0usize;
+        while let Some(rel_pos) = src[pos..].find(".unwrap_or(") {
+            let arg_start = pos + rel_pos + ".unwrap_or(".len();
+            pos = arg_start;
+            let arg = extract_call_arg(src, arg_start);
+            let trimmed = arg.trim();
+            if is_allowed(trimmed) {
+                continue;
+            }
+            if let Some((lit, _)) = parse_code_string(trimmed, 0) {
+                let quoted = format!("\"{lit}\"");
+                if looks_like_user_sentence(&lit) && !is_allowed(&quoted) {
+                    violations.push(format!("{rel}: .unwrap_or(...) untranslated literal: {lit:?}"));
+                }
+            } else if trimmed.starts_with("if ") {
+                let empty = BTreeMap::new();
+                for branch in extract_branch_string_literals(trimmed, &empty) {
+                    let quoted = format!("\"{branch}\"");
+                    if looks_like_user_sentence(&branch) && !is_allowed(&quoted) {
+                        violations.push(format!("{rel}: .unwrap_or(if ...) untranslated branch: {branch:?}"));
+                    }
+                }
+            }
+        }
+    }
+
+    // Pattern 2: JSON result messages (`"message": "..."` / `format!(...)` / `var`,
+    // `"note": ...`, `"error": ...`, and `["note"] = json!(...)`).
     for key in ["\"message\":", "\"note\":", "\"error\":"] {
         let mut pos = 0usize;
         while let Some(rel_pos) = src[pos..].find(key) {
@@ -856,6 +1018,30 @@ fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> V
                     violations.push(format!(
                         "{rel}: JSON {key} must route through i18n::tr*: {lit:?}"
                     ));
+                }
+            } else if matches!(key, "\"note\":" | "\"message\":") {
+                // Inspect `"note": var` / `"message": var` by tracing `let var = ...`.
+                let mut end = val_start;
+                let bytes = src.as_bytes();
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                let next_ch = bytes.get(skip_ws(src, end)).copied();
+                if end > val_start && matches!(next_ch, Some(b',' | b'}')) {
+                    let var = &src[val_start..end];
+                    let win_start = (val_start.saturating_sub(1600)..val_start)
+                        .find(|&idx| src.is_char_boundary(idx))
+                        .unwrap_or(0);
+                    check_intermediate_var_binding(
+                        rel,
+                        key,
+                        var,
+                        &src[win_start..val_start],
+                        &is_allowed,
+                        &mut violations,
+                    );
                 }
             }
         }
@@ -877,7 +1063,7 @@ fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> V
         }
     }
 
-    // Pattern 3: error struct `message: format!(...)` fields and intermediate status variables.
+    // Pattern 3: error struct `message: format!(...)` fields.
     {
         let mut pos = 0usize;
         while let Some(rel_pos) = src[pos..].find("message:") {
@@ -896,56 +1082,6 @@ fn scan_untranslated_user_strings(rel: &str, src: &str, allowlist: &[&str]) -> V
                     "{rel}: struct `message: format!(...)` must route through i18n::tr*: {:?}",
                     &src[val_start..end]
                 ));
-            }
-        }
-    }
-    {
-        let mut pos = 0usize;
-        while let Some(rel_pos) = src[pos..].find("set_status(") {
-            let arg_start = pos + rel_pos + "set_status(".len();
-            let arg = extract_call_arg(src, arg_start);
-            pos = arg_start;
-            let var = arg
-                .trim()
-                .strip_suffix(".into()")
-                .unwrap_or(arg.trim())
-                .trim()
-                .strip_suffix(".as_str()")
-                .unwrap_or(arg.trim().strip_suffix(".into()").unwrap_or(arg.trim()).trim())
-                .trim();
-            if !var.is_empty()
-                && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                && !matches!(var, "e" | "err" | "error" | "msg" | "message" | "text" | "note")
-            {
-                // Look back within the enclosing block (up to 1600 bytes) for `let <var> =`
-                // or `let (<var>, ...) =` containing an untranslated `format!(`.
-                let win_start = (arg_start.saturating_sub(1600)..arg_start)
-                    .find(|&idx| src.is_char_boundary(idx))
-                    .unwrap_or(0);
-                let window = &src[win_start..arg_start];
-                let bind_a = format!("let {var} =");
-                let bind_b = format!("let ({var},");
-                let bind_pos = window.rfind(&bind_a).or_else(|| window.rfind(&bind_b));
-                if let Some(bp) = bind_pos {
-                    let assign = &window[bp..];
-                    if assign.contains("format!(") && !is_allowed(assign) {
-                        // Flag any `format!("...")` inside the assignment whose format string
-                        // has words (not just `{}` / punctuation joining translated parts).
-                        let mut fp = 0usize;
-                        while let Some(fr) = assign[fp..].find("format!(") {
-                            let farg = extract_first_arg(assign, fp + fr + "format!(".len());
-                            fp += fr + "format!(".len();
-                            if let Some((fmt, _)) = parse_code_string(&farg, 0) {
-                                let stripped = fmt.replace("{}", "");
-                                if stripped.chars().any(|c| c.is_ascii_alphabetic()) {
-                                    violations.push(format!(
-                                        "{rel}: intermediate status variable `{var}` uses untranslated format!({fmt:?})"
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
     }
@@ -1230,6 +1366,10 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         "\"Ambiguous All Mail identity\"",
         "\"Missing archive destination\"",
     ];
+    let workspace_key_allowlist = [
+        // Canonical option key passed to `choose_value`, which translates it for display.
+        "\"Mark read\"",
+    ];
     let mut scan_violations = Vec::new();
     for rel in [
         "src/workspace.rs",
@@ -1243,9 +1383,11 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         "src/categories.rs",
         "src/attachments.rs",
         "src/pictures.rs",
+        "src/provider/proton/mail.rs",
     ] {
         let src = strip_cfg_test_items(&std::fs::read_to_string(root.join(rel)).unwrap());
         let allow: &[&str] = match rel {
+            "src/workspace.rs" => &workspace_key_allowlist,
             "src/main.rs" => &cli_startup_allowlist,
             "src/attachments.rs" => &internal_err_allowlist,
             "src/store.rs" => &store_internal_err_allowlist,
@@ -3843,22 +3985,27 @@ fn seed_screenshot_profile_when_requested() {
 
 #[test]
 fn scanner_regression_fixtures_catch_all_four_patterns() {
-    // 1. Formatted error inside a closure (`.map_err(|_| format!(...))` and `.ok_or_else(|| "...")`)
+    // 1. Formatted error inside closures: assert ok_or_else and map_err SEPARATELY
+    //    (using a non-literal Err(raw) so Err(...) cannot mask a missed map_err).
     let bad_closure = r#"
-        fn f(x: Option<&str>) -> Result<(), String> {
+        fn f(x: Option<&str>, raw: &str) -> Result<(), String> {
             let _ = x.ok_or_else(|| format!("Bad value {}", 1))?;
-            Err("x").map_err(|e| format!("Failed: {e}"))
+            Err(raw).map_err(|e| format!("Failed: {e}"))
         }
     "#;
     let found = scan_untranslated_user_strings("fixture.rs", bad_closure, &[]);
     assert!(
-        found.len() >= 2,
-        "scanner must catch closure-wrapped errors, got: {found:?}"
+        found.iter().any(|v| v.contains("ok_or_else(")),
+        "scanner must catch ok_or_else closure error, got: {found:?}"
+    );
+    assert!(
+        found.iter().any(|v| v.contains("map_err(")),
+        "scanner must catch map_err closure error, got: {found:?}"
     );
     let good_closure = r#"
-        fn f(x: Option<&str>) -> Result<(), String> {
+        fn f(x: Option<&str>, raw: &str) -> Result<(), String> {
             let _ = x.ok_or_else(|| crate::i18n::tr1("Bad value {}", &1))?;
-            Err(crate::i18n::tr("x")).map_err(|e| crate::i18n::tr1("Failed: {}", &e))
+            Err(raw).map_err(|e| crate::i18n::tr1("Failed: {}", &e))
         }
     "#;
     assert!(
@@ -3866,22 +4013,33 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
         "translated closure errors must pass"
     );
 
-    // 2. JSON result messages (`"message": format!(...)`, `out["note"] = json!("...")`)
+    // 2. JSON result messages: assert `"message": format!`, `["note"] = json!(...)`,
+    //    AND `"note": var` separately.
     let bad_json = r#"
         fn g(name: &str) -> serde_json::Value {
-            let mut out = serde_json::json!({"message": format!("Opened {name}.")});
+            let note = "Could not check the Inbox.";
+            let mut out = serde_json::json!({"message": format!("Opened {name}."), "note": note});
             out["note"] = serde_json::json!("Saved locally only: too long.");
             out
         }
     "#;
     let found = scan_untranslated_user_strings("fixture.rs", bad_json, &[]);
     assert!(
-        found.len() >= 2,
-        "scanner must catch untranslated JSON messages/notes, got: {found:?}"
+        found.iter().any(|v| v.contains("JSON \"message\":")),
+        "scanner must catch JSON \"message\": format!(...), got: {found:?}"
+    );
+    assert!(
+        found.iter().any(|v| v.contains("[\"note\"] = serde_json::json!(")),
+        "scanner must catch out[\"note\"] = json!(\"...\"), got: {found:?}"
+    );
+    assert!(
+        found.iter().any(|v| v.contains("`note`") && v.contains("\"note\":")),
+        "scanner must catch JSON \"note\": var holding untranslated literal, got: {found:?}"
     );
     let good_json = r#"
         fn g(name: &str) -> serde_json::Value {
-            let mut out = serde_json::json!({"message": crate::i18n::tr1("Opened {}.", name)});
+            let note = crate::i18n::tr("Could not check the Inbox.");
+            let mut out = serde_json::json!({"message": crate::i18n::tr1("Opened {}.", name), "note": note});
             out["note"] = serde_json::json!(crate::i18n::tr("Saved locally only."));
             out
         }
@@ -3891,7 +4049,8 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
         "translated JSON messages must pass"
     );
 
-    // 3. Intermediate status variables (`let (status, done) = ... format!(...) ... ui.set_status(status.into())`)
+    // 3. Intermediate variables (including `status`, `msg`, `message`, `text`, `note`),
+    //    literal assignments, `let note = "..."; Err(note.into())`, and `.unwrap_or(...)`.
     let bad_status_var = r#"
         fn h(count: u64, ui: &Desktop) {
             let (status, done) = (format!("Category renamed. Updated {count} messages."), true);
@@ -3902,8 +4061,48 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
     "#;
     let found = scan_untranslated_user_strings("fixture.rs", bad_status_var, &[]);
     assert!(
-        !found.is_empty(),
-        "scanner must catch untranslated intermediate status variables, got: {found:?}"
+        found.iter().any(|v| v.contains("`status`") && v.contains("set_status(")),
+        "scanner must catch formatted intermediate status variable, got: {found:?}"
+    );
+    for var_name in ["status", "msg", "message", "text", "note"] {
+        let lit_src = format!(
+            "fn h(ui: &Desktop) {{ let {var_name} = \"Operation finished.\"; ui.set_status({var_name}.into()); }}"
+        );
+        let found = scan_untranslated_user_strings("fixture.rs", &lit_src, &[]);
+        assert!(
+            found.iter().any(|v| v.contains(&format!("`{var_name}`"))),
+            "scanner must catch literal assignment to `{var_name}` fed to set_status, got: {found:?}"
+        );
+    }
+    let bad_err_note = r#"
+        fn err_note() -> Result<(), Box<dyn std::error::Error>> {
+            let note = "Could not check the Inbox.";
+            Err(note.into())
+        }
+    "#;
+    let found = scan_untranslated_user_strings("fixture.rs", bad_err_note, &[]);
+    assert!(
+        found.iter().any(|v| v.contains("`note`") && v.contains("Err(")),
+        "scanner must catch `let note = \"...\"; Err(note.into())`, got: {found:?}"
+    );
+    let bad_unwrap_or = r#"
+        fn u(x: Option<&str>, cancelled: bool) -> &str {
+            let _a = x.unwrap_or("Proton rejected this change.");
+            x.unwrap_or(if cancelled { "Returned to Drafts." } else { "Message submitted." })
+        }
+    "#;
+    let found = scan_untranslated_user_strings("fixture.rs", bad_unwrap_or, &[]);
+    assert!(
+        found.iter().any(|v| v.contains(".unwrap_or(...)") && v.contains("Proton rejected")),
+        "scanner must catch `.unwrap_or(\"...\")`, got: {found:?}"
+    );
+    assert!(
+        found.iter().any(|v| v.contains(".unwrap_or(if ...)") && v.contains("Returned to Drafts.")),
+        "scanner must catch `.unwrap_or(if ... {{ \"...\" }})`, got: {found:?}"
+    );
+    assert!(
+        found.iter().any(|v| v.contains(".unwrap_or(if ...)") && v.contains("Message submitted.")),
+        "scanner must catch else branch in `.unwrap_or(if ...)`, got: {found:?}"
     );
     let good_status_var = r#"
         fn h(count: u64, ui: &Desktop) {
@@ -3911,6 +4110,8 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
             if done {
                 ui.set_status(status.into());
             }
+            let note = crate::i18n::tr("Done.");
+            ui.set_status(note.into());
         }
     "#;
     assert!(
@@ -3918,9 +4119,10 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
         "translated intermediate status variables must pass"
     );
 
-    // 4. Dynamic translation paths (const identifiers and if/match branches passed to i18n::tr*)
+    // 4. Dynamic translation paths (const identifiers + if/match branches) AND negative
+    //    catalog fixture proving a dynamic path with no .po entry is flagged as missing.
     let dyn_src = r#"
-        const MY_ERR: &str = "Dynamic constant error";
+        const MY_ERR: &str = "Dynamic constant error without catalog entry";
         fn k(flag: bool) -> &'static str {
             let _ = crate::i18n::tr(MY_ERR);
             crate::i18n::tr(if flag { "Branch A" } else { "Branch B" })
@@ -3932,9 +4134,20 @@ fn scanner_regression_fixtures_catch_all_four_patterns() {
         .into_iter()
         .map(|(k, _)| k)
         .collect();
-    assert!(keys.contains("Dynamic constant error"), "must resolve const path: {keys:?}");
+    assert!(keys.contains("Dynamic constant error without catalog entry"), "must resolve const path: {keys:?}");
     assert!(keys.contains("Branch A"), "must extract if-branch literal A: {keys:?}");
     assert!(keys.contains("Branch B"), "must extract else-branch literal B: {keys:?}");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let po_entries = parse_po_file(&root.join("assets/translations/ar/LC_MESSAGES/bareed-desktop.po"));
+    let po_keys: BTreeSet<&str> = po_entries.iter().map(|e| e.msgid.as_str()).collect();
+    let missing_dynamic: Vec<&String> = keys
+        .iter()
+        .filter(|k| !po_keys.contains(k.as_str()))
+        .collect();
+    assert!(
+        missing_dynamic.iter().any(|k| k.as_str() == "Dynamic constant error without catalog entry"),
+        "negative dynamic-path fixture must be flagged as missing from .po catalog: {missing_dynamic:?}"
+    );
 }
 
 #[test]
@@ -4289,8 +4502,11 @@ fn v0627_gmail_archive_arabic_inbox_already_in_all_mail_partial_and_unavailable_
     assert_eq!(job["body"]["inbox"], "INBOX");
 
     // 2. Already in All Mail sets the translated Arabic status and produces no job.
-    w.folder = "[Gmail]/All Mail".into();
-    w.refresh(&ui).unwrap();
+    use slint::Model;
+    let all_idx = (0..ui.get_folders().row_count())
+        .find(|&idx| ui.get_folders().row_data(idx).is_some_and(|n| n.name.as_str() == i18n::tr("All Mail")))
+        .expect("All Mail folder must appear in Arabic folder rail");
+    w.pick_folder(all_idx, &ui).unwrap();
     drain(&mut w, &ui);
     let already = w.command("Archive", &ui).unwrap();
     assert!(already.is_none());
@@ -4332,4 +4548,267 @@ fn v0627_gmail_archive_arabic_inbox_already_in_all_mail_partial_and_unavailable_
         "partial archive note must use Arabic plural for queued count: {note}"
     );
     assert!(!note.contains("Queued for archive:"));
+}
+
+#[test]
+fn review_round_972471e_rule_editor_picture_retranslate_css_bdi_marks_upgrade_and_all_mail() {
+    use crate::reader;
+    use slint::Model;
+    i_slint_backend_testing::init_no_event_loop();
+    let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+
+    // LOW 7: Extended Arabic combining marks (U+0898–089F, U+08CA–08E1, U+08E3–08FF)
+    // including U+08F0 must NOT count as strong LTR.
+    for cp in (0x0898..=0x089F)
+        .chain(0x08CA..=0x08E1)
+        .chain(0x08E3..=0x08FF)
+    {
+        if let Some(c) = char::from_u32(cp) {
+            assert!(
+                !bidi::is_strong_ltr(c),
+                "Extended Arabic combining mark U+{cp:04X} must not be strong LTR"
+            );
+        }
+    }
+    assert_eq!(
+        bidi::first_strong_dir("\u{08F0}مرحبا"),
+        bidi::TextDir::Rtl,
+        "U+08F0 before Arabic must resolve RTL"
+    );
+    assert_eq!(
+        bidi::first_strong_dir("\u{08F0}123"),
+        bidi::TextDir::Neutral,
+        "U+08F0 + digits alone must stay neutral"
+    );
+
+    // LOW 9: format_folder_name translates role="all" to Arabic "All Mail".
+    assert_eq!(
+        i18n::format_folder_name("[Gmail]/All Mail", "All Mail", "all"),
+        i18n::tr("All Mail")
+    );
+    assert_ne!(
+        i18n::format_folder_name("[Gmail]/All Mail", "All Mail", "all"),
+        "All Mail"
+    );
+
+    // MEDIUM 6: Case-insensitive CSS property names in pictures/mail.rs AND
+    // explicit `<bdi dir="rtl">` inside RTL content must stay RTL (not become Auto/LTR).
+    let css_upper = r#"<table style="DIRECTION: RTL"><tr><td>First</td><td>Second</td></tr></table>"#;
+    let mail_blocks = pictures::mail::layout(css_upper).expect("uppercase CSS direction table");
+    let rows = pictures::mail::rows(mail_blocks);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].cells.row_data(0).unwrap().label.as_str(),
+        "Second",
+        "uppercase CSS `DIRECTION: RTL` must reverse table columns"
+    );
+    let bdi_explicit = r#"<table><tr><td><div dir="rtl"><bdi dir="rtl">Hello world</bdi></div></td></tr></table>"#;
+    let bdi_blocks = pictures::mail::layout(bdi_explicit).expect("explicit bdi dir=rtl");
+    assert!(
+        bdi_blocks.iter().all(|b| b.is_rtl()),
+        "explicit <bdi dir=\"rtl\"> inside RTL container must stay RTL, not turn into auto/LTR"
+    );
+
+    // LOW 8: Pre-upgrade brief with literal "Waiting to delete" and no pendingPurge marker
+    // is migrated on Store::open when its Mail record has pendingPurge.
+    let upgrade_dir = tempfile::tempdir().unwrap();
+    {
+        let s = store::Store::open(upgrade_dir.path()).unwrap();
+        s.save_config(
+            "u",
+            &json!({
+                "id": "u",
+                "email": "u@example.test",
+                "provider": "imap",
+                "folders": [{"id": "INBOX", "name": "Inbox", "role": "inbox"}]
+            }),
+        )
+        .unwrap();
+        s.ingest(
+            "u",
+            "p1",
+            json!({
+                "folder": "INBOX",
+                "subject": "Purging",
+                "from": {"emailAddress": {"name": "Ann", "address": "ann@example.test"}},
+                "receivedDateTime": "2026-12-10T10:00:00Z",
+                "body": {"content": "Body"},
+                "pendingPurge": "job-99"
+            }),
+            &[],
+        )
+        .unwrap();
+        // Rewrite the brief to simulate a pre-upgrade cache (no pendingPurge bool, English preview)
+        // and remove the one-time migration marker so reopening runs the upgrade.
+        s.simulate_legacy_pending_purge_brief("u", "p1").unwrap();
+    }
+    {
+        let reopened = store::Store::open(upgrade_dir.path()).unwrap();
+        let entries = reopened.mail("u", "INBOX", "", 0, false, false, &|| false).unwrap();
+        assert_eq!(
+            entries[0].preview,
+            i18n::tr("Waiting to delete"),
+            "upgraded pending-purge brief must translate dynamically in Arabic"
+        );
+    }
+
+    // HIGH 2: Rule editor uses mapped localized folder choices with canonical IDs for move rules,
+    // preserves free text for categorize rules, and passes the ID to move_action (preserving archiveAll).
+    let tmp = tempfile::tempdir().unwrap();
+    let s = std::sync::Arc::new(store::Store::open(tmp.path()).unwrap());
+    s.save_config(
+        "g",
+        &json!({
+            "id": "g",
+            "email": "me@gmail.example",
+            "provider": "imap",
+            "folders": [
+                {"id": "INBOX", "name": "Inbox", "role": "inbox"},
+                {"id": "[Gmail]/All Mail", "name": "All Mail", "role": "all"},
+                {"id": "custom-all", "name": "All Mail", "role": ""}
+            ]
+        }),
+    )
+    .unwrap();
+    let rule_id = s
+        .save_item(
+            "g",
+            "Rules",
+            json!({
+                "name": "Archive receipts",
+                "mode": "all",
+                "enabled": true,
+                "stop": false,
+                "exceptions": [],
+                "conditions": [{"field": "subject", "op": "contains", "value": "receipt"}],
+                "actions": [{"type": "move", "value": "[Gmail]/All Mail", "archiveAll": true}]
+            }),
+        )
+        .unwrap();
+    let html = r#"<table><tr><td><img src="https://example.test/hero.png" width="40" height="20"></td><td><p>12345</p></td></tr></table>"#;
+    s.ingest(
+        "g",
+        "pic1",
+        json!({
+            "folder": "INBOX",
+            "subject": "Newsletter",
+            "from": {"emailAddress": {"name": "News", "address": "news@example.test"}},
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "html": html,
+            "pictureHtml": html,
+            "pictureKey": "pk-1",
+            "body": {"content": "12345"}
+        }),
+        &[],
+    )
+    .unwrap();
+
+    let ui = crate::Desktop::new().unwrap();
+    i18n::apply_ui_lang(&ui);
+    let mut w = workspace::Workspace::new(reader::Reader::manual(), s.accounts().unwrap()).unwrap();
+    let drain = |w: &mut workspace::Workspace, ui: &crate::Desktop| {
+        if let Some((lg, lq)) = w.reader.take(reader::Lane::List) {
+            let ld = reader::read(&s, lq, lg, &mut None, || false).unwrap();
+            reader::answer(w, ui, reader::Lane::List, lg, Ok(ld));
+        }
+        if let Some((dg, dq)) = w.reader.take(reader::Lane::Detail) {
+            let dd = reader::read(&s, dq, dg, &mut None, || false).unwrap();
+            reader::answer(w, ui, reader::Lane::Detail, dg, Ok(dd));
+        }
+    };
+
+    // Edit existing move rule: Field 5 shows Arabic "All Mail" for role="all" and verbatim "All Mail" for custom.
+    w.command("Rules", &ui).unwrap();
+    drain(&mut w, &ui);
+    assert_eq!(w.selected_id(), rule_id);
+    w.command("Edit", &ui).unwrap();
+    let rule_choices: Vec<String> = w.fields[5].choices.iter().map(|s| s.to_string()).collect();
+    assert!(
+        rule_choices.contains(&i18n::tr("All Mail").to_owned()),
+        "Edit move rule must show translated system All Mail: {rule_choices:?}"
+    );
+    assert!(
+        rule_choices.contains(&"All Mail".to_owned()),
+        "Edit move rule must keep custom roleless folder verbatim: {rule_choices:?}"
+    );
+    assert_eq!(w.fields[5].value_key.as_str(), "[Gmail]/All Mail");
+    let saved = w.submit("Save", &ui).unwrap().unwrap();
+    assert_eq!(
+        saved["body"]["actions"][0],
+        json!({"type": "move", "value": "[Gmail]/All Mail", "archiveAll": true}),
+        "Edit rule must pass canonical folder ID to move_action and preserve archiveAll"
+    );
+    w.close_form(&ui);
+
+    // New rule: switching Action -> "move" turns Field 5 into mapped folder choices;
+    // switching Action -> "categorize" restores free text.
+    w.command("New", &ui).unwrap();
+    assert_eq!(w.fields[5].choices.row_count(), 0);
+    w.edit_field(4, "move".into(), &ui);
+    assert!(w.fields[5].choices.row_count() >= 3, "Action=move must populate mapped folder choices");
+    w.edit_field(5, "[Gmail]/All Mail".into(), &ui);
+    let created = w.submit("Save", &ui).unwrap().unwrap();
+    assert_eq!(
+        created["body"]["actions"][0],
+        json!({"type": "move", "value": "[Gmail]/All Mail", "archiveAll": true})
+    );
+    w.edit_field(4, "categorize".into(), &ui);
+    assert_eq!(w.fields[5].choices.row_count(), 0, "Action=categorize must keep free text");
+    w.edit_field(5, "VIP".into(), &ui);
+    let cat_rule = w.submit("Save", &ui).unwrap().unwrap();
+    assert_eq!(cat_rule["body"]["actions"][0], json!({"type": "categorize", "value": "VIP"}));
+    w.close_form(&ui);
+
+    // HIGH 3: Picture flash on retranslate — structured message with decoded images must NOT
+    // revert to text-only interim blocks when retranslate runs and Detail arrives before pictures.
+    w.command("Mail", &ui).unwrap();
+    drain(&mut w, &ui);
+    let job = pictures::Request {
+        prepared: pictures::layout(html).expect("structured layout"),
+        account: "g".into(),
+        id: "pic1".into(),
+        sender: "news@example.test".into(),
+        once: false,
+        html: html.into(),
+        files: json!([]),
+        generation: 1,
+    };
+    pictures::render_granted_fixture(&mut w, &ui, job);
+    let has_decoded_picture = |ui: &crate::Desktop| -> bool {
+        let blocks = ui.get_body_blocks();
+        (0..blocks.row_count()).any(|r| {
+            let b = blocks.row_data(r).unwrap();
+            b.picture.size().width > 0
+                || (0..b.cells.row_count()).any(|c| b.cells.row_data(c).unwrap().picture.size().width > 0)
+        })
+    };
+    assert!(has_decoded_picture(&ui), "fixture must render a decoded picture");
+    assert!(w.picture_version.is_some());
+
+    // Switch language to English and call retranslate; drain List + Detail (which calls install_interim!).
+    i18n::set_lang(i18n::Lang::En);
+    i18n::apply_ui_lang(&ui);
+    w.retranslate(&ui).unwrap();
+    assert!(
+        has_decoded_picture(&ui),
+        "retranslate must keep decoded pictures visible before Detail arrives"
+    );
+    drain(&mut w, &ui);
+    assert!(
+        has_decoded_picture(&ui),
+        "Detail + install_interim during retranslate must NOT replace decoded pictures with interim text"
+    );
+    // Delivering the re-rendered pictures updates cleanly (with new English direction on neutral text).
+    let job_en = pictures::Request {
+        prepared: pictures::layout(html).expect("structured layout in English"),
+        account: "g".into(),
+        id: "pic1".into(),
+        sender: "news@example.test".into(),
+        once: false,
+        html: html.into(),
+        files: json!([]),
+        generation: 2,
+    };
+    pictures::render_granted_fixture(&mut w, &ui, job_en);
+    assert!(has_decoded_picture(&ui), "re-rendered decoded pictures must be installed");
 }

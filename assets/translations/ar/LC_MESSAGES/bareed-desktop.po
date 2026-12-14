@@ -3263,3 +3263,51 @@ msgstr "أُرسل النقل دون معرّف UID للوجهة. تحقّق م�
 
 msgid "Invalid selection"
 msgstr "تحديد غير صالح"
+
+msgid "Message submitted."
+msgstr "تم إرسال الرسالة."
+
+msgid "Returned to Drafts."
+msgstr "أُعيدت إلى المسودات."
+
+msgid "Proton rejected this change."
+msgstr "رفض Proton هذا التغيير."
+
+msgid "All Mail"
+msgstr "كل البريد"
+
+msgid "Waiting for server verification"
+msgstr "بانتظار التحقق من الخادم"
+
+msgid "Unknown Proton folder."
+msgstr "مجلد Proton غير معروف."
+
+msgid "Missing message time."
+msgstr "وقت الرسالة مفقود."
+
+msgid "Invalid message date."
+msgstr "تاريخ الرسالة غير صالح."
+
+msgid "Proton repeated a message page."
+msgstr "كرّر Proton صفحة رسائل."
+
+msgid "Proton repeatedly returned a stale message page."
+msgstr "أرجع Proton صفحة رسائل قديمة بشكل متكرر."
+
+msgid "Only Trash or Spam can be emptied."
+msgstr "يمكن إفراغ سلة المهملات أو البريد العشوائي فقط."
+
+msgid "This message has moved. Refresh first."
+msgstr "نُقلت هذه الرسالة. حدّث أولًا."
+
+msgid "Proton could not delete every message."
+msgstr "تعذّر على Proton حذف جميع الرسائل."
+
+msgid "Proton repeatedly requested a mailbox rebuild."
+msgstr "طلب Proton إعادة بناء صندوق البريد بشكل متكرر."
+
+msgid "Incomplete Proton message."
+msgstr "رسالة Proton غير مكتملة."
+
+msgid "Proton event cursor did not advance."
+msgstr "لم يتقدّم مؤشر أحداث Proton."

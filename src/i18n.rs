@@ -594,6 +594,7 @@ pub fn format_folder_name(id: &str, name: &str, role: &str) -> String {
         "draft" => tr("Drafts").to_owned(),
         "drafts" => tr("Server drafts").to_owned(),
         "archive" => tr("Archive").to_owned(),
+        "all" => tr("All Mail").to_owned(),
         "junk" | "spam" => tr("Junk Email").to_owned(),
         "trash" => tr("Trash").to_owned(),
         _ => name.to_owned(),
