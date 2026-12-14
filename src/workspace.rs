@@ -5762,7 +5762,10 @@ mod view_tests {
     fn ribbon_phishing_needs_confirmation_and_keeps_the_original_target() {
         let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
         assert!(v.command("Report phishing").is_err());
-        v.w.accounts[0].provider = "outlook".into();
+        let mut config = v.store.config("a").unwrap();
+        config["provider"] = json!("outlook");
+        v.store.save_config("a", &config).unwrap();
+        v.w.accounts = v.store.accounts().unwrap();
         assert_eq!(v.command("Report phishing").unwrap(), None);
         assert_eq!(v.w.submit("Cancel", &v.ui).unwrap(), None);
         v.run(Lane::List);
