@@ -41,8 +41,9 @@ pub fn normalize(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let lower = text.to_lowercase();
+    let mut out = String::with_capacity(lower.len());
+    for c in lower.chars() {
         match c {
             // Arabic diacritics (tashkeel), Qur'anic annotation marks, and tatweel.
             '\u{0610}'..='\u{061A}'
@@ -63,11 +64,7 @@ pub fn normalize(text: &str) -> String {
             // Arabic-Indic & Extended Arabic-Indic digits → ASCII digits
             '\u{0660}'..='\u{0669}' => out.push((b'0' + (c as u32 - 0x0660) as u8) as char),
             '\u{06F0}'..='\u{06F9}' => out.push((b'0' + (c as u32 - 0x06F0) as u8) as char),
-            other => {
-                for lc in other.to_lowercase() {
-                    out.push(lc);
-                }
-            }
+            other => out.push(other),
         }
     }
     out

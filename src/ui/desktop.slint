@@ -400,6 +400,7 @@ export component Desktop inherits Window {
     // by the list until a read works.
     in property <string> search-error;
     in property <bool> search-indexing;
+    in property <bool> search-incomplete;
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
@@ -671,8 +672,8 @@ export component Desktop inherits Window {
                         }
                         Rectangle { height:1px; background:Colors.edge; }
                     }
-                    if root.search-indexing && root.mode == "Mail" && root.has-account && (root.filters-open || root.search != ""): VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
-                        Label { text:@tr("Indexing for search…"); font-size:11.5px; color:Colors.muted; }
+                    if (root.search-indexing || root.search-incomplete) && root.mode == "Mail" && root.has-account && (root.filters-open || root.search != ""): VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
+                        Label { text: root.search-incomplete ? @tr("Results may be incomplete while indexing") : @tr("Indexing for search…"); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
                     if root.search-error != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
                         Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }

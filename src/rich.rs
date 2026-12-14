@@ -15,9 +15,27 @@ pub const MAX_LEN: usize = 64 * 1024;
 pub const MAX_LINES: usize = 2_000;
 /// Plain text is cut off here; it is for search, previews and replies.
 const MAX_PLAIN: usize = 1024 * 1024;
-/// Deeper inline nesting is flattened, and deeper quotes share one marker.
+/// Deeper inline nesting is flattened, and deeper quotes/lists share one cap.
 const MAX_SPANS: usize = 16;
 const MAX_QUOTES: usize = 3;
+const MAX_LIST_INDENT: usize = 32;
+
+/// Appends as much of `s` as fits in `max_len` bytes (on a UTF-8 boundary).
+/// Returns `true` when `s` had to be truncated because the budget was reached.
+fn push_bounded(buf: &mut String, s: &str, max_len: usize) -> bool {
+    let room = max_len.saturating_sub(buf.len());
+    if s.len() <= room {
+        buf.push_str(s);
+        false
+    } else {
+        let mut end = room;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&s[..end]);
+        true
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Style {
@@ -30,7 +48,7 @@ enum Style {
 
 struct Frame {
     style: Style,
-    href: String,
+    href: std::rc::Rc<str>,
     text: String,
 }
 
@@ -62,6 +80,10 @@ struct Writer {
     frames: Vec<Frame>,
     /// One entry per open list: Some(next number) for ordered lists.
     lists: Vec<Option<i64>>,
+    /// Cached indentation buffer for the currently open lists (up to `MAX_LIST_INDENT`).
+    indent_cache: String,
+    /// Prefix lengths of `indent_cache` at each list nesting level for O(1) pop/lookup.
+    indent_lens: Vec<usize>,
     /// The marker for the next block when a list item just started.
     marker: Option<String>,
     quotes: usize,
@@ -193,7 +215,10 @@ impl Writer {
             "br" => self.line_break(),
             "hr" => {
                 self.flush();
-                self.blocks.push((Kind::Paragraph, "———".into()));
+                if self.size() <= self.limit {
+                    self.written = self.written.saturating_add("———".len() + GAP.len());
+                    self.blocks.push((Kind::Paragraph, "———".into()));
+                }
             }
             "ul" | "ol" => {
                 self.flush();
@@ -207,10 +232,14 @@ impl Writer {
                     None
                 };
                 self.lists.push(start);
+                self.indent_lens.push(self.indent_cache.len());
+                if self.lists.len() <= MAX_LIST_INDENT {
+                    self.indent_cache.push_str(if start.is_some() { "    " } else { "  " });
+                }
             }
             "li" => {
                 self.flush();
-                let indent = self.list_indent(self.lists.len().saturating_sub(1));
+                let indent = self.list_indent(self.lists.len().saturating_sub(1)).to_owned();
                 let marker = match self.lists.last_mut() {
                     Some(Some(n)) => {
                         let cur = *n;
@@ -239,19 +268,19 @@ impl Writer {
                     cell.push_str("  ·  ");
                 }
                 if name == "th" {
-                    self.open(Style::Strong, String::new());
+                    self.open(Style::Strong, std::rc::Rc::from(""));
                 }
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "dt" => {
                 self.flush();
-                self.open(Style::Strong, String::new());
+                self.open(Style::Strong, std::rc::Rc::from(""));
             }
-            "b" | "strong" => self.open(Style::Strong, String::new()),
-            "i" | "em" => self.open(Style::Emphasis, String::new()),
-            "s" => self.open(Style::Strike, String::new()),
-            "u" => self.open(Style::Underline, String::new()),
+            "b" | "strong" => self.open(Style::Strong, std::rc::Rc::from("")),
+            "i" | "em" => self.open(Style::Emphasis, std::rc::Rc::from("")),
+            "s" => self.open(Style::Strike, std::rc::Rc::from("")),
+            "u" => self.open(Style::Underline, std::rc::Rc::from("")),
             "a" => {
-                let href = attribute(attrs, "href").unwrap_or_default();
+                let href: std::rc::Rc<str> = attribute(attrs, "href").unwrap_or_default().into();
                 self.open(Style::Link, href);
             }
             _ if BLOCKS.contains(&name) => self.flush(),
@@ -283,6 +312,9 @@ impl Writer {
             "ul" | "ol" => {
                 self.flush();
                 self.lists.pop();
+                if let Some(prev_len) = self.indent_lens.pop() {
+                    self.indent_cache.truncate(prev_len);
+                }
             }
             "blockquote" => {
                 self.flush();
@@ -382,7 +414,7 @@ impl Writer {
         self.written + self.line.len() + self.frames.iter().map(|f| f.text.len() + f.href.len()).sum::<usize>()
     }
 
-    fn open(&mut self, style: Style, href: String) {
+    fn open(&mut self, style: Style, href: std::rc::Rc<str>) {
         if self.frames.len() < MAX_SPANS {
             self.frames.push(Frame { style, href, text: String::new() });
         }
@@ -416,12 +448,16 @@ impl Writer {
                 None => inner.to_owned(),
             },
         };
+        let cap = self.limit.saturating_sub(self.written).saturating_add(16);
         let parent = self.current();
-        if !lead.is_empty() && !parent.is_empty() && !parent.ends_with([' ', '\n']) {
-            parent.push(' ');
+        if parent.len() >= cap {
+            return;
         }
-        parent.push_str(&span);
-        parent.push_str(trail);
+        if !lead.is_empty() && !parent.is_empty() && !parent.ends_with([' ', '\n']) {
+            let _ = push_bounded(parent, " ", cap);
+        }
+        let _ = push_bounded(parent, &span, cap);
+        let _ = push_bounded(parent, trail, cap);
     }
 
     /// Closes every open span and reopens it empty, so no span crosses the
@@ -429,7 +465,7 @@ impl Writer {
     fn around_open_spans(&mut self, f: impl FnOnce(&mut Self)) {
         let mut reopen = vec![];
         while let Some(frame) = self.frames.pop() {
-            reopen.push((frame.style, frame.href.clone()));
+            reopen.push((frame.style, std::rc::Rc::clone(&frame.href)));
             self.close(frame);
         }
         f(self);
@@ -439,6 +475,9 @@ impl Writer {
     }
 
     fn line_break(&mut self) {
+        if self.size() > self.limit {
+            return;
+        }
         self.around_open_spans(|w| {
             let trimmed = w.line.trim_end_matches(' ').len();
             w.line.truncate(trimmed);
@@ -446,12 +485,12 @@ impl Writer {
         });
     }
 
-    fn list_indent(&self, depth: usize) -> String {
-        let mut indent = String::new();
-        for list in &self.lists[..depth.min(self.lists.len())] {
-            indent.push_str(if list.is_some() { "    " } else { "  " });
+    fn list_indent(&self, depth: usize) -> &str {
+        if depth >= self.lists.len() {
+            &self.indent_cache
+        } else {
+            &self.indent_cache[..self.indent_lens[depth]]
         }
-        indent
     }
 
     fn flush(&mut self) {
@@ -460,31 +499,52 @@ impl Writer {
 
     fn flush_line(&mut self) {
         let text = std::mem::take(&mut self.line);
-        let lines: Vec<String> = text
-            .split('\n')
-            .map(|l| if self.plain { l.trim().to_owned() } else { start_safe(l.trim()) })
-            .filter(|l| !l.is_empty())
-            .collect();
-        if lines.is_empty() {
+        if self.written > self.limit {
+            self.marker = None;
             return;
         }
         let quote = "│ ".repeat(self.quotes.min(MAX_QUOTES));
-        let continuation = match &self.marker {
-            Some(m) => " ".repeat(m.chars().count()),
-            None if self.lists.is_empty() => String::new(),
+        let marker_spaces = self.marker.as_ref().map(|m| " ".repeat(m.chars().count()));
+        let continuation: &str = match marker_spaces.as_deref() {
+            Some(s) => s,
+            None if self.lists.is_empty() => "",
             None => self.list_indent(self.lists.len()),
         };
+        let cap = self.limit.saturating_sub(self.written).saturating_add(1);
         let mut block = String::new();
-        for (i, line) in lines.iter().enumerate() {
-            if i > 0 {
-                block.push('\n');
+        let mut any_line = false;
+        let mut hit_limit = false;
+        for raw in text.split('\n') {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            match (i, &self.marker) {
-                (0, Some(marker)) => block.push_str(marker),
-                _ => block.push_str(&continuation),
+            let escaped;
+            let line: &str = if self.plain {
+                trimmed
+            } else {
+                escaped = start_safe(trimmed);
+                &escaped
+            };
+            if any_line && push_bounded(&mut block, "\n", cap) {
+                hit_limit = true;
+                break;
             }
-            block.push_str(&quote);
-            block.push_str(line);
+            let prefix = match (!any_line, &self.marker) {
+                (true, Some(marker)) => marker.as_str(),
+                _ => continuation,
+            };
+            any_line = true;
+            if push_bounded(&mut block, prefix, cap)
+                || push_bounded(&mut block, &quote, cap)
+                || push_bounded(&mut block, line, cap)
+            {
+                hit_limit = true;
+                break;
+            }
+        }
+        if !any_line {
+            return;
         }
         let kind = if self.marker.is_some() || !self.lists.is_empty() {
             Kind::Item
@@ -494,7 +554,11 @@ impl Writer {
             Kind::Paragraph
         };
         self.marker = None;
-        self.written += block.len() + GAP.len();
+        if hit_limit {
+            self.written = self.limit.saturating_add(1);
+        } else {
+            self.written = self.written.saturating_add(block.len() + GAP.len());
+        }
         self.blocks.push((kind, block));
     }
 }
@@ -702,6 +766,30 @@ mod tests {
         assert!(markdown(&deep).is_some_and(|md| md.len() < 1_000));
         let text = super::plain(&"<p>long paragraph of text</p>".repeat(100_000));
         assert!(text.len() <= super::MAX_PLAIN + 10 && text.ends_with("[…]"));
+        // Deeply nested list with tens of thousands of `<br>` lines must charge
+        // indentation against the budget per write without allocating hundreds of MB.
+        let nested_br = format!(
+            "{}{}{}",
+            "<ul><li>".repeat(400),
+            "x<br>".repeat(50_000),
+            "</li></ul>".repeat(400)
+        );
+        assert_eq!(markdown(&nested_br), None);
+        let nested_plain = super::plain(&nested_br);
+        assert!(
+            nested_plain.len() <= super::MAX_PLAIN + 16 && nested_plain.ends_with("[…]"),
+            "nested list plain length={}",
+            nested_plain.len()
+        );
+        // Repeated `<hr>` tags must increment `written` and hit the budget.
+        let hrs = "<hr>".repeat(100_000);
+        assert_eq!(markdown(&hrs), None);
+        let hr_plain = super::plain(&hrs);
+        assert!(
+            hr_plain.len() <= super::MAX_PLAIN + 16 && hr_plain.ends_with("[…]"),
+            "hr plain length={}",
+            hr_plain.len()
+        );
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
     }
 

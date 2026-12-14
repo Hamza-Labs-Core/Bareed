@@ -85,12 +85,12 @@ fn document_dir(html: &str) -> Option<&'static str> {
                         self.in_head.set(true);
                     } else if name == "script" {
                         return TokenSinkResult::RawData(RawKind::ScriptData);
-                    } else if matches!(name, "style" | "noembed" | "noframes" | "iframe" | "xmp") {
+                    } else if matches!(name, "style" | "noscript" | "noembed" | "noframes" | "iframe" | "xmp") {
                         return TokenSinkResult::RawData(RawKind::Rawtext);
                     } else if matches!(name, "title" | "textarea") {
                         return TokenSinkResult::RawData(RawKind::Rcdata);
                     } else if !self.in_head.get()
-                        && !matches!(name, "meta" | "link" | "base" | "noscript" | "template")
+                        && !matches!(name, "meta" | "link" | "base" | "template")
                     {
                         self.done.set(true);
                     }

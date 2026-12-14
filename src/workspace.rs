@@ -1924,11 +1924,21 @@ impl Workspace {
         self.show_detail(i, Value::Null, ui)
     }
     /// A list read answered: shows it if it is the one the view waits on.
-    pub fn present_list(&mut self, token: u64, entries: Vec<Entry>, accounts: Vec<Account>, local: Vec<Category>, unread: (u64, u64), ui: &Desktop) -> Result<()> {
+    pub fn present_list(
+        &mut self,
+        token: u64,
+        entries: Vec<Entry>,
+        accounts: Vec<Account>,
+        local: Vec<Category>,
+        unread: (u64, u64),
+        incomplete: bool,
+        ui: &Desktop,
+    ) -> Result<()> {
         if !self.loading.list_done(token) {
             return Ok(());
         }
         ui.set_search_error("".into());
+        ui.set_search_incomplete(incomplete);
         self.present(entries, accounts, local, unread, ui)
     }
     /// A list read failed, such as a search that does not parse: the rows
@@ -3513,9 +3523,9 @@ impl Workspace {
         };
         if action == "Automatic replies" {
             if acc.provider != "outlook" {
-                return Err(format!(
+                return Err(crate::i18n::tr1(
                     "Automatic replies aren't available for {} accounts in Bareed. Set them up on your email provider's website.",
-                    provider_label(&acc.provider)
+                    &provider_label(&acc.provider),
                 )
                 .into());
             }

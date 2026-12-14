@@ -1605,8 +1605,17 @@ msgstr "، "
 msgid "From {}"
 msgstr "من {}"
 
-msgid "From {} and {} more"
-msgstr "من {} و{} آخرين"
+msgid "From {} {}"
+msgstr "من {} {}"
+
+msgid "and {} more"
+msgid_plural "and {} more"
+msgstr[0] "و{} آخرين"
+msgstr[1] "ومرسل آخر واحد"
+msgstr[2] "ومرسلين آخرين"
+msgstr[3] "و{} مرسلين آخرين"
+msgstr[4] "و{} مرسلًا آخر"
+msgstr[5] "و{} مرسل آخر"
 
 msgid "{} new message"
 msgid_plural "{} new messages"
@@ -1670,3 +1679,88 @@ msgstr "البريد"
 
 msgid "Syncing {}… {} messages"
 msgstr "جارٍ مزامنة {}… {} رسالة"
+
+msgid "Results may be incomplete while indexing"
+msgstr "قد تكون النتائج غير مكتملة أثناء الفهرسة"
+
+# --- Operation Status & Automatic Replies Availability ---
+msgid "Scheduled with Microsoft."
+msgstr "تمت الجدولة مع Microsoft."
+
+msgid "Scheduled. If Bareed is closed, it will send on next start."
+msgstr "تمت الجدولة. إذا أُغلق بريد، فستُرسل الرسالة عند التشغيل التالي."
+
+msgid "Message already sent. Check Sent."
+msgstr "أُرسلت الرسالة بالفعل. تحقق من المرسلة."
+
+msgid "Draft saved."
+msgstr "تم حفظ المسودة."
+
+msgid "Sync complete."
+msgstr "اكتملت المزامنة."
+
+msgid "Account connected."
+msgstr "تم توصيل الحساب."
+
+msgid "Account removed from this computer."
+msgstr "تمت إزالة الحساب من هذا الجهاز."
+
+msgid "Deleted permanently from Proton Mail."
+msgstr "تم الحذف نهائيًا من Proton Mail."
+
+msgid "{} message matched."
+msgid_plural "{} messages matched."
+msgstr[0] "لم تطابق أي رسالة."
+msgstr[1] "طابقت رسالة واحدة."
+msgstr[2] "طابقت رسالتان."
+msgstr[3] "طابقت {} رسائل."
+msgstr[4] "طابقت {} رسالة."
+msgstr[5] "طابقت {} رسالة."
+
+msgid "Category created."
+msgstr "تم إنشاء الفئة."
+
+msgid "Category updated."
+msgstr "تم تحديث الفئة."
+
+msgid "Renaming category..."
+msgstr "جارٍ إعادة تسمية الفئة..."
+
+msgid "Category saved."
+msgstr "تم حفظ الفئة."
+
+msgid "Category renamed and updated {} message."
+msgid_plural "Category renamed and updated {} messages."
+msgstr[0] "تمت إعادة تسمية الفئة ولم تُحدَّث أي رسالة."
+msgstr[1] "تمت إعادة تسمية الفئة وتحديث رسالة واحدة."
+msgstr[2] "تمت إعادة تسمية الفئة وتحديث رسالتين."
+msgstr[3] "تمت إعادة تسمية الفئة وتحديث {} رسائل."
+msgstr[4] "تمت إعادة تسمية الفئة وتحديث {} رسالة."
+msgstr[5] "تمت إعادة تسمية الفئة وتحديث {} رسالة."
+
+msgid "Category deleted."
+msgstr "تم حذف الفئة."
+
+msgid "Meeting declined."
+msgstr "تم رفض الاجتماع."
+
+msgid "Answered tentatively."
+msgstr "تم الرد بقبول مبدئي."
+
+msgid "Meeting accepted."
+msgstr "تم قبول الاجتماع."
+
+msgid "Signature saved."
+msgstr "تم حفظ التوقيع."
+
+msgid "Automatic replies are off."
+msgstr "تم إيقاف الردود التلقائية."
+
+msgid "Automatic replies saved."
+msgstr "تم حفظ الردود التلقائية."
+
+msgid "Saved."
+msgstr "تم الحفظ."
+
+msgid "Automatic replies aren't available for {} accounts in Bareed. Set them up on your email provider's website."
+msgstr "الردود التلقائية غير متوفرة لحسابات {} في بريد. يمكنك إعدادها من موقع مزوّد البريد الإلكتروني."

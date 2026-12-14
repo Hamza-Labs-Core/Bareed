@@ -605,44 +605,54 @@ fn workers(
                                 match op.as_str() {
                                     "send" | "schedule-change" if v["scheduled"] == true => {
                                         if w.current().provider == "outlook" {
-                                            "Scheduled with Microsoft.".into()
+                                            i18n::tr("Scheduled with Microsoft.").to_owned()
                                         } else {
-                                            "Scheduled. If Bareed is closed, it will send on next start.".into()
+                                            i18n::tr("Scheduled. If Bareed is closed, it will send on next start.").to_owned()
                                         }
                                     }
-                                    "schedule-change" if v["sent"] == true => "Message already sent. Check Sent.".into(),
+                                    "schedule-change" if v["sent"] == true => i18n::tr("Message already sent. Check Sent.").to_owned(),
                                     "send" | "schedule-change" => submission_status(&v),
-                                    "draft" => "Draft saved.".into(),
-                                    "sync" | "refresh-organizer" => "Sync complete.".into(),
-                                    "account" => "Account connected.".into(),
+                                    "draft" => i18n::tr("Draft saved.").to_owned(),
+                                    "sync" | "refresh-organizer" => i18n::tr("Sync complete.").to_owned(),
+                                    "account" => i18n::tr("Account connected.").to_owned(),
                                     "remove-account" => {
-                                        let base = v["notice"].as_str().unwrap_or("Account removed from this computer.");
+                                        let base = v["notice"]
+                                            .as_str()
+                                            .map(i18n::tr_str)
+                                            .unwrap_or_else(|| i18n::tr("Account removed from this computer.").to_owned());
                                         let note = security::handoff::notice(v["kept"] == true);
                                         format!("{base} {note}").trim_end().to_owned()
                                     }
-                                    "proton-purge"=>"Deleted permanently from Proton Mail.".into(),
-                                    "run" => format!("{} messages matched.", v["matched"]),
+                                    "proton-purge" => i18n::tr("Deleted permanently from Proton Mail.").to_owned(),
+                                    "run" => i18n::tr_n(
+                                        "{} message matched.",
+                                        "{} messages matched.",
+                                        v["matched"].as_i64().unwrap_or(0),
+                                    ),
                                     "conversation" | "event-categories" => String::new(),
-                                    "categories-create" => "Category created.".into(),
-                                    "categories-recolor" => "Category updated.".into(),
-                                    "categories-rename" if v["continuing"] == true => "Renaming category...".into(),
+                                    "categories-create" => i18n::tr("Category created.").to_owned(),
+                                    "categories-recolor" => i18n::tr("Category updated.").to_owned(),
+                                    "categories-rename" if v["continuing"] == true => i18n::tr("Renaming category...").to_owned(),
                                     "categories-rename" => match v["affected"].as_u64().unwrap_or(0) {
-                                        0 => "Category saved.".into(),
-                                        1 => "Category renamed and updated 1 message.".into(),
-                                        n => format!("Category renamed and updated {n} messages."),
+                                        0 => i18n::tr("Category saved.").to_owned(),
+                                        n => i18n::tr_n(
+                                            "Category renamed and updated {} message.",
+                                            "Category renamed and updated {} messages.",
+                                            n as i64,
+                                        ),
                                     },
-                                    "categories-delete" => "Category deleted.".into(),
+                                    "categories-delete" => i18n::tr("Category deleted.").to_owned(),
                                     "categories-sync" => String::new(),
                                     "rsvp" => match v["response"].as_str() {
-                                        Some("decline") => "Meeting declined.".into(),
-                                        Some("tentativelyAccept") => "Answered tentatively.".into(),
-                                        _ => "Meeting accepted.".into(),
+                                        Some("decline") => i18n::tr("Meeting declined.").to_owned(),
+                                        Some("tentativelyAccept") => i18n::tr("Answered tentatively.").to_owned(),
+                                        _ => i18n::tr("Meeting accepted.").to_owned(),
                                     },
                                     "calendar-visibility" => String::new(),
-                                    "signature" => "Signature saved.".into(),
+                                    "signature" => i18n::tr("Signature saved.").to_owned(),
                                     "auto-replies" => match v["autoReplies"]["status"].as_str() {
-                                        Some("disabled") => "Automatic replies are off.".into(),
-                                        _ => "Automatic replies saved.".into(),
+                                        Some("disabled") => i18n::tr("Automatic replies are off.").to_owned(),
+                                        _ => i18n::tr("Automatic replies saved.").to_owned(),
                                     },
                                     "print-calendar" => store::val(&v, "/status"),
                                     "classification-override" => i18n::tr2(
@@ -650,7 +660,7 @@ fn workers(
                                         &bidi::safe_address(&store::val(&v, "/address")),
                                         &i18n::tr(if store::val(&v, "/classifyAs") == "other" { "Other" } else { "Focused" }),
                                     ),
-                                    _ => "Saved.".into(),
+                                    _ => i18n::tr("Saved.").to_owned(),
                                 }
                             };
                             ui.set_status(
@@ -829,8 +839,10 @@ fn new_mail_text(fresh: &[Value], mailbox: &str) -> (String, String) {
     }
     let shown = senders.len().min(3);
     let joined = senders[..shown].join(i18n::tr(", "));
-    let text = if senders.len() > shown {
-        i18n::tr2("From {} and {} more", &joined, &(senders.len() - shown))
+    let extra = senders.len() - shown;
+    let text = if extra > 0 {
+        let more = i18n::tr_n("and {} more", "and {} more", extra as i64);
+        i18n::tr2("From {} {}", &joined, &more)
     } else {
         i18n::tr1("From {}", &joined)
     };
@@ -1069,7 +1081,7 @@ fn start() -> Result<()> {
                             }
                         }
                     }
-                    let mut pause = Duration::from_secs(2);
+                    let mut pause = Duration::from_millis(500);
                     for attempt in 1..=4 {
                         let cancelled = || stop_indexing.load(std::sync::atomic::Ordering::Relaxed);
                         if cancelled() {
@@ -1079,7 +1091,7 @@ fn start() -> Result<()> {
                             Ok(_) if indexer.search_v2_ready() => break,
                             Ok(_) if attempt < 4 => {
                                 std::thread::sleep(pause);
-                                pause *= 3;
+                                pause *= 2;
                             }
                             Ok(_) => break,
                             Err(e) if attempt == 4 => {
@@ -1088,11 +1100,14 @@ fn start() -> Result<()> {
                             }
                             Err(_) => {
                                 std::thread::sleep(pause);
-                                pause *= 3;
+                                pause *= 2;
                             }
                         }
                     }
-                    let _ = indexer_ui.upgrade_in_event_loop(move |ui| ui.set_search_indexing(false));
+                    let _ = indexer_ui.upgrade_in_event_loop(move |ui| {
+                        ui.set_search_indexing(false);
+                        ui.set_search_incomplete(false);
+                    });
                     let mut pause = Duration::from_secs(2);
                     for attempt in 1..=4 {
                         if stop_indexing.load(std::sync::atomic::Ordering::Relaxed) {

@@ -1540,8 +1540,9 @@ fn mime_preserves_html_and_body_dir_and_pictures_bounds_split_allocation() {
     assert!(ol_blocks[1].is_rtl() && ol_blocks[1].to_json()["text"].as_str().unwrap().contains("2. الثاني"));
     assert!(!ol_blocks[2].is_rtl() && ol_blocks[2].to_json()["text"].as_str().unwrap().contains("3. Third"));
 
-    // `<head><script>` containing a misleading `<body dir="ltr">` string must not hide `<body dir="rtl">`.
-    let script_head = r#"<html><head><script>var fake = "<body dir='ltr'>";</script><style>body{color:red}</style></head><body dir="rtl"><p>Hello</p></body></html>"#;
+    // `<head><script>` and `<head><noscript>` containing misleading `<body dir="ltr">` strings
+    // must not hide `<body dir="rtl">`.
+    let script_head = r#"<html><head><script>var fake = "<body dir='ltr'>";</script><noscript><body dir="ltr"></noscript><style>body{color:red}</style></head><body dir="rtl"><p>Hello</p></body></html>"#;
     let cleaned_script_head = mime::safe_html(script_head);
     assert!(
         cleaned_script_head.starts_with(r#"<div dir="rtl">"#),
@@ -1619,6 +1620,19 @@ fn notifications_and_account_addresses_strip_isolate_and_translate() {
         assert!(b2.starts_with("من "), "{b2}");
         assert!(!b2.contains('\u{202E}'));
         assert!(b2.contains("، "), "Arabic comma separator expected: {b2}");
+
+        // Proper Arabic plural forms for "and N more" (1 = singular, 2 = dual, never "و1 آخرين").
+        let (_, b4) = crate::new_mail_text(
+            &[m("أحمد", "1"), m("سارة", "2"), m("خالد", "3"), m("نورة", "4")],
+            spoof_acct,
+        );
+        assert!(b4.contains("ومرسل آخر واحد"), "Arabic singular plural expected: {b4}");
+        assert!(!b4.contains("و1 آخرين"), "{b4}");
+        let (_, b5) = crate::new_mail_text(
+            &[m("أحمد", "1"), m("سارة", "2"), m("خالد", "3"), m("نورة", "4"), m("علي", "5")],
+            spoof_acct,
+        );
+        assert!(b5.contains("ومرسلين آخرين"), "Arabic dual plural expected: {b5}");
     }
 
     // Account addresses in navigation, Settings, account-switch tooltips, and category dialog
@@ -1675,12 +1689,22 @@ fn search_v1_index_fallback_and_deferred_merge_avoid_folder_scan() {
     };
     s.ingest("a", "m_ahmed", msg("تقرير أحمد", "2026-03-10T10:00:00Z"), &[]).unwrap();
     s.ingest("a", "m_short", msg("أحم", "2026-03-09T10:00:00Z"), &[]).unwrap();
+    s.ingest("a", "m_ayah", msg("آية", "2026-03-08T12:00:00Z"), &[]).unwrap();
     s.ingest("a", "m_school", msg("مدرسة النور", "2026-03-08T10:00:00Z"), &[]).unwrap();
     s.ingest("a", "m_tashkeel", msg("مُحَمَّد", "2026-03-07T10:00:00Z"), &[]).unwrap();
+    s.ingest("a", "m_digits_ar", msg("فاتورة ٢٠٢٦", "2026-03-06T10:00:00Z"), &[]).unwrap();
+    s.ingest("a", "m_digits_en", msg("Invoice 2026", "2026-03-05T10:00:00Z"), &[]).unwrap();
+    s.ingest("a", "m_hamza", msg("مؤتمر بئر بڑے", "2026-03-04T12:00:00Z"), &[]).unwrap();
+    s.ingest("a", "m_greek", msg("ΟΔΟΣ Athens", "2026-03-04T10:00:00Z"), &[]).unwrap();
+    s.ingest("a", "m_unique_ascii", msg("Quarterly roadmap review", "2026-03-03T10:00:00Z"), &[]).unwrap();
     for i in 0..20 {
-        s.ingest("a", &format!("noise{i}"), msg(&format!("Unrelated bulletin {i}"), "2026-03-01T10:00:00Z"), &[])
+        s.ingest("a", &format!("noise{i:02}"), msg(&format!("Unrelated bulletin {i}"), "2026-03-01T10:00:00Z"), &[])
             .unwrap();
     }
+
+    // Greek final sigma lowercasing must be identical in `search::normalize` and `str::to_lowercase`.
+    assert_eq!(search::normalize("ΟΔΟΣ"), "ΟΔΟΣ".to_lowercase());
+    assert_eq!(search::normalize("ΟΔΟΣ"), "οδος");
 
     // Simulate a pre-v2 database: only v1 `"search"` postings exist, no `"search2"`, no `"reindex"`.
     s.simulate_v1_search_index().unwrap();
@@ -1688,7 +1712,7 @@ fn search_v1_index_fallback_and_deferred_merge_avoid_folder_scan() {
     assert_eq!(s.count_search_postings("search2").unwrap(), 0);
     assert!(s.count_search_postings("search").unwrap() > 0);
 
-    let run = |q: &str| -> Vec<String> {
+    let run = |q: &str| -> (Vec<String>, bool) {
         let f = search::parse(q).unwrap();
         let nss = s.search_candidate_namespaces("a", "Inbox", &f);
         assert!(
@@ -1699,20 +1723,49 @@ fn search_v1_index_fallback_and_deferred_merge_avoid_folder_scan() {
             nss.iter().any(|ns| ns == "search"),
             "v1 fallback for {q:?} must probe v1 'search' index: {nss:?}"
         );
-        s.search_mail("a", &store::Scope::Folder("Inbox".into()), &f, 0, &|| false)
-            .unwrap()
-            .into_iter()
-            .map(|e| e.id)
-            .collect()
+        let (rows, incomplete) = s
+            .search_mail_checked("a", &store::Scope::Folder("Inbox".into()), &f, 0, &|| false)
+            .unwrap();
+        (rows.into_iter().map(|e| e.id).collect(), incomplete)
     };
 
-    // Normalized queries (`احمد`, `احم`, `مدرسه`) and un-normalized queries (`أحمد`, `مُحَمَّد`)
-    // all match through the real v1 index path without a folder scan.
-    assert_eq!(run("احمد"), vec!["m_ahmed"]);
-    assert_eq!(run("أحمد"), vec!["m_ahmed"]);
-    assert_eq!(run("احم"), vec!["m_ahmed", "m_short"]);
-    assert_eq!(run("مدرسه"), vec!["m_school"]);
-    assert_eq!(run("مُحَمَّد"), vec!["m_tashkeel"]);
+    // During backfill, normalized Arabic queries (including `آية` matched by `ايه`,
+    // which has 30 trigram variants) and Arabic-Indic digits (`٢٠٢٦`) all match
+    // via the bounded unmigrated-remainder scan without any variant enumeration.
+    assert_eq!(run("احمد"), (vec!["m_ahmed".into()], false));
+    assert_eq!(run("أحمد"), (vec!["m_ahmed".into()], false));
+    assert_eq!(run("احم"), (vec!["m_ahmed".into(), "m_short".into()], false));
+    assert_eq!(run("ايه"), (vec!["m_ayah".into()], false));
+    assert_eq!(run("مدرسه"), (vec!["m_school".into()], false));
+    assert_eq!(run("مُحَمَّد"), (vec!["m_tashkeel".into()], false));
+    assert_eq!(run("محمد"), (vec!["m_tashkeel".into()], false));
+    assert_eq!(run("٢٠٢٦"), (vec!["m_digits_ar".into(), "m_digits_en".into()], false));
+    assert_eq!(run("2026"), (vec!["m_digits_ar".into(), "m_digits_en".into()], false));
+    assert_eq!(run("فاتورة 2026"), (vec!["m_digits_ar".into()], false));
+    assert_eq!(run("موتمر"), (vec!["m_hamza".into()], false));
+    assert_eq!(run("بير"), (vec!["m_hamza".into()], false));
+    assert_eq!(run("بڑي"), (vec!["m_hamza".into()], false));
+    assert_eq!(run("οδος"), (vec!["m_greek".into()], false));
+    assert_eq!(run("ΟΔΟΣ"), (vec!["m_greek".into()], false));
+
+    // Advance v2 backfill halfway (checkpoint saved mid-account): messages before
+    // the checkpoint match via `search2` and messages after it still match via
+    // the unmigrated-remainder scan.
+    s.index_search_batches(4, 1, &|| false).unwrap();
+    assert!(!s.search_v2_ready());
+    assert_eq!(run("ايه"), (vec!["m_ayah".into()], false));
+    assert_eq!(run("٢٠٢٦"), (vec!["m_digits_ar".into(), "m_digits_en".into()], false));
+
+    // When the remaining unmigrated scan exceeds its cap, Arabic/digit queries
+    // report `incomplete = true` ("Results may be incomplete while indexing"),
+    // while pure alphabetic ASCII queries stay on the fast v1 index path (`incomplete = false`).
+    s.unmigrated_scan_cap.store(2, std::sync::atomic::Ordering::Relaxed);
+    let (_, inc_ar) = run("ايه");
+    assert!(inc_ar, "truncated unmigrated scan must flag results as incomplete");
+    let (hits_ascii, inc_ascii) = run("roadmap");
+    assert!(!inc_ascii, "pure ASCII query must stay on fast v1 index path without remainder scan");
+    assert_eq!(hits_ascii, vec!["m_unique_ascii".to_owned()]);
+    s.unmigrated_scan_cap.store(2_000, std::sync::atomic::Ordering::Relaxed);
 
     // Now defer one message during v2 backfill: search must NOT fall back to a `list` folder scan,
     // yet must still find BOTH the deferred message and already-migrated messages.
@@ -1735,12 +1788,67 @@ fn search_v1_index_fallback_and_deferred_merge_avoid_folder_scan() {
     assert_eq!(hits_def, vec!["m_tashkeel"], "deferred message must be merged into search results");
 
     let hits_ok: Vec<String> = s
-        .search_mail("a", &store::Scope::Folder("Inbox".into()), &search::parse("احمد").unwrap(), 0, &|| false)
+        .search_mail("a", &store::Scope::Folder("Inbox".into()), &search::parse("ايه").unwrap(), 0, &|| false)
         .unwrap()
         .into_iter()
         .map(|e| e.id)
         .collect();
-    assert_eq!(hits_ok, vec!["m_ahmed"]);
+    assert_eq!(hits_ok, vec!["m_ayah"]);
+}
+
+#[test]
+fn corrupt_record_in_reindex_never_fails_search_and_eventually_quarantines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = store::Store::open(tmp.path()).unwrap();
+    let msg = |subj: &str, date: &str| {
+        json!({
+            "folder": "Inbox",
+            "subject": subj,
+            "from": {"emailAddress": {"name": "Sender", "address": "s@example.test"}},
+            "receivedDateTime": date,
+            "isRead": false,
+            "categories": [],
+            "body": {"content": subj}
+        })
+    };
+    s.ingest("a", "m1", msg("Project alpha report", "2026-03-10T10:00:00Z"), &[]).unwrap();
+    s.ingest("a", "m2", msg("Project alpha corrupt", "2026-03-09T10:00:00Z"), &[]).unwrap();
+    s.ingest("a", "m3", msg("Project alpha summary", "2026-03-08T10:00:00Z"), &[]).unwrap();
+
+    // Simulate v1 index and corrupt one full Mail record.
+    s.simulate_v1_search_index().unwrap();
+    s.corrupt_mail_record_for_test("a", "m2").unwrap();
+
+    // First indexing pass sets aside m2 (2 attempts < MAX_REINDEX_ATTEMPTS) so v2 is not ready yet.
+    s.index_search_in(4, &|| false).unwrap();
+    assert!(!s.search_v2_ready(), "v2 must wait while corrupt record is still under retry cap");
+
+    // Searching must return Ok (never fail with "Cannot authenticate cached record")
+    // and return the readable matching messages.
+    let f = search::parse("alpha").unwrap();
+    let hits: Vec<String> = s
+        .search_mail("a", &store::Scope::Folder("Inbox".into()), &f, 0, &|| false)
+        .expect("corrupt deferred record must not fail search")
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert!(hits.contains(&"m1".to_owned()) && hits.contains(&"m3".to_owned()), "readable matches missing: {hits:?}");
+
+    // Subsequent passes reach MAX_REINDEX_ATTEMPTS, quarantine m2 as unindexable,
+    // and allow v2 migration to finish cleanly so the account is not stuck forever.
+    for _ in 0..3 {
+        s.index_search_in(4, &|| false).unwrap();
+    }
+    assert!(s.search_v2_ready(), "v2 must complete once permanently corrupt record is quarantined");
+    assert!(s.is_unindexable_for_test("a", "m2").unwrap(), "m2 must be recorded as unindexable");
+    assert_eq!(s.count_search_postings("search").unwrap(), 0, "v1 postings must be swept once v2 finishes");
+    let after: Vec<String> = s
+        .search_mail("a", &store::Scope::Folder("Inbox".into()), &f, 0, &|| false)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(after, vec!["m1", "m3"]);
 }
 
 #[test]
