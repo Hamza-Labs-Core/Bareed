@@ -1664,3 +1664,9 @@ msgstr "Yandex: أدخل كلمة مرور تطبيق من Yandex ID ← الأ�
 
 msgid "Yahoo: enter an app password from Yahoo Account Security → Generate app password."
 msgstr "Yahoo: أدخل كلمة مرور تطبيق من أمان حساب Yahoo ← إنشاء كلمة مرور تطبيق."
+
+msgid "mail"
+msgstr "البريد"
+
+msgid "Syncing {}… {} messages"
+msgstr "جارٍ مزامنة {}… {} رسالة"
