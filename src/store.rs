@@ -8341,17 +8341,19 @@ mod folder_checks {
             for _ in 0..4 {
                 scope.spawn(|| {
                     let (lease, n) = pool.acquire_with_wait(NofileLimit::Finite(1024), FD_POOL_WAIT);
+                    // Observe while every lease is held, pass both barriers, then
+                    // assert: a failing assertion must never strand peers at a barrier.
                     let eff = rocksdb_effective(n);
-                    assert_eq!(n as u64, eff);
                     sum_within.fetch_add(eff, Ordering::AcqRel);
                     gate_within.wait();
                     let (reserved, overdraft) = pool.snapshot();
                     let active = sum_within.load(Ordering::Acquire);
+                    gate_within.wait();
+                    drop(lease);
+                    assert_eq!(n as u64, eff);
                     assert_eq!(overdraft, 0);
                     assert_eq!(active, reserved);
                     assert!(active <= 896, "effective sum {active} exceeded budget 896");
-                    gate_within.wait();
-                    drop(lease);
                 });
             }
         });
@@ -8364,16 +8366,16 @@ mod folder_checks {
                 scope.spawn(|| {
                     let (lease, n) = pool.acquire_with_wait(NofileLimit::Finite(256), Duration::ZERO);
                     let eff = rocksdb_effective(n);
-                    assert_eq!(n as u64, eff);
                     sum_over.fetch_add(eff, Ordering::AcqRel);
                     gate_over.wait();
                     let (reserved, overdraft) = pool.snapshot();
                     let active = sum_over.load(Ordering::Acquire);
+                    gate_over.wait();
+                    drop(lease);
+                    assert_eq!(n as u64, eff);
                     assert_eq!(active, 228);
                     assert_eq!(reserved, active);
                     assert_eq!(overdraft, 100);
-                    gate_over.wait();
-                    drop(lease);
                 });
             }
         });
