@@ -6974,7 +6974,7 @@ mod view_tests {
     #[test]
     fn imap_archive_rule_uses_the_all_mail_role() {
         let mut v = View::new(false, &[]);
-        v.w.accounts[0].folders.push(("Alle".into(), "Alle Nachrichten".into(), "all".into()));
+        v.w.accounts[0].folders.push(("Alle".into(), "Alle Nachrichten".into(), "all".into(), false));
         v.ui.set_form("New rule".into());
         v.w.fields = ["File trips", "subject", "equals", "Trip", "move", "Alle Nachrichten"]
             .into_iter().map(|value| field("", value.into())).collect();

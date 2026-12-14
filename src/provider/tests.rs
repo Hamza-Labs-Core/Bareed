@@ -150,7 +150,7 @@ fn imap_archive_virtual_all_without_gmail_does_not_offer_archive() {
     assert_eq!(all["role"], "");
     let account = crate::store::Account {
         provider: "imap".into(),
-        folders: folders.iter().map(|f| (crate::store::val(f, "/id"), crate::store::val(f, "/name"), crate::store::val(f, "/role"))).collect(),
+        folders: folders.iter().map(|f| (crate::store::val(f, "/id"), crate::store::val(f, "/name"), crate::store::val(f, "/role"), f["virtual"] == true)).collect(),
         ..Default::default()
     };
     assert_eq!(crate::workspace::archive_action(&account, "INBOX").unwrap_err().to_string(),
@@ -473,7 +473,7 @@ fn imap_archive_from_labels_only_moves_the_inbox_uid() {
 fn imap_archive_from_all_mail_is_a_noop_and_names_alone_do_not_qualify() {
     let mut account = crate::store::Account {
         provider: "imap".into(),
-        folders: vec![("x".into(), "[Gmail]/All Mail".into(), String::new())],
+        folders: vec![("x".into(), "[Gmail]/All Mail".into(), String::new(), false)],
         ..Default::default()
     };
     assert!(crate::workspace::archive_action(&account, "INBOX").is_err());
