@@ -61,7 +61,7 @@ pgp = { git = "https://github.com/rpgp/rpgp", rev = "eb05aadd5744d8e633cdffa7c34
 bcrypt = {version="0.17",features=["zeroize"]}
 rand = "0.10"
 subtle = "2.6"
-crypto-bigint = { version = "0.7.6", features = ["zeroize"] }
+crypto-bigint = { version = "0.7.12", features = ["zeroize"] }
 wry = "0.58.2"
 tao = "0.38.0"
 
