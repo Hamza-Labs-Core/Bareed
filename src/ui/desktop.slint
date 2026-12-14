@@ -288,6 +288,8 @@ export component Desktop inherits Window {
     function open-menu(name: string, pos: length) {
         anchor = pos;
         if (name == "Compose") { flyout = ["New event", "New contact", "New task"]; }
+        else if (name == "Toggle star") { flyout = ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
+            "Flag no date", "Flag custom", "Mark complete", "Clear flag"]; }
         else if (name == "Reply") { flyout = ["Reply all", "Forward"]; }
         else if (name == "Trash") { flyout = ["Delete permanently", "Empty folder"]; }
         else { flyout = ribbon-commands; }
@@ -306,6 +308,14 @@ export component Desktop inherits Window {
         if (name == "Mark read") { return @tr("Read"); }
         if (name == "Mark unread") { return @tr("Unread"); }
         if (name == "Categorize") { return @tr("Categorize"); }
+        if (name == "Flag today") { return @tr("Today"); }
+        if (name == "Flag tomorrow") { return @tr("Tomorrow"); }
+        if (name == "Flag this week") { return @tr("This week"); }
+        if (name == "Flag next week") { return @tr("Next week"); }
+        if (name == "Flag no date") { return @tr("No date"); }
+        if (name == "Flag custom") { return @tr("Custom..."); }
+        if (name == "Mark complete") { return @tr("Mark complete"); }
+        if (name == "Clear flag") { return @tr("Clear flag"); }
         if (name == "Toggle star") { return ribbon-flagged ? @tr("Unflag") : @tr("Flag"); }
         if (name == "Snooze") { return @tr("Snooze"); }
         if (name == "Unsnooze") { return @tr("Unsnooze"); }
@@ -519,7 +529,7 @@ export component Desktop inherits Window {
                 for name[i] in root.ribbon-commands: HorizontalLayout {
                     if i < root.ribbon-count && name != "": HorizontalLayout {
                         main := Action {
-                            property <bool> split: name == "Compose" || name == "Reply" || (name == "Trash" && root.ribbon-purge);
+                            property <bool> split: name == "Compose" || name == "Reply" || name == "Toggle star" || (name == "Trash" && root.ribbon-purge);
                             ribbon: true; primary: name == "Compose"; height: 32px;
                             width: i < root.ribbon-labels ? (self.split ? 112px : 128px) : 40px;
                             text: i < root.ribbon-labels ? root.caption(name) : "";
@@ -1418,7 +1428,10 @@ export component Desktop inherits Window {
                 for item[j] in root.flyout: VerticalLayout {
                     if item != "" && (root.flyout[0] != "Compose" || j >= root.ribbon-count): Action {
                         text: root.caption(item); height: 32px;
-                        trigger => { root.cmd(item); root.flyout = []; }
+                        trigger => {
+                            if (item == "Toggle star") { root.open-menu(item, root.anchor); }
+                            else { root.cmd(item); root.flyout = []; }
+                        }
                     }
                 }
                 if root.flyout[0] == "Compose" && root.tools.length > 0 && root.tools[0] != "Compose": Action {

@@ -2486,6 +2486,17 @@ impl Workspace {
                 };
                 self.refresh(ui)?;
             }
+            "Flag custom" => {
+                let target = self.list_target().ok_or("Select an item first.")?;
+                self.dialog(ui, "Flag custom", vec![field("Due date (YYYY-MM-DD)", Local::now().date_naive().to_string())],
+                    None, &["Cancel", "Flag"]);
+                self.draft_base = target.job(&self.folder, Value::Null);
+            }
+            "Flag today" | "Flag tomorrow" | "Flag this week" | "Flag next week" | "Flag no date" | "Mark complete" | "Clear flag" => {
+                let target = self.list_target().ok_or("Select an item first.")?;
+                let change = follow_up(action, Local::now().date_naive(), None)?;
+                return Ok(Some(target.job(&self.folder, change)));
+            }
             "Report phishing" => {
                 if id.is_empty() { return Err("Select a message first.".into()); }
                 let microsoft = self.current().provider == "outlook";
@@ -2940,6 +2951,13 @@ impl Workspace {
         let f = |i| self.form_value(i);
         let id = self.selected_id.clone();
         let mut body = match form.as_str() {
+            "Flag custom" => {
+                let due = NaiveDate::parse_from_str(f(0).trim(), "%Y-%m-%d").map_err(|_| "Enter a date as YYYY-MM-DD.")?;
+                let mut job = self.draft_base.clone();
+                let change = follow_up("Flag custom", Local::now().date_naive(), Some(due))?;
+                if job["op"] == "conversation" { job["body"]["action"] = change; } else { job["body"] = change; }
+                return Ok(Some(job));
+            }
             "Report phishing" => {
                 if !matches!((action, self.draft_base["op"].as_str()),
                     ("Report", Some("report-phishing")) | ("Move to Junk", Some("mail"))) {
@@ -4444,8 +4462,29 @@ fn delete_target(entries: &[Entry], row_id: &str, child: bool, shown_id: &str) -
         .find(|e| e.id == row_id && e.child == child)
         .map_or_else(|| shown_id.to_owned(), |e| e.id.clone())
 }
+/// Calendar days, including weekends. Keep the chosen date stable across
+/// time zones by sending a date with an explicit UTC clock to Graph.
+fn follow_up(action: &str, today: NaiveDate, custom: Option<NaiveDate>) -> Result<Value> {
+    let end = today + chrono::Duration::days(6 - i64::from(today.weekday().num_days_from_monday()));
+    let due = match action {
+        "Flag today" => today,
+        "Flag tomorrow" => today + chrono::Duration::days(1),
+        "Flag this week" => end,
+        "Flag next week" => end + chrono::Duration::days(7),
+        "Flag custom" => custom.ok_or("Choose a follow-up date.")?,
+        "Flag no date" => return Ok(json!({"type":"flag","followUp":{"flagStatus":"flagged"}})),
+        "Clear flag" => return Ok(json!({"type":"unflag"})),
+        "Mark complete" => return Ok(json!({"type":"unflag","followUp":{"flagStatus":"complete",
+            "completedDateTime":{"dateTime":chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string(),"timeZone":"UTC"}}})),
+        _ => return Err("Unknown follow-up action.".into()),
+    };
+    let date = |day: NaiveDate| json!({"dateTime":format!("{day}T00:00:00"),"timeZone":"UTC"});
+    Ok(json!({"type":"flag","followUp":{"flagStatus":"flagged","startDateTime":date(today.min(due)),"dueDateTime":date(due)}}))
+}
+
 /// Actions on the picked list row: they need the rows of the view shown.
 const ROW_ACTIONS: &[&str] = &[
+    "Flag custom", "Flag today", "Flag tomorrow", "Flag this week", "Flag next week", "Flag no date", "Mark complete", "Clear flag",
     "Pin", "Unpin", "Junk", "Not junk", "Archive", "Trash", "Toggle read", "Toggle star", "Mark read", "Mark unread", "Move", "More", "Delete",
     "Snooze", "Unsnooze",
 ];
@@ -5554,6 +5593,23 @@ mod view_tests {
         v.command("Report phishing").unwrap();
         v.w.selected_id = "other".into();
         assert_eq!(v.w.submit("Report", &v.ui).unwrap(), Some(json!({"op":"report-phishing","id":"a"})));
+    }
+
+    #[test]
+    fn ribbon_flag_dates_and_undo_preserve_previous_deadline() {
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let today = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        for (command, expected) in [("Flag today", "2026-12-30"), ("Flag tomorrow", "2026-12-31"),
+            ("Flag this week", "2027-01-03"), ("Flag next week", "2027-01-10"), ("Flag custom", "2026-12-30")] {
+            let change = follow_up(command, today, Some(today)).unwrap();
+            assert_eq!(change["followUp"]["dueDateTime"]["dateTime"], format!("{expected}T00:00:00"));
+            v.store.user_mail_action("a", "a", &change).unwrap();
+        }
+        for command in ["Flag no date", "Mark complete", "Clear flag"] {
+            v.store.user_mail_action("a", "a", &follow_up(command, today, None).unwrap()).unwrap();
+            v.store.undo_mail("a").unwrap();
+            assert_eq!(v.store.record("a", "Mail", "a").unwrap()["flag"]["dueDateTime"]["dateTime"], "2026-12-30T00:00:00");
+        }
     }
 
     #[test]

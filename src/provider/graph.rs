@@ -473,6 +473,7 @@ impl Graph {
                 cats.retain(|s| !crate::categories::same_name(s, &value));
                 json!({"categories":cats})
             }
+            "flag" | "unflag" if action["followUp"].is_object() => json!({"flag":action["followUp"]}),
             "flag" => json!({"flag":{"flagStatus":"flagged"}}),
             "unflag" => json!({"flag":{"flagStatus":"notFlagged"}}),
             "mark read" => json!({"isRead":true}),

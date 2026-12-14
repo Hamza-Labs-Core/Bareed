@@ -488,7 +488,10 @@ impl UndoEdit {
             "move" if !before["wakeAt"].is_number() && before["folder"].is_string() =>
                 ("folder", json!({"type":"move","value":before["folder"]})),
             "pin" | "unpin" => ("pinned", json!({"type":if before["pinned"] == true {"pin"} else {"unpin"}})),
-            "flag" | "unflag" => ("flagged", json!({"type":if before["flagged"] == true {"flag"} else {"unflag"}})),
+            "flag" | "unflag" => ("flag", json!({
+                "type":if before["flagged"] == true {"flag"} else {"unflag"},
+                "followUp":before["flag"]
+            })),
             "mark read" | "mark unread" => ("isRead", json!({"type":if before["isRead"] == true {"mark read"} else {"mark unread"}})),
             "categorize" | "uncategorize" => ("categories", json!({
                 "type":if action["type"] == "categorize" {"uncategorize"} else {"categorize"},
@@ -5083,7 +5086,16 @@ impl Store {
             msg.as_object_mut().unwrap().remove("wakeAt");
             tx.delete(Self::record_key(account, "wake", id))?;
         }
-        if msg[field] != value {
+        let follow_up = (field == "flagged").then(|| {
+            if action["followUp"].is_object() {
+                action["followUp"].clone()
+            } else {
+                json!({"flagStatus":if value == true {"flagged"} else {"notFlagged"}})
+            }
+        });
+        let changed_date = follow_up.as_ref().is_some_and(|flag| msg["flag"] != *flag);
+        if msg[field] != value || changed_date {
+            if let Some(flag) = follow_up { msg["flag"] = flag; }
             if matches!(field, "folder" | "isRead") {
                 msg["localEdit"] = json!(uid());
             }
@@ -5858,6 +5870,12 @@ impl Store {
             if !matches!(k.as_str(), "localCategories" | "localEdit" | "pendingPurge") {
                 msg[k] = v.clone();
             }
+        }
+        // A remote change to the binary IMAP/Proton flag supersedes local
+        // dates. An unchanged bit leaves local completion and dates intact.
+        if !patch["flag"].is_object() && patch["flagged"].is_boolean()
+            && old.as_ref().is_some_and(|previous| previous["flagged"] != patch["flagged"]) {
+            msg["flag"] = json!({"flagStatus":if patch["flagged"] == true {"flagged"} else {"notFlagged"}});
         }
         // Snapshots do not tell us which drafts were edited or sent since the last cursor.
         if patch["protonBody"] == true && old.as_ref().is_some_and(|m| m["isDraft"] == true) {
