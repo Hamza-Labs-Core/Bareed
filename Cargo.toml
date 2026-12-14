@@ -1,6 +1,6 @@
 [package]
 name = "bareed-desktop"
-version = "0.6.21"
+version = "0.6.23"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -57,9 +57,9 @@ jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-b
 jiff-tzdb = "1.0.0"
 # The system's IANA zone name (already used by chrono), read with jiff's rules.
 iana-time-zone = "0.1.65"
-pgp = "0.22.1"
+pgp = { git = "https://github.com/rpgp/rpgp", rev = "eb05aadd5744d8e633cdffa7c34293e7fb99a147" }
 bcrypt = {version="0.17",features=["zeroize"]}
-rand = "0.8"
+rand = "0.10"
 subtle = "2.6"
 crypto-bigint = { version = "0.6", features = ["zeroize"] }
 wry = "0.58.2"

@@ -3,7 +3,14 @@ use super::*;
 
 impl Store {
     pub fn quick_steps(&self, account: &str) -> Result<Vec<Value>> {
-        self.rows(key(&["record", account, "QuickSteps"])).map(|row| self.unpack(&row?.1)).collect()
+        self.quick_steps_in(&self.db.snapshot(), account)
+    }
+
+    pub(super) fn quick_steps_in(&self, snapshot: &rocksdb::SnapshotWithThreadMode<'_, TransactionDB>, account: &str) -> Result<Vec<Value>> {
+        let prefix = key(&["record", account, "QuickSteps"]);
+        let mut bounds = ReadOptions::default();
+        bounds.set_iterate_range(rocksdb::PrefixRange(prefix.as_slice()));
+        snapshot.iterator_opt(IteratorMode::Start, bounds).map(|row| self.unpack(&row?.1)).collect()
     }
 
     pub(crate) fn validate_step(&self, account: &str, step: &Value) -> Result<()> {

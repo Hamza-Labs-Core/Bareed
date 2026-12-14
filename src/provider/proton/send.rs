@@ -8,7 +8,7 @@ use pgp::{
     ser::Serialize,
     types::{KeyDetails, Password},
 };
-use rand::rngs::OsRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use std::{collections::BTreeMap, io::Write};
 
 const AES: SymmetricKeyAlgorithm = SymmetricKeyAlgorithm::AES256;
@@ -54,7 +54,7 @@ pub(super) fn encrypt_key(key: &SignedPublicKey) -> Result<&pgp::packet::PublicS
 }
 fn wrap(key: &SignedPublicKey, session: &RawSessionKey) -> Result<String> {
     let packet = PublicKeyEncryptedSessionKey::from_session_key_v3(
-        OsRng,
+        &mut UnwrapErr(SysRng),
         session,
         AES,
         encrypt_key(key)?,
@@ -72,7 +72,8 @@ struct Encrypted {
 }
 fn split(bytes: &[u8], sender: &SignedSecretKey, sign: bool) -> Result<Encrypted> {
     let public = sender.to_public_key();
-    let mut builder = MessageBuilder::from_bytes("", bytes.to_vec()).seipd_v1(OsRng, AES);
+    let mut rng = UnwrapErr(SysRng);
+    let mut builder = MessageBuilder::from_bytes("", bytes.to_vec()).seipd_v1(&mut rng, AES);
     if sign {
         builder.sign(
             &sender.primary_key,
@@ -80,9 +81,9 @@ fn split(bytes: &[u8], sender: &SignedSecretKey, sign: bool) -> Result<Encrypted
             HashAlgorithm::Sha256,
         );
     }
-    builder.encrypt_to_key(OsRng, encrypt_key(&public)?)?;
+    builder.encrypt_to_key(&mut rng, encrypt_key(&public)?)?;
     let key = builder.session_key().clone();
-    let raw = builder.to_vec(OsRng)?;
+    let raw = builder.to_vec(&mut rng)?;
     let packet = PacketParser::new(&raw[..])
         .next()
         .ok_or("Missing session key packet.")??
@@ -103,7 +104,7 @@ impl Client {
         let (name, bytes) = crate::attachments::decode(file)?;
         let enc = split(&bytes, sender, false)?;
         let sig = DetachedSignature::sign_binary_data(
-            OsRng,
+            &mut UnwrapErr(SysRng),
             &sender.primary_key,
             &Password::empty(),
             HashAlgorithm::Sha256,
@@ -184,15 +185,16 @@ impl Client {
         } else {
             (mime::outgoing(&html), "text/html")
         };
+        let mut rng = UnwrapErr(SysRng);
         let mut draft =
-            MessageBuilder::from_bytes("", content.as_bytes().to_vec()).seipd_v1(OsRng, AES);
+            MessageBuilder::from_bytes("", content.as_bytes().to_vec()).seipd_v1(&mut rng, AES);
         draft.sign(
             &sender.primary_key,
             Password::empty(),
             HashAlgorithm::Sha256,
         );
-        draft.encrypt_to_key(OsRng, encrypt_key(&public)?)?;
-        message["Body"] = json!(draft.to_armored_string(OsRng, Default::default())?);
+        draft.encrypt_to_key(&mut rng, encrypt_key(&public)?)?;
+        message["Body"] = json!(draft.to_armored_string(&mut rng, Default::default())?);
         message["MIMEType"] = json!(ty);
         let old = val(d, "/protonDraft");
         let (method, path) = if old.is_empty() {

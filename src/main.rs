@@ -7,6 +7,7 @@ mod compose;
 mod focused;
 mod install_paths;
 mod jobs;
+mod junk;
 mod pictures;
 mod print;
 mod proton_prompt;
@@ -239,13 +240,19 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
             }
             let form = w.form_version;
             let writes = matches!(request["op"].as_str(), Some("send" | "draft" | "schedule-change"));
+            let saving_junk = request["op"] == "junk-senders";
+            let account = request["account"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| w.current().id.clone());
+            if saving_junk && w.junk_saving.contains(&account) {
+                ui.set_status("Wait for the previous Junk email settings save to finish.".into());
+                return;
+            }
             let work = Work {
                 sign_in: w.sign_in.clone().filter(|_| browser),
                 // A request may name another mailbox (Accounts page actions).
-                account: request["account"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| w.current().id.clone()),
+                account: account.clone(),
                 view: w.view_version,
                 form,
                 category_toggle: category_toggle.clone(),
@@ -270,6 +277,9 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 }
                 if writes {
                     w.writes_pending += 1;
+                }
+                if saving_junk {
+                    w.junk_saving.insert(account);
                 }
                 if syncs {
                     w.sync_started(&sync_account, ui);
@@ -494,6 +504,9 @@ fn workers(
                         }
                         return;
                     }
+                    if op == "junk-senders" {
+                        w.junk_saving.remove(&account);
+                    }
                     // The banner follows the saved or read setting at once.
                     if let Ok(v) = &result {
                         if let Some(folder) = v["movedTo"].as_str() { w.remember_move(&account, folder); }
@@ -534,6 +547,16 @@ fn workers(
                     if op == "sync" {
                         if let Ok(v) = &result {
                             announce(&ui, w, &account, &v["newMail"]);
+                            // A background sync tells how many messages wait to
+                            // be placed only when that changes, and only where
+                            // the line is free; it's told again otherwise.
+                            let quiet_view = view == u64::MAX && w.current().id == account && ui.get_form().is_empty();
+                            if view != u64::MAX || quiet_view {
+                                let line = workspace::unplaced_changed(&mut w.unplaced_shown, &account, v);
+                                if let Some(line) = line.filter(|_| quiet_view) {
+                                    ui.set_status(line.into());
+                                }
+                            }
                         }
                     }
                     let fresh_failure = failing.as_ref().is_none_or(|ids| {
@@ -557,7 +580,7 @@ fn workers(
                         return;
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
-                    let other_account = matches!(op.as_str(), "remove-account" | "signature" | "auto-replies" | "auto-replies-read");
+                    let other_account = matches!(op.as_str(), "remove-account" | "signature" | "auto-replies" | "auto-replies-read" | "junk-senders");
                     if (w.current().id != account && !other_account)
                         || w.view_version != view
                         || w.form_version != form
@@ -646,7 +669,8 @@ fn workers(
                                     "schedule-change" if v["sent"] == true => "Message already sent. Check Sent.".into(),
                                     "send" | "schedule-change" => submission_status(&v),
                                     "draft" => "Draft saved.".into(),
-                                    "sync" | "refresh-organizer" => "Sync complete.".into(),
+                                    "sync" => workspace::sync_status(&v),
+                                    "refresh-organizer" => "Sync complete.".into(),
                                     "account" => "Account connected.".into(),
                                     "remove-account" => {
                                         let base = v["notice"].as_str().unwrap_or("Account removed from this computer.");
@@ -676,6 +700,7 @@ fn workers(
                                     },
                                     "calendar-visibility" => String::new(),
                                     "signature" => "Signature saved.".into(),
+                                    "junk-senders" | "sender" | "placement" => store::val(&v, "/status"),
                                     "auto-replies" => match v["autoReplies"]["status"].as_str() {
                                         Some("disabled") => "Automatic replies are off.".into(),
                                         _ => "Automatic replies saved.".into(),
