@@ -6402,13 +6402,16 @@ mod view_tests {
     #[test]
     fn render_reader_fixtures() {
         use slint::ComponentHandle;
-        let Some(out) = std::env::var_os("BAREED_RENDER_DIR") else { return };
-        let out = std::path::PathBuf::from(out);
-        std::fs::create_dir_all(&out).unwrap();
+        let out = std::env::var_os("BAREED_RENDER_DIR");
+        let mut failures = vec![];
+        if let Some(out) = &out { std::fs::create_dir_all(out).unwrap(); }
         for fixture in std::fs::read_dir("docs/design/rendering/fixtures").unwrap() {
             let path = fixture.unwrap().path();
             let html = std::fs::read_to_string(&path).unwrap();
             let name = path.file_stem().unwrap().to_str().unwrap();
+            let shipping = name == "13-shipping";
+            let weekly = name == "14-weekly";
+            if out.is_none() && !shipping && !weekly { continue; }
             let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
             let safe = crate::provider::mime::safe_html(&html);
             let pictures = crate::provider::mime::picture_html(&html);
@@ -6420,12 +6423,64 @@ mod view_tests {
             crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
             assert!(v.ui.get_body_blocks().row_count() > 0, "{name}");
             v.ui.set_dark(name.contains("dark"));
-            v.ui.window().set_size(slint::PhysicalSize::new(1280, 800));
+            v.ui.window().set_size(slint::PhysicalSize::new(if shipping || weekly { 1500 } else { 1280 }, 800));
             v.ui.show().unwrap();
             let buf = v.ui.window().take_snapshot().unwrap();
-            image::save_buffer(out.join(format!("{name}.png")), buf.as_bytes(), buf.width(), buf.height(), image::ColorType::Rgba8).unwrap();
+            if let Some(out) = &out { image::save_buffer(std::path::Path::new(out).join(format!("{name}.png")), buf.as_bytes(), buf.width(), buf.height(), image::ColorType::Rgba8).unwrap(); }
+            if shipping || weekly {
+                let extent = |rgb: u32| {
+                    let mut bounds = (1500i32, -1i32);
+                    for (i, pixel) in buf.as_bytes().chunks_exact(4).enumerate() {
+                        let x = (i % buf.width() as usize) as i32;
+                        if x > 600 && pixel[..3] == rgb.to_be_bytes()[1..] {
+                            bounds = (bounds.0.min(x), bounds.1.max(x));
+                        }
+                    }
+                    bounds
+                };
+                let check_width = |color, width: i32| {
+                    let (l,r) = extent(color);
+                    (r-l+1-width).abs() <= 2
+                };
+                if shipping {
+                    let (left,right) = extent(0xecedef);
+                    let center = (left+right)/2;
+                    for (what,color,tolerance) in [("hero",0xef9844,3),("footer",0xc7dfab,6),("icons",0x13c6bc,3)] {
+                        let (l,r) = extent(color);
+                        if r<l || ((l+r)/2-center).abs()>tolerance || (what=="icons" && r-l>200) {
+                            failures.push(format!("{what} bounds {l}..{r}, expected centered at {center}"));
+                        }
+                    }
+                    for color in [0x2a2a2a,0x363636,0x784120] {
+                        if !check_width(color,600) { failures.push(format!("band {color:x} {:?}, expected 600px", extent(color))); }
+                    }
+                    if extent(0xffcc66).1<0 { failures.push("missing scalloped background".into()); }
+                    v.ui.set_trusted_pictures(true);
+                    let allowed = v.ui.window().take_snapshot().unwrap();
+                    if buf.as_bytes()!=allowed.as_bytes() { failures.push("allowed sender changed reading pane".into()); }
+                    v.ui.set_trusted_pictures(false);
+                    v.ui.window().set_size(slint::PhysicalSize::new(1100, 800));
+                    let small = v.ui.window().take_snapshot().unwrap();
+                    let span = |rgb: u32| small.as_bytes().chunks_exact(4)
+                        .filter(|px| px[..3] == rgb.to_be_bytes()[1..]).count();
+                    if span(0xef9844) == 0 || span(0xef9844) >= 600*72/2 {
+                        failures.push("hero did not scale down in narrow pane".into());
+                    }
+                } else {
+                    if !check_width(0xf4e6c9,520) {
+                        failures.push(format!("weekly {:?}, expected 520px", extent(0xf4e6c9)));
+                    }
+                    for (color,what,max) in [(0x13c6bc,"five icons",200),(0x192b39,"badges",250),(0x002a73,"pill",140),(0x0649b1,"button",340)] {
+                        let (l,r)=extent(color);
+                        if r<l || r-l>max {
+                            failures.push(format!("{what} {l}..{r} expected width <= {max}"));
+                        }
+                    }
+                }
+            }
             v.ui.hide().unwrap();
         }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     const LIST_WAIT: &str = "Wait for the list to finish loading.";

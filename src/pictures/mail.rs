@@ -530,6 +530,79 @@ mod tests {
     }
 
     #[test]
+    fn fidelity_safe_links() {
+        let blocks = fixture("14-weekly");
+        let link = blocks.into_iter().find(|b| b.label.contains("Unlock")).unwrap();
+        assert!(link.text.contains("_utm_medium_") && link.text.contains("%3D"));
+        let displayed = link.display();
+        assert_eq!(displayed.label, "Unlock the Hidden Job Market");
+        let mut rejected = Block::plain("Readable _literal_ *label*".into());
+        rejected.is_markdown = true;
+        rejected.text = "# [label](https://example.test/_utm_medium_%3D)".into();
+        assert_eq!(rejected.display().text,slint::StyledText::from_plain_text("Readable _literal_ *label*"));
+    }
+
+    #[test]
+    fn fidelity_heading() {
+        let blocks = fixture("14-weekly");
+        let h = blocks.iter().find(|b| b.label.contains("everyone")).unwrap();
+        assert_eq!((h.style.align, h.style.fg, h.font_px), (1,Some(0x0050e0),23));
+        assert_eq!(blocks.iter().find(|b| b.label.contains("weekly")).unwrap().style.align,1);
+    }
+
+    #[test]
+    fn fidelity_button() {
+        let blocks=fixture("14-weekly");
+        let cta=blocks.iter().find(|b| b.label.contains("Unlock")).unwrap();
+        assert!(cta.style.button && cta.style.horizontal==20 && cta.style.vertical==10,"missing padded button");
+    }
+
+    #[test]
+    fn fidelity_cards() {
+        let blocks=fixture("14-weekly");
+        assert!(blocks.iter().any(|b| b.label=="Career" && b.style.bg==Some(0x002a73)), "missing pill");
+        assert!(blocks.iter().any(|b| b.label=="Grow Your Career" && b.style.bg==Some(0x0050e0) && b.style.align==1));
+    }
+
+    #[test]
+    fn fidelity_rounded_images() {
+        let copy = picture_html(r#"<img src="cid:hero" style="border-radius:18px">"#);
+        assert!(copy.contains("border-radius:18"), "{copy}");
+    }
+
+    #[test]
+    fn fidelity_retry() {
+        let mut b=layout(r#"<table><tr><td><img src="https://example.test/hero" alt="Career guide"></td></tr></table>"#).unwrap().remove(0);
+        b.failed=true;
+        let retry=rows(vec![b]);
+        assert_eq!(retry[0].cells.row_data(0).unwrap().label,"Career guide");
+    }
+
+    #[test]
+    fn fidelity_navigation() {
+        let blocks = fixture("13-shipping");
+        let link = blocks.iter().find(|b| b.label.contains("Nuts")).unwrap();
+        assert_eq!((link.style.fg,link.font_px), (Some(0xffffff),16));
+        assert!(link.text.contains("https://example.test/nuts"));
+    }
+
+    #[test]
+    fn fidelity_css() {
+        let copy = picture_html(r#"<style>a{font-family:Arial}</style><table><tr><td>
+            <a href="https://example.test" style="font-weight:700;text-decoration:none">Visit</a>
+            </td></tr></table>"#);
+        assert!(copy.contains("font-weight:700") && copy.contains("text-decoration:none")
+            && copy.contains("font-family:Arial"), "{copy}");
+    }
+
+    #[test]
+    fn fidelity_hidden() {
+        for (name, hidden) in [("13-shipping","Mobile menu"), ("14-weekly","Preview only")] {
+            assert!(!fixture(name).iter().any(|b| b.label.contains(hidden)), "{hidden} emitted");
+        }
+    }
+
+    #[test]
     fn class_budget_counts_only_usable_rules_and_stops_at_a_utf8_boundary() {
         let resets = ".reset{margin:0}".repeat(128);
         let html = format!(
