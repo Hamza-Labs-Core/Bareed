@@ -100,6 +100,7 @@ export global Toolbar {
         if (name == "Undo") { return { icon: @image-url("icons/undo.svg"), hint: @tr("Undo") }; }
         if (name == "Snooze" || name == "Unsnooze") { return { icon: @image-url("icons/clock.svg"), hint: @tr("Snooze") }; }
         if (name == "Not junk") { return { icon: @image-url("icons/junk.svg"), hint: @tr("Not junk") }; }
+        if (name == "Quick steps") { return { icon: @image-url("icons/quick.svg"), hint: @tr("Quick steps") }; }
         if (name == "Sweep") { return { icon: @image-url("icons/sweep.svg"), hint: @tr("Sweep") }; }
         if (name == "Report phishing") { return { icon: @image-url("icons/phishing.svg"), hint: @tr("Report phishing") }; }
         if (name == "Junk") { return { icon: @image-url("icons/junk.svg"), hint: "Junk" }; }
@@ -279,10 +280,11 @@ export component Desktop inherits Window {
     in property <bool> ribbon-empty;
     in property <bool> ribbon-copy;
     in property <bool> ribbon-meeting;
+    in property <[string]> quick-steps;
     in property <[string]> ribbon-recents;
     in property <string> ribbon-snooze;
     out property <[string]> ribbon-commands: tools.length == 0 || tools[0] == "Compose" ? ["Compose", "New folder", "Undo"] :
-        ["Compose", "Trash", "Archive", "Sweep", "Move", ribbon-junk ? "Not junk" : "Junk", "Report phishing", "Reply",
+        ["Compose", "Trash", "Archive", "Sweep", "Move", ribbon-junk ? "Not junk" : "Junk", "Report phishing", "Reply", "Quick steps",
          ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-pinned ? "Unpin" : "Pin", ribbon-snooze, "Print", "Undo"];
     // Reserve the trailing More button before allocating labels. Keep New mail
     // legible while compacting the other commands, then spill the suffix.
@@ -293,6 +295,7 @@ export component Desktop inherits Window {
     function open-menu(name: string, pos: length) {
         anchor = pos;
         if (name == "Compose") { flyout = ["New event", "New contact", "New task"]; }
+        else if (name == "Quick steps") { flyout = ["Manage quick steps"]; }
         else if (name == "Move") { flyout = [ribbon-recents.length > 0 ? "Recent 1" : "", ribbon-recents.length > 1 ? "Recent 2" : "",
             ribbon-recents.length > 2 ? "Recent 3" : "", "Move", ribbon-copy ? "Copy to" : ""]; }
         else if (name == "Toggle star") { flyout = ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
@@ -310,6 +313,8 @@ export component Desktop inherits Window {
         if (name == "Recent 3") { return ribbon-recents[2]; }
         if (name == "Copy to") { return @tr("Copy to..."); }
         if (name == "Move") { return @tr("Move to"); }
+        if (name == "Quick steps") { return @tr("Quick steps"); }
+        if (name == "Manage quick steps") { return @tr("Manage quick steps"); }
         if (name == "Sweep") { return @tr("Sweep"); }
         if (name == "Report phishing") { return @tr("Report phishing"); }
         if (name == "Junk") { return @tr("Report junk"); }
@@ -554,7 +559,7 @@ export component Desktop inherits Window {
                                 : name == "Reply" || name == "Categorize" ? Colors.accent : (Colors.dark ? #8acaff : #1261a4);
                             hint: name == "Junk" || name == "Unsnooze" ? root.caption(name) : Toolbar.lookup(name).hint;
                             trigger => {
-                                if (name == "Move") { root.open-menu(name, main.absolute-position.x); }
+                                if (name == "Move" || name == "Quick steps") { root.open-menu(name, main.absolute-position.x); }
                                 else { root.cmd(name); }
                             }
                         }
@@ -1443,6 +1448,15 @@ export component Desktop inherits Window {
             background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 6px;
             drop-shadow-blur: 12px; drop-shadow-color: #0003;
             menu := VerticalLayout { padding: 6px; spacing: 2px;
+                if root.flyout[0] == "Manage quick steps": ScrollView {
+                    height: min(300px, root.quick-steps.length * 34px); content-width: self.width;
+                    VerticalLayout { spacing: 2px;
+                        for step[k] in root.quick-steps: Action {
+                            text: step; height: 32px;
+                            trigger => { root.cmd("Quick step " + k); root.flyout = []; }
+                        }
+                    }
+                }
                 for item[j] in root.flyout: VerticalLayout {
                     if item != "" && (root.flyout[0] != "Compose" || j >= root.ribbon-count): Action {
                         text: item == "Move" ? @tr("Other folder...") : root.caption(item); height: 32px;

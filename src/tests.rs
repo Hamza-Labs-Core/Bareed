@@ -8632,3 +8632,24 @@ fn ribbon_sweep_future_arrivals_and_undo() {
     once["scope"] = json!("All messages");
     assert_eq!(store.sweep("sample", &once, false, now).unwrap(), 2);
 }
+
+#[test]
+fn ribbon_quick_step_survives_reopen_and_undo_restores_both_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    folder_fixture(&store, "sample");
+    store.ingest("sample", "m", mail("Hello"), &[]).unwrap();
+    let step = json!({"name":"Read and file","first":"Mark read","destination":"Trash"});
+    jobs::execute(&store, "sample", json!({"op":"save-step","body":step})).unwrap();
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    let step = store.quick_steps("sample").unwrap().remove(0);
+    jobs::execute(&store, "sample", json!({"op":"run-step","id":"m","body":step})).unwrap();
+    let row = store.record("sample","Mail","m").unwrap();
+    assert_eq!(row["folder"], "Trash");
+    assert_eq!(row["isRead"], true);
+    store.undo_mail("sample").unwrap();
+    let row = store.record("sample","Mail","m").unwrap();
+    assert_eq!(row["folder"], "Inbox");
+    assert_eq!(row["isRead"], false);
+}

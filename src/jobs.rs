@@ -1872,6 +1872,19 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         }
         "refresh-organizer" => refresh_organizer(s, account, &kind)?,
         "sync" => return sync(s, account),
+        "save-step" => {
+            let name = required(b, "/name")?;
+            if name.trim().is_empty() { return Err("Name the quick step.".into()); }
+            if s.quick_steps(account)?.iter().any(|step| step["id"] != b["id"] && val(step, "/name").eq_ignore_ascii_case(&name)) {
+                return Err("A quick step with this name already exists.".into());
+            }
+            s.save_item(account, "QuickSteps", b.clone())?;
+        }
+        "remove-step" => s.remove(account, "QuickSteps", &id)?,
+        "run-step" => {
+            let recorded = s.run_quick_step(account, &id, b)?;
+            return Ok(json!({"ok":true,"undoable":recorded}));
+        }
         "sweep" => {
             let count = s.sweep(account, b, false, now.timestamp_micros())?;
             return Ok(json!({"ok":true,"undoable":count > 0 || b["always"] == true,
@@ -2767,6 +2780,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
             }
             let scheduled = !due && op == "send" && draft["sendAt"].is_number();
+            if scheduled && draft["afterReply"].is_object() {
+                return Err("Quick step replies must be sent immediately.".into());
+            }
             if scheduled {
                 crate::timed::future(&draft["sendAt"], now)?;
             }
@@ -2853,6 +2869,12 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     }
                 }
                 let _ = s.note_correspondents(account, &sent_to);
+                if draft["afterReply"].is_object() {
+                    return Ok(match s.run_quick_step(account, &val(&draft, "/replySource"), &draft["afterReply"]) {
+                        Ok(recorded) => json!({"ok":true,"id":id,"revision":revision,"undoable":recorded,"note":"Reply sent and original filed."}),
+                        Err(e) => json!({"ok":true,"id":id,"revision":revision,"note":format!("Reply sent. Could not file the original: {e}")}),
+                    });
+                }
             }
             if status != "ok" {
                 return Ok(json!({"error":result["error"],"draftId":id,"revision":revision,"retry":status=="retry","permanent":status=="permanent","uncertain":status=="uncertain"}));

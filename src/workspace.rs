@@ -2142,6 +2142,7 @@ impl Workspace {
             ui.set_ribbon_flagged(target.is_some_and(|t| t.flagged));
             ui.set_ribbon_junk(["junk", "spam"].iter().any(|r| self.role(r).as_deref() == Some(&self.folder)));
             ui.set_ribbon_recents(model(self.recent_folders().iter().map(|f| SharedString::from(f.1.as_str())).collect()));
+            ui.set_quick_steps(model(self.current().quick_steps.iter().map(|step| SharedString::from(val(step,"/name"))).collect()));
             ui.set_ribbon_meeting(self.current().provider == "outlook");
             ui.set_ribbon_copy(matches!(self.current().provider.as_str(), "outlook" | "imap" | "proton"));
             ui.set_ribbon_purge(self.purge_folder());
@@ -2233,7 +2234,34 @@ impl Workspace {
             .map(|f| f.value.trim().to_owned())
             .unwrap_or_default()
     }
+    fn step_editor(&mut self, ui: &Desktop, step: Value) -> Result<()> {
+        let folders: Vec<_> = self.current().folders.iter()
+            .filter(|f| !matches!(f.2.as_str(), "label" | "all" | "starred" | "sent" | "drafts")).collect();
+        let labels: Vec<_> = folders.iter().map(|f| f.1.as_str()).collect();
+        if labels.is_empty() { return Err("No destination folder available.".into()); }
+        let current = folders.iter().find(|f| f.0 == step["destination"]).map(|f| f.1.as_str()).unwrap_or(labels[0]);
+        let fields = vec![field("Name", val(&step, "/name")),
+            choose_value("First action", &["Mark read", "Mark unread", "Flag", "Reply"],
+                step["first"].as_str().unwrap_or("Mark read").into()),
+            choose_value("Then move to (choose Trash to delete)", &labels, current.into())];
+        self.draft_base = step;
+        self.dialog(ui, "Quick step", fields, None, &["Cancel", "Save"]);
+        Ok(())
+    }
+
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if let Some(index) = action.strip_prefix("Quick step ") {
+            if let Some(wait) = self.loading.wait("Reply") { return Err(wait.into()); }
+            let step = self.current().quick_steps.get(index.parse::<usize>()?).cloned().ok_or("Quick step no longer exists.")?;
+            if self.selected_id.is_empty() { return Err("Select a message first.".into()); }
+            if step["first"] == "Reply" {
+                self.command("Reply", ui)?;
+                self.draft_base["afterReply"] = step;
+                ui.set_status("The original will move only after the reply is sent.".into());
+                return Ok(None);
+            }
+            return Ok(Some(json!({"op":"run-step","id":self.selected_id,"body":step})));
+        }
         if let Some(wait) = self.loading.wait(action) {
             self.ask_again(ui)?;
             return Err(wait.into());
@@ -2572,6 +2600,14 @@ impl Workspace {
                 ))
             }
             "Unsnooze" => return Ok(Some(self.timed_job("wake", Value::Null)?)),
+            "Manage quick steps" => {
+                let names: Vec<_> = self.current().quick_steps.iter().filter_map(|s| s["name"].as_str()).collect();
+                if names.is_empty() { self.step_editor(ui, Value::Null)?; }
+                else {
+                    let fields = vec![choose("Quick step", &names)];
+                    self.dialog(ui, action, fields, None, &["Cancel", "New", "Edit", "Delete"]);
+                }
+            }
             "Sweep" => {
                 let sender = val(&v, "/from/emailAddress/address");
                 if sender.trim().is_empty() || v["folder"] != self.folder { return Err("Choose a sender in this folder.".into()); }
@@ -3046,6 +3082,20 @@ impl Workspace {
         let f = |i| self.form_value(i);
         let id = self.selected_id.clone();
         let mut body = match form.as_str() {
+            "Manage quick steps" => {
+                let step = self.current().quick_steps.iter().find(|step| step["name"] == f(0)).cloned().ok_or("Step no longer available.")?;
+                if action == "Delete" { return Ok(Some(json!({"op":"remove-step","id":step["id"]}))); }
+                self.step_editor(ui, if action == "New" { Value::Null } else { step })?;
+                return Ok(None);
+            }
+            "Quick step" => {
+                let mut choices = self.current().folders.iter().filter(|folder| folder.1 == f(2));
+                let folder = choices.next().ok_or("Choose a folder.")?;
+                if choices.next().is_some() { return Err("Choose a folder with a unique name.".into()); }
+                let mut step = json!({"name":f(0),"first":f(1),"destination":folder.0});
+                if self.draft_base["id"].is_string() { step["id"] = self.draft_base["id"].clone(); }
+                return Ok(Some(json!({"op":"save-step","body":step})));
+            }
             "Sweep" => {
                 let mut spec = self.draft_base.clone();
                 let mut destinations = self.current().folders.iter().filter(|folder| folder.1 == f(1));
@@ -5764,9 +5814,9 @@ mod view_tests {
         let ui = &v.ui;
         ui.show().unwrap();
         let commands: Vec<_> = ui.get_ribbon_commands().iter().map(|s| s.to_string()).collect();
-        assert_eq!(commands, ["Compose", "Trash", "Archive", "Sweep", "Move", "Junk", "Report phishing", "Reply", "Mark read",
+        assert_eq!(commands, ["Compose", "Trash", "Archive", "Sweep", "Move", "Junk", "Report phishing", "Reply", "Quick steps", "Mark read",
                               "Categorize", "Toggle star", "Pin", "Snooze", "Print", "Undo"]);
-        for (size, width, count, labels) in [("wide", 2450, 15, 15), ("medium", 1360, 15, 3), ("narrow", 870, 10, 1)] {
+        for (size, width, count, labels) in [("wide", 2560, 16, 16), ("medium", 1440, 16, 3), ("narrow", 870, 10, 1)] {
             ui.window().set_size(slint::PhysicalSize::new(width, 680));
             for dark in [false, true] {
                 ui.set_dark(dark);

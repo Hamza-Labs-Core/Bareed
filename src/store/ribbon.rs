@@ -2,6 +2,29 @@
 use super::*;
 
 impl Store {
+    pub fn quick_steps(&self, account: &str) -> Result<Vec<Value>> {
+        self.rows(key(&["record", account, "QuickSteps"])).map(|row| self.unpack(&row?.1)).collect()
+    }
+
+    pub fn run_quick_step(&self, account: &str, id: &str, step: &Value) -> Result<bool> {
+        let mut actions = vec![];
+        match val(step, "/first").as_str() {
+            "Mark read" => actions.push(json!({"type":"mark read"})),
+            "Mark unread" => actions.push(json!({"type":"mark unread"})),
+            "Flag" => actions.push(json!({"type":"flag"})),
+            "Reply" => {}
+            _ => return Err("Unknown quick step.".into()),
+        }
+        let destination = val(step, "/destination");
+        let config = self.config(account)?;
+        if !config["folders"].as_array().is_some_and(|folders| folders.iter().any(|f| f["id"] == destination)) {
+            return Err("Quick step destination is unavailable.".into());
+        }
+        actions.push(json!({"type":"move","value":destination}));
+        self.user_mail_action(account, id, &json!({"type":"quick","actions":actions}))
+    }
+
+
     /// Select by the actual receipt date, independent of pin and snooze order.
     /// Recheck the sender and folder under record locks before applying a move.
     pub fn sweep(&self, account: &str, spec: &Value, automatic: bool, now: i64) -> Result<usize> {

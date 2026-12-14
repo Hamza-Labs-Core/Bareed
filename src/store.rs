@@ -389,6 +389,7 @@ pub struct Account {
     /// The automatic replies setting last read from or saved to Microsoft
     /// (see `autoreply`); null when never read.
     pub auto_replies: Value,
+    pub quick_steps: Vec<Value>,
     /// Per-account Outlook-style master category list.
     pub categories: Vec<crate::categories::Category>,
 }
@@ -1182,6 +1183,7 @@ impl Store {
             out.push(Account {
                 signature: self.signature(&id)?,
                 auto_replies: self.auto_replies(&id)?,
+                quick_steps: self.quick_steps(&id)?,
                 categories: self.categories(&id)?,
                 id,
                 email: val(&v, "/email"),
@@ -2916,11 +2918,16 @@ impl Store {
                 }
                 covered += 1;
                 let mut msg = old.clone();
-                self.apply_with(&tx, account, id, &mut msg, action, &mut ctx)?;
-                if *old != msg {
-                    if let Some(change) = UndoEdit::capture(id, action, old, &msg) {
+                let actions = if action["type"] == "quick" {
+                    action["actions"].as_array().ok_or("Missing actions.")?.as_slice()
+                } else { std::slice::from_ref(action) };
+                for part in actions {
+                    self.apply_with(&tx, account, id, &mut msg, part, &mut ctx)?;
+                    if let Some(change) = UndoEdit::capture(id, part, old, &msg) {
                         changes.push(change);
                     }
+                }
+                if *old != msg {
                     self.write_mail_with(&tx, account, id, Some(old), &msg, &mut ctx)?;
                 }
             }
@@ -2945,7 +2952,6 @@ impl Store {
         // touching indexes and enqueue normal provider actions in this commit.
         let result = self.retrying(|| {
             let tx = self.tx();
-            let mut rows = Vec::new();
             for change in changes {
                 let Some(raw) = tx.get_for_update(Self::record_key(account, "Mail", &change.id), true)? else {
                     return Ok(false);
@@ -2954,7 +2960,6 @@ impl Store {
                 if old["pendingPurge"].is_string() || old[change.field] != change.expected {
                     return Ok(false);
                 }
-                rows.push(old);
             }
             if let Some(rule) = &group.rule {
                 let key = Self::record_key(account, "Rules", &val(rule, "/id"));
@@ -2964,7 +2969,10 @@ impl Store {
                 }
             }
             let mut ctx = WriteBatchCtx::default();
-            for (change, old) in changes.iter().zip(rows) {
+            for change in changes {
+                // Read our own earlier inverse when a quick step touched
+                // several fields of the same locked record.
+                let old = self.unpack(&tx.get(Self::record_key(account, "Mail", &change.id))?.ok_or("Missing message.")?)?;
                 let mut msg = old.clone();
                 self.apply_with(&tx, account, &change.id, &mut msg, &change.inverse, &mut ctx)?;
                 self.write_mail_with(&tx, account, &change.id, Some(&old), &msg, &mut ctx)?;
