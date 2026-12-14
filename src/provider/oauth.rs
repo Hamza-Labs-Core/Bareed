@@ -21,7 +21,7 @@ Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite";
 pub const SIGN_IN_SCOPES: &str = "offline_access openid profile User.Read Mail.ReadWrite Mail.Send \
 Calendars.ReadWrite Contacts.ReadWrite Tasks.ReadWrite MailboxSettings.ReadWrite";
 /// How long Bareed waits for the person to finish signing in.
-const SIGN_IN_WAIT: Duration = Duration::from_secs(180);
+const SIGN_IN_WAIT: Duration = Duration::from_secs(600);
 pub(crate) const EXPIRED: &str = "Microsoft sign-in expired. Reconnect this account.";
 
 const URL64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -62,7 +62,7 @@ pub(super) fn query(q: &str) -> Vec<(String, String)> {
 /// What the browser tab shows when the provider sends it back to Bareed.
 #[derive(Clone, Copy)]
 enum Outcome {
-    SignedIn,
+    Received,
     Stopped,
     Unknown,
 }
@@ -73,10 +73,10 @@ fn sign_in_page(provider: &str, outcome: Outcome, reason: &str) -> String {
         t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
     };
     let (mark, title, text) = match outcome {
-        Outcome::SignedIn => (
+        Outcome::Received => (
             "<path d='M7 12.5l3.2 3.2L17 9' fill='none' stroke='currentColor' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/>",
-            "You're signed in",
-            "Bareed is finishing setting up your mailbox. You can close this tab and go back to Bareed.".to_owned(),
+            "Sign-in received",
+            "You can close this tab and go back to Bareed to check whether your mailbox was added.".to_owned(),
         ),
         Outcome::Stopped => (
             "<path d='M8.5 8.5l7 7M15.5 8.5l-7 7' fill='none' stroke='currentColor' stroke-width='2.4' stroke-linecap='round'/>",
@@ -97,7 +97,7 @@ fn sign_in_page(provider: &str, outcome: Outcome, reason: &str) -> String {
         ),
     };
     let tone = match outcome {
-        Outcome::SignedIn => "ok",
+        Outcome::Received => "ok",
         Outcome::Stopped => "bad",
         Outcome::Unknown => "info",
     };
@@ -134,59 +134,85 @@ Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}
     );
 }
 /// Waits for the browser's redirect carrying `code` and the expected `state`.
-fn wait_for_code(provider: &str, listeners: &[TcpListener], state: &str, deadline: Instant) -> Result<String> {
+fn wait_for_code(provider: &str, listeners: &[TcpListener], state: &str, deadline: Instant,
+    mut check: impl FnMut() -> Result<()>) -> Result<String> {
+    use std::io::ErrorKind::WouldBlock;
+    // Browsers may open several sockets before deciding which one to use.
+    // Poll a bounded set, including both localhost address families, fairly.
+    let mut pending = std::collections::VecDeque::new();
     loop {
-        if Instant::now() > deadline {
+        check()?;
+        if Instant::now() >= deadline {
             return Err(format!("{provider} sign-in did not complete in time. Try again.").into());
         }
-        let mut got = None;
-        for l in listeners {
-            if let Ok((s, _)) = l.accept() {
-                got = Some(s);
-                break;
+        for listener in listeners {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(true)?;
+                    if pending.len() == 32 {
+                        pending.pop_front();
+                    }
+                    pending.push_back((stream, Vec::new(), Instant::now()));
+                }
+                Err(e) if e.kind() == WouldBlock => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => {}
+                Err(e) => return Err(e.into()),
             }
         }
-        let Some(mut stream) = got else {
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
-        };
-        stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let mut request = vec![];
-        let mut buf = [0u8; 2048];
-        while !request.windows(4).any(|w| w == b"\r\n\r\n") && request.len() < 16384 {
+        for _ in 0..pending.len() {
+            let (mut stream, mut request, started) = pending.pop_front().unwrap();
+            if started.elapsed() > Duration::from_secs(5) {
+                continue;
+            }
+            let mut buf = [0u8; 2048];
             match stream.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => continue,
                 Ok(n) => request.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == WouldBlock => {}
+                Err(_) => continue,
+            }
+            if !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                if request.len() < 16384 {
+                    pending.push_back((stream, request, started));
+                }
+                continue;
+            }
+            check()?;
+            if let Some(result) = redirect(provider, &mut stream, &request, state) {
+                return result;
             }
         }
-        let text = String::from_utf8_lossy(&request);
-        let target = text
-            .lines()
-            .next()
-            .and_then(|l| l.strip_prefix("GET "))
-            .and_then(|l| l.split(' ').next())
-            .unwrap_or("");
-        let params = query(target.split_once('?').map(|(_, q)| q).unwrap_or(""));
-        let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
-        if get("state").as_deref() != Some(state) {
-            // Not our redirect (a favicon request, a stale tab): keep waiting.
-            page(provider, &mut stream, "404 Not Found", Outcome::Unknown, "");
-            continue;
-        }
-        if let Some(code) = get("code") {
-            page(provider, &mut stream, "200 OK", Outcome::SignedIn, "");
-            return Ok(code);
-        }
-        let reason = get("error_description")
-            .filter(|r| !r.trim().is_empty())
-            .or(get("error").filter(|r| !r.trim().is_empty()))
-            .unwrap_or_default();
-        let reason = reason.lines().next().unwrap_or("");
-        page(provider, &mut stream, "200 OK", Outcome::Stopped, reason);
-        let reason = if reason.is_empty() { "Sign-in was cancelled." } else { reason };
-        return Err(format!("{provider} sign-in did not complete: {reason}").into());
+        std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn redirect(provider: &str, stream: &mut TcpStream, request: &[u8], state: &str) -> Option<Result<String>> {
+    let text = String::from_utf8_lossy(request);
+    let target = text
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("GET "))
+        .and_then(|l| l.split(' ').next())
+        .unwrap_or("");
+    let params = query(target.split_once('?').map(|(_, q)| q).unwrap_or(""));
+    let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    if get("state").as_deref() != Some(state) {
+        // Not our redirect (a favicon request, a stale tab): keep waiting.
+        page(provider, stream, "404 Not Found", Outcome::Unknown, "");
+        return None;
+    }
+    if let Some(code) = get("code").filter(|c| !c.is_empty()) {
+        page(provider, stream, "200 OK", Outcome::Received, "");
+        return Some(Ok(code));
+    }
+    let reason = get("error_description")
+        .filter(|r| !r.trim().is_empty())
+        .or(get("error").filter(|r| !r.trim().is_empty()))
+        .unwrap_or_default();
+    let reason = reason.lines().next().unwrap_or("");
+    page(provider, stream, "200 OK", Outcome::Stopped, reason);
+    let reason = if reason.is_empty() { "Sign-in was cancelled." } else { reason };
+    Some(Err(format!("{provider} sign-in did not complete: {reason}").into()))
 }
 fn token_request(env: &Env, form: &[(&str, &str)]) -> Result<Value> {
     exchange(env, &format!("{}/token", env.authority), "Microsoft", EXPIRED, form)
@@ -227,8 +253,25 @@ fn client_id(config: &Value) -> Result<String> {
     uuid::Uuid::parse_str(&id).map_err(|_| "Microsoft sign-in isn't available in this build of Bareed yet.")?;
     Ok(id)
 }
+/// Passed only on the private provider pipe, never saved in account settings.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Grant {
+    pub(super) code: String,
+    pub(super) redirect: String,
+    pub(super) verifier: String,
+}
+
+pub fn browser_grant(config: &Value, env: &Env, cancelled: impl Fn() -> bool) -> Result<Grant> {
+    let hint = val(config, "/loginHint");
+    if config["google"] == true {
+        return super::google::authorize(env, &hint, cancelled);
+    }
+    authorize(env, "Microsoft", &format!("{}/authorize", env.authority),
+        &client_id(config)?, SIGN_IN_SCOPES, "response_mode=query&prompt=select_account", &hint, cancelled)
+}
+
 pub(super) fn authorize(env: &Env, provider: &str, endpoint: &str, client: &str, scopes: &str,
-    options: &str, hint: &str) -> Result<(String, String, String)> {
+    options: &str, hint: &str, cancelled: impl Fn() -> bool) -> Result<Grant> {
     let (verifier, challenge) = pkce()?;
     let state = URL64.encode(random(16)?);
     let v4 = TcpListener::bind(("127.0.0.1", 0))?;
@@ -254,16 +297,41 @@ pub(super) fn authorize(env: &Env, provider: &str, endpoint: &str, client: &str,
     if !hint.trim().is_empty() {
         url.push_str(&format!("&login_hint={}", enc(hint.trim())));
     }
-    (env.browser)(&url)?;
-    let code = wait_for_code(provider, &listeners, &state, Instant::now() + SIGN_IN_WAIT)?;
-    Ok((code, redirect, verifier))
+    if cancelled() {
+        return Err("Sign-in was cancelled.".into());
+    }
+    // ShellExecute may wait for an existing browser. Service the listener
+    // and honor Cancel even while the OS is still opening the URL.
+    let open = env.browser;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("open-sign-in".into()).spawn(move || {
+        let _ = tx.send(open(&url).map_err(|e| e.to_string()));
+    })?;
+    let mut launched = false;
+    let code = wait_for_code(provider, &listeners, &state, Instant::now() + SIGN_IN_WAIT, || {
+        if cancelled() {
+            return Err("Sign-in was cancelled.".into());
+        }
+        if !launched {
+            use std::sync::mpsc::TryRecvError;
+            match rx.try_recv() {
+                Ok(result) => {
+                    result?;
+                    launched = true;
+                }
+                Err(TryRecvError::Disconnected) => return Err("Could not open your web browser.".into()),
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        Ok(())
+    })?;
+    Ok(Grant { code, redirect, verifier })
 }
 /// Runs the browser sign-in and returns the account config with the
 /// address, a stable identity and the tokens filled in.
-pub fn sign_in(config: &Value, env: &Env) -> Result<Value> {
+pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     let client = client_id(config)?;
-    let (code, redirect, verifier) = authorize(env, "Microsoft", &format!("{}/authorize", env.authority),
-        &client, SIGN_IN_SCOPES, "response_mode=query&prompt=select_account", &val(config, "/loginHint"))?;
+    let Grant { code, redirect, verifier } = grant;
     let token = token_request(
         env,
         &[
@@ -366,6 +434,81 @@ pub mod tests {
         Ok(())
     }
     #[test]
+    fn handoff_real_redirect_passes_idle_and_partial_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _empty = TcpStream::connect(addr).unwrap();
+        let mut partial = TcpStream::connect(addr).unwrap();
+        partial.write_all(b"GET /?state=current&code=truncated").unwrap();
+        let mut browser = TcpStream::connect(addr).unwrap();
+        browser.write_all(b"GET /?state=current&code=real HTTP/1.1\r\n\r\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert_eq!(wait_for_code("Google", &[listener], "current", deadline, || Ok(())).unwrap(), "real");
+        assert!(Instant::now() < deadline);
+    }
+
+    #[test]
+    fn handoff_ipv6_redirect_passes_idle_ipv4_listener() {
+        let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let Ok(v6) = TcpListener::bind(("::1", v4.local_addr().unwrap().port())) else { return };
+        v4.set_nonblocking(true).unwrap();
+        v6.set_nonblocking(true).unwrap();
+        let _idle = TcpStream::connect(v4.local_addr().unwrap()).unwrap();
+        let mut browser = TcpStream::connect(v6.local_addr().unwrap()).unwrap();
+        browser.write_all(b"GET /?state=current&code=ipv6 HTTP/1.1\r\n\r\n").unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        assert_eq!(wait_for_code("Microsoft", &[v4, v6], "current", end, || Ok(())).unwrap(), "ipv6");
+    }
+
+    #[test]
+    fn handoff_services_redirect_before_browser_launcher_returns() {
+        let env = Env {
+            https_only: false,
+            browser: |url| {
+                let params: std::collections::HashMap<_, _> = query(url.split_once('?').unwrap().1).into_iter().collect();
+                let target = format!("{}/?code=ok&state={}", params["redirect_uri"], params["state"]);
+                net::http(2, false).get(&target).call()?;
+                Ok(())
+            },
+            ..Env::default()
+        };
+        let grant = browser_grant(&json!({"google":true}), &env, || false).unwrap();
+        assert_eq!(grant.code, "ok");
+    }
+
+    pub fn pending_browser(attempt: crate::jobs::SignIn) -> (std::net::SocketAddr, std::thread::JoinHandle<std::result::Result<String, String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let waiting = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(3);
+            wait_for_code("Google", &[listener], "current", end, || {
+                if attempt.cancelled() { Err("Sign-in was cancelled.".into()) } else { Ok(()) }
+            }).map_err(|e| e.to_string())
+        });
+        (addr, waiting)
+    }
+
+    #[test]
+    fn handoff_cancel_closes_port_and_rejects_late_redirect() {
+        let attempt = crate::jobs::SignIn::default();
+        let (addr, waiting) = pending_browser(attempt.clone());
+        let _idle = TcpStream::connect(addr).unwrap();
+        let start = Instant::now();
+        assert!(attempt.cancel());
+        let err = waiting.join().unwrap().unwrap_err();
+        assert!(err.contains("cancelled") && start.elapsed() < Duration::from_secs(1));
+        assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn handoff_browser_does_not_claim_success_before_exchange() {
+        assert!(!sign_in_page("Google", Outcome::Received, "").contains("You're signed in"));
+        assert_eq!(SIGN_IN_WAIT, Duration::from_secs(600));
+    }
+
+    #[test]
     fn pkce_challenge_matches_rfc7636() {
         // RFC 7636 appendix B.
         let v = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
@@ -399,8 +542,8 @@ mod page_tests {
 
     #[test]
     fn sign_in_pages_say_what_happened_and_escape_microsofts_reason() {
-        let ok = sign_in_page("Microsoft", Outcome::SignedIn, "");
-        assert!(ok.contains("You're signed in") && ok.contains("go back to Bareed"));
+        let ok = sign_in_page("Microsoft", Outcome::Received, "");
+        assert!(ok.contains("Sign-in received") && ok.contains("go back to Bareed"));
         assert!(!ok.contains("<script"), "no scripts on the page");
         let bad = sign_in_page("Microsoft", Outcome::Stopped, "AADSTS65004: User declined <consent> & \"left\"");
         assert!(bad.contains("Sign-in didn't finish"));

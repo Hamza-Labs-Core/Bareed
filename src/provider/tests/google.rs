@@ -59,8 +59,8 @@ fn browser_exchange_ignores_wrong_state_and_binds_pkce() {
         browser,
         ..test_env(&url)
     };
-    let c =
-        crate::provider::google::sign_in(&json!({"loginHint":"hint@example.test"}), &env).unwrap();
+    let grant = crate::provider::google::authorize(&env, "hint@example.test", || false).unwrap();
+    let c = crate::provider::google::sign_in(&env, grant).unwrap();
     CALLBACK.lock().unwrap().take().unwrap().join().unwrap();
     assert_eq!(c["username"], "user@example.test");
     assert_eq!(c["oauth"]["refreshToken"], "refresh");
@@ -216,9 +216,8 @@ fn rejects_untrusted_google_identity_and_missing_mail_consent() {
             browser: oauth::tests::follow_redirect,
             ..test_env(&url)
         };
-        let error = crate::provider::google::sign_in(&json!({}), &env)
-            .unwrap_err()
-            .to_string();
+        let grant = crate::provider::google::authorize(&env, "", || false).unwrap();
+        let error = crate::provider::google::sign_in(&env, grant).unwrap_err().to_string();
         assert!(
             error.contains(if scope {
                 "allow mail access"

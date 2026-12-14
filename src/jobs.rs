@@ -61,7 +61,7 @@ struct Transport<'a> {
     /// over that same token, never over a newer reconnect.
     refresh: Option<String>,
     input: Box<dyn Write>,
-    reader: Box<dyn BufRead>,
+    reader: Box<dyn BufRead + Send>,
     #[cfg(not(test))]
     child: std::sync::Arc<Mutex<Child>>,
     #[cfg(all(windows, not(test)))]
@@ -334,6 +334,108 @@ fn proton_body_locked(
     *record = s.cache_proton_body(account, &required(record, "/id")?, &remote, &patch)?;
     Ok(())
 }
+/// One browser attempt, shared with the form. Cancellation and committing
+/// the account race at a single transition, without taking a UI-thread lock.
+#[derive(Clone, Default)]
+pub struct SignIn(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl SignIn {
+    const ACTIVE: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const SAVING: u8 = 2;
+
+    fn transition(&self, state: u8) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.compare_exchange(Self::ACTIVE, state, SeqCst, SeqCst).is_ok()
+    }
+
+    pub fn cancel(&self) -> bool {
+        self.transition(Self::CANCELLED)
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) == Self::CANCELLED
+    }
+
+    fn save(&self, store: &Store, connected: Value) -> Result<Value> {
+        let account = connected["account"].clone();
+        required(&account, "/email")?;
+        if !self.transition(Self::SAVING) {
+            return Err("Sign-in was cancelled.".into());
+        }
+        Ok(json!({"account":store.connect_account(account)?}))
+    }
+}
+
+/// The desktop owns the listener and launches the browser outside the
+/// provider's Windows kill-on-close job. Only the short-lived grant crosses
+/// the pipe. Exchange, identity checks and folder discovery stay isolated.
+pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, finishing: impl FnOnce()) -> Result<Value> {
+    if config["provider"] == "outlook" {
+        config["clientId"] = json!(microsoft_client_id()?);
+    }
+    #[cfg(test)]
+    let env = crate::provider::Env::for_tests(&json!({"config":config}));
+    #[cfg(not(test))]
+    let env = crate::provider::Env::default();
+    let grant = crate::provider::oauth::browser_grant(&config, &env, || attempt.cancelled())?;
+    if attempt.cancelled() {
+        return Err("Sign-in was cancelled.".into());
+    }
+    finishing();
+    let mut transport = Transport::open(s, &config, json!({"op":"connect","grant":grant}))?;
+    // Connect has one terminal reply. Keep ownership of the transport here
+    // so timeout or cancellation drops it and reaps a blocked provider.
+    let reader = std::mem::replace(&mut transport.reader, Box::new(std::io::empty()));
+    let event = sign_in_reply(reader, attempt, std::time::Duration::from_secs(12))?;
+    attempt.save(s, checked(event)?)
+}
+
+fn sign_in_reply(mut reader: Box<dyn BufRead + Send>, attempt: &SignIn, timeout: std::time::Duration) -> Result<Value> {
+    use std::{sync::mpsc, time::{Duration, Instant}};
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new().name("sign-in-reply".into()).spawn(move || {
+        let mut line = zeroize::Zeroizing::new(String::new());
+        let _ = tx.send(reader.read_line(&mut line).map(|_| line));
+    })?;
+    let start = Instant::now();
+    loop {
+        if attempt.cancelled() {
+            return Err("Sign-in was cancelled.".into());
+        }
+        if start.elapsed() >= timeout {
+            return Err("Mailbox setup timed out after browser sign-in. Check your connection and try again.".into());
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(line) => {
+                let line = line?;
+                if !line.is_empty() {
+                    return Ok(serde_json::from_str(&line)?);
+                }
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => break,
+        }
+    }
+    Err("The mail provider closed before confirming sign-in.".into())
+}
+
+#[test]
+fn handoff_stalled_provider_is_bounded_and_cancel_prevents_commit() {
+    use std::time::Duration;
+    let (read, _write) = std::io::pipe().unwrap();
+    let attempt = SignIn::default();
+    let err = sign_in_reply(Box::new(BufReader::new(read)), &attempt, Duration::from_millis(50)).unwrap_err();
+    assert!(err.to_string().contains("timed out"));
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    assert!(attempt.cancel());
+    let account = json!({"account":{"provider":"imap","email":"late@example.test","username":"late@example.test"}});
+    assert!(attempt.save(&store, account).is_err());
+    assert!(store.accounts().unwrap().is_empty());
+}
+
 fn call(s: &Store, c: &Value, req: Value) -> Result<Value> {
     let mut t = Transport::open(s, c, req)?;
     checked(t.read()?)
@@ -1704,8 +1806,8 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         "theme" => s.set_theme(&required(b, "/value")?)?,
         "account" => {
             let mut c = b.clone();
-            if c["provider"] == "outlook" {
-                c["clientId"] = json!(microsoft_client_id()?);
+            if c["provider"] == "outlook" || c["google"] == true {
+                return browser_connect(s, c, &SignIn::default(), || {});
             }
             if c["provider"] == "proton" {
                 let path = required(&c, "/certificateFile")?;

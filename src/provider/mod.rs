@@ -395,10 +395,16 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
         return result;
     }
     let mut config = data["config"].clone();
+    let grant = |config: &Value| -> Result<oauth::Grant> {
+        match data.get("grant") {
+            Some(grant) => Ok(serde_json::from_value(grant.clone())?),
+            None => oauth::browser_grant(config, env, || false),
+        }
+    };
     match val(&config, "/provider").as_str() {
         "outlook" => {
             if op == "connect" {
-                config = oauth::sign_in(&config, env)?;
+                config = oauth::sign_in(&config, env, grant(&config)?)?;
             }
             // Automatic replies need a token that may manage mailbox settings.
             if matches!(op.as_str(), "auto-replies" | "set-auto-replies") {
@@ -528,7 +534,7 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
         }
         "imap" | "proton" => {
             if op == "connect" && config["google"] == true {
-                config = google::sign_in(&config, env)?;
+                config = google::sign_in(env, grant(&config)?)?;
             }
             imap::check(&mut config)?;
             if op == "send" {

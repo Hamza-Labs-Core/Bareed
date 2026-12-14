@@ -331,6 +331,7 @@ pub struct Workspace {
     pub reader: crate::reader::Reader,
     pub view_version: u64,
     pub form_version: u64,
+    pub sign_in: Option<crate::jobs::SignIn>,
     pub accounts: Vec<Account>,
     pub account: usize,
     pub section: String,
@@ -458,6 +459,7 @@ impl Workspace {
             reader,
             view_version: 0,
             form_version: 0,
+            sign_in: None,
             accounts,
             account: 0,
             section: "Mail".into(),
@@ -2139,6 +2141,48 @@ impl Workspace {
         }));
         Ok(())
     }
+    fn cancel_sign_in(&mut self, ui: &Desktop) -> bool {
+        if self.sign_in.as_ref().is_some_and(|attempt| !attempt.cancel()) {
+            // The result has already won the race to commit.
+            return false;
+        }
+        if self.sign_in.take().is_some() {
+            ui.set_busy(false);
+        }
+        ui.set_sign_in_status("".into());
+        true
+    }
+
+    pub fn begin_sign_in(&mut self, ui: &Desktop) -> bool {
+        if !self.cancel_sign_in(ui) {
+            return false;
+        }
+        self.form_version += 1;
+        self.sign_in = Some(Default::default());
+        ui.set_status("".into());
+        ui.set_sign_in_status("Waiting for sign-in in your browser. Choose Cancel to stop.".into());
+        true
+    }
+
+    /// Sign-in belongs to the form, independent of the selected mailbox or view.
+    pub fn finish_sign_in(&mut self, form: u64, result: std::result::Result<Value, String>, ui: &Desktop) {
+        if form != self.form_version || self.sign_in.is_none() {
+            return;
+        }
+        self.sign_in = None;
+        ui.set_busy(false);
+        match result {
+            Err(error) => ui.set_sign_in_status(error.into()),
+            Ok(_) => {
+                self.close_form(ui);
+                match self.refresh(ui) {
+                    Ok(()) => ui.set_status("Account connected.".into()),
+                    Err(e) => ui.set_status(e.to_string().into()),
+                }
+            }
+        }
+    }
+
     fn dialog(
         &mut self,
         ui: &Desktop,
@@ -2147,6 +2191,9 @@ impl Workspace {
         body: Option<String>,
         actions: &[&str],
     ) {
+        if !self.cancel_sign_in(ui) {
+            return;
+        }
         ui.set_cat_menu_open(false);
         self.form_version += 1;
         self.fields = fields;
@@ -2168,6 +2215,9 @@ impl Workspace {
         ui.set_form_files(model(vec![]));
     }
     pub fn close_form(&mut self, ui: &Desktop) {
+        if !self.cancel_sign_in(ui) {
+            return;
+        }
         self.editor = Default::default();
         self.form_version += 1;
         ui.set_preview_blocks(model(vec![]));
@@ -2878,6 +2928,9 @@ impl Workspace {
         Ok(None)
     }
     pub fn submit(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if self.sign_in.is_none() {
+            ui.set_sign_in_status("".into());
+        }
         if action == "Cancel" {
             self.close_form(ui);
             ui.set_status("".into());
@@ -5868,6 +5921,61 @@ mod view_tests {
         for action in ["Download pictures", "Always allow pictures", "Block pictures"] {
             assert_eq!(v.command(action), Err(LIST_WAIT.into()), "{action}");
         }
+    }
+
+    #[test]
+    fn handoff_retry_and_cancel_retire_previous_attempts() {
+        let mut v = View::new(false, &[]);
+        v.w.google_setup(&v.ui);
+        use crate::provider::oauth::tests::pending_browser;
+        use std::{net::TcpStream, time::Duration};
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (busy, _other) = std::sync::mpsc::sync_channel(0);
+        let queues = crate::WorkQueues { sign_in: tx, local: busy.clone(), provider: busy.clone(), toggles: busy };
+        let start = |v: &mut View| {
+            let job = v.w.submit("Sign in with Google", &v.ui);
+            crate::dispatch(&queues, &mut v.w, &v.ui, job);
+            assert!(v.ui.get_sign_in_status().contains("browser"));
+            rx.try_recv().unwrap()
+        };
+        let first = start(&mut v);
+        let (old, waiting) = pending_browser(first.sign_in.unwrap());
+        let _idle = TcpStream::connect(old).unwrap();
+        let second = start(&mut v);
+        assert_ne!(first.form, second.form);
+        assert!(waiting.join().unwrap().unwrap_err().contains("cancelled"));
+        assert!(TcpStream::connect_timeout(&old, Duration::from_millis(200)).is_err());
+        let (new, waiting) = pending_browser(second.sign_in.unwrap());
+        let _idle = TcpStream::connect(new).unwrap();
+        v.w.finish_sign_in(first.form, Err("old error".into()), &v.ui);
+        assert!(v.ui.get_busy() && v.ui.get_sign_in_status().contains("browser"));
+        v.w.submit("Cancel", &v.ui).unwrap();
+        assert_ne!(second.form, v.w.form_version);
+        assert!(waiting.join().unwrap().unwrap_err().contains("cancelled"));
+        assert!(TcpStream::connect_timeout(&new, Duration::from_millis(200)).is_err());
+        v.w.finish_sign_in(second.form, Ok(json!({"account":"late"})), &v.ui);
+        assert!(v.ui.get_form().is_empty() && v.ui.get_sign_in_status().is_empty());
+        assert!(!v.ui.get_busy());
+    }
+
+    #[test]
+    fn handoff_view_changes_cannot_hide_errors_or_success() {
+        let mut v = View::new(false, &[]);
+        v.w.google_setup(&v.ui);
+        assert!(v.w.begin_sign_in(&v.ui));
+        v.w.view_version += 1;
+        v.w.finish_sign_in(v.w.form_version, Err("Google did not share a verified email address.".into()), &v.ui);
+        v.ui.set_status("Unrelated update".into());
+        assert!(v.ui.get_sign_in_status().contains("verified email"));
+        assert_eq!(v.ui.get_form(), "Google");
+        assert!(!v.ui.get_busy());
+        assert!(v.w.begin_sign_in(&v.ui));
+        let id = v.store.connect_account(json!({"provider":"imap","email":"new@example.test","username":"new@example.test"})).unwrap();
+        v.w.view_version += 1;
+        v.w.finish_sign_in(v.w.form_version, Ok(json!({"account":id})), &v.ui);
+        assert!(v.ui.get_form().is_empty());
+        assert!(v.run(Lane::List));
+        assert!(v.w.accounts.iter().any(|a| a.id == id));
     }
 
     #[test]
