@@ -428,6 +428,7 @@ pub struct Workspace {
     /// The item the open "Delete selected item?" dialog deletes, fixed
     /// when it opened: its kind and id.
     delete_target: Option<(String, String)>,
+    recent_moves: std::collections::HashMap<String, Vec<String>>,
 }
 fn check_draft_action(section: &str, action: &str, pending: usize, stale: bool) -> Result<()> {
     // Only Drafts actions touch a draft; Edit elsewhere opens other items.
@@ -525,6 +526,7 @@ impl Workspace {
             cursors: vec![],
             cursor_view: String::new(),
             delete_target: None,
+            recent_moves: Default::default(),
         };
         s.folder = s.role("inbox").unwrap_or_default();
         Ok(s)
@@ -599,6 +601,18 @@ impl Workspace {
             "People" => "people",
             s => s,
         }
+    }
+    pub fn remember_move(&mut self, account: &str, folder: &str) {
+        let folders = self.recent_moves.entry(account.to_owned()).or_default();
+        folders.retain(|f| f != folder);
+        folders.insert(0, folder.to_owned());
+        folders.truncate(5);
+    }
+    fn recent_folders(&self) -> Vec<&(String, String, String)> {
+        self.recent_moves.get(&self.current().id).into_iter().flatten()
+            .filter(|id| *id != &self.folder)
+            .filter_map(|id| self.current().folders.iter().find(|f| &f.0 == id && f.2 != "label"))
+            .take(3).collect()
     }
     fn purge_folder(&self) -> bool {
         if self.current().provider == "proton-native" { return matches!(self.folder.as_str(), "3" | "4"); }
@@ -2127,6 +2141,8 @@ impl Workspace {
             ui.set_ribbon_pinned(self.picked_row().and_then(|i| self.entries.get(i)).is_some_and(|e| e.pinned));
             ui.set_ribbon_flagged(target.is_some_and(|t| t.flagged));
             ui.set_ribbon_junk(["junk", "spam"].iter().any(|r| self.role(r).as_deref() == Some(&self.folder)));
+            ui.set_ribbon_recents(model(self.recent_folders().iter().map(|f| SharedString::from(f.1.as_str())).collect()));
+            ui.set_ribbon_copy(matches!(self.current().provider.as_str(), "outlook" | "imap" | "proton"));
             ui.set_ribbon_purge(self.purge_folder());
             ui.set_ribbon_empty(self.current().folders.iter().any(|f| f.0 == self.folder &&
                 !matches!(f.2.as_str(), "all" | "starred" | "label" | "search"))
@@ -2614,7 +2630,18 @@ impl Workspace {
                     &["Cancel", "Continue"],
                 );
             }
-            "Move" | "Run on folder" => {
+            "Recent 1" | "Recent 2" | "Recent 3" => {
+                let slot = match action { "Recent 1" => 0, "Recent 2" => 1, _ => 2 };
+                use slint::Model;
+                let choices = self.recent_folders();
+                let folder = choices.get(slot).ok_or("Folder is no longer available.")?;
+                if ui.get_ribbon_recents().row_data(slot).as_deref() != Some(folder.1.as_str()) {
+                    return Err("Recent folders changed. Choose the folder again.".into());
+                }
+                let row = self.list_target().ok_or("Select an item first.")?;
+                return Ok(Some(row.job(&self.folder, json!({"type":"move","value":folder.0}))));
+            }
+            "Copy to" | "Move" | "Run on folder" => {
                 let fs: Vec<_> = self
                     .current()
                     .folders
@@ -3009,7 +3036,7 @@ impl Workspace {
                     "body": {"day": self.day.format("%Y-%m-%d").to_string(), "week": week}
                 })));
             }
-            "Move" | "Run on folder" => {
+            "Copy to" | "Move" | "Run on folder" => {
                 let target = self
                     .current()
                     .folders
@@ -3018,6 +3045,10 @@ impl Workspace {
                     .ok_or("Folder is no longer available")?
                     .0
                     .clone();
+                if form == "Copy to" {
+                    if id.is_empty() { return Err("Select a message first.".into()); }
+                    return Ok(Some(json!({"op":"copy-message","id":id,"body":{"value":target}})));
+                }
                 if form == "Move" {
                     let row = self.list_target().ok_or("Select an item first.")?;
                     return Ok(Some(row.job(&self.folder, json!({"type":"move","value":target}))));
@@ -4509,6 +4540,7 @@ fn follow_up(action: &str, today: NaiveDate, custom: Option<NaiveDate>) -> Resul
 
 /// Actions on the picked list row: they need the rows of the view shown.
 const ROW_ACTIONS: &[&str] = &[
+    "Recent 1", "Recent 2", "Recent 3",
     "Empty folder", "Delete permanently", "Ignore conversation",
     "Flag custom", "Flag today", "Flag tomorrow", "Flag this week", "Flag next week", "Flag no date", "Mark complete", "Clear flag",
     "Pin", "Unpin", "Junk", "Not junk", "Archive", "Trash", "Toggle read", "Toggle star", "Mark read", "Mark unread", "Move", "More", "Delete",
@@ -4517,7 +4549,7 @@ const ROW_ACTIONS: &[&str] = &[
 /// Actions on the item the reading pane shows (for mail, the focused
 /// message): they need its detail, not the one shown before it.
 const DETAIL_ACTIONS: &[&str] = &[
-    "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
+    "Copy to", "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
     "Download attachments", "Categorize", "Download pictures", "Always allow pictures", "Block pictures", "Edit time", "Send now",
     "Cancel send", "Cancel & edit",
     "Print",
@@ -5636,6 +5668,18 @@ mod view_tests {
             v.store.undo_mail("a").unwrap();
             assert_eq!(v.store.record("a", "Mail", "a").unwrap()["flag"]["dueDateTime"]["dateTime"], "2026-12-30T00:00:00");
         }
+    }
+
+    #[test]
+    fn ribbon_recents_are_per_account_and_copy_targets_the_open_message() {
+        let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        for name in ["Archive", "Trash", "Archive"] { v.w.remember_move("a", name); }
+        v.w.remember_move("other", "Inbox");
+        assert_eq!(v.w.recent_folders().iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["Archive", "Trash"]);
+        v.command("Copy to").unwrap();
+        let job = v.w.submit("Apply", &v.ui).unwrap().unwrap();
+        assert_eq!(job["op"], "copy-message");
+        assert_eq!(job["id"], "a");
     }
 
     #[test]

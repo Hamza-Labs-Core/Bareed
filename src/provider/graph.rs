@@ -249,6 +249,15 @@ impl Graph {
         }
         Ok((Some(value), read))
     }
+    pub fn copy_message(&self, remote: &str, destination: &str) -> Result<()> {
+        let result = self.req("POST", &format!("/me/messages/{}/copy", quote(remote)), &[],
+            Some(&json!({"destinationId":destination})))?;
+        if result["id"].as_str().is_none_or(str::is_empty) {
+            return Err("Microsoft did not confirm the copy. Check the destination before retrying.".into());
+        }
+        Ok(())
+    }
+
     pub fn report_phishing(&self, remote: &str) -> Result<()> {
         if remote.is_empty() { return Err("No Microsoft message ID.".into()); }
         // Keep the message in place. Reporting and moving are separate

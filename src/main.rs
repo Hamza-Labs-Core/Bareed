@@ -171,7 +171,7 @@ impl WorkQueues {
                 "categories-create" | "categories-recolor" | "categories-rename"
                 | "categories-delete" | "categories-sync" | "event-categories",
             ) => provider == "outlook",
-            Some("proton-purge" | "ribbon-delete" | "remove-account" | "report-phishing") => true,
+            Some("copy-message" | "proton-purge" | "ribbon-delete" | "remove-account" | "report-phishing") => true,
             Some("draft" | "print-message" | "print-conversation") => provider == "proton-native",
             Some("classification-override") => provider == "outlook",
             Some("send" | "folder" | "item" | "remove-item" | "download-attachments" | "rsvp") => provider != "local",
@@ -444,6 +444,7 @@ fn workers(
                     }
                     // The banner follows the saved or read setting at once.
                     if let Ok(v) = &result {
+                        if let Some(folder) = v["movedTo"].as_str() { w.remember_move(&account, folder); }
                         w.account_setting_saved(&account, &op, v, &ui);
                     }
                     // A background check that fails (offline, or a mailbox signed

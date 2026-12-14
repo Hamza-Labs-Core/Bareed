@@ -1999,6 +1999,21 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
             return run_at(s, account, json!({"op":"send","body":draft,"replacement":true}), now);
         }
+        "copy-message" => {
+            let config = s.config(account)?;
+            let destination = required(b, "/value")?;
+            if !matches!(config["provider"].as_str(), Some("outlook" | "imap" | "proton"))
+                || !config["folders"].as_array().is_some_and(|fs| fs.iter().any(|f| f["id"] == destination)) {
+                return Err("No supported destination for this copy.".into());
+            }
+            let message = s.record(account, "Mail", &id)?;
+            let result = call(s, &config, json!({"op":"copy-message","remote":required(&message,"/remote")?,
+                "destination":destination}))?;
+            if result["copied"] != true { return Err("Copy not confirmed. Check the destination before retrying.".into()); }
+            let note = if sync_mail(s, account, false).is_ok() { "Message copied." }
+                else { "Message copied. Sync to update this folder." };
+            return Ok(json!({"ok":true,"note":note}));
+        }
         "report-phishing" => {
             let config = s.config(account)?;
             if config["provider"] != "outlook" {
@@ -2023,7 +2038,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     }));
                 }
             }
-            return Ok(json!({"ok":true,"undoable":recorded}));
+            let mut result = json!({"ok":true,"undoable":recorded});
+            if recorded && b["type"] == "move" { result["movedTo"] = b["value"].clone(); }
+            return Ok(result);
         }
         "classification-override" => {
             let address = required(b, "/address")?;
@@ -2152,7 +2169,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 &ids,
                 &b["action"],
             )?;
-            return Ok(json!({"messages":covered, "undoable":recorded}));
+            let mut result = json!({"messages":covered, "undoable":recorded});
+            if recorded && b["action"]["type"] == "move" { result["movedTo"] = b["action"]["value"].clone(); }
+            return Ok(result);
         }
         "run" => return Ok(json!({"matched":s.run_rules(account,&required(b,"/folder")?)?})),
         "folder" => {

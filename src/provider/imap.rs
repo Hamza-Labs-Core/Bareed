@@ -1139,6 +1139,11 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         return Err("The source UID changed or disappeared. Check the server copy.".into());
     };
     let existing_flags = current.flags.clone().unwrap_or_default();
+    if kind == "copy" {
+        let encoded = utf7_encode(&value);
+        c.command(&[Arg::Raw(&format!("UID COPY {uid}")), Arg::Str(encoded.as_bytes())])?;
+        return Ok(json!({"copied":true}));
+    }
     if kind == "move" {
         if !c.has("MOVE") || !c.has("UIDPLUS") {
             return Err("This server lacks MOVE or UIDPLUS. Move the message in webmail.".into());
