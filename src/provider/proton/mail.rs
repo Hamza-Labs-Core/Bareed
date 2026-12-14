@@ -290,6 +290,45 @@ impl Client {
             }
         }
     }
+    pub(super) fn locate(&self, id: &str) -> Result<Value> {
+        let (status, data) = self.raw(
+            "GET",
+            &format!("/mail/v4/messages/{}", quote(id)),
+            "application/json",
+            &[],
+        )?;
+        if status == 404
+            || (status == 422
+                && serde_json::from_slice::<Value>(&data).is_ok_and(|v| v["Code"] == 2501))
+        {
+            return Ok(json!({"gone": true}));
+        }
+        let item = self.parse(status, &data)?["Message"].take();
+        let valid_unread = matches!(item.get("Unread"), Some(Value::Bool(_)))
+            || matches!(item["Unread"].as_u64(), Some(0 | 1));
+        let valid_labels = item["LabelIDs"].as_array().is_some_and(|ids| {
+            !ids.is_empty() && ids.iter().all(|l| l.as_str().is_some_and(|s| !s.is_empty()))
+        });
+        if item["ID"] != id || !valid_labels || !valid_unread || !item["Time"].is_number() {
+            return Ok(json!({"unsure": "Proton returned an incomplete message state."}));
+        }
+        let (folders, labels) = self.labels()?;
+        let ids = list(&item, "LabelIDs")?;
+        if !ids
+            .iter()
+            .any(|l| folders.iter().any(|f| f["role"] != "starred" && f["id"] == *l))
+        {
+            return Ok(json!({"unsure": "Proton returned an unknown folder state."}));
+        }
+        let msg = metadata(&item, &folders, &labels)?;
+        Ok(json!({
+            "remote": msg["remote"],
+            "folder": msg["folder"],
+            "isRead": msg["isRead"],
+            "flagged": msg["flagged"],
+            "categories": msg["categories"],
+        }))
+    }
     pub(super) fn apply(&self, id: &str, a: &Value) -> Result<Value> {
         let kind = val(a, "/type");
         let mut label = val(a, "/value");
@@ -325,6 +364,9 @@ impl Client {
                         )?
                     };
                 }
+                if label.is_empty() {
+                    return Err(super::super::Refused("Missing Proton folder or label.".into()).into());
+                }
                 body["LabelID"] = json!(label);
                 if matches!(kind.as_str(), "unflag" | "uncategorize") {
                     "unlabel"
@@ -332,14 +374,46 @@ impl Client {
                     "label"
                 }
             }
-            _ => return Err("Unsupported Proton action.".into()),
+            _ => return Err(super::super::Refused("Unsupported Proton action.".into()).into()),
         };
-        let result = self.request("PUT", &format!("/mail/v4/messages/{action}"), body)?;
-        if result["Responses"]
-            .as_array()
-            .is_some_and(|r| r.iter().any(|v| v["Response"]["Code"] != 1000))
+        let bytes = Zeroizing::new(serde_json::to_vec(&body)?);
+        let (status, data) = self.raw(
+            "PUT",
+            &format!("/mail/v4/messages/{action}"),
+            "application/json",
+            &bytes,
+        )?;
+        let parsed: Value = serde_json::from_slice(&data).unwrap_or_default();
+        if status == 404 || (status == 422 && parsed["Code"] == 2501) {
+            return Err(super::super::Gone("Proton message not found.".into()).into());
+        }
+        if matches!(status, 400 | 403 | 409 | 422)
+            && !matches!(parsed["Code"].as_u64(), Some(5001..=5003))
         {
-            return Err("Proton rejected this change.".into());
+            return Err(super::super::Refused(format!(
+                "Proton rejected the request (HTTP {status}, code {}).",
+                parsed["Code"]
+            ))
+            .into());
+        }
+        let result = self.parse(status, &data)?;
+        if let Some(bad) = result["Responses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|v| v["Response"]["Code"] != 1000)
+        {
+            if bad["Response"]["Code"] == 2501 {
+                return Err(super::super::Gone("Proton message not found.".into()).into());
+            }
+            return Err(super::super::Refused(
+                bad["Response"]["Error"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Proton rejected this change.")
+                    .to_owned(),
+            )
+            .into());
         }
         Ok(json!({"remote":id}))
     }

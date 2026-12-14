@@ -7,7 +7,7 @@ export struct Row { title: string, subtitle: string, meta: string, unread: bool,
 // One message of the conversation in the reading pane, other than the one shown in full.
 export struct ThreadItem { sender: string, info: string, preview: string, text: string, open: bool, unread: bool }
 export struct Nav { name: string, icon-index: int }
-export struct Field { label: string, value: string, secret: bool, choices:[string] }
+export struct Field { label: string, value: string, secret: bool, multiline: bool, choices:[string] }
 export struct CalDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
 export struct CalCol { label: string, sublabel: string, date-label: string, today: bool, selected: bool }
@@ -102,6 +102,10 @@ export global Toolbar {
         if (name == "Mark read") { return { icon: @image-url("icons/read.svg"), hint: mac ? "Mark read (Cmd+T)" : "Mark read (Ctrl+Q)" }; }
         if (name == "Mark unread") { return { icon: @image-url("icons/unread.svg"), hint: mac ? "Mark unread (Cmd+Shift+T)" : "Mark unread (Ctrl+U)" }; }
         if (name == "Junk") { return { icon: @image-url("icons/junk.svg"), hint: "Junk" }; }
+        if (name == "Not junk") { return { icon: @image-url("icons/not-junk.svg"), hint: "Not junk" }; }
+        if (name == "Block sender") { return { icon: @image-url("icons/block-sender.svg"), hint: "Block sender" }; }
+        if (name == "Junk email") { return { icon: @image-url("icons/junk-options.svg"), hint: "Junk email" }; }
+        if (name == "Junk email options…" || name == "Junk email options") { return { icon: @image-url("icons/junk-options.svg"), hint: "Junk email options" }; }
         if (name == "Bold") { return { icon: @image-url("icons/bold.svg"), hint: "Bold" }; }
         if (name == "Italic") { return { icon: @image-url("icons/italic.svg"), hint: "Italic" }; }
         if (name == "Underline") { return { icon: @image-url("icons/underline.svg"), hint: "Underline" }; }
@@ -1158,8 +1162,8 @@ export component Desktop inherits Window {
                             // categorize, filing, more. Invitation answers keep their
                             // words, like Outlook, so they are not misread.
                             for action[i] in root.tools: HorizontalLayout { spacing: 3px; padding-top: 5px; padding-bottom: 5px;
-                                if i > 0 && (action == "Reply" || action == "Categorize" || action == "Archive" || action == "More"
-                                    || (action == "Trash" && root.tools[i - 1] != "Archive")): Rectangle {
+                                if i > 0 && (action == "Reply" || action == "Categorize" || action == "Archive" || action == "Not junk" || action == "More"
+                                    || (action == "Trash" && root.tools[i - 1] != "Archive" && root.tools[i - 1] != "Not junk")): Rectangle {
                                     width: 7px; Rectangle { width: 1px; height: 20px; background: Colors.edge; } }
                                 if action == "Accept" || action == "Tentative" || action == "Decline": Action {
                                     text: action; show-tip: true; hint: Toolbar.lookup(action).hint; trigger=>{root.cmd(action);} }
@@ -1467,7 +1471,8 @@ export component Desktop inherits Window {
                     VerticalLayout{spacing:8px;alignment:start;
                         for field[i] in root.fields: VerticalLayout{spacing:3px;
                             Label{text:field.label;color:Colors.body;height:20px;}
-                            if field.choices.length==0: LineEdit{text:field.value;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
+                            if field.choices.length==0 && !field.multiline: LineEdit{text:field.value;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
+                            if field.choices.length==0 && field.multiline: TextEdit{preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
                             if field.choices.length>0: ComboBox {
                                 model: field.choices;
                                 accessible-label: field.label;

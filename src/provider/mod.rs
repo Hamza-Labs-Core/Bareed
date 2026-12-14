@@ -19,6 +19,7 @@ mod tests;
 use crate::{store::val, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
+use std::sync::{Arc, Mutex};
 
 /// The provider may have delivered a message even though the call failed.
 #[derive(Debug)]
@@ -30,7 +31,136 @@ impl std::fmt::Display for Uncertain {
 }
 impl std::error::Error for Uncertain {}
 
-use std::sync::{Arc, Mutex};
+/// The server refused a change for good (an IMAP BAD, or a NO whose
+/// response code says retrying can't help), rather than failing to answer.
+#[derive(Debug)]
+pub struct Refused(pub String);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Refused {}
+/// The message a change was meant for is no longer where Bareed last saw it
+/// on the server: deleted, or moved by someone else.
+#[derive(Debug)]
+pub struct Gone(pub String);
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Gone {}
+
+/// The server definitively rejected a conditional timed MOVE without executing
+/// it (Graph 4xx or IMAP BAD / definitive refusal NO with no COPYUID/EXPUNGE/
+/// VANISHED evidence) after source preflight confirmed the message was still in
+/// its source folder, so the queue may safely clear its `attempted` checkpoint.
+#[derive(Debug)]
+pub struct MoveNotExecuted(pub Box<dyn std::error::Error>);
+impl std::fmt::Display for MoveNotExecuted {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for MoveNotExecuted {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+fn unwrap_not_executed<'a>(e: &'a (dyn std::error::Error + 'static)) -> &'a (dyn std::error::Error + 'static) {
+    e.downcast_ref::<MoveNotExecuted>().map_or(e, |m| m.0.as_ref())
+}
+
+/// What a failed change means for the change queue.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Outcome {
+    /// Try again later: connection trouble, a busy or full server,
+    /// throttling, a server error, or a refusal without a final reason.
+    Retry,
+    /// The server will never take this change.
+    Refused,
+    /// The message isn't where the change expected it on the server.
+    Gone,
+}
+/// Classifies a failed change. IMAP answers are classified where they arise
+/// (see `imap::No::is_final`); Graph's by status: 400 and 403 are final unless
+/// Microsoft names throttling (see `throttled`), 404 is gone only for
+/// `ErrorItemNotFound` (a missing folder `ErrorFolderNotFound` is refused, and
+/// any other 404 is retried), 410 is gone unless it names a missing folder,
+/// and 429 and 5xx are worth retrying.
+pub fn outcome(e: &(dyn std::error::Error + 'static)) -> Outcome {
+    let e = unwrap_not_executed(e);
+    if e.downcast_ref::<Refused>().is_some() {
+        return Outcome::Refused;
+    }
+    if e.downcast_ref::<Gone>().is_some() {
+        return Outcome::Gone;
+    }
+    if let Some(no) = imap::no_of(e) {
+        return if no.is_final() { Outcome::Refused } else { Outcome::Retry };
+    }
+    if let Some(status) = e.downcast_ref::<graph::Status>() {
+        return match status.0 {
+            400 | 403 if throttled(&status.1) => Outcome::Retry,
+            400 | 403 => Outcome::Refused,
+            404 if status.1.eq_ignore_ascii_case("ErrorItemNotFound") => Outcome::Gone,
+            404 if status.1.eq_ignore_ascii_case("ErrorFolderNotFound") => Outcome::Refused,
+            404 => Outcome::Retry,
+            410 if status.1.eq_ignore_ascii_case("ErrorFolderNotFound") => Outcome::Refused,
+            410 => Outcome::Gone,
+            _ => Outcome::Retry,
+        };
+    }
+    Outcome::Retry
+}
+/// Whether Microsoft's answer names throttling, quota or message limits
+/// (ApplicationThrottled, MailboxConcurrency, TooManyRequests,
+/// ErrorExceededMessageLimit, ErrorQuotaExceeded and the like), which it sends
+/// with 400 and 403 too: worth retrying with backoff.
+pub fn throttled(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "throttl",
+        "concurrency",
+        "toomanyrequests",
+        "too many requests",
+        "ratelimit",
+        "rate limit",
+        "exceededmessagelimit",
+        "quotaexceeded",
+        "quota exceeded",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+}
+/// Whether an error signals rate limiting / throttling so the queue should
+/// back off for the rest of this round.
+fn is_throttled(e: &(dyn std::error::Error + 'static)) -> bool {
+    unwrap_not_executed(e)
+        .downcast_ref::<graph::Status>()
+        .is_some_and(|s| s.0 == 429 || (matches!(s.0, 400 | 403) && throttled(&s.1)))
+}
+/// The queue's answer for a change that failed.
+fn failure(e: &(dyn std::error::Error + 'static)) -> Value {
+    let mut answer = provider_error(e);
+    if e.downcast_ref::<MoveNotExecuted>().is_some() {
+        answer["notExecuted"] = json!(true);
+    }
+    match outcome(e) {
+        Outcome::Refused => answer["refused"] = json!(true),
+        Outcome::Gone => answer["gone"] = json!(true),
+        Outcome::Retry => {
+            if is_throttled(e) {
+                answer["throttled"] = json!(true);
+            }
+        }
+    }
+    answer
+}
+
+/// Largest single IPC JSON line accepted between desktop and provider.
+pub const MAX_IPC_LINE: usize = 256 * 1024 * 1024;
 
 /// Newline-delimited JSON to and from the desktop process.
 #[derive(Clone)]
@@ -80,17 +210,21 @@ impl Io {
         Ok(())
     }
     pub fn receive(&mut self) -> Result<Value> {
-        let mut line = zeroize::Zeroizing::new(String::new());
-        if self
-            .input
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .read_line(&mut line)?
-            == 0
-        {
+        use std::io::Read;
+        let mut buf = zeroize::Zeroizing::new(Vec::new());
+        let n = {
+            let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+            (&mut *input)
+                .take((MAX_IPC_LINE + 1) as u64)
+                .read_until(b'\n', &mut buf)?
+        };
+        if n == 0 {
             return Err("Bareed closed the provider connection.".into());
         }
-        Ok(serde_json::from_str(&line)?)
+        if buf.len() > MAX_IPC_LINE {
+            return Err("Provider IPC message exceeds size limit.".into());
+        }
+        Ok(serde_json::from_slice(&buf)?)
     }
 }
 
@@ -146,6 +280,7 @@ fn watch_parent() {
 }
 
 pub fn provider_error(e: &(dyn std::error::Error + 'static)) -> Value {
+    let e = unwrap_not_executed(e);
     json!({
         "error":e.to_string().chars().take(300).collect::<String>(),
         "uncertain":e.downcast_ref::<Uncertain>().is_some(),
@@ -209,7 +344,11 @@ fn bulk_error(items: &[Value], e: &(dyn std::error::Error + 'static)) -> Vec<Val
     })).collect()
 }
 /// The per-message change queue for providers without folder batches (Proton).
-pub(crate) fn queue_with(io: &mut Io, mut apply: impl FnMut(&mut Io, &str, &Value) -> Result<Value>) -> Result<()> {
+pub(crate) fn queue_with(
+    io: &mut Io,
+    mut apply: impl FnMut(&mut Io, &str, &Value) -> Result<Value>,
+    mut locate: impl FnMut(&mut Io, &str) -> Result<Value>,
+) -> Result<()> {
     io.emit(&json!({"ready":true}))?;
     loop {
         let job = io.receive()?;
@@ -228,7 +367,7 @@ pub(crate) fn queue_with(io: &mut Io, mut apply: impl FnMut(&mut Io, &str, &Valu
                 .iter()
                 .map(|j| match apply(io, &val(j, "/remote"), &j["action"]) {
                     Ok(reply) => reply,
-                    Err(e) => provider_error(e.as_ref()),
+                    Err(e) => failure(e.as_ref()),
                 })
                 .collect();
             io.emit(&json!({"results": list}))?;
@@ -236,14 +375,39 @@ pub(crate) fn queue_with(io: &mut Io, mut apply: impl FnMut(&mut Io, &str, &Valu
         }
         // Report each failure and keep going, so one bad message cannot
         // reorder or block later changes.
-        match apply(io, &val(&job, "/remote"), &job["action"]) {
+        let result = if job["reconcile"] == true {
+            locate(io, &val(&job, "/remote"))
+        } else {
+            apply(io, &val(&job, "/remote"), &job["action"])
+        };
+        match result {
             Ok(reply) => io.emit(&reply)?,
-            Err(e) => io.emit(&provider_error(e.as_ref()))?,
+            Err(e) => io.emit(&failure(e.as_ref()))?,
         }
     }
     io.emit(&json!({"ok":true}))
 }
+/// Runs the IMAP change queue. Each job is a bulk folder batch (`bulk`), a
+/// regular batch (`batch`), a change to replay (`remote`, `action`), or a
+/// request to locate a message (`reconcile`). When the underlying connection
+/// is poisoned, marks the failure `"disconnected": true` and ends the queue so
+/// the caller stops immediately without burning attempts on remaining items.
 fn queue(io: &mut Io, config: &Value, c: &mut imap::Imap) -> Result<()> {
+    let each = |io: &mut Io, c: &mut imap::Imap, job: &Value| -> (Result<Value>, bool) {
+        let remote = val(job, "/remote");
+        let res = if job["reconcile"] == true {
+            imap::locate(config, c, &remote, &job["message"])
+        } else {
+            imap::apply(config, c, &remote, &job["action"], |event| {
+                io.emit(event)?;
+                if event["prepared"] == true && io.receive()?["continue"] != true {
+                    return Err("Timed move interrupted.".into());
+                }
+                Ok(())
+            })
+        };
+        (res, c.is_poisoned())
+    };
     io.emit(&json!({"ready":true}))?;
     loop {
         let job = io.receive()?;
@@ -258,24 +422,55 @@ fn queue(io: &mut Io, config: &Value, c: &mut imap::Imap) -> Result<()> {
                 Err(e) => return Err(e),
             };
             io.emit(&json!({"results":results}))?;
+            if c.is_poisoned() {
+                break;
+            }
             continue;
         }
         if let Some(items) = job["batch"].as_array() {
-            let list: Vec<Value> = items
-                .iter()
-                .map(|j| match imap::apply(config, c, &val(j, "/remote"), &j["action"], |event| io.emit(event)) {
-                    Ok(reply) => reply,
-                    Err(e) => provider_error(e.as_ref()),
-                })
-                .collect();
+            let mut list = Vec::with_capacity(items.len());
+            let mut disconnected = false;
+            for item in items {
+                if disconnected {
+                    list.push(json!({"error":"The mail server closed the connection.","disconnected":true}));
+                    continue;
+                }
+                let (result, stop) = each(io, c, item);
+                match result {
+                    Ok(reply) => list.push(reply),
+                    Err(e) => {
+                        let mut answer = failure(e.as_ref());
+                        if stop {
+                            answer["disconnected"] = json!(true);
+                        }
+                        list.push(answer);
+                    }
+                }
+                if stop {
+                    disconnected = true;
+                }
+            }
             io.emit(&json!({"results": list}))?;
+            if disconnected {
+                break;
+            }
             continue;
         }
         // Report each failure and keep going, so one bad message cannot
-        // reorder or block later changes.
-        match imap::apply(config, c, &val(&job, "/remote"), &job["action"], |event| io.emit(event)) {
-            Ok(reply) => io.emit(&reply)?,
-            Err(e) => io.emit(&provider_error(e.as_ref()))?,
+        // reorder or block later changes, unless the connection itself failed.
+        let (result, stop) = each(io, c, &job);
+        match result {
+            Ok(answer) => io.emit(&answer)?,
+            Err(e) => {
+                let mut answer = failure(e.as_ref());
+                if stop {
+                    answer["disconnected"] = json!(true);
+                }
+                io.emit(&answer)?;
+            }
+        }
+        if stop {
+            break;
         }
     }
     io.emit(&json!({"ok":true}))
@@ -365,19 +560,31 @@ fn queue_graph(io: &mut Io, g: &mut graph::Graph, config: &mut Value, env: &Env)
                 .map(|j| (val(j, "/remote"), j["action"].clone()))
                 .collect();
             let list: Vec<Value> = g
-                .apply_batch(&pairs)
+                .apply_batch_outcomes(&pairs)
                 .into_iter()
                 .map(|r| match r {
-                    Ok(remote) => json!({"remote": remote}),
-                    Err(e) => json!({"error": e.chars().take(300).collect::<String>()}),
+                    Ok(answer) => answer,
+                    Err(e) => failure(e.as_ref()),
                 })
                 .collect();
             io.emit(&json!({"results": list}))?;
             continue;
         }
-        match g.apply(&val(&job, "/remote"), &job["action"]) {
+        let remote = val(&job, "/remote");
+        let result = if job["reconcile"] == true {
+            g.locate(&remote)
+        } else {
+            g.apply_with_checkpoint(&remote, &job["action"], || {
+                io.emit(&json!({"prepared": true}))?;
+                if io.receive()?["continue"] != true {
+                    return Err("Timed move interrupted.".into());
+                }
+                Ok(())
+            })
+        };
+        match result {
             Ok(response) => io.emit(&response)?,
-            Err(e) => io.emit(&provider_error(e.as_ref()))?,
+            Err(e) => io.emit(&failure(e.as_ref()))?,
         }
     }
     io.emit(&json!({"ok":true}))
@@ -601,7 +808,9 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                 }
                 _ => Err("Unknown provider operation.".into()),
             };
-            c.logout();
+            if !c.is_poisoned() {
+                c.logout();
+            }
             result
         }
         _ => Err("Unknown mail provider.".into()),
