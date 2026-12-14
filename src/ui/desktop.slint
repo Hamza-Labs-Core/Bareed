@@ -307,16 +307,24 @@ export component Desktop inherits Window {
          ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-pinned ? "Unpin" : "Pin", ribbon-snooze, "Print", "Undo"];
     // Reserve the trailing More button before allocating labels. Keep New mail
     // legible while compacting the other commands, then spill the suffix.
-    // The compact budget reserves New mail, More, split arrows and group
-    // rules. Each additional command takes 43px plus a 4px gap.
-    out property <int> ribbon-count: min(ribbon-commands.length, 1 + floor((root.width - 242px) / 47px));
-    out property <int> ribbon-labels: min(ribbon-count, 1 + max(0, floor((root.width - 242px - (ribbon-commands.length - 1) * 47px) / 62px)));
+    // Match the primary label metrics. Reserve its icon, gaps, padding and
+    // arrow (58), other split arrows (48), group rules (35), More and margins (50).
+    compose-label := Label { visible: false; text: root.caption("Compose"); font-size: 14px; font-weight: 600; }
+    property <length> ribbon-overhead: max(256px, compose-label.preferred-width + 191px);
+    out property <int> ribbon-count: clamp(1 + floor((root.width - ribbon-overhead) / 47px), 1, ribbon-commands.length);
+    out property <int> ribbon-labels: min(ribbon-count, 1 + max(0, floor((root.width - ribbon-overhead - (ribbon-commands.length - 1) * 47px) / 62px)));
     out property <[string]> flyout;
     changed flyout => {
         if (flyout.length == 0 && form == "" && !cat-menu-open && !cat-manage-open) { shortcuts.focus(); }
     }
     property <length> anchor;
+    property <length> menu-width: 216px;
+    // Label inherits the app's logical start alignment in mirrored layouts.
+    pure function menu-start(x: length, button-width: length) -> length {
+        return compose-label.horizontal-alignment == TextHorizontalAlignment.right ? x + button-width - menu-width : x;
+    }
     public function open-menu(name: string, pos: length) {
+        if (name == "More" && tools.length == 0 && ribbon-count >= ribbon-commands.length) { return; }
         anchor = pos;
         if (name == "Compose") { flyout = ["New event", "New contact", "New task"]; }
         else if (name == "Junk" || name == "Not junk") { flyout = [name, "Block sender"]; }
@@ -613,7 +621,7 @@ export component Desktop inherits Window {
                                         : name == "Reply" || name == "Categorize" ? Colors.accent : (Colors.dark ? #8acaff : #1261a4);
                                     hint: name == "Junk" || name == "Unsnooze" ? root.caption(name) : Toolbar.lookup(name).hint;
                                     trigger => {
-                                        if (main.menu-indicator && name != "Categorize") { root.open-menu(name, unit.absolute-position.x); }
+                                        if (main.menu-indicator && name != "Categorize") { root.open-menu(name, root.menu-start(unit.absolute-position.x, unit.width)); }
                                         else { root.cmd(name); }
                                     }
                                 }
@@ -624,8 +632,8 @@ export component Desktop inherits Window {
                                 arrow := Action {
                                     visible: main.joined; joined: true; chevron: true;
                                     width: main.joined ? 15px : 0px; height: 32px; primary: main.primary;
-                                    icon: @image-url("icons/drop.svg"); hint: root.caption(name) + " " + @tr("options");
-                                    trigger => { root.open-menu(name, unit.absolute-position.x); }
+                                    icon: @image-url("icons/drop.svg"); hint: @tr("{} options", root.caption(name));
+                                    trigger => { root.open-menu(name, root.menu-start(unit.absolute-position.x, unit.width)); }
                                 }
                             }
                         }
@@ -633,7 +641,7 @@ export component Desktop inherits Window {
                 }
                 Rectangle { width: 4px; }
                 more := IconAction { command: "More"; hint: @tr("More actions");
-                    trigger => { root.open-menu("More", more.absolute-position.x); } }
+                    trigger => { root.open-menu("More", root.menu-start(more.absolute-position.x, more.width)); } }
             }
         }
         if root.auto-reply-note != "" && root.mode == "Mail": Rectangle { height: 36px; background: Colors.chip;
@@ -1344,7 +1352,7 @@ export component Desktop inherits Window {
                             // categorize, filing, more. Invitation answers keep their
                             // words, like Outlook, so they are not misread.
                             for action[i] in root.tools: HorizontalLayout { spacing: 3px; padding-top: 5px; padding-bottom: 5px;
-                                if i > 0 && (action == "Reply" || action == "Categorize" || action == "Archive" || action == "More"
+                                if root.mode != "Mail" && i > 0 && (action == "Reply" || action == "Categorize" || action == "Archive" || action == "More"
                                     || (action == "Trash" && root.tools[i - 1] != "Archive")): Rectangle {
                                     width: 7px; Rectangle { width: 1px; height: 20px; background: Colors.edge; } }
                                 if action == "Accept" || action == "Tentative" || action == "Decline": Action {
@@ -1528,7 +1536,7 @@ export component Desktop inherits Window {
         TouchArea { clicked => { root.flyout = []; shortcuts.focus(); } }
         Rectangle {
             x: clamp(root.anchor, 6px, parent.width - self.width - 6px); y: 80px;
-            width: 216px; height: menu.preferred-height;
+            width: root.menu-width; height: menu.preferred-height;
             background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 6px;
             drop-shadow-blur: 12px; drop-shadow-color: #0003;
             TouchArea {}
@@ -1553,7 +1561,7 @@ export component Desktop inherits Window {
                 if root.flyout[0] == "Compose" && root.tools.length > 0 && root.tools[0] != "Compose": Action {
                     text: @tr("More message actions"); trigger => { root.flyout = []; root.cmd("More"); }
                 }
-                if root.flyout[0] == "Compose" && root.tools[0] == "Compose": Action {
+                if root.flyout[0] == "Compose" && root.tools.length > 0 && root.tools[0] == "Compose": Action {
                     text: @tr("New event"); trigger => { root.flyout = []; root.cmd("New event"); }
                 }
             }

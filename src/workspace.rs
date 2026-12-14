@@ -1996,6 +1996,36 @@ impl Workspace {
         ui.set_text_next(!ui.get_rich() && self.selected["moreText"] == true);
     }
 
+    // Account and list state can change while the reading pane stays identical.
+    fn sync_ribbon(&self, ui: &Desktop) {
+        if self.section != "Mail" { return; }
+        let target = self.list_target();
+        ui.set_ribbon_unread(target.as_ref().is_some_and(|t| t.unread));
+        ui.set_ribbon_pinned(self.picked_row().and_then(|i| self.entries.get(i)).is_some_and(|e| e.pinned));
+        ui.set_ribbon_flagged(target.is_some_and(|t| t.flagged));
+        ui.set_ribbon_junk(["junk", "spam"].iter().any(|r| self.role(r).as_deref() == Some(&self.folder)));
+        let recent = self.recent_folders();
+        let names = recent.iter().map(|f| SharedString::from(f.1.as_str()));
+        if !ui.get_ribbon_recents().iter().eq(names.clone()) {
+            ui.set_ribbon_recents(model(names.collect()));
+        }
+        let steps = self.current().quick_steps.iter().map(|step| SharedString::from(val(step, "/name")));
+        if !ui.get_quick_steps().iter().eq(steps.clone()) {
+            ui.set_quick_steps(model(steps.collect()));
+        }
+        ui.set_ribbon_meeting(self.current().provider == "outlook");
+        ui.set_ribbon_copy(!self.destinations("Copy to").is_empty());
+        ui.set_ribbon_purge(self.purge_folder());
+        ui.set_ribbon_empty(self.current().folders.iter().any(|f| f.0 == self.folder &&
+            crate::store::physical_folder(&f.2, f.3))
+            && (self.current().provider != "proton-native" || self.purge_folder()));
+        ui.set_ribbon_snooze(if self.in_inbox() { "Snooze" } else if self.folder == "@snoozed"
+            || self.current().folders.iter().any(|(id, name, _, _)| id == &self.folder &&
+                (name.eq_ignore_ascii_case("Snoozed") || name.eq_ignore_ascii_case("Folders/Snoozed"))) {
+            "Unsnooze"
+        } else { "" }.into());
+    }
+
     pub fn show_detail(&mut self, i: usize, v: Value, ui: &Desktop) -> Result<()> {
         // Each successful read still settles its generation. Compare the projected
         // record (including pending category edits) before touching any delegates.
@@ -2008,6 +2038,7 @@ impl Workspace {
             if v == self.selected && ui.get_picked() == i as i32 && ui.get_tools().row_count() != 0
                 && self.entries.get(i).is_some_and(|e| e.conversation == self.thread_tag)
             {
+                self.sync_ribbon(ui);
                 if self.thread_open != self.shown_thread_open {
                     self.show_thread(&self.thread_tag.clone(), &v, ui);
                 } else if ui.get_focus_open() != self.focus_open {
@@ -2211,26 +2242,7 @@ impl Workspace {
             ui.set_tools(strings(&[]));
             return Ok(());
         }
-        if self.section == "Mail" {
-            let target = self.list_target();
-            ui.set_ribbon_unread(target.as_ref().is_some_and(|t| t.unread));
-            ui.set_ribbon_pinned(self.picked_row().and_then(|i| self.entries.get(i)).is_some_and(|e| e.pinned));
-            ui.set_ribbon_flagged(target.is_some_and(|t| t.flagged));
-            ui.set_ribbon_junk(["junk", "spam"].iter().any(|r| self.role(r).as_deref() == Some(&self.folder)));
-            ui.set_ribbon_recents(model(self.recent_folders().iter().map(|f| SharedString::from(f.1.as_str())).collect()));
-            ui.set_quick_steps(model(self.current().quick_steps.iter().map(|step| SharedString::from(val(step,"/name"))).collect()));
-            ui.set_ribbon_meeting(self.current().provider == "outlook");
-            ui.set_ribbon_copy(!self.destinations("Copy to").is_empty());
-            ui.set_ribbon_purge(self.purge_folder());
-            ui.set_ribbon_empty(self.current().folders.iter().any(|f| f.0 == self.folder &&
-                crate::store::physical_folder(&f.2, f.3))
-                && (self.current().provider != "proton-native" || self.purge_folder()));
-            ui.set_ribbon_snooze(if self.in_inbox() { "Snooze" } else if self.folder == "@snoozed"
-                || self.current().folders.iter().any(|(id, name, _, _)| id == &self.folder &&
-                    (name.eq_ignore_ascii_case("Snoozed") || name.eq_ignore_ascii_case("Folders/Snoozed"))) {
-                "Unsnooze"
-            } else { "" }.into());
-        }
+        self.sync_ribbon(ui);
         let invite = self.section == "Mail" && has && self.current().provider == "outlook" && confirmed_invitation(&self.selected);
         ui.set_tools(strings(match (self.section.as_str(), has) {
             // Fewer mail actions for an invitation, so the answers fit the toolbar.
@@ -2377,8 +2389,15 @@ impl Workspace {
 
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
         if let Some(index) = action.strip_prefix("Quick step ") {
-            if let Some(wait) = self.loading.wait("Reply") { return Err(wait.into()); }
-            let step = self.current().quick_steps.get(index.parse::<usize>()?).cloned().ok_or("Quick step no longer exists.")?;
+            if let Some(wait) = self.loading.wait("Reply") {
+                self.ask_again(ui)?;
+                return Err(wait.into());
+            }
+            let index = index.parse::<usize>()?;
+            let step = self.current().quick_steps.get(index).cloned().ok_or("Quick step no longer exists.")?;
+            if ui.get_quick_steps().row_data(index).as_deref() != step["name"].as_str() {
+                return Err("Quick steps changed. Choose the step again.".into());
+            }
             if self.selected_id.is_empty() { return Err("Select a message first.".into()); }
             if !self.destinations("Quick step").iter().any(|f| f.0 == step["destination"]) {
                 return Err("Quick step destination is unavailable. Choose a new folder in Manage quick steps.".into());
@@ -4043,6 +4062,7 @@ impl Workspace {
         if let Some(fields) = self.draft_base.as_object_mut() {
             fields.remove("quoteSource");
             fields.remove("forwardSource");
+            fields.remove("attachedMessage");
         }
         // The next save continues from the copy this send stored.
         if let Some(revision) = revision {
@@ -6028,6 +6048,10 @@ mod view_tests {
         let files = crate::jobs::preview_source(&v.store, "a", &mut job["body"].clone()).unwrap();
         assert_eq!(files[0]["contentType"], "message/rfc822");
         assert!(!files[0]["contentBytes"].as_str().unwrap().is_empty());
+        v.w.failed_draft("saved", Some(2));
+        let retry = v.w.submit("Save draft", &v.ui).unwrap().unwrap();
+        assert!(retry["body"]["attachedMessage"].is_null());
+        assert_eq!(retry["body"]["attachmentPlan"][0]["keep"], "original-eml");
         v.w.remove_file(0, &v.ui);
         assert!(v.w.compose_files.is_empty());
         v.w.close_form(&v.ui);
@@ -6064,7 +6088,8 @@ mod view_tests {
         for action in ["Sweep","Quick step","Copy to"] {
             assert!(v.w.destination(action,"Important").is_err());
         }
-        v.w.accounts[0].quick_steps = vec![json!({"first":"Reply","destination":"deleted"})];
+        v.w.accounts[0].quick_steps = vec![json!({"name":"Reply and file","first":"Reply","destination":"deleted"})];
+        v.w.sync_ribbon(&v.ui);
         assert!(v.command("Quick step 0").unwrap_err().contains("unavailable"));
         assert_eq!(v.ui.get_form(),"");
         v.w.accounts[0].quick_steps[0]["destination"] = json!("Trash");
@@ -6153,6 +6178,80 @@ mod view_tests {
         ui.set_mode("Settings".into());
         update_timers_and_animations();
         assert_eq!(ui.get_flyout().row_count(), 0);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn ribbon_same_detail_tracks_steps_and_recents_without_reinstalling_body() {
+        let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let shown = v.w.selected.clone();
+        let blocks = v.ui.get_body_blocks();
+        let tools = v.ui.get_tools();
+        v.w.accounts[0].quick_steps = vec![
+            json!({"name":"File","first":"Flag","destination":"Archive"}),
+            json!({"name":"Read","first":"Mark read","destination":"Trash"}),
+        ];
+        v.w.remember_move("a", "Archive");
+        v.w.show_detail(0,shown.clone(),&v.ui).unwrap();
+        assert_eq!(v.ui.get_ribbon_recents().row_data(0).unwrap(),"Archive");
+        assert_eq!(v.ui.get_quick_steps().row_data(0).unwrap(),"File");
+        v.w.accounts[0].quick_steps.remove(0);
+        assert!(v.command("Quick step 0").unwrap_err().contains("changed"));
+        v.w.show_detail(0,shown.clone(),&v.ui).unwrap();
+        assert_eq!(v.command("Quick step 0").unwrap().unwrap()["body"]["name"],"Read");
+        v.w.accounts[0].quick_steps[0]["name"] = json!("Read and delete");
+        v.w.accounts[0].provider = "proton".into();
+        v.w.show_detail(0,shown,&v.ui).unwrap();
+        assert_eq!(v.ui.get_quick_steps().row_data(0).unwrap(),"Read and delete");
+        assert!(!v.ui.get_ribbon_copy());
+        assert!(v.ui.get_body_blocks() == blocks && v.ui.get_tools() == tools);
+    }
+
+    #[test]
+    fn ribbon_conversation_updates_without_reinstalling_open_message() {
+        let mut v = View::new(true, &[
+            ("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "")),
+            ("b", message("Re: Trip", "Bo", "2026-12-10T09:00:00Z", "<b@x>", "<a@x>")),
+        ]);
+        let shown = v.w.selected.clone();
+        let blocks = v.ui.get_body_blocks();
+        let tools = v.ui.get_tools();
+        assert_eq!(v.w.entries[0].members.len(),2);
+        for active in [true, false] {
+            let row = &mut v.w.entries[0];
+            row.unread = !active;
+            row.flagged = active;
+            row.pinned = active;
+            v.w.show_detail(0,shown.clone(),&v.ui).unwrap();
+            assert_eq!(v.ui.get_ribbon_unread(),!active);
+            assert_eq!(v.ui.get_ribbon_flagged(),active);
+            assert_eq!(v.ui.get_ribbon_pinned(),active);
+            assert!(v.ui.get_body_blocks() == blocks && v.ui.get_tools() == tools);
+        }
+    }
+
+    #[test]
+    fn ribbon_more_fits_at_compact_breakpoints_and_skips_empty_menu() {
+        use slint::ComponentHandle;
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        ui.show().unwrap();
+        for (width, count) in [(900,14),(950,15)] {
+            ui.window().set_size(slint::PhysicalSize::new(width,680));
+            slint::platform::update_timers_and_animations();
+            let shot = ui.window().take_snapshot().unwrap();
+            assert_eq!(ui.get_ribbon_count(),count);
+            // The final glyph must have room for the rest of its hit area.
+            let w = width as usize;
+            let last = (40..82).filter_map(|y| {
+                let row = &shot.as_slice()[y*w..(y+1)*w];
+                row.iter().rposition(|pixel| *pixel != row[0])
+            }).max().unwrap();
+            assert!(last < w - 12 && last > w - 90, "last ribbon pixel {last} at {w}");
+        }
+        ui.set_tools(strings(&[]));
+        ui.invoke_open_menu("More".into(), 0.);
+        assert_eq!(ui.get_flyout().row_count(),0);
         ui.hide().unwrap();
     }
 
