@@ -1,6 +1,7 @@
 //! Only the picture worker resolves image sources. It has a single replaceable
 //! pending request, independent of the mailbox reader and the event loop.
 mod clipboard;
+pub(crate) mod mail;
 use crate::{store::Store, Desktop, Result};
 use base64::Engine;
 use image::{ImageFormat, ImageReader};
@@ -371,6 +372,7 @@ impl Cache {
 }
 
 pub struct Block {
+    style: mail::Style,
     text: String,
     is_markdown: bool,
     src: String,
@@ -395,6 +397,8 @@ impl Block {
             .flatten()
             .unwrap_or_else(|| slint::StyledText::from_plain_text(&self.text));
         crate::BodyBlock {
+            gap: 0,
+            cells: Default::default(),
             text,
             picture: self
                 .pixels
@@ -408,6 +412,7 @@ impl Block {
     }
     pub fn plain(text: String) -> Self {
         Self {
+            style: Default::default(),
             label: text.clone(),
             text,
             font_px: 14,
@@ -468,6 +473,9 @@ pub fn references(html: &str) -> std::collections::HashSet<String> {
 // The sanitizer has already balanced the tree. Close and reopen its ancestors
 // at image boundaries so both halves retain their links and quote levels.
 pub fn layout(html: &str) -> Option<Vec<Block>> {
+    if html.len() <= HTML_LIMIT && mail::structured(html) {
+        return mail::layout(html);
+    }
     split_blocks(html, false)
 }
 
@@ -579,6 +587,7 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
             return None;
         }
         blocks.push(Block {
+            style: Default::default(),
             label: crate::rich::plain(&fragment),
             failed: false,
             font_px,
@@ -600,6 +609,7 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
         .or_else(|| layout(html))
         .unwrap_or_else(|| {
             vec![Block {
+                style: Default::default(),
                 label: String::new(),
                 font_px: 14,
                 failed: false,
@@ -618,6 +628,57 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
         }
     });
     blocks
+}
+
+fn version(html: &str, blocks: &[Block]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(html.as_bytes());
+    for b in blocks {
+        hash.update([b.failed as u8, b.pixels.is_some() as u8]);
+        if let Some(pixels) = &b.pixels {
+            hash.update(pixels.width().to_le_bytes());
+            hash.update(pixels.height().to_le_bytes());
+            hash.update(pixels.as_bytes());
+        }
+    }
+    hash.finalize().into()
+}
+
+fn install(
+    w: &mut crate::workspace::Workspace,
+    ui: &Desktop,
+    version: [u8; 32],
+    structured: bool,
+    blocks: Vec<Block>,
+) {
+    if w.picture_version == Some(version) {
+        return;
+    }
+    let visible = structured || blocks.iter().any(|b| b.pixels.is_some() || b.failed);
+    if visible {
+        ui.set_body_blocks(crate::workspace::model(mail::rows(blocks)));
+        ui.set_text_next(false);
+    } else if w.picture_version.is_some() {
+        ui.set_body_blocks(crate::workspace::model(vec![]));
+    }
+    w.picture_version = Some(version);
+}
+
+#[cfg(test)]
+pub(crate) fn render_local(w: &mut crate::workspace::Workspace, ui: &Desktop, html: &str) {
+    if let Some(mut blocks) = layout(html) {
+        let mut cache = Cache::default();
+        per_message(|| {
+            for b in &mut blocks {
+                if !b.src.is_empty() {
+                    b.resolve(|src| cache.load(&Value::Null, src, false, ""));
+                }
+            }
+        });
+        ui.set_blocked_pictures(blocks.iter().any(|b| https(&b.src)));
+        install(w, ui, version(html, &blocks), mail::structured(html), blocks);
+    }
 }
 
 pub struct Request {
@@ -803,6 +864,10 @@ impl Worker {
                         b.failed |= allowed && b.pixels.is_none() && https(&b.src);
                     }
                     completed(blocked, blocks.iter().any(|b| b.failed));
+                    // Hash decoded content here, never on the event loop. A CID
+                    // can gain pixels without any change to the message HTML.
+                    let version = version(&job.html, &blocks);
+                    let structured = mail::structured(&job.html);
                     let current = epoch.clone();
                     let _ = ui.upgrade_in_event_loop(move |ui| {
                         if current.load(Ordering::Acquire) != generation {
@@ -819,12 +884,7 @@ impl Worker {
                             ui.set_blocked_pictures(blocked);
                             ui.set_trusted_pictures(trusted);
                             ui.set_known_sender(!job.sender.is_empty());
-                            if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
-                                ui.set_body_blocks(crate::workspace::model(
-                                    blocks.into_iter().map(Block::display).collect(),
-                                ));
-                                ui.set_text_next(false);
-                            }
+                            install(w, &ui, version, structured, blocks);
                         });
                     });
                 }));

@@ -362,13 +362,16 @@ fn read_selected(
                     fields.insert("attachmentList".into(), list);
                     // Formatting is worked out here, off the UI thread. A very long
                     // message stays plain text, read a page at a time.
-                    let pictures = fields.remove("pictureHtml").unwrap_or_else(|| {
+                    // Old records can have an empty picture copy but still retain table structure.
+                    let pictures = fields.remove("pictureHtml").filter(|v| v != "").unwrap_or_else(|| {
                         Value::String(crate::provider::mime::picture_html(
                             fields.get("html").and_then(Value::as_str).unwrap_or("")))
                     });
                     if kind == "Mail" && part == 0 {
                         if let Value::String(html) = pictures {
-                            if html.contains("<img ") {
+                            if html.contains("<img ") || crate::pictures::mail::structured(&html) {
+                                use sha2::{Digest, Sha256};
+                                fields.insert("pictureKey".into(), Value::String(format!("{:x}", Sha256::digest(html.as_bytes()))));
                                 let sender = fields.get("from").and_then(|v| v.pointer("/emailAddress/address"))
                                     .and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
                                 let permission = consent.is_some_and(|(message, from)| message == id && from == sender);

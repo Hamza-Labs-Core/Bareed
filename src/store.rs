@@ -318,7 +318,7 @@ fn conversation_of(msg: &Value, id: &str) -> String {
         .next();
     named.map_or_else(|| format!("m:{id}"), |root| format!("h:{root}"))
 }
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct Entry {
     pub id: String,
     pub title: String,
