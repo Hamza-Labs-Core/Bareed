@@ -83,7 +83,8 @@ fn matches(c: &Value, m: &Value) -> bool {
 pub fn actions(rules: &[Value], message: &Value) -> Vec<Value> {
     let mut out = vec![];
     for r in rules {
-        if r["enabled"] != true {
+        // Sweep needs the whole folder after sync to determine the newest message.
+        if r["enabled"] != true || r["sweep"].is_object() {
             continue;
         }
         let Some(c) = r["conditions"].as_array() else {

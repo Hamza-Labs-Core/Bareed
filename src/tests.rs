@@ -8596,3 +8596,39 @@ fn ribbon_ignore_matches_replies_but_never_a_reused_subject() {
     assert_eq!(store.record("sample", "Mail", "reply").unwrap()["folder"], "Trash");
     assert_eq!(store.record("sample", "Mail", "other").unwrap()["folder"], "Inbox");
 }
+
+#[test]
+fn ribbon_sweep_future_arrivals_and_undo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    folder_fixture(&store, "sample");
+    let spec = json!({"folder":"Inbox","destination":"Trash","sender":"service@example.test",
+        "scope":"Keep latest","always":true});
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z").unwrap().timestamp_micros();
+    let add = |id: &str, day: u32| {
+        let mut msg = mail(id);
+        msg["receivedDateTime"] = json!(format!("2026-12-{day:02}T00:00:00Z"));
+        store.ingest("sample", id, msg, &store.rules("sample").unwrap()).unwrap();
+    };
+    let folder = |id: &str| val(&store.record("sample", "Mail", id).unwrap(), "/folder");
+    add("old", 1);
+    add("new", 12);
+    assert_eq!(store.sweep("sample", &spec, false, now).unwrap(), 1);
+    assert_eq!(folder("old"), "Trash");
+    assert_eq!(folder("new"), "Inbox");
+    add("arrival", 22);
+    store.run_sweeps("sample", now).unwrap();
+    assert_eq!(folder("new"), "Trash");
+    assert_eq!(folder("arrival"), "Inbox");
+    store.undo_mail("sample").unwrap();
+    assert!(store.rules("sample").unwrap().is_empty());
+    assert_eq!(folder("old"), "Inbox");
+    add("boundary", 12);
+    let mut once = spec;
+    once["always"] = json!(false);
+    once["scope"] = json!("Older than 10 days");
+    assert_eq!(store.sweep("sample", &once, false, now).unwrap(), 1);
+    assert_eq!(folder("boundary"), "Inbox");
+    once["scope"] = json!("All messages");
+    assert_eq!(store.sweep("sample", &once, false, now).unwrap(), 2);
+}

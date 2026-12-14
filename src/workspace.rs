@@ -2572,6 +2572,23 @@ impl Workspace {
                 ))
             }
             "Unsnooze" => return Ok(Some(self.timed_job("wake", Value::Null)?)),
+            "Sweep" => {
+                let sender = val(&v, "/from/emailAddress/address");
+                if sender.trim().is_empty() || v["folder"] != self.folder { return Err("Choose a sender in this folder.".into()); }
+                let mut folders: Vec<_> = self.current().folders.iter().filter(|f| f.0 != self.folder
+                    && !matches!(f.2.as_str(), "label" | "all" | "starred" | "drafts" | "sent")).collect();
+                folders.sort_by_key(|f| f.2 != "trash");
+                if folders.is_empty() { return Err("No destination folder available.".into()); }
+                let labels: Vec<_> = folders.iter().map(|f| f.1.as_str()).collect();
+                let fields = vec![choose("Messages from this sender", &["All messages", "Keep latest", "Older than 10 days"]),
+                    choose("Move to (choose Trash to delete)", &labels), choose("Always do this for future messages", &["No", "Yes"])];
+                self.draft_base = json!({"folder":self.folder,"sender":sender});
+                self.dialog(ui, action, fields, None, &["Cancel", "Sweep"]);
+                ui.set_form_title(format!("Sweep messages from {sender}").into());
+            }
+            "Edit" if self.section == "Rules" && v["sweep"].is_object() => {
+                return Err("Disable or delete this Sweep rule and create a new one from Mail.".into());
+            }
             "Ignore conversation" => {
                 let trash = self.role("trash").ok_or("This mailbox has no Trash folder.")?;
                 self.dialog(ui, action, vec![], None, &["Cancel", "Ignore"]);
@@ -3029,6 +3046,16 @@ impl Workspace {
         let f = |i| self.form_value(i);
         let id = self.selected_id.clone();
         let mut body = match form.as_str() {
+            "Sweep" => {
+                let mut spec = self.draft_base.clone();
+                let mut destinations = self.current().folders.iter().filter(|folder| folder.1 == f(1));
+                let destination = destinations.next().ok_or("Folder no longer available.")?;
+                if destinations.next().is_some() { return Err("Choose a folder with a unique name.".into()); }
+                spec["destination"] = json!(destination.0);
+                spec["scope"] = json!(f(0));
+                spec["always"] = json!(f(2) == "Yes");
+                return Ok(Some(json!({"op":"sweep","body":spec})));
+            }
             "Flag custom" => {
                 let due = NaiveDate::parse_from_str(f(0).trim(), "%Y-%m-%d").map_err(|_| "Enter a date as YYYY-MM-DD.")?;
                 let mut job = self.draft_base.clone();
@@ -4577,7 +4604,7 @@ const ROW_ACTIONS: &[&str] = &[
 /// Actions on the item the reading pane shows (for mail, the focused
 /// message): they need its detail, not the one shown before it.
 const DETAIL_ACTIONS: &[&str] = &[
-    "Reply with meeting", "Forward as attachment", "Copy to", "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
+    "Sweep", "Reply with meeting", "Forward as attachment", "Copy to", "Report phishing", "Reply", "Reply all", "Forward", "Edit", "Complete", "Toggle", "Accept", "Tentative", "Decline",
     "Download attachments", "Categorize", "Download pictures", "Always allow pictures", "Block pictures", "Edit time", "Send now",
     "Cancel send", "Cancel & edit",
     "Print",
@@ -5737,9 +5764,9 @@ mod view_tests {
         let ui = &v.ui;
         ui.show().unwrap();
         let commands: Vec<_> = ui.get_ribbon_commands().iter().map(|s| s.to_string()).collect();
-        assert_eq!(commands, ["Compose", "Trash", "Archive", "Move", "Junk", "Report phishing", "Reply", "Mark read",
+        assert_eq!(commands, ["Compose", "Trash", "Archive", "Sweep", "Move", "Junk", "Report phishing", "Reply", "Mark read",
                               "Categorize", "Toggle star", "Pin", "Snooze", "Print", "Undo"]);
-        for (size, width, count, labels) in [("wide", 2240, 14, 14), ("medium", 1360, 14, 3), ("narrow", 870, 10, 1)] {
+        for (size, width, count, labels) in [("wide", 2450, 15, 15), ("medium", 1360, 15, 3), ("narrow", 870, 10, 1)] {
             ui.window().set_size(slint::PhysicalSize::new(width, 680));
             for dark in [false, true] {
                 ui.set_dark(dark);

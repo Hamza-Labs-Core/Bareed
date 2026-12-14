@@ -1281,6 +1281,9 @@ fn sync_mail(s: &Store, account: &str, refresh_rights: bool) -> Result<Value> {
         }
     }
     s.prune_layout(account)?;
+    if rules.iter().any(|rule| rule["sweep"].is_object()) {
+        s.run_sweeps(account, Utc::now().timestamp_micros())?;
+    }
     queue_result?;
     if recover_images { s.pictures_synced(account)?; }
     cal_queue_result?;
@@ -1869,6 +1872,11 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         }
         "refresh-organizer" => refresh_organizer(s, account, &kind)?,
         "sync" => return sync(s, account),
+        "sweep" => {
+            let count = s.sweep(account, b, false, now.timestamp_micros())?;
+            return Ok(json!({"ok":true,"undoable":count > 0 || b["always"] == true,
+                "note":format!("Sweep moved {count} messages.")}));
+        }
         "ignore-conversation" => {
             let count = s.ignore_conversation(account, &required(b, "/folder")?, &id, &required(b, "/trash")?)?;
             return Ok(json!({"ok":true,"note":format!("Moved {count} messages. Manage future replies in Rules.")}));

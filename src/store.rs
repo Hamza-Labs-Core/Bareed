@@ -505,7 +505,12 @@ impl UndoEdit {
     }
 }
 
-type MailHistory = std::sync::Arc<Mutex<std::collections::VecDeque<Vec<UndoEdit>>>>;
+struct UndoGroup {
+    edits: Vec<UndoEdit>,
+    rule: Option<Value>,
+}
+type MailHistory = std::sync::Arc<Mutex<std::collections::VecDeque<UndoGroup>>>;
+mod ribbon;
 
 pub struct Store {
     db: TransactionDB,
@@ -2926,7 +2931,7 @@ impl Store {
         let recorded = !changes.is_empty();
         if recorded {
             if stack.len() == 32 { stack.pop_front(); }
-            stack.push_back(changes);
+            stack.push_back(UndoGroup { edits: changes, rule: None });
         }
         Ok((count, recorded))
     }
@@ -2934,7 +2939,8 @@ impl Store {
     pub fn undo_mail(&self, account: &str) -> Result<usize> {
         let history = self.history(account);
         let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
-        let changes = stack.back().ok_or("Nothing to undo.")?;
+        let group = stack.back().ok_or("Nothing to undo.")?;
+        let changes = &group.edits;
         // Capture order was sorted by record key. Lock every message before
         // touching indexes and enqueue normal provider actions in this commit.
         let result = self.retrying(|| {
@@ -2949,6 +2955,13 @@ impl Store {
                     return Ok(false);
                 }
                 rows.push(old);
+            }
+            if let Some(rule) = &group.rule {
+                let key = Self::record_key(account, "Rules", &val(rule, "/id"));
+                if let Some(bytes) = tx.get_for_update(&key, true)? {
+                    if self.unpack(&bytes)? != *rule { return Ok(false); }
+                    tx.delete(key)?;
+                }
             }
             let mut ctx = WriteBatchCtx::default();
             for (change, old) in changes.iter().zip(rows) {
