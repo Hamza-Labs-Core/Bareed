@@ -998,15 +998,24 @@ pub fn apply_policy_headers<'a>(
     let mut auth_headers = Vec::new();
     let mut spam_flag: Option<String> = None;
     let mut exchange_scl: Option<i64> = None;
+    let mut bimi_selector: Option<String> = None;
     let mut seen_external_received = false;
+    let mut trace_ended = false;
     for (name, raw_val) in headers {
         let val = raw_val.trim();
         if val.is_empty() {
             continue;
         }
+        if bimi_selector.is_none() && name.eq_ignore_ascii_case("BIMI-Selector") {
+            bimi_selector = Some(val.chars().take(256).collect());
+        }
+        if trace_ended {
+            continue;
+        }
         if name.eq_ignore_ascii_case("Received") {
             if seen_external_received {
-                break;
+                trace_ended = true;
+                continue;
             }
             if is_external_received(val) {
                 seen_external_received = true;
@@ -1014,7 +1023,8 @@ pub fn apply_policy_headers<'a>(
             continue;
         }
         if seen_external_received && !is_trace_auth_header(name) {
-            break;
+            trace_ended = true;
+            continue;
         }
         let above_boundary = !seen_external_received;
         if name.eq_ignore_ascii_case("Authentication-Results") {
@@ -1052,6 +1062,9 @@ pub fn apply_policy_headers<'a>(
     target["exchangeScl"] = exchange_scl
         .map(serde_json::Value::from)
         .unwrap_or(Value::Null);
+    if let Some(sel) = bimi_selector {
+        target["bimiSelector"] = Value::String(sel);
+    }
     target["policyEvidenceVersion"] = serde_json::Value::from(POLICY_EVIDENCE_VERSION);
 }
 
@@ -1691,6 +1704,68 @@ fn authserv_matches_host(id: &str, trusted_host: &str) -> bool {
 /// - Unverified `ARC-Authentication-Results` headers are treated as missing evidence.
 pub fn evaluate_auth(headers: &[AuthHeader], provider: ReceivingProvider) -> AuthOutcome {
     evaluate_auth_with_host(headers, provider, None)
+}
+
+/// Returns the exact set of receiving-provider-trusted `Authentication-Results`
+/// headers evaluated by `evaluate_auth_with_host`, applying the same `aboveBoundary`
+/// and `authserv-id` rules so BIMI never trusts forged or lower-hop auth headers.
+pub(crate) fn trusted_auth_headers<'a>(
+    headers: &'a [AuthHeader],
+    provider: ReceivingProvider,
+    trusted_host: Option<&str>,
+) -> Vec<&'a AuthHeader> {
+    let trusted_host = trusted_host.map(str::trim).filter(|s| !s.is_empty());
+    let matches_provider = |h: &AuthHeader| -> bool {
+        match provider {
+            ReceivingProvider::Generic => {
+                h.above_boundary
+                    && trusted_host.is_some_and(|host| {
+                        parse_authserv_id(h).is_some_and(|id| authserv_matches_host(&id, host))
+                    })
+            }
+            ReceivingProvider::Microsoft => {
+                h.above_boundary
+                    && parse_authserv_id(h)
+                        .is_none_or(|id| ReceivingProvider::Microsoft.matches_authserv_id(&id))
+            }
+            ReceivingProvider::Proton => {
+                h.above_boundary
+                    && parse_authserv_id(h)
+                        .is_some_and(|id| ReceivingProvider::Proton.matches_authserv_id(&id))
+            }
+            known => parse_authserv_id(h).is_some_and(|id| known.matches_authserv_id(&id)),
+        }
+    };
+    let trusted: Vec<&AuthHeader> = headers
+        .iter()
+        .filter(|h| h.kind == AuthHeaderKind::Auth && matches_provider(h))
+        .collect();
+    if trusted.is_empty() || provider == ReceivingProvider::Proton {
+        return trusted;
+    }
+    let above: Vec<&AuthHeader> = trusted.iter().copied().filter(|h| h.above_boundary).collect();
+    if !above.is_empty() {
+        above
+    } else {
+        vec![trusted[0]]
+    }
+}
+
+pub(crate) fn strip_rfc822_comments_pub(input: &str) -> String {
+    strip_rfc822_comments(input)
+}
+
+pub(crate) fn split_clauses_raw_pub(input: &str) -> Vec<&str> {
+    split_clauses_raw(input)
+}
+
+pub(crate) fn public_only_agent(timeout: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(timeout))
+        .build();
+    ureq::Agent::with_parts(config, DefaultConnector::default(), PublicOnly)
 }
 
 pub fn evaluate_auth_with_host(

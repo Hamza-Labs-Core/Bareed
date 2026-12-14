@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod attachments;
 mod autoreply;
+mod bimi;
 mod calendar;
 mod categories;
 mod compose;
@@ -1045,16 +1046,17 @@ fn start() -> Result<()> {
             let focused = store.focused_inbox()?;
             let cal_view = store.calendar_view()?;
             let ask_pictures = store.ask_before_pictures()?;
+            let show_logos = store.show_sender_logos()?;
             #[cfg(windows)]
             let dark = windows_dark();
             #[cfg(unix)]
             let dark = false;
-            Ok((resolved_root, store, accounts, local_categories, theme, dark, (sync, conversations, focused, cal_view, ask_pictures)))
+            Ok((resolved_root, store, accounts, local_categories, theme, dark, (sync, conversations, focused, cal_view, ask_pictures, show_logos)))
         })()
         .map_err(|e| startup_message(e.as_ref()));
         let _ = weak.upgrade_in_event_loop(move |ui| match open {
             Err(e) => ui.set_status(e.into()),
-            Ok((resolved_root, store, accounts, local_categories, theme, system_dark, (sync, conversations, focused, cal_view, ask_pictures))) => {
+            Ok((resolved_root, store, accounts, local_categories, theme, system_dark, (sync, conversations, focused, cal_view, ask_pictures, show_logos))) => {
                 *startup_store.lock().unwrap_or_else(|e| e.into_inner()) = Some(store.clone());
                 update::bind(&ui, installed, resolved_root);
                 SYSTEM_DARK.with(|c| c.set(system_dark));
@@ -1063,6 +1065,7 @@ fn start() -> Result<()> {
                 ui.set_focused_enabled(focused);
                 ui.set_cal_view(cal_view.as_str().into());
                 ui.set_ask_before_pictures(ask_pictures);
+                ui.set_show_sender_logos(show_logos);
                 // Mail stored before conversations were kept joins the index
                 // once, off the UI thread; lists group as soon as it is done.
                 let indexer = store.clone();
@@ -1134,19 +1137,26 @@ fn start() -> Result<()> {
                                     mode.strip_prefix("focused:"),
                                     mode.strip_prefix("cal-view:"),
                                     mode.strip_prefix("ask-pictures:"),
+                                    mode.strip_prefix("sender-logos:"),
                                 ) {
-                                    (Some(n), _, _, _, _) => n
+                                    (Some(n), _, _, _, _, _) => n
                                         .parse()
                                         .map_err(|_| "Unsupported sync interval".into())
                                         .and_then(|n| settings_store.set_sync_minutes(n)),
-                                    (_, Some(on), _, _, _) => settings_store.set_conversations_view(on == "1"),
-                                    (_, _, Some(on), _, _) => settings_store.set_focused_inbox(on == "1"),
-                                    (_, _, _, Some(v), _) => settings_store.set_calendar_view(calendar::CalendarView::parse(v)),
-                                    (_, _, _, _, Some(rest)) => {
+                                    (_, Some(on), _, _, _, _) => settings_store.set_conversations_view(on == "1"),
+                                    (_, _, Some(on), _, _, _) => settings_store.set_focused_inbox(on == "1"),
+                                    (_, _, _, Some(v), _, _) => settings_store.set_calendar_view(calendar::CalendarView::parse(v)),
+                                    (_, _, _, _, Some(rest), _) => {
                                         let mut parts = rest.splitn(2, ':');
                                         let on = parts.next() == Some("1");
                                         let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                                         settings_store.persist_ask_before_pictures(on, rev)
+                                    }
+                                    (_, _, _, _, _, Some(rest)) => {
+                                        let mut parts = rest.splitn(2, ':');
+                                        let on = parts.next() == Some("1");
+                                        let rev = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                                        settings_store.persist_show_sender_logos(on, rev)
                                     }
                                     _ => settings_store.set_theme(&mode),
                                 };
@@ -1217,8 +1227,18 @@ fn start() -> Result<()> {
                 workers(renames.clone(), store.clone(), toggle_rx, ui.as_weak(), 1);
                 workers(renames, store.clone(), rx, ui.as_weak(), 2);
                 let reader = reader::Reader::new(store.clone(), ui.as_weak());
+                let bimi_ui = ui.as_weak();
+                let bimi_worker = Arc::new(bimi::Worker::new(
+                    store.clone(),
+                    Arc::new(move |updates, rev| {
+                        let _ = bimi_ui.upgrade_in_event_loop(move |ui| {
+                            with_state(|w| w.apply_bimi_updates(updates, rev, &ui));
+                        });
+                    }),
+                ));
                 match Workspace::new(reader, accounts) {
                     Ok(mut w) => {
+                        w.set_bimi(bimi_worker);
                         w.set_local_categories(local_categories);
                         w.conversations = conversations;
                         w.focused_enabled = focused;
@@ -1274,6 +1294,25 @@ fn start() -> Result<()> {
                     with_state(|w| w.cancel_pending_pictures());
                 }
                 let _ = theme_tx.send(format!("ask-pictures:{}:{rev}", u8::from(on)));
+            }
+        }
+    });
+    ui.on_toggle_sender_logos({
+        let theme_tx = theme_tx.clone();
+        let live_store = live_store.clone();
+        let weak = ui.as_weak();
+        move |on| {
+            if let Some(ui) = weak.upgrade() {
+                if !workspace_available(&ui) { return; }
+                ui.set_show_sender_logos(on);
+                let rev = live_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|store| store.publish_show_sender_logos(on))
+                    .unwrap_or(0);
+                with_state(|w| w.set_show_sender_logos(on, &ui));
+                let _ = theme_tx.send(format!("sender-logos:{}:{rev}", u8::from(on)));
             }
         }
     });

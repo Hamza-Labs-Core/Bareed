@@ -355,6 +355,9 @@ pub struct Workspace {
     page: usize,
     entries: Vec<Entry>,
     row_style: (String, Vec<Category>),
+    row_model: Option<std::rc::Rc<slint::VecModel<Row>>>,
+    bimi: Option<std::sync::Arc<crate::bimi::Worker>>,
+    bimi_revision: u64,
     detail_account: String,
     pub picture_version: Option<[u8; 32]>,
     /// Monotonic selection lifetime incremented on every navigation away from
@@ -505,6 +508,9 @@ impl Workspace {
             page: 0,
             entries: vec![],
             row_style: Default::default(),
+            row_model: None,
+            bimi: None,
+            bimi_revision: 0,
             detail_account: String::new(),
             picture_version: None,
             selection_id: 1,
@@ -785,6 +791,7 @@ impl Workspace {
         self.expanded.clear();
         self.row_id.clear();
         self.row_child = false;
+        self.row_model = None;
         ui.set_rows(model(vec![]));
         ui.set_picked(-1);
     }
@@ -1894,10 +1901,37 @@ impl Workspace {
         if entries != self.entries || self.row_style.0 != self.expanded || self.row_style.1 != master
             || ui.get_rows().row_count() != entries.len()
         {
-            ui.set_rows(model(
-                entries
-                    .iter()
-                    .map(|e| Row {
+            let acct_id = self.current().id.clone();
+            let is_mail = self.section == "Mail";
+            let show_logos = ui.get_show_sender_logos();
+            let built: Vec<Row> = entries
+                .iter()
+                .map(|e| {
+                    let initials = if is_mail {
+                        crate::bimi::sender_initials(&e.sender_name, &e.address)
+                    } else {
+                        String::new()
+                    };
+                    let hue_key = if !e.address.is_empty() {
+                        e.address.as_str()
+                    } else {
+                        e.subtitle.as_str()
+                    };
+                    let cached = if is_mail && show_logos {
+                        self.bimi
+                            .as_ref()
+                            .and_then(|b| b.cached_for_message(&acct_id, &e.id))
+                    } else {
+                        None
+                    };
+                    let (logo, has_logo, verified, verified_org) = match cached {
+                        Some(c) => match c.rgba_png.as_deref().and_then(crate::bimi::decode_png_to_slint_image) {
+                            Some(img) => (img, true, c.verified, c.verified_org),
+                            None => (slint::Image::default(), false, false, String::new()),
+                        },
+                        None => (slint::Image::default(), false, false, String::new()),
+                    };
+                    Row {
                         title: e.title.clone().into(),
                         subtitle: e.subtitle.clone().into(),
                         meta: e.meta.clone().into(),
@@ -1907,12 +1941,24 @@ impl Workspace {
                         child: e.child,
                         expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
                         chips: row_chips(&e.categories, &master),
-                    })
-                    .collect(),
-            ));
+                        initials: initials.into(),
+                        avatar_hue: crate::bimi::avatar_hue(hue_key),
+                        logo,
+                        has_logo,
+                        verified,
+                        verified_org: verified_org.into(),
+                    }
+                })
+                .collect();
+            let rm = std::rc::Rc::new(slint::VecModel::from(built));
+            ui.set_rows(ModelRc::from(rm.clone()));
+            self.row_model = Some(rm);
             self.row_style = (self.expanded.clone(), master);
         }
         self.entries = entries;
+        if self.section == "Mail" {
+            self.enqueue_visible_bimi(ui);
+        }
         let idx = self
             .entries
             .iter()
@@ -2032,6 +2078,7 @@ impl Workspace {
             return;
         }
         self.entries.clear();
+        self.row_model = None;
         ui.set_rows(model(vec![]));
         ui.set_has_next(false);
         ui.set_has_prev(self.page > 0);
@@ -2063,6 +2110,12 @@ impl Workspace {
         self.clear_thread(ui);
         ui.set_subject("".into());
         ui.set_sender("".into());
+        ui.set_sender_initials("".into());
+        ui.set_sender_avatar_hue(0);
+        ui.set_sender_logo(slint::Image::default());
+        ui.set_sender_has_logo(false);
+        ui.set_sender_verified(false);
+        ui.set_sender_verified_org("".into());
         ui.set_info("".into());
         ui.set_body("".into());
         ui.set_rich(false);
@@ -2400,7 +2453,8 @@ impl Workspace {
             };
         }
         ui.set_subject(title.into());
-        ui.set_sender(sender.into());
+        ui.set_sender(sender.clone().into());
+        self.apply_detail_sender_avatar(&sender, ui);
         ui.set_info(info.into());
         ui.set_body(body.into());
         if self.selected_id != prev_id || self.selected_id.is_empty() {
@@ -4096,6 +4150,7 @@ impl Workspace {
                     if let Some(version) = v["version"].as_u64() {
                         acc.junk_version = version;
                     }
+                    self.invalidate_bimi_messages();
                 }
                 return;
             }
@@ -4391,6 +4446,175 @@ impl Workspace {
     /// Cancels any in-flight or queued picture load (called when Privacy is tightened).
     pub fn cancel_pending_pictures(&self) {
         self.reader.cancel_pictures();
+    }
+    pub fn set_bimi(&mut self, worker: std::sync::Arc<crate::bimi::Worker>) {
+        self.bimi = Some(worker);
+    }
+    pub fn set_show_sender_logos(&mut self, on: bool, ui: &Desktop) {
+        if let Some(worker) = &self.bimi {
+            worker.set_enabled(on);
+        }
+        if !on {
+            if let Some(rm) = &self.row_model {
+                for i in 0..rm.row_count() {
+                    if let Some(mut row) = rm.row_data(i) {
+                        if row.has_logo || row.verified {
+                            row.logo = slint::Image::default();
+                            row.has_logo = false;
+                            row.verified = false;
+                            row.verified_org = "".into();
+                            rm.set_row_data(i, row);
+                        }
+                    }
+                }
+            }
+            ui.set_sender_logo(slint::Image::default());
+            ui.set_sender_has_logo(false);
+            ui.set_sender_verified(false);
+            ui.set_sender_verified_org("".into());
+        } else if self.section == "Mail" {
+            self.enqueue_visible_bimi(ui);
+        }
+    }
+    pub fn invalidate_bimi_messages(&mut self) {
+        if let Some(worker) = &self.bimi {
+            worker.invalidate_messages();
+        }
+    }
+    fn enqueue_visible_bimi(&self, ui: &Desktop) {
+        if !ui.get_show_sender_logos() || self.section != "Mail" {
+            return;
+        }
+        let Some(worker) = &self.bimi else { return };
+        let acct = self.current();
+        if acct.id.is_empty() || acct.provider == "local" {
+            return;
+        }
+        let provider = self.receiving_provider();
+        let default_folder = self.folder.clone();
+        let probes: Vec<crate::bimi::RowProbe> = self
+            .entries
+            .iter()
+            .filter(|e| !e.id.is_empty() && !e.address.is_empty())
+            .map(|e| {
+                let folder = if e.folder.is_empty() {
+                    default_folder.clone()
+                } else {
+                    e.folder.clone()
+                };
+                let folder_role = acct
+                    .folders
+                    .iter()
+                    .find(|(fid, _, _, _)| fid == &folder)
+                    .map(|(_, _, role, _)| role.clone())
+                    .unwrap_or_default();
+                crate::bimi::RowProbe {
+                    account: acct.id.clone(),
+                    message_id: e.id.clone(),
+                    folder,
+                    folder_role,
+                    provider,
+                    sender_address: e.address.clone(),
+                }
+            })
+            .collect();
+        worker.enqueue(probes);
+    }
+    fn apply_detail_sender_avatar(&self, sender_display: &str, ui: &Desktop) {
+        if self.section != "Mail" || self.selected_id.is_empty() || sender_display.is_empty() {
+            ui.set_sender_initials("".into());
+            ui.set_sender_avatar_hue(0);
+            ui.set_sender_logo(slint::Image::default());
+            ui.set_sender_has_logo(false);
+            ui.set_sender_verified(false);
+            ui.set_sender_verified_org("".into());
+            return;
+        }
+        let addr = val(&self.selected, "/from/emailAddress/address");
+        let name = val(&self.selected, "/from/emailAddress/name");
+        let initials = crate::bimi::sender_initials(
+            if name.is_empty() { sender_display } else { &name },
+            &addr,
+        );
+        let hue_key = if !addr.is_empty() { addr.as_str() } else { sender_display };
+        ui.set_sender_initials(initials.into());
+        ui.set_sender_avatar_hue(crate::bimi::avatar_hue(hue_key));
+        let acct = if !self.detail_account.is_empty() {
+            self.detail_account.as_str()
+        } else {
+            self.current().id.as_str()
+        };
+        let cached = if ui.get_show_sender_logos() {
+            self.bimi
+                .as_ref()
+                .and_then(|b| b.cached_for_message(acct, &self.selected_id))
+        } else {
+            None
+        };
+        if let Some(c) = cached {
+            if let Some(img) = c.rgba_png.as_deref().and_then(crate::bimi::decode_png_to_slint_image) {
+                ui.set_sender_logo(img);
+                ui.set_sender_has_logo(true);
+                ui.set_sender_verified(c.verified);
+                ui.set_sender_verified_org(c.verified_org.into());
+                return;
+            }
+        }
+        ui.set_sender_logo(slint::Image::default());
+        ui.set_sender_has_logo(false);
+        ui.set_sender_verified(false);
+        ui.set_sender_verified_org("".into());
+    }
+    /// Quietly installs resolved BIMI logos into visible list rows (in-place via
+    /// `VecModel::set_row_data`, never re-laying out the whole list) and the
+    /// reading-pane header when matching.
+    pub fn apply_bimi_updates(
+        &mut self,
+        updates: Vec<crate::bimi::UiLogoUpdate>,
+        rev: u64,
+        ui: &Desktop,
+    ) {
+        if rev <= self.bimi_revision {
+            return;
+        }
+        self.bimi_revision = rev;
+        if !ui.get_show_sender_logos() || self.section != "Mail" {
+            return;
+        }
+        let current_acct = self.current().id.clone();
+        let detail_acct = if !self.detail_account.is_empty() {
+            self.detail_account.clone()
+        } else {
+            current_acct.clone()
+        };
+        for upd in updates {
+            let Some(img) = crate::bimi::decode_png_to_slint_image(&upd.rgba_png) else {
+                continue;
+            };
+            if upd.account == current_acct {
+                if let Some(rm) = &self.row_model {
+                    for (i, entry) in self.entries.iter().enumerate() {
+                        if entry.id == upd.message_id {
+                            if let Some(mut row) = rm.row_data(i) {
+                                if !row.has_logo || row.verified != upd.verified || row.verified_org.as_str() != upd.verified_org {
+                                    row.logo = img.clone();
+                                    row.has_logo = true;
+                                    row.verified = upd.verified;
+                                    row.verified_org = upd.verified_org.clone().into();
+                                    rm.set_row_data(i, row);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if upd.account == detail_acct && upd.message_id == self.selected_id && !self.selected_id.is_empty() {
+                ui.set_sender_logo(img);
+                ui.set_sender_has_logo(true);
+                ui.set_sender_verified(upd.verified);
+                ui.set_sender_verified_org(upd.verified_org.into());
+            }
+        }
     }
     /// The list row picked, by its message and kind.
     fn picked_row(&self) -> Option<usize> {
@@ -5709,6 +5933,12 @@ mod list_target_tests {
                 child: false,
                 expanded: false,
                 chips: model(vec![]),
+                initials: "A".into(),
+                avatar_hue: 0,
+                logo: slint::Image::default(),
+                has_logo: false,
+                verified: false,
+                verified_org: "".into(),
             }]));
             ui.set_picked(0);
             ui.set_subject("Focused mail".into());

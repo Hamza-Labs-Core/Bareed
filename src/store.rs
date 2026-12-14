@@ -711,6 +711,10 @@ pub struct Store {
     /// Monotonic revision of UI-thread Privacy toggle publications so older
     /// background persistence writes never clobber a newer runtime toggle.
     ask_before_pictures_rev: AtomicU64,
+    /// Live in-memory mirror of `settings/show-sender-logos` (default true).
+    show_sender_logos: std::sync::atomic::AtomicBool,
+    /// Monotonic revision of UI-thread BIMI toggle publications.
+    show_sender_logos_rev: AtomicU64,
     /// Monotonic epoch bumped whenever sender picture permissions, blocked/safe
     /// sender lists, or the Privacy toggle change so active picture downloads
     /// invalidate immediately and recheck authorization before each HTTP fetch.
@@ -1124,6 +1128,10 @@ impl Store {
             .get(key(&["settings", "ask-before-pictures"]))?
             .as_deref()
             == Some(b"1");
+        let show_logos = db
+            .get(key(&["settings", "show-sender-logos"]))?
+            .as_deref()
+            != Some(b"0");
         let mut store = Self {
             kept_at_startup: false,
             db,
@@ -1158,6 +1166,8 @@ impl Store {
             override_versions: Default::default(),
             ask_before_pictures: std::sync::atomic::AtomicBool::new(ask_pictures),
             ask_before_pictures_rev: AtomicU64::new(0),
+            show_sender_logos: std::sync::atomic::AtomicBool::new(show_logos),
+            show_sender_logos_rev: AtomicU64::new(0),
             picture_policy_epoch: AtomicU64::new(0),
             contact_index_ready: std::sync::atomic::AtomicBool::new(false),
             _fd_lease: fd_lease,
@@ -1215,6 +1225,8 @@ impl Store {
                 sync_progress,
                 ask_before_pictures,
                 ask_before_pictures_rev,
+                show_sender_logos,
+                show_sender_logos_rev,
                 picture_policy_epoch,
                 contact_index_ready,
                 _fd_lease,
@@ -1263,6 +1275,8 @@ impl Store {
                 sync_progress,
                 ask_before_pictures,
                 ask_before_pictures_rev,
+                show_sender_logos,
+                show_sender_logos_rev,
                 picture_policy_epoch,
                 contact_index_ready,
                 _fd_lease,
@@ -5031,6 +5045,43 @@ impl Store {
         let rev = self.publish_ask_before_pictures(ask);
         self.persist_ask_before_pictures(ask, rev)
     }
+    /// Whether BIMI sender brand logos are enabled (default `true`).
+    pub fn show_sender_logos(&self) -> Result<bool> {
+        Ok(self.show_sender_logos.load(Ordering::Acquire))
+    }
+    /// Publishes the BIMI toggle synchronously on the UI thread (no disk I/O).
+    pub fn publish_show_sender_logos(&self, show: bool) -> u64 {
+        self.show_sender_logos.store(show, Ordering::Release);
+        self.show_sender_logos_rev.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    /// Persists a previously published BIMI toggle to disk, skipping superseded writes.
+    pub fn persist_show_sender_logos(&self, show: bool, rev: u64) -> Result<()> {
+        if rev != 0 && self.show_sender_logos_rev.load(Ordering::Acquire) != rev {
+            return Ok(());
+        }
+        self.db.put(
+            key(&["settings", "show-sender-logos"]),
+            if show { b"1" } else { b"0" },
+        )?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn set_show_sender_logos(&self, show: bool) -> Result<()> {
+        let rev = self.publish_show_sender_logos(show);
+        self.persist_show_sender_logos(show, rev)
+    }
+    /// Reads an encrypted per-domain BIMI cache entry without touching `revision`.
+    pub fn get_bimi_cache(&self, cache_key: &str) -> Result<Option<Value>> {
+        let Some(raw) = self.db.get(key(&["bimi", cache_key]))? else {
+            return Ok(None);
+        };
+        Ok(Some(self.unpack(&raw)?))
+    }
+    /// Writes an encrypted per-domain BIMI cache entry without touching `revision`.
+    pub fn put_bimi_cache(&self, cache_key: &str, value: &Value) -> Result<()> {
+        self.db.put(key(&["bimi", cache_key]), self.pack(value))?;
+        Ok(())
+    }
     /// True if `address` is one of `account`'s own configured addresses or aliases.
     #[allow(dead_code)]
     pub fn is_own_address(&self, account: &str, address: &str) -> Result<bool> {
@@ -7234,6 +7285,7 @@ impl Store {
                 "spamFlag",
                 "exchangeScl",
                 "policyEvidenceVersion",
+                "bimiSelector",
             ] {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
@@ -7266,7 +7318,7 @@ impl Store {
                 return Err(PolicyTargetGone("This message moved while checking its headers.").into());
             }
             let mut msg = old.clone();
-            for field in ["authHeaders", "spamFlag", "exchangeScl", "policyEvidenceVersion"] {
+            for field in ["authHeaders", "spamFlag", "exchangeScl", "policyEvidenceVersion", "bimiSelector"] {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
                 }
