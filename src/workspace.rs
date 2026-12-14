@@ -6979,6 +6979,35 @@ mod view_tests {
     }
 
     #[test]
+    fn picture_banner_sender_is_bidi_isolated_for_display() {
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let html = r#"<p>Hi</p><img src="https://cdn.x.test/hero.png">"#;
+        mail["pictureHtml"] = json!(html);
+        mail["html"] = json!(html);
+        let mut v = View::new(false, &[("a", mail)]);
+        let job_html = v.picture_job.take().unwrap().html;
+        crate::pictures::render_local_with_banner(
+            &mut v.w,
+            &v.ui,
+            &job_html,
+            crate::pictures::BannerState {
+                blocked: true,
+                trusted: false,
+                known_sender: true,
+                sender: "\u{202E}عمر@example.test".into(),
+                block_reason: "blocked-sender",
+                is_junk: false,
+                failed_pictures: false,
+                enriched_policy: None,
+            },
+        );
+        assert_eq!(
+            v.ui.get_picture_sender().as_str(),
+            crate::bidi::safe_address("عمر@example.test")
+        );
+    }
+
+    #[test]
     fn policy_only_change_updates_banner_without_reinstalling_body_and_policy_fields_break_same_body() {
         let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
         let html = r#"<table><tr><td>Original</td><td><img src="https://cdn.x.test/hero.png"></td></tr></table>"#;

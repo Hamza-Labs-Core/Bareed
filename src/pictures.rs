@@ -2821,7 +2821,7 @@ pub(crate) fn install_with_banner(
     ui.set_blocked_pictures(banner.blocked);
     ui.set_trusted_pictures(banner.trusted);
     ui.set_known_sender(banner.known_sender);
-    ui.set_picture_sender(crate::bidi::strip_bidi_controls(&banner.sender).into());
+    ui.set_picture_sender(crate::bidi::safe_address(&banner.sender).into());
     ui.set_picture_block_reason(banner.block_reason.into());
     ui.set_failed_pictures(banner.failed_pictures);
     if banner.is_junk {
