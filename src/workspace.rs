@@ -357,7 +357,7 @@ pub struct Workspace {
     row_style: (String, Vec<Category>),
     row_model: Option<std::rc::Rc<slint::VecModel<Row>>>,
     bimi: Option<std::sync::Arc<crate::bimi::Worker>>,
-    bimi_revision: u64,
+    bimi_invalidation_gen: u64,
     detail_account: String,
     pub picture_version: Option<[u8; 32]>,
     /// Monotonic selection lifetime incremented on every navigation away from
@@ -510,7 +510,7 @@ impl Workspace {
             row_style: Default::default(),
             row_model: None,
             bimi: None,
-            bimi_revision: 0,
+            bimi_invalidation_gen: 0,
             detail_account: String::new(),
             picture_version: None,
             selection_id: 1,
@@ -4150,7 +4150,7 @@ impl Workspace {
                     if let Some(version) = v["version"].as_u64() {
                         acc.junk_version = version;
                     }
-                    self.invalidate_bimi_messages();
+                    self.invalidate_bimi_messages(ui);
                 }
                 return;
             }
@@ -4450,36 +4450,100 @@ impl Workspace {
     pub fn set_bimi(&mut self, worker: std::sync::Arc<crate::bimi::Worker>) {
         self.bimi = Some(worker);
     }
+    #[cfg(test)]
+    pub fn seed_test_bimi_rows(
+        &mut self,
+        entries: Vec<Entry>,
+        rm: std::rc::Rc<slint::VecModel<Row>>,
+        ui: &Desktop,
+    ) {
+        self.section = "Mail".into();
+        self.entries = entries;
+        ui.set_rows(ModelRc::from(rm.clone()));
+        self.row_model = Some(rm);
+    }
     pub fn set_show_sender_logos(&mut self, on: bool, ui: &Desktop) {
+        self.bimi_invalidation_gen = self.bimi_invalidation_gen.saturating_add(1);
         if let Some(worker) = &self.bimi {
             worker.set_enabled(on);
+            self.bimi_invalidation_gen = worker.invalidation_generation();
         }
         if !on {
-            if let Some(rm) = &self.row_model {
-                for i in 0..rm.row_count() {
-                    if let Some(mut row) = rm.row_data(i) {
-                        if row.has_logo || row.verified {
-                            row.logo = slint::Image::default();
-                            row.has_logo = false;
-                            row.verified = false;
-                            row.verified_org = "".into();
-                            rm.set_row_data(i, row);
-                        }
-                    }
-                }
-            }
-            ui.set_sender_logo(slint::Image::default());
-            ui.set_sender_has_logo(false);
-            ui.set_sender_verified(false);
-            ui.set_sender_verified_org("".into());
+            self.clear_visible_bimi_badges(ui);
         } else if self.section == "Mail" {
             self.enqueue_visible_bimi(ui);
         }
     }
-    pub fn invalidate_bimi_messages(&mut self) {
+    pub fn on_ask_before_pictures_changed(&mut self, ask: bool, ui: &Desktop) {
+        if ask {
+            if let Some(worker) = &self.bimi {
+                worker.cancel_inflight_fetches();
+            }
+        } else if self.section == "Mail" && ui.get_show_sender_logos() {
+            self.enqueue_visible_bimi(ui);
+        }
+    }
+    fn clear_visible_bimi_badges(&self, ui: &Desktop) {
+        if let Some(rm) = &self.row_model {
+            for i in 0..rm.row_count() {
+                if let Some(mut row) = rm.row_data(i) {
+                    if row.has_logo || row.verified {
+                        row.logo = slint::Image::default();
+                        row.has_logo = false;
+                        row.verified = false;
+                        row.verified_org = "".into();
+                        rm.set_row_data(i, row);
+                    }
+                }
+            }
+        }
+        ui.set_sender_logo(slint::Image::default());
+        ui.set_sender_has_logo(false);
+        ui.set_sender_verified(false);
+        ui.set_sender_verified_org("".into());
+    }
+    pub fn invalidate_bimi_messages(&mut self, ui: &Desktop) {
+        self.bimi_invalidation_gen = self.bimi_invalidation_gen.saturating_add(1);
         if let Some(worker) = &self.bimi {
             worker.invalidate_messages();
+            self.bimi_invalidation_gen = worker.invalidation_generation();
         }
+        self.clear_visible_bimi_badges(ui);
+        if self.section == "Mail" && ui.get_show_sender_logos() {
+            self.enqueue_visible_bimi(ui);
+        }
+    }
+    pub fn reprobe_bimi_message(&mut self, account: &str, message_id: &str, ui: &Desktop) {
+        if !ui.get_show_sender_logos() || self.section != "Mail" {
+            return;
+        }
+        let Some(worker) = &self.bimi else { return };
+        let acct = self.current();
+        if acct.id != account || acct.provider == "local" {
+            return;
+        }
+        let Some(entry) = self.entries.iter().find(|e| e.id == message_id) else {
+            return;
+        };
+        let folder = if entry.folder.is_empty() {
+            self.folder.clone()
+        } else {
+            entry.folder.clone()
+        };
+        let folder_role = acct
+            .folders
+            .iter()
+            .find(|(fid, _, _, _)| fid == &folder)
+            .map(|(_, _, role, _)| role.clone())
+            .unwrap_or_default();
+        worker.enqueue(vec![crate::bimi::RowProbe {
+            account: acct.id.clone(),
+            message_id: entry.id.clone(),
+            folder,
+            folder_role,
+            provider: self.receiving_provider(),
+            sender_address: entry.address.clone(),
+        }]);
     }
     fn enqueue_visible_bimi(&self, ui: &Desktop) {
         if !ui.get_show_sender_logos() || self.section != "Mail" {
@@ -4568,20 +4632,31 @@ impl Workspace {
     /// Quietly installs resolved BIMI logos into visible list rows (in-place via
     /// `VecModel::set_row_data`, never re-laying out the whole list) and the
     /// reading-pane header when matching.
+    ///
+    /// Out-of-order deliveries within the same `invalidation_gen` are ALL applied;
+    /// stale updates from a superseded invalidation generation (after blocking a
+    /// sender, changing junk status, or toggling the setting) are dropped.
     pub fn apply_bimi_updates(
         &mut self,
         updates: Vec<crate::bimi::UiLogoUpdate>,
-        rev: u64,
+        invalidation_gen: u64,
         ui: &Desktop,
     ) {
-        if rev <= self.bimi_revision {
+        let current_gen = self
+            .bimi
+            .as_ref()
+            .map(|b| b.invalidation_generation())
+            .unwrap_or(self.bimi_invalidation_gen);
+        if invalidation_gen != current_gen {
             return;
         }
-        self.bimi_revision = rev;
         if !ui.get_show_sender_logos() || self.section != "Mail" {
             return;
         }
         let current_acct = self.current().id.clone();
+        let junk_senders = self.current().junk.clone();
+        let provider = self.receiving_provider();
+        let default_folder = self.folder.clone();
         let detail_acct = if !self.detail_account.is_empty() {
             self.detail_account.clone()
         } else {
@@ -4595,8 +4670,28 @@ impl Workspace {
                 if let Some(rm) = &self.row_model {
                     for (i, entry) in self.entries.iter().enumerate() {
                         if entry.id == upd.message_id {
+                            let row_folder = if entry.folder.is_empty() {
+                                default_folder.as_str()
+                            } else {
+                                entry.folder.as_str()
+                            };
+                            let row_role = self
+                                .current()
+                                .folders
+                                .iter()
+                                .find(|(fid, _, _, _)| fid == row_folder)
+                                .map(|(_, _, role, _)| role.as_str())
+                                .unwrap_or("");
+                            if crate::pictures::is_junk_folder(row_folder, row_role, provider)
+                                || (!entry.address.is_empty() && junk_senders.is_blocked(&entry.address))
+                            {
+                                continue;
+                            }
                             if let Some(mut row) = rm.row_data(i) {
-                                if !row.has_logo || row.verified != upd.verified || row.verified_org.as_str() != upd.verified_org {
+                                if !row.has_logo
+                                    || row.verified != upd.verified
+                                    || row.verified_org.as_str() != upd.verified_org
+                                {
                                     row.logo = img.clone();
                                     row.has_logo = true;
                                     row.verified = upd.verified;
@@ -4608,11 +4703,18 @@ impl Workspace {
                     }
                 }
             }
-            if upd.account == detail_acct && upd.message_id == self.selected_id && !self.selected_id.is_empty() {
-                ui.set_sender_logo(img);
-                ui.set_sender_has_logo(true);
-                ui.set_sender_verified(upd.verified);
-                ui.set_sender_verified_org(upd.verified_org.into());
+            if upd.account == detail_acct
+                && upd.message_id == self.selected_id
+                && !self.selected_id.is_empty()
+                && !self.in_junk()
+            {
+                let sel_addr = val(&self.selected, "/from/emailAddress/address");
+                if sel_addr.is_empty() || !junk_senders.is_blocked(&sel_addr) {
+                    ui.set_sender_logo(img);
+                    ui.set_sender_has_logo(true);
+                    ui.set_sender_verified(upd.verified);
+                    ui.set_sender_verified_org(upd.verified_org.into());
+                }
             }
         }
     }

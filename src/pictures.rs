@@ -671,7 +671,7 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
 /// default until positive block evidence is fetched.
 /// v2 requires explicit `aboveBoundary` metadata on every `authHeaders` entry
 /// and full header-only (`BODY.PEEK[HEADER]`) trace-block extraction.
-pub const POLICY_EVIDENCE_VERSION: u64 = 2;
+pub const POLICY_EVIDENCE_VERSION: u64 = 3;
 
 const MAX_AUTH_HEADERS: usize = 16;
 const MAX_HEADER_VALUE_CHARS: usize = 2048;
@@ -843,6 +843,10 @@ fn is_public_ip(ip: std::net::IpAddr) -> bool {
 /// Proton Mail's Swiss mail-in infrastructure). Used only when both `from` and
 /// `by` hostnames belong to `family`; an attacker spoofing a provider HELO from
 /// an arbitrary public IP will not match and is treated as an external boundary.
+pub(crate) fn is_public_ip_pub(ip: std::net::IpAddr) -> bool {
+    is_public_ip(ip)
+}
+
 fn is_provider_internal_ip(family: ReceivingProvider, ip: std::net::IpAddr) -> bool {
     match (family, ip) {
         (ReceivingProvider::Microsoft, std::net::IpAddr::V6(v6)) => {
@@ -999,6 +1003,7 @@ pub fn apply_policy_headers<'a>(
     let mut spam_flag: Option<String> = None;
     let mut exchange_scl: Option<i64> = None;
     let mut bimi_selector: Option<String> = None;
+    let mut bimi_selector_dkim_domains: Vec<String> = Vec::new();
     let mut seen_external_received = false;
     let mut trace_ended = false;
     for (name, raw_val) in headers {
@@ -1008,6 +1013,45 @@ pub fn apply_policy_headers<'a>(
         }
         if bimi_selector.is_none() && name.eq_ignore_ascii_case("BIMI-Selector") {
             bimi_selector = Some(val.chars().take(256).collect());
+        } else if name.eq_ignore_ascii_case("DKIM-Signature")
+            && bimi_selector_dkim_domains.len() < 8
+        {
+            // Record signing `d=` domain only when this DKIM-Signature covers `bimi-selector` in `h=`.
+            let mut d_dom: Option<String> = None;
+            let mut covers_bimi_selector = false;
+            for tag in val.split(';') {
+                if let Some((k, v)) = tag.split_once('=') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let vv = v.trim();
+                    if key == "d" && d_dom.is_none() {
+                        let clean: String = vv
+                            .chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                            .trim_end_matches('.')
+                            .to_ascii_lowercase();
+                        if !clean.is_empty() && clean.len() <= 253 {
+                            d_dom = Some(clean);
+                        }
+                    } else if key == "h" {
+                        if vv.split(':').any(|h| {
+                            h.chars()
+                                .filter(|c| !c.is_whitespace())
+                                .collect::<String>()
+                                .eq_ignore_ascii_case("bimi-selector")
+                        }) {
+                            covers_bimi_selector = true;
+                        }
+                    }
+                }
+            }
+            if covers_bimi_selector {
+                if let Some(d) = d_dom {
+                    if !bimi_selector_dkim_domains.contains(&d) {
+                        bimi_selector_dkim_domains.push(d);
+                    }
+                }
+            }
         }
         if trace_ended {
             continue;
@@ -1064,6 +1108,14 @@ pub fn apply_policy_headers<'a>(
         .unwrap_or(Value::Null);
     if let Some(sel) = bimi_selector {
         target["bimiSelector"] = Value::String(sel);
+    }
+    if !bimi_selector_dkim_domains.is_empty() {
+        target["bimiSelectorDkimDomains"] = Value::Array(
+            bimi_selector_dkim_domains
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        );
     }
     target["policyEvidenceVersion"] = serde_json::Value::from(POLICY_EVIDENCE_VERSION);
 }
@@ -1757,15 +1809,6 @@ pub(crate) fn strip_rfc822_comments_pub(input: &str) -> String {
 
 pub(crate) fn split_clauses_raw_pub(input: &str) -> Vec<&str> {
     split_clauses_raw(input)
-}
-
-pub(crate) fn public_only_agent(timeout: Duration) -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .timeout_global(Some(timeout))
-        .build();
-    ureq::Agent::with_parts(config, DefaultConnector::default(), PublicOnly)
 }
 
 pub fn evaluate_auth_with_host(
@@ -2598,6 +2641,8 @@ fn spawn_policy_headers_fetch(
             "spamFlag",
             "exchangeScl",
             "policyEvidenceVersion",
+            "bimiSelector",
+            "bimiSelectorDkimDomains",
         ] {
             if let Some(v) = map.get(field) {
                 reconciled.insert(field.to_owned(), v.clone());
@@ -2678,6 +2723,7 @@ fn spawn_policy_headers_fetch(
                         selected.insert(k, v);
                     }
                 }
+                w.reprobe_bimi_message(&account, &id, &ui);
             });
         });
     });
@@ -6215,7 +6261,7 @@ Subject: Spoofed flags\r\n\r\nHello";
 
     #[test]
     fn legacy_auth_records_without_above_boundary_are_ignored() {
-        assert_eq!(POLICY_EVIDENCE_VERSION, 2);
+        assert_eq!(POLICY_EVIDENCE_VERSION, 3);
         // Legacy `authHeaders` without `aboveBoundary` boolean metadata are ignored.
         let legacy_no_flag = json!({
             "folder": "INBOX",

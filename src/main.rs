@@ -1293,6 +1293,7 @@ fn start() -> Result<()> {
                 if on {
                     with_state(|w| w.cancel_pending_pictures());
                 }
+                with_state(|w| w.on_ask_before_pictures_changed(on, &ui));
                 let _ = theme_tx.send(format!("ask-pictures:{}:{rev}", u8::from(on)));
             }
         }

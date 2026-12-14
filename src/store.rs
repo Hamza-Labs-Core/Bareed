@@ -719,6 +719,9 @@ pub struct Store {
     /// sender lists, or the Privacy toggle change so active picture downloads
     /// invalidate immediately and recheck authorization before each HTTP fetch.
     picture_policy_epoch: AtomicU64,
+    /// Monotonic epoch bumped whenever BIMI-relevant message metadata (folder,
+    /// junk/spam flags, auth headers, blocked senders, privacy toggles) changes.
+    bimi_state_epoch: AtomicU64,
     /// True once `settings/contact-index-done` has been verified or backfilled.
     contact_index_ready: std::sync::atomic::AtomicBool,
     /// Holds this store's share of the process-wide RocksDB open-file budget
@@ -1169,6 +1172,7 @@ impl Store {
             show_sender_logos: std::sync::atomic::AtomicBool::new(show_logos),
             show_sender_logos_rev: AtomicU64::new(0),
             picture_policy_epoch: AtomicU64::new(0),
+            bimi_state_epoch: AtomicU64::new(0),
             contact_index_ready: std::sync::atomic::AtomicBool::new(false),
             _fd_lease: fd_lease,
         };
@@ -1228,6 +1232,7 @@ impl Store {
                 show_sender_logos,
                 show_sender_logos_rev,
                 picture_policy_epoch,
+                bimi_state_epoch,
                 contact_index_ready,
                 _fd_lease,
             } = store;
@@ -1278,6 +1283,7 @@ impl Store {
                 show_sender_logos,
                 show_sender_logos_rev,
                 picture_policy_epoch,
+                bimi_state_epoch,
                 contact_index_ready,
                 _fd_lease,
             };
@@ -4319,6 +4325,26 @@ impl Store {
             None => msg,
         };
         if let Some(old) = old {
+            if [
+                "folder",
+                "isJunk",
+                "junk",
+                "notJunkOverride",
+                "spamFlag",
+                "exchangeScl",
+                "authHeaders",
+                "bimiSelector",
+                "bimiSelectorDkimDomains",
+                "labels",
+                "gmailLabels",
+                "flags",
+                "from",
+            ]
+            .iter()
+            .any(|f| old.get(*f) != msg.get(*f))
+            {
+                self.bump_bimi_state_epoch();
+            }
             if let Some((folder, tab, unread)) = self.unlist_inner(tx, account, id, old)? {
                 let entry = ctx.tab_deltas.entry((account.to_owned(), folder, tab)).or_insert((0, 0));
                 entry.0 -= 1;
@@ -5018,6 +5044,13 @@ impl Store {
     }
     pub(crate) fn bump_picture_policy_epoch(&self) {
         self.picture_policy_epoch.fetch_add(1, Ordering::AcqRel);
+        self.bump_bimi_state_epoch();
+    }
+    pub(crate) fn bimi_state_epoch(&self) -> u64 {
+        self.bimi_state_epoch.load(Ordering::Acquire)
+    }
+    pub(crate) fn bump_bimi_state_epoch(&self) {
+        self.bimi_state_epoch.fetch_add(1, Ordering::AcqRel);
     }
     /// Publishes the Privacy toggle synchronously to shared state on the UI
     /// thread (no disk I/O) and returns the monotonic publication revision so
@@ -5052,6 +5085,7 @@ impl Store {
     /// Publishes the BIMI toggle synchronously on the UI thread (no disk I/O).
     pub fn publish_show_sender_logos(&self, show: bool) -> u64 {
         self.show_sender_logos.store(show, Ordering::Release);
+        self.bump_bimi_state_epoch();
         self.show_sender_logos_rev.fetch_add(1, Ordering::AcqRel) + 1
     }
     /// Persists a previously published BIMI toggle to disk, skipping superseded writes.
@@ -5070,17 +5104,49 @@ impl Store {
         let rev = self.publish_show_sender_logos(show);
         self.persist_show_sender_logos(show, rev)
     }
+    /// Keyed HMAC digest for BIMI cache entries so sender domains, selectors,
+    /// and CRL URLs never appear in plaintext in RocksDB keys.
+    fn bimi_cache_key(&self, namespace: &str, raw_key: &str) -> Vec<u8> {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.search_key).unwrap();
+        mac.update(b"bimi-cache-v1\0");
+        mac.update(namespace.as_bytes());
+        mac.update(b"\0");
+        mac.update(raw_key.as_bytes());
+        let tag = format!("v1:{:x}", mac.finalize().into_bytes());
+        key(&["bimi", &tag])
+    }
     /// Reads an encrypted per-domain BIMI cache entry without touching `revision`.
     pub fn get_bimi_cache(&self, cache_key: &str) -> Result<Option<Value>> {
-        let Some(raw) = self.db.get(key(&["bimi", cache_key]))? else {
+        let Some(raw) = self.db.get(self.bimi_cache_key("domain", cache_key))? else {
             return Ok(None);
         };
         Ok(Some(self.unpack(&raw)?))
     }
     /// Writes an encrypted per-domain BIMI cache entry without touching `revision`.
     pub fn put_bimi_cache(&self, cache_key: &str, value: &Value) -> Result<()> {
-        self.db.put(key(&["bimi", cache_key]), self.pack(value))?;
+        self.db
+            .put(self.bimi_cache_key("domain", cache_key), self.pack(value))?;
         Ok(())
+    }
+    /// Reads an encrypted CRL cache entry (keyed by HMAC of CRL URL).
+    pub fn get_bimi_crl_cache(&self, crl_url: &str) -> Result<Option<Value>> {
+        let Some(raw) = self.db.get(self.bimi_cache_key("crl", crl_url))? else {
+            return Ok(None);
+        };
+        Ok(Some(self.unpack(&raw)?))
+    }
+    /// Writes an encrypted CRL cache entry (keyed by HMAC of CRL URL).
+    pub fn put_bimi_crl_cache(&self, crl_url: &str, value: &Value) -> Result<()> {
+        self.db
+            .put(self.bimi_cache_key("crl", crl_url), self.pack(value))?;
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn debug_bimi_raw_keys(&self) -> Vec<Vec<u8>> {
+        self.rows(key(&["bimi"]))
+            .filter_map(|r| r.ok().map(|(k, _)| k.to_vec()))
+            .collect()
     }
     /// True if `address` is one of `account`'s own configured addresses or aliases.
     #[allow(dead_code)]
@@ -7286,6 +7352,7 @@ impl Store {
                 "exchangeScl",
                 "policyEvidenceVersion",
                 "bimiSelector",
+                "bimiSelectorDkimDomains",
             ] {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
@@ -7318,7 +7385,14 @@ impl Store {
                 return Err(PolicyTargetGone("This message moved while checking its headers.").into());
             }
             let mut msg = old.clone();
-            for field in ["authHeaders", "spamFlag", "exchangeScl", "policyEvidenceVersion", "bimiSelector"] {
+            for field in [
+                "authHeaders",
+                "spamFlag",
+                "exchangeScl",
+                "policyEvidenceVersion",
+                "bimiSelector",
+                "bimiSelectorDkimDomains",
+            ] {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
                 }
