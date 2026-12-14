@@ -63,7 +63,7 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
         attrs.insert("font", ["size"].into());
     }
     let classes = remote.then(|| crate::pictures::mail::classes(html));
-    let mut elements: Vec<_> = classes.iter().flatten()
+    let mut elements: Vec<_> = classes.iter().flat_map(|sheet| sheet.iter())
         .filter_map(|(k,v)| Some((k.strip_prefix('@')?.to_owned(), v.clone())))
         .collect();
     // Store each validated element rule once. Repeating it on every span

@@ -1,14 +1,43 @@
 # Newsletter rendering regressions
 
-These synthetic fixtures run in a temporary profile with local images. They model the reported layouts. They do not contain original mailbox data. Run the [snapshot command](README.md) to capture all fourteen messages, or run the checks without writing PNGs.
+These synthetic fixtures run in a temporary profile with local images. They model the reported layouts. They do not contain original mailbox data. Run the [snapshot command](README.md) to capture all fifteen messages, or run the checks without writing PNGs.
 
 ```powershell
-cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background
+cargo test --release --locked -j 4 -- pictures::mail:: render_reader_fixtures review_picture_menu_click review_rtl_and_background neon_junk_and_backdrop_pixels
 ```
 
-## Spacing and image geometry
+## Nested layouts and CSS precedence
 
-The baseline at `77f8e11` uses the renderer from `efe60bf`. Both captures use the expanded HTML and the same assets. The first version of the fixture baked black corners into the icon pixels and drew solid cells for badges. The expanded fixture uses transparent icons and two separate inline badge images. The pixel check samples the unpainted corners and gap.
+The [before](before/) captures use the `56f2aa1` renderer. The [after](after/) captures use the same fifteen fixtures. The two test-only commits are `7621abd` and `b1be424`. The baseline runs reported `0 passed; 11 failed` for `rereview_` and `0 passed; 9 failed` for `neon_`. The fixture pixel test also failed separately. The same checks pass in the focused suite of 67 tests. The release build had zero warnings. The full run with ignored tests enabled reported `900 passed; 0 failed; 0 ignored`. All fifteen release PNGs matched the focused captures byte for byte. All coordinates below are physical pixels on the Windows headless software renderer.
+
+[Shipping before](before/13-shipping.png) / [after](after/13-shipping.png), [career before](before/14-weekly.png) / [after](after/14-weekly.png), [nested before](before/15-nested.png) / [after](after/15-nested.png)
+
+| Review case | Observed before | Passing assertion or measurement |
+| --- | --- | --- |
+| C1 box edges | `[24, 24]` for bottom margins and `[20, 20]` for top padding counted as margins | Bottom margins are `[0, 24]`. A single 20px inset encloses the two paragraphs. |
+| C1 declaration order and nesting | `[(5, 0), (15, 0), (60, 0)]` | Margin and padding pairs are `[(5, 10), (5, 10), (0, 30)]`. |
+| C2 margin resets | `[20, 20]` | Both zero and zero-auto shorthands reset top margins to `[0, 0]`. |
+| C3 nested spacer | `1` spurious spacer | Zero extra spacers, one 300px minimum height. A genuine spacer receives no backdrop. |
+| C4 nested backdrop | `2` boxes and `nested trim Some(229)..Some(316)` | One box. The trim occupies y=209-218 on the 150px panel in fixture 15. |
+| C5 budgets | `100 gutter rows fell back to plain text` and `13` rows for seven icons | 100 rows render. All seven items and six gutters share one row. A separate 512-spacer limit bounds empty markup. |
+| C6 multi-run columns | `2` rows and `column starts Some(453) vs Some(526)` | One row with two columns. In fixture 15 both run from y=375 to 455 with 20px between them. |
+| C7 class precedence | `[Some(16711680), Some(255)]` for reversed class lists. Named colors gave white `Some(16777215)`. | Both lists yield blue `Some(255)` at 20px even with another rule for the first class later in the sheet. |
+| C8 trusted pictures | Already approved | The closed reader remains unchanged. More offers the sender command for trusted mail. |
+| R1 placement | `[(600, 0), (600, 0), (400, 2)]` | `[(600, 1), (600, 1), (400, 0)]`. The heading and columns in fixture 15 share x=686. |
+| R2 hidden child | `["", "Desktop"]` | Only `["Desktop"]` remains. |
+| R3 padding | `[(28, 0, 0), (0, 24, 32), (0, 4, 8)]` and `padding background 13681` | Margin, top and left padding are `[(0, 8, 0), (0, 0, 0), (0, 4, 8)]`. More than 25,000 pixels of the padded cell retain its background. |
+| R4 width cascade | `["End"]` | `["A", "B", "End"]` after stylesheet and inline width overrides. |
+| R5 malformed CSS | `["Paren", "Quote", "End"]` | Only `["End"]` remains after recovering a later display declaration. |
+| R6 picture cascade | `["cid:mobile", "cid:inline"]` | `["cid:desktop", "cid:important"]` for the media override and important class rule. |
+| R7 row direction | `("SKU", 0, 0)` | `("Arabic", 2, 2)` for the first displayed cell and the two right-aligned boxes. |
+| R8 backdrop and repeat | `backdrop 0` and repeat mode `3` | The backdrop remains visible below an opaque banner. Explicit repeat selects mode `0`. |
+| R9 Junk | `junk paragraph ink 0` | The non-link paragraph retains its authored ink in Junk. Link activation remains disabled. |
+
+A visual check of the intermediate implementation exposed another regression. The assertion `card corner at y=574 is #0050e0, expected white` also failed at y=712. Both corner probes now show white outside the rounded blue cards.
+
+## Earlier spacing and image geometry
+
+The following historical measurements compare `77f8e11` (renderer from `efe60bf`) with `56f2aa1`. The original pair of captures is available at `56f2aa1` under this same directory. The first version of the fixture baked black corners into the icon pixels and drew solid cells for badges. The expanded fixture uses transparent icons and two separate inline badge images. The pixel check samples the unpainted corners and gap.
 
 | Check | Baseline assertion or observation | New measurement |
 | --- | --- | --- |
@@ -22,9 +51,7 @@ The baseline at `77f8e11` uses the renderer from `efe60bf`. Both captures use th
 | Cell spacing | `icon group with cellspacing measured 120, expected 160` | 160px with white visible between the icons |
 | Heading | `missing heading margin, heading [(302, 323), (380, 567)], banner [(325, 379)]` | 18px clear between heading ink and artwork |
 
-[Shipping before](before/13-shipping.png) / [after](after/13-shipping.png) and [career before](before/14-weekly.png) / [after](after/14-weekly.png)
-
-## Review reproductions
+## Earlier review reproductions
 
 The first set of tests landed at `4597dba`, the second at `acfa3d0`. The middle column quotes failing values from the respective baseline runs. Where main already supplied a fix, the row records that result instead. The last column describes the passing checks.
 

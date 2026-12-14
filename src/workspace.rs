@@ -6669,22 +6669,30 @@ mod view_tests {
     #[test]
     fn neon_junk_and_backdrop_pixels() {
         use slint::ComponentHandle;
-        let mut v = View::new(false,&[("a",message("Dispatch","Studio","2026-12-09T09:00:00Z","<a@x>",""))]);
-        let ui=&v.ui;
-        ui.window().set_size(slint::PhysicalSize::new(1500,800));
+        let mut v = View::new(
+            false,
+            &[("a", message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", ""))],
+        );
+        let ui = &v.ui;
+        ui.window().set_size(slint::PhysicalSize::new(1500, 800));
         ui.show().unwrap();
-        let fixture=include_str!("../docs/design/rendering/fixtures/15-nested.html");
-        let src=fixture.split("url('").nth(1).unwrap().split('\'').next().unwrap();
-        let html=crate::provider::mime::picture_html(&format!(r##"<table width="500"><tr><td background="{src}"><div style="background:#eee">Banner</div><p>Body</p></td></tr>
-        <tr><td style="line-height:30px;color:#bb1155;background-color:#ddeeff;padding-top:18px;padding-bottom:12px;padding-right:30px">Ordinary text</td></tr></table>"##));
-        crate::pictures::render_local(&mut v.w,ui,&html);
+        let fixture = include_str!("../docs/design/rendering/fixtures/15-nested.html");
+        let src = fixture.split("url('").nth(1).unwrap().split('\'').next().unwrap();
+        let html = crate::provider::mime::picture_html(&format!(
+            r##"<table width="500"><tr><td background="{src}"><div style="background:#eee">Banner</div><p>Body</p></td></tr>
+            <tr><td style="line-height:30px;color:#bb1155;background-color:#ddeeff;padding-top:18px;padding-bottom:12px;padding-right:30px">Ordinary text</td></tr></table>"##
+        ));
+        crate::pictures::render_local(&mut v.w, ui, &html);
         ui.set_junk_message(true);
-        let buf=ui.window().take_snapshot().unwrap();
-        let count=|rgb:[u8;3]|buf.as_bytes().chunks_exact(4).filter(|px|px[..3]==rgb).count();
-        let art=count([255,204,102]);
-        let ink=count([187,17,85]);
-        let paper=count([221,238,255]);
-        assert!(art>0 && ink>0 && paper>25000,"backdrop {art}, junk paragraph ink {ink}, padding background {paper}");
+        let buf = ui.window().take_snapshot().unwrap();
+        let count = |rgb: [u8; 3]| buf.as_bytes().chunks_exact(4).filter(|px| px[..3] == rgb).count();
+        let art = count([255, 204, 102]);
+        let ink = count([187, 17, 85]);
+        let paper = count([221, 238, 255]);
+        assert!(
+            art > 0 && ink > 0 && paper > 25000,
+            "backdrop {art}, junk paragraph ink {ink}, padding background {paper}"
+        );
         ui.hide().unwrap();
     }
 
@@ -6757,14 +6765,35 @@ mod view_tests {
                 .unwrap();
             }
             if name == "15-nested" {
-                let lines = |rgb: [u8;3]| buf.as_bytes().chunks_exact(4 * buf.width() as usize)
-                    .enumerate().filter_map(|(y,line)| line.chunks_exact(4).skip(630).any(|c| c[..3]==rgb).then_some(y))
-                    .collect::<Vec<_>>();
-                let trim = lines([0xff,0xcc,0x66]);
-                let article = lines([0xd4,0xed,0xdf]);
-                let aside = lines([0xe5,0xed,0xff]);
-                if trim.is_empty() || trim.last().unwrap()-trim[0]>10 || article.is_empty() || article!=aside {
-                    failures.push(format!("nested trim {:?}..{:?}, column starts {:?} vs {:?}", trim.first(),trim.last(),article.first(),aside.first()));
+                let lines = |rgb: [u8; 3]| {
+                    buf.as_bytes()
+                        .chunks_exact(4 * buf.width() as usize)
+                        .enumerate()
+                        .filter_map(|(y, line)| line.chunks_exact(4).skip(630).any(|c| c[..3] == rgb).then_some(y))
+                        .collect::<Vec<_>>()
+                };
+                let trim = lines([0xff, 0xcc, 0x66]);
+                let article = lines([0xd4, 0xed, 0xdf]);
+                let aside = lines([0xe5, 0xed, 0xff]);
+                let left = |y: usize, rgb: [u8; 3]| {
+                    buf.as_bytes()
+                        .chunks_exact(4 * buf.width() as usize)
+                        .nth(y)
+                        .and_then(|line| line.chunks_exact(4).position(|px| px[..3] == rgb))
+                };
+                if trim.is_empty()
+                    || trim.last().unwrap() - trim[0] > 10
+                    || article.is_empty()
+                    || article != aside
+                    || left(article[0], [0xd4, 0xed, 0xdf]) != left(trim[0], [0x78, 0x41, 0x20])
+                {
+                    failures.push(format!(
+                        "nested trim {:?}..{:?}, column starts {:?} vs {:?}",
+                        trim.first(),
+                        trim.last(),
+                        article.first(),
+                        aside.first()
+                    ));
                 }
             }
             if columns {
@@ -6892,6 +6921,14 @@ mod view_tests {
                     }
                 } else {
                     let cards = bands(0x0050e0, 845, 855);
+                    for &(top, _) in &cards {
+                        if pixel(816, top) != 0xffffff {
+                            failures.push(format!(
+                                "card corner at y={top} is #{:06x}, expected white",
+                                pixel(816, top)
+                            ));
+                        }
+                    }
                     let pills = bands(0x002a73, 1010, 1100);
                     let badges = bands(0x192b39, 920, 1190);
                     if cards.len() != 2 || cards[1].0 - cards[0].1 - 1 < 12 {

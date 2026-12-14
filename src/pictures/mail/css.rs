@@ -5,6 +5,8 @@ use std::collections::HashMap;
 pub(super) fn color(value: &str) -> Option<u32> {
     match value {
         "white" => Some(0xffffff),
+        "red" => Some(0xff0000),
+        "blue" => Some(0x0000ff),
         "black" => Some(0),
         s => {
             let hex = s.strip_prefix('#')?;
@@ -105,7 +107,7 @@ fn property(name: &str, value: &str) -> Option<String> {
         "text-decoration" if matches!(v, "none" | "underline") => Some(value),
         "valign" | "vertical-align" if matches!(v, "top" | "middle" | "bottom") => Some(value),
         "margin" if matches!(v, "auto" | "0 auto" | "0px auto" | "0 auto 0") => Some("auto".into()),
-        "margin" if v != "0" => {
+        "margin" => {
             let parts = v
                 .split_ascii_whitespace()
                 .take(4)
@@ -122,10 +124,18 @@ fn property(name: &str, value: &str) -> Option<String> {
         "align" | "text-align" if matches!(v, "left" | "right" | "center") => Some(value),
         "padding-left" => Some(format!("{}px", number(v)?.min(48))),
         "padding" => {
-            let mut sizes = v.split_ascii_whitespace();
-            let vertical = number(sizes.next()?)?.min(32);
-            let horizontal = sizes.next().and_then(number).unwrap_or(vertical).min(40);
-            Some(format!("{vertical}px {horizontal}px"))
+            let sizes = v
+                .split_ascii_whitespace()
+                .take(4)
+                .enumerate()
+                .map(|(i, part)| {
+                    Some(format!(
+                        "{}px",
+                        number(part)?.min(if i % 2 == 0 { 32 } else { 40 })
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            (!sizes.is_empty()).then(|| sizes.join(" "))
         }
         "width" if v.ends_with('%') => Some(format!("{}%", number(v.strip_suffix('%')?)?.min(100))),
         "max-width" | "width" | "height" => Some(number(v)?.min(1200).to_string()),
@@ -136,12 +146,23 @@ fn property(name: &str, value: &str) -> Option<String> {
 }
 
 fn declarations(css: &str) -> String {
+    parse_declarations(css, false)
+}
+
+fn parse_declarations(css: &str, recover: bool) -> String {
     let mut out = Vec::new();
     let mut start = 0;
     let mut parens = 0usize;
     let mut quote = None;
     let mut escaped = false;
     for (end, ch) in css.char_indices().chain(std::iter::once((css.len(), ';'))) {
+        // Only retry the malformed tail. Valid quoted strings and data URIs
+        // retain all of their semicolons during the normal pass.
+        if recover && ch == ';' {
+            quote = None;
+            escaped = false;
+            parens = 0;
+        }
         if escaped {
             escaped = false;
             continue;
@@ -207,6 +228,17 @@ fn declarations(css: &str) -> String {
             _ => {}
         }
     }
+    if !recover && start < css.len() && out.len() < 24 {
+        if let Some((_, tail)) = css[start..].split_once(';') {
+            let rest = parse_declarations(tail, true);
+            out.extend(
+                rest.split(';')
+                    .take(24 - out.len())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+    }
     out.join(";")
 }
 
@@ -241,9 +273,46 @@ fn desktop_media(query: &str) -> bool {
     })
 }
 
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct Stylesheet {
+    // The merged values enforce the per-selector byte budget. Ranges
+    // preserve the order of interleaved rules for multi-class elements.
+    values: HashMap<String, String>,
+    order: HashMap<String, Vec<(usize, std::ops::Range<usize>)>>,
+    sequence: usize,
+}
+
+impl std::ops::Deref for Stylesheet {
+    type Target = HashMap<String, String>;
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+
+impl Stylesheet {
+    fn matching(&self, names: &str) -> String {
+        let mut parts = Vec::new();
+        for name in names.split_ascii_whitespace().take(8) {
+            if let Some(ranges) = self.order.get(name) {
+                let value = &self.values[name];
+                for (order, range) in ranges {
+                    parts.push((*order, &value[range.clone()]));
+                }
+            }
+        }
+        parts.sort_unstable_by_key(|p| p.0);
+        parts.dedup_by_key(|p| p.0);
+        parts
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+}
+
 // Keep the desktop variant stable while the pane resizes. Narrow panes
 // shrink the desktop column. Do not leak nested mobile overrides.
-fn rules(css: &str, result: &mut HashMap<String, String>, media: bool) {
+fn rules(css: &str, result: &mut Stylesheet, media: bool) {
     let mut rest = css;
     while let Some((selector, body)) = rest.split_once('{') {
         let mut depth = 1;
@@ -290,18 +359,27 @@ fn rules(css: &str, result: &mut HashMap<String, String>, media: bool) {
             } else {
                 format!("@{}", name.to_ascii_lowercase())
             };
-            let style = result.entry(key).or_default();
+            let style = result.values.entry(key.clone()).or_default();
             if style.len() + supported.len() + usize::from(!style.is_empty()) <= 384 {
                 if !style.is_empty() {
                     style.push(';')
                 }
+                let start = style.len();
                 style.push_str(&supported);
+                if s.starts_with('.') {
+                    result
+                        .order
+                        .entry(key)
+                        .or_default()
+                        .push((result.sequence, start..style.len()));
+                    result.sequence += 1;
+                }
             }
         }
     }
 }
 
-pub(crate) fn classes(html: &str) -> HashMap<String, String> {
+pub(crate) fn classes(html: &str) -> Stylesheet {
     const CSS_LIMIT: usize = 32 * 1024;
     let mut css = String::new();
     let mut inside = false;
@@ -314,7 +392,7 @@ pub(crate) fn classes(html: &str) -> HashMap<String, String> {
         }
         _ => (),
     });
-    let mut result = HashMap::new();
+    let mut result = Stylesheet::default();
     let mut clean = String::new();
     let mut rest = css.as_str();
     while let Some((prefix, comment)) = rest.split_once("/*") {
@@ -326,25 +404,36 @@ pub(crate) fn classes(html: &str) -> HashMap<String, String> {
     result
 }
 
-pub(crate) fn attribute(
-    classes: &HashMap<String, String>,
-    name: &str,
-    value: &str,
-) -> Option<String> {
+pub(crate) fn attribute(classes: &Stylesheet, name: &str, value: &str) -> Option<String> {
     let attr = match name {
         "background" => picture_id(value)?,
         "alt" => value.chars().take(160).collect(),
         "style" => declarations(value),
-        "class" => value
-            .split_ascii_whitespace()
-            .take(8)
-            .filter_map(|c| classes.get(c))
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join(";"),
+        "class" => classes.matching(value),
         _ => property(name, value)?,
     };
     (!attr.is_empty() && attr.len() <= 6144).then_some(attr)
+}
+
+/// Apply reader declarations in increasing precedence. Matching class rules
+/// have already been sorted by stylesheet order during sanitization.
+pub(super) fn cascade<'a>(
+    tag: &'a html5ever::tokenizer::Tag,
+    mut set: impl FnMut(&'a str, &'a str),
+) {
+    for important in [false, true] {
+        for key in ["data-reader", "class", "style"] {
+            if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == key) {
+                for rule in a.value.split(';') {
+                    if let Some((k, v)) = rule.split_once(':') {
+                        if important == v.ends_with("!important") {
+                            set(k, v.trim_end_matches("!important"));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn background(tag: &html5ever::tokenizer::Tag) -> Option<String> {
@@ -352,19 +441,16 @@ pub(crate) fn background(tag: &html5ever::tokenizer::Tag) -> Option<String> {
     if tag.kind != StartTag || !matches!(&*tag.name, "table" | "td" | "div" | "th") {
         return None;
     }
-    let mut encoded = None;
-    for key in ["background", "data-reader", "class", "style"] {
-        if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == key) {
-            if key == "background" {
-                encoded = Some(a.value.as_ref())
-            } else if let Some(id) = a.value.split(';').find_map(|rule| {
-                rule.strip_prefix("picture:")
-                    .map(|s| s.trim_end_matches("!important"))
-            }) {
-                encoded = Some(id)
-            }
+    let mut encoded = tag
+        .attrs
+        .iter()
+        .find(|a| &*a.name.local == "background")
+        .map(|a| a.value.as_ref());
+    cascade(tag, |k, v| {
+        if k == "picture" {
+            encoded = Some(v)
         }
-    }
+    });
     let src = String::from_utf8(
         base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(encoded?)

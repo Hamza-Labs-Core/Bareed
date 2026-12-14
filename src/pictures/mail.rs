@@ -16,9 +16,20 @@ pub(super) struct Style {
     table_placement: i32,
     table_paper: Option<u32>,
     rtl: bool,
+    row_rtl: bool,
+    zero_width: bool,
+    repeat_set: bool,
+    cell_backdrop: usize,
+    cell_repeat: i32,
     align_set: bool,
     table_padding: i32,
     spacing: i32,
+    frame: Option<Frame>,
+    owner: usize,
+    pad_bottom: i32,
+    pad_right: i32,
+    cell_pad_bottom: i32,
+    cell_pad_right: i32,
     cell_pad_x: i32,
     cell_pad_y: i32,
     cell_border: i32,
@@ -102,9 +113,9 @@ impl Style {
             "margin-bottom" => self.after = number(value).unwrap_or(0),
             "margin-left" => self.left = number(value).unwrap_or(0),
             "margin-right" => self.right = number(value).unwrap_or(0),
-            "padding-top" => self.before += number(value).unwrap_or(0),
-            "padding-bottom" => self.after += number(value).unwrap_or(0),
-            "padding-right" => self.right += number(value).unwrap_or(0),
+            "padding-top" => self.vertical = number(value).unwrap_or(0),
+            "padding-bottom" => self.pad_bottom = number(value).unwrap_or(0),
+            "padding-right" => self.pad_right = number(value).unwrap_or(0),
             "display" => {
                 self.display_none = value == "none";
                 self.inline_box = value == "inline-block";
@@ -143,6 +154,7 @@ impl Style {
                 }
             }
             "background-repeat" => {
+                self.repeat_set = true;
                 self.repeat = match value {
                     "repeat-x" => 1,
                     "repeat-y" => 2,
@@ -158,8 +170,8 @@ impl Style {
                     _ => 0,
                 }
             }
-            "margin" if value == "auto" => self.centered = true,
             "margin" => {
+                self.centered = value == "auto";
                 let mut vals = value.split_ascii_whitespace().filter_map(number);
                 self.before = vals.next().unwrap_or(0);
                 self.right = vals.next().unwrap_or(self.before);
@@ -172,22 +184,23 @@ impl Style {
             "padding" => {
                 let mut dims = value.split_ascii_whitespace();
                 self.vertical = dims.next().and_then(number).unwrap_or(0).min(32);
-                self.authored_padding = self.vertical != 0;
-                self.horizontal = dims
+                self.pad_right = dims
                     .next()
                     .and_then(number)
                     .unwrap_or(self.vertical)
                     .min(40);
+                self.pad_bottom = dims.next().and_then(number).unwrap_or(self.vertical);
+                self.horizontal = dims.next().and_then(number).unwrap_or(self.pad_right);
             }
             "width" if value.ends_with('%') => {
                 self.percent = number(value.trim_end_matches('%')).unwrap_or(0).min(100);
                 self.width = 0;
-                self.hidden |= self.percent == 0
+                self.zero_width = self.percent == 0
             }
             "width" => {
                 self.width = number(value).unwrap_or(0).min(1200);
                 self.percent = 0;
-                self.hidden |= self.width == 0;
+                self.zero_width = self.width == 0;
             }
             "height" => self.height = number(value).unwrap_or(0).min(1200),
             _ => (),
@@ -205,6 +218,17 @@ impl Style {
         self.collapsed = false;
         self.clipped = false;
         self.display_none = false;
+        self.zero_width = false;
+        self.repeat_set = false;
+        self.before = 0;
+        self.after = 0;
+        self.left = 0;
+        self.right = 0;
+        self.horizontal = 0;
+        self.vertical = 0;
+        self.pad_bottom = 0;
+        self.pad_right = 0;
+        self.authored_padding = false;
         self.radius = 0;
         self.button = false;
         self.border = 0;
@@ -216,6 +240,8 @@ impl Style {
         if matches!(name, "td" | "th") && self.table_padding > 0 {
             self.vertical = self.table_padding;
             self.horizontal = self.table_padding;
+            self.pad_right = self.table_padding;
+            self.pad_bottom = self.table_padding;
         }
         self.max_width = 0;
         self.centered = false;
@@ -233,7 +259,8 @@ impl Style {
             self.inline_box = false;
         }
         if name == "p" {
-            self.vertical = self.vertical.max(4)
+            self.vertical = 4;
+            self.pad_bottom = 4;
         }
         if matches!(name, "h1" | "h2" | "h3") {
             self.size = match name {
@@ -259,23 +286,15 @@ impl Style {
             }
             self.set(&attr.name.local, &attr.value);
         }
-        for important in [false, true] {
-            for key in ["data-reader", "class", "style"] {
-                if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == key) {
-                    for rule in a.value.split(';') {
-                        if let Some((k, v)) = rule.split_once(':') {
-                            if important == v.ends_with("!important") {
-                                self.set(k, v.trim_end_matches("!important"))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.hidden |= self.display_none;
+        css::cascade(tag, |k, v| self.set(k, v));
+        self.authored_padding = self.horizontal != 0
+            || self.pad_right != 0
+            || self.vertical != if name == "p" { 4 } else { 0 }
+            || self.pad_bottom != if name == "p" { 4 } else { 0 };
+        self.hidden |= self.display_none || self.zero_width;
         if self.bg != parent_bg {
             self.backdrop = 0;
-        } else if self.backdrop != 0 && self.repeat == 0 {
+        } else if self.backdrop != 0 && !self.repeat_set {
             self.repeat = parent_repeat;
         }
         if matches!(name, "table" | "div") {
@@ -294,8 +313,8 @@ impl Style {
                 self.placement = 1
             } else if let Some(align) = box_align {
                 self.placement = align
-            } else if name == "table" || limit.is_some() {
-                self.placement = self.align
+            } else if self.percent != 100 && (name == "table" || limit.is_some() || self.rtl) {
+                self.placement = if self.rtl { 2 } else { 0 }
             }
             if name == "table" {
                 self.table_fill = limit.is_some() || self.percent > 0;
@@ -308,9 +327,12 @@ impl Style {
         }
         if name == "tr" {
             self.table_paper = self.bg;
+            self.row_rtl = self.rtl;
         }
         if matches!(name, "td" | "th") {
             self.cell_pad_x = self.horizontal;
+            self.cell_pad_right = self.pad_right;
+            self.cell_pad_bottom = self.pad_bottom;
             self.cell_pad_y = self.vertical;
             self.cell_border = self.border;
             self.cell_stroke = self.stroke;
@@ -341,8 +363,8 @@ impl Style {
             self.cell_bg = self.bg;
             self.cell_width = self.width;
         }
-        if self.button && self.align == 1 {
-            self.placement = 1;
+        if self.button {
+            self.placement = self.align;
         }
         self
     }
@@ -379,15 +401,125 @@ fn ink(style: Style, paper: u32) -> slint::Color {
     slint::Color::from_argb_encoded(rgb | 0xff000000)
 }
 
-// Keep inline markup together. At block boundaries close and reopen the
-// ancestors so an image inside a link cannot orphan the following text.
+/// A cell enclosing a nested table owns a single surface behind all its rows.
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    cell: usize,
+    height: i32,
+    backdrop: usize,
+    repeat: i32,
+    paper: Option<u32>,
+    placement: i32,
+    column: i32,
+    padding: [i32; 4],
+    valign: i32,
+}
+
+// The parser knows the actual boundaries only at close, after hidden children,
+// empty wrappers and nested tables have all been processed.
+fn finish_box(blocks: &mut [Block], owner: Style, cell: bool) {
+    let mut content = blocks.iter().filter(|b| !b.style.is_backdrop);
+    let Some(first) = content.next() else { return };
+    let nested = cell && first.style.table != owner.table;
+    let container = cell && !nested && content.next().is_some();
+    let frame = (nested && (owner.backdrop != 0 || owner.cell_height != 0)).then_some(Frame {
+        cell: owner.cell,
+        height: owner.cell_height,
+        backdrop: owner.backdrop,
+        repeat: owner.repeat,
+        paper: owner.bg,
+        placement: owner.table_placement,
+        column: owner.table_column,
+        padding: [
+            owner.vertical,
+            owner.pad_right,
+            owner.pad_bottom,
+            owner.horizontal,
+        ],
+        valign: owner.valign,
+    });
+    let mut content = blocks
+        .iter_mut()
+        .filter(|b| !b.style.is_backdrop)
+        .peekable();
+    let mut first = true;
+    while let Some(block) = content.next() {
+        let s = &mut block.style;
+        let last = content.peek().is_none();
+        if let Some(frame) = frame {
+            s.frame = Some(frame);
+            if s.backdrop == owner.backdrop {
+                s.backdrop = 0;
+            }
+            if s.cell_backdrop == owner.backdrop {
+                s.cell_backdrop = 0;
+            }
+            if s.bg == owner.bg {
+                s.cell_bg = None;
+                s.table_paper = None;
+            }
+        }
+        // Multi-run cells get their insets once on the enclosing surface.
+        if s.owner == owner.owner {
+            if !first {
+                s.before = 0;
+                s.vertical = 0;
+            }
+            if !last {
+                s.after = 0;
+                s.pad_bottom = 0;
+            }
+            if container {
+                s.vertical = 0;
+                s.horizontal = 0;
+                s.pad_bottom = 0;
+                s.pad_right = 0;
+            }
+        } else {
+            if first {
+                s.before += owner.before;
+            }
+            if last {
+                s.after += owner.after;
+            }
+            s.left += owner.left;
+            s.right += owner.right;
+            if !container && frame.is_none() {
+                if first {
+                    s.vertical = s.vertical.max(owner.vertical);
+                }
+                if last {
+                    s.pad_bottom = s.pad_bottom.max(owner.pad_bottom);
+                }
+                s.horizontal += owner.horizontal;
+                s.pad_right += owner.pad_right;
+                s.authored_padding |= owner.authored_padding;
+            }
+        }
+        first = false;
+    }
+}
+
+struct OpenBox {
+    name: String,
+    open: String,
+    style: Style,
+    boundary: bool,
+    start: usize,
+    hidden_child: bool,
+}
+
+// Close and reopen inline markup at block boundaries so an image inside
+// a link cannot orphan the following text.
 #[derive(Default)]
 struct Flow {
     table: usize,
     run: Option<Style>,
     active_link: String,
     link: String,
-    stack: Vec<(String, String, Style, bool)>,
+    stack: Vec<OpenBox>,
+    owner: usize,
+    spacers: usize,
     html: String,
     blocks: Vec<Block>,
     bytes: usize,
@@ -398,10 +530,20 @@ struct Flow {
 }
 impl Flow {
     fn current(&self) -> Style {
-        self.stack.last().map(|f| f.2).unwrap_or_default()
+        self.stack.last().map(|f| f.style).unwrap_or_default()
+    }
+    fn hidden_child(&mut self) {
+        if let Some(cell) = self
+            .stack
+            .iter_mut()
+            .rev()
+            .find(|b| matches!(b.name.as_str(), "td" | "th"))
+        {
+            cell.hidden_child = true;
+        }
     }
     fn flush(&mut self, image: Option<(&str, Style)>) -> Option<()> {
-        for (name, _, _, _) in self.stack.iter().rev() {
+        for OpenBox { name, .. } in self.stack.iter().rev() {
             self.html.push_str(&format!("</{name}>"))
         }
         self.bytes += self.html.len();
@@ -446,11 +588,11 @@ impl Flow {
         }
         // Enough for a 35 x 4 newsletter with pictures, still bounded
         // independently of the aggregate text and image decode limits.
-        if self.blocks.len() > 256 {
+        if self.blocks.len() - self.spacers > 256 {
             return None;
         }
         self.html.clear();
-        for (_, open, _, _) in &self.stack {
+        for OpenBox { open, .. } in &self.stack {
             self.html.push_str(open)
         }
         Some(())
@@ -477,8 +619,11 @@ impl Flow {
             Token::TagToken(tag) => {
                 let name = &*tag.name;
                 if name == "img" {
-                    let image = self.current().child(&tag);
+                    let mut image = self.current().child(&tag);
+                    self.owner += 1;
+                    image.owner = self.owner;
                     if image.hidden {
+                        self.hidden_child();
                         return Some(());
                     }
                     if let Some(src) = super::source(&tag).filter(|_| self.images < super::COUNT) {
@@ -497,6 +642,11 @@ impl Flow {
                         return None;
                     }
                     let mut style = self.current().child(&tag);
+                    self.owner += 1;
+                    style.owner = self.owner;
+                    if style.hidden {
+                        self.hidden_child();
+                    }
                     if !style.hidden && self.images < super::COUNT {
                         if let Some(src) = background(&tag) {
                             self.images += 1;
@@ -525,6 +675,8 @@ impl Flow {
                     if matches!(name, "td" | "th") {
                         self.cell += 1;
                         style.cell = self.cell;
+                        style.cell_backdrop = style.backdrop;
+                        style.cell_repeat = style.repeat;
                     }
                     let boundary = matches!(
                         name,
@@ -558,33 +710,53 @@ impl Flow {
                     }
                     open.push('>');
                     self.html.push_str(&open);
-                    self.stack.push((name.into(), open, style, boundary));
+                    self.stack.push(OpenBox {
+                        name: name.into(),
+                        open,
+                        style,
+                        boundary,
+                        start: self.blocks.len(),
+                        hidden_child: false,
+                    });
                 } else {
-                    if self.stack.last()?.3 {
+                    if self.stack.last()?.boundary {
                         self.flush(None)?
                     }
                     if name == "a" {
                         self.active_link.clear()
                     }
-                    if matches!(name, "td" | "th") {
-                        let style = self.current();
-                        if !style.hidden
-                            && (style.cell_height > 0 || style.cell_width > 0)
-                            && self
-                                .blocks
-                                .last()
-                                .is_none_or(|b| b.style.cell != style.cell)
-                        {
-                            self.blocks.push(Block {
-                                style: Style {
-                                    spacer: true,
-                                    ..style
-                                },
-                                ..Block::plain(String::new())
-                            });
+                    let OpenBox {
+                        style,
+                        boundary,
+                        start,
+                        hidden_child,
+                        ..
+                    } = self.stack.pop()?;
+                    let cell = matches!(name, "td" | "th");
+                    if cell
+                        && !hidden_child
+                        && !style.hidden
+                        && (style.cell_height > 0 || style.cell_width > 0)
+                        && self.blocks.len() == start
+                    {
+                        // Bound empty markup independently of real content.
+                        self.spacers += 1;
+                        if self.spacers > 512 {
+                            return None;
                         }
+                        self.blocks.push(Block {
+                            style: Style {
+                                spacer: true,
+                                backdrop: 0,
+                                repeat: 0,
+                                ..style
+                            },
+                            ..Block::plain(String::new())
+                        });
                     }
-                    self.stack.pop()?;
+                    if boundary {
+                        finish_box(&mut self.blocks[start..], style, cell);
+                    }
                     self.html.push_str(&format!("</{name}>"));
                 }
             }
@@ -639,6 +811,10 @@ pub(crate) fn uses_layout(html: &str) -> bool {
                         || style.bg.is_some()
                         || style.fg.is_some()
                         || style.align != 0
+                        || style.before != 0
+                        || style.after != 0
+                        || style.left != 0
+                        || style.right != 0
                         || style.horizontal != 0
                         || style.leading > 0
                         || style.leading_pct > 0
@@ -772,6 +948,7 @@ fn cell(b: Block, share: f32) -> crate::BodyCell {
         align: style.align,
         background: style
             .bg
+            .filter(|bg| !style.frame.is_some_and(|f| f.paper == Some(*bg)))
             .map(|rgb| slint::Color::from_argb_encoded(rgb | 0xff000000))
             .unwrap_or_default(),
         light: ink(style, 0xffffff),
@@ -780,17 +957,203 @@ fn cell(b: Block, share: f32) -> crate::BodyCell {
         button: style.button,
         pad_x: style.horizontal,
         pad_y: style.vertical,
+        pad_bottom: style.pad_bottom,
+        pad_right: style.pad_right,
         image_width: width,
         share,
     }
 }
 
-// Only combine simple cells. Multi-paragraph or nested cells stay in
-// document order at full width rather than squeezing content into columns.
+fn render_column(
+    col: Vec<Block>,
+    share: f32,
+    backdrops: &HashMap<usize, slint::Image>,
+) -> (crate::BodyCell, crate::MailParts) {
+    let s = col[0].style;
+    let stacked = col.len() > 1;
+    let mut runs = Vec::with_capacity(col.len());
+    for (index, b) in col.into_iter().enumerate() {
+        let run = b.style;
+        let mut value = cell(b, share);
+        if stacked {
+            if index > 0 {
+                value.cell_height = 0;
+            }
+            if run.bg == run.cell_bg {
+                value.background = Default::default();
+            }
+            if !run.button && value.picture.size().width == 0 && run.radius == run.cell_radius {
+                value.radius = 0;
+            }
+        } else if run.cell_border > 0 && value.border == 0 {
+            value.border = run.cell_border;
+            value.stroke = paint(run.cell_stroke);
+        }
+        if index == 0 {
+            if let Some(image) = backdrops.get(&run.backdrop) {
+                value.backdrop = image.clone();
+            }
+        }
+        runs.push(value);
+    }
+    if stacked {
+        let mut head = runs[0].clone();
+        head.background = paint(s.cell_bg);
+        head.backdrop = backdrops.get(&s.cell_backdrop).cloned().unwrap_or_default();
+        head.repeat = s.cell_repeat;
+        head.radius = s.cell_radius;
+        head.border = s.cell_border;
+        head.stroke = paint(s.cell_stroke);
+        head.pad_x = s.cell_pad_x;
+        head.pad_y = s.cell_pad_y;
+        head.pad_right = s.cell_pad_right;
+        head.pad_bottom = s.cell_pad_bottom;
+        head.button = false;
+
+        let model = crate::workspace::model(runs);
+        (head, crate::MailParts { runs: model })
+    } else {
+        (runs.pop().unwrap(), crate::MailParts::default())
+    }
+}
+
+type ColumnWidths = HashMap<(usize, usize), Vec<i32>>;
+
+fn render_line(
+    mut row: Vec<Vec<Block>>,
+    columns: &mut ColumnWidths,
+    backdrops: &HashMap<usize, slint::Image>,
+    is_first: bool,
+    previous_bg: Option<u32>,
+) -> (crate::BodyBlock, crate::MailLine) {
+    let frame = row[0][0].style.frame;
+    let style = row[0][0].style;
+    let count = row.len();
+    if count > 1 && style.table_fill {
+        let widths = columns
+            .entry((style.table, count))
+            .or_insert_with(|| vec![0; count]);
+        for (col, width) in row.iter_mut().zip(widths) {
+            let percent = &mut col[0].style.percent;
+            if *percent > 0 {
+                *width = *percent;
+            } else {
+                *percent = *width;
+            }
+        }
+    }
+    let specified: i32 = row.iter().map(|c| c[0].style.percent).sum();
+    let auto = row
+        .iter()
+        .filter(|c| c[0].style.percent == 0 && !c[0].style.spacer)
+        .count();
+    let mut heads = vec![];
+    let mut parts = vec![];
+    let mut single_stack = None;
+    for col in row {
+        let s = col[0].style;
+        let share = if s.spacer && count > 1 {
+            0.
+        } else if specified > 0 && specified <= 100 && (auto == 0 || specified < 100) {
+            if s.percent > 0 {
+                s.percent as f32 / if auto == 0 { specified as f32 } else { 100. }
+            } else {
+                (100 - specified) as f32 / (100 * auto) as f32
+            }
+        } else {
+            1. / count as f32
+        };
+        let stacked = col.len() > 1;
+        let (head, part) = render_column(col, share, backdrops);
+        if count == 1 && stacked {
+            single_stack = Some(part.runs.clone());
+        }
+        heads.push(head);
+        parts.push(part);
+    }
+    if style.row_rtl {
+        heads.reverse();
+        parts.reverse();
+    }
+    let placement = if count > 1 {
+        style.table_placement
+    } else {
+        style.placement
+    };
+    let compact = if count > 1 {
+        specified == 0 && !style.table_fill
+    } else {
+        single_stack.is_none() && (style.button || style.cell_width > 0)
+    };
+    let paper = if single_stack.is_some() {
+        None
+    } else if count > 1 {
+        style.table_paper
+    } else if style.button || style.radius > 0 || style.before > 0 || style.after > 0 {
+        style.outer
+    } else {
+        None
+    };
+    let gap = if style.row != 0 {
+        style.spacing
+    } else if is_first || (style.bg.is_some() && style.bg == previous_bg) {
+        0
+    } else {
+        6
+    };
+    let stacked = single_stack.is_some();
+    let frame_cell = frame.map(|f| crate::BodyCell {
+        cell_height: f.height,
+        repeat: f.repeat,
+        backdrop: backdrops.get(&f.backdrop).cloned().unwrap_or_default(),
+        valign: f.valign,
+        ..Default::default()
+    });
+    let heads = crate::workspace::model(heads);
+    let summary = if let Some(c) = frame_cell {
+        crate::workspace::model(vec![c])
+    } else {
+        single_stack.unwrap_or_else(|| heads.clone())
+    };
+    let band = crate::BodyBlock {
+        inset_x: frame.map_or(if stacked { style.cell_pad_x } else { 0 }, |f| f.padding[3]),
+        inset_y: frame.map_or(if stacked { style.cell_pad_y } else { 0 }, |f| f.padding[0]),
+        inset_bottom: frame.map_or(0, |f| f.padding[2]),
+        inset_right: frame.map_or(0, |f| f.padding[1]),
+        framed: frame.is_some(),
+        border: style.table_border,
+        stroke: paint(style.table_stroke),
+        column: frame.map_or(
+            if count > 1 {
+                style.table_column
+            } else {
+                style.column
+            },
+            |f| f.column,
+        ),
+        placement: frame.map_or(placement, |f| f.placement),
+        compact,
+        paper: paint(frame.map_or(paper, |f| f.paper)),
+        gap,
+        cells: summary,
+        ..Default::default()
+    };
+    let line = crate::MailLine {
+        cells: heads,
+        parts: crate::workspace::model(parts),
+        spacing: style.spacing,
+        placement,
+        compact,
+    };
+    (band, line)
+}
+
+/// A row owns columns. A column owns its runs, including multiline text,
+/// and a nested table can share one enclosing background across rows.
 pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
     let mut out = vec![];
     let mut previous_bg = None;
-    let mut columns: HashMap<(usize, usize), Vec<i32>> = HashMap::new();
+    let mut columns = ColumnWidths::new();
     // Backdrops go through the same worker, budget and permission checks as img.
     let mut backdrops = HashMap::new();
     for b in blocks.iter().filter(|b| b.style.is_backdrop) {
@@ -810,139 +1173,68 @@ pub(crate) fn rows(blocks: Vec<Block>) -> Vec<crate::BodyBlock> {
         })
         .peekable();
     while let Some(b) = blocks.next() {
-        let row = b.style.row;
-        let mut group = vec![b];
-        while row != 0 && blocks.peek().is_some_and(|b| b.style.row == row) {
-            group.push(blocks.next().unwrap());
+        let frame = b.style.frame;
+        let mut first = Some(b);
+        let mut lines = vec![];
+        let mut outer = None;
+        while let Some(b) = first.take() {
+            let row = b.style.row;
+            let mut group = vec![b];
+            while row != 0 && blocks.peek().is_some_and(|b| b.style.row == row) {
+                group.push(blocks.next().unwrap());
+            }
+            let badges = group
+                .iter()
+                .all(|b| b.style.inline_box && b.pixels.is_some());
+            let mut cols: Vec<Vec<Block>> = Vec::new();
+            for b in group {
+                if !badges {
+                    if let Some(col) = cols
+                        .last_mut()
+                        .filter(|col| col[0].style.cell == b.style.cell)
+                    {
+                        col.push(b);
+                        continue;
+                    }
+                }
+                cols.push(vec![b]);
+            }
+            let limit = if cols.iter().filter(|col| !col[0].style.spacer).count() > 12 {
+                1
+            } else {
+                cols.len()
+            };
+            let mut remaining = cols.into_iter();
+            while remaining.len() > 0 {
+                let row: Vec<_> = remaining.by_ref().take(limit).collect();
+                let style = row[0][0].style;
+                let (band, line) =
+                    render_line(row, &mut columns, &backdrops, out.is_empty(), previous_bg);
+                lines.push(line);
+                if frame.is_none() {
+                    out.push(crate::BodyBlock {
+                        lines: crate::workspace::model(std::mem::take(&mut lines)),
+                        ..band
+                    });
+                } else if outer.is_none() {
+                    outer = Some(band);
+                }
+                previous_bg = style.bg;
+            }
+            if let Some(f) = frame {
+                if blocks
+                    .peek()
+                    .is_some_and(|b| b.style.frame.is_some_and(|next| next.cell == f.cell))
+                {
+                    first = blocks.next();
+                }
+            }
         }
-        // Keep adjacent inline badges together. A multi-run cell otherwise
-        // owns one box, regardless of how many paragraphs it contains.
-        let horizontal = group.len() <= 12
-            && (group.windows(2).all(|p| p[0].style.cell != p[1].style.cell)
-                || group
-                    .iter()
-                    .all(|b| b.style.inline_box && b.pixels.is_some()));
-        let mut group = group.into_iter().peekable();
-        while let Some(first) = group.next() {
-            let style = first.style;
-            let mut runs = vec![first];
-            while group
-                .peek()
-                .is_some_and(|b| horizontal || b.style.cell == style.cell)
-            {
-                runs.push(group.next().unwrap());
-            }
-            let count = runs.len();
-            let stacked = !horizontal && count > 1;
-            if !stacked && count > 1 && style.table_fill {
-                let widths = columns
-                    .entry((style.table, count))
-                    .or_insert_with(|| vec![0; count]);
-                for (run, width) in runs.iter_mut().zip(widths) {
-                    if run.style.percent > 0 {
-                        *width = run.style.percent
-                    } else {
-                        run.style.percent = *width
-                    }
-                }
-            }
-            let specified: i32 = runs.iter().map(|b| b.style.percent).sum();
-            let auto = runs.iter().filter(|b| b.style.percent == 0).count();
-            let mut cells = Vec::with_capacity(count);
-            for (index, b) in runs.into_iter().enumerate() {
-                let run = b.style;
-                let share = if stacked {
-                    1.
-                } else if specified > 0 && specified <= 100 && (auto == 0 || specified < 100) {
-                    if run.percent > 0 {
-                        run.percent as f32 / if auto == 0 { specified as f32 } else { 100. }
-                    } else {
-                        (100 - specified) as f32 / (100 * auto) as f32
-                    }
-                } else {
-                    1. / count as f32
-                };
-                let mut value = cell(b, share);
-                if stacked {
-                    if index > 0 {
-                        value.cell_height = 0;
-                    }
-                    if !run.button && value.picture.size().width == 0 {
-                        value.radius = 0;
-                        value.pad_x = 0;
-                        value.pad_y = 0;
-                        if run.bg == run.cell_bg {
-                            value.background = Default::default();
-                        }
-                    }
-                } else if run.cell_border > 0 && value.border == 0 {
-                    value.border = run.cell_border;
-                    value.stroke = paint(run.cell_stroke);
-                }
-                if !stacked || index == 0 {
-                    if let Some(image) = backdrops.get(&run.backdrop) {
-                        value.backdrop = image.clone()
-                    }
-                }
-                cells.push(value);
-            }
-            if style.rtl && !stacked {
-                cells.reverse()
-            }
-            let paper = if stacked {
-                style.cell_bg
-            } else if count > 1 {
-                style.table_paper
-            } else if style.button || style.radius > 0 || style.before > 0 || style.after > 0 {
-                style.outer
-            } else {
-                None
-            };
-            let gap = if style.row != 0 {
-                style.spacing
-            } else if out.is_empty() || (style.bg.is_some() && style.bg == previous_bg) {
-                0
-            } else {
-                6
-            };
+        if let Some(band) = outer {
             out.push(crate::BodyBlock {
-                stacked,
-                inset_x: if stacked { style.cell_pad_x } else { 0 },
-                inset_y: if stacked { style.cell_pad_y } else { 0 },
-                radius: if stacked { style.cell_radius } else { 0 },
-                border: if stacked && style.cell_border > 0 {
-                    style.cell_border
-                } else {
-                    style.table_border
-                },
-                stroke: paint(if stacked && style.cell_border > 0 {
-                    style.cell_stroke
-                } else {
-                    style.table_stroke
-                }),
-                spacing: style.spacing,
-                column: if count > 1 {
-                    style.table_column
-                } else {
-                    style.column
-                },
-                placement: if count > 1 {
-                    style.table_placement
-                } else {
-                    style.placement
-                },
-                compact: !stacked
-                    && if count > 1 {
-                        specified == 0 && !style.table_fill
-                    } else {
-                        style.button || style.cell_width > 0
-                    },
-                paper: paint(paper),
-                gap,
-                cells: crate::workspace::model(cells),
-                ..Default::default()
+                lines: crate::workspace::model(lines),
+                ..band
             });
-            previous_bg = style.bg;
         }
     }
     out
@@ -1259,7 +1551,7 @@ mod tests {
 
     #[test]
     fn class_budget_counts_only_usable_rules_and_stops_at_a_utf8_boundary() {
-        let resets = ".reset{margin:0}".repeat(128);
+        let resets = ".reset{float:left}".repeat(128);
         let html = format!(
             "<style>.{{color:white}}{resets}.a{{float:left}}.b{{}}.ok{{color:black}}.ok{{float:right}}</style>"
         );

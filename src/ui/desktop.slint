@@ -23,9 +23,11 @@ export struct BodyCell {
     link:string, family:string, weight:int, authored-ink:bool, radius:int, stroke:color, border:int,
     image-height:float, leading:int, lines:int, plain:bool, before:int, after:int, left:int, right:int,
     fixed:int, cell-height:int, valign:int, backdrop:image, repeat:int,
-    pad-x:int, pad-y:int, image-width:float, share:float,
+    pad-x:int, pad-y:int, pad-right:int, pad-bottom:int, image-width:float, share:float,
 }
-export struct BodyBlock { stacked:bool, inset-x:int, inset-y:int, radius:int, border:int, stroke:color, spacing:int, column:int, placement:int, compact:bool, paper:color, gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
+export struct MailParts { runs:[BodyCell] }
+export struct MailLine { cells:[BodyCell], parts:[MailParts], placement:int, compact:bool, spacing:int }
+export struct BodyBlock { lines:[MailLine], framed:bool, inset-x:int, inset-y:int, inset-right:int, inset-bottom:int, border:int, stroke:color, column:int, placement:int, compact:bool, paper:color, gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
 export struct Attachment { name: string, size: string, risky: bool }
 // One line of the keyboard shortcuts list.
 export struct KeyHelp { keys: string, action: string }
@@ -523,12 +525,12 @@ component MailCell inherits Rectangle {
         content := VerticalLayout {
             alignment: cell.valign == 1 ? start : cell.valign == 2 ? end : center;
             padding-left: cell.pad-x * 1px;
-            padding-right: cell.pad-x * 1px;
+            padding-right: cell.pad-right * 1px;
             padding-top: cell.pad-y * 1px;
-            padding-bottom: cell.pad-y * 1px;
+            padding-bottom: cell.pad-bottom * 1px;
             if cell.link != "" || cell.plain: Text {
                 text: cell.label;
-                color: root.junk-message ? Colors.muted : Colors.dark ? cell.dark : cell.light;
+                color: root.junk-message && cell.link != "" ? Colors.muted : Colors.dark ? cell.dark : cell.light;
                 font-family: cell.family;
                 font-weight: cell.weight > 0 ? cell.weight : 400;
                 font-size: cell.font-px * 1px;
@@ -568,6 +570,36 @@ component MailCell inherits Rectangle {
                     height:parent.height;
                     x:cell.align == 1 ? (parent.width - self.width) / 2 : cell.align == 2 ? parent.width - self.width : 0px;
                 }
+            }
+        }
+    }
+}
+
+component MailColumn inherits Rectangle {
+    in property <BodyCell> cell;
+    in property <[BodyCell]> runs;
+    in property <bool> compact;
+    in property <bool> junk-message;
+    callback open-link(string);
+    min-width: 0px;
+    min-height:cell.cell-height * 1px;
+    preferred-width:cell.fixed > 0 ? cell.fixed * 1px : compact ? content.preferred-width : 0px;
+    preferred-height:content.preferred-height;
+    horizontal-stretch:cell.share * 100;
+    background:cell.background;
+    border-radius:cell.radius * 1px;
+    clip:cell.radius > 0;
+    border-width:cell.border * 1px; border-color:cell.stroke;
+    if cell.backdrop.width > 0: MailBackdrop { cell:root.cell; width:parent.width; height:parent.height; }
+    content := VerticalLayout {
+        padding-top:cell.pad-y * 1px; padding-bottom:cell.pad-bottom * 1px;
+        padding-left:cell.pad-x * 1px; padding-right:cell.pad-right * 1px;
+        alignment:cell.valign == 1 ? start : cell.valign == 2 ? end : center;
+        for item in root.runs: HorizontalLayout {
+            alignment:!item.button ? stretch : item.align == 2 ? end : item.align == 1 ? center : start;
+            MailCell {
+                cell:item; compact:item.button; stacked:true; junk-message:root.junk-message;
+                open-link(url)=>{root.open-link(url);}
             }
         }
     }
@@ -1869,33 +1901,30 @@ export component Desktop inherits Window {
                                         y:block.gap * 1px;
                                         width:block.column > 0 ? min(parent.width,block.column * 1px) : parent.width;
                                         x:block.placement == 1 ? (parent.width - self.width) / 2 : block.placement == 2 ? parent.width - self.width : 0px;
-                                        height:max(cells.preferred-height,block.stacked ? block.cells[0].cell-height * 1px : 0px);
+                                        height:max(cells.preferred-height,block.framed ? block.cells[0].cell-height * 1px : 0px);
                                         background:block.paper;
-                                        border-radius:block.radius * 1px;
                                         border-width:block.border * 1px; border-color:block.stroke;
-                                        clip:block.radius > 0;
-                                        if block.stacked && block.cells[0].backdrop.width > 0: MailBackdrop {
+                                        if block.framed && block.cells[0].backdrop.width > 0: MailBackdrop {
                                             cell:block.cells[0]; width:parent.width; height:parent.height;
                                         }
                                         cells := VerticalLayout {
-                                            padding-top:block.inset-y * 1px;
-                                            padding-bottom:block.inset-y * 1px;
-                                            padding-left:block.inset-x * 1px;
-                                            padding-right:block.inset-x * 1px;
+                                            padding-top:block.framed ? block.inset-y * 1px : 0px;
+                                            padding-bottom:block.inset-bottom * 1px;
+                                            padding-left:block.framed ? block.inset-x * 1px : 0px;
+                                            padding-right:block.inset-right * 1px;
                                             alignment:block.cells[0].valign == 1 ? start : block.cells[0].valign == 2 ? end : center;
-                                            if !block.stacked: HorizontalLayout {
-                                                spacing:block.spacing * 1px;
-                                                alignment:!block.compact ? stretch : block.placement == 2 ? end : block.placement == 1 || block.cells[0].button ? center : start;
-                                                for item in block.cells: MailCell {
-                                                    cell:item; compact:block.compact; junk-message:root.junk-message;
-                                                    open-link(url)=>{root.open-link(url);}
-                                                }
-                                            }
-                                            if block.stacked: VerticalLayout {
-                                                for item in block.cells: HorizontalLayout {
-                                                    alignment:!item.button ? stretch : item.align == 2 ? end : item.align == 1 ? center : start;
-                                                    MailCell {
-                                                        cell:item; compact:item.button; stacked:true; junk-message:root.junk-message;
+                                            for line in block.lines: HorizontalLayout {
+                                                spacing:line.spacing * 1px;
+                                                alignment:!line.compact ? stretch : line.placement == 2 ? end : line.placement == 1 ? center : start;
+                                                for item[k] in line.cells: HorizontalLayout {
+                                                    min-width:0px;
+                                                    horizontal-stretch:item.share * 100;
+                                                    if line.parts[k].runs.length == 0: MailCell {
+                                                        cell:item; compact:line.compact; junk-message:root.junk-message;
+                                                        open-link(url)=>{root.open-link(url);}
+                                                    }
+                                                    if line.parts[k].runs.length > 0: MailColumn {
+                                                        cell:item; runs:line.parts[k].runs; compact:line.compact; junk-message:root.junk-message;
                                                         open-link(url)=>{root.open-link(url);}
                                                     }
                                                 }
