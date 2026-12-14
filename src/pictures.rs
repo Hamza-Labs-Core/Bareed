@@ -1,6 +1,7 @@
 //! Only the picture worker resolves image sources. It has a single replaceable
 //! pending request, independent of the mailbox reader and the event loop.
 mod clipboard;
+pub(crate) mod mail;
 use crate::{store::Store, Desktop, Result};
 use base64::Engine;
 use image::{ImageFormat, ImageReader};
@@ -371,6 +372,7 @@ impl Cache {
 }
 
 pub struct Block {
+    style: mail::Style,
     text: String,
     is_markdown: bool,
     src: String,
@@ -395,6 +397,8 @@ impl Block {
             .flatten()
             .unwrap_or_else(|| slint::StyledText::from_plain_text(&self.text));
         crate::BodyBlock {
+            gap: 0,
+            cells: Default::default(),
             text,
             picture: self
                 .pixels
@@ -408,6 +412,7 @@ impl Block {
     }
     pub fn plain(text: String) -> Self {
         Self {
+            style: Default::default(),
             label: text.clone(),
             text,
             font_px: 14,
@@ -467,8 +472,20 @@ pub fn references(html: &str) -> std::collections::HashSet<String> {
 
 // The sanitizer has already balanced the tree. Close and reopen its ancestors
 // at image boundaries so both halves retain their links and quote levels.
-pub fn layout(html: &str) -> Option<Vec<Block>> {
-    split_blocks(html, false)
+struct Layout {
+    blocks: Vec<Block>,
+    structured: bool,
+}
+
+fn layout(html: &str) -> Option<Layout> {
+    if html.len() <= HTML_LIMIT && mail::structured(html) {
+        if let Some(blocks) = mail::layout(html) {
+            return Some(Layout { blocks, structured: true });
+        }
+    }
+    // A large table or deeply quoted reply can exceed the native cell
+    // budget. Keep image resolution and permission reporting independent.
+    split_blocks(html, false).map(|blocks| Layout { blocks, structured: false })
 }
 
 // Slint 1.19 supports one base size per StyledText. Split preview runs
@@ -579,6 +596,7 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
             return None;
         }
         blocks.push(Block {
+            style: Default::default(),
             label: crate::rich::plain(&fragment),
             failed: false,
             font_px,
@@ -597,9 +615,10 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
         return vec![];
     }
     let mut blocks = split_blocks(html, true)
-        .or_else(|| layout(html))
+        .or_else(|| layout(html).map(|layout| layout.blocks))
         .unwrap_or_else(|| {
             vec![Block {
+                style: Default::default(),
                 label: String::new(),
                 font_px: 14,
                 failed: false,
@@ -618,6 +637,58 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
         }
     });
     blocks
+}
+
+fn version(html: &str, blocks: &[Block]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(html.as_bytes());
+    for b in blocks {
+        hash.update([b.failed as u8, b.pixels.is_some() as u8]);
+        if let Some(pixels) = &b.pixels {
+            hash.update(pixels.width().to_le_bytes());
+            hash.update(pixels.height().to_le_bytes());
+            hash.update(pixels.as_bytes());
+        }
+    }
+    hash.finalize().into()
+}
+
+fn install(
+    w: &mut crate::workspace::Workspace,
+    ui: &Desktop,
+    version: [u8; 32],
+    structured: bool,
+    blocks: Vec<Block>,
+) {
+    if w.picture_version == Some(version) {
+        return;
+    }
+    let visible = structured || blocks.iter().any(|b| b.pixels.is_some() || b.failed);
+    let rows = if visible { mail::rows(blocks) } else { vec![] };
+    if rows.is_empty() {
+        w.restore_text(ui);
+    } else {
+        ui.set_body_blocks(crate::workspace::model(rows));
+        ui.set_text_next(false);
+    }
+    w.picture_version = Some(version);
+}
+
+#[cfg(test)]
+pub(crate) fn render_local(w: &mut crate::workspace::Workspace, ui: &Desktop, html: &str) {
+    if let Some(Layout { mut blocks, structured }) = layout(html) {
+        let mut cache = Cache::default();
+        per_message(|| {
+            for b in &mut blocks {
+                if !b.src.is_empty() {
+                    b.resolve(|src| cache.load(&Value::Null, src, false, ""));
+                }
+            }
+        });
+        ui.set_blocked_pictures(blocks.iter().any(|b| https(&b.src)));
+        install(w, ui, version(html, &blocks), structured, blocks);
+    }
 }
 
 pub struct Request {
@@ -732,7 +803,7 @@ impl Worker {
                     if stale() {
                         return;
                     }
-                    let Some(mut blocks) = layout(&job.html) else {
+                    let Some(Layout { mut blocks, structured }) = layout(&job.html) else {
                         return;
                     };
                     let scope = (job.account.clone(), job.id.clone(), job.sender.clone());
@@ -803,6 +874,9 @@ impl Worker {
                         b.failed |= allowed && b.pixels.is_none() && https(&b.src);
                     }
                     completed(blocked, blocks.iter().any(|b| b.failed));
+                    // Hash decoded content here, never on the event loop. A CID
+                    // can gain pixels without any change to the message HTML.
+                    let version = version(&job.html, &blocks);
                     let current = epoch.clone();
                     let _ = ui.upgrade_in_event_loop(move |ui| {
                         if current.load(Ordering::Acquire) != generation {
@@ -819,12 +893,7 @@ impl Worker {
                             ui.set_blocked_pictures(blocked);
                             ui.set_trusted_pictures(trusted);
                             ui.set_known_sender(!job.sender.is_empty());
-                            if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
-                                ui.set_body_blocks(crate::workspace::model(
-                                    blocks.into_iter().map(Block::display).collect(),
-                                ));
-                                ui.set_text_next(false);
-                            }
+                            install(w, &ui, version, structured, blocks);
                         });
                     });
                 }));
@@ -945,7 +1014,7 @@ mod tests {
         let html = crate::provider::mime::picture_html(
             r#"<p>Before</p><img src="CID:hero%40example.test"><p>After</p>"#,
         );
-        let mut blocks = layout(&html).unwrap();
+        let mut blocks = layout(&html).unwrap().blocks;
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].text, "Before");
         assert_eq!(blocks[1].text, "After");
@@ -1022,7 +1091,7 @@ mod tests {
     }
     #[test]
     fn codec_panic_only_fails_one_picture() {
-        let mut blocks = layout(r#"<img src="https://x.test/a.png"><img src="cid:b"><img src="cid:c">"#).unwrap();
+        let mut blocks = layout(r#"<img src="https://x.test/a.png"><img src="cid:b"><img src="cid:c">"#).unwrap().blocks;
         blocks[0].resolve(|_| panic!("codec"));
         blocks[1].resolve(|_| Some(decode(&png()).unwrap().0));
         blocks[2].resolve(|_| panic!("codec"));
@@ -1154,9 +1223,29 @@ mod tests {
         assert_eq!(blocks[0].label, "small");
     }
     #[test]
+    fn oversized_layout_keeps_inline_and_blocked_images() {
+        let row = format!("<tr>{}</tr>", "<td>Price</td>".repeat(4));
+        let table = |rows| format!("<table>{}</table>", row.repeat(rows));
+        let deep = format!(r#"<div align="center">{}Text{}</div>"#, "<div>".repeat(100), "</div>".repeat(100));
+        let data = base64::engine::general_purpose::STANDARD.encode(png());
+        let files = json!([{"contentId":"logo","isInline":true,"contentBytes":data}]);
+        for (content, structured) in [(table(35), true), (table(70), false), (deep, false)] {
+            let html = crate::provider::mime::picture_html(&format!(
+                r#"{content}<img src="cid:logo"><img src="https://example.test/pixel">"#
+            ));
+            let layout = layout(&html).unwrap();
+            assert_eq!(layout.structured, structured);
+            let mut cache = Cache::default();
+            assert!(layout.blocks.iter().any(|b| https(&b.src)));
+            assert!(layout.blocks.iter().any(|b| cache.load(&files, &b.src, false, "").is_some()));
+            assert!(layout.blocks.iter().any(|b| !b.text.is_empty()));
+        }
+    }
+
+    #[test]
     fn newsletter_preserves_inline_context_and_aggregate_budget() {
         let html=format!("<blockquote><a href=\"https://example.test\"><b>Before<img src=\"cid:a\">After</b></a></blockquote>{}","<span></span>".repeat(6000));
-        let parts = layout(&html).unwrap();
+        let parts = layout(&html).unwrap().blocks;
         for b in parts {
             assert!(
                 b.is_markdown && b.text.contains("https://example.test") && b.text.contains("**"),
@@ -1170,7 +1259,7 @@ mod tests {
             "[click](https://example.test){}<img src='cid:a'>",
             "*".repeat(34000)
         );
-        let plain = layout(&literal).unwrap();
+        let plain = layout(&literal).unwrap().blocks;
         assert!(!plain[0].is_markdown);
         assert!(plain[0].text.starts_with("[click]"));
     }
@@ -1206,7 +1295,7 @@ mod tests {
         let src = format!("data:image/png;base64,{encoded}");
         let html = format!(r#"<img src="{src}">"#);
         let clean = crate::provider::mime::picture_html(&html);
-        assert_eq!(layout(&clean).unwrap()[0].src, src);
+        assert_eq!(layout(&clean).unwrap().blocks[0].src, src);
         assert!(!crate::provider::mime::outgoing(&html).contains("data:"));
         assert!(!crate::provider::mime::safe_html(&html).contains("data:"));
         let mut local =
