@@ -1,6 +1,7 @@
 //! Only the picture worker resolves image sources. It has a single replaceable
 //! pending request, independent of the mailbox reader and the event loop.
 mod clipboard;
+pub(crate) mod mail;
 use crate::{store::Store, Desktop, Result};
 use base64::Engine;
 use image::{ImageFormat, ImageReader};
@@ -318,9 +319,25 @@ fn cid<'a>(files: &'a Value, src: &str) -> Option<&'a str> {
 }
 
 #[derive(Default)]
-struct Cache(VecDeque<(String, Pixels)>);
+struct Cache(VecDeque<(String, CachedImage)>);
+
+#[derive(Clone)]
+struct CachedImage {
+    pixels: Pixels,
+    // An HTTPS URL can return different content after eviction. Identify
+    // the encoded bytes once on cache fill and reuse the digest on every tick.
+    digest: [u8; 32],
+}
+
+impl CachedImage {
+    fn new(bytes: &[u8]) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        let (pixels, _) = decode(bytes).ok()?;
+        Some(Self { pixels, digest: Sha256::digest(bytes).into() })
+    }
+}
 impl Cache {
-    fn load(&mut self, files: &Value, src: &str, allowed: bool, scope: &str) -> Option<Pixels> {
+    fn load(&mut self, files: &Value, src: &str, allowed: bool, scope: &str) -> Option<CachedImage> {
         self.load_with(files, src, allowed, scope, || remote(src))
     }
     fn load_with(
@@ -330,7 +347,7 @@ impl Cache {
         allowed: bool,
         scope: &str,
         download: impl FnOnce() -> Option<Vec<u8>>,
-    ) -> Option<Pixels> {
+    ) -> Option<CachedImage> {
         use sha2::{Digest, Sha256};
         let embedded = src.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cid:"));
         let (key, data, expected) = if embedded {
@@ -361,7 +378,7 @@ impl Cache {
                 return None;
             }
         }
-        let (pixels, _) = decode(&bytes).ok()?;
+        let pixels = CachedImage::new(&bytes)?;
         if self.0.len() >= COUNT {
             self.0.pop_front();
         }
@@ -370,17 +387,19 @@ impl Cache {
     }
 }
 
+#[derive(Clone)]
 pub struct Block {
+    style: mail::Style,
     text: String,
     is_markdown: bool,
     src: String,
-    pixels: Option<Pixels>,
+    pixels: Option<CachedImage>,
     font_px: i32,
     failed: bool,
     label: String,
 }
 impl Block {
-    fn resolve(&mut self, load: impl FnOnce(&str) -> Option<Pixels>) {
+    fn resolve(&mut self, load: impl FnOnce(&str) -> Option<CachedImage>) {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&self.src))) {
             Ok(pixels) => self.pixels = pixels,
             // A local (cid: or data:) picture cannot be retried over HTTPS.
@@ -395,10 +414,12 @@ impl Block {
             .flatten()
             .unwrap_or_else(|| slint::StyledText::from_plain_text(&self.text));
         crate::BodyBlock {
+            gap: 0,
+            cells: Default::default(),
             text,
             picture: self
                 .pixels
-                .map(slint::Image::from_rgba8)
+                .map(|image| slint::Image::from_rgba8(image.pixels))
                 .unwrap_or_default(),
             has_text: !self.text.is_empty(),
             label: self.label.into(),
@@ -408,6 +429,7 @@ impl Block {
     }
     pub fn plain(text: String) -> Self {
         Self {
+            style: Default::default(),
             label: text.clone(),
             text,
             font_px: 14,
@@ -467,8 +489,30 @@ pub fn references(html: &str) -> std::collections::HashSet<String> {
 
 // The sanitizer has already balanced the tree. Close and reopen its ancestors
 // at image boundaries so both halves retain their links and quote levels.
-pub fn layout(html: &str) -> Option<Vec<Block>> {
-    split_blocks(html, false)
+pub(crate) struct Layout {
+    blocks: Vec<Block>,
+    structured: bool,
+}
+
+impl Layout {
+    /// Send only textual runs in the detail answer. The worker owns the
+    /// original layout and resolves all sources, including local images.
+    pub(crate) fn interim(&self) -> Option<Vec<Block>> {
+        self.structured.then(|| {
+            self.blocks.iter().filter(|b| !b.text.is_empty()).cloned().collect()
+        })
+    }
+}
+
+pub(crate) fn layout(html: &str) -> Option<Layout> {
+    if html.len() <= HTML_LIMIT && mail::structured(html) {
+        if let Some(blocks) = mail::layout(html) {
+            return Some(Layout { blocks, structured: true });
+        }
+    }
+    // A large table or deeply quoted reply can exceed the native cell
+    // budget. Keep image resolution and permission reporting independent.
+    split_blocks(html, false).map(|blocks| Layout { blocks, structured: false })
 }
 
 // Slint 1.19 supports one base size per StyledText. Split preview runs
@@ -579,6 +623,7 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
             return None;
         }
         blocks.push(Block {
+            style: Default::default(),
             label: crate::rich::plain(&fragment),
             failed: false,
             font_px,
@@ -597,9 +642,10 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
         return vec![];
     }
     let mut blocks = split_blocks(html, true)
-        .or_else(|| layout(html))
+        .or_else(|| layout(html).map(|layout| layout.blocks))
         .unwrap_or_else(|| {
             vec![Block {
+                style: Default::default(),
                 label: String::new(),
                 font_px: 14,
                 failed: false,
@@ -620,7 +666,73 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
     blocks
 }
 
+fn version(html: &str, blocks: &[Block]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(html.as_bytes());
+    for b in blocks {
+        hash.update([b.failed as u8, b.pixels.is_some() as u8]);
+        if let Some(image) = &b.pixels {
+            hash.update(image.pixels.width().to_le_bytes());
+            hash.update(image.pixels.height().to_le_bytes());
+            hash.update(image.digest);
+        }
+    }
+    hash.finalize().into()
+}
+
+fn install(
+    w: &mut crate::workspace::Workspace,
+    ui: &Desktop,
+    version: [u8; 32],
+    structured: bool,
+    blocks: Vec<Block>,
+) {
+    if w.picture_version == Some(version) {
+        return;
+    }
+    if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
+        ui.set_body_blocks(crate::workspace::model(mail::rows(blocks)));
+        ui.set_text_next(false);
+    } else {
+        if structured && w.structured_text.is_none() {
+            w.install_interim(ui, blocks);
+        }
+        w.hide_pictures(ui);
+    }
+    w.picture_version = Some(version);
+}
+
+#[cfg(test)]
+pub(crate) fn render_granted_fixture(w: &mut crate::workspace::Workspace, ui: &Desktop, job: Request) {
+    let Layout { mut blocks, structured } = job.prepared;
+    let mut cache = Cache::default();
+    for b in &mut blocks {
+        if https(&b.src) {
+            b.resolve(|src| cache.load_with(&Value::Null, src, true, "fixture", || Some(tests::png())));
+        }
+    }
+    install(w, ui, version(&job.html, &blocks), structured, blocks);
+}
+
+#[cfg(test)]
+pub(crate) fn render_local(w: &mut crate::workspace::Workspace, ui: &Desktop, html: &str) {
+    if let Some(Layout { mut blocks, structured }) = layout(html) {
+        let mut cache = Cache::default();
+        per_message(|| {
+            for b in &mut blocks {
+                if !b.src.is_empty() {
+                    b.resolve(|src| cache.load(&Value::Null, src, false, ""));
+                }
+            }
+        });
+        ui.set_blocked_pictures(blocks.iter().any(|b| https(&b.src)));
+        install(w, ui, version(html, &blocks), structured, blocks);
+    }
+}
+
 pub struct Request {
+    pub(crate) prepared: Layout,
     pub account: String,
     pub id: String,
     pub sender: String,
@@ -732,9 +844,7 @@ impl Worker {
                     if stale() {
                         return;
                     }
-                    let Some(mut blocks) = layout(&job.html) else {
-                        return;
-                    };
+                    let Layout { mut blocks, structured } = job.prepared;
                     let scope = (job.account.clone(), job.id.clone(), job.sender.clone());
                     if job.once && !grants.contains(&scope) {
                         if grants.len() >= 128 {
@@ -803,6 +913,8 @@ impl Worker {
                         b.failed |= allowed && b.pixels.is_none() && https(&b.src);
                     }
                     completed(blocked, blocks.iter().any(|b| b.failed));
+                    // A CID can gain pixels without any change to the message HTML.
+                    let version = version(&job.html, &blocks);
                     let current = epoch.clone();
                     let _ = ui.upgrade_in_event_loop(move |ui| {
                         if current.load(Ordering::Acquire) != generation {
@@ -819,12 +931,7 @@ impl Worker {
                             ui.set_blocked_pictures(blocked);
                             ui.set_trusted_pictures(trusted);
                             ui.set_known_sender(!job.sender.is_empty());
-                            if blocks.iter().any(|b| b.pixels.is_some() || b.failed) {
-                                ui.set_body_blocks(crate::workspace::model(
-                                    blocks.into_iter().map(Block::display).collect(),
-                                ));
-                                ui.set_text_next(false);
-                            }
+                            install(w, &ui, version, structured, blocks);
                         });
                     });
                 }));
@@ -862,7 +969,7 @@ impl Worker {
 mod tests {
     use super::*;
     use serde_json::json;
-    fn png() -> Vec<u8> {
+    pub(super) fn png() -> Vec<u8> {
         let mut output = Cursor::new(Vec::new());
         image::write_buffer_with_format(
             &mut output,
@@ -945,24 +1052,41 @@ mod tests {
         let html = crate::provider::mime::picture_html(
             r#"<p>Before</p><img src="CID:hero%40example.test"><p>After</p>"#,
         );
-        let mut blocks = layout(&html).unwrap();
+        let mut blocks = layout(&html).unwrap().blocks;
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].text, "Before");
         assert_eq!(blocks[1].text, "After");
         let mut cache = Cache::default();
         let b = blocks.remove(0);
         let picture = cache.load(&files, &b.src, false, "").unwrap();
-        assert_eq!((picture.width(), picture.height()), (1, 1));
+        assert_eq!((picture.pixels.width(), picture.pixels.height()), (1, 1));
         assert!(cache.load(&files, &b.src, false, "").is_some());
         assert_eq!(cache.0.len(), 1);
         assert!(cache.load(&Value::Null, &b.src, true, "").is_none());
         assert!(inline_id(&json!({"contentId":"bad\r\nBcc: x","isInline":true})).is_none());
     }
     #[test]
+    fn picture_version_tracks_same_size_replacements_after_cache_eviction() {
+        let url = "https://example.test/logo";
+        let mut cache = Cache::default();
+        let mut block = Block::plain(String::new());
+        block.src = url.into();
+        let mut load = |reset, bytes| {
+            if reset { cache.0.clear(); }
+            block.resolve(|src| cache.load_with(&Value::Null, src, true, "a", || bytes));
+            assert!(block.has_picture());
+            version(url, std::slice::from_ref(&block))
+        };
+        let initial = load(false, Some(png()));
+        assert_eq!(load(false, None), initial);
+        assert_ne!(load(true, Some(sized_png(1, 1))), initial);
+    }
+
+    #[test]
     fn blocked_remote_sources_cannot_use_network_or_cached_pixels() {
         let mut cache = Cache::default();
         let url = "https://example.test/beacon.png";
-        let pixels = decode(&png()).unwrap().0;
+        let pixels = CachedImage::new(&png()).unwrap();
         cache.0.push_back((format!("a:{url}"), pixels));
         assert!(cache.load(&Value::Null, url, false, "a").is_none());
         assert!(cache.load(&Value::Null, url, true, "a").is_some());
@@ -1022,9 +1146,9 @@ mod tests {
     }
     #[test]
     fn codec_panic_only_fails_one_picture() {
-        let mut blocks = layout(r#"<img src="https://x.test/a.png"><img src="cid:b"><img src="cid:c">"#).unwrap();
+        let mut blocks = layout(r#"<img src="https://x.test/a.png"><img src="cid:b"><img src="cid:c">"#).unwrap().blocks;
         blocks[0].resolve(|_| panic!("codec"));
-        blocks[1].resolve(|_| Some(decode(&png()).unwrap().0));
+        blocks[1].resolve(|_| CachedImage::new(&png()));
         blocks[2].resolve(|_| panic!("codec"));
         // A web picture offers its retry; a local one has nothing to retry.
         assert!(blocks[0].failed && !blocks[0].has_picture());
@@ -1053,12 +1177,14 @@ mod tests {
                 tx.send((blocked, failed)).unwrap();
             },
         );
+        let html = r#"<img src="HTTPS://example.test/test">"#;
         let request = |generation| Request {
+            prepared: layout(html).unwrap(),
             account: account.clone(),
             id: "m".into(),
             sender: "a@test".into(),
             once: false,
-            html: r#"<img src="HTTPS://example.test/test">"#.into(),
+            html: html.into(),
             files: Value::Null,
             generation,
         };
@@ -1106,12 +1232,14 @@ mod tests {
                     .permission("a".into(), "a@test".into(), false)
                     .unwrap();
             }
+            let html = r#"<img src="https://example.test/beacon">"#;
             worker.request(Request {
+                prepared: layout(html).unwrap(),
                 account: "a".into(),
                 id: "m".into(),
                 sender: "a@test".into(),
                 once,
-                html: "<img src=\"https://example.test/beacon\">".into(),
+                html: html.into(),
                 files: Value::Null,
                 generation: 0,
             });
@@ -1154,9 +1282,29 @@ mod tests {
         assert_eq!(blocks[0].label, "small");
     }
     #[test]
+    fn oversized_layout_keeps_inline_and_blocked_images() {
+        let row = format!("<tr>{}</tr>", "<td>Price</td>".repeat(4));
+        let table = |rows| format!("<table>{}</table>", row.repeat(rows));
+        let deep = format!(r#"<div align="center">{}Text{}</div>"#, "<div>".repeat(100), "</div>".repeat(100));
+        let data = base64::engine::general_purpose::STANDARD.encode(png());
+        let files = json!([{"contentId":"logo","isInline":true,"contentBytes":data}]);
+        for (content, structured) in [(table(35), true), (table(70), false), (deep, false)] {
+            let html = crate::provider::mime::picture_html(&format!(
+                r#"{content}<img src="cid:logo"><img src="https://example.test/pixel">"#
+            ));
+            let layout = layout(&html).unwrap();
+            assert_eq!(layout.structured, structured);
+            let mut cache = Cache::default();
+            assert!(layout.blocks.iter().any(|b| https(&b.src)));
+            assert!(layout.blocks.iter().any(|b| cache.load(&files, &b.src, false, "").is_some()));
+            assert!(layout.blocks.iter().any(|b| !b.text.is_empty()));
+        }
+    }
+
+    #[test]
     fn newsletter_preserves_inline_context_and_aggregate_budget() {
         let html=format!("<blockquote><a href=\"https://example.test\"><b>Before<img src=\"cid:a\">After</b></a></blockquote>{}","<span></span>".repeat(6000));
-        let parts = layout(&html).unwrap();
+        let parts = layout(&html).unwrap().blocks;
         for b in parts {
             assert!(
                 b.is_markdown && b.text.contains("https://example.test") && b.text.contains("**"),
@@ -1170,7 +1318,7 @@ mod tests {
             "[click](https://example.test){}<img src='cid:a'>",
             "*".repeat(34000)
         );
-        let plain = layout(&literal).unwrap();
+        let plain = layout(&literal).unwrap().blocks;
         assert!(!plain[0].is_markdown);
         assert!(plain[0].text.starts_with("[click]"));
     }
@@ -1206,7 +1354,7 @@ mod tests {
         let src = format!("data:image/png;base64,{encoded}");
         let html = format!(r#"<img src="{src}">"#);
         let clean = crate::provider::mime::picture_html(&html);
-        assert_eq!(layout(&clean).unwrap()[0].src, src);
+        assert_eq!(layout(&clean).unwrap().blocks[0].src, src);
         assert!(!crate::provider::mime::outgoing(&html).contains("data:"));
         assert!(!crate::provider::mime::safe_html(&html).contains("data:"));
         let mut local =
@@ -1315,12 +1463,14 @@ mod tests {
                 let _ = tx.send((blocked, failed));
             },
         );
+        let html = r#"<img src="https://example.test/beacon.png">"#;
         let req = |generation, id: &str| Request {
+            prepared: layout(html).unwrap(),
             account: "a".into(),
             id: id.into(),
             sender: "a@test".into(),
             once: false,
-            html: r#"<img src="https://example.test/beacon.png">"#.into(),
+            html: html.into(),
             files: Value::Null,
             generation,
         };

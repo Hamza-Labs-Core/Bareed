@@ -7,7 +7,7 @@ export struct Row { title: string, subtitle: string, meta: string, unread: bool,
 // One message of the conversation in the reading pane, other than the one shown in full.
 export struct ThreadItem { sender: string, info: string, preview: string, text: string, open: bool, unread: bool }
 export struct Nav { name: string, icon-index: int }
-export struct Field { label: string, value: string, secret: bool, choices:[string] }
+export struct Field { label: string, value: string, secret: bool, multiline: bool, choices:[string] }
 export struct CalDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
 export struct CalCol { label: string, sublabel: string, date-label: string, today: bool, selected: bool }
@@ -17,7 +17,12 @@ export struct AgendaRow { is-header: bool, header: string, is-today: bool, id: s
 export struct MiniDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, in-range: bool, has-events: bool }
 export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
 export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool }
-export struct BodyBlock { text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
+export struct BodyCell {
+    text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool,
+    align:int, background:color, light:color, dark:color, tinted:bool, button:bool,
+    pad-x:int, pad-y:int, image-width:float, share:float,
+}
+export struct BodyBlock { gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
 export struct Attachment { name: string, size: string, risky: bool }
 // One line of the keyboard shortcuts list.
 export struct KeyHelp { keys: string, action: string }
@@ -97,6 +102,10 @@ export global Toolbar {
         if (name == "Mark read") { return { icon: @image-url("icons/read.svg"), hint: mac ? "Mark read (Cmd+T)" : "Mark read (Ctrl+Q)" }; }
         if (name == "Mark unread") { return { icon: @image-url("icons/unread.svg"), hint: mac ? "Mark unread (Cmd+Shift+T)" : "Mark unread (Ctrl+U)" }; }
         if (name == "Junk") { return { icon: @image-url("icons/junk.svg"), hint: "Junk" }; }
+        if (name == "Not junk") { return { icon: @image-url("icons/not-junk.svg"), hint: "Not junk" }; }
+        if (name == "Block sender") { return { icon: @image-url("icons/block-sender.svg"), hint: "Block sender" }; }
+        if (name == "Junk email") { return { icon: @image-url("icons/junk-options.svg"), hint: "Junk email" }; }
+        if (name == "Junk email options…" || name == "Junk email options") { return { icon: @image-url("icons/junk-options.svg"), hint: "Junk email options" }; }
         if (name == "Bold") { return { icon: @image-url("icons/bold.svg"), hint: "Bold" }; }
         if (name == "Italic") { return { icon: @image-url("icons/italic.svg"), hint: "Italic" }; }
         if (name == "Underline") { return { icon: @image-url("icons/underline.svg"), hint: "Underline" }; }
@@ -1153,8 +1162,8 @@ export component Desktop inherits Window {
                             // categorize, filing, more. Invitation answers keep their
                             // words, like Outlook, so they are not misread.
                             for action[i] in root.tools: HorizontalLayout { spacing: 3px; padding-top: 5px; padding-bottom: 5px;
-                                if i > 0 && (action == "Reply" || action == "Categorize" || action == "Archive" || action == "More"
-                                    || (action == "Trash" && root.tools[i - 1] != "Archive")): Rectangle {
+                                if i > 0 && (action == "Reply" || action == "Categorize" || action == "Archive" || action == "Not junk" || action == "More"
+                                    || (action == "Trash" && root.tools[i - 1] != "Archive" && root.tools[i - 1] != "Not junk")): Rectangle {
                                     width: 7px; Rectangle { width: 1px; height: 20px; background: Colors.edge; } }
                                 if action == "Accept" || action == "Tentative" || action == "Decline": Action {
                                     text: action; show-tip: true; hint: Toolbar.lookup(action).hint; trigger=>{root.cmd(action);} }
@@ -1220,14 +1229,34 @@ export component Desktop inherits Window {
                                 Action {text:"Click here to download pictures";trigger=>{root.cmd("Download pictures");}}
                                 if root.known-sender: Action {text:"Always allow from this sender";trigger=>{root.cmd("Always allow pictures");}}
                             }
-                            if root.focus-open && root.body-blocks.length > 0: VerticalLayout {spacing:6px;
-                                for block in root.body-blocks: VerticalLayout {spacing:4px;
-                                    if block.has-text: StyledText { text:block.text;default-color:Colors.body;link-color:Colors.accent;default-font-size:14px;selectable:true;
-                                        accessible-role:text;accessible-label:block.label;
-                                        link-clicked(url)=>{root.open-link(url);} }
-                                    if block.failed: Action {text:"Picture unavailable. Retry HTTPS pictures";trigger=>{root.cmd("Download pictures");}}
-                                    if block.picture.width > 0: Image {source:block.picture;image-fit:contain;
-                                        height:min(block.picture.height * 1px,self.width * block.picture.height / max(1,block.picture.width));}
+                            if root.focus-open && root.body-blocks.length > 0: VerticalLayout {
+                                for block in root.body-blocks: HorizontalLayout {
+                                    padding-top: block.gap * 1px;
+                                    alignment: block.cells.length == 1 && block.cells[0].button ? center : stretch;
+                                    for cell in block.cells: Rectangle {
+                                        min-width:0px; preferred-width:cell.button ? 180px : 0px; horizontal-stretch:cell.share * 100;
+                                        background: cell.background; border-radius:cell.button ? 5px : 0px;
+                                        VerticalLayout {
+                                            padding-left: cell.pad-x * 1px;
+                                            padding-right: cell.pad-x * 1px;
+                                            padding-top: cell.pad-y * 1px;
+                                            padding-bottom: cell.pad-y * 1px;
+                                            if cell.has-text: StyledText {
+                                                text:cell.text; default-color:Colors.dark ? cell.dark : cell.light;
+                                                horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : left;
+                                                link-color:cell.tinted ? self.default-color : Colors.accent;
+                                                default-font-size:cell.font-px * 1px; selectable:true;
+                                                accessible-role:text;accessible-label:cell.label;
+                                                link-clicked(url)=>{root.open-link(url);}
+                                            }
+                                            if cell.failed: Action {text:"Picture unavailable. Retry HTTPS pictures";trigger=>{root.cmd("Download pictures");}}
+                                            if cell.picture.width > 0: Image {
+                                                source:cell.picture; image-fit:contain;
+                                                horizontal-alignment:cell.align == 1 ? center : cell.align == 2 ? right : left;
+                                                height:min(cell.image-width * 1px,self.width) * cell.picture.height / max(1,cell.picture.width);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             if root.focus-open && root.body-blocks.length == 0 && !root.rich: Text{text:root.body;color:Colors.body;font-size:14px;wrap:word-wrap;}
@@ -1442,7 +1471,8 @@ export component Desktop inherits Window {
                     VerticalLayout{spacing:8px;alignment:start;
                         for field[i] in root.fields: VerticalLayout{spacing:3px;
                             Label{text:field.label;color:Colors.body;height:20px;}
-                            if field.choices.length==0: LineEdit{text:field.value;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
+                            if field.choices.length==0 && !field.multiline: LineEdit{text:field.value;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
+                            if field.choices.length==0 && field.multiline: TextEdit{preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
                             if field.choices.length>0: ComboBox {
                                 model: field.choices;
                                 accessible-label: field.label;

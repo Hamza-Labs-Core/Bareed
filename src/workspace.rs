@@ -8,7 +8,7 @@ use crate::{
 };
 use chrono::{Datelike, Local, NaiveDate, TimeZone, Timelike};
 use serde_json::{json, Value};
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 
 pub fn color_presets() -> ModelRc<ColorPreset> {
@@ -102,6 +102,12 @@ fn field(label: &str, value: String) -> Field {
         ..Default::default()
     }
 }
+fn multiline_field(label: &str, value: String) -> Field {
+    Field {
+        multiline: true,
+        ..field(label, value)
+    }
+}
 /// A choice field showing `current`, which should be one of `options`.
 fn choose_value(label: &str, options: &[&str], current: String) -> Field {
     Field {
@@ -143,6 +149,8 @@ fn chosen_time(choice: &str, custom: &str) -> Result<i64> {
 }
 const INVITE: &str = "Invite people (email addresses, separated by commas)";
 const RESPOND: &str = "Respond to invitation";
+const JUNK_BLOCKED: &str = "Blocked senders (one per line or comma-separated)";
+const JUNK_SAFE: &str = "Safe senders (one per line or comma-separated)";
 const EXPANDED_OCCURRENCE_MSG: &str =
     "This is an expanded occurrence of a recurring series. Manage the series in your calendar provider.";
 /// A message Microsoft confirmed is a meeting request the user can answer.
@@ -338,6 +346,11 @@ pub struct Workspace {
     folder: String,
     page: usize,
     entries: Vec<Entry>,
+    row_style: (String, Vec<Category>),
+    detail_account: String,
+    pub picture_version: Option<[u8; 32]>,
+    /// Only text delegates, never decoded pictures. Reuse on permission revocation.
+    pub(crate) structured_text: Option<ModelRc<crate::BodyBlock>>,
     pub selected: Value,
     selected_id: String,
     text_part: usize,
@@ -387,6 +400,9 @@ pub struct Workspace {
     pub attaching: usize,
     /// Messages already sent to Microsoft to confirm a meeting request.
     pub invitation_checks: std::collections::HashSet<String>,
+    /// How many messages the change queue couldn't place, per account, as
+    /// the status line last told (see [`unplaced_changed`]).
+    pub unplaced_shown: std::collections::HashMap<String, u64>,
     /// Show as conversations: mail folders list one row per conversation.
     pub conversations: bool,
     /// Focused Inbox: split Inbox into Focused and Other tabs.
@@ -405,10 +421,19 @@ pub struct Workspace {
     thread: Vec<Value>,
     thread_tag: String,
     thread_open: std::collections::HashSet<String>,
+    /// A row pick can reset expansion before the same message arrives again.
+    shown_thread_open: std::collections::HashSet<String>,
     focus: String,
     focus_open: bool,
     /// The account the open signature or automatic replies form is for.
     settings_account: String,
+    /// Paged editor state while the Junk email settings dialog is open.
+    junk_edit: Option<crate::junk::PagedSenders>,
+    /// Accounts with an in-flight `junk-senders` save so overlapping saves are prevented.
+    pub junk_saving: std::collections::HashSet<String>,
+    /// Highest junk-senders version applied per account so out-of-order worker
+    /// replies cannot overwrite newer state.
+    junk_versions: std::collections::HashMap<String, u64>,
     /// The automatic replies version each account's shown setting came from
     /// (see `Store::store_auto_replies`): an older answer arriving late is dropped.
     auto_reply_versions: std::collections::HashMap<String, u64>,
@@ -455,6 +480,7 @@ fn draft_actions_wait_for_current_revision() {
 
 impl Workspace {
     pub fn new(reader: crate::reader::Reader, accounts: Vec<Account>) -> Result<Self> {
+        let junk_versions = accounts.iter().map(|a| (a.id.clone(), a.junk_version)).collect();
         let mut s = Self {
             reader,
             view_version: 0,
@@ -466,6 +492,10 @@ impl Workspace {
             folder: String::new(),
             page: 0,
             entries: vec![],
+            row_style: Default::default(),
+            detail_account: String::new(),
+            picture_version: None,
+            structured_text: None,
             selected: Value::Null,
             selected_id: String::new(),
             text_part: 0,
@@ -507,6 +537,7 @@ impl Workspace {
             category_ops: Vec::new(),
             written_drafts: Default::default(),
             invitation_checks: Default::default(),
+            unplaced_shown: Default::default(),
             conversations: true,
             focused_enabled: true,
             inbox_tab: crate::focused::FOCUSED.into(),
@@ -516,9 +547,13 @@ impl Workspace {
             thread: vec![],
             thread_tag: String::new(),
             thread_open: Default::default(),
+            shown_thread_open: Default::default(),
             focus: String::new(),
             focus_open: true,
             settings_account: String::new(),
+            junk_edit: None,
+            junk_saving: Default::default(),
+            junk_versions,
             auto_reply_versions: Default::default(),
             auto_reply_due: Default::default(),
             last_category_toggle: None,
@@ -592,6 +627,47 @@ impl Workspace {
             .iter()
             .find(|f| f.2 == role)
             .map(|f| f.0.clone())
+    }
+    /// Whether the folder shown is the account's Junk folder.
+    fn in_junk(&self) -> bool {
+        self.section == "Mail" && !self.folder.is_empty() && self.role(crate::junk::ROLE).as_deref() == Some(self.folder.as_str())
+    }
+    /// Whether the current view is a virtual folder (`@star` or a Proton label)
+    /// where `Block sender` cannot move messages from the view's folder.
+    fn in_virtual_folder(&self) -> bool {
+        is_virtual_folder(&self.folder, &self.current().folders)
+    }
+    /// Junk, Not junk, Block sender and Never block sender on the picked
+    /// list row; the sender is the one of the message the reading pane shows.
+    fn junk_command(&self, action: &str) -> Result<Option<Value>> {
+        let target = self.list_target().ok_or("Select an item first.")?;
+        Ok(Some(match action {
+            "Junk" => {
+                let junk = self.role(crate::junk::ROLE).ok_or("This mailbox has no Junk folder.")?;
+                if self.in_junk() {
+                    return Err("This message is already in Junk.".into());
+                }
+                target.job(&self.folder, crate::junk::move_to(&junk, Some("junk")))
+            }
+            "Not junk" => {
+                if !self.in_junk() {
+                    return Err("Not junk moves mail out of the Junk folder. Open Junk first.".into());
+                }
+                let inbox = self.role("inbox").ok_or("This mailbox has no inbox.")?;
+                target.job(&self.folder, json!({"type":"move","value":inbox,"report":"notJunk"}))
+            }
+            _ => {
+                if action == "Block sender" && self.in_virtual_folder() {
+                    return Err("Block sender isn't available in Starred or label views (including All Mail). Open the message's folder first.".into());
+                }
+                let address = crate::junk::sender(&self.selected);
+                if address.is_empty() {
+                    return Err(crate::junk::NO_ADDRESS.into());
+                }
+                json!({"op":"sender","body":{"address":address,"list":if action == "Block sender" {"blocked"} else {"safe"},
+                    "folder":self.folder,"messages":target.messages}})
+            }
+        }))
     }
     fn kind(&self) -> &str {
         match self.section.as_str() {
@@ -865,6 +941,15 @@ impl Workspace {
         }
         self.refresh(ui)
     }
+    fn show_account_names(&self, ui: &Desktop) {
+        let names = ui.get_account_names();
+        if names.row_count() != self.accounts.len()
+            || names.iter().zip(&self.accounts).any(|(name, account)| name.as_str() != account.email)
+        {
+            ui.set_account_names(model(self.accounts.iter().map(|a| a.email.clone().into()).collect()));
+        }
+    }
+
     pub fn refresh(&mut self, ui: &Desktop) -> Result<()> {
         let acc = self.current();
         ui.set_account_name(acc.email.clone().into());
@@ -872,29 +957,22 @@ impl Workspace {
         ui.set_has_account(self.connected());
         self.show_sync_state(ui);
         ui.set_show_folders(self.connected() && matches!(self.section.as_str(), "Mail" | "Drafts"));
-        ui.set_account_names(model(
-            self.accounts
-                .iter()
-                .map(|a| a.email.clone().into())
-                .collect(),
-        ));
+        self.show_account_names(ui);
         let folders = self.sidebar();
-        ui.set_folders(model(
-            folders
-                .iter()
-                .map(|f| Nav {
-                    name: f.1.clone().into(),
-                    icon_index: match f.2.as_str() {
-                        "inbox" => 0,
-                        "starred" => 1,
-                        "sent" => 2,
-                        "draft" | "drafts" => 3,
-                        "trash" => 5,
-                        _ => 4,
-                    },
-                })
-                .collect(),
-        ));
+        let nav = folders.iter().map(|f| Nav {
+            name: f.1.clone().into(),
+            icon_index: match f.2.as_str() {
+                "inbox" => 0,
+                "starred" => 1,
+                "sent" => 2,
+                "draft" | "drafts" => 3,
+                "trash" => 5,
+                _ => 4,
+            },
+        });
+        if !ui.get_folders().iter().eq(nav.clone()) {
+            ui.set_folders(model(nav.collect()));
+        }
         ui.set_mode(self.section.clone().into());
         self.show_auto_replies(ui);
         let mail = self.section == "Mail";
@@ -1005,9 +1083,11 @@ impl Workspace {
     }
     /// Installs a fresh account list. Returns true when the shown mailbox changed,
     /// in which case the caller must discard its result and re-read.
-    fn set_accounts(&mut self, accounts: Vec<Account>, local: Vec<Category>, ui: &Desktop) -> bool {
+    fn set_accounts(&mut self, mut accounts: Vec<Account>, local: Vec<Category>, ui: &Desktop) -> bool {
         let aid = self.current().id.clone();
         let had = self.connected();
+        let old_categories = self.current().categories.clone();
+        preserve_newer_junk(&mut accounts, &self.accounts, &mut self.junk_versions);
         self.local.categories = local;
         self.accounts = accounts;
         self.account = self.accounts.iter().position(|a| a.id == aid).unwrap_or(0);
@@ -1015,13 +1095,10 @@ impl Workspace {
             self.close_category_dialog(ui);
         }
         self.show_auto_replies(ui);
-        self.sync_category_ui(ui);
-        ui.set_account_names(model(
-            self.accounts
-                .iter()
-                .map(|a| a.email.clone().into())
-                .collect(),
-        ));
+        if self.current().id != aid || self.current().categories != old_categories {
+            self.sync_category_ui(ui);
+        }
+        self.show_account_names(ui);
         if self.folder=="@snoozed" && self.current().id==aid {
             if let Some(f)=self.current().folders.iter().find(|f|f.1.eq_ignore_ascii_case("Snoozed") || (self.current().provider=="proton" && f.1.eq_ignore_ascii_case("Folders/Snoozed"))) {
                 self.folder=f.0.clone();
@@ -1727,22 +1804,28 @@ impl Workspace {
             self.expanded.clear();
         }
         let master = self.current().categories.clone();
-        ui.set_rows(model(
-            entries
-                .iter()
-                .map(|e| Row {
-                    title: e.title.clone().into(),
-                    subtitle: e.subtitle.clone().into(),
-                    meta: e.meta.clone().into(),
-                    unread: e.unread,
-                    preview: e.preview.clone().into(),
-                    count: e.count.min(i32::MAX as usize) as i32,
-                    child: e.child,
-                    expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
-                    chips: row_chips(&e.categories, &master),
-                })
-                .collect(),
-        ));
+        // Keep the ListView delegates (and their scroll position) across sync ticks.
+        if entries != self.entries || self.row_style.0 != self.expanded || self.row_style.1 != master
+            || ui.get_rows().row_count() != entries.len()
+        {
+            ui.set_rows(model(
+                entries
+                    .iter()
+                    .map(|e| Row {
+                        title: e.title.clone().into(),
+                        subtitle: e.subtitle.clone().into(),
+                        meta: e.meta.clone().into(),
+                        unread: e.unread,
+                        preview: e.preview.clone().into(),
+                        count: e.count.min(i32::MAX as usize) as i32,
+                        child: e.child,
+                        expanded: !e.child && e.count > 1 && e.conversation == self.expanded,
+                        chips: row_chips(&e.categories, &master),
+                    })
+                    .collect(),
+            ));
+            self.row_style = (self.expanded.clone(), master);
+        }
         self.entries = entries;
         let idx = self
             .entries
@@ -1809,6 +1892,8 @@ impl Workspace {
                 if id != self.selected_id {
                     self.text_part = 0;
                 }
+                let same = self.kind() == "Mail" && id == self.selected_id
+                    && self.detail_account == self.current().id && self.selected.is_object();
                 let token = self.reader.request(crate::reader::Query::Detail {
                     account: self.current().id.clone(),
                     kind: self.kind().into(),
@@ -1820,7 +1905,9 @@ impl Workspace {
                 });
                 self.loading.detail_asked(token);
                 ui.set_picked(i as i32);
-                ui.set_tools(strings(&[]));
+                if !same {
+                    ui.set_tools(strings(&[]));
+                }
                 return Ok(());
             }
         }
@@ -1888,6 +1975,8 @@ impl Workspace {
         ui.set_info("".into());
         ui.set_body("".into());
         ui.set_rich(false);
+        self.picture_version = None;
+        self.structured_text = None;
         ui.set_body_blocks(model(vec![]));
         ui.set_blocked_pictures(false);
         ui.set_trusted_pictures(false);
@@ -1932,17 +2021,75 @@ impl Workspace {
         }
         Ok(())
     }
+    pub(crate) fn install_interim(&mut self, ui: &Desktop, blocks: Vec<crate::pictures::Block>) {
+        // A sync refresh must never replace a completed layout with text.
+        if self.structured_text.is_some() || self.picture_version.is_some() {
+            return;
+        }
+        let rows = crate::pictures::mail::rows(blocks);
+        if !rows.is_empty() {
+            let text = model(rows);
+            ui.set_body_blocks(text.clone());
+            self.structured_text = Some(text);
+            ui.set_text_next(false);
+        }
+    }
+
+    pub(crate) fn hide_pictures(&self, ui: &Desktop) {
+        if let Some(text) = &self.structured_text {
+            if ui.get_body_blocks() != *text {
+                ui.set_body_blocks(text.clone());
+            }
+        } else {
+            self.restore_text(ui);
+        }
+    }
+
+    /// Return to the selected message's text without discarding its page state.
+    fn restore_text(&self, ui: &Desktop) {
+        if ui.get_body_blocks().row_count() > 0 {
+            ui.set_body_blocks(model(vec![]));
+        }
+        ui.set_text_next(!ui.get_rich() && self.selected["moreText"] == true);
+    }
+
     pub fn show_detail(&mut self, i: usize, v: Value, ui: &Desktop) -> Result<()> {
+        // Each successful read still settles its generation. Compare the projected
+        // record (including pending category edits) before touching any delegates.
+        let mut v = v;
+        let same_mail = self.kind() == "Mail" && v.is_object() && self.selected.is_object()
+            && !self.selected_id.is_empty() && self.entries.get(i).is_some()
+            && self.detail_account == self.current().id && v["id"] == self.selected_id;
+        if same_mail {
+            v["categories"] = json!(self.overlay_pending(categories::names_of(&v)));
+            if v == self.selected && ui.get_picked() == i as i32 && ui.get_tools().row_count() != 0
+                && self.entries.get(i).is_some_and(|e| e.conversation == self.thread_tag)
+            {
+                if self.thread_open != self.shown_thread_open {
+                    self.show_thread(&self.thread_tag.clone(), &v, ui);
+                } else if ui.get_focus_open() != self.focus_open {
+                    ui.set_focus_open(self.focus_open);
+                }
+                return Ok(());
+            }
+        }
+        let same_body = same_mail && ["body", "richBody", "textPart", "moreText", "pictureKey", "from"]
+            .iter().all(|key| v[*key] == self.selected[*key]);
+        self.detail_account = self.current().id.clone();
         let prev_id = self.selected_id.clone();
         self.selected = Value::Null;
         self.selected_id.clear();
-        ui.set_body_blocks(model(vec![]));
-        ui.set_blocked_pictures(false);
-        ui.set_trusted_pictures(false);
-        ui.set_known_sender(false);
-        ui.set_text_previous(false);
-        ui.set_text_next(false);
-        ui.set_picked(-1);
+        if !same_body {
+            self.picture_version = None;
+            self.structured_text = None;
+            ui.set_body_blocks(model(vec![]));
+            ui.set_blocked_pictures(false);
+            ui.set_trusted_pictures(false);
+            ui.set_known_sender(false);
+            ui.set_text_previous(false);
+            ui.set_text_next(false);
+        }
+        ui.set_picked(if i < self.entries.len() { i as i32 } else { -1 });
         ui.set_attachments(model(vec![]));
         ui.set_attachment_note("".into());
         ui.set_attachment_download(false);
@@ -1960,7 +2107,6 @@ impl Workspace {
         let mut styled: Option<slint::StyledText> = None;
         if let Some(row) = self.entries.get(i).cloned() {
             self.selected_id = row.id.clone();
-            ui.set_picked(i as i32);
             title = row.title.clone();
             sender = row.subtitle.clone();
             if self.kind() == "Mail" && v.is_object() {
@@ -1995,6 +2141,11 @@ impl Workspace {
                                     .to_string())
                                 .unwrap_or_default()
                         );
+                        let unplaced = unplaced_note(&v);
+                        if !unplaced.is_empty() {
+                            info.push_str("   ·   ");
+                            info.push_str(&unplaced);
+                        }
                         if let Some(signature) = v["protonSignature"].as_str() {
                             info.push_str(&format!("  ·  {signature}"));
                         }
@@ -2072,9 +2223,11 @@ impl Workspace {
                 }
                 // Formatted mail is shown whole. Plain text, including mail whose
                 // formatting StyledText refused, is paged.
-                styled = rich.as_deref().and_then(|md| slint::StyledText::from_markdown(md).ok());
-                ui.set_text_previous(styled.is_none() && v["textPart"].as_u64().unwrap_or(0) > 0);
-                ui.set_text_next(styled.is_none() && v["moreText"] == true);
+                if !same_body {
+                    styled = rich.as_deref().and_then(|md| slint::StyledText::from_markdown(md).ok());
+                    ui.set_text_previous(styled.is_none() && v["textPart"].as_u64().unwrap_or(0) > 0);
+                    ui.set_text_next(styled.is_none() && v["moreText"] == true);
+                }
                 self.selected = v;
                 if self.section == "Mail" && self.selected.is_object() {
                     let cats = self.overlay_pending(categories::names_of(&self.selected));
@@ -2107,12 +2260,14 @@ impl Workspace {
             ui.set_cat_options(model(category_options(&assigned, &self.current().categories)));
         }
         // A message whose HTML StyledText cannot hold still reads as plain text.
-        match styled {
-            Some(text) => {
-                ui.set_rich_body(text);
-                ui.set_rich(true);
+        if !same_body {
+            match styled {
+                Some(text) => {
+                    ui.set_rich_body(text);
+                    ui.set_rich(true);
+                }
+                None => ui.set_rich(false),
             }
-            None => ui.set_rich(false),
         }
         let has = !self.selected_id.is_empty() || (self.section == "Accounts" && !self.picked_account.is_empty());
         if self.needs_mailbox() && !self.connected() {
@@ -2123,9 +2278,10 @@ impl Workspace {
         ui.set_tools(strings(match (self.section.as_str(), has) {
             // Fewer mail actions for an invitation, so the answers fit the toolbar.
             ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Categorize", "Trash", "More"],
+            ("Mail", true) if self.in_junk() => &["Reply", "Reply all", "Forward", "Not junk", "Trash", "More"],
             ("Mail", true) => &["Reply", "Reply all", "Forward", "Categorize", "Archive", "Trash", "More"],
-            ("Mail", false) => &["Compose", "New folder"],
-            ("Accounts", true) => &["Add account", "Signature", "Automatic replies", "Remove account"],
+            ("Mail", false) => &["Compose", "New folder", "Junk email options…"],
+            ("Accounts", true) => &["Add account", "Signature", "Automatic replies", "Junk email", "Remove account"],
             ("Accounts", false) => &["Add account"],
             ("Rules", true) => &["New", "Edit", "Toggle", "Run on folder", "Delete"],
             ("Rules", false) => &["New"],
@@ -2198,7 +2354,12 @@ impl Workspace {
         self.form_version += 1;
         self.fields = fields;
         // Size the dialog to its content: title, actions, fields and an optional body.
-        let height = 150.0 + 75.0 * self.fields.len() as f32 + if body.is_some() { 190.0 } else { 0.0 };
+        let fields_height: f32 = self
+            .fields
+            .iter()
+            .map(|f| if f.multiline { 155.0 } else { 75.0 })
+            .sum();
+        let height = 150.0 + fields_height + if body.is_some() { 190.0 } else { 0.0 };
         ui.set_form_height(height.clamp(240.0, 680.0));
         ui.set_form_title(name.into());
         ui.set_fields(model(self.fields.clone()));
@@ -2225,6 +2386,7 @@ impl Workspace {
         ui.set_busy(false);
         self.fields.clear();
         self.editing.clear();
+        self.junk_edit = None;
         self.draft_base = Value::Null;
         self.compose_files.clear();
         self.compose_bytes = 0;
@@ -2285,6 +2447,10 @@ impl Workspace {
                         self.consent = Some((id, sender));
                     } else {
                         self.reader.picture_permission(self.current().id.clone(), sender, action == "Always allow pictures")?;
+                        if action == "Block pictures" {
+                            self.picture_version = None;
+                            self.hide_pictures(ui);
+                        }
                     }
                     self.open_row(i, ui)?;
                     self.consent = None;
@@ -2481,10 +2647,11 @@ impl Workspace {
                     ui.set_form_title(format!("Respond to {subject}").into());
                 }
             }
-            "Signature" | "Automatic replies" => {
+            "Signature" | "Automatic replies" | "Junk email" | "Junk email options…" => {
                 // The Accounts page acts on the account picked there; elsewhere on the one shown.
                 let target = if self.section == "Accounts" { self.picked_account.clone() } else { self.current().id.clone() };
-                return self.open_account_setting(action, &target, ui);
+                let kind = if action == "Junk email options…" { "Junk email" } else { action };
+                return self.open_account_setting(kind, &target, ui);
             }
             "Turn off automatic replies" => {
                 if self.current().provider != "outlook" {
@@ -2542,6 +2709,14 @@ impl Workspace {
                 }
                 return Ok(Some(target.job(source, change)));
             }
+            "Junk" | "Not junk" | "Block sender" | "Never block sender" => return self.junk_command(action),
+            "Retry placing" | "Discard waiting changes" => {
+                if self.kind() != "Mail" || unplaced_note(&self.selected).is_empty() {
+                    return Err("This message isn't waiting to be found on the server.".into());
+                }
+                let discard = action == "Discard waiting changes";
+                return Ok(Some(json!({"op":"placement","body":{"message":self.selected_id,"discard":discard}})));
+            }
             "Edit time" | "Snooze" => self.dialog(ui, action, time_fields(&v["sendAt"]), None, &["Cancel", "Confirm"]),
             "Send now" | "Cancel send" | "Cancel & edit" => {
                 return Ok(Some(
@@ -2556,12 +2731,16 @@ impl Workspace {
                 } else { "Permanently delete this message from Proton Mail?" }.into());
             }
             "More" => {
-                let mut actions = vec!["Toggle read", "Toggle star"];
-                if self.current().provider=="proton-native" && matches!(self.folder.as_str(),"3"|"4") {
-                    actions.extend(["Delete permanently", "Empty folder"]);
+                let mut actions = more_actions(
+                    self.in_junk(),
+                    self.in_virtual_folder(),
+                    self.kind() == "Mail" && !unplaced_note(&self.selected).is_empty(),
+                );
+                if self.current().provider == "proton-native" && matches!(self.folder.as_str(), "3" | "4") {
+                    actions.splice(2..2, ["Delete permanently", "Empty folder"]);
                 }
-                if self.role("inbox").as_deref() == Some(&self.folder) {
-                    actions.push("Snooze");
+                let timed = if self.role("inbox").as_deref() == Some(&self.folder) {
+                    Some("Snooze")
                 } else if self.folder == "@snoozed"
                     || self.current().folders.iter().any(|(id, name, _)| {
                         id == &self.folder
@@ -2570,20 +2749,32 @@ impl Workspace {
                                     && name.eq_ignore_ascii_case("Folders/Snoozed")))
                     })
                 {
-                    actions.push("Unsnooze");
+                    Some("Unsnooze")
+                } else {
+                    None
+                };
+                if let Some(a) = timed {
+                    actions.insert(2, a);
                 }
-                actions.push("Move");
+                let mut insert_at = actions
+                    .iter()
+                    .position(|a| *a == "New folder")
+                    .unwrap_or(actions.len());
                 if inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected) {
                     let row = self.picked_row().and_then(|i| self.entries.get(i));
                     if inbox_move_direction(self.focused_enabled && ui.get_search().trim().is_empty(), &self.inbox_tab, row) == crate::focused::OTHER {
-                        actions.push("Move to Focused");
-                        actions.push("Always move to Focused");
+                        actions.insert(insert_at, "Move to Focused");
+                        insert_at += 1;
+                        actions.insert(insert_at, "Always move to Focused");
+                        insert_at += 1;
                     } else {
-                        actions.push("Move to Other");
-                        actions.push("Always move to Other");
+                        actions.insert(insert_at, "Move to Other");
+                        insert_at += 1;
+                        actions.insert(insert_at, "Always move to Other");
+                        insert_at += 1;
                     }
                 }
-                actions.extend(["Print", "New folder", "Run on folder"]);
+                actions.insert(insert_at, "Print");
                 self.dialog(
                     ui,
                     "Message actions",
@@ -3076,6 +3267,31 @@ impl Workspace {
                 return Ok(Some(json!({"op":"signature","account":self.settings_account,
                     "body":{"text":text,"newMessages":f(0) != "No","replies":f(1) != "No"}})));
             }
+            "Junk email" => {
+                if self.junk_saving.contains(&self.settings_account) {
+                    return Err("Wait for the previous Junk email settings save to finish.".into());
+                }
+                let blocked_text = f(0);
+                let safe_text = f(1);
+                let Some(edit) = self.junk_edit.as_ref() else {
+                    return Ok(Some(json!({"op":"junk-senders","account":self.settings_account,"body":{"blocked":blocked_text,"safe":safe_text}})));
+                };
+                match apply_junk_form_action(edit, action, &blocked_text, &safe_text)? {
+                    JunkFormOutcome::Page(next) => {
+                        self.junk_edit = Some(next);
+                        if let Some(acc) = self.accounts.iter().find(|a| a.id == self.settings_account).cloned() {
+                            self.show_junk_page(&acc.email, &acc.provider, ui);
+                        }
+                        return Ok(None);
+                    }
+                    JunkFormOutcome::Save(senders, version) => {
+                        // Do not mutate self.junk_edit before the save succeeds;
+                        // a failed/busy Save retry keeps the original page slice.
+                        return Ok(Some(json!({"op":"junk-senders","account":self.settings_account,
+                            "body":{"blocked":senders.blocked,"safe":senders.safe,"version":version}})));
+                    }
+                }
+            }
             "Automatic replies" => {
                 let change = auto_reply_change(&self.fields, ui.get_editor_body().as_str(), &self.draft_base)?;
                 return Ok(Some(json!({"op":"auto-replies","account":self.settings_account,"body":change})));
@@ -3083,7 +3299,7 @@ impl Workspace {
             "Add account" => {
                 let email = f(0);
                 if action == "Advanced setup" {
-                    self.setup_email = email;
+                    self.setup_email = crate::junk::normalize_address(&email).unwrap_or_else(|| email.trim().to_owned());
                     self.dialog(
                         ui,
                         "Advanced setup",
@@ -3093,14 +3309,11 @@ impl Workspace {
                     );
                     return Ok(None);
                 }
-                let Some((local, domain)) = email.rsplit_once('@').filter(|(l, d)| !l.is_empty() && d.contains('.')) else {
-                    return Err("Enter your full email address, like name@example.com.".into());
-                };
-                let _ = local;
-                self.setup_email = email.clone();
-                return match preset(&domain.to_lowercase()) {
+                let (normalized, kind) = add_account_plan(&email)?;
+                self.setup_email = normalized.clone();
+                return match kind {
                     Preset::Microsoft => Ok(Some(
-                        json!({"op":"account","body":{"provider":"outlook","loginHint":email}}),
+                        json!({"op":"account","body":{"provider":"outlook","loginHint":normalized}}),
                     )),
                     Preset::Proton => {
                         self.proton_form(ui);
@@ -3116,7 +3329,7 @@ impl Workspace {
                     }
                     Preset::Unknown => {
                         ui.set_status("Looking up settings for this address...".into());
-                        Ok(Some(json!({"op":"autoconfig","body":{"email":email}})))
+                        Ok(Some(json!({"op":"autoconfig","body":{"email":normalized}})))
                     }
                 };
             }
@@ -3391,6 +3604,15 @@ impl Workspace {
             ui.set_status(format!("Reading automatic replies for {}...", acc.email).into());
             return Ok(Some(json!({"op":"auto-replies-read","account":acc.id})));
         }
+        if action == "Junk email" {
+            if self.junk_saving.contains(&acc.id) {
+                return Err("Wait for the previous Junk email settings save to finish.".into());
+            }
+            self.settings_account = acc.id.clone();
+            self.junk_edit = Some(crate::junk::PagedSenders::new(&acc.junk, acc.junk_version));
+            self.show_junk_page(&acc.email, &acc.provider, ui);
+            return Ok(None);
+        }
         let yes_no = |on: bool| if on { ["Yes", "No"] } else { ["No", "Yes"] };
         let sig = &acc.signature;
         self.dialog(
@@ -3407,6 +3629,29 @@ impl Workspace {
         ui.set_form_title(format!("Signature for {}", acc.email).into());
         ui.set_status("Plain text. Bareed adds it below what you write, after a \"-- \" line, and above quoted text.".into());
         Ok(None)
+    }
+    /// Renders the current page of `self.junk_edit` into the Junk email dialog.
+    fn show_junk_page(&mut self, email: &str, provider: &str, ui: &Desktop) {
+        let Some(edit) = self.junk_edit.as_ref() else { return };
+        let pages = edit.page_count();
+        let blocked_label = crate::junk::PagedSenders::label(JUNK_BLOCKED, edit.blocked.len(), edit.page, pages);
+        let safe_label = crate::junk::PagedSenders::label(JUNK_SAFE, edit.safe.len(), edit.page, pages);
+        let fields = vec![
+            multiline_field(&blocked_label, edit.blocked_page()),
+            multiline_field(&safe_label, edit.safe_page()),
+        ];
+        let mut actions = vec!["Cancel"];
+        if edit.page > 0 {
+            actions.push("Previous");
+        }
+        if edit.page + 1 < pages {
+            actions.push("Next");
+        }
+        actions.push("Save");
+        self.dialog(ui, "Junk email", fields, None, &actions);
+        ui.set_form_title(format!("Junk email for {email}").into());
+        let note = if provider == "outlook" { crate::junk::MICROSOFT_NOTE } else { crate::junk::NOTE };
+        ui.set_status(note.into());
     }
     /// The automatic replies form, filled with the setting just read for `account`.
     pub fn auto_replies_form(&mut self, account: &str, setting: &Value, ui: &Desktop) {
@@ -3489,6 +3734,18 @@ impl Workspace {
                 Ok(sig) => acc.signature = sig,
                 Err(_) => return,
             },
+            "junk-senders" | "sender" => {
+                if !newest_junk_senders(&mut self.junk_versions, account, v) {
+                    return;
+                }
+                if let Ok(junk) = serde_json::from_value(v["junk"].clone()) {
+                    acc.junk = junk;
+                    if let Some(version) = v["version"].as_u64() {
+                        acc.junk_version = version;
+                    }
+                }
+                return;
+            }
             "auto-replies" | "auto-replies-read" if v["autoReplies"].is_object() => {
                 if !newest_auto_replies(&mut self.auto_reply_versions, account, v) {
                     return;
@@ -3846,6 +4103,7 @@ impl Workspace {
         self.thread.clear();
         self.thread_tag.clear();
         self.thread_open.clear();
+        self.shown_thread_open.clear();
         self.focus.clear();
         self.focus_open = true;
         ui.set_thread_before(model(vec![]));
@@ -3860,6 +4118,7 @@ impl Workspace {
             self.thread_open.clear();
             self.focus_open = true;
         }
+        self.shown_thread_open.clone_from(&self.thread_open);
         self.thread_tag = tag.to_owned();
         let id = val(shown, "/id");
         let at = items.iter().position(|m| val(m, "/id") == id);
@@ -4170,6 +4429,108 @@ fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Resu
     }
     Ok(change)
 }
+/// Whether `folder` is a virtual view (`@star`, Proton All Mail / Starred,
+/// or a Proton Bridge label) where `Block sender` cannot move mail out of that view.
+pub(crate) fn is_virtual_folder(folder: &str, folders: &[(String, String, String)]) -> bool {
+    folder == "@star"
+        || folders
+            .iter()
+            .any(|f| f.0 == folder && matches!(f.2.as_str(), "label" | "starred" | "all"))
+}
+/// Actions offered in the message `More` menu.
+pub(crate) fn more_actions(in_junk: bool, virtual_folder: bool, unplaced: bool) -> Vec<&'static str> {
+    let mut actions = vec![
+        "Toggle read",
+        "Toggle star",
+        "Move",
+        if in_junk { "Not junk" } else { "Junk" },
+    ];
+    if in_junk {
+        actions.insert(2, "Categorize");
+    }
+    if !virtual_folder {
+        actions.push("Block sender");
+    }
+    actions.extend(["Never block sender", "Junk email options…", "New folder", "Run on folder"]);
+    if unplaced {
+        actions.extend(["Retry placing", "Discard waiting changes"]);
+    }
+    actions
+}
+/// Whether a `junk-senders` / `sender` worker reply is at least as new as the
+/// last one applied for `account`, so out-of-order worker replies never clobber
+/// fresher sender lists on the UI thread.
+pub(crate) fn newest_junk_senders(shown: &mut std::collections::HashMap<String, u64>, account: &str, v: &Value) -> bool {
+    let version = v["version"].as_u64().unwrap_or(0);
+    let seen = shown.entry(account.to_owned()).or_insert(0);
+    if version < *seen {
+        return false;
+    }
+    *seen = version;
+    true
+}
+/// Prevents a stale `Store::accounts()` snapshot from rolling back any
+/// account's `junk` / `junk_version` behind what the UI already applied.
+pub(crate) fn preserve_newer_junk(
+    incoming: &mut [Account],
+    existing: &[Account],
+    versions: &mut std::collections::HashMap<String, u64>,
+) {
+    for acc in incoming {
+        let seen = versions.get(&acc.id).copied().unwrap_or(0);
+        if acc.junk_version < seen {
+            if let Some(prev) = existing.iter().find(|e| e.id == acc.id && e.junk_version >= acc.junk_version) {
+                acc.junk = prev.junk.clone();
+                acc.junk_version = prev.junk_version;
+            }
+        } else if let Some(prev) = existing.iter().find(|e| e.id == acc.id && e.junk_version > acc.junk_version) {
+            acc.junk = prev.junk.clone();
+            acc.junk_version = prev.junk_version;
+            versions.insert(acc.id.clone(), prev.junk_version);
+        } else {
+            versions.insert(acc.id.clone(), acc.junk_version);
+        }
+    }
+}
+/// Result of applying a Junk email dialog action against a clone of `PagedSenders`.
+#[derive(Debug)]
+pub(crate) enum JunkFormOutcome {
+    Page(crate::junk::PagedSenders),
+    Save(crate::junk::Senders, u64),
+}
+/// Applies a Junk email dialog action (`"Previous"`, `"Next"`, or `"Save"`)
+/// against a clone of `edit` without mutating `edit` itself. Computes the target
+/// page relative to `edit.page` before any shrink-clamp so clicking Previous
+/// after emptying the last page never double-decrements.
+pub(crate) fn apply_junk_form_action(
+    edit: &crate::junk::PagedSenders,
+    action: &str,
+    blocked_text: &str,
+    safe_text: &str,
+) -> Result<JunkFormOutcome> {
+    let prev_page = edit.page;
+    let mut draft = edit.clone();
+    draft.apply_page(blocked_text, safe_text)?;
+    if matches!(action, "Previous" | "Next") {
+        let pages = draft.page_count();
+        draft.page = if action == "Previous" {
+            prev_page.saturating_sub(1).min(pages - 1)
+        } else {
+            (prev_page + 1).min(pages - 1)
+        };
+        return Ok(JunkFormOutcome::Page(draft));
+    }
+    let version = draft.version;
+    Ok(JunkFormOutcome::Save(draft.into_senders(), version))
+}
+/// Normalizes an address entered in Add account and picks its setup preset.
+fn add_account_plan(raw_email: &str) -> Result<(String, Preset)> {
+    let Some(normalized) = crate::junk::normalize_address(raw_email) else {
+        return Err("Enter your full email address, like name@example.com.".into());
+    };
+    let (_, domain) = normalized.rsplit_once('@').unwrap();
+    Ok((normalized.clone(), preset(domain)))
+}
 /// Whether an automatic replies answer (a read or a save, see `jobs`) is
 /// the newest for `account`: a read a change overtook ("stale") never is,
 /// nor is one older than what is shown. Records the version it brings.
@@ -4184,6 +4545,50 @@ fn newest_auto_replies(shown: &mut std::collections::HashMap<String, u64>, accou
     }
     *seen = version;
     true
+}
+/// The status line after a sync: complete, and how many messages the change
+/// queue couldn't place on the server yet (their changes wait).
+pub fn sync_status(v: &Value) -> String {
+    match v["unplaced"].as_u64().unwrap_or(0) {
+        0 => "Sync complete.".into(),
+        1 => format!("Sync complete. 1 message {UNPLACED_HINT}"),
+        n => format!("Sync complete. {n} messages {UNPLACED_HINT}"),
+    }
+}
+/// The status line after a background sync (`v`) of `account`, when the
+/// number of messages the change queue couldn't place differs from what the
+/// status line last told (`shown`, updated); None when it doesn't, so a
+/// sync every few minutes says nothing new. A sync the user started tells
+/// it through [`sync_status`]: it calls this too, so the next background
+/// sync doesn't repeat it.
+pub fn unplaced_changed(shown: &mut std::collections::HashMap<String, u64>, account: &str, v: &Value) -> Option<String> {
+    let n = v["unplaced"].as_u64()?;
+    let before = shown.insert(account.to_owned(), n).unwrap_or(0);
+    if n == before {
+        return None;
+    }
+    Some(match n {
+        0 => "Every message the change queue was looking for on the server is settled.".into(),
+        1 => format!("1 message {UNPLACED_HINT}"),
+        n => format!("{n} messages {UNPLACED_HINT}"),
+    })
+}
+const UNPLACED_HINT: &str = "couldn't be found on the server for certain; its changes wait. Open it, then More, to retry or discard them.";
+/// The note the reading pane shows on a message the change queue couldn't
+/// place on the server yet; empty for any other.
+pub fn unplaced_note(v: &Value) -> String {
+    let note = &v["unplaced"];
+    if !note["attempts"].as_u64().is_some_and(|a| a > 0) {
+        return String::new();
+    }
+    let why = val(note, "/why");
+    let why = why.trim().trim_end_matches('.');
+    let mut out = "Not found on the server for certain".to_owned();
+    if !why.is_empty() {
+        out.push_str(&format!(" ({why})"));
+    }
+    out.push_str("; changes wait. More: Retry placing or Discard waiting changes");
+    out
 }
 pub fn provider_label(provider: &str) -> &'static str {
     match provider {
@@ -4487,7 +4892,7 @@ fn delete_target(entries: &[Entry], row_id: &str, child: bool, shown_id: &str) -
 /// Actions on the picked list row: they need the rows of the view shown.
 const ROW_ACTIONS: &[&str] = &[
     "Archive", "Trash", "Toggle read", "Toggle star", "Mark read", "Mark unread", "Move", "More", "Delete",
-    "Snooze", "Unsnooze",
+    "Snooze", "Unsnooze", "Junk", "Not junk",
 ];
 /// Actions on the item the reading pane shows (for mail, the focused
 /// message): they need its detail, not the one shown before it.
@@ -4497,6 +4902,7 @@ const DETAIL_ACTIONS: &[&str] = &[
     "Cancel send", "Cancel & edit",
     "Print",
     "Move to Focused", "Move to Other", "Always move to Focused", "Always move to Other",
+    "Block sender", "Never block sender", "Retry placing", "Discard waiting changes",
 ];
 /// The reads the view waits on. Reads finish on the reader's threads and
 /// arrive on the UI thread, which never waits for them: until they do, the
@@ -4647,6 +5053,32 @@ mod list_target_tests {
         }
         assert!(l.list_done(3));
         for action in ["Snooze", "Unsnooze", "Send now"] {
+            assert_eq!(l.wait(action), None, "{action}");
+        }
+    }
+
+    #[test]
+    fn junk_and_placement_actions_wait_for_what_they_act_on() {
+        let mut l = Loading::default();
+        l.list_asked(1, "Mail inbox".into());
+        assert!(l.list_done(1));
+        l.detail_asked(2);
+        // Row-only junk actions act on the picked row even while detail loads.
+        for action in ["Junk", "Not junk"] {
+            assert_eq!(l.wait(action), None, "{action}");
+        }
+        // Detail-dependent junk and placement actions wait for the detail read.
+        for action in ["Block sender", "Never block sender", "Retry placing", "Discard waiting changes"] {
+            assert_eq!(l.wait(action), Some("Wait for the item to finish loading."), "{action}");
+        }
+        assert!(l.detail_done(2));
+        // When a new list replaces the rows, all of them wait for the list.
+        l.list_asked(3, "Mail junk".into());
+        for action in ["Junk", "Not junk", "Block sender", "Never block sender", "Retry placing", "Discard waiting changes"] {
+            assert_eq!(l.wait(action), Some("Wait for the list to finish loading."), "{action}");
+        }
+        assert!(l.list_done(3));
+        for action in ["Junk", "Not junk", "Block sender", "Never block sender", "Retry placing", "Discard waiting changes"] {
             assert_eq!(l.wait(action), None, "{action}");
         }
     }
@@ -5330,6 +5762,114 @@ mod account_settings_tests {
     }
 
     #[test]
+    fn block_sender_is_hidden_in_starred_and_proton_label_views() {
+        let folders = vec![
+            ("INBOX".into(), "INBOX".into(), "inbox".into()),
+            ("Labels/Work".into(), "Labels/Work".into(), "label".into()),
+            ("5".into(), "All Mail".into(), "all".into()),
+            ("10".into(), "Starred".into(), "starred".into()),
+            ("Junk".into(), "Junk".into(), "junk".into()),
+        ];
+        assert!(is_virtual_folder("@star", &folders));
+        assert!(is_virtual_folder("Labels/Work", &folders));
+        assert!(is_virtual_folder("5", &folders));
+        assert!(is_virtual_folder("10", &folders));
+        assert!(!is_virtual_folder("INBOX", &folders));
+        assert!(!is_virtual_folder("Junk", &folders));
+        assert!(more_actions(false, false, false).contains(&"Block sender"));
+        assert!(!more_actions(false, true, false).contains(&"Block sender"));
+        assert!(more_actions(false, true, false).contains(&"Never block sender"));
+        assert!(more_actions(false, false, false).contains(&"Junk email options…"));
+        assert!(more_actions(true, false, false).contains(&"Junk email options…"));
+        assert!(more_actions(false, true, false).contains(&"Junk email options…"));
+        assert!(more_actions(true, false, false).contains(&"Categorize"));
+        assert!(!more_actions(false, false, false).contains(&"Categorize"));
+    }
+
+    #[test]
+    fn stale_junk_senders_worker_reply_does_not_overwrite_newer_version() {
+        let mut shown = std::collections::HashMap::new();
+        assert!(newest_junk_senders(&mut shown, "a", &json!({"version":2})));
+        assert!(!newest_junk_senders(&mut shown, "a", &json!({"version":1})), "out-of-order reply dropped");
+        assert!(newest_junk_senders(&mut shown, "a", &json!({"version":2})));
+        assert!(newest_junk_senders(&mut shown, "a", &json!({"version":3})));
+        assert!(newest_junk_senders(&mut shown, "b", &json!({"version":1})));
+    }
+
+    #[test]
+    fn set_accounts_preserves_newer_junk_version() {
+        let make = |blocked: &[&str], v: u64| Account {
+            id: "a".into(),
+            email: "a@x.test".into(),
+            provider: "imap".into(),
+            junk: crate::junk::Senders {
+                blocked: blocked.iter().map(|s| (*s).to_owned()).collect(),
+                safe: vec![],
+            },
+            junk_version: v,
+            ..Default::default()
+        };
+        let existing = vec![make(&["new@x.test"], 3)];
+        let mut versions = std::collections::HashMap::from([("a".to_owned(), 3u64)]);
+        // Stale snapshot (version 1) must not roll back version 3.
+        let mut stale = vec![make(&["old@x.test"], 1)];
+        preserve_newer_junk(&mut stale, &existing, &mut versions);
+        assert_eq!(stale[0].junk.blocked, ["new@x.test"]);
+        assert_eq!(stale[0].junk_version, 3);
+        assert_eq!(versions["a"], 3);
+        // Fresh snapshot (version 4) is accepted and advances versions.
+        let mut fresh = vec![make(&["newest@x.test"], 4)];
+        preserve_newer_junk(&mut fresh, &existing, &mut versions);
+        assert_eq!(fresh[0].junk.blocked, ["newest@x.test"]);
+        assert_eq!(fresh[0].junk_version, 4);
+        assert_eq!(versions["a"], 4);
+    }
+
+    #[test]
+    fn junk_form_action_clones_on_save_and_avoids_previous_double_decrement() {
+        let blocked: Vec<String> = (0..250).map(|i| format!("b{i}@spam.test")).collect();
+        let edit = crate::junk::PagedSenders::new(&crate::junk::Senders { blocked, safe: vec![] }, 7);
+        // Save applies to a clone without mutating `edit`: retrying Save after a
+        // busy/failed attempt must never wipe page 1.
+        let first = match apply_junk_form_action(&edit, "Save", "", "").unwrap() {
+            JunkFormOutcome::Save(s, v) => (s, v),
+            other => panic!("expected Save, got {other:?}"),
+        };
+        let retry = match apply_junk_form_action(&edit, "Save", "", "").unwrap() {
+            JunkFormOutcome::Save(s, v) => (s, v),
+            other => panic!("expected Save, got {other:?}"),
+        };
+        assert_eq!(first, retry);
+        assert_eq!(first.0.blocked.len(), 150);
+        assert_eq!(first.0.blocked[0], "b100@spam.test");
+        assert_eq!(first.1, 7);
+
+        // On page 2 (entries 200..250), emptying page 2 shrinks page_count from 3
+        // to 2. Clicking Previous must land on page 1, NOT page 0.
+        let mut on_last = edit.clone();
+        on_last.page = 2;
+        let prev = match apply_junk_form_action(&on_last, "Previous", "", "").unwrap() {
+            JunkFormOutcome::Page(p) => p,
+            other => panic!("expected Page, got {other:?}"),
+        };
+        assert_eq!(prev.page, 1, "Previous after shrinking last page must land on page 1, not 0");
+        assert_eq!(prev.blocked.len(), 200);
+    }
+
+    #[test]
+    fn add_account_plan_uses_normalized_address() {
+        let (addr, kind) = add_account_plan("  <Alice@Outlook.COM> ").unwrap();
+        assert_eq!(addr, "alice@outlook.com");
+        assert!(matches!(kind, Preset::Microsoft));
+        let (addr, kind) = add_account_plan("mailto:<Bob@Custom.Test>").unwrap();
+        assert_eq!(addr, "bob@custom.test");
+        assert!(matches!(kind, Preset::Unknown));
+        let (addr, kind) = add_account_plan("  \"Carol@Proton.ME\" ").unwrap();
+        assert_eq!(addr, "carol@proton.me");
+        assert!(matches!(kind, Preset::Proton));
+    }
+
+    #[test]
     fn category_chips_and_options_resolve_colours_and_overflow() {
         use slint::Model;
         let master = vec![
@@ -5462,6 +6002,7 @@ mod view_tests {
 
     struct View {
         _tmp: tempfile::TempDir,
+        picture_job: Option<crate::pictures::Request>,
         store: Store,
         ui: Desktop,
         w: Workspace,
@@ -5483,7 +6024,7 @@ mod view_tests {
             let mut w = Workspace::new(Reader::manual(), vec![account]).unwrap();
             w.conversations = conversations;
             w.refresh(&ui).unwrap();
-            let mut v = Self { _tmp: tmp, store, ui, w };
+            let mut v = Self { _tmp: tmp, picture_job: None, store, ui, w };
             v.run(Lane::List);
             v.run(Lane::Detail);
             v
@@ -5493,6 +6034,7 @@ mod view_tests {
             let Some((generation, q)) = self.w.reader.take(lane) else { return false };
             let mut pictures = None;
             let result = crate::reader::read(&self.store, q, generation, &mut pictures, || false).map_err(|e| e.to_string());
+            self.picture_job = pictures;
             crate::reader::answer(&mut self.w, &self.ui, lane, generation, result);
             true
         }
@@ -5516,6 +6058,72 @@ mod view_tests {
             "body":{"content":format!("{subject} from {from}")},"receivedDateTime":at,
             "internetMessageId":own,"inReplyTo":in_reply_to,"references":in_reply_to})
     }
+    #[test]
+    fn sync_ticks_preserve_reader_and_list_models_until_content_changes() {
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let html = "<table><tr><td>Original</td></tr></table>";
+        mail["pictureHtml"] = json!(html);
+        mail["html"] = json!(html);
+        let mut v = View::new(false, &[("a", mail)]);
+        crate::pictures::render_local(&mut v.w, &v.ui, &v.picture_job.take().unwrap().html);
+        let rows = v.ui.get_rows();
+        let folders = v.ui.get_folders();
+        let accounts = v.ui.get_account_names();
+        let blocks = v.ui.get_body_blocks();
+        let tools = v.ui.get_tools();
+        let chips = v.ui.get_reading_chips();
+        let files = v.ui.get_attachments();
+        assert_eq!(blocks.row_count(), 1);
+        for _ in 0..4 {
+            v.w.refresh(&v.ui).unwrap();
+            assert!(v.run(Lane::List));
+            assert_eq!(v.ui.get_picked(), 0);
+            assert!(v.ui.get_rows() == rows && v.ui.get_tools() == tools);
+            assert!(v.ui.get_folders() == folders && v.ui.get_account_names() == accounts);
+            assert!(v.run(Lane::Detail));
+            assert!(v.ui.get_body_blocks() == blocks);
+            crate::pictures::render_local(&mut v.w, &v.ui, &v.picture_job.take().unwrap().html);
+            assert!(v.ui.get_body_blocks() == blocks && v.ui.get_attachments() == files);
+            assert!(v.ui.get_reading_chips() == chips && v.ui.get_tools() == tools);
+        }
+        let mut changed = v.w.selected.clone();
+        changed["body"]["content"] = json!("Corrected");
+        changed["richBody"] = Value::Null;
+        changed["pictureKey"] = Value::Null;
+        v.w.show_detail(0, changed, &v.ui).unwrap();
+        assert_eq!(v.ui.get_body(), "Corrected");
+        assert_eq!(v.ui.get_body_blocks().row_count(), 0);
+    }
+
+    #[test]
+    fn render_reader_fixtures() {
+        use slint::ComponentHandle;
+        let Some(out) = std::env::var_os("BAREED_RENDER_DIR") else { return };
+        let out = std::path::PathBuf::from(out);
+        std::fs::create_dir_all(&out).unwrap();
+        for fixture in std::fs::read_dir("docs/design/rendering/fixtures").unwrap() {
+            let path = fixture.unwrap().path();
+            let html = std::fs::read_to_string(&path).unwrap();
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+            let safe = crate::provider::mime::safe_html(&html);
+            let pictures = crate::provider::mime::picture_html(&html);
+            mail["body"]["content"] = json!(crate::rich::plain(&safe));
+            mail["html"] = json!(safe);
+            mail["pictureHtml"] = json!(pictures);
+            let mut v = View::new(false, &[("a", mail)]);
+            let job = v.picture_job.take().expect("fixture must reach the picture worker");
+            crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
+            assert!(v.ui.get_body_blocks().row_count() > 0, "{name}");
+            v.ui.set_dark(name.contains("dark"));
+            v.ui.window().set_size(slint::PhysicalSize::new(1280, 800));
+            v.ui.show().unwrap();
+            let buf = v.ui.window().take_snapshot().unwrap();
+            image::save_buffer(out.join(format!("{name}.png")), buf.as_bytes(), buf.width(), buf.height(), image::ColorType::Rgba8).unwrap();
+            v.ui.hide().unwrap();
+        }
+    }
+
     const LIST_WAIT: &str = "Wait for the list to finish loading.";
     const ITEM_WAIT: &str = "Wait for the item to finish loading.";
 
@@ -5988,6 +6596,33 @@ mod view_tests {
     }
 
     #[test]
+    fn picking_the_focused_child_collapses_previously_open_thread_cards() {
+        let mut v = View::new(true, &[
+            ("m2", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<m2@x>", "")),
+            ("m3", message("Re: Trip", "Bo", "2026-12-10T09:00:00Z", "<m3@x>", "<m2@x>")),
+        ]);
+        v.w.pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::List) && v.run(Lane::Detail));
+        assert_eq!(v.rows(), ["m3", "m3", "m2"]);
+        v.w.pick(2, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        // Focus m3 through the thread, leaving m2 expanded below it.
+        v.w.thread_pick(0, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected_id, "m3");
+        assert!(v.ui.get_thread_after().row_data(0).unwrap().open);
+        let body = v.ui.get_body_blocks();
+        v.w.pick(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert!(v.w.thread_open.is_empty());
+        assert!(!v.ui.get_thread_after().row_data(0).unwrap().open);
+        assert!(v.ui.get_body_blocks() == body);
+        v.w.thread_pick(1, &v.ui).unwrap();
+        assert!(v.run(Lane::Detail));
+        assert_eq!(v.w.selected_id, "m2");
+    }
+
+    #[test]
     fn a_detail_that_fails_leaves_nothing_of_the_item_before_it() {
         let mut v = View::new(true, &[
             ("a1", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a1@x>", "")),
@@ -6014,6 +6649,80 @@ mod view_tests {
         assert!(v.tools().is_empty());
         assert_eq!(v.command("Reply"), Err("Select an item first.".into()));
         assert!(v.w.attachment_job(0, None).is_none());
+    }
+
+    #[test]
+    fn structured_text_is_ready_before_images_and_block_restores_the_same_rows() {
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let html = r#"<table><tr><td>Headline</td></tr></table><img src="https://example.test/hero">"#;
+        mail["html"] = json!(crate::provider::mime::safe_html(html));
+        mail["pictureHtml"] = json!(crate::provider::mime::picture_html(html));
+        let mut v = View::new(false, &[("a", mail)]);
+        // Only the reader answer has run. No permission lookup or decode yet.
+        let text = v.ui.get_body_blocks();
+        assert_eq!(text.row_count(), 1);
+        assert_eq!(text.row_data(0).unwrap().cells.row_data(0).unwrap().label, "Headline");
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_granted_fixture(&mut v.w, &v.ui, job);
+        let with_image = v.ui.get_body_blocks();
+        assert_eq!(with_image.row_count(), 2);
+        v.w.refresh(&v.ui).unwrap();
+        assert!(v.run(Lane::List) && v.run(Lane::Detail));
+        assert!(v.ui.get_body_blocks() == with_image, "no interim repaint during refresh");
+        v.command("Block pictures").unwrap();
+        assert!(v.ui.get_body_blocks() == text, "hide remote pixels immediately");
+        assert!(v.run(Lane::Detail));
+        assert!(v.ui.get_body_blocks() == text);
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
+        assert!(v.ui.get_blocked_pictures());
+        assert!(v.ui.get_body_blocks() == text);
+    }
+
+    #[test]
+    fn large_table_with_only_a_blocked_pixel_keeps_rich_or_paged_text() {
+        let row = format!("<tr>{}</tr>", "<td>Price</td>".repeat(4));
+        let html = format!(r#"<table>{}</table><img src="https://example.test/pixel">"#, row.repeat(70));
+        for rich in [true, false] {
+            let mut mail = message("Table", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+            mail["body"]["content"] = json!("x".repeat(9000));
+            if rich { mail["html"] = json!(crate::provider::mime::safe_html(&html)); }
+            mail["pictureHtml"] = json!(crate::provider::mime::picture_html(&html));
+            let mut v = View::new(false, &[("a", mail)]);
+            assert_eq!(v.ui.get_rich(), rich);
+            assert_eq!(v.ui.get_body_blocks().row_count(), 0);
+            let job = v.picture_job.take().unwrap();
+            crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
+            assert!(v.ui.get_blocked_pictures());
+            assert_eq!(v.ui.get_body_blocks().row_count(), 0);
+            assert_eq!(v.ui.get_rich(), rich);
+            assert_eq!(v.ui.get_text_next(), !rich);
+        }
+    }
+
+    #[test]
+    fn blocking_or_losing_the_last_picture_restores_plain_text_paging() {
+        let mut mail = message("Long", "Ann", "2026-12-10T09:00:00Z", "<a@x>", "");
+        mail["body"]["content"] = json!("x".repeat(9000));
+        let mut v = View::new(false, &[("a", mail)]);
+        assert!(v.ui.get_text_next() && !v.ui.get_rich());
+        for action in ["empty layout", "Block pictures"] {
+            v.ui.set_body_blocks(model(vec![crate::BodyBlock::default()]));
+            v.ui.set_text_next(false);
+            v.w.picture_version = Some([1; 32]);
+            if action == "Block pictures" {
+                v.command(action).unwrap();
+                assert!(v.w.picture_version.is_none());
+            } else {
+                let html = r#"<img width="1" src="https://example.test/pixel">"#;
+                crate::pictures::render_local(&mut v.w, &v.ui, html);
+                assert!(v.ui.get_blocked_pictures());
+            }
+            assert_eq!(v.ui.get_body_blocks().row_count(), 0);
+            assert!(v.ui.get_text_next());
+        }
+        assert!(v.run(Lane::Detail));
+        assert!(v.ui.get_text_next());
     }
 
     #[test]
@@ -6176,6 +6885,151 @@ mod view_tests {
         assert_eq!(job["op"], "send");
         assert_eq!(job["body"]["attachmentPlan"], json!([]));
         assert!(!v.w.compose_files.iter().any(|f| f.id == pic_id));
+    }
+
+    #[test]
+    fn junk_email_options_opens_for_current_account_from_mail_view_and_restores_shortcuts() {
+        use slint::{
+            platform::{update_timers_and_animations, Key, WindowEvent},
+            ComponentHandle,
+        };
+        let mut v = View::new(
+            false,
+            &[("m1", message("Promo", "Spam", "2026-12-10T09:00:00Z", "<m1@x>", ""))],
+        );
+        // Add a second account and configure distinct blocked/safe senders on each.
+        let folders: Vec<Value> = ["inbox", "trash", "archive", "junk"]
+            .iter()
+            .map(|r| json!({"id":title(r),"name":title(r),"role":r}))
+            .collect();
+        v.store
+            .save_config(
+                "a",
+                &json!({"id":"a","email":"me@x.test","provider":"imap","folders":folders}),
+            )
+            .unwrap();
+        v.store
+            .set_junk_senders(
+                "a",
+                &crate::junk::Senders {
+                    blocked: vec!["spam-a@x.test".into()],
+                    safe: vec!["safe-a@x.test".into()],
+                },
+            )
+            .unwrap();
+        v.store
+            .save_config(
+                "b",
+                &json!({"id":"b","email":"work@x.test","provider":"imap","folders":folders}),
+            )
+            .unwrap();
+        v.store
+            .set_junk_senders(
+                "b",
+                &crate::junk::Senders {
+                    blocked: vec!["spam-b@x.test".into()],
+                    safe: vec!["safe-b@x.test".into()],
+                },
+            )
+            .unwrap();
+        v.store
+            .ingest("b", "mb1", message("Work", "Boss", "2026-12-10T10:00:00Z", "<mb1@x>", ""), &[])
+            .unwrap();
+        let accounts = v.store.accounts().unwrap();
+        v.w.set_accounts(accounts, vec![], &v.ui);
+        v.w.refresh(&v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert!(v.run(Lane::Detail));
+
+        // Mail view More menu includes "Junk email options…" right alongside Junk actions.
+        v.command("More").unwrap();
+        assert_eq!(v.ui.get_form(), "Message actions");
+        let choices: Vec<String> = v.w.fields[0].choices.iter().map(|s| s.to_string()).collect();
+        assert!(choices.contains(&"Junk".to_string()));
+        assert!(choices.contains(&"Junk email options…".to_string()));
+        v.w.fields[0].value = "Junk email options…".into();
+        assert!(v.w.submit("Continue", &v.ui).unwrap().is_none());
+        assert_eq!(v.ui.get_form(), "Junk email");
+        assert_eq!(v.ui.get_form_title(), "Junk email for me@x.test");
+        assert_eq!(v.w.form_value(0), "spam-a@x.test");
+        assert_eq!(v.w.form_value(1), "safe-a@x.test");
+
+        // Escape closes the Junk email dialog via shortcuts and restores shortcut focus.
+        let ui = &v.ui;
+        ui.show().unwrap();
+        let weak = ui.as_weak();
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let hits = count.clone();
+        ui.on_shortcut(move |text, ctrl, shift, alt, typing| {
+            let ui = weak.unwrap();
+            let mode = ui.get_mode().to_string();
+            let form = ui.get_form().to_string();
+            let ctx = crate::shortcuts::Context {
+                mode: &mode,
+                form: &form,
+                typing,
+                searching: false,
+                help: false,
+                mac: false,
+            };
+            let press = crate::shortcuts::Press { text: &text, ctrl, shift, alt };
+            let cmd = crate::shortcuts::command(press, &ctx).unwrap_or("");
+            if cmd == "Cancel" {
+                ui.set_form("".into());
+            } else {
+                hits.set(hits.get() + 1);
+            }
+            cmd.into()
+        });
+        let press = |text: slint::SharedString| {
+            update_timers_and_animations();
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        press(Key::Escape.into());
+        assert_eq!(ui.get_form(), "");
+        press("r".into());
+        assert_eq!(count.get(), 1, "shortcuts focus must be restored after closing Junk email dialog");
+        ui.hide().unwrap();
+
+        // Switching accounts opens Junk email options… for the newly selected account.
+        let b_idx = v.w.accounts.iter().position(|a| a.id == "b").unwrap();
+        v.w.switch_account(b_idx, &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert!(v.run(Lane::Detail));
+        v.command("More").unwrap();
+        v.w.fields[0].value = "Junk email options…".into();
+        v.w.submit("Continue", &v.ui).unwrap();
+        assert_eq!(v.ui.get_form(), "Junk email");
+        assert_eq!(v.ui.get_form_title(), "Junk email for work@x.test");
+        assert_eq!(v.w.form_value(0), "spam-b@x.test");
+        assert_eq!(v.w.form_value(1), "safe-b@x.test");
+        v.w.close_form(&v.ui);
+
+        // Even in an empty folder (no message selected), Mail toolbar offers Junk email options….
+        let archive_idx = v
+            .w
+            .sidebar()
+            .iter()
+            .position(|(id, _, _)| id == "Archive")
+            .unwrap();
+        v.w.pick_folder(archive_idx, &v.ui).unwrap();
+        assert!(v.run(Lane::List));
+        assert!(v.rows().is_empty());
+        assert!(v.tools().contains(&"Junk email options…".to_string()));
+        v.command("Junk email options…").unwrap();
+        assert_eq!(v.ui.get_form(), "Junk email");
+        assert_eq!(v.ui.get_form_title(), "Junk email for work@x.test");
+        v.w.close_form(&v.ui);
+
+        // Settings per-account row must NOT contain a "Junk email" button.
+        let slint = include_str!("ui/desktop.slint");
+        let settings_start = slint.find(r#"if root.mode=="Settings":"#).unwrap();
+        let settings_block = &slint[settings_start..settings_start + 1500];
+        assert!(
+            !settings_block.contains(r#"account-setting("Junk email""#),
+            "Settings per-account row must not include a Junk email button"
+        );
     }
 
     #[test]
