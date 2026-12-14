@@ -29,7 +29,7 @@ pub fn chrome(ui: &Desktop, action: &str) {
     match action {
         "close" => {
             if !ui.get_form().is_empty() && !ui.get_busy() {
-                ui.set_status(crate::i18n::tr("Save or cancel the open editor before closing Bareed.").into());
+                crate::close_hint(ui);
             } else {
                 let _ = ui.hide();
             }

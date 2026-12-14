@@ -1764,3 +1764,12 @@ msgstr "تم الحفظ."
 
 msgid "Automatic replies aren't available for {} accounts in Bareed. Set them up on your email provider's website."
 msgstr "الردود التلقائية غير متوفرة لحسابات {} في بريد. يمكنك إعدادها من موقع مزوّد البريد الإلكتروني."
+
+msgid "Choose Cancel to close the sign-in form before closing Bareed."
+msgstr "اختر إلغاء لإغلاق نافذة تسجيل الدخول قبل إغلاق بريد."
+
+msgid "Bareed Setup is waiting to update. Finish sign-in or choose Cancel."
+msgstr "برنامج إعداد بريد بانتظار التحديث. أكمل تسجيل الدخول أو اختر إلغاء."
+
+msgid "Could not start sign-in. Try again shortly."
+msgstr "تعذر بدء تسجيل الدخول. حاول مرة أخرى بعد قليل."

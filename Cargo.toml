@@ -1,6 +1,6 @@
 [package]
 name = "bareed-desktop"
-version = "0.6.18"
+version = "0.6.19"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -34,7 +34,7 @@ chrono = { version = "0.4", features = ["serde"] }
 unicode-casefold = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-zeroize = "1"
+zeroize = { version = "1", features = ["serde"] }
 tempfile = "3"
 sha2 = "0.10"
 hmac = "0.12"

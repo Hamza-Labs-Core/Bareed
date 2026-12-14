@@ -284,6 +284,13 @@ pub fn open_browser(url: &str) -> Result<()> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        // Shell extensions invoked by ShellExecuteW may rely on COM.
+        let initialized = unsafe {
+            CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32)
+        };
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let result = unsafe {
             ShellExecuteW(
@@ -295,6 +302,9 @@ pub fn open_browser(url: &str) -> Result<()> {
                 SW_SHOWNORMAL,
             )
         };
+        if matches!(initialized, 0 | 1) {
+            unsafe { CoUninitialize() };
+        }
         if result as isize <= 32 {
             return Err("Could not open your web browser.".into());
         }
@@ -306,12 +316,16 @@ pub fn open_browser(url: &str) -> Result<()> {
         let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
         // Our stdin and stdout carry the provider protocol: the opener must
         // not read from or print into them.
-        Command::new(opener)
+        let mut child = Command::new(opener)
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
+        // This is the opener worker, independent of the loopback listener.
+        if !child.wait()?.success() {
+            return Err("Could not open your web browser.".into());
+        }
         Ok(())
     }
 }

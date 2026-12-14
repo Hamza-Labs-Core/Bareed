@@ -293,6 +293,7 @@ export component Desktop inherits Window {
     in property <string> sync-state;
     in property <bool> syncing;
     in property <bool> busy;
+    in property <string> sign-in-status;
     in property <string> theme-mode;
     in-out property <string> language-mode: "system";
     in property <string> language-override-note;
@@ -1643,8 +1644,8 @@ export component Desktop inherits Window {
                         }
                     }
                 }
-                if root.status!="": Label{text:root.status;color:Colors.muted;wrap:word-wrap;}
-                if root.form-actions.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel"){root.submit(action);}}}}
+                if root.sign-in-status!="" || root.status!="": Label{text:root.sign-in-status!="" ? root.sign-in-status : root.status;color:Colors.muted;wrap:word-wrap;}
+                if root.form-actions.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
             }
         }
     } }
