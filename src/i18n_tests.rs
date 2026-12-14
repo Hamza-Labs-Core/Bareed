@@ -575,6 +575,7 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
     i18n::register_bundled_fonts();
 
     let ui = Desktop::new().unwrap();
+    ui.global::<crate::Toolbar>().set_mac(cfg!(target_os = "macos"));
     i18n::apply_ui_lang(&ui);
     ui.set_mode("Mail".into());
     ui.set_theme_mode("Light".into());
