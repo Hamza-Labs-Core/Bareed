@@ -188,9 +188,9 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf) {
         ui.set_update_busy(true);
         ui.set_update_status(
             if install {
-                "Downloading and verifying setup..."
+                crate::i18n::tr("Downloading and verifying setup...")
             } else {
-                "Checking for updates..."
+                crate::i18n::tr("Checking for updates...")
             }
             .into(),
         );
@@ -206,19 +206,19 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf) {
                 let message = match result {
                     Err(e) => {
                         ui.set_available("".into());
-                        format!("Update failed. {e}")
+                        crate::i18n::tr1("Update failed. {}", &e)
                     }
                     Ok(Some(u)) => {
                         ui.set_available(u.version.to_string().into());
-                        format!("Bareed {} is available.", u.version)
+                        crate::i18n::tr1("Bareed {} is available.", &u.version)
                     }
                     Ok(None) if install => {
                         ui.set_available("".into());
-                        "Closing Bareed to finish the update...".to_string()
+                        crate::i18n::tr("Closing Bareed to finish the update...").to_string()
                     }
                     Ok(None) => {
                         ui.set_available("".into());
-                        "You have the latest version.".to_string()
+                        crate::i18n::tr("You have the latest version.").to_string()
                     }
                 };
                 ui.set_update_status(message.into());

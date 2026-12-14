@@ -143,7 +143,7 @@ pub(crate) fn checking(draft: &Value) -> bool {
 
 pub(crate) fn schedule_label(draft: &Value) -> String {
     if checking(draft) {
-        "Checking delivery...".into()
+        crate::i18n::tr("Checking delivery...").into()
     } else {
         display(&draft["sendAt"])
     }

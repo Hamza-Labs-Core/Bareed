@@ -22,7 +22,7 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
         hIcon: unsafe { LoadIconW(GetModuleHandleW(std::ptr::null()), 101usize as _) },
         ..Default::default()
     };
-    let tip = wide("Bareed");
+    let tip = wide(crate::i18n::tr("Bareed"));
     data.szTip[..tip.len()].copy_from_slice(&tip);
     data
 }
@@ -43,8 +43,8 @@ unsafe extern "system" fn callback(
                 if menu.is_null() {
                     return 0;
                 }
-                AppendMenuW(menu, MF_STRING, OPEN, wide("Open Bareed").as_ptr());
-                AppendMenuW(menu, MF_STRING, EXIT, wide("Exit").as_ptr());
+                AppendMenuW(menu, MF_STRING, OPEN, wide(crate::i18n::tr("Open Bareed")).as_ptr());
+                AppendMenuW(menu, MF_STRING, EXIT, wide(crate::i18n::tr("Exit")).as_ptr());
                 let mut pos = POINT::default();
                 GetCursorPos(&mut pos);
                 SetForegroundWindow(hwnd);

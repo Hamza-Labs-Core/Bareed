@@ -643,7 +643,7 @@ impl Store {
         if store.db.get(&indexed)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
             store.db.put(indexed, b"1")?;
         }
-        let search = key(&["settings", "search-index"]);
+        let search = key(&["settings", "search-index-v2"]);
         if store.db.get(&search)?.is_none() && store.rows(key(&["brief"])).next().is_none() {
             store.db.put(search, b"1")?;
         }
@@ -1436,7 +1436,7 @@ impl Store {
     }
     fn tokens(&self, text: &str) -> BTreeSet<String> {
         use hmac::{Hmac, Mac};
-        let chars: Vec<_> = text.to_lowercase().chars().collect();
+        let chars: Vec<_> = crate::search::normalize(text).chars().collect();
         chars
             .windows(3)
             .map(|w| {
@@ -1448,7 +1448,7 @@ impl Store {
     }
     fn has_search_entry(&self, tx: &Tx, account: &str, id: &str, msg: &Value) -> Result<bool> {
         let (title, sender, address) = Self::search_fields(msg);
-        let prefix: String = format!("{title} {sender} {address}").to_lowercase().chars().take(3).collect();
+        let prefix: String = crate::search::normalize(&format!("{title} {sender} {address}")).chars().take(3).collect();
         let Some(token) = self.tokens(&prefix).into_iter().next() else {
             return Ok(true);
         };
@@ -1978,7 +1978,7 @@ impl Store {
         self.index_search_in(INDEX_BATCH, cancelled)
     }
     pub fn index_search_in(&self, size: usize, cancelled: &dyn Fn() -> bool) -> Result<bool> {
-        self.index_mail_in("search-index", size, usize::MAX, cancelled)
+        self.index_mail_in("search-index-v2", size, usize::MAX, cancelled)
     }
     fn index_mail_in(&self, marker: &str, size: usize, batches: usize, cancelled: &dyn Fn() -> bool) -> Result<bool> {
         let mut indexed = self.index_set_aside(cancelled)?;
@@ -3374,16 +3374,30 @@ impl Store {
         until: Option<i64>,
         whole: &dyn Fn(&str) -> Result<Option<Value>>,
     ) -> Result<bool> {
-        let lower = |p: &str| val(v, p).to_lowercase();
-        let (title, sender, address) = (lower("/title"), lower("/sender"), lower("/address"));
-        let stamp = DateTime::parse_from_rfc3339(&val(v, "/date")).map_or(0, |d| d.timestamp_micros()).max(0);
-        let ok = f.read.is_none_or(|read| (v["read"] == true) == read)
-            && (!f.flagged || v["flagged"] == true)
-            && from.is_none_or(|a| stamp >= a)
-            && until.is_none_or(|b| stamp < b)
-            && f.words.iter().all(|w| title.contains(w) || sender.contains(w) || address.contains(w))
-            && f.from.iter().all(|w| sender.contains(w) || address.contains(w))
-            && f.subject.iter().all(|w| title.contains(w));
+        let mut ok = f.read.is_none_or(|read| (v["read"] == true) == read)
+            && (!f.flagged || v["flagged"] == true);
+        if ok && (from.is_some() || until.is_some()) {
+            let stamp = DateTime::parse_from_rfc3339(&val(v, "/date"))
+                .map_or(0, |d| d.timestamp_micros())
+                .max(0);
+            ok = from.is_none_or(|a| stamp >= a) && until.is_none_or(|b| stamp < b);
+        }
+        let norm = |p: &str| crate::search::normalize(&val(v, p));
+        if ok && (!f.words.is_empty() || !f.from.is_empty() || !f.subject.is_empty()) {
+            let title = if !f.words.is_empty() || !f.subject.is_empty() {
+                norm("/title")
+            } else {
+                String::new()
+            };
+            let (sender, address) = if !f.words.is_empty() || !f.from.is_empty() {
+                (norm("/sender"), norm("/address"))
+            } else {
+                (String::new(), String::new())
+            };
+            ok = f.words.iter().all(|w| title.contains(w) || sender.contains(w) || address.contains(w))
+                && f.from.iter().all(|w| sender.contains(w) || address.contains(w))
+                && f.subject.iter().all(|w| title.contains(w));
+        }
         if !ok || (f.to.is_empty() && !f.attachment) {
             return Ok(ok);
         }
@@ -3396,9 +3410,15 @@ impl Store {
         } else {
             None
         };
-        let to = whole.as_ref().map_or_else(|| lower("/to"), |m| recipients(m).to_lowercase());
         let attach = whole.as_ref().map_or(v["attach"] == true, |m| m["hasAttachments"] == true);
-        Ok((!f.attachment || attach) && f.to.iter().all(|w| to.contains(w)))
+        if f.attachment && !attach {
+            return Ok(false);
+        }
+        if f.to.is_empty() {
+            return Ok(true);
+        }
+        let to = whole.as_ref().map_or_else(|| norm("/to"), |m| crate::search::normalize(&recipients(m)));
+        Ok(f.to.iter().all(|w| to.contains(w)))
     }
     pub fn month(&self,account: &str,date:chrono::NaiveDate,query:&str,cancelled:&dyn Fn()->bool)->Result<crate::calendar::Month>{
         // Events in calendars switched off in the calendar list stay out of the grid.
@@ -3885,7 +3905,7 @@ impl Store {
     ) -> Result<Vec<Entry>> {
         let mut out = vec![];
         let mut skip = page * PAGE;
-        let query = query.to_lowercase();
+        let query = crate::search::normalize(query);
         let scheduled = kind == "scheduled";
         let kind = if scheduled { "drafts" } else { kind };
         for hit in self.rows(key(&["record", account, kind])) {
@@ -3918,8 +3938,7 @@ impl Store {
                 "calendar" => (val(&v, "/subject"), val(&v, "/start/dateTime")),
                 _ => (val(&v, "/subject"), val(&v, "/to")),
             };
-            if !format!("{title} {subtitle}")
-                .to_lowercase()
+            if !crate::search::normalize(&format!("{title} {subtitle}"))
                 .contains(&query)
             {
                 continue;
@@ -5135,7 +5154,7 @@ impl Store {
         for row in self.rows(key(&["search"])) {
             self.db.delete(row?.0)?;
         }
-        self.db.delete(key(&["settings", "search-index"]))?;
+        self.db.delete(key(&["settings", "search-index-v2"]))?;
         Ok(())
     }
     /// Makes the profile look as Bareed 0.6.1 left it: no conversation index,

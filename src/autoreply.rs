@@ -199,14 +199,23 @@ fn sure(b: &Bound) -> DateTime<Utc> {
 /// A schedule in a time zone Bareed doesn't know shows until its end has
 /// passed everywhere.
 pub fn banner(email: &str, setting: &Value, now: DateTime<Utc>) -> String {
+    use crate::i18n::{format_short_month_day_year, is_rtl, tr1, tr2};
+    let rtl = is_rtl();
+    let email_shown = if rtl { crate::bidi::isolate_ltr(email) } else { email.to_owned() };
     match val(setting, "/status").as_str() {
-        "alwaysEnabled" => format!("Automatic replies are on for {email}."),
+        "alwaysEnabled" => tr1("Automatic replies are on for {}.", &email_shown),
         "scheduled" => {
             let start = bound(setting, "scheduledStartDateTime");
             let Some(end) = bound(setting, "scheduledEndDateTime") else {
-                return format!("Automatic replies are scheduled for {email}.");
+                return tr1("Automatic replies are scheduled for {}.", &email_shown);
             };
-            let at = |b: &Bound| b.written.format("%b %-d, %Y %H:%M").to_string();
+            let at = |b: &Bound| {
+                format!(
+                    "{} {}",
+                    format_short_month_day_year(b.written.date()),
+                    b.written.format("%H:%M")
+                )
+            };
             let until = format!("{} ({})", at(&end), end.zone);
             let from = |s: &Bound| if s.zone == end.zone { at(s) } else { format!("{} ({})", at(s), s.zone) };
             if now >= sure(&end) {
@@ -214,14 +223,20 @@ pub fn banner(email: &str, setting: &Value, now: DateTime<Utc>) -> String {
             }
             if end.at.is_none() {
                 return match &start {
-                    Some(s) => format!("Automatic replies for {email} are scheduled from {} to {until}.", from(s)),
-                    None => format!("Automatic replies for {email} are scheduled until {until}."),
+                    Some(s) => crate::i18n::tr_fmt(
+                        "Automatic replies for {} are scheduled from {} to {}.",
+                        &[&email_shown, &from(s), &until],
+                    ),
+                    None => tr2("Automatic replies for {} are scheduled until {}.", &email_shown, &until),
                 };
             }
             match &start {
                 // A start in an unknown zone stays "scheduled" until it has passed everywhere.
-                Some(s) if now < sure(s) => format!("Automatic replies for {email} are scheduled from {} to {until}.", from(s)),
-                _ => format!("Automatic replies are on for {email} until {until}."),
+                Some(s) if now < sure(s) => crate::i18n::tr_fmt(
+                    "Automatic replies for {} are scheduled from {} to {}.",
+                    &[&email_shown, &from(s), &until],
+                ),
+                _ => tr2("Automatic replies are on for {} until {}.", &email_shown, &until),
             }
         }
         _ => String::new(),

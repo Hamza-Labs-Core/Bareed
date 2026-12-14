@@ -29,7 +29,7 @@ pub fn chrome(ui: &Desktop, action: &str) {
     match action {
         "close" => {
             if !ui.get_form().is_empty() && !ui.get_busy() {
-                ui.set_status("Save or cancel the open editor before closing Bareed.".into());
+                ui.set_status(crate::i18n::tr("Save or cancel the open editor before closing Bareed.").into());
             } else {
                 let _ = ui.hide();
             }
@@ -64,8 +64,8 @@ fn build_tray(weak: slint::Weak<Desktop>) -> Result<TrayIcon> {
     let frame = decoder.next_frame(&mut bytes)?;
     let icon = tray_icon::Icon::from_rgba(bytes, frame.width, frame.height)?;
     let menu = Menu::new();
-    let open = MenuItem::new("Open Bareed", true, None);
-    let exit = MenuItem::new("Quit Bareed", true, None);
+    let open = MenuItem::new(crate::i18n::tr("Open Bareed"), true, None);
+    let exit = MenuItem::new(crate::i18n::tr("Quit Bareed"), true, None);
     menu.append_items(&[&open, &exit])?;
     let quit = exit.id().clone();
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
@@ -81,7 +81,7 @@ fn build_tray(weak: slint::Weak<Desktop>) -> Result<TrayIcon> {
     })));
     Ok(TrayIconBuilder::new()
         .with_icon(icon)
-        .with_tooltip("Bareed")
+        .with_tooltip(crate::i18n::tr("Bareed"))
         .with_menu(Box::new(menu))
         .build()?)
 }

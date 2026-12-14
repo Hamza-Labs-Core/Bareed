@@ -37,7 +37,7 @@ pub fn picture_html(html: &str) -> String {
 
 fn clean(html: &str, images: bool, remote: bool) -> String {
     let mut tags: HashSet<&str> = [
-        "a", "b", "blockquote", "br", "code", "dd", "div", "dl", "dt", "em", "h1", "h2", "h3",
+        "a", "b", "bdi", "blockquote", "br", "code", "dd", "div", "dl", "dt", "em", "h1", "h2", "h3",
         "h4", "h5", "h6", "hr", "i", "li", "ol", "p", "pre", "s", "small", "span", "strong",
         "sub", "sup", "table", "tbody", "td", "th", "thead", "tr", "u", "ul",
     ]
@@ -48,6 +48,7 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
         ("th", ["colspan", "rowspan"].into()),
     ]
     .into();
+    let generic_attrs: HashSet<&str> = ["dir"].into();
     if images {
         tags.extend(["img", "font"]);
         attrs.insert("img", ["src"].into());
@@ -66,6 +67,9 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
             if tag == "font" && !matches!(value, "1" | "2" | "3" | "4" | "5" | "6" | "7") {
                 return None;
             }
+            if attr == "dir" {
+                return crate::bidi::parse_html_dir(value).map(Into::into);
+            }
             if tag == "a" && attr == "href" && !["https://", "http://", "mailto:"].iter().any(|prefix| value.to_ascii_lowercase().starts_with(prefix)) {
                 return None;
             }
@@ -73,7 +77,7 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
         })
         .tags(tags)
         .tag_attributes(attrs)
-        .generic_attributes(HashSet::new())
+        .generic_attributes(generic_attrs)
         .set_tag_attribute_value("a", "target", "_blank")
         .url_schemes(if remote { ["http", "https", "mailto", "cid", "data"].into() } else { ["http", "https", "mailto", "cid"].into() })
         .url_relative(ammonia::UrlRelative::Deny)

@@ -6,7 +6,64 @@
 //! Parsing is cheap and pure; the store runs the parsed filter on the reader
 //! thread (see `Store::search_mail`). The filter row in the list pane edits
 //! the query text with `apply`, so typed and clicked filters are one query.
+use crate::i18n;
 use chrono::{Datelike, NaiveDate};
+
+/// Maps Arabic-Indic (`٠`–`٩`) and Extended Arabic-Indic / Persian (`۰`–`۹`)
+/// digits to ASCII `'0'`–`'9'`, leaving every other character unchanged.
+pub fn normalize_digits(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\u{0660}'..='\u{0669}' => out.push((b'0' + (c as u32 - 0x0660) as u8) as char),
+            '\u{06F0}'..='\u{06F9}' => out.push((b'0' + (c as u32 - 0x06F0) as u8) as char),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Normalizes text for multilingual and Arabic-aware search indexing and matching:
+/// - Strips Arabic diacritics / tashkeel and tatweel (kashida).
+/// - Folds Arabic / Persian / Urdu letter variants (`أ إ آ ٱ` → `ا`, `ى ی ے` → `ي`,
+///   `ة` → `ه`, `ؤ` → `و`, `ئ` → `ي`, `ک` → `ك`).
+/// - Normalizes Arabic-Indic and Persian digits to ASCII `0`–`9`.
+/// - Lowercases all other Unicode characters identically to `.to_lowercase()`.
+pub fn normalize(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            // Arabic diacritics (tashkeel), Qur'anic annotation marks, and tatweel.
+            '\u{0610}'..='\u{061A}'
+            | '\u{0640}'
+            | '\u{064B}'..='\u{065F}'
+            | '\u{0670}'
+            | '\u{06D6}'..='\u{06ED}' => {}
+            // Alef variants → bare Alef
+            '\u{0622}' | '\u{0623}' | '\u{0625}' | '\u{0671}' => out.push('\u{0627}'),
+            // Alef Maksura, Farsi Yeh, Urdu Yeh Barree, Yeh with Hamza → Yeh
+            '\u{0649}' | '\u{06CC}' | '\u{06D2}' | '\u{0626}' => out.push('\u{064A}'),
+            // Ta Marbuta → Ha
+            '\u{0629}' => out.push('\u{0647}'),
+            // Waw with Hamza → Waw
+            '\u{0624}' => out.push('\u{0648}'),
+            // Persian Keheh → Arabic Kaf
+            '\u{06A9}' => out.push('\u{0643}'),
+            // Arabic-Indic & Extended Arabic-Indic digits → ASCII digits
+            '\u{0660}'..='\u{0669}' => out.push((b'0' + (c as u32 - 0x0660) as u8) as char),
+            '\u{06F0}'..='\u{06F9}' => out.push((b'0' + (c as u32 - 0x06F0) as u8) as char),
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+    out
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filter {
@@ -78,17 +135,23 @@ fn terms(query: &str) -> Vec<Term> {
             }
             _ => (String::new(), text),
         };
-        out.push(Term { raw, key, value: value.trim().to_lowercase() });
+        out.push(Term { raw, key, value: normalize(value.trim()) });
     }
 }
 
 fn date(key: &str, value: &str) -> Result<NaiveDate, String> {
+    let value = normalize_digits(value);
     let shaped = value.len() == 10
         && value.char_indices().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() });
     shaped
-        .then(|| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
+        .then(|| NaiveDate::parse_from_str(&value, "%Y-%m-%d").ok())
         .flatten()
-        .ok_or_else(|| format!("{key}: needs a real date written YYYY-MM-DD, like {key}:2026-12-31. \"{value}\" is not one."))
+        .ok_or_else(|| {
+            i18n::tr_fmt(
+                "{0}: needs a real date written YYYY-MM-DD, like {0}:2026-12-31. \"{1}\" is not one.",
+                &[&key, &value],
+            )
+        })
 }
 
 /// Parses a search query. Unknown `word:` terms (like "re:" or a web
@@ -109,13 +172,13 @@ pub fn parse(query: &str) -> Result<Filter, String> {
             "category" => f.categories.push(t.value),
             "has" => match t.value.as_str() {
                 "attachment" | "attachments" => f.attachment = true,
-                other => return Err(format!("has: takes has:attachment, not \"{other}\".")),
+                other => return Err(i18n::tr1("has: takes has:attachment, not \"{}\".", &other)),
             },
             "is" => match t.value.as_str() {
                 "unread" => f.read = Some(false),
                 "read" => f.read = Some(true),
                 "flagged" | "starred" => f.flagged = true,
-                other => return Err(format!("is: takes is:unread, is:read or is:flagged, not \"{other}\".")),
+                other => return Err(i18n::tr1("is: takes is:unread, is:read or is:flagged, not \"{}\".", &other)),
             },
             "before" => f.before = Some(date("before", &t.value)?),
             "after" => f.after = Some(date("after", &t.value)?),
@@ -124,7 +187,7 @@ pub fn parse(query: &str) -> Result<Filter, String> {
     }
     if let (Some(after), Some(before)) = (f.after, f.before) {
         if after >= before {
-            return Err(format!("No day is both on or after {after} and before {before}."));
+            return Err(i18n::tr2("No day is both on or after {} and before {}.", &after, &before));
         }
     }
     Ok(f)

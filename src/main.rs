@@ -1,10 +1,14 @@
 #![windows_subsystem = "windows"]
 mod attachments;
 mod autoreply;
+mod bidi;
 mod calendar;
 mod categories;
 mod compose;
 mod focused;
+mod i18n;
+#[cfg(test)]
+mod i18n_tests;
 mod install_paths;
 mod jobs;
 mod pictures;
@@ -49,7 +53,7 @@ use windows_sys::Win32::{
 };
 use workspace::Workspace;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-slint::slint! { #[edition = "1.19"] export {Desktop, Row, Nav, Field, CalDay, CalBar, CalCol, CalAllDay, CalBlock, AgendaRow, MiniDay, Agenda, CalSource, Attachment, ThreadItem, BodyBlock, CategoryChip, CategoryOption, ColorPreset, KeyHelp} from "src/ui/desktop.slint"; }
+slint::include_modules!();
 
 #[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
@@ -221,7 +225,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 if let Some(toggle) = &category_toggle {
                     w.revert_category_toggle(toggle, true, ui);
                 }
-                ui.set_status("Background workers are busy. Try again shortly.".into());
+                ui.set_status(i18n::tr("Background workers are busy. Try again shortly.").into());
             } else {
                 if let Some(toggle) = category_toggle {
                     w.track_category_toggle(toggle);
@@ -240,7 +244,7 @@ fn dispatch(sender: &WorkQueues, w: &mut Workspace, ui: &Desktop, req: Result<Op
                 {
                     ui.set_busy(true);
                 }
-                ui.set_status("Working...".into());
+                ui.set_status(i18n::tr("Working...").into());
             }
         }
         Err(e) => {
@@ -484,7 +488,7 @@ fn workers(
                         if let Err(message) = result {
                             // A calendar that keeps failing warns once; Refresh shows it again.
                             if fresh_failure && w.current().id == account && ui.get_form().is_empty() {
-                                ui.set_status(message.into());
+                                ui.set_status(i18n::tr_str(&message).into());
                             }
                         }
                         return;
@@ -518,7 +522,7 @@ fn workers(
                                 w.selected["revision"] = v["revision"].clone();
                                 match w.command("Edit", &ui) {
                                     Ok(_) => {
-                                        ui.set_status("Schedule cancelled. Choose Send later to reschedule.".into())
+                                        ui.set_status(i18n::tr("Schedule cancelled. Choose Send later to reschedule.").into())
                                     }
                                     Err(e) => ui.set_status(e.to_string().into()),
                                 }
@@ -855,7 +859,7 @@ fn wire_formatting(ui: &Desktop, database: impl Fn() -> Option<Arc<store::Store>
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         compose::preview(&store, &account, draft, files).map_err(|e| e.to_string())
                     }))
-                    .unwrap_or_else(|_| Err("Could not prepare preview.".into()));
+                    .unwrap_or_else(|_| Err(i18n::tr("Could not prepare preview.").into()));
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         with_state(|w| {
                             if w.form_version != form || w.preview_version != version {
@@ -886,21 +890,34 @@ fn start() -> Result<()> {
         .join("Bareed")
         .join("Desktop");
     let mut custom = false;
+    let mut cli_lang: Option<String> = None;
     while let Some(arg) = args.next() {
         if arg == "--data-dir" {
             custom = true;
             root = PathBuf::from(args.next().ok_or("Missing profile directory")?);
+        } else if arg == "--lang" {
+            cli_lang = Some(
+                args.next()
+                    .ok_or("Missing language code after --lang")?
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        } else if let Some(v) = arg.to_str().and_then(|s| s.strip_prefix("--lang=")) {
+            cli_lang = Some(v.to_owned());
         } else {
-            return Err("Usage: bareed-desktop [--data-dir DIRECTORY]".into());
+            return Err("Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]".into());
         }
     }
+    i18n::set_lang(i18n::resolve_lang(cli_lang.as_deref()));
     slint::BackendSelector::new()
         .backend_name("winit".into())
         .renderer_name("software".into())
         .select().map_err(|_| "Cannot initialize display")?;
+    i18n::register_bundled_fonts();
     let guard = install_paths::installed_lock()?;
     let installed = guard.is_some() && env::args_os().len() == 1;
     let ui = Desktop::new().map_err(|_| "Cannot initialize display")?;
+    i18n::apply_ui_lang(&ui);
     ui.set_color_presets(workspace::color_presets());
     ui.set_reminders(slint::ModelRc::new(slint::VecModel::<slint::SharedString>::default()));
     ui.on_dismiss_reminder({
@@ -925,7 +942,7 @@ fn start() -> Result<()> {
     let send = WorkQueues { local, provider, toggles };
     QUEUES.with(|q| *q.borrow_mut() = Some(send.clone()));
     let (theme_tx, theme_rx) = mpsc::channel::<String>();
-    ui.set_status("Opening mailbox...".into());
+    ui.set_status(i18n::tr("Opening mailbox...").into());
     let weak = ui.as_weak();
     let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if guard.is_some() {
@@ -1260,7 +1277,7 @@ fn start() -> Result<()> {
                                 return;
                             }
                             if w.view_version != view || w.selected_id() != id {
-                                ui.set_status("The message changed before the file was saved. Try again.".into());
+                                ui.set_status(i18n::tr("The message changed before the file was saved. Try again.").into());
                                 return;
                             }
                             job["path"] = path.into();
@@ -1279,8 +1296,8 @@ fn start() -> Result<()> {
             with_state(|w| {
                 if ui.get_busy() || w.attaching > 0 {return}
                 let dialog = (!paste).then(|| rfd::AsyncFileDialog::new()
-                    .set_title("Insert picture")
-                    .add_filter("Pictures", &["png","jpg","jpeg","gif","webp"])
+                    .set_title(i18n::tr("Insert picture"))
+                    .add_filter(i18n::tr("Pictures"), &["png","jpg","jpeg","gif","webp"])
                     .set_parent(&ui.window().window_handle()).pick_file());
                 let form = w.form_version;
                 w.attaching += 1;
@@ -1314,7 +1331,7 @@ fn start() -> Result<()> {
             }
             with_state(|w| {
                 let dialog = rfd::AsyncFileDialog::new()
-                    .set_title("Attach files")
+                    .set_title(i18n::tr("Attach files"))
                     .set_parent(&ui.window().window_handle())
                     .pick_files();
                 w.attaching += 1;
@@ -1764,8 +1781,9 @@ fn start() -> Result<()> {
             if !workspace_available(&ui) {
                 return;
             }
-            match choice.as_str() {
-                "This folder" | "All folders" => ui.set_search_scope(choice),
+            match i18n::canonical_search_choice(choice.as_str()) {
+                "This folder" => ui.set_search_scope(i18n::tr("This folder").into()),
+                "All folders" => ui.set_search_scope(i18n::tr("All folders").into()),
                 c => ui.set_search(search::apply(&ui.get_search(), c, chrono::Local::now().date_naive()).into()),
             }
             with_state(|w| {
@@ -1854,7 +1872,7 @@ fn start() -> Result<()> {
         move || {
             if let Some(ui) = weak.upgrade() {
                 if !ui.get_form().is_empty() && !ui.get_busy() {
-                    ui.set_status("Save or cancel the open editor before closing Bareed.".into());
+                    ui.set_status(i18n::tr("Save or cancel the open editor before closing Bareed.").into());
                     return slint::CloseRequestResponse::KeepWindowShown;
                 }
             }
@@ -1924,7 +1942,7 @@ fn watch_for_setup(ui: &Desktop, closing: Arc<std::sync::atomic::AtomicBool>) {
                 if idle && setup_waiting(&request) {
                     let _ = slint::quit_event_loop();
                 } else if !idle && tell && setup_waiting(&request) {
-                    ui.set_status("Bareed Setup is waiting to update. Save or cancel the open editor.".into());
+                    ui.set_status(i18n::tr("Bareed Setup is waiting to update. Save or cancel the open editor.").into());
                 }
             });
         }
@@ -1977,8 +1995,9 @@ fn install_diagnostics() {
 
 fn startup_message(error: &(dyn std::error::Error + 'static)) -> &'static str {
     match error.to_string().as_str() {
-        "Usage: bareed-desktop [--data-dir DIRECTORY]" => {
-            "Bareed E_USAGE: Usage: bareed-desktop [--data-dir DIRECTORY]"
+        "Usage: bareed-desktop [--data-dir DIRECTORY]"
+        | "Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]" => {
+            "Bareed E_USAGE: Usage: bareed-desktop [--data-dir DIRECTORY] [--lang en|ar|system]"
         }
         "Missing profile directory"
         | "Missing Windows profile"

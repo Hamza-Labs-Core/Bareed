@@ -73,21 +73,18 @@ pub fn hex((r, g, b): (u8, u8, u8)) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 fn response_label(r: &str) -> &'static str {
+    use crate::i18n::tr;
     match r {
-        "accepted" => "Accepted",
-        "tentativelyAccepted" => "Tentative",
-        "declined" => "Declined",
-        "organizer" => "Organizer",
-        _ => "No response yet",
+        "accepted" => tr("Accepted"),
+        "tentativelyAccepted" => tr("Tentative"),
+        "declined" => tr("Declined"),
+        "organizer" => tr("Organizer"),
+        _ => tr("No response yet"),
     }
 }
 fn person(v: &Value) -> String {
     let (name, address) = (val(v, "/emailAddress/name"), val(v, "/emailAddress/address"));
-    match (name.trim().is_empty() || name.eq_ignore_ascii_case(&address), address.is_empty()) {
-        (true, _) => address,
-        (false, true) => name,
-        (false, false) => format!("{name} <{address}>"),
-    }
+    crate::bidi::format_person(&name, &address, crate::i18n::is_rtl())
 }
 /// JSON marker set on occurrences synthesized locally from a recurring master.
 pub const EXPANDED_MARKER: &str = "bareedExpanded";
@@ -117,30 +114,39 @@ pub fn is_invite(v: &Value) -> bool {
 }
 /// Organizer, the user's own response, attendees and reminder, one per line.
 pub fn details(v: &Value) -> String {
+    use crate::i18n::{is_rtl, tr, tr1, tr2};
+    let rtl = is_rtl();
     let mut lines = vec![];
     let calendar = val(v, "/calendarName");
     if !calendar.is_empty() {
-        lines.push(format!("Calendar: {calendar}"));
+        lines.push(tr1("Calendar: {}", &crate::bidi::isolate_if_needed(&calendar, rtl)));
     }
     if v["isCancelled"] == true {
-        lines.push("This meeting was cancelled.".into());
+        lines.push(tr("This meeting was cancelled.").into());
     }
     if v["organizer"].is_object() {
-        lines.push(format!("Organizer: {}", person(&v["organizer"])));
+        lines.push(tr1("Organizer: {}", &person(&v["organizer"])));
     }
     if v["isOrganizer"] == false {
-        lines.push(format!("Your response: {}", response_label(&val(v, "/responseStatus/response"))));
+        lines.push(tr1("Your response: {}", &response_label(&val(v, "/responseStatus/response"))));
     }
     let attendees = v["attendees"].as_array().cloned().unwrap_or_default();
     if !attendees.is_empty() {
-        lines.push(format!("Attendees ({}):", attendees.len()));
+        lines.push(tr1("Attendees ({}):", &attendees.len()));
         for a in &attendees {
-            let optional = if a["type"] == "optional" { ", optional" } else { "" };
-            lines.push(format!("  {} · {}{optional}", person(a), response_label(&val(a, "/status/response"))));
+            let optional = if a["type"] == "optional" { tr(", optional") } else { "" };
+            lines.push(format!(
+                "  {}{}",
+                tr2("{} · {}", &person(a), &response_label(&val(a, "/status/response"))),
+                optional
+            ));
         }
     }
     if v["isReminderOn"] == true {
-        lines.push(format!("Reminder: {}", reminder_label(v["reminderMinutesBeforeStart"].as_i64().unwrap_or(0))));
+        lines.push(tr1(
+            "Reminder: {}",
+            &reminder_label(v["reminderMinutesBeforeStart"].as_i64().unwrap_or(0)),
+        ));
     }
     lines.join("\n")
 }
@@ -159,8 +165,8 @@ pub fn reminder_label(minutes: i64) -> String {
     REMINDERS
         .iter()
         .find(|r| r.1 == minutes)
-        .map(|r| r.0.to_owned())
-        .unwrap_or_else(|| format!("{minutes} minutes before"))
+        .map(|r| crate::i18n::tr(r.0).to_owned())
+        .unwrap_or_else(|| crate::i18n::tr1("{} minutes before", &minutes))
 }
 /// The form's reminder choice for an event: its own setting when it has one.
 pub fn reminder_choice(v: &Value) -> String {
@@ -420,13 +426,18 @@ pub fn time_label(e: &Event, day: NaiveDate) -> String {
             && e.end.time() == NaiveTime::MIN
             && e.end > e.start =>
         {
-            "All day".into()
+            crate::i18n::tr("All day").into()
         }
         (true, true) if e.end == e.start => e.start.format("%H:%M").to_string(),
         (true, true) => format!("{} – {}", e.start.format("%H:%M"), e.end.format("%H:%M")),
-        (true, false) => format!("{} – {}", e.start.format("%H:%M"), e.end.format("%a %H:%M")),
-        (false, true) => format!("Until {}", e.end.format("%H:%M")),
-        (false, false) => "All day (continues)".into(),
+        (true, false) => format!(
+            "{} – {} {}",
+            e.start.format("%H:%M"),
+            crate::i18n::weekday_short(e.end.weekday()),
+            e.end.format("%H:%M")
+        ),
+        (false, true) => crate::i18n::tr1("Until {}", &e.end.format("%H:%M")),
+        (false, false) => crate::i18n::tr("All day (continues)").into(),
     }
 }
 /// Visible event rows in one day cell; the rest are counted as "+N more".
@@ -639,7 +650,7 @@ impl CalendarView {
     /// Human-readable toolbar title showing the visible date range.
     pub fn title(&self, anchor: NaiveDate, agenda_days: u32) -> String {
         match self {
-            Self::Day => anchor.format("%-d %B %Y").to_string(),
+            Self::Day => crate::i18n::format_dmy(anchor),
             Self::WorkWeek => {
                 let mon = week_start(anchor);
                 format_range_title(mon, mon + Duration::days(4))
@@ -648,7 +659,7 @@ impl CalendarView {
                 let mon = week_start(anchor);
                 format_range_title(mon, mon + Duration::days(6))
             }
-            Self::Month => anchor.format("%B %Y").to_string(),
+            Self::Month => crate::i18n::format_month_year(anchor),
             Self::Agenda => {
                 let end_inc = anchor + Duration::days(agenda_days.max(1) as i64 - 1);
                 format_range_title(anchor, end_inc)
@@ -661,14 +672,28 @@ impl CalendarView {
 /// `"30 November – 6 December 2026"`, or `"28 December 2026 – 3 January 2027"`.
 pub fn format_range_title(start: NaiveDate, end_inclusive: NaiveDate) -> String {
     if start == end_inclusive {
-        return start.format("%-d %B %Y").to_string();
+        return crate::i18n::format_dmy(start);
     }
     if start.year() == end_inclusive.year() && start.month() == end_inclusive.month() {
-        format!("{}–{} {}", start.day(), end_inclusive.day(), end_inclusive.format("%B %Y"))
+        format!(
+            "{}–{} {}",
+            start.day(),
+            end_inclusive.day(),
+            crate::i18n::format_month_year(end_inclusive)
+        )
     } else if start.year() == end_inclusive.year() {
-        format!("{} – {}", start.format("%-d %B"), end_inclusive.format("%-d %B %Y"))
+        format!(
+            "{} {} – {}",
+            start.day(),
+            crate::i18n::month_name(start.month()),
+            crate::i18n::format_dmy(end_inclusive)
+        )
     } else {
-        format!("{} – {}", start.format("%-d %B %Y"), end_inclusive.format("%-d %B %Y"))
+        format!(
+            "{} – {}",
+            crate::i18n::format_dmy(start),
+            crate::i18n::format_dmy(end_inclusive)
+        )
     }
 }
 
@@ -695,18 +720,18 @@ pub fn sync_window_note(
     let sync_start = today - Duration::days(SYNC_WINDOW_BACK_DAYS);
     let sync_end_inc = today + Duration::days(SYNC_WINDOW_AHEAD_DAYS);
     let sync_end_exc = sync_end_inc + Duration::days(1);
-    let fmt = |d: NaiveDate| d.format("%-d %b %Y").to_string();
+    let fmt = |d: NaiveDate| format!("{} {} {}", d.day(), crate::i18n::month_short(d.month()), d.year());
     if vis_end <= sync_start || vis_start >= sync_end_exc {
-        Some(format!(
+        Some(crate::i18n::tr2(
             "Outside Outlook's synced window ({} – {}). Only recurring series and previously cached events are shown.",
-            fmt(sync_start),
-            fmt(sync_end_inc)
+            &fmt(sync_start),
+            &fmt(sync_end_inc),
         ))
     } else if vis_start < sync_start || vis_end > sync_end_exc {
-        Some(format!(
+        Some(crate::i18n::tr2(
             "Part of this range is outside Outlook's synced window ({} – {}). Events outside that window may not be shown.",
-            fmt(sync_start),
-            fmt(sync_end_inc)
+            &fmt(sync_start),
+            &fmt(sync_end_inc),
         ))
     } else {
         None
@@ -1373,7 +1398,7 @@ fn range_in_viewer<V: ViewerTz>(
     let mini_end = mini_start + Duration::days(42);
     let mut mini_event_days = BTreeSet::new();
 
-    let query = query.trim().to_lowercase();
+    let query = crate::search::normalize(query.trim());
     let mut parsed = vec![];
     let mut explicit_occurrences: HashMap<String, Vec<ExplicitOccurrence>> = HashMap::new();
     for v in events {
@@ -1390,8 +1415,7 @@ fn range_in_viewer<V: ViewerTz>(
             }
         }
         if !query.is_empty()
-            && !format!("{} {}", e.subject, e.location)
-                .to_lowercase()
+            && !crate::search::normalize(&format!("{} {}", e.subject, e.location))
                 .contains(&query)
         {
             continue;
@@ -1663,7 +1687,7 @@ pub fn time_grid_layout(days: &[Day]) -> TimeGridLayout {
                     span += 1;
                 }
                 let title = if e.subject.is_empty() {
-                    "(No title)".to_owned()
+                    crate::i18n::tr("(No title)").to_owned()
                 } else {
                     e.subject.clone()
                 };
@@ -1711,7 +1735,7 @@ pub fn agenda_groups(range: &CalendarRange, today: NaiveDate) -> Vec<AgendaGroup
         .filter(|d| !d.events.is_empty())
         .map(|d| AgendaGroup {
             date: d.date,
-            header: d.date.format("%A, %-d %B %Y").to_string(),
+            header: crate::i18n::format_accessible_date(d.date),
             is_today: d.date == today,
             events: d.events.clone(),
         })

@@ -46,8 +46,8 @@ An audit of `origin/main` (`0cb66c2`) identified the following gaps:
 Inspected directly in the pinned `1.19.1` crate sources (`slint-1.19.1`, `i-slint-core-1.19.1`, `i-slint-compiler-1.19.1`, `i-slint-renderer-software-1.19.1`, `i-slint-common-1.19.1`):
 
 1. **Bundled `@tr()` translations:**
-   - `slint-build = { version = "=1.19.1", features = ["bundle-translations"] }` supports `CompilerConfiguration::new().with_bundled_translations("assets/translations").with_translation_domain("bareed").with_no_default_translation_context()`.
-   - `TranslationsBuilder::load_translations` reads `assets/translations/<lang>/LC_MESSAGES/bareed.po` at compile time and embeds static lookup tables in the generated Rust module (`_SLINT_BUNDLED_TRANSLATIONS`). Language `""` is always index 0 (original English strings).
+   - `slint-build = "=1.19.1"` (which enables `bundle-translations` by default) supports `CompilerConfiguration::new().with_edition((1, 19)).with_bundled_translations("assets/translations").with_default_translation_context(DefaultTranslationContext::None)`.
+   - `TranslationsBuilder::load_translations` reads `assets/translations/<lang>/LC_MESSAGES/bareed-desktop.po` (matching `CARGO_PKG_NAME`) at compile time and embeds static lookup tables in the generated Rust module (`_SLINT_BUNDLED_TRANSLATIONS`). Language `""` is always index 0 (original English strings).
    - `slint::select_bundled_translation(lang)` switches the active language at runtime (must be called after creating the `Desktop` component, or again on any re-instantiation; `""` restores English).
    - `i-slint-compiler/translations.rs::plural_rule_parser` supports full ternary, logical (`&&`, `||`), comparison, and modulo (`%`) expressions — including Arabic's 6-form CLDR/gettext plural rule:
      `nplurals=6; plural=n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 && n%100<=99 ? 4 : 5;`
@@ -88,12 +88,12 @@ Inspected directly in the pinned `1.19.1` crate sources (`slint-1.19.1`, `i-slin
 assets/translations/
   ar/
     LC_MESSAGES/
-      bareed.po          # Single source of truth for Slint @tr() AND Rust i18n::tr()
+      bareed-desktop.po  # Single source of truth for Slint @tr() AND Rust i18n::tr()
 ```
 
 - **`build.rs`:**
-  1. Compiles `src/ui/desktop.slint` via `slint-build` with `.with_bundled_translations("assets/translations")`, `.with_translation_domain("bareed")`, `.with_no_default_translation_context()`.
-  2. Parses the same `assets/translations/<lang>/LC_MESSAGES/bareed.po` files (emitting `cargo:rerun-if-changed`) and generates `$OUT_DIR/i18n_catalog.rs` containing static lookup functions for Rust-side translations (`lookup(lang, msgid)` and `lookup_plural(lang, msgid, plural_index)`).
+  1. Compiles `src/ui/desktop.slint` via `slint-build` with `.with_edition((1, 19))`, `.with_bundled_translations("assets/translations")`, `.with_default_translation_context(DefaultTranslationContext::None)`.
+  2. Parses the same `assets/translations/<lang>/LC_MESSAGES/bareed-desktop.po` file (emitting `cargo:rerun-if-changed`) and generates `$OUT_DIR/i18n_catalog.rs` containing static lookup functions for Rust-side translations (`lookup_ar(msgid)` and `lookup_ar_plural(msgid, plural_index)`).
 - **`src/i18n.rs`:**
   - `Lang` enum (`En`, `Ar`, extensible without breaking callers), `current_lang()`, `set_lang(Lang)`, `is_rtl()`.
   - `tr(msgid: &'static str) -> &'static str` — returns English verbatim when `Lang::En` (zero allocation, byte-identical output), or the compiled Arabic string when `Lang::Ar`.
@@ -148,9 +148,9 @@ Expose `in-out property <bool> rtl;` on `Desktop` and mirror it into `global Col
 
 ### 5.2 Mirroring Rules by Layout Type
 
-1. **Multi-pane shell & horizontal rows (`FlexboxLayout`):**
-   - Replace horizontal flow containers that must mirror with `FlexboxLayout { flex-direction: Dir.rtl ? row-reverse : row; flex-wrap: no-wrap; alignment: stretch; }` (or `alignment: start` / `center` matching the original `HorizontalLayout`!).
-   - In LTR (`Dir.rtl == false`), `FlexboxLayout` with `row`, `no-wrap`, and matching `alignment` renders identically to `HorizontalLayout`, preserving pixel coordinates for all existing English tests (including Settings `(272, 362)`).
+1. **Multi-pane shell (`HorizontalLayout` + `layout-order`) & inner horizontal rows (`FlexboxLayout`):**
+   - Outer 4-pane workspace shell and Calendar 3-pane workspace use `HorizontalLayout` with dynamic `layout-order: Dir.rtl ? ... : ...` on each pane. (Slint 1.19.1's `binding_analysis` panics when a conditional `FlexboxLayout` is nested directly inside an outer `FlexboxLayout`; using `HorizontalLayout` + `layout-order` avoids that compiler bug and preserves exact LTR pane coordinates for existing tests including Settings `(272, 362)`.)
+   - Inner horizontal flow containers (title bar, toolbars, filter bars, tabs, list rows, chips, attachments, Settings rows, dialog action bars, shortcut help rows, reminder rows) use `FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; }` (with `cross-axis-alignment: center` where vertically centered, matching `HorizontalLayout`).
    - In RTL (`Dir.rtl == true`), `row-reverse` mirrors:
      - **Title bar:** Logo + Bareed + Sync + status move to the right; search box stays centered; window chrome controls (`minimize`, `maximize`, `close`) move to the left with Close at the outermost top-left corner.
      - **Main 4-pane workspace:** Rail → Folders sidebar → Message list → Reading pane mirrors to Reading pane (left) ← Message list ← Folders sidebar ← Rail (rightmost).
@@ -217,7 +217,7 @@ Another builder is converting toolbars to icon buttons with tooltips on `t3/icon
 
 - **Problem:** Bareed's `renderer-software` uses `fontique` + `parley` + `swash`. Windows (`Segoe UI`, `Arial`, `Tahoma`) and macOS (`SF Arabic`, `Geeza Pro`) include Arabic fonts, but minimal Linux distributions and headless CI runners may not.
 - **Asset:** Vendor **Noto Sans Arabic** variable font (`NotoSansArabic-Variable.ttf`, `wght` 100–900, `wdth` 62.5–100) from Google Fonts / `notofonts/arabic` under the **SIL Open Font License 1.1**:
-  - Path: `assets/fonts/NotoSansArabic-Variable.ttf` (~200 KB — small, single variable file covering Regular, Medium, SemiBold, and Bold weights used across `desktop.slint`).
+  - Path: `assets/fonts/NotoSansArabic-Variable.ttf` (~845 KB — single variable TrueType file covering Regular, Medium, SemiBold, and Bold weights used across `desktop.slint`).
   - License: `assets/fonts/OFL.txt` committed alongside the font.
   - Note: a vendored font is a static asset, not a third-party executable binary; it is embedded via `include_bytes!` inside `src/i18n.rs` so the single-binary installer needs no extra files.
 - **Registration & fallback:**
@@ -299,8 +299,8 @@ Implemented in `src/search.rs` (shared by `src/store.rs` indexing & matching, pl
 ## 11. Verification & Test Plan
 
 1. **Translation coverage test:**
-   - Scans `src/ui/desktop.slint` for every `@tr(...)` call AND `src/**/*.rs` for every `i18n::tr*` call, parses `assets/translations/ar/LC_MESSAGES/bareed.po`, and asserts:
-     - Every key exists in `bareed.po` with a non-empty Arabic translation (including all 6 plural forms for plural entries).
+   - Scans `src/ui/desktop.slint` for every `@tr(...)` call AND `src/**/*.rs` for every `i18n::tr*` call, parses `assets/translations/ar/LC_MESSAGES/bareed-desktop.po`, and asserts:
+     - Every key exists in `bareed-desktop.po` with a non-empty Arabic translation (including all 6 plural forms for plural entries).
      - Placeholder parity (`{}`, `{0}`, `{1}`) between `msgid` and `msgstr`.
      - No untranslated user-visible string literals remain in `desktop.slint` (checked via allowlist of technical/icon/command strings).
 2. **Headless RTL layout tests (`i-slint-backend-testing`):**

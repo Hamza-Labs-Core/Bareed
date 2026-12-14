@@ -378,6 +378,7 @@ pub struct Block {
     font_px: i32,
     failed: bool,
     label: String,
+    rtl: bool,
 }
 impl Block {
     fn resolve(&mut self, load: impl FnOnce(&str) -> Option<Pixels>) {
@@ -404,9 +405,11 @@ impl Block {
             label: self.label.into(),
             font_px: self.font_px,
             failed: self.failed,
+            rtl: self.rtl,
         }
     }
     pub fn plain(text: String) -> Self {
+        let rtl = crate::bidi::is_rtl_paragraph(&text, crate::i18n::is_rtl());
         Self {
             label: text.clone(),
             text,
@@ -415,7 +418,12 @@ impl Block {
             is_markdown: false,
             src: String::new(),
             pixels: None,
+            rtl,
         }
+    }
+    #[cfg(test)]
+    pub fn is_rtl(&self) -> bool {
+        self.rtl
     }
     #[cfg(test)]
     pub fn has_picture(&self) -> bool {
@@ -469,6 +477,20 @@ pub fn references(html: &str) -> std::collections::HashSet<String> {
 // at image boundaries so both halves retain their links and quote levels.
 pub fn layout(html: &str) -> Option<Vec<Block>> {
     split_blocks(html, false)
+}
+
+fn detect_fragment_rtl(fragment: &str, plain: &str) -> bool {
+    let lower = fragment.to_ascii_lowercase();
+    if let Some(pos) = lower.find("dir=\"") {
+        let rest = &lower[pos + 5..];
+        if rest.starts_with("rtl\"") {
+            return true;
+        }
+        if rest.starts_with("ltr\"") {
+            return false;
+        }
+    }
+    crate::bidi::is_rtl_paragraph(plain, crate::i18n::is_rtl())
 }
 
 // Slint 1.19 supports one base size per StyledText. Split preview runs
@@ -542,6 +564,11 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
                                 .replace('>', "&gt;")
                         ));
                     }
+                    if let Some(a) = tag.attrs.iter().find(|a| &*a.name.local == "dir") {
+                        if let Some(dir) = crate::bidi::parse_html_dir(&a.value) {
+                            open.push_str(&format!(" dir=\"{dir}\""));
+                        }
+                    }
                     open.push('>');
                     part.push_str(&open);
                     if !matches!(name, "br" | "hr") {
@@ -578,14 +605,17 @@ fn split_blocks(html: &str, preview: bool) -> Option<Vec<Block>> {
         if bytes > crate::rich::MAX_LEN || lines > crate::rich::MAX_LINES {
             return None;
         }
+        let label = crate::rich::plain(&fragment);
+        let rtl = detect_fragment_rtl(&fragment, &label);
         blocks.push(Block {
-            label: crate::rich::plain(&fragment),
+            label,
             failed: false,
             font_px,
             text,
             is_markdown,
             src,
             pixels: None,
+            rtl,
         });
     }
     Some(blocks)
@@ -599,14 +629,17 @@ pub fn preview(html: &str, files: &Value) -> Vec<Block> {
     let mut blocks = split_blocks(html, true)
         .or_else(|| layout(html))
         .unwrap_or_else(|| {
+            let label = crate::rich::plain(html);
+            let rtl = detect_fragment_rtl(html, &label);
             vec![Block {
-                label: String::new(),
+                label,
                 font_px: 14,
                 failed: false,
                 is_markdown: true,
-                text: crate::rich::markdown(html).unwrap_or_else(|| "Preview too long.".into()),
+                text: crate::rich::markdown(html).unwrap_or_else(|| crate::i18n::tr("Preview too long.").into()),
                 src: String::new(),
                 pixels: None,
+                rtl,
             }]
         });
     let mut cache = Cache::default();

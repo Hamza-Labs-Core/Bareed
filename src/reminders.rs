@@ -82,25 +82,35 @@ pub fn text<Tz: TimeZone>(tz: &Tz, d: &Due, now: DateTime<Utc>) -> (String, Stri
 where
     Tz::Offset: std::fmt::Display,
 {
-    let subject = if d.subject.trim().is_empty() { "(No title)" } else { d.subject.trim() };
+    use crate::i18n::{format_short_weekday_date, is_rtl, tr, tr1, tr_n};
+    let rtl = is_rtl();
+    let subject = if d.subject.trim().is_empty() {
+        tr("(No title)").to_owned()
+    } else {
+        crate::bidi::isolate_if_needed(d.subject.trim(), rtl)
+    };
     let local = d.start.with_timezone(tz);
     let when = if d.all_day {
-        format!("All day, {}", local.format("%a %b %-d"))
+        tr1("All day, {}", &format_short_weekday_date(local.date_naive()))
     } else {
         let left = (d.start - now).num_minutes();
         let relative = match left {
-            l if l <= 0 && now < d.end => "now".to_owned(),
-            l if l <= 0 => "started".to_owned(),
-            1 => "in 1 minute".to_owned(),
-            l if l < 60 => format!("in {l} minutes"),
-            l if l < 120 => "in 1 hour".to_owned(),
-            l if l < 1440 => format!("in {} hours", l / 60),
-            _ => local.format("%a %b %-d").to_string(),
+            l if l <= 0 && now < d.end => tr("now").to_owned(),
+            l if l <= 0 => tr("started").to_owned(),
+            1 => tr_n("in {} minute", "in {} minutes", 1),
+            l if l < 60 => tr_n("in {} minute", "in {} minutes", l),
+            l if l < 120 => tr_n("in {} hour", "in {} hours", 1),
+            l if l < 1440 => tr_n("in {} hour", "in {} hours", l / 60),
+            _ => format_short_weekday_date(local.date_naive()),
         };
         format!("{} ({relative})", local.format("%H:%M"))
     };
-    let text = if d.location.trim().is_empty() { when } else { format!("{when} · {}", d.location.trim()) };
-    (format!("Reminder: {subject}"), text)
+    let text = if d.location.trim().is_empty() {
+        when
+    } else {
+        format!("{when} · {}", crate::bidi::isolate_if_needed(d.location.trim(), rtl))
+    };
+    (tr1("Reminder: {}", &subject), text)
 }
 
 /// What the clock reads and writes. The store in Bareed; a stand-in in tests.

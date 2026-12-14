@@ -17,7 +17,7 @@ pub fn color_presets() -> ModelRc<ColorPreset> {
             .iter()
             .map(|p| ColorPreset {
                 code: p.code.into(),
-                label: p.label.into(),
+                label: crate::i18n::tr(p.label).into(),
                 swatch: slint::Color::from_rgb_u8(p.rgb.0, p.rgb.1, p.rgb.2),
             })
             .collect(),
@@ -97,7 +97,7 @@ pub fn strings(items: &[&str]) -> ModelRc<SharedString> {
 }
 fn field(label: &str, value: String) -> Field {
     Field {
-        label: label.into(),
+        label: crate::i18n::tr_str(label).into(),
         value: value.into(),
         ..Default::default()
     }
@@ -120,7 +120,10 @@ pub fn change_field(fields: &mut [Field], i: usize, value: SharedString, model: 
         // its own selection, so another change to Custom is observable.
         model.set_row_data(i, field.clone());
     }
-    if field.label == CUSTOM_TIME && i > 0 && fields[i - 1].value != "Custom" {
+    if (field.label == CUSTOM_TIME || field.label == crate::i18n::tr(CUSTOM_TIME))
+        && i > 0
+        && fields[i - 1].value != "Custom"
+    {
         // Update only the combo box so typing keeps focus and the caret.
         fields[i - 1].value = "Custom".into();
         model.set_row_data(i - 1, fields[i - 1].clone());
@@ -549,9 +552,9 @@ impl Workspace {
             return;
         };
         let note = if ok {
-            format!("Synced {}", Local::now().format("%H:%M"))
+            crate::i18n::tr1("Synced {}", &Local::now().format("%H:%M"))
         } else {
-            "Sync failed".into()
+            crate::i18n::tr("Sync failed").into()
         };
         self.sync_note.insert(account.to_owned(), note);
         self.show_sync_state(ui);
@@ -561,14 +564,14 @@ impl Workspace {
     pub fn show_sync_state(&self, ui: &Desktop) {
         if !self.connected() {
             ui.set_syncing(false);
-            ui.set_sync_state("On this computer".into());
+            ui.set_sync_state(crate::i18n::tr("On this computer").into());
             return;
         }
         let id = &self.current().id;
         let busy = self.syncing.get(id).copied().unwrap_or(0) > 0;
         ui.set_syncing(busy);
         ui.set_sync_state(if busy {
-            "Syncing...".into()
+            crate::i18n::tr("Syncing...").into()
         } else {
             self.sync_note.get(id).cloned().unwrap_or_default().into()
         });
@@ -701,7 +704,7 @@ impl Workspace {
         ui.set_cal_invite(false);
         ui.set_cal_can_categorize(false);
         ui.set_cal_sync_note("".into());
-        ui.set_cal_empty_agenda("No events scheduled.".into());
+        ui.set_cal_empty_agenda(crate::i18n::tr("No events scheduled.").into());
     }
     /// Clears the loaded calendar range and view models during in-calendar
     /// navigation or view changes so stale slots/events can never be clicked
@@ -766,7 +769,7 @@ impl Workspace {
                 .into_iter()
                 .map(|d| MiniDay {
                     label: d.date.day().to_string().into(),
-                    date_label: d.date.format("%-d %B %Y").to_string().into(),
+                    date_label: crate::i18n::format_dmy(d.date).into(),
                     in_month: d.in_month,
                     today: d.today,
                     selected: d.selected,
@@ -782,11 +785,15 @@ impl Workspace {
         let query = ui.get_search();
         let q = query.trim();
         let empty_text = if !q.is_empty() {
-            format!("No events matching \"{q}\" in {title}.")
+            crate::i18n::tr2("No events matching \"{}\" in {}.", &q, &title)
         } else if self.anchor == today {
-            format!("No events scheduled in the next {} days.", self.agenda_days)
+            crate::i18n::tr_n(
+                "No events scheduled in the next {} day.",
+                "No events scheduled in the next {} days.",
+                self.agenda_days as i64,
+            )
         } else {
-            format!("No events scheduled for {title}.")
+            crate::i18n::tr1("No events scheduled for {}.", &title)
         };
         ui.set_cal_empty_agenda(empty_text.into());
         let note = if self.connected() && self.current().provider == "outlook" {
@@ -881,7 +888,7 @@ impl Workspace {
             folders
                 .iter()
                 .map(|f| Nav {
-                    name: f.1.clone().into(),
+                    name: crate::i18n::format_folder_name(&f.1, &f.2).into(),
                     icon_index: match f.2.as_str() {
                         "inbox" => 0,
                         "starred" => 1,
@@ -907,9 +914,11 @@ impl Workspace {
         }
         ui.set_heading(
             if mail || self.folder == "@scheduled" && self.section == "Drafts" {
-                folder.map(|f| f.1.as_str()).unwrap_or("Inbox")
+                folder
+                    .map(|f| crate::i18n::format_folder_name(&f.1, &f.2))
+                    .unwrap_or_else(|| crate::i18n::tr("Inbox").to_owned())
             } else {
-                &self.section
+                crate::i18n::tr_str(&self.section)
             }
             .into(),
         );
@@ -919,15 +928,19 @@ impl Workspace {
         ui.set_filter_unread(shown.unread);
         ui.set_filter_flagged(shown.flagged);
         ui.set_filter_attachment(shown.attachment);
-        ui.set_filter_date(shown.date.into());
+        ui.set_filter_date(crate::i18n::tr_str(&shown.date).into());
         if self.section == "Calendar" {
             ui.set_cal_view(self.cal_view.as_str().into());
             ui.set_cal_title(self.cal_view.title(self.anchor, self.agenda_days).into());
             ui.set_cal_agenda_days(self.agenda_days as i32);
             ui.set_cal_account(if self.connected() {
-                format!("{} · {}", acc.email, provider_label(&acc.provider))
+                format!(
+                    "{} · {}",
+                    crate::bidi::isolate_if_needed(&acc.email, crate::i18n::is_rtl()),
+                    provider_label(&acc.provider)
+                )
             } else {
-                "On this computer".into()
+                crate::i18n::tr("On this computer").into()
             }.into());
             self.refresh_mini_picker_ui(ui);
             self.update_calendar_banners(ui);
@@ -956,7 +969,7 @@ impl Workspace {
         // Without a mailbox, still read the account list: it supersedes any
         // outstanding read and notices a mailbox connected from this view.
         let disconnected = self.needs_mailbox() && !self.connected();
-        let all_folders = mail && ui.get_search_scope() == "All folders";
+        let all_folders = mail && crate::i18n::canonical_search_choice(&ui.get_search_scope()) == "All folders";
         // What the rows list: actions on rows wait while a list of anything
         // else is on its way (a new query, scope, folder, page or expanded
         // conversation).
@@ -1133,7 +1146,7 @@ impl Workspace {
         self.show_mini_picker(ui, false);
     }
     fn show_mini_picker(&self, ui: &Desktop, keep_draft: bool) {
-        ui.set_mini_title(self.mini_anchor.format("%B %Y").to_string().into());
+        ui.set_mini_title(crate::i18n::format_month_year(self.mini_anchor).into());
         ui.set_mini_picker_open(self.mini_picker_open);
         if !keep_draft {
             ui.set_mini_picker_year(self.mini_picker_year.to_string().into());
@@ -1198,7 +1211,7 @@ impl Workspace {
                         .zip(more)
                         .map(|(d, more)| CalDay {
                             label: d.date.day().to_string().into(),
-                            date_label: d.date.format("%A, %-d %B %Y").to_string().into(),
+                            date_label: crate::i18n::format_accessible_date(d.date).into(),
                             in_month: d.date.month() == month.anchor.month(),
                             today: d.date == today,
                             selected: d.date == self.day,
@@ -1241,9 +1254,9 @@ impl Workspace {
                         .days
                         .iter()
                         .map(|d| CalCol {
-                            label: d.date.format("%a").to_string().into(),
+                            label: crate::i18n::weekday_short(d.date.weekday()).into(),
                             sublabel: d.date.day().to_string().into(),
-                            date_label: d.date.format("%A, %-d %B %Y").to_string().into(),
+                            date_label: crate::i18n::format_accessible_date(d.date).into(),
                             today: d.date == today,
                             selected: d.date == self.day,
                         })
@@ -1347,7 +1360,7 @@ impl Workspace {
                             date_label: date_label.clone().into(),
                             time: calendar::time_label(&e, g.date).into(),
                             title: if e.subject.is_empty() {
-                                "(No title)".into()
+                                crate::i18n::tr("(No title)").into()
                             } else {
                                 e.subject.clone().into()
                             },
@@ -1377,7 +1390,7 @@ impl Workspace {
                 None => (vec![], vec![]),
             },
         };
-        ui.set_agenda_title(day.format("%A, %B %-d").to_string().into());
+        ui.set_agenda_title(crate::i18n::format_weekday_month_day(day).into());
         let tints: Vec<(slint::Color, bool)> = events
             .iter()
             .map(|e| event_tint(&calendars, &master, &e.calendar, &e.categories))
@@ -1390,7 +1403,7 @@ impl Workspace {
                     tint,
                     tinted,
                     time: calendar::time_label(e, day).into(),
-                    title: if e.subject.is_empty() { "(No title)".into() } else { e.subject.clone().into() },
+                    title: if e.subject.is_empty() { crate::i18n::tr("(No title)").into() } else { e.subject.clone().into() },
                     place: e.location.clone().into(),
                 })
                 .collect(),
@@ -1601,12 +1614,13 @@ impl Workspace {
     }
     /// Jumps the year picker directly to a typed 4-digit year.
     pub fn mini_jump_year(&mut self, text: &str, ui: &Desktop) -> Result<()> {
-        let year: i32 = text
+        let normalized = crate::search::normalize_digits(text);
+        let year: i32 = normalized
             .trim()
             .parse()
-            .map_err(|_| format!("Enter a year between {} and {}.", calendar::MIN_YEAR, calendar::MAX_YEAR))?;
+            .map_err(|_| crate::i18n::tr2("Enter a year between {} and {}.", &calendar::MIN_YEAR, &calendar::MAX_YEAR))?;
         if !(calendar::MIN_YEAR..=calendar::MAX_YEAR).contains(&year) {
-            return Err(format!("Enter a year between {} and {}.", calendar::MIN_YEAR, calendar::MAX_YEAR).into());
+            return Err(crate::i18n::tr2("Enter a year between {} and {}.", &calendar::MIN_YEAR, &calendar::MAX_YEAR).into());
         }
         self.mini_picker_year = year;
         ui.set_status("".into());
@@ -1973,27 +1987,31 @@ impl Workspace {
             if self.section == "Accounts" {
                 self.picked_account = row.id.clone();
                 sender = provider_label(&row.subtitle).into();
-                body = format!(
-                    "Signed in as {title}.\n\nMail, folders, rules and pending changes for this mailbox are stored encrypted on this computer. Removing the account deletes that local copy; mail on the server is not touched."
+                body = crate::i18n::tr1(
+                    "Signed in as {}.\n\nMail, folders, rules and pending changes for this mailbox are stored encrypted on this computer. Removing the account deletes that local copy; mail on the server is not touched.",
+                    &crate::bidi::isolate_if_needed(&title, crate::i18n::is_rtl()),
                 );
             } else {
                 match self.kind() {
                     "Mail" => {
+                        let addr = val(&v, "/from/emailAddress/address");
+                        let addr_shown = if crate::i18n::is_rtl() && !addr.is_empty() {
+                            crate::bidi::isolate_ltr(&addr)
+                        } else {
+                            addr
+                        };
                         info = format!(
                             "{}   ·   {}",
-                            val(&v, "/from/emailAddress/address"),
+                            addr_shown,
                             chrono::DateTime::parse_from_rfc3339(&val(&v, "/receivedDateTime"))
-                                .map(|d| d
-                                    .with_timezone(&chrono::Local)
-                                    .format("%b %d, %Y · %H:%M")
-                                    .to_string())
+                                .map(|d| crate::i18n::format_mail_datetime(&d.with_timezone(&chrono::Local)))
                                 .unwrap_or_default()
                         );
                         if v["wakeAt"].is_number() {
-                            info.push_str(&format!(" - Wakes {}", crate::timed::display(&v["wakeAt"])));
+                            info.push_str(&format!(" - {}", crate::i18n::tr1("Wakes {}", &crate::timed::display(&v["wakeAt"]))));
                         }
                         if confirmed_invitation(&v) {
-                            info.push_str("   ·   Meeting invitation");
+                            info.push_str(&format!("   ·   {}", crate::i18n::tr("Meeting invitation")));
                         } else if v["meeting"].is_null()
                             && self.current().provider == "outlook"
                             && invitation_candidate(&v, self.role("inbox").as_deref() == Some(self.folder.as_str()))
@@ -2021,11 +2039,11 @@ impl Workspace {
                         if !self.stale_draft(&row.id, &v) {
                             self.written_drafts.remove(&row.id);
                         }
-                        info = format!("To {}", val(&v, "/to"));
+                        info = crate::i18n::tr1("To {}", &crate::bidi::isolate_if_needed(&val(&v, "/to"), crate::i18n::is_rtl()));
                         if crate::timed::checking(&v) {
-                            info.push_str(" - Checking delivery...");
+                            info.push_str(&format!(" - {}", crate::i18n::tr("Checking delivery...")));
                         } else if v["sendAt"].is_number() {
-                            info.push_str(&format!(" · Scheduled {}", crate::timed::display(&v["sendAt"])));
+                            info.push_str(&format!(" · {}", crate::i18n::tr1("Scheduled {}", &crate::timed::display(&v["sendAt"]))));
                         }
                         body = val(&v, "/body");
                         self.show_attachments(&v, ui);
@@ -2033,7 +2051,7 @@ impl Workspace {
                             info.push_str(&format!(" - {note}"));
                         }
                         if v["delivery"].is_string() {
-                            info.push_str(" · Check Sent before resending");
+                            info.push_str(&format!(" · {}", crate::i18n::tr("Check Sent before resending")));
                         }
                     }
                     "calendar" => {
@@ -2053,9 +2071,9 @@ impl Workspace {
                     "Rules" => {
                         body = format_rule(&v);
                         info = if v["enabled"] == true {
-                            "Enabled"
+                            crate::i18n::tr("Enabled")
                         } else {
-                            "Disabled"
+                            crate::i18n::tr("Disabled")
                         }
                         .into();
                     }
@@ -2074,23 +2092,26 @@ impl Workspace {
                 }
             }
         } else if self.needs_mailbox() && !self.connected() {
-            title = "Connect a mailbox".into();
-            body = "Add your email account to read and send mail, keep drafts and run rules. Calendar, People and Tasks already work on this computer.".into();
+            title = crate::i18n::tr("Connect a mailbox").into();
+            body = crate::i18n::tr("Add your email account to read and send mail, keep drafts and run rules. Calendar, People and Tasks already work on this computer.").into();
         } else if self.section == "Accounts" {
             self.picked_account.clear();
-            title = "No accounts yet".into();
-            body = "Add Outlook.com, Microsoft 365, Gmail, iCloud, Yahoo, Proton or any other IMAP mailbox. Start with your email address.".into();
+            title = crate::i18n::tr("No accounts yet").into();
+            body = crate::i18n::tr("Add Outlook.com, Microsoft 365, Gmail, iCloud, Yahoo, Proton or any other IMAP mailbox. Start with your email address.").into();
         } else if self.section != "Settings" {
             title = if ui.get_search().is_empty() {
-                format!("No items in {}", ui.get_heading())
+                crate::i18n::tr1("No items in {}", &ui.get_heading())
             } else {
-                "No matching items".into()
+                crate::i18n::tr("No matching items").into()
             };
         }
+        let ui_rtl = crate::i18n::is_rtl();
+        ui.set_subject_rtl(crate::bidi::is_rtl_subject(&title, ui_rtl));
+        ui.set_body_rtl(crate::bidi::is_rtl_paragraph(&body, ui_rtl));
         ui.set_subject(title.into());
         ui.set_sender(sender.into());
         ui.set_info(info.into());
-        ui.set_body(body.into());
+        ui.set_body(body.clone().into());
         if self.selected_id != prev_id || self.selected_id.is_empty() {
             ui.set_cat_menu_open(false);
         } else if ui.get_cat_menu_open() && self.section == "Mail" {
@@ -2098,12 +2119,35 @@ impl Workspace {
             ui.set_cat_options(model(category_options(&assigned, &self.current().categories)));
         }
         // A message whose HTML StyledText cannot hold still reads as plain text.
+        // For mixed-direction plain-text mail (both RTL and LTR paragraphs),
+        // split into per-direction BodyBlocks so each paragraph aligns naturally.
         match styled {
             Some(text) => {
                 ui.set_rich_body(text);
                 ui.set_rich(true);
             }
-            None => ui.set_rich(false),
+            None => {
+                ui.set_rich(false);
+                if self.kind() == "Mail" && crate::bidi::has_rtl(&body) {
+                    let parts = crate::bidi::split_paragraphs_by_dir(&body, ui_rtl);
+                    if parts.len() > 1 {
+                        ui.set_body_blocks(model(
+                            parts
+                                .into_iter()
+                                .map(|(rtl, chunk)| crate::BodyBlock {
+                                    text: slint::StyledText::from_plain_text(&chunk),
+                                    picture: slint::Image::default(),
+                                    has_text: !chunk.is_empty(),
+                                    label: chunk.into(),
+                                    font_px: 14,
+                                    failed: false,
+                                    rtl,
+                                })
+                                .collect(),
+                        ));
+                    }
+                }
+            }
         }
         let has = !self.selected_id.is_empty() || (self.section == "Accounts" && !self.picked_account.is_empty());
         if self.needs_mailbox() && !self.connected() {
@@ -2146,7 +2190,7 @@ impl Workspace {
         // Size the dialog to its content: title, actions, fields and an optional body.
         let height = 150.0 + 75.0 * self.fields.len() as f32 + if body.is_some() { 190.0 } else { 0.0 };
         ui.set_form_height(height.clamp(240.0, 680.0));
-        ui.set_form_title(name.into());
+        ui.set_form_title(crate::i18n::tr_str(name).into());
         ui.set_fields(model(self.fields.clone()));
         ui.set_preview_blocks(model(vec![]));
         ui.set_form(name.into());
@@ -2389,7 +2433,7 @@ impl Workspace {
             }
             "New event" => return self.command("New", ui),
             "Download attachments" => {
-                ui.set_status("Downloading attachments...".into());
+                ui.set_status(crate::i18n::tr("Downloading attachments...").into());
                 return Ok(Some(json!({"op":"download-attachments","id":id})));
             }
             "Accept" | "Tentative" | "Decline" => {
@@ -2421,7 +2465,7 @@ impl Workspace {
                 self.draft_base = target;
                 let subject = val(&v, "/subject");
                 if !subject.is_empty() {
-                    ui.set_form_title(format!("Respond to {subject}").into());
+                    ui.set_form_title(crate::i18n::tr1("Respond to {}", &subject).into());
                 }
             }
             "Signature" | "Automatic replies" => {
@@ -2433,7 +2477,7 @@ impl Workspace {
                 if self.current().provider != "outlook" {
                     return Err(crate::autoreply::NOT_AVAILABLE.into());
                 }
-                ui.set_status("Turning off automatic replies...".into());
+                ui.set_status(crate::i18n::tr("Turning off automatic replies...").into());
                 return Ok(Some(json!({"op":"auto-replies","account":self.current().id,"body":{"status":"disabled"}})));
             }
             "Remove account" => {
@@ -2442,7 +2486,7 @@ impl Workspace {
                 };
                 let email = acc.email.clone();
                 self.dialog(ui, "Remove account", vec![], None, &["Cancel", "Remove"]);
-                ui.set_status(format!("Remove {email} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.").into());
+                ui.set_status(crate::i18n::tr1("Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server.", &email).into());
             }
             "Refresh" => {
                 self.refresh(ui)?;
@@ -2683,7 +2727,7 @@ impl Workspace {
                     None,
                     &["Cancel", "Advanced setup", "Continue"],
                 );
-                ui.set_status("Enter your email address. Bareed finds the right settings.".into());
+                ui.set_status(crate::i18n::tr("Enter your email address. Bareed finds the right settings.").into());
             }
             "New" | "Edit" => {
                 self.editing = if action == "Edit" { id } else { String::new() };
@@ -2922,11 +2966,11 @@ impl Workspace {
                 if action == "Send later" {
                     self.fields.extend(time_fields(&Value::Null));
                     ui.set_fields(model(self.fields.clone()));
-                    ui.set_form_title("Schedule send".into());
+                    ui.set_form_title(crate::i18n::tr("Schedule send").into());
                     ui.set_form_actions(strings(&["Cancel", "Save draft", "Back", "Schedule"]));
                     self.show_compose_files(ui);
                     if self.current().provider != "outlook" {
-                        ui.set_status("Keep Bareed open to send on time. Otherwise it sends on next start.".into());
+                        ui.set_status(crate::i18n::tr("Keep Bareed open to send on time. Otherwise it sends on next start.").into());
                     }
                     return Ok(None);
                 }
@@ -2934,7 +2978,7 @@ impl Workspace {
                     self.fields.truncate(4);
                     ui.set_fields(model(self.fields.clone()));
                     self.show_compose_files(ui);
-                    ui.set_form_title("New message".into());
+                    ui.set_form_title(crate::i18n::tr("New message").into());
                     ui.set_form_actions(strings(&["Cancel", "Save draft", "Send later", "Send"]));
                     ui.set_status("".into());
                     return Ok(None);
@@ -3016,7 +3060,7 @@ impl Workspace {
                         Ok(None)
                     }
                     Preset::Unknown => {
-                        ui.set_status("Looking up settings for this address...".into());
+                        ui.set_status(crate::i18n::tr("Looking up settings for this address...").into());
                         Ok(Some(json!({"op":"autoconfig","body":{"email":email}})))
                     }
                 };
@@ -3113,7 +3157,12 @@ impl Workspace {
             "Event" => {
                 let (start, end) = event_times(&f(1), &f(2), &f(3), &f(4), f(6) == "Yes")?;
                 let mut event = json!({"title":f(0),"start":start,"end":end,"location":f(5),"allDay":f(6) == "Yes"});
-                let named = |label: &str| self.fields.iter().position(|f| f.label == label).map(|i| self.form_value(i));
+                let named = |label: &str| {
+                    self.fields
+                        .iter()
+                        .position(|f| f.label == label || f.label == crate::i18n::tr_str(label))
+                        .map(|i| self.form_value(i))
+                };
                 if let Some(choice) = named("Reminder") {
                     let minutes = calendar::REMINDERS.iter().find(|r| r.0 == choice).map(|r| r.1);
                     // An unlisted lead time (set in Outlook) is kept as it is.
@@ -3127,7 +3176,11 @@ impl Workspace {
                         event["attendees"] = json!(line);
                     }
                 }
-                if let Some(i) = self.fields.iter().position(|f| f.label == "Calendar") {
+                if let Some(i) = self
+                    .fields
+                    .iter()
+                    .position(|f| f.label == "Calendar" || f.label == crate::i18n::tr("Calendar"))
+                {
                     let picked = self.form_value(i);
                     match picked_calendar(&self.draft_base, &picked) {
                         Some(id) => event["calendar"] = json!(id),
@@ -3221,7 +3274,7 @@ impl Workspace {
         self.dialog(ui, kind, rows.into_iter().map(|r| r.1).collect(), None, actions);
         let who = val(&self.setup, "/email");
         if !who.is_empty() {
-            ui.set_form_title(format!("Connect {who}").into());
+            ui.set_form_title(crate::i18n::tr1("Connect {}", &who).into());
         }
         ui.set_status(
             if !note.is_empty() {
@@ -3284,7 +3337,7 @@ impl Workspace {
             }
             // Microsoft has the setting: read it first, off the UI thread;
             // the form opens when it arrives.
-            ui.set_status(format!("Reading automatic replies for {}...", acc.email).into());
+            ui.set_status(crate::i18n::tr1("Reading automatic replies for {}...", &acc.email).into());
             return Ok(Some(json!({"op":"auto-replies-read","account":acc.id})));
         }
         let yes_no = |on: bool| if on { ["Yes", "No"] } else { ["No", "Yes"] };
@@ -3300,8 +3353,8 @@ impl Workspace {
             &["Cancel", "Save"],
         );
         self.settings_account = acc.id.clone();
-        ui.set_form_title(format!("Signature for {}", acc.email).into());
-        ui.set_status("Plain text. Bareed adds it below what you write, after a \"-- \" line, and above quoted text.".into());
+        ui.set_form_title(crate::i18n::tr1("Signature for {}", &acc.email).into());
+        ui.set_status(crate::i18n::tr("Plain text. Bareed adds it below what you write, after a \"-- \" line, and above quoted text.").into());
         Ok(None)
     }
     /// The automatic replies form, filled with the setting just read for `account`.
@@ -3355,8 +3408,8 @@ impl Workspace {
         self.draft_base = json!({"internal":internal,"external":external,
             "start":pair("scheduledStartDateTime"),"end":pair("scheduledEndDateTime"),
             "shownStart":start,"shownEnd":end,"shownZone":zone});
-        ui.set_form_title(format!("Automatic replies for {}", acc.email).into());
-        ui.set_status("Write the reply people in your organization get in the box below. Times are in the time zone shown, unless a time names its own zone in brackets.".into());
+        ui.set_form_title(crate::i18n::tr1("Automatic replies for {}", &acc.email).into());
+        ui.set_status(crate::i18n::tr("Write the reply people in your organization get in the box below. Times are in the time zone shown, unless a time names its own zone in brackets.").into());
     }
     /// A signature, automatic replies or master categories setting was saved or
     /// read: the account list (and any open banner/dialog) use it at once.
@@ -3518,7 +3571,7 @@ impl Workspace {
     pub fn pick_category_color(&self, code: &str, ui: &Desktop) {
         if let Some(p) = categories::preset(code) {
             ui.set_cat_edit_color(p.code.into());
-            ui.set_cat_edit_color_label(p.label.into());
+            ui.set_cat_edit_color_label(crate::i18n::tr(p.label).into());
         }
     }
     pub fn start_edit_category(&self, id: &str, ui: &Desktop) {
@@ -3544,7 +3597,7 @@ impl Workspace {
         };
         ui.set_cat_delete_id(cat.id.clone().into());
         ui.set_cat_delete_name(cat.name.clone().into());
-        ui.set_cat_delete_note(categories::DELETE_NOTE.into());
+        ui.set_cat_delete_note(crate::i18n::tr(categories::DELETE_NOTE).into());
         ui.set_status("".into());
     }
     pub fn cancel_delete_category(&self, ui: &Desktop) {
@@ -3995,7 +4048,13 @@ const AUTO_EXTERNAL: &str = "Reply outside your organization (leave empty to sen
 /// when it was edited, so formatting set in Outlook survives other changes.
 fn auto_reply_change(fields: &[Field], internal: &str, original: &Value) -> Result<Value> {
     use crate::autoreply::*;
-    let get = |label: &str| fields.iter().find(|f| f.label == label).map(|f| f.value.trim().to_owned()).unwrap_or_default();
+    let get = |label: &str| {
+        fields
+            .iter()
+            .find(|f| f.label == label || f.label == crate::i18n::tr_str(label))
+            .map(|f| f.value.trim().to_owned())
+            .unwrap_or_default()
+    };
     let status = value(&STATUSES, &STATUS_CHOICES, &get("Automatic replies"));
     let audience = value(&AUDIENCES, &AUDIENCE_CHOICES, &get("Send replies outside your organization"));
     let internal = internal.replace("\r\n", "\n").trim().to_owned();
@@ -4061,7 +4120,7 @@ pub fn provider_label(provider: &str) -> &'static str {
     match provider {
         "proton" => "Proton Mail Bridge",
         "outlook" => "Microsoft (Outlook.com / Microsoft 365)",
-        "local" => "On this computer",
+        "local" => crate::i18n::tr("On this computer"),
         _ => "IMAP / SMTP",
     }
 }
@@ -4168,9 +4227,9 @@ fn event_times(date: &str, start: &str, end_date: &str, end: &str, all_day: bool
 fn format_rule(v: &Value) -> String {
     let mut lines = vec![];
     for (key, title) in [
-        ("conditions", "Conditions"),
-        ("exceptions", "Exceptions"),
-        ("actions", "Actions"),
+        ("conditions", crate::i18n::tr("Conditions")),
+        ("exceptions", crate::i18n::tr("Exceptions")),
+        ("actions", crate::i18n::tr("Actions")),
     ] {
         if let Some(rows) = v[key].as_array() {
             if rows.is_empty() {

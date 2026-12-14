@@ -1,0 +1,1516 @@
+# Arabic (Modern Standard Arabic) translations for Bareed.
+# Uses natural Microsoft Outlook Arabic UI terminology.
+msgid ""
+msgstr ""
+"Project-Id-Version: Bareed\n"
+"Language: ar\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=6; plural=n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 && n%100<=99 ? 4 : 5;\n"
+
+# --- Brand & Window Chrome ---
+
+msgid "Bareed"
+msgstr "بريد"
+
+msgid "Open Bareed"
+msgstr "فتح بريد"
+
+msgid "Exit"
+msgstr "خروج"
+
+msgid "Quit Bareed"
+msgstr "إنهاء بريد"
+
+msgid "Minimize"
+msgstr "تصغير"
+
+msgid "Maximize or restore"
+msgstr "تكبير أو استعادة"
+
+msgid "Close"
+msgstr "إغلاق"
+
+msgid "Sync"
+msgstr "مزامنة"
+
+msgid "Syncing this mailbox"
+msgstr "جارٍ مزامنة صندوق البريد هذا"
+
+msgid "Sync this mailbox now (F9)"
+msgstr "مزامنة صندوق البريد الآن (F9)"
+
+msgid "Syncing..."
+msgstr "جارٍ المزامنة..."
+
+msgid "Synced {}"
+msgstr "تمت المزامنة {}"
+
+msgid "Sync failed"
+msgstr "فشلت المزامنة"
+
+msgid "On this computer"
+msgstr "على هذا الكمبيوتر"
+
+msgid "Update"
+msgstr "تحديث"
+
+msgid "Search {}"
+msgstr "بحث في {}"
+
+msgid "Search current view"
+msgstr "البحث في العرض الحالي"
+
+# --- Main Navigation & Folders ---
+
+msgid "Mail"
+msgstr "البريد"
+
+msgid "Calendar"
+msgstr "التقويم"
+
+msgid "People"
+msgstr "الأشخاص"
+
+msgid "Tasks"
+msgstr "المهام"
+
+msgid "Rules"
+msgstr "القواعد"
+
+msgid "Accounts"
+msgstr "الحسابات"
+
+msgid "Settings"
+msgstr "الإعدادات"
+
+msgid "Folders"
+msgstr "المجلدات"
+
+msgid "Inbox"
+msgstr "البريد الوارد"
+
+msgid "Starred"
+msgstr "المميزة بنجمة"
+
+msgid "Drafts"
+msgstr "المسودات"
+
+msgid "Server drafts"
+msgstr "مسودات الخادم"
+
+msgid "Sent"
+msgstr "العناصر المرسلة"
+
+msgid "Scheduled"
+msgstr "المجدولة"
+
+msgid "Snoozed"
+msgstr "المؤجلة"
+
+msgid "Archive"
+msgstr "الأرشيف"
+
+msgid "Junk Email"
+msgstr "البريد العشوائي"
+
+msgid "Trash"
+msgstr "العناصر المحذوفة"
+
+msgid "Switch to {}"
+msgstr "التبديل إلى {}"
+
+# --- Mail List, Focused Inbox & Filters ---
+
+msgid "Threads"
+msgstr "محادثات"
+
+msgid "List"
+msgstr "قائمة"
+
+msgid "Showing conversations. Show individual messages"
+msgstr "يتم عرض المحادثات. اعرض الرسائل الفردية"
+
+msgid "Showing individual messages. Show as conversations"
+msgstr "يتم عرض الرسائل الفردية. اعرض كمحادثات"
+
+msgid "Filter"
+msgstr "تصفية"
+
+msgid "Hide search filters"
+msgstr "إخفاء عوامل تصفية البحث"
+
+msgid "Show search filters"
+msgstr "إظهار عوامل تصفية البحث"
+
+msgid "Focused"
+msgstr "مركز"
+
+msgid "Other"
+msgstr "أخرى"
+
+msgid "All mail"
+msgstr "كل البريد"
+
+msgid "Focused Inbox is on. Turn off to show all mail together"
+msgstr "علبة الوارد المركزة قيد التشغيل. أوقفها لعرض كل البريد معاً"
+
+msgid "Focused Inbox is off. Turn on Focused and Other tabs"
+msgstr "علبة الوارد المركزة متوقفة. شغّلها لإظهار علامتي تبويب مركز وأخرى"
+
+msgid "Focused, {} unread"
+msgstr "مركز، {} غير مقروءة"
+
+msgid "Other, {} unread"
+msgstr "أخرى، {} غير مقروءة"
+
+msgid "Refresh"
+msgstr "تحديث"
+
+msgid "This folder"
+msgstr "هذا المجلد"
+
+msgid "All folders"
+msgstr "كل المجلدات"
+
+msgid "Search in"
+msgstr "البحث في"
+
+msgid "Any time"
+msgstr "في أي وقت"
+
+msgid "Today"
+msgstr "اليوم"
+
+msgid "Last 7 days"
+msgstr "آخر 7 أيام"
+
+msgid "Last 30 days"
+msgstr "آخر 30 يوماً"
+
+msgid "This year"
+msgstr "هذا العام"
+
+msgid "Custom dates"
+msgstr "تواريخ مخصصة"
+
+msgid "Received"
+msgstr "تاريخ الاستلام"
+
+msgid "Unread"
+msgstr "غير مقروءة"
+
+msgid "Unread only, on. Show read mail too"
+msgstr "غير المقروءة فقط (مفعّل). اعرض البريد المقروء أيضاً"
+
+msgid "Show unread only"
+msgstr "عرض غير المقروءة فقط"
+
+msgid "Flagged"
+msgstr "بعلامة"
+
+msgid "Flagged only, on. Show all"
+msgstr "المعلّمة فقط (مفعّل). اعرض الكل"
+
+msgid "Show flagged only"
+msgstr "عرض المعلّمة فقط"
+
+msgid "Attachments"
+msgstr "المرفقات"
+
+msgid "With attachments only, on. Show all"
+msgstr "ذات المرفقات فقط (مفعّل). اعرض الكل"
+
+msgid "Show mail with attachments only"
+msgstr "عرض البريد الذي يحتوي على مرفقات فقط"
+
+msgid "From"
+msgstr "من"
+
+msgid "To"
+msgstr "إلى"
+
+msgid "Subject"
+msgstr "الموضوع"
+
+msgid "Search by {}"
+msgstr "البحث حسب {}"
+
+msgid "{} {}, {} messages"
+msgstr "{} {}، {} رسائل"
+
+msgid "Previous"
+msgstr "السابق"
+
+msgid "Next"
+msgstr "التالي"
+
+# --- Search Errors ---
+
+msgid "{0}: needs a real date written YYYY-MM-DD, like {0}:2026-12-31. \"{1}\" is not one."
+msgstr "يتطلب {0}: تاريخاً صحيحاً بصيغة YYYY-MM-DD مثل {0}:2026-12-31. القيمة \"{1}\" غير صالحة."
+
+msgid "has: takes has:attachment, not \"{}\"."
+msgstr "يقبل المعامل has: القيمة has:attachment فقط، وليس \"{}\"."
+
+msgid "is: takes is:unread, is:read or is:flagged, not \"{}\"."
+msgstr "يقبل المعامل is: القيم is:unread أو is:read أو is:flagged فقط، وليس \"{}\"."
+
+msgid "No day is both on or after {} and before {}."
+msgstr "لا يوجد يوم يقع في أو بعد {} وقبل {} في آنٍ واحد."
+
+# --- Toolbar & Action Commands ---
+
+msgid "Compose"
+msgstr "رسالة جديدة"
+
+msgid "New message"
+msgstr "رسالة جديدة"
+
+msgid "New"
+msgstr "جديد"
+
+msgid "New folder"
+msgstr "مجلد جديد"
+
+msgid "New event"
+msgstr "حدث جديد"
+
+msgid "Reply"
+msgstr "رد"
+
+msgid "Reply all"
+msgstr "رد على الكل"
+
+msgid "Forward"
+msgstr "إعادة توجيه"
+
+msgid "Categorize"
+msgstr "تصنيف"
+
+msgid "Categorize event"
+msgstr "تصنيف الحدث"
+
+msgid "More"
+msgstr "المزيد"
+
+msgid "Accept"
+msgstr "قبول"
+
+msgid "Tentative"
+msgstr "مبدئي"
+
+msgid "Decline"
+msgstr "رفض"
+
+msgid "Edit"
+msgstr "تحرير"
+
+msgid "Delete"
+msgstr "حذف"
+
+msgid "Remove"
+msgstr "إزالة"
+
+msgid "Toggle"
+msgstr "تبديل"
+
+msgid "Run on folder"
+msgstr "تشغيل على المجلد"
+
+msgid "Complete"
+msgstr "إكمال"
+
+msgid "Edit time"
+msgstr "تعديل الوقت"
+
+msgid "Cancel & edit"
+msgstr "إلغاء وتحرير"
+
+msgid "Send now"
+msgstr "إرسال الآن"
+
+msgid "Cancel send"
+msgstr "إلغاء الإرسال"
+
+msgid "Cancel"
+msgstr "إلغاء"
+
+msgid "Save"
+msgstr "حفظ"
+
+msgid "Save draft"
+msgstr "حفظ المسودة"
+
+msgid "Send later"
+msgstr "إرسال لاحقاً"
+
+msgid "Send"
+msgstr "إرسال"
+
+msgid "Schedule"
+msgstr "جدولة"
+
+msgid "Schedule send"
+msgstr "جدولة الإرسال"
+
+msgid "Back"
+msgstr "رجوع"
+
+msgid "Continue"
+msgstr "متابعة"
+
+msgid "Connect"
+msgstr "اتصال"
+
+msgid "Create"
+msgstr "إنشاء"
+
+msgid "Move"
+msgstr "نقل"
+
+msgid "Snooze"
+msgstr "تأجيل"
+
+msgid "Print"
+msgstr "طباعة"
+
+msgid "Mark read"
+msgstr "تعيين كمقروء"
+
+msgid "Mark unread"
+msgstr "تعيين كغير مقروء"
+
+msgid "Star"
+msgstr "تمييز بنجمة"
+
+msgid "Unstar"
+msgstr "إزالة النجمة"
+
+msgid "Move to Other"
+msgstr "نقل إلى أخرى"
+
+msgid "Move to Focused"
+msgstr "نقل إلى مركز"
+
+msgid "Always move to Other"
+msgstr "النقل دائماً إلى أخرى"
+
+msgid "Always move to Focused"
+msgstr "النقل دائماً إلى مركز"
+
+msgid "Sign in with Google"
+msgstr "تسجيل الدخول عبر Google"
+
+msgid "Use app password"
+msgstr "استخدام كلمة مرور التطبيق"
+
+msgid "Turn off"
+msgstr "إيقاف"
+
+msgid "Edit automatic replies"
+msgstr "تحرير الردود التلقائية"
+
+msgid "Turn off automatic replies"
+msgstr "إيقاف الردود التلقائية"
+
+# --- Reading Pane, Attachments & Pictures ---
+
+msgid "Remove category {}"
+msgstr "إزالة التصنيف {}"
+
+msgid "{} · Save it to use it; Bareed opens only documents, pictures and media"
+msgstr "{} · احفظ الملف لاستخدامه؛ يفتح بريد المستندات والصور والوسائط فقط"
+
+msgid "Open"
+msgstr "فتح"
+
+msgid "Open {}"
+msgstr "فتح {}"
+
+msgid "Save {}"
+msgstr "حفظ {}"
+
+msgid "This message has attachments on the server."
+msgstr "تحتوي هذه الرسالة على مرفقات على الخادم."
+
+msgid "Download attachments"
+msgstr "تنزيل المرفقات"
+
+msgid "Block pictures from this sender"
+msgstr "حظر الصور من هذا المرسل"
+
+msgid "Remote pictures are blocked for your privacy."
+msgstr "تم حظر الصور الخارجية لحماية خصوصيتك."
+
+msgid "Click here to download pictures"
+msgstr "انقر هنا لتنزيل الصور"
+
+msgid "Always allow from this sender"
+msgstr "السماح دائماً من هذا المرسل"
+
+msgid "Picture unavailable. Retry HTTPS pictures"
+msgstr "الصورة غير متوفرة. أعد محاولة تنزيل صور HTTPS"
+
+msgid "Previous text"
+msgstr "النص السابق"
+
+msgid "Next text"
+msgstr "النص التالي"
+
+msgid "Meeting invitation"
+msgstr "دعوة اجتماع"
+
+msgid "Wakes {}"
+msgstr "تعود في {}"
+
+msgid "To {}"
+msgstr "إلى {}"
+
+msgid "Checking delivery..."
+msgstr "جارٍ التحقق من التسليم..."
+
+msgid "Scheduled {}"
+msgstr "مجدولة {}"
+
+msgid "Check Sent before resending"
+msgstr "تحقق من العناصر المرسلة قبل إعادة الإرسال"
+
+msgid "Enabled"
+msgstr "مفعّلة"
+
+msgid "Disabled"
+msgstr "معطّلة"
+
+msgid "Conditions"
+msgstr "الشروط"
+
+msgid "Exceptions"
+msgstr "الاستثناءات"
+
+msgid "Actions"
+msgstr "الإجراءات"
+
+msgid "Connect a mailbox"
+msgstr "ربط صندوق بريد"
+
+msgid "Add your email account to read and send mail, keep drafts and run rules. Calendar, People and Tasks already work on this computer."
+msgstr "أضف حساب بريدك الإلكتروني لقراءة البريد وإرساله وحفظ المسودات وتشغيل القواعد. يعمل التقويم والأشخاص والمهام بالفعل على هذا الكمبيوتر."
+
+msgid "No accounts yet"
+msgstr "لا توجد حسابات بعد"
+
+msgid "Add Outlook.com, Microsoft 365, Gmail, iCloud, Yahoo, Proton or any other IMAP mailbox. Start with your email address."
+msgstr "أضف Outlook.com أو Microsoft 365 أو Gmail أو iCloud أو Yahoo أو Proton أو أي صندوق بريد IMAP آخر. ابدأ بعنوان بريدك الإلكتروني."
+
+msgid "No items in {}"
+msgstr "لا توجد عناصر في {}"
+
+msgid "No matching items"
+msgstr "لا توجد عناصر مطابقة"
+
+msgid "Signed in as {}.\n\nMail, folders, rules and pending changes for this mailbox are stored encrypted on this computer. Removing the account deletes that local copy; mail on the server is not touched."
+msgstr "تم تسجيل الدخول باسم {}.\n\nيُحفظ البريد والمجلدات والقواعد والتغييرات المعلقة لصندوق البريد هذا مشفرةً على هذا الكمبيوتر. تؤدي إزالة الحساب إلى حذف هذه النسخة المحلية فقط، ولن يتأثر البريد على الخادم."
+
+# --- Calendar ---
+
+msgctxt "Monday"
+msgid "M"
+msgstr "ن"
+
+msgctxt "Tuesday"
+msgid "T"
+msgstr "ث"
+
+msgctxt "Wednesday"
+msgid "W"
+msgstr "ر"
+
+msgctxt "Thursday"
+msgid "T"
+msgstr "خ"
+
+msgctxt "Friday"
+msgid "F"
+msgstr "ج"
+
+msgctxt "Saturday"
+msgid "S"
+msgstr "س"
+
+msgctxt "Sunday"
+msgid "S"
+msgstr "ح"
+
+msgid "Mon"
+msgstr "الاثنين"
+
+msgid "Tue"
+msgstr "الثلاثاء"
+
+msgid "Wed"
+msgstr "الأربعاء"
+
+msgid "Thu"
+msgstr "الخميس"
+
+msgid "Fri"
+msgstr "الجمعة"
+
+msgid "Sat"
+msgstr "السبت"
+
+msgid "Sun"
+msgstr "الأحد"
+
+msgid "Jan"
+msgstr "يناير"
+
+msgid "Feb"
+msgstr "فبراير"
+
+msgid "Mar"
+msgstr "مارس"
+
+msgid "Apr"
+msgstr "أبريل"
+
+msgid "May"
+msgstr "مايو"
+
+msgid "Jun"
+msgstr "يونيو"
+
+msgid "Jul"
+msgstr "يوليو"
+
+msgid "Aug"
+msgstr "أغسطس"
+
+msgid "Sep"
+msgstr "سبتمبر"
+
+msgid "Oct"
+msgstr "أكتوبر"
+
+msgid "Nov"
+msgstr "نوفمبر"
+
+msgid "Dec"
+msgstr "ديسمبر"
+
+msgid "Close year picker, {}"
+msgstr "إغلاق منتقي السنة، {}"
+
+msgid "Choose month and year, {}"
+msgstr "اختيار الشهر والسنة، {}"
+
+msgid "Previous mini-calendar month"
+msgstr "الشهر السابق في التقويم المصغر"
+
+msgid "Next mini-calendar month"
+msgstr "الشهر التالي في التقويم المصغر"
+
+msgid "{}, has events"
+msgstr "{}، توجد أحداث"
+
+msgid "Previous year"
+msgstr "السنة السابقة"
+
+msgid "Next year"
+msgstr "السنة التالية"
+
+msgid "Year"
+msgstr "السنة"
+
+msgid "Jump to year"
+msgstr "الانتقال إلى سنة"
+
+msgid "Go"
+msgstr "انتقال"
+
+msgid "Jump to entered year"
+msgstr "الانتقال إلى السنة المُدخلة"
+
+msgid "Back 10 years"
+msgstr "الرجوع 10 سنوات"
+
+msgid "Back 5 years"
+msgstr "الرجوع 5 سنوات"
+
+msgid "Now"
+msgstr "الآن"
+
+msgid "Current year"
+msgstr "السنة الحالية"
+
+msgid "Forward 5 years"
+msgstr "التقدم 5 سنوات"
+
+msgid "Forward 10 years"
+msgstr "التقدم 10 سنوات"
+
+msgid "Calendars"
+msgstr "التقويمات"
+
+msgid "day"
+msgstr "اليوم"
+
+msgid "week"
+msgstr "الأسبوع"
+
+msgid "month"
+msgstr "الشهر"
+
+msgid "period"
+msgstr "الفترة"
+
+msgid "Print calendar (Ctrl+P)"
+msgstr "طباعة التقويم (Ctrl+P)"
+
+msgid "New event (Ctrl+N)"
+msgstr "حدث جديد (Ctrl+N)"
+
+msgid "Go to today (T)"
+msgstr "الانتقال إلى اليوم (T)"
+
+msgid "Previous {}"
+msgstr "{} السابق"
+
+msgid "Next {}"
+msgstr "{} التالي"
+
+msgid "Day"
+msgstr "يوم"
+
+msgid "Work week"
+msgstr "أسبوع العمل"
+
+msgid "Week"
+msgstr "أسبوع"
+
+msgid "Month"
+msgstr "شهر"
+
+msgid "Agenda"
+msgstr "جدول الأعمال"
+
+msgid "{} view ({})"
+msgstr "عرض {} ({})"
+
+msgid "{} view ({}), selected"
+msgstr "عرض {} ({})، محدد"
+
+msgid "+{} more"
+msgstr "+{} المزيد"
+
+msgid "today"
+msgstr "اليوم"
+
+msgid "selected"
+msgstr "محدد"
+
+msgid "All day"
+msgstr "طوال اليوم"
+
+msgid "All day: {}"
+msgstr "طوال اليوم: {}"
+
+msgid "All day (continues)"
+msgstr "طوال اليوم (مستمر)"
+
+msgid "Until {}"
+msgstr "حتى {}"
+
+msgid "{}, click a time slot to add an event"
+msgstr "{}، انقر على فترة زمنية لإضافة حدث"
+
+msgid "No events scheduled."
+msgstr "لا توجد أحداث مجدولة."
+
+msgid "No events matching \"{}\" in {}."
+msgstr "لا توجد أحداث تطابق \"{}\" في {}."
+
+msgid "No events scheduled in the next {} day."
+msgid_plural "No events scheduled in the next {} days."
+msgstr[0] "لا توجد أحداث مجدولة."
+msgstr[1] "لا توجد أحداث مجدولة خلال اليوم القادم."
+msgstr[2] "لا توجد أحداث مجدولة خلال اليومين القادمين."
+msgstr[3] "لا توجد أحداث مجدولة خلال الأيام الـ {} القادمة."
+msgstr[4] "لا توجد أحداث مجدولة خلال الـ {} يوماً القادمة."
+msgstr[5] "لا توجد أحداث مجدولة خلال الـ {} يوم القادمة."
+
+msgid "No events scheduled for {}."
+msgstr "لا توجد أحداث مجدولة للفترة {}."
+
+msgid "Nothing scheduled."
+msgstr "لا شيء مجدول."
+
+msgid "Add an event"
+msgstr "إضافة حدث"
+
+msgid "Load more"
+msgstr "تحميل المزيد"
+
+msgid "Load 30 more days"
+msgstr "تحميل 30 يوماً إضافياً"
+
+msgid "(No title)"
+msgstr "(بلا عنوان)"
+
+msgid "Accepted"
+msgstr "مقبول"
+
+msgid "Declined"
+msgstr "مرفوض"
+
+msgid "Organizer"
+msgstr "المنظّم"
+
+msgid "No response yet"
+msgstr "لا يوجد رد بعد"
+
+msgid "Calendar: {}"
+msgstr "التقويم: {}"
+
+msgid "This meeting was cancelled."
+msgstr "تم إلغاء هذا الاجتماع."
+
+msgid "Organizer: {}"
+msgstr "المنظّم: {}"
+
+msgid "Your response: {}"
+msgstr "ردّك: {}"
+
+msgid "Attendees ({}):"
+msgstr "المدعوون ({}):"
+
+msgid ", optional"
+msgstr "، اختياري"
+
+msgid "{} · {}"
+msgstr "{} · {}"
+
+msgid "Reminder: {}"
+msgstr "تذكير: {}"
+
+msgid "None"
+msgstr "بلا"
+
+msgid "At start time"
+msgstr "عند وقت البدء"
+
+msgid "5 minutes before"
+msgstr "قبل 5 دقائق"
+
+msgid "15 minutes before"
+msgstr "قبل 15 دقيقة"
+
+msgid "30 minutes before"
+msgstr "قبل 30 دقيقة"
+
+msgid "1 hour before"
+msgstr "قبل ساعة واحدة"
+
+msgid "2 hours before"
+msgstr "قبل ساعتين"
+
+msgid "1 day before"
+msgstr "قبل يوم واحد"
+
+msgid "{} minutes before"
+msgstr "قبل {} دقيقة"
+
+msgid "Outside Outlook's synced window ({} – {}). Only recurring series and previously cached events are shown."
+msgstr "خارج نطاق مزامنة Outlook ({} – {}). تُعرض فقط السلاسل المتكررة والأحداث المخزنة مسبقاً."
+
+msgid "Part of this range is outside Outlook's synced window ({} – {}). Events outside that window may not be shown."
+msgstr "جزء من هذا النطاق يقع خارج نطاق مزامنة Outlook ({} – {}). قد لا تظهر الأحداث خارج هذا النطاق."
+
+msgid "Enter a year between {} and {}."
+msgstr "أدخل سنة بين {} و{}."
+
+# --- Settings ---
+
+msgid "Keyboard shortcuts"
+msgstr "اختصارات لوحة المفاتيح"
+
+msgid "Show keyboard shortcuts (F1 or ?)"
+msgstr "عرض اختصارات لوحة المفاتيح (F1 أو ?)"
+
+msgid "Close keyboard shortcuts"
+msgstr "إغلاق اختصارات لوحة المفاتيح"
+
+msgid "No mailbox connected yet. Calendar, People and Tasks are kept on this computer until you add one."
+msgstr "لم يتم ربط أي صندوق بريد بعد. يُحفظ التقويم والأشخاص والمهام على هذا الكمبيوتر حتى تضيف حساباً."
+
+msgid "Mailboxes connected to Bareed on this computer."
+msgstr "صناديق البريد المرتبطة ببريد على هذا الكمبيوتر."
+
+msgid "Signature"
+msgstr "التوقيع"
+
+msgid "Signature for {}"
+msgstr "التوقيع لحساب {}"
+
+msgid "Automatic replies"
+msgstr "الردود التلقائية"
+
+msgid "Automatic replies for {}"
+msgstr "الردود التلقائية لحساب {}"
+
+msgid "Add account"
+msgstr "إضافة حساب"
+
+msgid "Manage accounts"
+msgstr "إدارة الحسابات"
+
+msgid "Remove account"
+msgstr "إزالة الحساب"
+
+msgid "Appearance"
+msgstr "المظهر"
+
+msgid "Choose how Bareed looks. Follow system matches your Windows, macOS or Linux setting."
+msgstr "اختر مظهر بريد. يتطابق خيار «اتباع النظام» مع إعداد Windows أو macOS أو Linux."
+
+msgid "Follow system"
+msgstr "اتباع النظام"
+
+msgid "Light"
+msgstr "فاتح"
+
+msgid "Dark"
+msgstr "داكن"
+
+msgid "How often Bareed checks your mailboxes for new mail in the background. Refresh always syncs right away."
+msgstr "معدل فحص بريد لصناديق بريدك بحثاً عن رسائل جديدة في الخلفية. يقوم التحديث بالمزامنة فوراً دائماً."
+
+msgid "Manually"
+msgstr "يدوياً"
+
+msgid "Every minute"
+msgstr "كل دقيقة"
+
+msgid "Every {} minutes"
+msgstr "كل {} دقائق"
+
+msgid "Updates"
+msgstr "التحديثات"
+
+msgid "Bareed will close to finish the update. Save your work first."
+msgstr "سيُغلق بريد لإتمام التحديث. احفظ عملك أولاً."
+
+msgid "Installed copies check for signed updates at startup."
+msgstr "تتحقق النسخ المثبتة من التحديثات الموقّعة عند بدء التشغيل."
+
+msgid "Bareed {}"
+msgstr "بريد {}"
+
+msgid "Please wait..."
+msgstr "يرجى الانتظار..."
+
+msgid "Check for updates"
+msgstr "التحقق من وجود تحديثات"
+
+msgid "Close Bareed and update"
+msgstr "إغلاق بريد والتحديث"
+
+msgid "Install {}"
+msgstr "تثبيت {}"
+
+msgid "Downloading and verifying setup..."
+msgstr "جارٍ تنزيل المثبّت والتحقق منه..."
+
+msgid "Checking for updates..."
+msgstr "جارٍ التحقق من وجود تحديثات..."
+
+msgid "Update failed. {}"
+msgstr "فشل التحديث. {}"
+
+msgid "Bareed {} is available."
+msgstr "الإصدار {} من بريد متاح الآن."
+
+msgid "Closing Bareed to finish the update..."
+msgstr "جارٍ إغلاق بريد لإتمام التحديث..."
+
+msgid "You have the latest version."
+msgstr "لديك أحدث إصدار."
+
+# --- Categories & Colors ---
+
+msgid "Close categorize menu"
+msgstr "إغلاق قائمة التصنيفات"
+
+msgid "No categories yet."
+msgstr "لا توجد تصنيفات بعد."
+
+msgid "New category…"
+msgstr "تصنيف جديد…"
+
+msgid "Manage categories…"
+msgstr "إدارة التصنيفات…"
+
+msgid "Manage categories"
+msgstr "إدارة التصنيفات"
+
+msgid "No categories yet. Create one below."
+msgstr "لا توجد تصنيفات بعد. أنشئ تصنيفاً أدناه."
+
+msgid "Edit {}"
+msgstr "تحرير {}"
+
+msgid "Delete {}"
+msgstr "حذف {}"
+
+msgid "Delete \"{}\"?"
+msgstr "حذف «{}»؟"
+
+msgid "Delete category"
+msgstr "حذف التصنيف"
+
+msgid "Deleting this category removes it from your master list only. Existing assignments on messages and calendar events remain."
+msgstr "يؤدي حذف هذا التصنيف إلى إزالته من قائمتك الرئيسية فقط. ستبقى التصنيفات المعيّنة حالياً على الرسائل وأحداث التقويم كما هي."
+
+msgid "New category"
+msgstr "تصنيف جديد"
+
+msgid "Edit category"
+msgstr "تحرير التصنيف"
+
+msgid "Category name"
+msgstr "اسم التصنيف"
+
+msgid "Colour: {}"
+msgstr "اللون: {}"
+
+msgid "Cancel edit"
+msgstr "إلغاء التحرير"
+
+msgid "Red"
+msgstr "أحمر"
+
+msgid "Orange"
+msgstr "برتقالي"
+
+msgid "Brown"
+msgstr "بني"
+
+msgid "Yellow"
+msgstr "أصفر"
+
+msgid "Green"
+msgstr "أخضر"
+
+msgid "Teal"
+msgstr "أزرق مخضر"
+
+msgid "Olive"
+msgstr "زيتوني"
+
+msgid "Blue"
+msgstr "أزرق"
+
+msgid "Purple"
+msgstr "بنفسجي"
+
+msgid "Cranberry"
+msgstr "عنّابي"
+
+msgid "Steel"
+msgstr "فولاذي"
+
+msgid "Dark Steel"
+msgstr "فولاذي داكن"
+
+msgid "Gray"
+msgstr "رمادي"
+
+msgid "Dark Gray"
+msgstr "رمادي داكن"
+
+msgid "Black"
+msgstr "أسود"
+
+msgid "Dark Red"
+msgstr "أحمر داكن"
+
+msgid "Dark Orange"
+msgstr "برتقالي داكن"
+
+msgid "Dark Brown"
+msgstr "بني داكن"
+
+msgid "Dark Yellow"
+msgstr "أصفر داكن"
+
+msgid "Dark Green"
+msgstr "أخضر داكن"
+
+msgid "Dark Teal"
+msgstr "أزرق مخضر داكن"
+
+msgid "Dark Olive"
+msgstr "زيتوني داكن"
+
+msgid "Dark Blue"
+msgstr "أزرق داكن"
+
+msgid "Dark Purple"
+msgstr "بنفسجي داكن"
+
+msgid "Dark Cranberry"
+msgstr "عنّابي داكن"
+
+# --- Compose & Forms ---
+
+msgid "Select text to format it. Preview shows the formatted message."
+msgstr "حدّد النص لتنسيقه. تعرض المعاينة الرسالة المنسّقة."
+
+msgid "Bold"
+msgstr "غامق"
+
+msgid "Italic"
+msgstr "مائل"
+
+msgid "Underline"
+msgstr "تسطير"
+
+msgid "Bullets"
+msgstr "تعداد نقطي"
+
+msgid "Numbers"
+msgstr "تعداد رقمي"
+
+msgid "Small"
+msgstr "صغير"
+
+msgid "Large"
+msgstr "كبير"
+
+msgid "Clear"
+msgstr "مسح التنسيق"
+
+msgid "Link address"
+msgstr "عنوان الرابط"
+
+msgid "Link"
+msgstr "رابط"
+
+msgid "Insert picture"
+msgstr "إدراج صورة"
+
+msgid "Paste picture"
+msgstr "لصق صورة"
+
+msgid "Pictures"
+msgstr "الصور"
+
+msgid "Message body"
+msgstr "نص الرسالة"
+
+msgid "Preview"
+msgstr "معاينة"
+
+msgid "Preview too long."
+msgstr "المعاينة طويلة جداً."
+
+msgid "Could not prepare preview."
+msgstr "تعذّر تجهيز المعاينة."
+
+msgid "Remove quoted message"
+msgstr "إزالة الرسالة المقتبسة"
+
+msgid "Remove {}"
+msgstr "إزالة {}"
+
+msgid "Attach files"
+msgstr "إرفاق ملفات"
+
+# Form titles & field labels
+msgid "Advanced setup"
+msgstr "إعداد متقدم"
+
+msgid "Delete selected item?"
+msgstr "حذف العنصر المحدد؟"
+
+msgid "Message actions"
+msgstr "إجراءات الرسالة"
+
+msgid "Print calendar"
+msgstr "طباعة التقويم"
+
+msgid "Google"
+msgstr "Google"
+
+msgid "Account type"
+msgstr "نوع الحساب"
+
+msgid "Action"
+msgstr "الإجراء"
+
+msgid "Add to new messages"
+msgstr "الإضافة إلى الرسائل الجديدة"
+
+msgid "Add to replies and forwards"
+msgstr "الإضافة إلى الردود وإعادة التوجيه"
+
+msgid "Bcc"
+msgstr "نسخة مخفية"
+
+msgid "Bridge certificate (.pem file exported from Bridge)"
+msgstr "شهادة Bridge (ملف ‎.pem مُصدَّر من Bridge)"
+
+msgid "Cc"
+msgstr "نسخة"
+
+msgid "Comment (optional)"
+msgstr "تعليق (اختياري)"
+
+msgid "Company"
+msgstr "الشركة"
+
+msgid "Destination folder or category"
+msgstr "المجلد الوجهة أو التصنيف"
+
+msgid "Due date (YYYY-MM-DD)"
+msgstr "تاريخ الاستحقاق (YYYY-MM-DD)"
+
+msgid "Email"
+msgstr "البريد الإلكتروني"
+
+msgid "Email address"
+msgstr "عنوان البريد الإلكتروني"
+
+msgid "End date (YYYY-MM-DD)"
+msgstr "تاريخ الانتهاء (YYYY-MM-DD)"
+
+msgid "Ends (HH:MM)"
+msgstr "ينتهي في (HH:MM)"
+
+msgid "Folder"
+msgstr "المجلد"
+
+msgid "IMAP port"
+msgstr "منفذ IMAP"
+
+msgid "Incoming (IMAP) server"
+msgstr "خادم البريد الوارد (IMAP)"
+
+msgid "Location"
+msgstr "الموقع"
+
+msgid "Match field"
+msgstr "حقل المطابقة"
+
+msgid "Match type"
+msgstr "نوع المطابقة"
+
+msgid "Name"
+msgstr "الاسم"
+
+msgid "Outgoing (SMTP) server"
+msgstr "خادم البريد الصادر (SMTP)"
+
+msgid "Pattern"
+msgstr "النمط"
+
+msgid "Range"
+msgstr "النطاق"
+
+msgid "Reminder"
+msgstr "التذكير"
+
+msgid "Response"
+msgstr "الرد"
+
+msgid "Rule name"
+msgstr "اسم القاعدة"
+
+msgid "Send a response to the organizer"
+msgstr "إرسال رد إلى المنظّم"
+
+msgid "Send replies outside your organization"
+msgstr "إرسال ردود خارج مؤسستك"
+
+msgid "SMTP port"
+msgstr "منفذ SMTP"
+
+msgid "Start date (YYYY-MM-DD)"
+msgstr "تاريخ البدء (YYYY-MM-DD)"
+
+msgid "Starts (HH:MM)"
+msgstr "يبدأ في (HH:MM)"
+
+msgid "Title"
+msgstr "العنوان"
+
+msgid "Username"
+msgstr "اسم المستخدم"
+
+msgid "When (local time)"
+msgstr "الموعد (بالتوقيت المحلي)"
+
+msgid "Custom date and time (YYYY-MM-DD HH:MM)"
+msgstr "تاريخ ووقت مخصصان (YYYY-MM-DD HH:MM)"
+
+msgid "Invite people (email addresses, separated by commas)"
+msgstr "دعوة أشخاص (عناوين بريد إلكتروني مفصولة بفواصل)"
+
+msgid "Respond to invitation"
+msgstr "الرد على الدعوة"
+
+msgid "Respond to {}"
+msgstr "الرد على {}"
+
+msgid "Connect {}"
+msgstr "ربط {}"
+
+# --- Reminders & Notifications ---
+
+msgid "{n} reminder"
+msgid_plural "{n} reminders"
+msgstr[0] "لا توجد تذكيرات"
+msgstr[1] "تذكير واحد"
+msgstr[2] "تذكيران"
+msgstr[3] "{n} تذكيرات"
+msgstr[4] "{n} تذكيراً"
+msgstr[5] "{n} تذكير"
+
+msgid "Dismiss all"
+msgstr "تجاهل الكل"
+
+msgid "Dismiss all reminders"
+msgstr "تجاهل جميع التذكيرات"
+
+msgid "Dismiss"
+msgstr "تجاهل"
+
+msgid "Dismiss reminder: {}"
+msgstr "تجاهل التذكير: {}"
+
+msgid "All day, {}"
+msgstr "طوال اليوم، {}"
+
+msgid "now"
+msgstr "الآن"
+
+msgid "started"
+msgstr "بدأ"
+
+msgid "in {} minute"
+msgid_plural "in {} minutes"
+msgstr[0] "الآن"
+msgstr[1] "خلال دقيقة واحدة"
+msgstr[2] "خلال دقيقتين"
+msgstr[3] "خلال {} دقائق"
+msgstr[4] "خلال {} دقيقة"
+msgstr[5] "خلال {} دقيقة"
+
+msgid "in {} hour"
+msgid_plural "in {} hours"
+msgstr[0] "الآن"
+msgstr[1] "خلال ساعة واحدة"
+msgstr[2] "خلال ساعتين"
+msgstr[3] "خلال {} ساعات"
+msgstr[4] "خلال {} ساعة"
+msgstr[5] "خلال {} ساعة"
+
+# --- Auto-replies & Status Messages ---
+
+msgid "Automatic replies are on for {}."
+msgstr "الردود التلقائية قيد التشغيل لحساب {}."
+
+msgid "Automatic replies are scheduled for {}."
+msgstr "الردود التلقائية مجدولة لحساب {}."
+
+msgid "Automatic replies for {} are scheduled from {} to {}."
+msgstr "الردود التلقائية لحساب {} مجدولة من {} إلى {}."
+
+msgid "Automatic replies for {} are scheduled until {}."
+msgstr "الردود التلقائية لحساب {} مجدولة حتى {}."
+
+msgid "Automatic replies are on for {} until {}."
+msgstr "الردود التلقائية قيد التشغيل لحساب {} حتى {}."
+
+msgid "Opening mailbox..."
+msgstr "جارٍ فتح صندوق البريد..."
+
+msgid "Working..."
+msgstr "جارٍ العمل..."
+
+msgid "Background workers are busy. Try again shortly."
+msgstr "المهام الخلفية مشغولة حالياً. يرجى المحاولة بعد قليل."
+
+msgid "Save or cancel the open editor before closing Bareed."
+msgstr "احفظ المحرر المفتوح أو ألغِه قبل إغلاق بريد."
+
+msgid "The message changed before the file was saved. Try again."
+msgstr "تغيّرت الرسالة قبل حفظ الملف. يرجى المحاولة مجدداً."
+
+msgid "Downloading attachments..."
+msgstr "جارٍ تنزيل المرفقات..."
+
+msgid "Turning off automatic replies..."
+msgstr "جارٍ إيقاف الردود التلقائية..."
+
+msgid "Remove {} from Bareed? Its local mail, rules and unsent changes are deleted from this computer. Nothing is deleted on the server."
+msgstr "هل تريد إزالة {} من بريد؟ سيُحذف بريده المحلي وقواعده وتغييراته غير المرسلة من هذا الكمبيوتر، ولن يُحذف أي شيء على الخادم."
+
+msgid "Enter your email address. Bareed finds the right settings."
+msgstr "أدخل عنوان بريدك الإلكتروني وسيعثر بريد على الإعدادات المناسبة."
+
+msgid "Keep Bareed open to send on time. Otherwise it sends on next start."
+msgstr "أبقِ بريد مفتوحاً للإرسال في الوقت المحدد، وإلا فسيُرسل عند التشغيل التالي."
+
+msgid "Looking up settings for this address..."
+msgstr "جارٍ البحث عن إعدادات هذا العنوان..."
+
+msgid "Reading automatic replies for {}..."
+msgstr "جارٍ قراءة الردود التلقائية لحساب {}..."
+
+msgid "Plain text. Bareed adds it below what you write, after a \"-- \" line, and above quoted text."
+msgstr "نص عادي. يضيفه بريد أسفل ما تكتبه بعد سطر \"-- \" وفوق النص المقتبس."
+
+msgid "Write the reply people in your organization get in the box below. Times are in the time zone shown, unless a time names its own zone in brackets."
+msgstr "اكتب الرد الذي يتلقاه الأشخاص داخل مؤسستك في المربع أدناه. الأوقات بالمنطقة الزمنية المعروضة ما لم يذكر الوقت منطقته الخاصة بين قوسين."
+
+# --- Keyboard Shortcuts Help ---
+
+msgid "New message (new event, contact or task in those views)"
+msgstr "رسالة جديدة (أو حدث أو جهة اتصال أو مهمة جديدة في تلك العروض)"
+
+msgid "Mark as read"
+msgstr "تعيين كمقروء"
+
+msgid "Mark as unread"
+msgstr "تعيين كغير مقروء"
+
+msgid "Delete (moves mail to Deleted Items)"
+msgstr "حذف (ينقل البريد إلى العناصر المحذوفة)"
+
+msgid "Move to folder"
+msgstr "نقل إلى مجلد"
+
+msgid "Flag or unflag"
+msgstr "إضافة أو إزالة علامة"
+
+msgid "Send (in a new message)"
+msgstr "إرسال (في رسالة جديدة)"
+
+msgid "Close the dialog, or leave search"
+msgstr "إغلاق مربع الحوار أو الخروج من البحث"
+
+msgid "Move through the list"
+msgstr "التنقل في القائمة"
+
+msgid "Open the row; expands a conversation"
+msgstr "فتح الصف؛ يوسّع المحادثة"
+
+msgid "Mail, Calendar, People, Tasks"
+msgstr "البريد، التقويم، الأشخاص، المهام"
+
+msgid "Calendar views: Day, Work week, Week, Month, Agenda"
+msgstr "عروض التقويم: يوم، أسبوع العمل، أسبوع، شهر، جدول الأعمال"
+
+msgid "Calendar: move day, week, period, or jump to Today"
+msgstr "التقويم: الانتقال بيوم أو أسبوع أو فترة أو إلى اليوم"
+
+msgid "Search"
+msgstr "بحث"
+
+msgid "Sync now"
+msgstr "مزامنة الآن"
+
+msgid "This list"
+msgstr "هذه القائمة"
+
+msgid "Search terms"
+msgstr "عبارات البحث"
+
+# --- Print View ---
+
+msgid "Bareed Print View"
+msgstr "عرض الطباعة في بريد"
+
+msgid "Use Ctrl+P / ⌘P to print or save as PDF"
+msgstr "استخدم Ctrl+P / ⌘P للطباعة أو الحفظ كملف PDF"
+
+msgid "(No subject)"
+msgstr "(بلا موضوع)"
+
+msgid "From:"
+msgstr "من:"
+
+msgid "Sent:"
+msgstr "تاريخ الإرسال:"
+
+msgid "To:"
+msgstr "إلى:"
+
+msgid "Cc:"
+msgstr "نسخة:"
+
+msgid "Bcc:"
+msgstr "نسخة مخفية:"
+
+msgid "Subject:"
+msgstr "الموضوع:"
+
+msgid "Attachments:"
+msgstr "المرفقات:"
+
+msgid "attachment"
+msgstr "مرفق"
+
+msgid "This message has attachments on the server (not yet downloaded)."
+msgstr "تحتوي هذه الرسالة على مرفقات على الخادم (لم تُنزّل بعد)."
+
+msgid "Conversation too large to print. Select fewer messages (16 MiB limit)."
+msgstr "المحادثة كبيرة جداً للطباعة. اختر عدداً أقل من الرسائل (الحد الأقصى 16 ميجابايت)."
+
+msgid "A conversation message could not be loaded. Printing cancelled."
+msgstr "تعذّر تحميل إحدى رسائل المحادثة. أُلغيت الطباعة."
+
+msgid "No messages available to print."
+msgstr "لا توجد رسائل متاحة للطباعة."
+
+msgid "Conversation · {} message"
+msgid_plural "Conversation · {} messages"
+msgstr[0] "محادثة · لا توجد رسائل"
+msgstr[1] "محادثة · رسالة واحدة"
+msgstr[2] "محادثة · رسالتان"
+msgstr[3] "محادثة · {} رسائل"
+msgstr[4] "محادثة · {} رسالة"
+msgstr[5] "محادثة · {} رسالة"
+
+msgid "Message {} of {}"
+msgstr "الرسالة {} من {}"
+
+msgid "Calendar — Week of {} – {}"
+msgstr "التقويم — أسبوع {} – {}"
+
+msgid "Calendar — {}"
+msgstr "التقويم — {}"
+
+msgid " (Cancelled)"
+msgstr " (ملغى)"
+
+msgid "Location: {}"
+msgstr "الموقع: {}"
+
+msgid "Couldn't open the printable document in a browser."
+msgstr "تعذّر فتح المستند القابل للطباعة في المتصفح."
+
+msgid "Opened print preview."
+msgstr "تم فتح معاينة الطباعة."
+
+msgid "Microsoft sign-in expired. Reconnect this account."
+msgstr "انتهت صلاحية تسجيل الدخول إلى Microsoft. أعد توصيل هذا الحساب."
+
+msgid "Schedule cancelled. Choose Send later to reschedule."
+msgstr "تم إلغاء الجدولة. اختر إرسال لاحقاً لإعادة الجدولة."
+
+msgid "Bareed Setup is waiting to update. Save or cancel the open editor."
+msgstr "مثبّت بريد بانتظار التحديث. احفظ أو ألغِ المحرر المفتوح."
