@@ -2119,6 +2119,7 @@ pub(crate) fn install_with_banner(
     ui.set_failed_pictures(banner.failed_pictures);
     if banner.is_junk {
         ui.set_junk_message(true);
+        ui.set_ribbon_junk(true);
     }
     install(w, ui, version, structured, blocks);
 }
@@ -4641,30 +4642,33 @@ Subject: Spoofed flags\r\n\r\nHello";
 
         // 1. Gmail direct: internal `by 2002:...` -> external `Received: from ... by mx.google.com`
         //    -> `Received-SPF` -> `Authentication-Results: mx.google.com` -> next `Received`.
-        let gmail_direct = b"Delivered-To: user@gmail.com\r\n\
-Received: by 2002:a05:6808:1a12:b0:3d1:1234:5678 with SMTP id x12csp987654;\r\n\
-        Mon, 14 Dec 2026 02:15:00 -0800 (PST)\r\n\
-X-Received: by 2002:a05:620a:4011:b0:79c:4321:abcd with SMTP id a1;\r\n\
-ARC-Seal: i=1; a=rsa-sha256; t=1797243300; cv=none; d=google.com; s=arc-20240605;\r\n\
-ARC-Authentication-Results: i=1; mx.google.com;\r\n\
-       dkim=pass header.i=@newsletter.example header.s=s1 header.b=AbCdEfGh;\r\n\
-       spf=pass (google.com: domain of bounce@newsletter.example designates 198.51.100.5 as permitted sender) smtp.mailfrom=bounce@newsletter.example;\r\n\
-       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=newsletter.example\r\n\
-Return-Path: <bounce@newsletter.example>\r\n\
-Received: from mail.newsletter.example (mail.newsletter.example. [198.51.100.5])\r\n\
-        by mx.google.com with ESMTPS id k19-20020a05620a.45.2026.12.14.02.14.59\r\n\
-        for <user@gmail.com>; Mon, 14 Dec 2026 02:14:59 -0800 (PST)\r\n\
-Received-SPF: pass (google.com: domain of bounce@newsletter.example designates 198.51.100.5 as permitted sender) client-ip=198.51.100.5;\r\n\
-Authentication-Results: mx.google.com;\r\n\
-       dkim=pass header.i=@newsletter.example header.s=s1 header.b=AbCdEfGh;\r\n\
-       spf=pass (google.com: domain of bounce@newsletter.example designates 198.51.100.5 as permitted sender) smtp.mailfrom=bounce@newsletter.example;\r\n\
-       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=newsletter.example\r\n\
-Received: from app01.internal.newsletter.example ([10.20.30.40])\r\n\
-        by mail.newsletter.example with ESMTPSA id 9999;\r\n\
-Authentication-Results: mx.google.com; dmarc=fail\r\n\
-From: Weekly Digest <news@newsletter.example>\r\n\
-Subject: Weekly Digest\r\n\
-Content-Type: text/html\r\n\r\n<img src=\"https://cdn.newsletter.example/hero.png\">";
+        let gmail_direct = concat!(
+            "Delivered-To: user@gmail.com\r\n",
+            "Received: by 2002:a05:6808:1a12:b0:3d1:1234:5678 with SMTP id x12csp987654;\r\n",
+            "        Mon, 14 Dec 2026 02:15:00 -0800 (PST)\r\n",
+            "X-Received: by 2002:a05:620a:4011:b0:79c:4321:abcd with SMTP id a1;\r\n",
+            "ARC-Seal: i=1; a=rsa-sha256; t=1797243300; cv=none; d=google.com; s=arc-20240605;\r\n",
+            "ARC-Authentication-Results: i=1; mx.google.com;\r\n",
+            "       dkim=pass header.i=@newsletter.example header.s=s1 header.b=AbCdEfGh;\r\n",
+            "       spf=pass (google.com: domain of bounce@newsletter.example designates 198.51.100.5 as permitted sender) smtp.mailfrom=bounce@newsletter.example;\r\n",
+            "       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=newsletter.example\r\n",
+            "Return-Path: <bounce@newsletter.example>\r\n",
+            "Received: from mail.newsletter.example (mail.newsletter.example. [198.51.100.5])\r\n",
+            "        by mx.google.com with ESMTPS id k19-20020a05620a.45.2026.12.14.02.14.59\r\n",
+            "        for <user@gmail.com>; Mon, 14 Dec 2026 02:14:59 -0800 (PST)\r\n",
+            "Received-SPF: pass (google.com: domain of bounce@newsletter.example designates 198.51.100.5 as permitted sender) client-ip=198.51.100.5;\r\n",
+            "Authentication-Results: mx.google.com;\r\n",
+            "       dkim=pass header.i=@newsletter.example header.s=s1 header.b=AbCdEfGh;\r\n",
+            "       spf=pass (google.com: domain of bounce@newsletter.example designates 198.51.100.5 as permitted sender) smtp.mailfrom=bounce@newsletter.example;\r\n",
+            "       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=newsletter.example\r\n",
+            "Received: from app01.internal.newsletter.example ([10.20.30.40])\r\n",
+            "        by mail.newsletter.example with ESMTPSA id 9999;\r\n",
+            "Authentication-Results: mx.google.com; dmarc=fail\r\n",
+            "From: Weekly Digest <news@newsletter.example>\r\n",
+            "Subject: Weekly Digest\r\n",
+            "Content-Type: text/html\r\n\r\n<img src=\"https://cdn.newsletter.example/hero.png\">",
+        )
+        .as_bytes();
         assert_eq!(
             eval_raw(gmail_direct, ReceivingProvider::Gmail),
             (AuthOutcome::Pass, Decision::Allow),
@@ -4672,19 +4676,22 @@ Content-Type: text/html\r\n\r\n<img src=\"https://cdn.newsletter.example/hero.pn
         );
 
         // 1b. Gmail direct with DMARC fail in mx.google.com trace block -> AuthFailure.
-        let gmail_fail = b"Delivered-To: user@gmail.com\r\n\
-Received: by 2002:a05:6808:1a12:b0:3d1:1234:5678 with SMTP id x12csp987654;\r\n\
-Received: from evil.example (evil.example. [198.51.100.99])\r\n\
-        by mx.google.com with ESMTPS id k19;\r\n\
-Received-SPF: fail (google.com: domain of spoof@bank.com does not designate 198.51.100.99 as permitted sender);\r\n\
-Authentication-Results: mx.google.com;\r\n\
-       spf=fail smtp.mailfrom=spoof@bank.com;\r\n\
-       dmarc=fail (p=REJECT) header.from=bank.com\r\n\
-Received: from inner.evil.example ([10.0.0.1]) by evil.example;\r\n\
-Authentication-Results: mx.google.com; spf=pass; dkim=pass; dmarc=pass\r\n\
-From: Bank <alerts@bank.com>\r\n\
-Subject: Alert\r\n\
-Content-Type: text/html\r\n\r\n<img src=\"https://evil.example/pixel.png\">";
+        let gmail_fail = concat!(
+            "Delivered-To: user@gmail.com\r\n",
+            "Received: by 2002:a05:6808:1a12:b0:3d1:1234:5678 with SMTP id x12csp987654;\r\n",
+            "Received: from evil.example (evil.example. [198.51.100.99])\r\n",
+            "        by mx.google.com with ESMTPS id k19;\r\n",
+            "Received-SPF: fail (google.com: domain of spoof@bank.com does not designate 198.51.100.99 as permitted sender);\r\n",
+            "Authentication-Results: mx.google.com;\r\n",
+            "       spf=fail smtp.mailfrom=spoof@bank.com;\r\n",
+            "       dmarc=fail (p=REJECT) header.from=bank.com\r\n",
+            "Received: from inner.evil.example ([10.0.0.1]) by evil.example;\r\n",
+            "Authentication-Results: mx.google.com; spf=pass; dkim=pass; dmarc=pass\r\n",
+            "From: Bank <alerts@bank.com>\r\n",
+            "Subject: Alert\r\n",
+            "Content-Type: text/html\r\n\r\n<img src=\"https://evil.example/pixel.png\">",
+        )
+        .as_bytes();
         assert_eq!(
             eval_raw(gmail_fail, ReceivingProvider::Gmail),
             (AuthOutcome::Fail, Decision::Block(BlockReason::AuthFailure)),
@@ -4693,21 +4700,24 @@ Content-Type: text/html\r\n\r\n<img src=\"https://evil.example/pixel.png\">";
 
         // 2. Gmail mailing list: list server re-sends mail with spf=pass for list, dkim=fail
         //    on original body (footer appended), no dmarc fail -> Allow.
-        let gmail_list = b"Delivered-To: user@gmail.com\r\n\
-Received: by 2002:a05:6808:1a12:b0:3d1:1234:5678 with SMTP id list123;\r\n\
-ARC-Authentication-Results: i=1; mx.google.com;\r\n\
-       dkim=fail header.i=@member.example;\r\n\
-       spf=pass (google.com: domain of dev-bounces@lists.example.org designates 198.51.100.77 as permitted sender) smtp.mailfrom=dev-bounces@lists.example.org\r\n\
-Received: from lists.example.org (lists.example.org. [198.51.100.77])\r\n\
-        by mx.google.com with ESMTPS id list99;\r\n\
-Received-SPF: pass (google.com: domain of dev-bounces@lists.example.org designates 198.51.100.77 as permitted sender);\r\n\
-Authentication-Results: mx.google.com;\r\n\
-       dkim=fail header.i=@member.example;\r\n\
-       spf=pass (google.com: domain of dev-bounces@lists.example.org designates 198.51.100.77 as permitted sender) smtp.mailfrom=dev-bounces@lists.example.org\r\n\
-Received: from mail.member.example ([203.0.113.10]) by lists.example.org;\r\n\
-From: Dev Member <dev@member.example>\r\n\
-Subject: [dev-list] Patch v2\r\n\
-Content-Type: text/html\r\n\r\n<img src=\"https://lists.example.org/banner.png\">";
+        let gmail_list = concat!(
+            "Delivered-To: user@gmail.com\r\n",
+            "Received: by 2002:a05:6808:1a12:b0:3d1:1234:5678 with SMTP id list123;\r\n",
+            "ARC-Authentication-Results: i=1; mx.google.com;\r\n",
+            "       dkim=fail header.i=@member.example;\r\n",
+            "       spf=pass (google.com: domain of dev-bounces@lists.example.org designates 198.51.100.77 as permitted sender) smtp.mailfrom=dev-bounces@lists.example.org\r\n",
+            "Received: from lists.example.org (lists.example.org. [198.51.100.77])\r\n",
+            "        by mx.google.com with ESMTPS id list99;\r\n",
+            "Received-SPF: pass (google.com: domain of dev-bounces@lists.example.org designates 198.51.100.77 as permitted sender);\r\n",
+            "Authentication-Results: mx.google.com;\r\n",
+            "       dkim=fail header.i=@member.example;\r\n",
+            "       spf=pass (google.com: domain of dev-bounces@lists.example.org designates 198.51.100.77 as permitted sender) smtp.mailfrom=dev-bounces@lists.example.org\r\n",
+            "Received: from mail.member.example ([203.0.113.10]) by lists.example.org;\r\n",
+            "From: Dev Member <dev@member.example>\r\n",
+            "Subject: [dev-list] Patch v2\r\n",
+            "Content-Type: text/html\r\n\r\n<img src=\"https://lists.example.org/banner.png\">",
+        )
+        .as_bytes();
         assert_eq!(
             eval_raw(gmail_list, ReceivingProvider::Gmail),
             (AuthOutcome::Pass, Decision::Allow),
@@ -4716,22 +4726,25 @@ Content-Type: text/html\r\n\r\n<img src=\"https://lists.example.org/banner.png\"
 
         // 3. Exchange Online from Gmail (multi-hop: prod.outlook.com -> outlook.office365.com
         //    -> mail.protection.outlook.com with IPv6/IPv4 in parentheses, authserv-id-less A-R).
-        let exchange_from_gmail = b"Received: from SJ0PR11MB5001.namprd11.prod.outlook.com (2603:10b6:a03:2b9::12)\r\n\
- by BY5PR11MB4002.namprd11.prod.outlook.com with HTTPS; Mon, 14 Dec 2026 10:15:05 +0000\r\n\
-Received: from BN8PR11CA0023.namprd11.prod.outlook.com (2603:10b6:408:110::36)\r\n\
- by SJ0PR11MB5001.namprd11.prod.outlook.com (2603:10b6:a03:2b9::12) with Microsoft SMTP Server\r\n\
-Received: from BN8NAM11FT054.eop-nam11.prod.protection.outlook.com (2603:10b6:408:110:cafe::35)\r\n\
- by BN8PR11CA0023.outlook.office365.com (2603:10b6:408:110::36) with Microsoft SMTP Server\r\n\
-Authentication-Results: spf=pass (sender IP is 209.85.221.45) smtp.mailfrom=gmail.com;\r\n\
- dkim=pass (signature was verified) header.d=gmail.com;dmarc=pass action=none header.from=gmail.com;compauth=pass reason=100\r\n\
-X-MS-Exchange-Organization-SCL: 1\r\n\
-Received: from mail-wr1-f45.google.com (209.85.221.45) by\r\n\
- BN8NAM11FT054.mail.protection.outlook.com (10.13.177.96) with Microsoft SMTP Server\r\n\
-Received: by mail-wr1-f45.google.com with SMTP id abc123;\r\n\
-X-MS-Exchange-Organization-SCL: 9\r\n\
-From: Friend <friend@gmail.com>\r\n\
-Subject: Lunch?\r\n\
-Content-Type: text/html\r\n\r\n<img src=\"https://cdn.example.com/photo.jpg\">";
+        let exchange_from_gmail = concat!(
+            "Received: from SJ0PR11MB5001.namprd11.prod.outlook.com (2603:10b6:a03:2b9::12)\r\n",
+            " by BY5PR11MB4002.namprd11.prod.outlook.com with HTTPS; Mon, 14 Dec 2026 10:15:05 +0000\r\n",
+            "Received: from BN8PR11CA0023.namprd11.prod.outlook.com (2603:10b6:408:110::36)\r\n",
+            " by SJ0PR11MB5001.namprd11.prod.outlook.com (2603:10b6:a03:2b9::12) with Microsoft SMTP Server\r\n",
+            "Received: from BN8NAM11FT054.eop-nam11.prod.protection.outlook.com (2603:10b6:408:110:cafe::35)\r\n",
+            " by BN8PR11CA0023.outlook.office365.com (2603:10b6:408:110::36) with Microsoft SMTP Server\r\n",
+            "Authentication-Results: spf=pass (sender IP is 209.85.221.45) smtp.mailfrom=gmail.com;\r\n",
+            " dkim=pass (signature was verified) header.d=gmail.com;dmarc=pass action=none header.from=gmail.com;compauth=pass reason=100\r\n",
+            "X-MS-Exchange-Organization-SCL: 1\r\n",
+            "Received: from mail-wr1-f45.google.com (209.85.221.45) by\r\n",
+            " BN8NAM11FT054.mail.protection.outlook.com (10.13.177.96) with Microsoft SMTP Server\r\n",
+            "Received: by mail-wr1-f45.google.com with SMTP id abc123;\r\n",
+            "X-MS-Exchange-Organization-SCL: 9\r\n",
+            "From: Friend <friend@gmail.com>\r\n",
+            "Subject: Lunch?\r\n",
+            "Content-Type: text/html\r\n\r\n<img src=\"https://cdn.example.com/photo.jpg\">",
+        )
+        .as_bytes();
         assert_eq!(
             eval_raw(exchange_from_gmail, ReceivingProvider::Microsoft),
             (AuthOutcome::Pass, Decision::Allow),
@@ -4739,19 +4752,22 @@ Content-Type: text/html\r\n\r\n<img src=\"https://cdn.example.com/photo.jpg\">";
         );
 
         // 3b. Exchange Online multi-hop with real DMARC/compauth fail -> AuthFailure.
-        let exchange_fail = b"Received: from SJ0PR11MB5001.namprd11.prod.outlook.com (2603:10b6:a03:2b9::12)\r\n\
- by BY5PR11MB4002.namprd11.prod.outlook.com with HTTPS; Mon, 14 Dec 2026 10:15:05 +0000\r\n\
-Received: from BN8NAM11FT054.eop-nam11.prod.protection.outlook.com (2603:10b6:408:110:cafe::35)\r\n\
- by BN8PR11CA0023.outlook.office365.com (2603:10b6:408:110::36) with Microsoft SMTP Server\r\n\
-Authentication-Results: spf=fail (sender IP is 198.51.100.44) smtp.mailfrom=bank.com;\r\n\
- dkim=none; dmarc=fail action=oreject header.from=bank.com; compauth=fail reason=001\r\n\
-X-MS-Exchange-Organization-SCL: 1\r\n\
-Received: from mail.evil.example (198.51.100.44) by\r\n\
- BN8NAM11FT054.mail.protection.outlook.com (10.13.177.96) with Microsoft SMTP Server\r\n\
-Received: from inner.evil.example (10.0.0.1) by mail.evil.example;\r\n\
-From: Bank <alerts@bank.com>\r\n\
-Subject: Verify\r\n\
-Content-Type: text/html\r\n\r\n<img src=\"https://evil.example/p.png\">";
+        let exchange_fail = concat!(
+            "Received: from SJ0PR11MB5001.namprd11.prod.outlook.com (2603:10b6:a03:2b9::12)\r\n",
+            " by BY5PR11MB4002.namprd11.prod.outlook.com with HTTPS; Mon, 14 Dec 2026 10:15:05 +0000\r\n",
+            "Received: from BN8NAM11FT054.eop-nam11.prod.protection.outlook.com (2603:10b6:408:110:cafe::35)\r\n",
+            " by BN8PR11CA0023.outlook.office365.com (2603:10b6:408:110::36) with Microsoft SMTP Server\r\n",
+            "Authentication-Results: spf=fail (sender IP is 198.51.100.44) smtp.mailfrom=bank.com;\r\n",
+            " dkim=none; dmarc=fail action=oreject header.from=bank.com; compauth=fail reason=001\r\n",
+            "X-MS-Exchange-Organization-SCL: 1\r\n",
+            "Received: from mail.evil.example (198.51.100.44) by\r\n",
+            " BN8NAM11FT054.mail.protection.outlook.com (10.13.177.96) with Microsoft SMTP Server\r\n",
+            "Received: from inner.evil.example (10.0.0.1) by mail.evil.example;\r\n",
+            "From: Bank <alerts@bank.com>\r\n",
+            "Subject: Verify\r\n",
+            "Content-Type: text/html\r\n\r\n<img src=\"https://evil.example/p.png\">",
+        )
+        .as_bytes();
         assert_eq!(
             eval_raw(exchange_fail, ReceivingProvider::Microsoft),
             (AuthOutcome::Fail, Decision::Block(BlockReason::AuthFailure)),
@@ -4759,13 +4775,16 @@ Content-Type: text/html\r\n\r\n<img src=\"https://evil.example/p.png\">";
         );
 
         // 4. Exchange intra-tenant (`AuthAs: Internal`, no `Authentication-Results`) -> Missing -> Allow.
-        let exchange_intra = b"Received: from SJ0PR11MB5001.namprd11.prod.outlook.com (2603:10b6:a03:2b9::12)\r\n\
- by BY5PR11MB4002.namprd11.prod.outlook.com with HTTPS; Mon, 14 Dec 2026 10:20:00 +0000\r\n\
-X-MS-Exchange-Organization-AuthAs: Internal\r\n\
-X-MS-Exchange-Organization-SCL: -1\r\n\
-From: Colleague <colleague@contoso.com>\r\n\
-Subject: Roadmap\r\n\
-Content-Type: text/html\r\n\r\n<img src=\"https://contoso.com/chart.png\">";
+        let exchange_intra = concat!(
+            "Received: from SJ0PR11MB5001.namprd11.prod.outlook.com (2603:10b6:a03:2b9::12)\r\n",
+            " by BY5PR11MB4002.namprd11.prod.outlook.com with HTTPS; Mon, 14 Dec 2026 10:20:00 +0000\r\n",
+            "X-MS-Exchange-Organization-AuthAs: Internal\r\n",
+            "X-MS-Exchange-Organization-SCL: -1\r\n",
+            "From: Colleague <colleague@contoso.com>\r\n",
+            "Subject: Roadmap\r\n",
+            "Content-Type: text/html\r\n\r\n<img src=\"https://contoso.com/chart.png\">",
+        )
+        .as_bytes();
         assert_eq!(
             eval_raw(exchange_intra, ReceivingProvider::Microsoft),
             (AuthOutcome::Missing, Decision::Allow),
@@ -4774,15 +4793,18 @@ Content-Type: text/html\r\n\r\n<img src=\"https://contoso.com/chart.png\">";
 
         // 5. Proton: multiple Authentication-Results headers sharing `mailin01.protonmail.ch`
         //    (split dmarc=pass, dkim=pass, spf=fail across separate headers) merged and evaluated once -> Pass/Allow.
-        let proton_split_pass = b"Received: from mailin01.protonmail.ch (185.70.40.10) by mail.proton.ch with ESMTPS;\r\n\
-Authentication-Results: mailin01.protonmail.ch; dmarc=pass (p=none dis=none) header.from=sender.example\r\n\
-Authentication-Results: mailin01.protonmail.ch; dkim=pass header.d=sender.example\r\n\
-Authentication-Results: mailin01.protonmail.ch; spf=fail smtp.mailfrom=forwarder.example\r\n\
-Received: from forwarder.example (198.51.100.88) by mailin01.protonmail.ch with ESMTPS;\r\n\
-Received: from mail.sender.example (203.0.113.12) by forwarder.example;\r\n\
-From: Alice <alice@sender.example>\r\n\
-Subject: Forwarded update\r\n\
-Content-Type: text/html\r\n\r\n<img src=\"https://cdn.sender.example/img.png\">";
+        let proton_split_pass = concat!(
+            "Received: from mailin01.protonmail.ch (185.70.40.10) by mail.proton.ch with ESMTPS;\r\n",
+            "Authentication-Results: mailin01.protonmail.ch; dmarc=pass (p=none dis=none) header.from=sender.example\r\n",
+            "Authentication-Results: mailin01.protonmail.ch; dkim=pass header.d=sender.example\r\n",
+            "Authentication-Results: mailin01.protonmail.ch; spf=fail smtp.mailfrom=forwarder.example\r\n",
+            "Received: from forwarder.example (198.51.100.88) by mailin01.protonmail.ch with ESMTPS;\r\n",
+            "Received: from mail.sender.example (203.0.113.12) by forwarder.example;\r\n",
+            "From: Alice <alice@sender.example>\r\n",
+            "Subject: Forwarded update\r\n",
+            "Content-Type: text/html\r\n\r\n<img src=\"https://cdn.sender.example/img.png\">",
+        )
+        .as_bytes();
         assert_eq!(
             eval_raw(proton_split_pass, ReceivingProvider::Proton),
             (AuthOutcome::Pass, Decision::Allow),
@@ -4790,13 +4812,16 @@ Content-Type: text/html\r\n\r\n<img src=\"https://cdn.sender.example/img.png\">"
         );
 
         // 5b. Proton split headers with dmarc=fail -> Fail/Block.
-        let proton_split_fail = b"Received: from mailin01.protonmail.ch (185.70.40.10) by mail.proton.ch with ESMTPS;\r\n\
-Authentication-Results: mailin01.protonmail.ch; spf=pass smtp.mailfrom=evil.example\r\n\
-Authentication-Results: mailin01.protonmail.ch; dmarc=fail (p=reject) header.from=bank.com\r\n\
-Received: from evil.example (198.51.100.88) by mailin01.protonmail.ch with ESMTPS;\r\n\
-From: Bank <alerts@bank.com>\r\n\
-Subject: Urgent\r\n\
-Content-Type: text/html\r\n\r\n<img src=\"https://evil.example/img.png\">";
+        let proton_split_fail = concat!(
+            "Received: from mailin01.protonmail.ch (185.70.40.10) by mail.proton.ch with ESMTPS;\r\n",
+            "Authentication-Results: mailin01.protonmail.ch; spf=pass smtp.mailfrom=evil.example\r\n",
+            "Authentication-Results: mailin01.protonmail.ch; dmarc=fail (p=reject) header.from=bank.com\r\n",
+            "Received: from evil.example (198.51.100.88) by mailin01.protonmail.ch with ESMTPS;\r\n",
+            "From: Bank <alerts@bank.com>\r\n",
+            "Subject: Urgent\r\n",
+            "Content-Type: text/html\r\n\r\n<img src=\"https://evil.example/img.png\">",
+        )
+        .as_bytes();
         assert_eq!(
             eval_raw(proton_split_fail, ReceivingProvider::Proton),
             (AuthOutcome::Fail, Decision::Block(BlockReason::AuthFailure)),

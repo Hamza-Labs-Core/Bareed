@@ -460,6 +460,13 @@ pub fn build(from: &str, draft: &Value) -> Result<Vec<u8>> {
         .from(from.to_owned())
         .to(list("to")?)
         .subject(field("subject"));
+    if let Ok(stamp) = chrono::DateTime::parse_from_rfc3339(&field("originalDate")) {
+        b = b.date(stamp.timestamp());
+    }
+    if let Some(id) = crate::store::message_ids(&field("originalId")).first()
+        .filter(|id| !id.contains(['\r', '\n', '<', '>'])) {
+        b = b.message_id(id.clone());
+    }
     let cc = list("cc")?;
     if !cc.is_empty() {
         b = b.cc(cc);

@@ -2,7 +2,7 @@
 //! The trust anchor and signed test modulus come from ProtonMail/go-srp.
 use super::*;
 use crypto_bigint::{
-    modular::{MontyForm, MontyParams},
+    modular::{FixedMontyForm, FixedMontyParams},
     Odd, U2048, U4096,
 };
 use pgp::composed::{CleartextSignedMessage, Deserializable, SignedPublicKey};
@@ -47,8 +47,8 @@ pub(super) fn proof(
     if b <= U2048::ONE || b >= n.wrapping_sub(&U2048::ONE) {
         return Err("Invalid Proton server ephemeral.".into());
     }
-    let params = MontyParams::new(Odd::new(n).unwrap());
-    let mont = |v: &U2048| MontyForm::new(v, params);
+    let params = FixedMontyParams::new(Odd::new(n).unwrap());
+    let mont = |v: &U2048| FixedMontyForm::new(v, &params);
     let g = U2048::from(2u8);
     let upper = n.wrapping_sub(&U2048::ONE);
     let half = n.shr_vartime(1);
@@ -88,10 +88,10 @@ pub(super) fn proof(
     if base.retrieve() == U2048::ZERO || u == U2048::ZERO {
         return Err("Invalid Proton challenge.".into());
     }
-    let product: U4096 = u.widening_mul(&x);
+    let product: Zeroizing<U4096> = Zeroizing::new(u.concatenating_mul(&x));
     let exponent = Zeroizing::new(product.wrapping_add(&a.resize()));
     let shared = Zeroizing::new(base.pow(&exponent).retrieve().to_le_bytes());
-    let client = expand(&[&public, &server, &*shared]);
-    let expected = expand(&[&public, &client, &*shared]);
+    let client = expand(&[&public, &server, shared.as_slice()]);
+    let expected = expand(&[&public, &client, shared.as_slice()]);
     Ok((B64.encode(public), B64.encode(client), B64.encode(expected)))
 }

@@ -1322,6 +1322,9 @@ pub fn sync_with_options(
                 .filter(|(uid,_)| chunk.contains(uid))
                 .map(|(uid, row)| {
                     let mut head = mime::flags(row.flags.as_deref().unwrap_or_default());
+                    if keywords {
+                        head["pinned"] = json!(row.flags.iter().flatten().any(|f| f.eq_ignore_ascii_case(PIN_KEYWORD)));
+                    }
                     head["remote"] = json!(remote_key(&fid, validity, *uid as u64));
                     head["folder"] = json!(fid);
                     if has_gm_labels {
@@ -1365,6 +1368,9 @@ pub fn sync_with_options(
                     if has_gm_labels {
                         msg["gmailLabels"] = json!(row.gmail_labels.as_deref().unwrap_or(&[]));
                     }
+                    if keywords {
+                        msg["pinned"] = json!(row.flags.iter().flatten().any(|f| f.eq_ignore_ascii_case(PIN_KEYWORD)));
+                    }
                     if !proton {
                         if no_keywords {
                             msg["localCategories"] = json!(true);
@@ -1392,6 +1398,9 @@ pub fn sync_with_options(
     }
     Ok(())
 }
+// Separate from category encoding so pin metadata never appears as a category.
+const PIN_KEYWORD: &str = "BareedPinned";
+
 const NO_MOVE: &str = "This server lacks MOVE or UIDPLUS. Move the message in webmail.";
 const SOURCE_GONE: &str = "The source UID changed or disappeared. Check the server copy.";
 /// Creates the destination of a move. A server that won't create it
@@ -1881,7 +1890,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     }
     // Proton Mail Bridge has no arbitrary IMAP keyword support and cannot
     // remove labels over IMAP: keep colour categories local-only and ack locally.
-    if config["provider"] == "proton" && matches!(kind.as_str(), "categorize" | "uncategorize") {
+    if config["provider"] == "proton" && matches!(kind.as_str(), "categorize" | "uncategorize" | "pin" | "unpin") {
         return Ok(json!({"remote":remote}));
     }
     // Check the source message first, before creating any synthetic destination
@@ -1891,7 +1900,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
     if timed && action["source"] != folder {
         return locate_timed(config, c, action, Some(&folder), false);
     }
-    let meta = if matches!(kind.as_str(), "categorize" | "uncategorize") {
+    let meta = if matches!(kind.as_str(), "categorize" | "uncategorize" | "pin" | "unpin") {
         match c.select_for_keywords(&folder) {
             Err(e) if has_code(e.as_ref(), "NONEXISTENT") => {
                 return Err(Box::new(super::Gone(SOURCE_GONE.into())));
@@ -1930,6 +1939,11 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         return Err(Box::new(super::Gone(SOURCE_GONE.into())));
     };
     let existing_flags = current.flags.clone().unwrap_or_default();
+    if kind == "copy" {
+        let encoded = utf7_encode(&value);
+        c.command(&[Arg::Raw(&format!("UID COPY {uid}")), Arg::Str(encoded.as_bytes())])?;
+        return Ok(json!({"copied":true}));
+    }
     if kind == "move" {
         let is_not_junk = action["report"] == "notJunk" || action["notJunk"] == true;
         let clear_junk_keywords = |c: &mut Imap| -> Result<()> {
@@ -2053,7 +2067,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         };
         return Ok(json!({"remote":remote_key(&value, v, new)}));
     }
-    if matches!(kind.as_str(), "categorize" | "uncategorize") {
+    if matches!(kind.as_str(), "categorize" | "uncategorize" | "pin" | "unpin") {
         if meta.readonly || !allows_arbitrary_keywords(&meta.permanent_flags) {
             // Server does not advertise PERMANENTFLAGS \*: keep category locally only.
             return Ok(json!({"remote":remote}));
@@ -2080,6 +2094,13 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
             emit(&keyword_cursor(c, &folder, &meta, !retained))?;
             Ok(retained)
         };
+        if matches!(kind.as_str(), "pin" | "unpin") {
+            let add = kind == "pin";
+            if existing_flags.iter().any(|f| f.eq_ignore_ascii_case(PIN_KEYWORD)) != add {
+                store_keyword(add, PIN_KEYWORD)?;
+            }
+            return Ok(json!({"remote":remote}));
+        }
         if kind == "uncategorize" {
             let expected = mime::category_flag_checked(&value);
             // Remove every matching stored keyword using the exact spelling the server holds.

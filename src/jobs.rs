@@ -2194,6 +2194,7 @@ fn sync_mail(s: &Store, account: &str, now: DateTime<Utc>, refresh_rights: bool)
     // Messages moved to Junk on sync are remembered for a while, not forever.
     s.prune_junk_filtered(account, chrono::Utc::now().timestamp() - crate::junk::FILTERED_DAYS * 86_400)?;
     s.prune_layout(account)?;
+    s.run_sweeps(account, Utc::now().timestamp_micros())?;
     queue_result?;
     if recover_images {
         s.pictures_synced(account)?;
@@ -2647,6 +2648,33 @@ pub fn preview_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec
     prepare_source(s, account, draft)
 }
 fn prepare_source(s: &Store, account: &str, draft: &mut Value) -> Result<Vec<Value>> {
+    if let Some(Value::String(source)) = draft.as_object_mut().and_then(|obj| obj.remove("attachedMessage")) {
+        use base64::Engine;
+        if !draft["attachmentPlan"].as_array().is_some_and(|plan| plan.iter().any(|e| e["keep"] == "original-eml")) {
+            return Ok(vec![]);
+        }
+        let mut original = s.record(account, "Mail", &source)?;
+        proton_body_locked(s, account, &mut original, None)?;
+        if original["hasAttachments"] == true && !original["attachments"].is_array() {
+            return Err(NOT_DOWNLOADED.into());
+        }
+        if original["attachmentsSkipped"].as_array().is_some_and(|a| !a.is_empty()) {
+            return Err("Some original files are unavailable. Cannot attach the full message.".into());
+        }
+        let addresses = |key: &str| original[key].as_array().into_iter().flatten()
+            .map(|r| val(r, "/emailAddress/address")).collect::<Vec<_>>().join(", ");
+        let sender = required(&original, "/from/emailAddress/address")?;
+        if sender.contains(['\r', '\n']) { return Err("Invalid original sender.".into()); }
+        let bytes = crate::provider::mime::build(&sender, &json!({
+            "to":addresses("toRecipients"), "cc":addresses("ccRecipients"),
+            "subject":original["subject"], "body":original["body"]["content"],
+            "html":original["html"], "attachments":original["attachments"],
+            "originalDate":original["receivedDateTime"], "originalId":original["internetMessageId"]
+        }))?;
+        if bytes.len() as u64 > crate::attachments::SEND_LIMIT { return Err("Attached message exceeds the size limit.".into()); }
+        return Ok(vec![json!({"name":"Original message.eml", "fileId":"original-eml",
+            "contentType":"message/rfc822","contentBytes":base64::engine::general_purpose::STANDARD.encode(bytes)})]);
+    }
     let forward = draft["forwardSource"].is_string();
     let quoted = draft["quoted"] == true;
     let mut fetched = vec![];
@@ -2773,6 +2801,20 @@ fn download_attachments(s: &Store, account: &str, id: &str) -> Result<Value> {
     }
     Ok(json!({"message":note}))
 }
+pub(crate) fn reply_step_result(id: &str, revision: &Value, notice: &Value, step: &Value, filed: Result<bool>) -> Value {
+    let mut outcome = json!({"ok":true,"id":id,"revision":revision,"notice":notice,"undoable":false});
+    match filed {
+        Ok(true) => {
+            outcome["undoable"] = json!(true);
+            outcome["movedTo"] = step["destination"].clone();
+            outcome["note"] = json!("Reply sent and original filed.");
+        }
+        Ok(false) => outcome["note"] = json!("Reply sent. The original was already in the destination folder."),
+        Err(e) => outcome["note"] = json!(format!("Reply sent. Could not file the original: {e}")),
+    }
+    outcome
+}
+
 pub fn execute(s: &Store, account: &str, req: Value) -> Result<Value> {
     let op = val(&req, "/op");
     if matches!(op.as_str(), "theme" | "account" | "autoconfig") || account == crate::calendar::LOCAL {
@@ -2900,6 +2942,53 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         }
         "refresh-organizer" => refresh_organizer(s, account, &kind)?,
         "sync" => return sync(s, account, now),
+        "save-step" => {
+            let name = required(b, "/name")?;
+            if name.trim().is_empty() { return Err("Name the quick step.".into()); }
+            s.validate_step(account, b)?;
+            if s.quick_steps(account)?.iter().any(|step| step["id"] != b["id"] && val(step, "/name").eq_ignore_ascii_case(&name)) {
+                return Err("A quick step with this name already exists.".into());
+            }
+            s.save_item(account, "QuickSteps", b.clone())?;
+        }
+        "remove-step" => s.remove(account, "QuickSteps", &id)?,
+        "run-step" => {
+            let recorded = s.run_quick_step(account, &id, b)?;
+            return Ok(json!({"ok":true,"undoable":recorded}));
+        }
+        "sweep" => {
+            let count = s.sweep(account, b, false, now.timestamp_micros())?;
+            return Ok(json!({"ok":true,"undoable":count > 0 || b["always"] == true,
+                "note":format!("Sweep moved {count} messages.")}));
+        }
+        "ignore-conversation" => {
+            let count = s.ignore_conversation(account, &required(b, "/folder")?, &id, &required(b, "/trash")?)?;
+            return Ok(json!({"ok":true,"undoable":true,"note":format!("Moved {count} messages. Manage future replies in Rules.")}));
+        }
+        "ribbon-delete" => {
+            // The prompt explicitly covers the current cached folder. Do
+            // not pull in additional mail or change the confirmed operation.
+            let snapshot = s.folder_snapshot(account)?;
+            let mut check = json!({"folder":format!("provider:{}", required(b,"/folder")?),
+                "incarnation":snapshot["incarnation"],"revision":snapshot["revision"],"offline":true,
+                "expectedMode":if b["purge"] == true {"purge"} else {"move"}});
+            if b["empty"] != true {
+                check["onlyMessage"] = json!(required(&req,"/id")?);
+            }
+            let mut event = s.start_folder(account, &check, false, || true)?;
+            if event["phase"] == "confirm" {
+                event = s.folder_command(account, &event, "folder-confirm")?;
+                while event["more"] == true {
+                    event = s.folder_command(account, &event, "folder-step")?;
+                }
+                if event["phase"] == "queued" {
+                    flush_tracking(s, account, now.timestamp(), &mut event)?;
+                    event = s.latest_folder(&event)?;
+                }
+            }
+            return Ok(json!({"ok":true,"note":format!("Folder action {}. {} processed, {} skipped.",
+                val(&event,"/phase"), event["committed"], event["skipped"])}));
+        }
         "proton-purge" => {
             let config = s.config(account)?;
             if config["provider"] != "proton-native" {
@@ -3033,8 +3122,35 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
             return run_at(s, account, json!({"op":"send","body":draft,"replacement":true}), now);
         }
+        "copy-message" => {
+            let config = s.config(account)?;
+            let destination = required(b, "/value")?;
+            if !matches!(config["provider"].as_str(), Some("outlook" | "imap"))
+                || !crate::store::physical_id(&config, &destination) {
+                return Err("No supported destination for this copy.".into());
+            }
+            let message = s.record(account, "Mail", &id)?;
+            if message["pendingPurge"].is_string() { return Err("This message is being deleted.".into()); }
+            let result = call(s, &config, json!({"op":"copy-message","remote":required(&message,"/remote")?,
+                "destination":destination}))?;
+            if result["copied"] != true { return Err("Copy not confirmed. Check the destination before retrying.".into()); }
+            let note = if sync_mail(s, account, now, false).is_ok() { "Message copied." }
+                else { "Message copied. Sync to update this folder." };
+            return Ok(json!({"ok":true,"note":note}));
+        }
+        "report-phishing" => {
+            let config = s.config(account)?;
+            if config["provider"] != "outlook" {
+                return Err("This provider does not support Microsoft phishing reports.".into());
+            }
+            let mail = s.record(account, "Mail", &id)?;
+            let result = call(s, &config, json!({"op":"report-phishing","message":required(&mail, "/remote")?}))?;
+            if result["reported"] != true { return Err("Microsoft did not confirm the report.".into()); }
+            return Ok(result);
+        }
+        "undo-mail" => return Ok(json!({"ok":true, "messages":s.undo_mail(account)?})),
         "mail" => {
-            s.mail_action(account, &id, b.clone())?;
+            let recorded = s.user_mail_action(account, &id, b)?;
             if val(b, "/type") == "categorize" && account != crate::calendar::LOCAL {
                 let name = crate::categories::clean_name(&val(b, "/value"))?;
                 if s.config(account).ok().is_some_and(|c| c["provider"] == "imap")
@@ -3046,6 +3162,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     }));
                 }
             }
+            let mut result = json!({"ok":true,"undoable":recorded});
+            if recorded && b["type"] == "move" { result["movedTo"] = b["value"].clone(); }
+            return Ok(result);
         }
         "classification-override" => {
             let address = required(b, "/address")?;
@@ -3167,14 +3286,16 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 .iter()
                 .filter_map(|m| m.as_str().map(str::to_owned))
                 .collect();
-            let covered = s.conversation_action(
+            let (covered, recorded) = s.conversation_action(
                 account,
                 &required(b, "/folder")?,
                 &required(b, "/conversation")?,
                 &ids,
                 &b["action"],
             )?;
-            return Ok(json!({"messages":covered}));
+            let mut result = json!({"messages":covered, "undoable":recorded});
+            if recorded && b["action"]["type"] == "move" { result["movedTo"] = b["action"]["value"].clone(); }
+            return Ok(result);
         }
         "run" => return Ok(json!({"matched":s.run_rules(account,&required(b,"/folder")?)?})),
         "folder" => {
@@ -3753,6 +3874,10 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 }
             }
             let scheduled = !due && op == "send" && draft["sendAt"].is_number();
+            let reply_order = req["replyOrder"].as_u64().unwrap_or_else(crate::store::undo_order);
+            if scheduled && draft["afterReply"].is_object() {
+                return Err("Quick step replies must be sent immediately.".into());
+            }
             if scheduled {
                 crate::timed::future(&draft["sendAt"], now)?;
             }
@@ -3839,6 +3964,11 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     }
                 }
                 let _ = s.note_correspondents(account, &sent_to);
+                if draft["afterReply"].is_object() {
+                    let step = &draft["afterReply"];
+                    let filed = s.run_ordered_step(account, &val(&draft, "/replySource"), step, reply_order);
+                    return Ok(reply_step_result(&id, &revision, &result["notice"], step, filed));
+                }
             }
             if status != "ok" {
                 return Ok(json!({"error":result["error"],"draftId":id,"revision":revision,"retry":status=="retry","permanent":status=="permanent","uncertain":status=="uncertain"}));

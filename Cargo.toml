@@ -1,6 +1,6 @@
 [package]
 name = "bareed-desktop"
-version = "0.6.23"
+version = "0.6.25"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -21,7 +21,7 @@ required-features = ["installer"]
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 url = "2.5"
 psl = "2"
-ed25519-dalek = "2.2"
+ed25519-dalek = "3.0"
 ureq = {version="3.1", default-features=false, features=["rustls"]}
 semver = "1"
 tar = {version="0.4", optional=true}
@@ -62,7 +62,7 @@ pgp = { git = "https://github.com/rpgp/rpgp", rev = "eb05aadd5744d8e633cdffa7c34
 bcrypt = {version="0.17",features=["zeroize"]}
 rand = "0.10"
 subtle = "2.6"
-crypto-bigint = { version = "0.6", features = ["zeroize"] }
+crypto-bigint = { version = "0.7.12", features = ["zeroize"] }
 wry = "0.58.2"
 tao = "0.38.0"
 
