@@ -1607,6 +1607,7 @@ pub struct Worker {
     message_cache: Arc<RwLock<HashMap<(String, String), CachedUiLogo>>>,
     revision: Arc<AtomicU64>,
     enabled: Arc<AtomicBool>,
+    #[cfg_attr(not(test), allow(dead_code))]
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -1945,6 +1946,9 @@ impl Drop for Worker {
             q.waiting_for_domain.clear();
             cv.notify_all();
         }
+        // Only join worker threads in tests; never block the UI thread at app
+        // shutdown waiting for an in-flight DNS or HTTPS lookup to time out.
+        #[cfg(test)]
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
