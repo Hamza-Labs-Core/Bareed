@@ -2157,6 +2157,11 @@ impl Workspace {
         ui.set_ribbon_flagged(target.is_some_and(|t| t.flagged));
         ui.set_ribbon_junk(self.in_junk() || self.selected_is_hard_junk());
         ui.set_ribbon_virtual(self.in_virtual_folder());
+        ui.set_ribbon_unplaced(self.kind() == "Mail" && !unplaced_note(&self.selected).is_empty());
+        let inbox = inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected);
+        let row = self.picked_row().and_then(|i| self.entries.get(i));
+        let direction = inbox_move_direction(self.focused_enabled && ui.get_search().trim().is_empty(), &self.inbox_tab, row);
+        ui.set_ribbon_inbox_tab(if inbox { direction } else { "" }.into());
         let recent = self.recent_folders();
         let names = recent.iter().map(|f| SharedString::from(f.1.as_str()));
         if !ui.get_ribbon_recents().iter().eq(names.clone()) {
@@ -2428,9 +2433,9 @@ impl Workspace {
         let invite = self.section == "Mail" && has && self.current().provider == "outlook" && confirmed_invitation(&self.selected);
         sync_tools(ui, match (self.section.as_str(), has) {
             // Fewer mail actions for an invitation, so the answers fit the toolbar.
-            ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Categorize", "Trash", "More"],
-            ("Mail", true) if self.in_junk() => &["Reply", "Reply all", "Forward", "Not junk", "Trash", "More"],
-            ("Mail", true) => &["Reply", "Reply all", "Forward", "Categorize", "Archive", "Trash", "More"],
+            ("Mail", true) if invite => &["Accept", "Tentative", "Decline", "Reply", "Forward", "Categorize", "Trash"],
+            ("Mail", true) if self.in_junk() => &["Reply", "Reply all", "Forward", "Not junk", "Trash"],
+            ("Mail", true) => &["Reply", "Reply all", "Forward", "Categorize", "Archive", "Trash"],
             ("Mail", false) => &["Compose", "New folder", "Junk email options…"],
             ("Accounts", true) => &["Add account", "Signature", "Automatic replies", "Junk email", "Remove account"],
             ("Accounts", false) => &["Add account"],
@@ -2716,7 +2721,7 @@ impl Workspace {
             "Calendar month" => self.set_calendar_view(CalendarView::Month, ui)?,
             "Calendar agenda" => self.set_calendar_view(CalendarView::Agenda, ui)?,
             "Edit" | "Delete" | "Complete" | "Toggle" | "Archive" | "Trash" | "Reply" | "Reply all" | "Forward"
-            | "Categorize" | "More" | "Download attachments" | "Accept" | "Tentative" | "Decline" | "Edit time" | "Send now"
+            | "Categorize" | "Download attachments" | "Accept" | "Tentative" | "Decline" | "Edit time" | "Send now"
             | "Cancel send" | "Cancel & edit"
             | "Move to Focused" | "Move to Other" | "Always move to Focused" | "Always move to Other"
                 // Actions on the list row need only the row picked, not its
@@ -3014,59 +3019,6 @@ impl Workspace {
                     (true, false, _) => "Move every message cached in this folder to Trash?",
                     _ => prompt.as_str(),
                 }.into());
-            }
-            "More" => {
-                let mut actions = more_actions(
-                    self.in_junk(),
-                    self.in_virtual_folder(),
-                    self.kind() == "Mail" && !unplaced_note(&self.selected).is_empty(),
-                );
-                if self.current().provider == "proton-native" && matches!(self.folder.as_str(), "3" | "4") {
-                    actions.splice(2..2, ["Delete permanently", "Empty folder"]);
-                }
-                let timed = if self.role("inbox").as_deref() == Some(&self.folder) {
-                    Some("Snooze")
-                } else if self.folder == "@snoozed"
-                    || self.current().folders.iter().any(|(id, name, _, _)| {
-                        id == &self.folder
-                            && (name.eq_ignore_ascii_case("Snoozed")
-                                || (self.current().provider == "proton"
-                                    && name.eq_ignore_ascii_case("Folders/Snoozed")))
-                    })
-                {
-                    Some("Unsnooze")
-                } else {
-                    None
-                };
-                if let Some(a) = timed {
-                    actions.insert(2, a);
-                }
-                let mut insert_at = actions
-                    .iter()
-                    .position(|a| *a == "New folder")
-                    .unwrap_or(actions.len());
-                if inbox_card_allowed(self.in_inbox(), &self.folder, &self.selected) {
-                    let row = self.picked_row().and_then(|i| self.entries.get(i));
-                    if inbox_move_direction(self.focused_enabled && ui.get_search().trim().is_empty(), &self.inbox_tab, row) == crate::focused::OTHER {
-                        actions.insert(insert_at, "Move to Focused");
-                        insert_at += 1;
-                        actions.insert(insert_at, "Always move to Focused");
-                        insert_at += 1;
-                    } else {
-                        actions.insert(insert_at, "Move to Other");
-                        insert_at += 1;
-                        actions.insert(insert_at, "Always move to Other");
-                        insert_at += 1;
-                    }
-                }
-                actions.insert(insert_at, "Print");
-                self.dialog(
-                    ui,
-                    "Message actions",
-                    vec![choose("Action", &actions)],
-                    None,
-                    &["Cancel", "Continue"],
-                );
             }
             "Recent 1" | "Recent 2" | "Recent 3" => {
                 let slot = match action { "Recent 1" => 0, "Recent 2" => 1, _ => 2 };
@@ -3514,11 +3466,6 @@ impl Workspace {
                 return Ok(Some(
                     json!({"op":"schedule-change","id":id,"revision":self.selected["revision"],"at":at}),
                 ));
-            }
-            "Message actions" => {
-                let action = f(0);
-                self.close_form(ui);
-                return self.command(&action, ui);
             }
             "Print calendar" => {
                 let week = f(0) != "Selected day";
@@ -4795,26 +4742,91 @@ pub(crate) fn is_virtual_folder(folder: &str, folders: &[(String, String, String
             .iter()
             .any(|f| f.0 == folder && !crate::store::physical_folder(&f.2, f.3))
 }
-/// Actions offered in the message `More` menu.
-pub(crate) fn more_actions(in_junk: bool, virtual_folder: bool, unplaced: bool) -> Vec<&'static str> {
-    let mut actions = vec![
-        "Toggle read",
-        "Toggle star",
-        "Move",
-        if in_junk { "Not junk" } else { "Junk" },
-    ];
-    if in_junk {
-        actions.insert(2, "Categorize");
-    }
-    if !virtual_folder {
-        actions.push("Block sender");
-    }
-    actions.extend(["Never block sender", "Junk email options…", "New folder", "Run on folder"]);
-    if unplaced {
-        actions.extend(["Retry placing", "Discard waiting changes"]);
-    }
-    actions
+/// Snapshot just the visible commands when opening. A sync can update the ribbon
+/// without replacing the open model, moving keyboard focus or losing scroll.
+pub fn install_ribbon_menus(ui: &Desktop) {
+    use slint::ComponentHandle;
+    let weak = ui.as_weak();
+    ui.on_menu_items(move |name| {
+        let Some(ui) = weak.upgrade() else { return ModelRc::default() };
+        match name.as_str() {
+            "More" => more_actions(&ui),
+            "Move" => {
+                let mut items = vec![];
+                items.extend(["Recent 1", "Recent 2", "Recent 3"].into_iter().take(ui.get_ribbon_recents().row_count()));
+                items.push("Move");
+                if ui.get_ribbon_copy() { items.push("Copy to"); }
+                strings(&items)
+            }
+            "Quick steps" => {
+                let mut items: Vec<SharedString> = (0..ui.get_quick_steps().row_count())
+                    .map(|i| format!("Quick step {i}").into()).collect();
+                items.push("Manage quick steps".into());
+                model(items)
+            }
+            "Junk" | "Not junk" => {
+                let mut items = vec![if name == "Junk" { "Junk" } else { "Not junk" }];
+                sender_actions(&mut items, ui.get_ribbon_virtual());
+                strings(&items)
+            }
+            "Reply" => {
+                let mut items = vec!["Reply all", "Forward", "Forward as attachment"];
+                if ui.get_ribbon_meeting() { items.push("Reply with meeting"); }
+                strings(&items)
+            }
+            "Trash" => {
+                let mut items = vec!["Trash"];
+                delete_actions(&mut items, &ui);
+                strings(&items)
+            }
+            _ => ModelRc::default(),
+        }
+    });
 }
+
+fn sender_actions(items: &mut Vec<&'static str>, virtual_folder: bool) {
+    if !virtual_folder { items.push("Block sender"); }
+    items.extend(["Never block sender", "Junk email options…"]);
+}
+
+fn delete_actions(items: &mut Vec<&'static str>, ui: &Desktop) {
+    items.push(if ui.get_ribbon_purge() { "Delete permanently" } else { "Ignore conversation" });
+    if ui.get_ribbon_empty() { items.push("Empty folder"); }
+}
+
+fn more_actions(ui: &Desktop) -> ModelRc<SharedString> {
+    let mut commands: Vec<_> = ui.get_ribbon_commands().iter().skip(ui.get_ribbon_count() as usize).collect();
+    let mut items = vec![];
+    if ui.get_tools().row_data(0).as_deref() == Some("Compose") {
+        items.extend(["Junk email options…", "New event"]);
+    } else {
+        items.extend([
+            "Print", if ui.get_ribbon_unread() { "Mark read" } else { "Mark unread" },
+            "Categorize", "Toggle star", if ui.get_ribbon_pinned() { "Unpin" } else { "Pin" },
+        ]);
+        match ui.get_ribbon_snooze().as_str() {
+            "Snooze" => items.push("Snooze"),
+            "Unsnooze" => items.push("Unsnooze"),
+            _ => {}
+        }
+        items.push("Move");
+        match ui.get_ribbon_inbox_tab().as_str() {
+            crate::focused::OTHER => items.extend(["Move to Focused", "Always move to Focused"]),
+            crate::focused::FOCUSED => items.extend(["Move to Other", "Always move to Other"]),
+            _ => {}
+        }
+        items.push(if ui.get_ribbon_junk() { "Not junk" } else { "Junk" });
+        sender_actions(&mut items, ui.get_ribbon_virtual());
+        delete_actions(&mut items, ui);
+        items.extend(["New folder", "Run on folder"]);
+        if ui.get_ribbon_unplaced() { items.extend(["Retry placing", "Discard waiting changes"]); }
+    }
+    for item in items {
+        if !commands.iter().any(|command| command == item) { commands.push(item.into()); }
+    }
+    model(commands)
+}
+
 /// Whether a `junk-senders` / `sender` worker reply is at least as new as the
 /// last one applied for `account`, so out-of-order worker replies never clobber
 /// fresher sender lists on the UI thread.
@@ -5272,7 +5284,7 @@ const ROW_ACTIONS: &[&str] = &[
     "Tomorrow 08:00", "Monday 08:00", "Recent 1", "Recent 2", "Recent 3",
     "Empty folder", "Ignore conversation",
     "Flag custom", "Flag today", "Flag tomorrow", "Flag this week", "Flag next week", "Flag no date", "Mark complete", "Clear flag",
-    "Pin", "Unpin", "Junk", "Not junk", "Archive", "Trash", "Toggle read", "Toggle star", "Mark read", "Mark unread", "Move", "More", "Delete",
+    "Pin", "Unpin", "Junk", "Not junk", "Archive", "Trash", "Toggle read", "Toggle star", "Mark read", "Mark unread", "Move", "Delete",
     "Snooze", "Unsnooze",
 ];
 /// Actions on the item the reading pane shows (for mail, the focused
@@ -5719,7 +5731,7 @@ mod list_target_tests {
             ui.set_blocked_pictures(true);
             ui.set_trusted_pictures(true);
             ui.set_known_sender(true);
-            ui.set_tools(strings(&["Reply", "Archive", "Trash", "More"]));
+            ui.set_tools(strings(&["Reply", "Archive", "Trash"]));
         };
 
         // Switching to Other tab must immediately clear stale Focused rows, entries, picked, and tools.
@@ -6158,14 +6170,13 @@ mod account_settings_tests {
         assert!(is_virtual_folder("10", &folders));
         assert!(!is_virtual_folder("INBOX", &folders));
         assert!(!is_virtual_folder("Junk", &folders));
-        assert!(more_actions(false, false, false).contains(&"Block sender"));
-        assert!(!more_actions(false, true, false).contains(&"Block sender"));
-        assert!(more_actions(false, true, false).contains(&"Never block sender"));
-        assert!(more_actions(false, false, false).contains(&"Junk email options…"));
-        assert!(more_actions(true, false, false).contains(&"Junk email options…"));
-        assert!(more_actions(false, true, false).contains(&"Junk email options…"));
-        assert!(more_actions(true, false, false).contains(&"Categorize"));
-        assert!(!more_actions(false, false, false).contains(&"Categorize"));
+        for virtual_folder in [false, true] {
+            let mut items = vec![];
+            sender_actions(&mut items, virtual_folder);
+            assert_eq!(items.contains(&"Block sender"), !virtual_folder);
+            assert!(items.contains(&"Never block sender"));
+            assert!(items.contains(&"Junk email options…"));
+        }
     }
 
     #[test]
@@ -6403,6 +6414,7 @@ mod view_tests {
             store.save_config("a", &json!({"id":"a","email":"me@x.test","provider":"imap","folders":folders})).unwrap();
             let account = store.accounts().unwrap().remove(0);
             let ui = Desktop::new().unwrap();
+            install_ribbon_menus(&ui);
             let mut w = Workspace::new(Reader::manual(), vec![account]).unwrap();
             w.conversations = conversations;
             w.refresh(&ui).unwrap();
@@ -6867,6 +6879,158 @@ mod view_tests {
     }
 
     #[test]
+    fn ribbon_flyout_second_row_click_dispatches_a_message_action() {
+        use slint::{ComponentHandle, platform::{PointerEventButton, WindowEvent, update_timers_and_animations}};
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = calls.clone();
+        ui.on_cmd(move |name| log.borrow_mut().push(name.to_string()));
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(1500, 900));
+        update_timers_and_animations();
+        ui.invoke_open_menu("More".into(), 100.);
+        update_timers_and_animations();
+        // Locate the first label so the click follows the old top gap too.
+        let shot = ui.window().take_snapshot().unwrap();
+        let first = (86..220).find(|y| (142..290).any(|x| {
+            let p = shot.as_slice()[y * 1500 + x];
+            p.r < 160 && p.g < 160
+        })).unwrap();
+        let position = slint::LogicalPosition::new(176., first as f32 + 39.);
+        let button = PointerEventButton::Left;
+        ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        let expected = if ui.get_ribbon_unread() { "Mark read" } else { "Mark unread" };
+        assert_eq!(*calls.borrow(), [expected]);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn ribbon_flyout_more_activates_print_directly() {
+        use slint::{ComponentHandle, platform::{Key, WindowEvent, update_timers_and_animations}};
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = calls.clone();
+        ui.on_cmd(move |name| log.borrow_mut().push(name.to_string()));
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(1500, 900));
+        update_timers_and_animations();
+        ui.invoke_open_menu("More".into(), 100.);
+        update_timers_and_animations();
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+        assert_eq!(*calls.borrow(), ["Print"], "More must dispatch a real action directly");
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn ribbon_flyout_more_has_no_top_gap() {
+        use slint::ComponentHandle;
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        ui.show().unwrap();
+        ui.window().set_size(slint::PhysicalSize::new(1500, 900));
+        slint::platform::update_timers_and_animations();
+        ui.invoke_open_menu("More".into(), 100.);
+        slint::platform::update_timers_and_animations();
+        let shot = ui.window().take_snapshot().unwrap();
+        let first = (86..220).find(|y| (110..300).any(|x| {
+            let p = shot.as_slice()[y * 1500 + x];
+            p.r < 160 && p.g < 160
+        })).unwrap();
+        assert!(first < 110, "first ink at y={first}, menu starts at y=80");
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn ribbon_flyout_snapshots_show_leading_icons_and_labels() {
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        for empty in [false, true] {
+            let mail = [("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))];
+            let v = View::new(false, if empty { &[] } else { &mail });
+            let ui = &v.ui;
+            ui.show().unwrap();
+            ui.window().set_size(slint::PhysicalSize::new(1500, 900));
+            update_timers_and_animations();
+            for name in ["More", "Move"] {
+                for rtl in [false, true] {
+                    ui.set_rtl(rtl);
+                    ui.invoke_open_menu(name.into(), 100.);
+                    update_timers_and_animations();
+                    let shot = ui.window().take_snapshot().unwrap();
+                    let items = ui.get_flyout();
+                    assert!(items.row_count() > 0);
+                    if name == "More" && empty {
+                        assert_eq!(items.iter().collect::<Vec<_>>(), ["Junk email options…", "New event"]);
+                    }
+                    for (i, item) in items.iter().enumerate() {
+                        let ink = |xs: std::ops::Range<usize>| (94+i*32..110+i*32).any(|y| xs.clone().any(|x| {
+                            let p = shot.as_slice()[y * 1500 + x];
+                            p.r < 180 && p.g < 180
+                        }));
+                        assert!(ink(if rtl { 286..302 } else { 114..130 }), "icon {name}/{item} rtl={rtl} empty={empty}");
+                        assert!(ink(if rtl { 114..276 } else { 140..302 }), "label {name}/{item} rtl={rtl} empty={empty}");
+                    }
+                }
+            }
+            ui.hide().unwrap();
+        }
+    }
+
+    #[test]
+    fn ribbon_flyout_more_tracks_folder_and_deduplicates_overflow() {
+        use slint::{ComponentHandle, platform::update_timers_and_animations};
+        let mut v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        ui.show().unwrap();
+        let open = |width| {
+            ui.window().set_size(slint::PhysicalSize::new(width, 680));
+            update_timers_and_animations();
+            ui.invoke_open_menu("More".into(), 100.);
+            ui.get_flyout().iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        };
+        let inbox = open(1500);
+        assert_eq!(inbox, ["Print", "Mark read", "Categorize", "Toggle star", "Pin", "Snooze",
+            "Move", "Move to Other", "Always move to Other", "Junk", "Block sender",
+            "Never block sender", "Junk email options…", "Ignore conversation", "Empty folder",
+            "New folder", "Run on folder"]);
+        let compact = open(900);
+        assert_eq!(&compact[..2], ["Print", "Undo"]);
+        assert_eq!(&compact[2..], &inbox[1..]);
+        v.w.accounts[0].folders.push(("Work".into(), "Work".into(), "".into(), false));
+        v.w.folder = "Work".into();
+        v.w.sync_ribbon(ui);
+        assert_eq!(open(1500), ["Print", "Mark read", "Categorize", "Toggle star", "Pin", "Move",
+            "Junk", "Block sender", "Never block sender", "Junk email options…", "Ignore conversation",
+            "Empty folder", "New folder", "Run on folder"]);
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn ribbon_flyout_keyboard_skips_missing_recents_and_wraps() {
+        use slint::{ComponentHandle, platform::{Key, WindowEvent, update_timers_and_animations}};
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let ui = &v.ui;
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = calls.clone();
+        ui.on_cmd(move |name| log.borrow_mut().push(name.to_string()));
+        ui.show().unwrap();
+        ui.set_ribbon_copy(true);
+        ui.invoke_open_menu("Move".into(), 100.);
+        update_timers_and_animations();
+        assert_eq!(ui.get_flyout().iter().collect::<Vec<_>>(), ["Move", "Copy to"]);
+        for key in [Key::UpArrow, Key::DownArrow, Key::DownArrow, Key::Return] {
+            ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+            ui.window().dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+            update_timers_and_animations();
+        }
+        assert_eq!(*calls.borrow(), ["Copy to"]);
+        assert_eq!(ui.get_flyout().row_count(), 0);
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn ribbon_more_submenus_restore_escape_and_shortcuts() {
         use slint::{ComponentHandle, platform::{Key, WindowEvent, update_timers_and_animations}};
         let v = View::new(false, &[]);
@@ -6880,7 +7044,7 @@ mod view_tests {
             ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
             ui.window().dispatch_event(WindowEvent::KeyReleased { text });
         };
-        for name in ["Quick steps","Move","Junk","Not junk","Snooze","Toggle star","Reply","Trash"] {
+        for name in ["Quick steps","Move","Snooze","Toggle star","Reply","Trash"] {
             ui.invoke_open_menu("More".into(), 0.);
             update_timers_and_animations();
             ui.invoke_activate_menu_item(name.into());
@@ -8006,13 +8170,10 @@ mod view_tests {
         assert!(v.run(Lane::Detail));
 
         // Mail view More menu includes "Junk email options…" right alongside Junk actions.
-        v.command("More").unwrap();
-        assert_eq!(v.ui.get_form(), "Message actions");
-        let choices: Vec<String> = v.w.fields[0].choices.iter().map(|s| s.to_string()).collect();
-        assert!(choices.contains(&"Junk".to_string()));
-        assert!(choices.contains(&"Junk email options…".to_string()));
-        v.w.fields[0].value = "Junk email options…".into();
-        assert!(v.w.submit("Continue", &v.ui).unwrap().is_none());
+        v.ui.invoke_open_menu("More".into(), 0.);
+        assert!(v.ui.get_flyout().iter().any(|item| item == "Junk"));
+        assert!(v.ui.get_flyout().iter().any(|item| item == "Junk email options…"));
+        v.command("Junk email options…").unwrap();
         assert_eq!(v.ui.get_form(), "Junk email");
         assert_eq!(v.ui.get_form_title(), "Junk email for me@x.test");
         assert_eq!(v.w.form_value(0), "spam-a@x.test");
@@ -8061,9 +8222,7 @@ mod view_tests {
         v.w.switch_account(b_idx, &v.ui).unwrap();
         assert!(v.run(Lane::List));
         assert!(v.run(Lane::Detail));
-        v.command("More").unwrap();
-        v.w.fields[0].value = "Junk email options…".into();
-        v.w.submit("Continue", &v.ui).unwrap();
+        v.command("Junk email options…").unwrap();
         assert_eq!(v.ui.get_form(), "Junk email");
         assert_eq!(v.ui.get_form_title(), "Junk email for work@x.test");
         assert_eq!(v.w.form_value(0), "spam-b@x.test");

@@ -996,6 +996,7 @@ fn start() -> Result<()> {
     let guard = install_paths::installed_lock()?;
     let installed = guard.is_some() && env::args_os().len() == 1;
     let ui = Desktop::new().map_err(|_| "Cannot initialize display")?;
+    workspace::install_ribbon_menus(&ui);
     ui.global::<Toolbar>().set_mac(cfg!(target_os = "macos"));
     ui.set_color_presets(workspace::color_presets());
     ui.set_reminders(slint::ModelRc::new(slint::VecModel::<slint::SharedString>::default()));

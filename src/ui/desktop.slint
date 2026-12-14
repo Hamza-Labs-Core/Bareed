@@ -165,6 +165,89 @@ component RibbonMeasure inherits Label {
     out property <length> threshold: prefix + (command == "" ? 0px :
         max(0px, Toolbar.button-width(self.preferred-width, Toolbar.dropdown(command), false) - 43px));
 }
+// Slint 1.19 has no menu-item role. Expose an actionable list item with
+// its own name and default action, without announcing its decorative icon.
+component MenuRow inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> rtl;
+    in property <bool> active;
+    in property <bool> divider;
+    in property <color> tint: Colors.ink;
+    in property <bool> checkable;
+    in property <bool> checked;
+    callback trigger;
+    height: 32px; border-radius: 4px;
+    background: hit.has-hover || active ? Colors.hover : transparent;
+    accessible-role: list-item; accessible-label: text;
+    accessible-checkable: checkable; accessible-checked: checked;
+    accessible-action-default => { root.trigger(); }
+    if divider: Rectangle { height: 1px; y: 0px; background: Colors.edge; }
+    Image {
+        x: root.rtl ? parent.width - 24px : 8px; y: 8px;
+        width: 16px; height: 16px; source: root.icon; colorize: root.tint;
+        accessible-role: none;
+    }
+    Label {
+        x: root.rtl ? 8px : 34px; width: parent.width - 42px;
+        horizontal-alignment: root.rtl ? right : left; text: root.text; accessible-role: none;
+    }
+    hit := TouchArea { clicked => { root.trigger(); } }
+}
+
+component RibbonMenu inherits FocusScope {
+    in property <length> anchor;
+    in property <length> menu-width;
+    in property <int> count;
+    in property <string> title;
+    out property <int> current: -1;
+    callback activate(int);
+    callback close();
+    init => { self.focus(); }
+    changed title => { current = -1; scroll.content-y = 0px; self.focus(); }
+    changed current => {
+        if (current >= 0) {
+            scroll.content-y = clamp(scroll.content-y, min(0px, -current * 32px),
+                max(0px, scroll.visible-height - 32px) - current * 32px);
+        }
+    }
+    key-pressed(e) => {
+        if (e.text == Key.Escape || e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift)) {
+            if (e.text != Key.Escape && current > 0) { current -= 1; }
+            else { root.close(); }
+            return accept;
+        }
+        if (e.text == Key.Tab) {
+            if (current + 1 >= count) { root.close(); }
+            else { current += 1; }
+            return accept;
+        }
+        if (e.text == Key.DownArrow || e.text == Key.UpArrow) {
+            if (e.text == Key.DownArrow) { current = current + 1 >= count ? 0 : current + 1; }
+            else { current = current <= 0 ? count - 1 : current - 1; }
+            return accept;
+        }
+        if (e.text == Key.Return || e.text == " ") {
+            root.activate(clamp(current, 0, count - 1)); return accept;
+        }
+        return reject;
+    }
+    TouchArea { clicked => { root.close(); } }
+    Rectangle {
+        x: clamp(root.anchor, 6px, parent.width - self.width - 6px); y: 80px;
+        width: root.menu-width; height: min(root.count * 32px + 12px, parent.height - 86px);
+        background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 6px;
+        drop-shadow-blur: 12px; drop-shadow-color: #0003;
+        accessible-role: list; accessible-label: root.title;
+        TouchArea {}
+        scroll := ScrollView {
+            x: 6px; y: 6px; width: parent.width - 12px; height: parent.height - 12px;
+            content-width: self.visible-width; content-height: root.count * 32px;
+            VerticalLayout { alignment: start; @children }
+        }
+    }
+}
+
 component Action inherits Rectangle {
     in property <string> text;
     in property <image> icon;
@@ -525,6 +608,11 @@ export component Desktop inherits Window {
     in property <bool> ribbon-pinned;
     in property <bool> ribbon-junk;
     in property <bool> ribbon-virtual;
+    in property <bool> ribbon-unplaced;
+    in property <string> ribbon-inbox-tab;
+    callback menu-items(string) -> [string];
+    property <string> menu-name;
+    property <int> overflow-count;
     in-out property <bool> rtl;
     in property <bool> ribbon-purge;
     in property <bool> ribbon-empty;
@@ -587,25 +675,58 @@ export component Desktop inherits Window {
     }
     public function open-menu(name: string, pos: length) {
         if (name == "More" && tools.length == 0) { return; }
+        Tips.dismiss();
         anchor = pos;
+        menu-name = name;
+        overflow-count = name == "More" ? ribbon-commands.length - ribbon-count : 0;
         if (name == "Compose") { flyout = ["New event", "New contact", "New task"]; }
-        else if (name == "Junk" || name == "Not junk") { flyout = [name, ribbon-virtual ? "" : "Block sender", "Never block sender", "Junk email options…"]; }
         else if (name == "Snooze") { flyout = ["Tomorrow 08:00", "Monday 08:00", "Snooze"]; }
-        else if (name == "Quick steps") { flyout = ["Manage quick steps"]; }
-        else if (name == "Move") { flyout = [ribbon-recents.length > 0 ? "Recent 1" : "", ribbon-recents.length > 1 ? "Recent 2" : "",
-            ribbon-recents.length > 2 ? "Recent 3" : "", "Move", ribbon-copy ? "Copy to" : ""]; }
         else if (name == "Toggle star") { flyout = ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
             "Flag no date", "Flag custom", "Mark complete", "Clear flag"]; }
-        else if (name == "Reply") { flyout = ["Reply all", "Forward", "Forward as attachment", root.ribbon-meeting ? "Reply with meeting" : ""]; }
-        else if (name == "Trash") { flyout = ["Trash", ribbon-purge ? "Delete permanently" : "Ignore conversation", ribbon-empty ? "Empty folder" : ""]; }
-        else { flyout = ribbon-commands; }
+        else { flyout = menu-items(name); }
     }
     public function activate-menu-item(item: string) {
-        if (root.flyout[0] == "Compose" && (item == "Toggle star" || item == "Snooze" || item == "Move"
-            || item == "Quick steps" || item == "Junk" || item == "Not junk" || item == "Reply" || item == "Trash")) {
+        if (menu-name == "More" && (item == "Toggle star" || item == "Snooze" || item == "Move"
+            || item == "Quick steps" || item == "Reply" || item == "Trash")) {
             root.open-menu(item, root.anchor);
         }
         else { root.cmd(item); root.flyout = []; }
+    }
+    pure function menu-label(item: string, i: int) -> string {
+        if (menu-name == "Quick steps" && item != "Manage quick steps") { return quick-steps[i]; }
+        if (menu-name == "Move" && item == "Move") { return @tr("Other folder..."); }
+        if (menu-name == "Snooze" && item == "Snooze") { return @tr("Custom..."); }
+        if (item == "Mark read") { return @tr("Mark as read"); }
+        if (item == "Mark unread") { return @tr("Mark as unread"); }
+        return caption(item);
+    }
+    pure function menu-icon(item: string) -> image {
+        if (menu-name == "Quick steps") { return @image-url("icons/quick.svg"); }
+        if (item == "Recent 1" || item == "Recent 2" || item == "Recent 3" || item == "Move to Other"
+            || item == "Always move to Other" || item == "Move to Focused" || item == "Always move to Focused") { return @image-url("icons/move.svg"); }
+        if (item == "Copy to") { return @image-url("icons/copy.svg"); }
+        if (item == "Tomorrow 08:00" || item == "Monday 08:00") { return @image-url("icons/clock.svg"); }
+        if (item == "Mark complete") { return @image-url("icons/accept.svg"); }
+        if (item == "Clear flag" || item == "Discard waiting changes") { return @image-url("icons/clear.svg"); }
+        if (menu-name == "Toggle star") { return @image-url("icons/flag.svg"); }
+        if (item == "Forward as attachment") { return @image-url("icons/attach.svg"); }
+        if (item == "Reply with meeting") { return @image-url("icons/calendar.svg"); }
+        if (item == "Never block sender") { return @image-url("icons/not-junk.svg"); }
+        if (item == "Ignore conversation") { return @image-url("icons/ignore.svg"); }
+        if (item == "Delete permanently" || item == "Empty folder") { return @image-url("icons/trash.svg"); }
+        if (item == "Retry placing") { return @image-url("icons/refresh.svg"); }
+        if (item == "New contact") { return @image-url("icons/people.svg"); }
+        if (item == "New task") { return @image-url("icons/tasks.svg"); }
+        return Toolbar.lookup(item).icon;
+    }
+    pure function menu-divider(item: string, i: int) -> bool {
+        if (i == 0) { return false; }
+        if (menu-name == "More") {
+            return i == overflow-count || (i > overflow-count && (item == "Move" || item == "Junk" || item == "Not junk"
+                || item == "Ignore conversation" || item == "Delete permanently" || item == "New folder" || item == "Retry placing"));
+        }
+        return item == "Move" || item == "Manage quick steps" || item == "Junk email options…" || item == "Snooze"
+            || item == "Mark complete" || item == "Reply with meeting" || item == "Empty folder";
     }
     pure function caption(name: string) -> string {
         if (name == "Compose") { return @tr("New mail"); }
@@ -657,6 +778,13 @@ export component Desktop inherits Window {
         if (name == "Delete permanently") { return @tr("Permanently delete"); }
         if (name == "Ignore conversation") { return @tr("Ignore conversation"); }
         if (name == "Empty folder") { return @tr("Empty folder"); }
+        if (name == "Move to Other") { return @tr("Move to Other"); }
+        if (name == "Always move to Other") { return @tr("Always move to Other"); }
+        if (name == "Move to Focused") { return @tr("Move to Focused"); }
+        if (name == "Always move to Focused") { return @tr("Always move to Focused"); }
+        if (name == "Run on folder") { return @tr("Run on folder"); }
+        if (name == "Retry placing") { return @tr("Retry placing"); }
+        if (name == "Discard waiting changes") { return @tr("Discard waiting changes"); }
         return @tr("More actions");
     }
     // The conversation of the message shown: newer and older messages around it.
@@ -885,7 +1013,10 @@ export component Desktop inherits Window {
                                     hint: name == "Junk" || name == "Unsnooze" ? root.caption(name) : Toolbar.lookup(name).hint;
                                     trigger => {
                                         if (main.menu-indicator && name != "Categorize") { root.open-menu(name, root.menu-start(unit.absolute-position.x, unit.width)); }
-                                        else { root.cmd(name); }
+                                        else {
+                                            if (name == "Categorize") { root.anchor = root.menu-start(unit.absolute-position.x, unit.width); }
+                                            root.cmd(name);
+                                        }
                                     }
                                 }
                                 if main.joined: Rectangle {
@@ -1625,7 +1756,7 @@ export component Desktop inherits Window {
                             // categorize, filing, more. Invitation answers keep their
                             // words, like Outlook, so they are not misread.
                             for action[i] in root.tools: HorizontalLayout { spacing: 3px; padding-top: 5px; padding-bottom: 5px;
-                                if root.mode != "Mail" && i > 0 && (action == "Reply" || action == "Categorize" || action == "Archive" || action == "Not junk" || action == "More"
+                                if root.mode != "Mail" && i > 0 && (action == "Reply" || action == "Categorize" || action == "Archive" || action == "Not junk"
                                     || (action == "Trash" && root.tools[i - 1] != "Archive" && root.tools[i - 1] != "Not junk")): Rectangle {
                                     width: 7px; Rectangle { width: 1px; height: 20px; background: Colors.edge; } }
                                 if action == "Accept" || action == "Tentative" || action == "Decline": Action {
@@ -1957,105 +2088,43 @@ export component Desktop inherits Window {
             }
         }
     } }
-    if root.flyout.length > 0 && root.mode == "Mail" && root.form == "": menu-keys := FocusScope {
-        property <string> first-command: root.flyout[0];
-        changed first-command => { if (root.flyout.length > 0) { menu-keys.focus(); } }
-        init => { self.focus(); }
-        key-pressed(e) => {
-            if (e.text == Key.Escape || (self.has-focus && (e.text == Key.Backtab || (e.text == Key.Tab && e.modifiers.shift)))) {
-                root.flyout = []; shortcuts.focus(); return accept;
-            }
-            return reject;
-        }
-        TouchArea { clicked => { root.flyout = []; shortcuts.focus(); } }
-        Rectangle {
-            x: clamp(root.anchor, 6px, parent.width - self.width - 6px); y: 80px;
-            width: root.menu-width; height: menu.preferred-height;
-            background: Colors.paper; border-color: Colors.edge; border-width: 1px; border-radius: 6px;
-            drop-shadow-blur: 12px; drop-shadow-color: #0003;
-            TouchArea {}
-            menu := VerticalLayout { padding: 6px; spacing: 2px;
-                if root.flyout[0] == "Manage quick steps": ScrollView {
-                    height: min(300px, root.quick-steps.length * 34px); content-width: self.width;
-                    VerticalLayout { spacing: 2px;
-                        for step[k] in root.quick-steps: Action {
-                            text: step; height: 32px;
-                            trigger => { root.cmd("Quick step " + k); root.flyout = []; }
-                        }
-                    }
-                }
-                for item[j] in root.flyout: VerticalLayout {
-                    if item != "" && (root.flyout[0] != "Compose" || j >= root.ribbon-count): Action {
-                        text: item == "Move" && root.flyout[0] != "Compose" ? @tr("Other folder...") : item == "Snooze" && root.flyout[0] != "Compose" ? @tr("Custom...") : root.caption(item); height: 32px;
-                        trigger => {
-                            root.activate-menu-item(item);
-                        }
-                    }
-                }
-                if root.flyout[0] == "Compose" && root.tools.length > 0: Action {
-                    text: @tr("Junk email options…"); trigger => { root.flyout = []; root.cmd("Junk email options…"); }
-                }
-                if root.flyout[0] == "Compose" && root.tools.length > 0 && root.tools[0] != "Compose": Action {
-                    text: @tr("More message actions"); trigger => { root.flyout = []; root.cmd("More"); }
-                }
-                if root.flyout[0] == "Compose" && root.tools.length > 0 && root.tools[0] == "Compose": Action {
-                    text: @tr("New event"); trigger => { root.flyout = []; root.cmd("New event"); }
-                }
-            }
-        }
-        // Tab past the final visible action returns to the workspace.
-        FocusScope {
-            changed has-focus => {
-                if (self.has-focus) { root.flyout = []; shortcuts.focus(); }
-            }
+    if root.flyout.length > 0 && root.mode == "Mail" && root.form == "": menu := RibbonMenu {
+        anchor: root.anchor; menu-width: root.menu-width;
+        title: root.caption(root.menu-name); count: root.flyout.length;
+        close => { root.flyout = []; shortcuts.focus(); }
+        activate(i) => { root.activate-menu-item(root.flyout[i]); }
+        for item[j] in root.flyout: MenuRow {
+            rtl: root.rtl; active: menu.current == j;
+            text: root.menu-label(item, j); icon: root.menu-icon(item);
+            divider: root.menu-divider(item, j);
+            trigger => { root.activate-menu-item(item); }
         }
     }
-    if root.cat-menu-open && root.form=="" && !root.cat-manage-open: FocusScope {
-        y:38px; width:parent.width; height:parent.height - 38px;
-        init => { self.focus(); }
-        key-pressed(e) => {
-            if (e.text == Key.Escape) { root.cat-menu-open = false; return accept; }
-            return reject;
+    if root.cat-menu-open && root.form == "" && !root.cat-manage-open: cats := RibbonMenu {
+        menu-width: 264px; title: @tr("Categorize"); count: root.cat-options.length + 2;
+        anchor: root.mode == "Calendar" ? (root.rtl ? 6px : parent.width - self.menu-width)
+            : root.anchor + (root.rtl ? root.menu-width - self.menu-width : 0px);
+        close => { root.cat-menu-open = false; }
+        activate(i) => {
+            if (i < root.cat-options.length) {
+                root.toggle-category(root.cat-options[i].name, !root.cat-options[i].checked);
+            } else { root.open-category-dialog(i == root.cat-options.length); }
         }
-        TouchArea { clicked => { root.cat-menu-open = false; } }
-        Rectangle {
-            x: min(parent.width - 280px, root.mode == "Calendar" ? parent.width - 280px : 612px);
-            y: 44px;
-            width: 264px;
-            height: min(410px, max(160px, 118px + root.cat-options.length * 32px));
-            background: Colors.paper; border-radius: 8px; border-width: 1px; border-color: Colors.edge;
-            drop-shadow-blur: 14px; drop-shadow-color: #0003;
-            TouchArea {}
-            VerticalLayout { padding: 8px; spacing: 4px;
-                HorizontalLayout { height: 26px; padding-left: 4px; padding-right: 2px;
-                    Label { text: "Categorize"; font-weight: 600; horizontal-stretch: 1; }
-                    Action { text: "×"; hint: "Close categorize menu"; height: 24px; trigger => { root.cat-menu-open = false; } }
-                }
-                ScrollView { vertical-stretch: 1; content-width: self.width;
-                    VerticalLayout { alignment: start; spacing: 2px;
-                        if root.cat-options.length == 0: Text { text: "No categories yet."; color: Colors.muted; font-size: 12px; }
-                        for opt in root.cat-options: Rectangle { height: 30px; border-radius: 6px;
-                            background: ch.has-hover ? Colors.hover : transparent;
-                            HorizontalLayout { padding-left: 6px; padding-right: 6px; spacing: 8px; alignment: start;
-                                Rectangle { y: 8px; width: 14px; height: 14px; border-radius: 3px; border-width: 1.5px;
-                                    border-color: opt.checked ? (opt.has-color ? opt.swatch : Colors.accent) : Colors.muted;
-                                    background: opt.checked ? (opt.has-color ? opt.swatch : Colors.accent) : transparent;
-                                    if opt.checked: Text { text: "✓"; color: white; font-size: 10px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
-                                }
-                                Rectangle { y: 10px; width: 10px; height: 10px; border-radius: 5px;
-                                    background: opt.has-color ? opt.swatch : Colors.chip-ink; }
-                                Label { text: opt.name; horizontal-stretch: 1; }
-                            }
-                            accessible-role: checkbox; accessible-checkable: true; accessible-checked: opt.checked; accessible-label: opt.name;
-                            accessible-action-default => { root.toggle-category(opt.name, !opt.checked); }
-                            ch := TouchArea { mouse-cursor: pointer; clicked => { root.toggle-category(opt.name, !opt.checked); } }
-                        }
-                    }
-                }
-                Rectangle { height: 1px; background: Colors.edge; }
-                Action { text: "New category…"; height: 30px; trigger => { root.open-category-dialog(true); } }
-                Action { text: "Manage categories…"; height: 30px; trigger => { root.open-category-dialog(false); } }
-            }
+        for opt[i] in root.cat-options: MenuRow {
+            rtl: root.rtl; text: opt.name; checkable: true; checked: opt.checked;
+            icon: opt.checked ? @image-url("icons/accept.svg") : @image-url("icons/categorize.svg");
+            tint: opt.has-color ? opt.swatch : Colors.ink; active: cats.current == i;
+            trigger => { root.toggle-category(opt.name, !opt.checked); }
+        }
+        MenuRow {
+            rtl: root.rtl; text: @tr("New category…"); icon: @image-url("icons/new.svg");
+            divider: root.cat-options.length > 0; active: cats.current == root.cat-options.length;
+            trigger => { root.open-category-dialog(true); }
+        }
+        MenuRow {
+            rtl: root.rtl; text: @tr("Manage categories…"); icon: @image-url("icons/settings.svg");
+            active: cats.current == root.cat-options.length + 1;
+            trigger => { root.open-category-dialog(false); }
         }
     }
     if root.cat-manage-open: FocusScope { y:38px; width:parent.width; height:parent.height - 38px;
