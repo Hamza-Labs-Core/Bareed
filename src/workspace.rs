@@ -6620,6 +6620,30 @@ mod view_tests {
     }
 
     #[test]
+    fn review_picture_menu_click() {
+        use slint::{ComponentHandle,LogicalPosition,platform::{WindowEvent,PointerEventButton,update_timers_and_animations}};
+        let v=View::new(false,&[("a",message("Dispatch","Studio","2026-12-09T09:00:00Z","<a@x>",""))]);
+        let ui=&v.ui;
+        ui.window().set_size(slint::PhysicalSize::new(1600,800));
+        ui.show().unwrap();
+        let last=std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let cmd=last.clone();
+        ui.on_cmd(move |name| *cmd.borrow_mut()=name.to_string());
+        ui.set_trusted_pictures(true);
+        ui.invoke_open_menu("More".into(),10.);
+        update_timers_and_animations();
+        ui.window().take_snapshot().unwrap();
+        let position=LogicalPosition::new(110.,105.);
+        let button=PointerEventButton::Left;
+        ui.window().dispatch_event(WindowEvent::PointerMoved{position});
+        ui.window().dispatch_event(WindowEvent::PointerPressed{position,button});
+        ui.window().dispatch_event(WindowEvent::PointerReleased{position,button});
+        assert_eq!(*last.borrow(),"Block pictures");
+        assert_eq!(ui.get_flyout().row_count(),0);
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn render_reader_fixtures() {
         use slint::ComponentHandle;
         let out = std::env::var_os("BAREED_RENDER_DIR");

@@ -1,0 +1,80 @@
+use super::*;
+use crate::provider::mime::picture_html;
+use slint::Model;
+
+fn blocks(html:&str)->Vec<Block> {
+    layout(&picture_html(html)).unwrap()
+}
+#[test]
+fn review_full_width_tables() {
+    for name in ["05-receipt","10-columns"] {
+        let html=std::fs::read_to_string(format!("docs/design/rendering/fixtures/{name}.html")).unwrap();
+        let output=rows(blocks(&html));
+        let data:Vec<_>=output.iter().filter(|row|row.cells.row_count()>1).map(|row|(row.compact,row.cells.row_data(0).unwrap().share)).collect();
+        assert!(data.iter().all(|p| !p.0 && p.1==data[0].1),"{name}: {data:?}");
+    }
+}
+#[test]
+fn review_inline_descendants() {
+    let b=blocks(r#"<div style="border:1px solid #ccc;padding:12px"><p>Hello <a href="https://example.test">world</a> and <span>friends</span>.</p></div>"#);
+    assert_eq!(b.len(),1);
+}
+#[test]
+fn review_nested_button() {
+    let b=blocks(r#"<a href="https://example.test" style="display:inline-block;padding:10px 20px;border:2px solid #0649b1">Unlock <b>now</b></a>"#);
+    assert_eq!(b.len(),1);
+    assert!(b[0].style.button);
+}
+#[test]
+fn review_opaque_child() {
+    let b=blocks(r##"<table style="background-image:url(cid:outer);background-repeat:no-repeat;border-radius:9px"><tr><td bgcolor="#eee">Solid</td></tr></table>"##);
+    let s=b.last().unwrap().style;
+    assert_eq!((s.backdrop,s.repeat,s.radius),(0,0,0));
+}
+#[test]
+fn review_row_geometry() {
+    for last in [r#"<div style="max-width:180px">Sidebar</div>"#,r#"<div align="right"><a href="https://example.test" style="display:inline-block">Go</a></div>"#] {
+        let html=format!(r#"<table align="center" width="600"><tr><td width="60%">Main article</td><td width="40%">{last}</td></tr></table>"#);
+        let r=rows(blocks(&html));
+        assert_eq!((r[0].column,r[0].placement,r[0].compact),(600,1,false));
+    }
+}
+#[test]
+fn review_text_and_table_alignment() {
+    let r=rows(blocks(r#"<table align="center" width="600"><tr><td>Left body</td></tr><tr><td style="text-align:right"><div>$24.00</div></td></tr></table>"#));
+    assert_eq!((r[0].cells.row_data(0).unwrap().align,r[0].placement,r[1].placement),(0,1,1));
+}
+#[test]
+fn review_inherited_paper() {
+    let b=blocks(r##"<table bgcolor="#784120"><tr><td background="https://example.test/bg">Hi</td></tr></table>"##);
+    assert_eq!(b.last().unwrap().style.bg,Some(0x784120));
+}
+#[test]
+fn review_important_cascade() {
+    for suffix in ["!important","!IMPORTANT","! important"] {
+        let html=format!("<style>.desktop{{display:none}}@media (min-width:600px){{.desktop{{display:block{suffix}}}}}.hidden{{display:none{suffix}}}</style><table><tr><td><p class='desktop' style='display:none'>Desktop</p><p class='hidden' style='display:block'>Hidden</p>End</td></tr></table>");
+        let b=blocks(&html);
+        assert_eq!(b.iter().map(|b|b.label.as_str()).collect::<Vec<_>>(),["Desktop","End"],"{suffix}");
+    }
+}
+#[test]
+fn review_list_weight() {
+    let b=blocks(r#"<div style="font-weight:700"><ul><li>Buy milk</li></ul></div>"#);
+    assert_eq!(b[0].text,"- **Buy milk**");
+}
+#[test]
+fn review_uppercase_cid() {
+    let b=blocks(r#"<table style="background-image:url(CID:panel)"><tr><td>Title</td></tr></table>"#);
+    assert_eq!(b[0].src,"CID:panel");
+}
+#[test]
+fn review_limit_amplification() {
+    let html=format!("<style>span{{{}}}</style>{}<img src='cid:kept'>","color:#111111;".repeat(27),"<span>x</span>".repeat(1400));
+    let copy=picture_html(&html);
+    assert!(copy.contains("cid:kept") && copy.len()<2*html.len(),"reader copy {} for {} input bytes",copy.len(),html.len());
+}
+#[test]
+fn review_quoted_parenthesis() {
+    let b=blocks(r#"<table><tr><td><div style="font-family:'Foo (Bar';display:none">Hidden</div>Visible</td></tr></table>"#);
+    assert_eq!(b.iter().map(|b|b.label.as_str()).collect::<Vec<_>>(),["Visible"]);
+}
