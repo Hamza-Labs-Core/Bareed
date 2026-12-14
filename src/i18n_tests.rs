@@ -2,7 +2,7 @@
 //! Arabic search normalization tests.
 use crate::{
     bidi, categories, compose, i18n, pictures, print, provider::mime, search, store, timed,
-    workspace, BodyBlock, Desktop, Nav, Row,
+    workspace, Desktop, Nav, Row,
 };
 use serde_json::{json, Value};
 use slint::ComponentHandle;
@@ -899,22 +899,10 @@ fn headless_rtl_mirrors_shell_titlebar_and_calendar_and_preserves_english_settin
         ..Default::default()
     }]));
     ui.set_subject("Quarterly report".into());
-    ui.set_body_blocks(workspace::model(vec![
-        BodyBlock {
-            text: slint::StyledText::from_plain_text("Hello team"),
-            has_text: true,
-            font_px: 14,
-            rtl: false,
-            ..Default::default()
-        },
-        BodyBlock {
-            text: slint::StyledText::from_plain_text("مرحبا بالفريق"),
-            has_text: true,
-            font_px: 14,
-            rtl: true,
-            ..Default::default()
-        },
-    ]));
+    ui.set_body_blocks(workspace::model(pictures::mail::rows(vec![
+        pictures::Block::plain_with_rtl("Hello team".into(), false),
+        pictures::Block::plain_with_rtl("مرحبا بالفريق".into(), true),
+    ])));
 
     ui.show().unwrap();
     ui.window().set_size(slint::LogicalSize::new(1280., 820.));

@@ -24,12 +24,12 @@ pub fn outgoing(html: &str) -> String {
 
 /// The reading pane treats sources as data. Never give this copy to an HTML viewer.
 pub fn picture_html(html: &str) -> String {
-    if html.len() > crate::pictures::HTML_LIMIT || !html.to_ascii_lowercase().contains("<img") {
+    if html.len() > crate::pictures::HTML_LIMIT {
         return String::new();
     }
     let cleaned = clean(html, true, true);
     // Escaping can grow the copy; past the limit the layout would drop every picture.
-    if cleaned.len() > crate::pictures::HTML_LIMIT {
+    if cleaned.len() > crate::pictures::HTML_LIMIT || !(cleaned.contains("<img ") || crate::pictures::mail::structured(&cleaned)) {
         return String::new();
     }
     cleaned
@@ -135,8 +135,14 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
         attrs.insert("img", ["src"].into());
         attrs.insert("font", ["size"].into());
     }
+    let classes = remote.then(|| crate::pictures::mail::classes(html));
     let cleaned = ammonia::Builder::new()
         .attribute_filter(move |tag, attr, value| {
+            if let Some(classes) = &classes {
+                if matches!(attr, "style" | "class" | "align" | "bgcolor" | "width" | "height") {
+                    return crate::pictures::mail::attribute(classes, attr, value).map(Into::into);
+                }
+            }
             if tag == "img" && attr == "src" {
                 let ordinary = value.len() <= 4096 && (value.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cid:"))
                     || remote && crate::pictures::https(value));
@@ -165,7 +171,11 @@ fn clean(html: &str, images: bool, remote: bool) -> String {
         })
         .tags(tags)
         .tag_attributes(attrs)
-        .generic_attributes(generic_attrs)
+        .generic_attributes(if remote {
+            ["dir", "style", "class", "align", "bgcolor", "width", "height"].into()
+        } else {
+            generic_attrs
+        })
         .set_tag_attribute_value("a", "target", "_blank")
         .url_schemes(if remote { ["http", "https", "mailto", "cid", "data"].into() } else { ["http", "https", "mailto", "cid"].into() })
         .url_relative(ammonia::UrlRelative::Deny)
