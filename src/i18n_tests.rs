@@ -1226,6 +1226,9 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         "\"Dirty count changed\"",
         "\"Missing discard confirmation\"",
         "\"Invalid job count\"",
+        "\"Missing All Mail copy\"",
+        "\"Ambiguous All Mail identity\"",
+        "\"Missing archive destination\"",
     ];
     let mut scan_violations = Vec::new();
     for rel in [
@@ -4191,4 +4194,142 @@ fn review_round_25aaf61_fixes_all_twelve_items() {
     let note = i18n::tr1("{} is an attached Outlook item. Open it in Outlook on the web.", &isolated);
     assert!(note.contains(bidi::FSI) && note.contains(bidi::PDI));
     assert!(!note.contains('\u{202E}'));
+}
+
+#[test]
+fn v0627_gmail_archive_arabic_inbox_already_in_all_mail_partial_and_unavailable_lookup() {
+    use crate::reader;
+    i_slint_backend_testing::init_no_event_loop();
+    let _ar = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let s = std::sync::Arc::new(store::Store::open(tmp.path()).unwrap());
+    s.save_config(
+        "g",
+        &json!({
+            "id": "g",
+            "email": "me@gmail.example",
+            "provider": "imap",
+            "imapHost": "127.0.0.1",
+            "imapPort": 1,
+            "folders": [
+                {"id": "INBOX", "name": "Inbox", "role": "inbox"},
+                {"id": "[Gmail]/All Mail", "name": "All Mail", "role": "all"},
+                {"id": "Work", "name": "Work", "role": "label", "virtual": true},
+                {"id": "[Gmail]/Trash", "name": "Trash", "role": "trash"}
+            ]
+        }),
+    )
+    .unwrap();
+    s.ingest(
+        "g",
+        "in1",
+        json!({
+            "folder": "INBOX",
+            "subject": "From Inbox",
+            "from": {"emailAddress": {"name": "Ann", "address": "ann@example.test"}},
+            "receivedDateTime": "2026-12-10T10:00:00Z",
+            "remote": "[\"INBOX\",1,10]",
+            "body": {"content": "Hi"}
+        }),
+        &[],
+    )
+    .unwrap();
+    s.ingest(
+        "g",
+        "all1",
+        json!({
+            "folder": "[Gmail]/All Mail",
+            "subject": "Already Archived",
+            "from": {"emailAddress": {"name": "Bo", "address": "bo@example.test"}},
+            "receivedDateTime": "2026-12-10T11:00:00Z",
+            "remote": "[\"[Gmail]/All Mail\",1,20]",
+            "body": {"content": "Done"}
+        }),
+        &[],
+    )
+    .unwrap();
+    s.ingest(
+        "g",
+        "lbl1",
+        json!({
+            "folder": "Work",
+            "subject": "In Label Only",
+            "from": {"emailAddress": {"name": "Cy", "address": "cy@example.test"}},
+            "receivedDateTime": "2026-12-10T12:00:00Z",
+            "remote": "[\"Work\",1,30]",
+            "internetMessageId": "<lbl1@example.test>",
+            "body": {"content": "Label"}
+        }),
+        &[],
+    )
+    .unwrap();
+
+    let ui = crate::Desktop::new().unwrap();
+    i18n::apply_ui_lang(&ui);
+    let mut w = workspace::Workspace::new(reader::Reader::manual(), s.accounts().unwrap()).unwrap();
+
+    let drain = |w: &mut workspace::Workspace, ui: &crate::Desktop| {
+        if let Some((lg, lq)) = w.reader.take(reader::Lane::List) {
+            let ld = reader::read(&s, lq, lg, &mut None, || false).unwrap();
+            reader::answer(w, ui, reader::Lane::List, lg, Ok(ld));
+        }
+        if let Some((dg, dq)) = w.reader.take(reader::Lane::Detail) {
+            let dd = reader::read(&s, dq, dg, &mut None, || false).unwrap();
+            reader::answer(w, ui, reader::Lane::Detail, dg, Ok(dd));
+        }
+    };
+
+    // 1. Inbox archive queues an archiveAll move to [Gmail]/All Mail.
+    w.refresh(&ui).unwrap();
+    drain(&mut w, &ui);
+    let job = w.command("Archive", &ui).unwrap().expect("Inbox archive produces job");
+    assert_eq!(job["body"]["value"], "[Gmail]/All Mail");
+    assert_eq!(job["body"]["archiveAll"], true);
+    assert_eq!(job["body"]["inbox"], "INBOX");
+
+    // 2. Already in All Mail sets the translated Arabic status and produces no job.
+    w.folder = "[Gmail]/All Mail".into();
+    w.refresh(&ui).unwrap();
+    drain(&mut w, &ui);
+    let already = w.command("Archive", &ui).unwrap();
+    assert!(already.is_none());
+    assert_eq!(ui.get_status().as_str(), i18n::tr("This message is already in All Mail."));
+    assert_ne!(ui.get_status().as_str(), "This message is already in All Mail.");
+
+    // 3. Unavailable Inbox lookup (label message only, unreachable IMAP) returns Arabic error.
+    let unavail = crate::jobs::execute(
+        &s,
+        "g",
+        json!({"op": "archive-inbox", "messages": ["lbl1"]}),
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        unavail,
+        i18n::tr("Could not check the Inbox for messages selected outside it. Check your connection and try again.")
+    );
+    assert_ne!(
+        unavail,
+        "Could not check the Inbox for messages selected outside it. Check your connection and try again."
+    );
+
+    // 4. Partial success (1 Inbox message + 1 label message whose lookup fails) returns Arabic plural + note.
+    let partial = crate::jobs::execute(
+        &s,
+        "g",
+        json!({"op": "archive-inbox", "messages": ["in1", "lbl1"]}),
+    )
+    .unwrap();
+    assert_eq!(partial["messages"], 1);
+    let note = partial["note"].as_str().unwrap();
+    assert!(
+        note.contains(i18n::tr("Could not check the Inbox for messages selected outside it. Check your connection and try again.")),
+        "partial archive note must include Arabic connection warning: {note}"
+    );
+    assert!(
+        note.contains(&i18n::tr_n("Queued for archive: {}.", "Queued for archive: {}.", 1)),
+        "partial archive note must use Arabic plural for queued count: {note}"
+    );
+    assert!(!note.contains("Queued for archive:"));
 }

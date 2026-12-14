@@ -196,7 +196,7 @@ impl WorkQueues {
         }
         let network = match work.request["op"].as_str() {
             Some(
-                "flush-moves" | "due" | "schedule-change" | "account" | "autoconfig" | "sync" | "refresh-organizer"
+                "flush-moves" | "archive-inbox" | "due" | "schedule-change" | "account" | "autoconfig" | "sync" | "refresh-organizer"
                 | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
             Some(
@@ -491,6 +491,7 @@ fn workers(
             let work = { rx.lock().unwrap_or_else(|e| e.into_inner()).recv() };
             let Ok(mut work) = work else { break };
             let op = store::val(&work.request, "/op");
+            let archive = work.request["body"]["archiveAll"] == true || work.request["body"]["action"]["archiveAll"] == true;
             let checked_message = store::val(&work.request, "/body/message");
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
             // A panicking job still reports back, so its in-flight marks
@@ -578,7 +579,9 @@ fn workers(
                             let _ = w.refresh(&ui);
                         }
                     }
-                    if matches!(op.as_str(), "snooze" | "wake") && result.is_ok() {
+                    if (matches!(op.as_str(), "snooze" | "wake") || archive
+                        || op == "archive-inbox" && result.as_ref().is_ok_and(|v| v["messages"] != 0))
+                        && result.is_ok() {
                         background(&account, json!({"op":"flush-moves"}));
                     }
                     if op == "due" {
