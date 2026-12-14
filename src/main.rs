@@ -2319,8 +2319,11 @@ fn diagnostics_omit_sensitive_payloads() {
 fn main() {
     install_diagnostics();
     #[cfg(unix)]
-    unsafe {
-        libc::umask(0o077);
+    {
+        unsafe {
+            libc::umask(0o077);
+        }
+        let _ = unix::raise_nofile_limit();
     }
     if env::args().nth(1).as_deref() == Some("--proton-prompt") {
         if proton_prompt::run().is_err() {
