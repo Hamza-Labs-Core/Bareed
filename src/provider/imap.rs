@@ -1053,13 +1053,17 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         if !c.has("MOVE") || !c.has("UIDPLUS") {
             return Err("This server lacks MOVE or UIDPLUS. Move the message in webmail.".into());
         }
-        let Some((v, new)) = c.move_to(uid, &value)? else {
-            if archive {
-                return Ok(archived(c, &value, current.gmail_id, action));
-            }
-            return Err("Move was submitted without a destination UID. Check the destination folder.".into());
+        let mut ack = match c.move_to(uid, &value)? {
+            Some((v, new)) => json!({"remote":remote_key(&value, v, new)}),
+            None if archive => archived(c, &value, current.gmail_id, action),
+            None => return Err("Move was submitted without a destination UID. Check the destination folder.".into()),
         };
-        return Ok(json!({"remote":remote_key(&value, v, new)}));
+        if archive {
+            if let Some(flags) = &current.flags {
+                ack["flags"] = mime::flags(flags);
+            }
+        }
+        return Ok(ack);
     }
     if matches!(kind.as_str(), "categorize" | "uncategorize") {
         if meta.readonly || !allows_arbitrary_keywords(&meta.permanent_flags) {

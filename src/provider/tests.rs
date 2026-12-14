@@ -51,7 +51,7 @@ fn proton(cert: &Cert, imap: u16, smtp: u16) -> Value {
 
 #[derive(Clone, Copy, PartialEq)]
 enum ArchiveCase {
-    Synced, Unsynced, Real, Gmail, MessageId, Replay, Missing, BothDirty, Undo,
+    Synced, Unsynced, Real, Gmail, MessageId, Replay, Missing, BothDirty, Undo, Newer, Snooze,
 }
 
 #[test]
@@ -78,6 +78,16 @@ fn imap_archive_drains_edits_on_both_copies_and_queued_undo() {
     check_archive(ArchiveCase::Undo);
 }
 
+#[test]
+fn imap_archive_uses_pre_move_flags_after_all_mail_edits_drain() {
+    check_archive(ArchiveCase::Newer);
+}
+
+#[test]
+fn imap_archive_undo_then_snooze_transfers_the_wake_timer() {
+    check_archive(ArchiveCase::Snooze);
+}
+
 fn check_archive(case: ArchiveCase) {
     use ArchiveCase::*;
     let real_archive = case == Real;
@@ -95,9 +105,12 @@ fn check_archive(case: ArchiveCase) {
     if real_archive {
         rows.push(r#"* LIST (\Archive) "/" "Archiv""#);
     }
+    if case == Snooze {
+        rows.push(r#"* LIST () "/" "Snoozed""#);
+    }
     let state = Arc::new(Mutex::new(ImapState {
         archive_list: Some(rows),
-        omit_copyuid: matches!(case, Gmail | MessageId | Missing),
+        omit_copyuid: matches!(case, Gmail | MessageId | Missing | Newer),
         gmail_extension: case == Gmail,
         inbox_gone: case == Replay,
         archive_missing: case == Missing,
@@ -130,11 +143,24 @@ fn check_archive(case: ArchiveCase) {
     if case == Synced {
         db.merge_remote(&a, &source, &json!({"isRead":true,"flagged":true,"categories":["Blue"]}), &[]).unwrap();
     }
+    if case == Newer {
+        db.merge_remote(&a, &source, &json!({"isRead":false,"flagged":false}), &[]).unwrap();
+        for change in ["mark read", "flag"] {
+            db.mail_action(&a, existing.as_ref().unwrap(), json!({"type":change})).unwrap();
+        }
+    }
+    if case == Replay {
+        db.merge_remote(&a, &target, &json!({"isRead":true,"flagged":true}), &[]).unwrap();
+    }
     let mail = |folder| db.mail(&a, folder, "", 0, false, false, &|| false).unwrap();
     assert_eq!(mail("INBOX").len(), 1);
     let action = crate::workspace::archive_action(&account, "INBOX").unwrap().unwrap();
     db.mail_action(&a, &id, action).unwrap();
     assert!(mail("INBOX").is_empty());
+    if case == Snooze {
+        db.mail_action(&a, &id, json!({"type":"move","value":"INBOX"})).unwrap();
+        db.mail_action(&a, &id, json!({"type":"snooze","inbox":"INBOX","value":"@snoozed","at":12345})).unwrap();
+    }
     if matches!(case, BothDirty | Undo) {
         db.mail_action(&a, existing.as_ref().unwrap(), json!({"type":"mark read"})).unwrap();
         db.mail_action(&a, &id, json!({"type":"flag"})).unwrap();
@@ -165,6 +191,15 @@ fn check_archive(case: ArchiveCase) {
         assert!(mail(dest).is_empty());
         return;
     }
+    if case == Snooze {
+        let dest_id = existing.unwrap();
+        assert!(commands.contains(&r#"UID MOVE 7 "Snoozed""#.to_owned()));
+        let row = db.record(&a, "Mail", &dest_id).unwrap();
+        assert_eq!(row["folder"], "Snoozed");
+        assert_eq!(row["wakeAt"], 12345);
+        assert_eq!(db.due(&a, "wake", 12345).unwrap(), [json!({"id":dest_id,"inbox":"INBOX","at":12345})]);
+        return;
+    }
     assert!(db.remote_id(&a, &source).unwrap().is_none());
     if case == Missing {
         assert!(db.record_if_present(&a, "Mail", &id).unwrap().is_none());
@@ -179,12 +214,14 @@ fn check_archive(case: ArchiveCase) {
     if existing.is_some() {
         assert!(db.record_if_present(&a, "Mail", &id).unwrap().is_none());
     }
-    if matches!(case, Synced | BothDirty) {
+    if matches!(case, Synced | BothDirty | Newer | Replay) {
         let row = db.record(&a, "Mail", &survivor).unwrap();
-        assert_eq!(row["flagged"], true);
-        assert_eq!(row["isRead"], true);
+        assert_eq!(row["flagged"], case != Synced);
+        assert_eq!(row["isRead"], case != Synced);
         if case == Synced {
             assert_eq!(row["categories"], json!(["Blue"]));
+        } else {
+            assert!(row.get("categories").is_none());
         }
         // The final edit cleared dirty, so server patches are accepted again.
         db.merge_remote(&a, &target, &json!({"flagged":false}), &[]).unwrap();

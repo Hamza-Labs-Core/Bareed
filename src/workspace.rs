@@ -5465,6 +5465,55 @@ mod view_tests {
     const ITEM_WAIT: &str = "Wait for the item to finish loading.";
 
     #[test]
+    fn imap_archive_from_builtin_starred_resolves_each_copy_to_inbox() {
+        use crate::provider::{fixtures, imap::remote_key};
+        let inbox = "INBOX";
+        let all = "[Gmail]/Alle Nachrichten";
+        let starred = "[Gmail]/Starred";
+        for picked in [inbox, all, starred] {
+            let cert = fixtures::cert();
+            let state = std::sync::Arc::new(std::sync::Mutex::new(fixtures::ImapState::default()));
+            let port = fixtures::imap(cert.server, state.clone());
+            let mut v = View::new(false, &[]);
+            v.store.save_config("a", &json!({
+                "id":"a","provider":"imap","email":"me@x.test","username":"local","password":"fixture",
+                "imapHost":"127.0.0.1","imapPort":port,"imapTls":"STARTTLS",
+                "smtpHost":"127.0.0.1","smtpPort":1,"smtpTls":"STARTTLS",
+                "certificate":cert.pem,"testPinnedTls":true,
+                "folders":[{"id":inbox,"name":"Inbox","role":"inbox"},
+                    {"id":all,"name":all,"role":"all","virtual":true},
+                    {"id":starred,"name":starred,"virtual":true}]
+            })).unwrap();
+            for (folder, validity, uid) in [(inbox, 42, 7), (all, 99, 12), (starred, 99, 18)] {
+                let mut m = message("Trip", "Ann", "2026-12-09T09:00:00Z", "<same@example.test>", "");
+                m["folder"] = json!(folder);
+                m["flagged"] = json!(true);
+                v.store.merge_remote("a", &remote_key(folder, validity, uid), &m, &[]).unwrap();
+            }
+            v.w.accounts = v.store.accounts().unwrap();
+            v.w.folder = "@star".into();
+            v.w.refresh(&v.ui).unwrap();
+            assert!(v.run(Lane::List));
+            assert_eq!(v.rows().len(), 3);
+            let index = v.rows().iter().position(|id| v.store.record("a", "Mail", id).unwrap()["folder"] == picked).unwrap();
+            v.w.pick(index, &v.ui).unwrap();
+            let req = v.command("Archive").unwrap().unwrap();
+            let result = crate::jobs::execute(&v.store, "a", req).unwrap();
+            assert_eq!(result["messages"], 1, "{picked}");
+            let commands = state.lock().unwrap().commands.clone();
+            assert_eq!(commands.iter().any(|cmd| cmd.starts_with("UID SEARCH")), picked != inbox);
+            if picked == inbox {
+                assert!(commands.is_empty());
+            }
+            let inbox_id = v.store.remote_id("a", &remote_key(inbox, 42, 7)).unwrap().unwrap();
+            let pending = v.store.pending("a").unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].1["message"], inbox_id);
+            assert_eq!(pending[0].1["action"]["value"], all);
+        }
+    }
+
+    #[test]
     fn imap_archive_uses_each_all_folders_search_result_even_before_detail_loads() {
         let mut archived = message("Trip", "Ann", "2026-12-08T09:00:00Z", "<old@x>", "");
         archived["folder"] = json!("Alle");
