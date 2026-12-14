@@ -3790,6 +3790,17 @@ impl Store {
                 }
             }
         }
+        // This derived cache is local only. Discard it on a body replacement,
+        // including partial provider patches and Proton draft invalidation.
+        let mut fresh;
+        let msg = if msg.get("readerCache").is_some() && old.is_none_or(|previous|
+            previous["html"] != msg["html"] || previous["pictureHtml"] != msg["pictureHtml"]
+                || previous["readerCache"] != msg["readerCache"])
+        {
+            fresh = msg.clone();
+            fresh.as_object_mut().unwrap().remove("readerCache");
+            &fresh
+        } else { msg };
         tx.put(Self::record_key(account, "Mail", id), self.pack(msg))?;
         Ok(())
     }
@@ -6103,6 +6114,29 @@ impl Store {
             self.commit(tx)
         })
     }
+    /// Patch only the unindexed reader cache in the current encrypted body.
+    /// Keep pictureHtml absent on pre-CID records: IMAP uses that distinction
+    /// to schedule a full MIME recovery. A true value reuses identical HTML,
+    /// and an empty string remembers an unsupported layout.
+    pub(crate) fn cache_reader_html(&self, account: &str, id: &str, html: &str, recovered: &str) -> Result<()> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let key = Self::record_key(account, "Mail", id);
+            let Some(raw) = tx.get_for_update(&key, true)? else { return Ok(()) };
+            let mut msg = self.unpack(&raw)?;
+            if msg["html"] != html || !msg["readerCache"].is_null()
+                || msg["pictureHtml"].as_str().is_some_and(|s| !s.is_empty())
+            {
+                return Ok(());
+            }
+            msg["readerCache"] = if recovered == html { Value::Bool(true) } else { json!(recovered) };
+            tx.put(key, self.pack(&msg))?;
+            // The display projection did not change. Do not schedule another refresh.
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// A body fetch can finish after a deletion or a flag edit. Update only
     /// the existing copy, without replaying rules or touching pending actions.
     pub fn cache_proton_body(&self, account: &str, id: &str, remote: &str, patch: &Value) -> Result<Value> {

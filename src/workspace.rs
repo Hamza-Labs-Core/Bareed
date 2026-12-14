@@ -349,6 +349,8 @@ pub struct Workspace {
     row_style: (String, Vec<Category>),
     detail_account: String,
     pub picture_version: Option<[u8; 32]>,
+    /// Only text delegates, never decoded pictures. Reuse on permission revocation.
+    pub(crate) structured_text: Option<ModelRc<crate::BodyBlock>>,
     pub selected: Value,
     selected_id: String,
     text_part: usize,
@@ -493,6 +495,7 @@ impl Workspace {
             row_style: Default::default(),
             detail_account: String::new(),
             picture_version: None,
+            structured_text: None,
             selected: Value::Null,
             selected_id: String::new(),
             text_part: 0,
@@ -1973,6 +1976,7 @@ impl Workspace {
         ui.set_body("".into());
         ui.set_rich(false);
         self.picture_version = None;
+        self.structured_text = None;
         ui.set_body_blocks(model(vec![]));
         ui.set_blocked_pictures(false);
         ui.set_trusted_pictures(false);
@@ -2017,8 +2021,32 @@ impl Workspace {
         }
         Ok(())
     }
+    pub(crate) fn install_interim(&mut self, ui: &Desktop, blocks: Vec<crate::pictures::Block>) {
+        // A sync refresh must never replace a completed layout with text.
+        if self.structured_text.is_some() || self.picture_version.is_some() {
+            return;
+        }
+        let rows = crate::pictures::mail::rows(blocks);
+        if !rows.is_empty() {
+            let text = model(rows);
+            ui.set_body_blocks(text.clone());
+            self.structured_text = Some(text);
+            ui.set_text_next(false);
+        }
+    }
+
+    pub(crate) fn hide_pictures(&self, ui: &Desktop) {
+        if let Some(text) = &self.structured_text {
+            if ui.get_body_blocks() != *text {
+                ui.set_body_blocks(text.clone());
+            }
+        } else {
+            self.restore_text(ui);
+        }
+    }
+
     /// Return to the selected message's text without discarding its page state.
-    pub(crate) fn restore_text(&self, ui: &Desktop) {
+    fn restore_text(&self, ui: &Desktop) {
         if ui.get_body_blocks().row_count() > 0 {
             ui.set_body_blocks(model(vec![]));
         }
@@ -2053,6 +2081,7 @@ impl Workspace {
         self.selected_id.clear();
         if !same_body {
             self.picture_version = None;
+            self.structured_text = None;
             ui.set_body_blocks(model(vec![]));
             ui.set_blocked_pictures(false);
             ui.set_trusted_pictures(false);
@@ -2420,7 +2449,7 @@ impl Workspace {
                         self.reader.picture_permission(self.current().id.clone(), sender, action == "Always allow pictures")?;
                         if action == "Block pictures" {
                             self.picture_version = None;
-                            self.restore_text(ui);
+                            self.hide_pictures(ui);
                         }
                     }
                     self.open_row(i, ui)?;
@@ -6496,6 +6525,55 @@ mod view_tests {
         assert!(v.tools().is_empty());
         assert_eq!(v.command("Reply"), Err("Select an item first.".into()));
         assert!(v.w.attachment_job(0, None).is_none());
+    }
+
+    #[test]
+    fn structured_text_is_ready_before_images_and_block_restores_the_same_rows() {
+        let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+        let html = r#"<table><tr><td>Headline</td></tr></table><img src="https://example.test/hero">"#;
+        mail["html"] = json!(crate::provider::mime::safe_html(html));
+        mail["pictureHtml"] = json!(crate::provider::mime::picture_html(html));
+        let mut v = View::new(false, &[("a", mail)]);
+        // Only the reader answer has run. No permission lookup or decode yet.
+        let text = v.ui.get_body_blocks();
+        assert_eq!(text.row_count(), 1);
+        assert_eq!(text.row_data(0).unwrap().cells.row_data(0).unwrap().label, "Headline");
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_granted_fixture(&mut v.w, &v.ui, job);
+        let with_image = v.ui.get_body_blocks();
+        assert_eq!(with_image.row_count(), 2);
+        v.w.refresh(&v.ui).unwrap();
+        assert!(v.run(Lane::List) && v.run(Lane::Detail));
+        assert!(v.ui.get_body_blocks() == with_image, "no interim repaint during refresh");
+        v.command("Block pictures").unwrap();
+        assert!(v.ui.get_body_blocks() == text, "hide remote pixels immediately");
+        assert!(v.run(Lane::Detail));
+        assert!(v.ui.get_body_blocks() == text);
+        let job = v.picture_job.take().unwrap();
+        crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
+        assert!(v.ui.get_blocked_pictures());
+        assert!(v.ui.get_body_blocks() == text);
+    }
+
+    #[test]
+    fn large_table_with_only_a_blocked_pixel_keeps_rich_or_paged_text() {
+        let row = format!("<tr>{}</tr>", "<td>Price</td>".repeat(4));
+        let html = format!(r#"<table>{}</table><img src="https://example.test/pixel">"#, row.repeat(70));
+        for rich in [true, false] {
+            let mut mail = message("Table", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
+            mail["body"]["content"] = json!("x".repeat(9000));
+            if rich { mail["html"] = json!(crate::provider::mime::safe_html(&html)); }
+            mail["pictureHtml"] = json!(crate::provider::mime::picture_html(&html));
+            let mut v = View::new(false, &[("a", mail)]);
+            assert_eq!(v.ui.get_rich(), rich);
+            assert_eq!(v.ui.get_body_blocks().row_count(), 0);
+            let job = v.picture_job.take().unwrap();
+            crate::pictures::render_local(&mut v.w, &v.ui, &job.html);
+            assert!(v.ui.get_blocked_pictures());
+            assert_eq!(v.ui.get_body_blocks().row_count(), 0);
+            assert_eq!(v.ui.get_rich(), rich);
+            assert_eq!(v.ui.get_text_next(), !rich);
+        }
     }
 
     #[test]

@@ -23,3 +23,20 @@ The test opens a fresh temporary RocksDB data directory per message, passes both
 | 11, 12 | Blocked tracking image, inert CSS, tinted notice and untinted footer |
 
 The native layout supports simple class selectors and a bounded set of declarations. Complex multi-paragraph cells stack in reading order. The reader does not implement the browser cascade, media queries, arbitrary positioning or merged cells. Older cached mail can regain table structure from its saved HTML. Styles stripped before storage require the original HTML to be fetched again.
+
+## Reader storage regression
+
+Run this test to compare the 0.6.21 storage policy with the current one.
+
+```powershell
+cargo test --release --locked -j 4 reader_corpus_encrypted_mail_bytes -- --show-output
+```
+
+The test measures the encrypted Mail values in two disposable RocksDB stores. It includes the new cache after first open. It excludes indexes, logs, free space, and compaction overhead. The first twelve messages use the HTML in this directory. The test adds a 35-row plain table, a 70-row table beyond the layout budget, a width-only wrapper, and an inline span whose style produces no separate run.
+
+| Corpus | 0.6.21 bytes | Updated bytes |
+| --- | ---: | ---: |
+| 12 visual fixtures | 21,428 | 21,428 |
+| All 16 messages | 55,524 | 42,792 |
+
+The four additional messages account for the 12,732-byte reduction. The visual fixtures retain their reader copies because the rendered text uses their formatting or they carry image sources. Savings depend on the mix of mail and apply to newly processed bodies. No migration rewrites existing mail.
