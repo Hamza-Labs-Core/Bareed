@@ -6704,7 +6704,7 @@ mod view_tests {
             let shipping = name == "13-shipping";
             let weekly = name == "14-weekly";
             let columns = matches!(name, "05-receipt" | "10-columns");
-            if out.is_none() && !shipping && !weekly && !columns {
+            if out.is_none() && !shipping && !weekly && !columns && name != "15-nested" {
                 continue;
             }
             let mut mail = message("Dispatch", "Studio", "2026-12-09T09:00:00Z", "<a@x>", "");
@@ -6733,6 +6733,17 @@ mod view_tests {
                     image::ColorType::Rgba8,
                 )
                 .unwrap();
+            }
+            if name == "15-nested" {
+                let lines = |rgb: [u8;3]| buf.as_bytes().chunks_exact(4 * buf.width() as usize)
+                    .enumerate().filter_map(|(y,line)| line.chunks_exact(4).skip(630).any(|c| c[..3]==rgb).then_some(y))
+                    .collect::<Vec<_>>();
+                let trim = lines([0xff,0xcc,0x66]);
+                let article = lines([0xd4,0xed,0xdf]);
+                let aside = lines([0xe5,0xed,0xff]);
+                if trim.is_empty() || trim.last().unwrap()-trim[0]>10 || article.is_empty() || article!=aside {
+                    failures.push(format!("nested trim {:?}..{:?}, column starts {:?} vs {:?}", trim.first(),trim.last(),article.first(),aside.first()));
+                }
             }
             if columns {
                 let rows = v.ui.get_body_blocks();

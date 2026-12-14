@@ -158,3 +158,120 @@ fn review_rule_budget_includes_exact_limit() {
     let rules = classes(&format!("<style>.full{{{style}}}</style>"));
     assert_eq!(rules["full"].len(), 384);
 }
+
+// Force retention of the reader copy even when only margins are present.
+fn edge_blocks(html: &str) -> Vec<Block> {
+    let mut b = blocks(&format!("{html}<img src='cid:end'>"));
+    assert_eq!(b.pop().unwrap().src, "cid:end");
+    b
+}
+
+#[test]
+fn rereview_edges() {
+    let b = edge_blocks(r#"<div style="margin-bottom:24px"><p>A</p><p>B</p></div>"#);
+    assert_eq!(b.iter().map(|b| b.style.after).collect::<Vec<_>>(), [0, 24]);
+}
+
+#[test]
+fn rereview_padding() {
+    let b =
+        blocks(r#"<table><tr><td style="padding-top:20px"><p>One</p><p>Two</p></td></tr></table>"#);
+    assert_eq!(b.iter().map(|b| b.style.before).collect::<Vec<_>>(), [0, 0]);
+    let r = rows(b);
+    assert_eq!(r[0].inset_y, 20);
+}
+
+#[test]
+fn rereview_order() {
+    let b = edge_blocks(
+        r#"<div style="padding-top:10px;margin-top:5px">A</div><div style="margin-top:5px;padding-top:10px">B</div><div style="padding-top:30px"><div style="padding-top:30px">C</div></div>"#,
+    );
+    assert_eq!(
+        b.iter()
+            .map(|b| (b.style.before, b.style.vertical))
+            .collect::<Vec<_>>(),
+        [(5, 10), (5, 10), (0, 30)]
+    );
+}
+
+#[test]
+fn rereview_margin_reset() {
+    let b = edge_blocks(
+        r#"<style>.m{margin:20px}</style><p class="m" style="margin:0">x</p><p class="m" style="margin:0 auto">y</p>"#,
+    );
+    assert_eq!(b.iter().map(|b| b.style.before).collect::<Vec<_>>(), [0, 0]);
+}
+
+#[test]
+fn rereview_nested_spacer() {
+    let b = blocks(
+        r#"<table><tr><td height="300" background="cid:bg"><table><tr><td>Title</td></tr></table></td></tr></table>"#,
+    );
+    assert_eq!(b.iter().filter(|b| b.style.spacer).count(), 0);
+    assert_eq!(rows(b)[0].cells.row_data(0).unwrap().cell_height, 300);
+}
+
+#[test]
+fn rereview_nested_backdrop() {
+    let b = blocks(
+        r#"<table><tr><td background="cid:bg"><table><tr><td>T</td></tr><tr><td>S</td></tr></table></td></tr></table>"#,
+    );
+    assert_eq!(rows(b).len(), 1);
+    let b = blocks(r#"<table><tr><td background="cid:bg" height="20"></td></tr></table>"#);
+    assert_eq!(b.last().unwrap().style.backdrop, 0);
+}
+
+#[test]
+fn rereview_gutter_budget() {
+    let html = format!(
+        "<table>{}</table>",
+        r#"<tr><td>A</td><td width="20">&nbsp;</td><td>B</td></tr>"#.repeat(100)
+    );
+    let b = layout(&picture_html(&html)).expect("100 gutter rows fell back to plain text");
+    assert_eq!(rows(b).len(), 100);
+}
+
+#[test]
+fn rereview_icon_row() {
+    let html = format!(
+        "<table><tr>{}</tr></table>",
+        ["<td>icon</td>"; 7].join("<td width='10'></td>")
+    );
+    let r = rows(blocks(&html));
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].cells.row_count(), 13);
+}
+
+#[test]
+fn rereview_columns() {
+    let r = rows(blocks(
+        r#"<table width="100%"><tr><td width="70%"><h2>Title</h2><p>Intro</p></td><td>Side</td></tr></table>"#,
+    ));
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].cells.row_count(), 2);
+    assert_eq!(r[0].cells.row_data(0).unwrap().share, 0.7);
+}
+
+#[test]
+fn rereview_class_order() {
+    let b = blocks(
+        r#"<style>.b{color:red}.a{color:blue}p{color:white}.b{font-size:20px}</style><p class="a b">A</p><p class="b a">B</p>"#,
+    );
+    assert_eq!(
+        b.iter()
+            .map(|b| (b.style.fg, b.font_px))
+            .collect::<Vec<_>>(),
+        [(Some(0xff), 20); 2]
+    );
+}
+
+#[test]
+fn rereview_rule_order_hex() {
+    let b = blocks(
+        r#"<style>.b{color:#f00}.a{color:#00f}.b{font-size:20px}</style><p class="a b">A</p><p class="b a">B</p>"#,
+    );
+    assert_eq!(
+        b.iter().map(|b| b.style.fg).collect::<Vec<_>>(),
+        [Some(255); 2]
+    );
+}
