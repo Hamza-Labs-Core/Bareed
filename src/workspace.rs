@@ -3197,14 +3197,9 @@ impl Workspace {
             "New rule" | "Edit rule" => {
                 let mut change = json!({"type":f(4)});
                 if f(4) == "move" {
-                    change["value"] = json!(
-                        self.current()
-                            .folders
-                            .iter()
-                            .find(|v| v.1 == f(5))
-                            .ok_or("Enter an existing folder name")?
-                            .0
-                    );
+                    let target = self.current().folders.iter().find(|v| v.1 == f(5))
+                        .ok_or("Enter an existing folder name")?;
+                    change = move_action(self.current(), &target.0);
                 }
                 if f(4) == "categorize" {
                     change["value"] = json!(f(5));
@@ -5523,6 +5518,17 @@ mod view_tests {
     }
     const LIST_WAIT: &str = "Wait for the list to finish loading.";
     const ITEM_WAIT: &str = "Wait for the item to finish loading.";
+
+    #[test]
+    fn imap_archive_rule_uses_the_all_mail_role() {
+        let mut v = View::new(false, &[]);
+        v.w.accounts[0].folders.push(("Alle".into(), "Alle Nachrichten".into(), "all".into()));
+        v.ui.set_form("New rule".into());
+        v.w.fields = ["File trips", "subject", "equals", "Trip", "move", "Alle Nachrichten"]
+            .into_iter().map(|value| field("", value.into())).collect();
+        let request = v.w.submit("Save", &v.ui).unwrap().unwrap();
+        assert_eq!(request["body"]["actions"][0], json!({"type":"move","value":"Alle","archiveAll":true}));
+    }
 
     #[test]
     fn imap_archive_from_builtin_starred_resolves_each_copy_to_inbox() {

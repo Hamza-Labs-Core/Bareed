@@ -230,6 +230,37 @@ fn check_archive(case: ArchiveCase) {
 }
 
 #[test]
+fn imap_archive_legacy_move_rule_reconciles_all_mail_without_copyuid() {
+    let cert = cert();
+    let state = Arc::new(Mutex::new(ImapState { omit_copyuid: true, ..Default::default() }));
+    let mut config = proton(&cert, imap(cert.server.clone(), state.clone()), 1);
+    let target = "[Gmail]/Alle Nachrichten";
+    config["provider"] = json!("imap");
+    config["testPinnedTls"] = json!(true);
+    config["folders"] = json!([{"id":"INBOX","role":"inbox"},{"id":target,"role":"all"}]);
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(dir.path()).unwrap();
+    let a = store.connect_account(config).unwrap();
+    let inbox_key = imap::remote_key("INBOX", 42, 7);
+    let all_key = imap::remote_key(target, 99, 12);
+    let mut m = json!({"folder":target,"subject":"Trip","internetMessageId":"<same@example.test>",
+        "receivedDateTime":"2026-12-01T10:00:00Z"});
+    store.merge_remote(&a, &all_key, &m, &[]).unwrap();
+    let dest = store.remote_id(&a, &all_key).unwrap().unwrap();
+    let rule = json!({"enabled":true,"conditions":[{"field":"subject","op":"equals","value":"Trip"}],
+        "actions":[{"type":"move","value":target}]});
+    m["folder"] = json!("INBOX");
+    store.merge_remote(&a, &inbox_key, &m, &[rule]).unwrap();
+    let source = store.remote_id(&a, &inbox_key).unwrap().unwrap();
+    assert_eq!(store.pending(&a).unwrap()[0].1["action"]["archiveAll"], true);
+    crate::jobs::drain(&store, &a, &store.config(&a).unwrap()).unwrap();
+    assert!(store.pending(&a).unwrap().is_empty());
+    assert!(store.record_if_present(&a, "Mail", &source).unwrap().is_none());
+    assert_eq!(store.remote_id(&a, &all_key).unwrap(), Some(dest));
+    assert!(state.lock().unwrap().commands.contains(&r#"UID SEARCH HEADER Message-ID "<same@example.test>""#.to_owned()));
+}
+
+#[test]
 fn imap_archive_falls_back_to_message_id_only_when_label_examine_is_refused() {
     for failure in ["examine", "disconnect"] {
         let cert = cert();

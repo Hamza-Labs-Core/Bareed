@@ -839,7 +839,7 @@ fn drain_tracking(
             }
             let t = transport.as_mut().unwrap();
             let m = s.record(account, "Mail", &id)?;
-            let archive = provider == "imap" && action_type == "move" && job["action"]["archiveAll"] == true;
+            let archive = crate::provider::imap::archive_move(config, &job["action"]);
             if archive || job["action"]["source"].is_string() {
                 job["action"]["messageId"] = m["internetMessageId"].clone();
             }
@@ -1908,26 +1908,25 @@ fn archive_inbox(s: &Store, account: &str, req: &Value) -> Result<Value> {
     let mut transport = None;
     let mut covered = 0;
     for id in req["messages"].as_array().ok_or("Select a message first.")? {
-        let Some(msg) = s.record_if_present(account, "Mail", id.as_str().ok_or("Invalid selection")?)? else { continue };
+        let id = id.as_str().ok_or("Invalid selection")?;
+        let Some(msg) = s.record_if_present(account, "Mail", id)? else { continue };
         if msg["pendingPurge"].is_string() {
             continue;
         }
-        // Starred can list any copy, including Inbox and All Mail. A known
-        // Inbox UID needs neither a header search nor a live connection.
-        let remote = if msg["folder"] == inbox {
-            required(&msg, "/remote")?
-        } else {
-            if transport.is_none() {
-                let mut t = Transport::open(s, &config, json!({"op":"queue"}))?;
-                checked(t.read()?)?;
-                transport = Some(t);
-            }
-            let t = transport.as_mut().unwrap();
-            t.write(&json!({"remote":msg["remote"],"action":{"type":"find inbox","messageId":msg["internetMessageId"]}}))?;
-            let found = checked(t.read()?)?;
-            if found["gone"] == true { continue; }
-            required(&found, "/remote")?
-        };
+        if msg["folder"] == inbox {
+            covered += usize::from(s.archive_inbox_id(account, id, &action)?);
+            continue;
+        }
+        if transport.is_none() {
+            let mut t = Transport::open(s, &config, json!({"op":"queue"}))?;
+            checked(t.read()?)?;
+            transport = Some(t);
+        }
+        let t = transport.as_mut().unwrap();
+        t.write(&json!({"remote":msg["remote"],"action":{"type":"find inbox","messageId":msg["internetMessageId"]}}))?;
+        let found = checked(t.read()?)?;
+        if found["gone"] == true { continue; }
+        let remote = required(&found, "/remote")?;
         if s.archive_inbox_copy(account, &remote, &msg, &action)? {
             covered += 1;
         }

@@ -1099,6 +1099,14 @@ fn archived(c: &mut Imap, target: &str, gmail_id: Option<u64>, action: &Value) -
     find_copy(c, target, gmail_id, action).unwrap_or_else(|_| json!({"gone":true}))
 }
 
+/// Older queued moves may predate the explicit All Mail marker.
+pub(crate) fn archive_move(config: &Value, action: &Value) -> bool {
+    config["provider"] == "imap" && action["type"] == "move"
+        && (action["archiveAll"] == true || config["folders"].as_array().is_some_and(|folders| {
+            folders.iter().any(|f| f["role"] == "all" && f["id"].is_string() && f["id"] == action["value"])
+        }))
+}
+
 /// Replays one queued local change on the server; returns the message's
 /// remote key afterwards (a move gives it a new one).
 pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emit: impl FnMut(&Value) -> Result<()>) -> Result<Value> {
@@ -1134,7 +1142,7 @@ pub fn apply(config: &Value, c: &mut Imap, remote: &str, action: &Value, mut emi
         return Ok(json!({"remote":remote}));
     }
     let timed = action["source"].is_string();
-    let archive = kind == "move" && config["provider"] == "imap" && action["archiveAll"] == true;
+    let archive = archive_move(config, action);
     if timed && action["source"] != folder {
         return locate(config, c, action);
     }

@@ -508,8 +508,13 @@ pub struct Store {
 pub(crate) struct AccountMeta {
     provider: Option<String>,
     sent_folders: BTreeSet<String>,
+    all_mail: BTreeSet<String>,
 }
 impl AccountMeta {
+    fn targets_all_mail(&self, action: &Value) -> bool {
+        self.provider.as_deref() == Some("imap")
+            && action["value"].as_str().is_some_and(|id| self.all_mail.contains(id))
+    }
     fn is_sent(&self, folder: &str) -> bool {
         folder.eq_ignore_ascii_case("sent")
             || folder.eq_ignore_ascii_case("sent items")
@@ -2825,15 +2830,15 @@ impl Store {
                 return AccountMeta::default();
             };
             let provider = Some(val(&cfg, "/provider")).filter(|p| !p.is_empty());
-            let sent_folders = cfg["folders"]
+            let folders = |role: &str| cfg["folders"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|f| val(f, "/role") == "sent")
+                .filter(|f| f["role"] == role)
                 .map(|f| val(f, "/id"))
                 .filter(|id| !id.is_empty())
                 .collect();
-            AccountMeta { provider, sent_folders }
+            AccountMeta { provider, sent_folders: folders("sent"), all_mail: folders("all") }
         })
     }
     /// Applies accumulated correspondent puts (in sorted RocksDB key order),
@@ -4988,10 +4993,36 @@ impl Store {
                 true
             };
             if should_queue {
-                ctx.queued.push((account.to_owned(), id.to_owned(), action.clone()));
+                let mut queued = action.clone();
+                // Older saved rules only carry the destination folder ID.
+                if action_type == "move" && self.account_meta(ctx, account).targets_all_mail(action) {
+                    queued["archiveAll"] = json!(true);
+                }
+                ctx.queued.push((account.to_owned(), id.to_owned(), queued));
             }
         }
         Ok(())
+    }
+    /// A Starred row can disappear or acquire a different UID after selection.
+    /// Recheck the selected local identity without creating a replacement.
+    pub(crate) fn archive_inbox_id(&self, account: &str, id: &str, action: &Value) -> Result<bool> {
+        self.retrying(|| {
+            let tx = self.tx();
+            let Some(row) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+                return Ok(false);
+            };
+            let old = self.unpack(&row)?;
+            if old["folder"] != action["inbox"] || old["pendingPurge"].is_string() {
+                return Ok(false);
+            }
+            let mut msg = old.clone();
+            let mut ctx = WriteBatchCtx::default();
+            self.apply_with(&tx, account, id, &mut msg, action, &mut ctx)?;
+            self.write_mail_with(&tx, account, id, Some(&old), &msg, &mut ctx)?;
+            self.flush_batch_ctx(&tx, &mut ctx)?;
+            self.commit(tx)?;
+            Ok(true)
+        })
     }
     /// A label search proved this Inbox UID exists. Queue against that
     /// identity even if the Inbox has not synced the message yet.
@@ -5752,7 +5783,8 @@ impl Store {
             let mut msg = self.unpack(&row.ok_or("Pending message disappeared")?)?;
             let old = val(&msg, "/remote");
             let dirty = key(&["dirty", account, id]);
-            let archive = p["action"]["type"] == "move" && p["action"]["archiveAll"] == true;
+            let archive = p["action"]["type"] == "move"
+                && (p["action"]["archiveAll"] == true || self.sync_meta(account).targets_all_mail(&p["action"]));
             let retire = archive && (remote.is_empty() || other.is_some());
             let edits = if retire {
                 self.archive_edits(&tx, account, id, k, other)?
@@ -5815,14 +5847,18 @@ impl Store {
                         }
                     }
                     ctx.queued.clear();
-                    let restore = last_move.and_then(|from_source| {
+                    if let Some(from_source) = last_move {
                         let (owner, timer) = if from_source { (&msg, source_wake) } else { (&existing, dest_wake) };
-                        timer.filter(|t| t["at"] == owner["wakeAt"] && merged["folder"] == owner["folder"])
-                    });
-                    if let Some(mut timer) = restore {
-                        merged["wakeAt"] = timer["at"].clone();
-                        timer["id"] = json!(dest);
-                        tx.put(Self::record_key(account, "wake", dest), self.pack(&timer))?;
+                        if merged["folder"] == owner["folder"] {
+                            if owner["wokeAt"].is_number() {
+                                merged["wokeAt"] = owner["wokeAt"].clone();
+                            }
+                            if let Some(mut timer) = timer.filter(|t| t["at"] == owner["wakeAt"]) {
+                                merged["wakeAt"] = timer["at"].clone();
+                                timer["id"] = json!(dest);
+                                tx.put(Self::record_key(account, "wake", dest), self.pack(&timer))?;
+                            }
+                        }
                     }
                     tx.put(self.move_mark(account, &merged, dest), b"")?;
                     if merged != existing {
@@ -6380,6 +6416,85 @@ mod conversation_write_tests {
         json!({"folder":"Inbox","subject":"Trip","isRead":false,"categories":[],"from":{"emailAddress":{"address":"a@x.test"}},
             "body":{"content":"Hi"},"receivedDateTime":format!("2026-12-10T{hour:02}:00:00Z"),
             "internetMessageId":own,"inReplyTo":parent,"references":parent})
+    }
+
+    #[test]
+    fn imap_archive_upgrades_pending_index_without_a_folder_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.save_config("a", &json!({"id":"a","provider":"imap"})).unwrap();
+        let mut m = mail("<trip@x>", "", 10);
+        store.merge_remote("a", "in", &m, &[]).unwrap();
+        m["folder"] = json!("All");
+        store.merge_remote("a", "all", &m, &[]).unwrap();
+        let id = store.remote_id("a", "in").unwrap().unwrap();
+        let dest = store.remote_id("a", "all").unwrap().unwrap();
+        store.mail_action("a", &dest, json!({"type":"mark read"})).unwrap();
+        store.forget_pending_index("a").unwrap();
+        assert!(!store.has_keys("folder-job", "a"));
+        drop(store);
+
+        let store = Store::open(dir.path()).unwrap();
+        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        let pending = store.pending("a").unwrap();
+        // Leave the first edit unacknowledged, just like a transient STORE failure.
+        store.ack_with_flags("a", &id, &pending[1].0, "all", &json!({"isRead":false})).unwrap();
+        store.merge_remote("a", "all", &m, &[]).unwrap();
+        assert_eq!(store.record("a", "Mail", &dest).unwrap()["isRead"], true);
+        store.ack("a", &dest, &pending[0].0, "all").unwrap();
+        assert!(!store.has_keys("dirty", "a"));
+        assert!(!store.has_keys("pending-message", "a"));
+        assert!(store.pending("a").unwrap().is_empty());
+    }
+
+    #[test]
+    fn imap_archive_starred_rechecks_local_id_after_prune_or_relocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let action = json!({"type":"move","value":"All","archiveAll":true,"inbox":"Inbox"});
+        let mut m = mail("<trip@x>", "", 10);
+        store.merge_remote("a", "old", &m, &[]).unwrap();
+        let picked = store.remote_id("a", "old").unwrap().unwrap();
+        store.remove_remote("a", "Inbox", "old").unwrap();
+        assert!(!store.archive_inbox_id("a", &picked, &action).unwrap());
+        assert!(store.remote_id("a", "old").unwrap().is_none());
+        assert!(store.pending("a").unwrap().is_empty());
+
+        store.merge_remote("a", "new", &m, &[]).unwrap();
+        let picked = store.remote_id("a", "new").unwrap().unwrap();
+        m["folder"] = json!("Work");
+        store.merge_remote("a", "new", &m, &[]).unwrap();
+        assert!(!store.archive_inbox_id("a", &picked, &action).unwrap());
+        assert!(store.pending("a").unwrap().is_empty());
+        // A move back into Inbox changed the UID but kept the selected ID.
+        store.mail_action("a", &picked, json!({"type":"move","value":"Inbox"})).unwrap();
+        store.ack("a", &picked, &store.pending("a").unwrap()[0].0, "latest").unwrap();
+        assert!(store.archive_inbox_id("a", &picked, &action).unwrap());
+        assert!(store.remote_id("a", "new").unwrap().is_none());
+        assert_eq!(store.record("a", "Mail", &picked).unwrap()["remote"], "latest");
+        assert_eq!(store.pending("a").unwrap()[0].1["message"], picked);
+    }
+
+    #[test]
+    fn imap_archive_replay_preserves_woke_at_from_last_mover() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut m = mail("<trip@x>", "", 10);
+        store.merge_remote("a", "in", &m, &[]).unwrap();
+        m["folder"] = json!("All");
+        store.merge_remote("a", "all", &m, &[]).unwrap();
+        let id = store.remote_id("a", "in").unwrap().unwrap();
+        let dest = store.remote_id("a", "all").unwrap().unwrap();
+        store.mail_action("a", &id, json!({"type":"move","value":"All","archiveAll":true})).unwrap();
+        store.mail_action("a", &dest, json!({"type":"move","value":"Inbox"})).unwrap();
+        store.mail_action("a", &dest, json!({"type":"snooze","inbox":"Inbox","value":"@snoozed","at":12345})).unwrap();
+        store.mail_action("a", &dest, json!({"type":"wake","inbox":"Inbox","at":12345,"now":12346})).unwrap();
+        store.ack("a", &id, &store.pending("a").unwrap()[0].0, "all").unwrap();
+        let row = store.record("a", "Mail", &dest).unwrap();
+        assert_eq!(row["folder"], "Inbox");
+        assert_eq!(row["wokeAt"], 12346);
+        assert!(row["wakeAt"].is_null());
+        assert!(store.due("a", "wake", i64::MAX).unwrap().is_empty());
     }
 
     #[test]
@@ -7317,20 +7432,18 @@ impl Store {
     }
     fn recover_folders(&self, a: &str) -> Result<()> {
         // Upgrade pre-index queues before any worker can settle a receipt.
-        if self.rows(key(&["folder-job", a])).next().is_some() {
-            for row in self.rows(key(&["pending", a])) {
-                let (k, raw) = row?;
-                let p = self.unpack(&raw)?;
-                if let Some(seq) = p["sequence"].as_u64() {
-                    let index = key(&[
-                        "pending-message",
-                        a,
-                        &val(&p, "/message"),
-                        &format!("{seq:016x}"),
-                    ]);
-                    if self.db.get(&index)?.is_none() {
-                        self.db.put(index, k)?;
-                    }
+        for row in self.rows(key(&["pending", a])) {
+            let (k, raw) = row?;
+            let p = self.unpack(&raw)?;
+            if let Some(seq) = p["sequence"].as_u64() {
+                let index = key(&[
+                    "pending-message",
+                    a,
+                    &val(&p, "/message"),
+                    &format!("{seq:016x}"),
+                ]);
+                if self.db.get(&index)?.is_none() {
+                    self.db.put(index, k)?;
                 }
             }
         }
