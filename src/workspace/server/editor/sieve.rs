@@ -1,4 +1,71 @@
 use super::*;
+pub(super) mod options;
+pub(super) fn requirements(mut s: String, caps: &str) -> Result<String> {
+    let ast = Script::parse(&s)?;
+    let mut required = ast.required();
+    for n in &ast.nodes {
+        if n.advanced {
+            continue;
+        }
+        for span in &n.args {
+            let tag = ast.source[span.clone()].to_ascii_lowercase();
+            let need = match tag.as_str() {
+                ":copy" | ":create" | ":regex" => extension(&tag),
+                ":seconds" if n.key == "vacation" => "vacation-seconds",
+                ":user" | ":detail" => "subaddress",
+                ":index" if n.key != "deleteheader" => "index",
+                ":list" => "extlists",
+                ":percent" => "spamtestplus",
+                _ => continue,
+            };
+            if available(need, caps) && !required.iter().any(|v| v.eq_ignore_ascii_case(need)) {
+                s.insert_str(0, &format!("require {};\r\n", quote(need)));
+                required.push(need.to_string())
+            }
+        }
+        for pair in n.args.windows(2) {
+            if ast.source[pair[0].clone()].eq_ignore_ascii_case(":comparator") {
+                let need = format!("comparator-{}", decode(&ast.source[pair[1].clone()]));
+                if available(&need, caps) && !required.iter().any(|v| v.eq_ignore_ascii_case(&need))
+                {
+                    s.insert_str(0, &format!("require {};\r\n", quote(&need)));
+                    required.push(need)
+                }
+            }
+        }
+    }
+    Ok(s)
+}
+fn siblings(ast: &Script, i: usize) -> &[usize] {
+    let Some(p) = ast.nodes.iter().find(|n| n.children.contains(&i)) else {
+        return &ast.roots;
+    };
+    match p.key.as_str() {
+        "if" | "elsif" => &p.children[1..],
+        "else" | "allof" | "anyof" => &p.children,
+        _ => &[],
+    }
+}
+fn movable(n: &Node) -> bool {
+    !matches!(n.key.as_str(), "require" | "if" | "elsif" | "else") && !n.advanced
+}
+pub(super) fn reorder(s: &str, i: usize, up: bool) -> Result<String> {
+    let ast = Script::parse(s)?;
+    let group = siblings(&ast, i);
+    let Some(pos) = group.iter().position(|id| *id == i) else {
+        return Ok(s.into());
+    };
+    let Some(j) = group.get(if up { pos.wrapping_sub(1) } else { pos + 1 }) else {
+        return Ok(s.into());
+    };
+    let (a, b) = (&ast.nodes[i.min(*j)], &ast.nodes[i.max(*j)]);
+    let mut out = s.to_owned();
+    if movable(a) && movable(b) {
+        out.replace_range(b.span.clone(), &s[a.span.clone()]);
+        out.replace_range(a.span.clone(), &s[b.span.clone()]);
+    }
+    Ok(out)
+}
 pub(super) fn initial(seed: &Value) -> String {
     let mut tests = vec![];
     for (path, test) in [
@@ -25,6 +92,14 @@ pub(super) fn initial(seed: &Value) -> String {
 }
 fn template(k: &str) -> String {
     match k {
+        "environment" => r#"environment :is "domain" """#.into(),
+        "valid_notify_method" => r#"valid_notify_method "mailto:""#.into(),
+        "notify_method_capability" => {
+            r#"notify_method_capability :is "mailto:" "online" "yes""#.into()
+        }
+        "valid_ext_list" => r#"valid_ext_list "urn:addrbook:default""#.into(),
+        "global" => r#"global "variable";"#.into(),
+        "expire" => "expire \"day\" \"1\";".into(),
         "address" | "envelope" => format!("{k} :is \"From\" \"\""),
         "header" => "header :contains \"Subject\" \"\"".into(),
         "exists" => "exists \"Subject\"".into(),
@@ -41,9 +116,7 @@ fn template(k: &str) -> String {
         "if" | "elsif" => format!("{k} exists \"Subject\" {{ keep; }}"),
         "else" => "else { keep; }".into(),
         "fileinto" | "redirect" | "reject" | "ereject" | "deleteheader" => format!("{k} \"\";"),
-        "vacation" => {
-            "vacation :days 7 :subject \"Away\" :from \"\" :addresses [\"\"] \"\";".into()
-        }
+        "vacation" => "vacation :days 7 \"\";".into(),
         "set" => "set \"variable\" \"\";".into(),
         "include" => "include :personal \"\";".into(),
         "addheader" => "addheader \"X-Label\" \"\";".into(),
@@ -193,6 +266,11 @@ impl Editor {
             }
             let mut h = field(&title, String::new());
             h.heading = true;
+            let group = siblings(&ast, i);
+            h.draggable = movable(n)
+                && group.contains(&i)
+                && group.iter().filter(|j| movable(&ast.nodes[**j])).count() > 1;
+            h.node_index = i as i32;
             let action = ACTIONS.split_whitespace().any(|k| k == n.key);
             let condition = TESTS.split_whitespace().any(|k| k == n.key) && n.key != "true";
             h.removable = action || condition;
@@ -207,8 +285,12 @@ impl Editor {
                     Binding::Heading
                 },
             );
+            let used = options::render(self, fields, ui, &ast, n, &indent);
             let mut tag = String::new();
             for (j, r) in n.args.iter().enumerate() {
+                if used[j] {
+                    continue;
+                }
                 let raw = &ast.source[r.clone()];
                 let value = decode(raw);
                 let mut choices = vec![];
@@ -231,7 +313,10 @@ impl Editor {
                         .map(|s| s.to_string())
                         .collect();
                     Token::Raw
-                } else if raw.starts_with("text:") {
+                } else if raw
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("text:"))
+                {
                     Token::Text
                 } else if raw.starts_with('"') {
                     Token::Quoted
@@ -241,6 +326,8 @@ impl Editor {
                 let last = j + 1 == n.args.len();
                 let label = if raw.starts_with(':') {
                     "Match type"
+                } else if n.key == "vacation" && !last {
+                    "Interval"
                 } else if n.key == "vacation" && last {
                     "Message"
                 } else if tag.starts_with(':')
@@ -250,7 +337,21 @@ impl Editor {
                     )
                 {
                     &tag[1..]
-                } else if n.key == "fileinto" {
+                } else if n.key == "set" && !last {
+                    "Variable"
+                } else if n.key == "date" && j + 3 == n.args.len() || n.key == "exists" {
+                    "Header"
+                } else if matches!(n.key.as_str(), "date" | "currentdate") && j + 2 == n.args.len()
+                {
+                    choices = [
+                        "year", "month", "day", "date", "julian", "hour", "minute", "second",
+                        "time", "iso8601", "std11", "zone", "weekday",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                    "Date part"
+                } else if n.key == "fileinto" || n.key == "mailboxexists" {
                     "Folder"
                 } else if n.key == "redirect" {
                     "Address"
@@ -261,7 +362,7 @@ impl Editor {
                 } else {
                     "Value"
                 };
-                if n.key == "fileinto" && last {
+                if matches!(n.key.as_str(), "fileinto" | "mailboxexists") && last {
                     choices = a
                         .folders
                         .iter()
@@ -294,9 +395,11 @@ impl Editor {
             ("Conditions", TESTS),
             ("Actions", ACTIONS),
             ("Group", "if elsif else"),
-            ("Options", ":copy :create"),
         ] {
             for key in items.split_whitespace().filter(|k| available(k, &caps)) {
+                if self.caps["proton"] == true && matches!(key, "global" | "include") {
+                    continue;
+                }
                 options.push(format!(
                     "{} · {}",
                     tr(ui, group),
@@ -328,6 +431,20 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn server_rules_reorder_siblings_only() {
+        let source = "if allof (true, /* second */ false) { keep; stop; }";
+        let swapped = reorder(source, 2, false).unwrap();
+        assert_eq!(
+            swapped,
+            "if allof (false, /* second */ true) { keep; stop; }"
+        );
+        assert_eq!(
+            reorder(&swapped, 4, false).unwrap(),
+            "if allof (false, /* second */ true) { stop; keep; }"
+        );
+        assert_eq!(reorder(source, 4, true).unwrap(), source);
+    }
     #[test]
     fn server_rules_add_require_once_and_preserve_comments() {
         let script = "# before\nif header :is \"From\" \"hello\" { /* keep */ stop; }";

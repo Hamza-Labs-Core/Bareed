@@ -18,6 +18,7 @@ enum Binding {
     Token(Range<usize>, Token),
     Heading,
     Condition(usize),
+    Option(sieve::options::OptionField),
     Add(Vec<(String, String)>),
     Target(Vec<usize>),
 }
@@ -31,6 +32,18 @@ enum Token {
 }
 fn friendly(key: &str) -> String {
     match key {
+        "valid_notify_method" => "Valid notification method".into(),
+        "notify_method_capability" => "Notification capability".into(),
+        "valid_ext_list" => "Valid external list".into(),
+        "currentdate" => "Current date".into(),
+        "hasflag" => "Has flag".into(),
+        "mailboxexists" => "Folder exists".into(),
+        "spamtest" => "Spam score".into(),
+        "virustest" => "Virus score".into(),
+        "addheader" => "Add header".into(),
+        "deleteheader" => "Remove header".into(),
+        "ereject" => "Reject during delivery".into(),
+        "set" => "Set variable".into(),
         "fileinto" | "moveToFolder" => "Move to folder".into(),
         "copyToFolder" => "Copy to folder".into(),
         "vacation" => "Auto-reply".into(),
@@ -253,7 +266,7 @@ pub(super) fn summary(r: &Value, a: &Account, ui: &Desktop) -> String {
 fn source(r: &Value) -> &str {
     r["script"]
         .as_str()
-        .or_else(|| r["Script"].as_str())
+        .or_else(|| r["Sieve"].as_str())
         .unwrap_or("")
 }
 impl Editor {
@@ -268,7 +281,7 @@ impl Editor {
                 let v = &self.draft[group][k];
                 let mut title = format!("{} · {}", tr(ui, &friendly(group)), tr(ui, &friendly(k)));
                 if k == "withinSizeRange" {
-                    title.push_str(" (KB)")
+                    title.push_str(&format!(" ({})", tr(ui, "KB")))
                 }
                 if v.is_null() || v == false || v.as_array().is_some_and(Vec::is_empty) {
                     add.push((group.to_string(), k.to_string()));
@@ -344,6 +357,11 @@ impl Editor {
                     }
                 }
                 Binding::Condition(index) if remove => remove_condition = Some(*index),
+                Binding::Option(opt) if opt.span.start >= removed_end => {
+                    if let Some(text) = opt.change(f)? {
+                        edits.push((opt.span.clone(), text))
+                    }
+                }
                 Binding::Token(span, kind) => {
                     if span.start < removed_end || f.heading && !remove {
                         continue;
@@ -420,6 +438,7 @@ impl Editor {
             }
         } else {
             let mut s = source(&self.draft).to_owned();
+            edits.sort_by_key(|(span, _)| (span.start, span.end));
             for (span, text) in edits.into_iter().rev() {
                 s.replace_range(span, &text)
             }
@@ -429,18 +448,17 @@ impl Editor {
             if let Some((_, key)) = add {
                 s = sieve::insert(&s, target, &key, &val(&self.caps, "/sieve"))?
             }
-            let parsed = Script::parse(&s)?;
-            if parsed
-                .nodes
-                .iter()
-                .any(|n| parsed.args(n).iter().any(|arg| arg == ":regex"))
-                && !parsed.required().iter().any(|r| r == "regex")
-                && available(":regex", &val(&self.caps, "/sieve"))
+            if s != source(&self.draft) {
+                s = sieve::requirements(s, &val(&self.caps, "/sieve"))?;
+            }
+            if let Some((dir, index)) = action
+                .split_once(' ')
+                .filter(|(d, _)| matches!(*d, "Up" | "Down"))
             {
-                s.insert_str(0, "require \"regex\";\r\n");
+                s = sieve::reorder(&s, index.parse()?, dir == "Up")?;
             }
             self.draft[if a.provider == "proton-native" {
-                "Script"
+                "Sieve"
             } else {
                 "script"
             }] = json!(s)
@@ -466,7 +484,7 @@ impl Workspace {
             ui.set_rule_error(tr(ui, &err.to_string()).into());
             return None;
         }
-        if e.caps["singleActive"] != true {
+        if e.caps["sieve"].as_str().is_none() {
             return None;
         }
         Some(
@@ -492,7 +510,14 @@ impl Workspace {
         {
             let e = self.server.editor.as_ref().unwrap();
             let script = source(&e.draft);
-            if let Some(i)=e.bindings.iter().position(|b|matches!(b,Binding::Token(span,_) if script[..span.start].bytes().filter(|b|*b==b'\n').count()+1==line)){
+            if let Some(i) = e.bindings.iter().position(|b| {
+                let at = match b {
+                    Binding::Token(span, _) => span.start,
+                    Binding::Option(opt) => opt.span.start,
+                    _ => return false,
+                };
+                script[..at].bytes().filter(|b| *b == b'\n').count() + 1 == line
+            }) {
                 ui.set_rule_error_index(i as i32)
             }
         }
@@ -520,6 +545,12 @@ impl Workspace {
             .iter()
             .find(|a| a.id == id)
             .ok_or("Account missing")?;
+        if a.provider == "proton-native"
+            && matches!(action, "Edit" | "Duplicate")
+            && !before["Sieve"].is_string()
+        {
+            return Err(tr(ui, "Proton did not return this filter's Sieve source.").into());
+        }
         let mut draft = before.clone();
         let create = matches!(action, "New" | "Duplicate");
         if create {
@@ -528,7 +559,7 @@ impl Workspace {
                     "outlook" => {
                         json!({"displayName":"","conditions":if seed.is_object(){seed}else{json!({"subjectContains":[""]})},"actions":{"markAsRead":true}})
                     }
-                    "proton-native" => json!({"Name":"","Script":sieve::initial(&seed)}),
+                    "proton-native" => json!({"Name":"","Sieve":sieve::initial(&seed)}),
                     _ => json!({"id":"","script":sieve::initial(&seed)}),
                 }
             } else {
@@ -603,7 +634,7 @@ impl Workspace {
             } else {
                 e.sieve(&mut fields, a, ui)?
             }
-            let buttons: &[&str] = if e.caps["singleActive"] == true {
+            let buttons: &[&str] = if e.caps["sieve"].is_string() {
                 &["Cancel", "Add", "Test rule", "Check", "Save"]
             } else {
                 &["Cancel", "Add", "Test rule", "Save"]
@@ -641,7 +672,11 @@ impl Workspace {
             .ok_or("Account missing")?;
         if e.kind != "delete" {
             e.collect(&self.fields, a, action)?;
-            if action == "Add" || action.starts_with("Remove ") {
+            if action == "Add"
+                || action.starts_with("Remove ")
+                || action.starts_with("Up ")
+                || action.starts_with("Down ")
+            {
                 self.show_server_editor(e, ui)?;
                 return Ok(None);
             }
@@ -673,9 +708,12 @@ impl Workspace {
                 for group in ["conditions", "exceptions", "actions"] {
                     for (k, v) in e.draft[group].as_object().into_iter().flatten() {
                         if v == &json!([""]) || v == "" {
-                            return Err(
-                                format!("{} · {}", tr(ui, "Enter a value"), friendly(k)).into()
-                            );
+                            return Err(format!(
+                                "{} · {}",
+                                tr(ui, "Enter a value"),
+                                tr(ui, &friendly(k))
+                            )
+                            .into());
                         }
                     }
                 }
@@ -688,7 +726,7 @@ impl Workspace {
             patch
                 .as_object_mut()
                 .ok_or("Invalid rule")?
-                .retain(|k, v| *v != e.before[k] || matches!(k.as_str(), "script" | "Script"));
+                .retain(|k, v| *v != e.before[k] || matches!(k.as_str(), "script" | "Sieve"));
             for group in ["actions", "conditions", "exceptions"] {
                 if let Some(o) = patch.get_mut(group).and_then(Value::as_object_mut) {
                     o.retain(|k, v| *v != e.before[group][k])

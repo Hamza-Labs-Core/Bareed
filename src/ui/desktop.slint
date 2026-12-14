@@ -7,7 +7,7 @@ export struct Row { title: string, subtitle: string, meta: string, unread: bool,
 // One message of the conversation in the reading pane, other than the one shown in full.
 export struct ThreadItem { sender: string, info: string, preview: string, text: string, open: bool, unread: bool }
 export struct Nav { name: string, icon-index: int }
-export struct Field { label: string, value: string, secret: bool, multiline: bool, choices:[string], suggestions:[string], heading:bool, removable:bool, advanced:bool }
+export struct Field { label: string, value: string, secret: bool, multiline: bool, choices:[string], suggestions:[string], heading:bool, removable:bool, advanced:bool, draggable:bool, node-index:int }
 export struct CalDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
 export struct CalCol { label: string, sublabel: string, date-label: string, today: bool, selected: bool }
@@ -492,6 +492,34 @@ component ThreadCard inherits Rectangle {
         if item.open: Text { text:item.text; color:Colors.body; font-size:13px; wrap:word-wrap; }
     }
 }
+component RuleGrip inherits FocusScope {
+    width:24px;
+    height:22px;
+    callback shift(bool);
+    accessible-role:button;
+    accessible-label:@tr("Drag to reorder or use the arrow keys");
+    key-pressed(e)=>{
+        if e.text==Key.UpArrow || e.text==Key.DownArrow {root.shift(e.text==Key.UpArrow);return accept;}
+        return reject;
+    }
+    Rectangle {
+        background:root.has-focus ? Colors.edge : transparent;
+        border-radius:3px;
+        for dot[i] in 6: Rectangle {
+            x:8px + mod(i,2) * 6px;
+            y:4px + floor(i / 2) * 5px;
+            width:3px;height:3px;border-radius:2px;background:Colors.muted;
+        }
+    }
+    rule-handle := TouchArea {
+        mouse-cursor:grab;
+        pointer-event(e)=>{
+            if e.kind==PointerEventKind.down {root.focus();}
+            if e.kind==PointerEventKind.up && abs(self.mouse-y - self.pressed-y)>8px {root.shift(self.mouse-y < self.pressed-y);}
+        }
+    }
+}
+
 export component Desktop inherits Window {
     no-frame: true; title: "Bareed"; preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
@@ -532,7 +560,116 @@ export component Desktop inherits Window {
     in property <bool> ribbon-virtual;
     in-out property <bool> rtl;
     in property <bool> can-create-rule;
+    in property <bool> rule-arabic;
     public pure function rule-tr(key:string) -> string {
+        if key == "Inbox missing" { return @tr("Inbox missing"); }
+        if key == "Missing condition group" { return @tr("Missing condition group"); }
+        if key == "Proton did not return this filter's Sieve source." { return @tr("Proton did not return this filter's Sieve source."); }
+        if root.rule-arabic && key == "Equals" { return @tr("يساوي"); }
+        if root.rule-arabic && key == "Contains" { return @tr("يحتوي على"); }
+        if root.rule-arabic && key == "Wildcard" { return @tr("مطابقة النمط"); }
+        if root.rule-arabic && key == "Regular expression" { return @tr("تعبير نمطي"); }
+        if key == "Add header" { return @tr("Add header"); }
+        if key == "Contains" { return @tr("Contains"); }
+        if key == "Current date" { return @tr("Current date"); }
+        if key == "Date part" { return @tr("Date part"); }
+        if key == "Detail" { return @tr("Detail"); }
+        if key == "Domain" { return @tr("Domain"); }
+        if key == "Equals" { return @tr("Equals"); }
+        if key == "Folder exists" { return @tr("Folder exists"); }
+        if key == "Full address" { return @tr("Full address"); }
+        if key == "Has flag" { return @tr("Has flag"); }
+        if key == "In list" { return @tr("In list"); }
+        if key == "KB" { return @tr("KB"); }
+        if key == "Local part" { return @tr("Local part"); }
+        if key == "Notification capability" { return @tr("Notification capability"); }
+        if key == "Personal" { return @tr("Personal"); }
+        if key == "Raw content" { return @tr("Raw content"); }
+        if key == "Regular expression" { return @tr("Regular expression"); }
+        if key == "Reject during delivery" { return @tr("Reject during delivery"); }
+        if key == "Remove header" { return @tr("Remove header"); }
+        if key == "Set variable" { return @tr("Set variable"); }
+        if key == "Spam score" { return @tr("Spam score"); }
+        if key == "Text" { return @tr("Text"); }
+        if key == "User" { return @tr("User"); }
+        if key == "Valid external list" { return @tr("Valid external list"); }
+        if key == "Valid notification method" { return @tr("Valid notification method"); }
+        if key == "Variable" { return @tr("Variable"); }
+        if key == "Virus score" { return @tr("Virus score"); }
+        if key == "Wildcard" { return @tr("Wildcard"); }
+        if root.rule-arabic && key == "If" { return @tr("إذا"); }
+        if root.rule-arabic && key == "All of" { return @tr("كل الشروط"); }
+        if root.rule-arabic && key == "Any of" { return @tr("أي شرط"); }
+        if root.rule-arabic && key == "Edit server rule" { return @tr("تعديل قاعدة الخادم"); }
+        if root.rule-arabic && key == "New server rule" { return @tr("قاعدة خادم جديدة"); }
+        if root.rule-arabic && key == "Subject contains" { return @tr("يحتوي الموضوع على"); }
+        if root.rule-arabic && key == "Header" { return @tr("الترويسة"); }
+        if root.rule-arabic && key == "Value" { return @tr("القيمة"); }
+        if root.rule-arabic && key == "Match type" { return @tr("نوع المطابقة"); }
+        if root.rule-arabic && key == "Comparator" { return @tr("طريقة المقارنة"); }
+        if root.rule-arabic && key == "Move to folder" { return @tr("نقل إلى مجلد"); }
+        if root.rule-arabic && key == "Folder" { return @tr("المجلد"); }
+        if root.rule-arabic && key == "Exists" { return @tr("موجود"); }
+        if root.rule-arabic && key == "Save" { return @tr("حفظ"); }
+        if root.rule-arabic && key == "Check" { return @tr("تحقق"); }
+        if root.rule-arabic && key == "Test rule" { return @tr("اختبار القاعدة"); }
+        if root.rule-arabic && key == "Add" { return @tr("إضافة"); }
+        if root.rule-arabic && key == "Cancel" { return @tr("إلغاء"); }
+        if root.rule-arabic && key == "Add to" { return @tr("إضافة إلى"); }
+        if root.rule-arabic && key == "Add condition or action" { return @tr("إضافة شرط أو إجراء"); }
+        if root.rule-arabic && key == "Copy" { return @tr("نسخ"); }
+        if root.rule-arabic && key == "Create missing folder" { return @tr("إنشاء المجلد المفقود"); }
+        if root.rule-arabic && key == "On" { return @tr("مفعّل"); }
+        if root.rule-arabic && key == "Off" { return @tr("معطّل"); }
+        if root.rule-arabic && key == "Stop" { return @tr("توقف"); }
+        if root.rule-arabic && key == "Rule name" { return @tr("اسم القاعدة"); }
+        if root.rule-arabic && key == "Conditions" { return @tr("الشروط"); }
+        if root.rule-arabic && key == "Actions" { return @tr("الإجراءات"); }
+        if root.rule-arabic && key == "Address" { return @tr("العنوان"); }
+        if root.rule-arabic && key == "Subject" { return @tr("الموضوع"); }
+        if root.rule-arabic && key == "From" { return @tr("من"); }
+        if root.rule-arabic && key == "Auto-reply" { return @tr("رد تلقائي"); }
+        if root.rule-arabic && key == "Message" { return @tr("الرسالة"); }
+        if root.rule-arabic && key == "End of script" { return @tr("نهاية البرنامج"); }
+        if root.rule-arabic && key == "Server rules" { return @tr("قواعد الخادم"); }
+        if root.rule-arabic && key == "Bareed rules" { return @tr("قواعد بريد"); }
+        if key == "Address part" { return @tr("Address part"); }
+        if key == "Addresses" { return @tr("Addresses"); }
+        if key == "Body format" { return @tr("Body format"); }
+        if key == "Comparator" { return @tr("Comparator"); }
+        if key == "Content types" { return @tr("Content types"); }
+        if key == "Days" { return @tr("Days"); }
+        if key == "Environment" { return @tr("Environment"); }
+        if key == "Escape wildcards" { return @tr("Escape wildcards"); }
+        if key == "Expire" { return @tr("Expire"); }
+        if key == "Global" { return @tr("Global"); }
+        if key == "Handle" { return @tr("Handle"); }
+        if key == "Index" { return @tr("Index"); }
+        if key == "Interval" { return @tr("Interval"); }
+        if key == "Interval unit" { return @tr("Interval unit"); }
+        if key == "Invalid option" { return @tr("Invalid option"); }
+        if key == "Last" { return @tr("Last"); }
+        if key == "Length" { return @tr("Length"); }
+        if key == "Location" { return @tr("Location"); }
+        if key == "Lowercase" { return @tr("Lowercase"); }
+        if key == "Lowercase first" { return @tr("Lowercase first"); }
+        if key == "MIME" { return @tr("MIME"); }
+        if key == "Notify_method_capability" { return @tr("Notify_method_capability"); }
+        if key == "Once" { return @tr("Once"); }
+        if key == "Optional" { return @tr("Optional"); }
+        if key == "Original zone" { return @tr("Original zone"); }
+        if key == "Percent" { return @tr("Percent"); }
+        if key == "Seconds" { return @tr("Seconds"); }
+        if key == "Subject" { return @tr("Subject"); }
+        if key == "Time zone" { return @tr("Time zone"); }
+        if key == "Unexpire" { return @tr("Unexpire"); }
+        if key == "Unique ID" { return @tr("Unique ID"); }
+        if key == "Uppercase" { return @tr("Uppercase"); }
+        if key == "Uppercase first" { return @tr("Uppercase first"); }
+        if key == "Valid_ext_list" { return @tr("Valid_ext_list"); }
+        if key == "Valid_notify_method" { return @tr("Valid_notify_method"); }
+        if key == "needs message body" { return @tr("needs message body"); }
+        if key == "requires server data" { return @tr("requires server data"); }
         if key == "Reconnect" { return @tr("Reconnect"); }
         if key == "Account missing" { return @tr("Account missing"); }
         if key == "Actions" { return @tr("Actions"); }
@@ -2365,17 +2502,20 @@ export component Desktop inherits Window {
         Rectangle {background:#0006; TouchArea {}
         Rectangle { width:min(580px,parent.width - 60px);height:min(root.form-height,parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
             VerticalLayout{padding:20px;spacing:10px;
-                Label{text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
+                Label{horizontal-alignment:root.rtl ? right : left;text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
                 ScrollView {content-width:self.width;vertical-stretch:1;
                     VerticalLayout{spacing:8px;alignment:start;
-                        for field[i] in root.fields: VerticalLayout{spacing:3px;
+                        for field[i] in root.fields: VerticalLayout{spacing:3px;padding-right:root.mode=="Rules" ? 10px : 0px;
                             HorizontalLayout {
+                                if field.removable && root.rtl: Action {height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
+                                if field.draggable && !root.rtl: RuleGrip { shift(up)=>{root.submit((up ? "Up " : "Down ") + field.node-index);} }
                                 Label{text:field.label;color:field.advanced || field.heading ? Colors.accent : Colors.body;height:22px;horizontal-stretch:1;horizontal-alignment: root.rtl ? right : left;}
-                                if field.removable: Action {height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
+                                if field.draggable && root.rtl: RuleGrip { shift(up)=>{root.submit((up ? "Up " : "Down ") + field.node-index);} }
+                                if field.removable && !root.rtl: Action {height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
                             }
-                            if field.choices.length==0 && !field.multiline && !field.heading && field.suggestions.length==0: LineEdit{text:field.value;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
+                            if field.choices.length==0 && !field.multiline && !field.heading && field.suggestions.length==0: LineEdit{horizontal-alignment:root.rtl ? right : left;text:field.value;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
                             if field.suggestions.length>0: VerticalLayout {
-                                input := LineEdit {text:field.value;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
+                                input := LineEdit {horizontal-alignment:root.rtl ? right : left;text:field.value;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
                                 if input.has-focus: HorizontalLayout {alignment:start;
                                     for suggestion[j] in root.rule-suggestions(field.suggestions,input.text): HorizontalLayout {
                                         if j < 4: Action {text:suggestion; height:24px;trigger=>{input.text=suggestion;root.change-field(i,suggestion);}}
@@ -2388,13 +2528,24 @@ export component Desktop inherits Window {
                             }
                             if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
                             if i==root.rule-error-index && root.rule-error!="": Label {text:root.rule-error;color:Colors.accent;wrap:word-wrap;}
-                            if field.choices.length>0: ComboBox {
+                            if field.choices.length>0: Rectangle {
+                                preferred-height:root.mode=="Rules" ? 32px : picker.preferred-height;
+                                picker := ComboBox {
+                                width:parent.width;
                                 model: field.choices;
                                 accessible-label: field.label;
                                 property <string> shown-value: field.value;
                                 current-value: self.shown-value;
                                 changed shown-value => { self.current-value = self.shown-value; }
                                 selected(s) => { root.change-field(i,s); }
+                                }
+                                // Keep the native combo's popup, focus, keyboard and accessibility.
+                                if root.mode=="Rules" || root.rtl: Rectangle {
+                                    x:2px;y:2px;width:parent.width - 4px;height:parent.height - 4px;
+                                    background:Colors.paper;
+                                    Image {x:root.rtl ? 8px : parent.width - 22px;width:14px;height:14px;source:@image-url("icons/drop.svg");colorize:Colors.muted;}
+                                    Label {x:root.rtl ? 28px : 9px;width:parent.width - 37px;text:picker.current-value;horizontal-alignment:root.rtl ? right : left;overflow:elide;}
+                                }
                             }
                         }
                         if root.form-attach: VerticalLayout {spacing:5px;
@@ -2452,7 +2603,10 @@ export component Desktop inherits Window {
                     }
                 }
                 if root.sign-in-status!="" || root.status!="": Label{text:root.sign-in-status!="" ? root.sign-in-status : root.status;color:Colors.muted;wrap:word-wrap;}
-                HorizontalLayout{alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:root.rule-tr(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                HorizontalLayout{alignment:root.rtl ? start : end;spacing:8px;for item[i] in root.form-actions: Action{
+                    property <int> index:root.rtl ? root.form-actions.length - 1 - i : i;
+                    property <string> action:root.form-actions[index];
+                    text:root.rule-tr(action);primary:root.form == "Google" ? index == 1 : index == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
             }
         }
     } }

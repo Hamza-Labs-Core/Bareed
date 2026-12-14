@@ -83,6 +83,7 @@ fn local_match_preview() {
 // https://www.fastmail.help/hc/en-us/articles/360058753794-Sieve-examples
 // https://doc.dovecot.org/main/howto/sieve.html
 // https://proton.me/support/sieve-advanced-custom-filters
+// Generated spam guard: https://www.reddit.com/r/ProtonMail/comments/1vjz2c4/
 #[test]
 fn completion_real_world_roundtrip() {
     for (name,script) in [
@@ -168,4 +169,34 @@ fn completion_nested_variables() {
             "{script}"
         );
     }
+}
+
+#[test]
+fn completion_graph_preview() {
+    use crate::server_rules::outcome;
+    let mail = json!({"ruleMailbox":"user@example.org","toRecipients":[{"emailAddress":{"address":"USER@example.org"}}],"subject":"hello","ruleHeaders":[["Auto-Submitted","auto-replied"],["X-Project","apollo"]]});
+    for condition in [
+        json!({"sentOnlyToMe":true}),
+        json!({"sentToMe":true}),
+        json!({"sentToOrCcMe":true}),
+        json!({"headerContains":["apollo"]}),
+        json!({"isAutomaticReply":true}),
+    ] {
+        assert_eq!(
+            outcome(&json!({"conditions":condition}), &mail),
+            Ok(true),
+            "{condition}"
+        );
+    }
+    assert_eq!(
+        outcome(&json!({"conditions":{"bodyContains":["hello"]}}), &mail),
+        Err("body")
+    );
+    assert_eq!(
+        outcome(
+            &json!({"conditions":{"bodyOrSubjectContains":["hello"]}}),
+            &mail
+        ),
+        Ok(true)
+    );
 }

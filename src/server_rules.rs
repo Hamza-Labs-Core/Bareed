@@ -77,8 +77,8 @@ pub fn prefill(m: &Value) -> Value {
     }
     p
 }
-pub const TESTS:&str="address header envelope exists size allof anyof not body date currentdate string mailboxexists spamtest virustest duplicate true false hasflag";
-pub const ACTIONS:&str="fileinto redirect discard keep reject ereject vacation addflag setflag removeflag set include return addheader deleteheader notify stop";
+pub const TESTS:&str="environment valid_notify_method notify_method_capability valid_ext_list address header envelope exists size allof anyof not body date currentdate string mailboxexists spamtest virustest duplicate true false hasflag";
+pub const ACTIONS:&str="global expire unexpire fileinto redirect discard keep reject ereject vacation addflag setflag removeflag set include return addheader deleteheader notify stop";
 pub fn extension(key: &str) -> &str {
     match key {
         "addflag" | "setflag" | "removeflag" | "hasflag" => "imap4flags",
@@ -86,7 +86,11 @@ pub fn extension(key: &str) -> &str {
         "mailboxexists" | ":create" => "mailbox",
         "currentdate" => "date",
         "addheader" | "deleteheader" => "editheader",
-        "notify" => "enotify",
+        "notify" | "valid_notify_method" | "notify_method_capability" => "enotify",
+        "valid_ext_list" => "extlists",
+        "global" => "include",
+        "expire" | "unexpire" => "vnd.proton.expire",
+        ":seconds" => "vacation-seconds",
         "return" => "include",
         ":copy" => "copy",
         ":regex" => "regex",
@@ -110,6 +114,9 @@ pub struct Node {
     pub span: Range<usize>,
     pub depth: usize,
     pub args: Vec<Range<usize>>,
+    /// One range per operand. Keep list boundaries even for adjacent lists.
+    pub operands: Vec<Range<usize>>,
+    pub operand_spans: Vec<Range<usize>>,
     pub advanced: bool,
     pub children: Vec<usize>,
 }
@@ -127,7 +134,7 @@ pub fn decode(s: &str) -> String {
         s[1..s.len() - 1]
             .replace("\\\"", "\"")
             .replace("\\\\", "\\")
-    } else if s.starts_with("text:") {
+    } else if s.get(..5).is_some_and(|t| t.eq_ignore_ascii_case("text:")) {
         s.split_once('\n')
             .map_or("", |(_, v)| v)
             .trim_end_matches(['\r', '\n'])
@@ -157,7 +164,10 @@ fn lex(s: &str) -> Result<Vec<Range<usize>>> {
             i += 4 + s[i + 2..].find("*/").ok_or("Unclosed comment")?;
             continue;
         }
-        if s[i..].starts_with("text:") {
+        if s[i..]
+            .get(..5)
+            .is_some_and(|t| t.eq_ignore_ascii_case("text:"))
+        {
             i += s[i..].find('\n').ok_or("Missing text body")? + 1;
             loop {
                 let end = i + s[i..].find('\n').ok_or("Missing dot after text")?;
@@ -291,6 +301,8 @@ impl Parser<'_> {
             span: start..start,
             depth: d,
             args: vec![],
+            operands: vec![],
+            operand_spans: vec![],
             children: vec![],
             advanced,
         });
@@ -300,6 +312,8 @@ impl Parser<'_> {
             children.push(self.node(d + 1, true)?)
         } else if key != "else" {
             while !matches!(self.peek(), "" | ";" | "{" | "}" | "," | ")" | "(") {
+                let start = args.len();
+                let operand_start = self.t[self.i].start;
                 if self.eat("[") {
                     loop {
                         if matches!(self.peek(), "" | "," | "]") {
@@ -316,6 +330,10 @@ impl Parser<'_> {
                     args.push(self.t[self.i].clone());
                     self.i += 1
                 }
+                self.nodes[idx].operands.push(start..args.len());
+                self.nodes[idx]
+                    .operand_spans
+                    .push(operand_start..self.t[self.i - 1].end);
             }
             if self.eat("(") {
                 loop {
@@ -387,11 +405,27 @@ impl Script {
 fn contains(s: &str, q: &str) -> bool {
     s.to_lowercase().contains(&q.to_lowercase())
 }
-fn graph_match(c: &Value, m: &Value, any: bool) -> Option<bool> {
-    let mut uncertain = false;
+fn graph_match(c: &Value, m: &Value, any: bool) -> std::result::Result<bool, &'static str> {
+    let mut pending = Ok(!any);
     let from = val(m, "/from/emailAddress/address");
     let subject = val(m, "/subject");
-    let body = val(m, "/body/content");
+    let body = m["body"]["content"].as_str();
+    let mailbox = val(m, "/ruleMailbox");
+    let to = evaluate::headers(m, "To")
+        .iter()
+        .flat_map(|s| evaluate::addresses(s, ":all"))
+        .collect::<Vec<_>>();
+    let cc = evaluate::headers(m, "Cc")
+        .iter()
+        .flat_map(|s| evaluate::addresses(s, ":all"))
+        .collect::<Vec<_>>();
+    let to_me = to.iter().any(|x| x.eq_ignore_ascii_case(&mailbox));
+    let cc_me = cc.iter().any(|x| x.eq_ignore_ascii_case(&mailbox));
+    let has = |header: &str, value: &str| {
+        evaluate::headers(m, header)
+            .iter()
+            .any(|s| contains(s, value))
+    };
     for (k, v) in c.as_object().into_iter().flatten() {
         if v.is_null() || v == false || v.as_array().is_some_and(Vec::is_empty) {
             continue;
@@ -402,144 +436,122 @@ fn graph_match(c: &Value, m: &Value, any: bool) -> Option<bool> {
         };
         let result = match k.as_str() {
             "subjectContains" => find(&subject),
-            "senderContains" => find(&from),
-            "bodyContains" => find(&body),
-            "bodyOrSubjectContains" => find(&subject) || find(&body),
+            "senderContains" => find(&from) || find(&val(m, "/sender/emailAddress/address")),
+            "bodyOrSubjectContains" if find(&subject) => true,
+            "bodyContains" | "bodyOrSubjectContains" => match body {
+                Some(s) => find(s),
+                None => {
+                    pending = Err("body");
+                    continue;
+                }
+            },
             "fromAddresses" => v
-                .as_array()?
-                .iter()
+                .as_array()
+                .into_iter()
+                .flatten()
                 .any(|x| val(x, "/emailAddress/address").eq_ignore_ascii_case(&from)),
-            "sentToAddresses" => m["toRecipients"].as_array()?.iter().any(|r| {
-                v.as_array().is_some_and(|a| {
-                    a.iter().any(|x| {
-                        val(x, "/emailAddress/address")
-                            .eq_ignore_ascii_case(&val(r, "/emailAddress/address"))
-                    })
-                })
+            "sentToAddresses" => v.as_array().into_iter().flatten().any(|x| {
+                to.iter()
+                    .chain(&cc)
+                    .any(|r| val(x, "/emailAddress/address").eq_ignore_ascii_case(r))
             }),
-            "recipientContains" => m["toRecipients"]
-                .as_array()?
-                .iter()
-                .any(|x| find(&val(x, "/emailAddress/address"))),
-            "headerContains" if m["listIdValue"].as_str().is_some_and(find) => true,
-            "headerContains" if m["internetMessageHeaders"].is_array() => {
-                find(&m["internetMessageHeaders"].to_string())
+            "recipientContains" => to.iter().chain(&cc).any(|r| find(r)),
+            "sentToMe" => to_me,
+            "sentCcMe" => cc_me,
+            "sentOnlyToMe" => to_me && to.len() == 1 && cc.is_empty(),
+            "sentToOrCcMe" => to_me || cc_me,
+            "notSentToMe" => !to_me,
+            "headerContains" => {
+                m["internetMessageHeaders"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|h| find(&format!("{}: {}", val(h, "/name"), val(h, "/value"))))
+                    || m["ruleHeaders"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|h| find(&format!("{}: {}", val(h, "/0"), val(h, "/1"))))
+                    || [
+                        "From",
+                        "To",
+                        "Cc",
+                        "Subject",
+                        "List-Id",
+                        "Message-Id",
+                        "Date",
+                    ]
+                    .iter()
+                    .any(|name| {
+                        evaluate::headers(m, name)
+                            .iter()
+                            .any(|s| find(&format!("{name}: {s}")))
+                    })
             }
             "categories" => m[k]
-                .as_array()?
-                .iter()
+                .as_array()
+                .into_iter()
+                .flatten()
                 .any(|x| v.as_array().is_some_and(|a| a.contains(x))),
             "withinSizeRange" => {
-                let size = m["size"].as_u64()?.div_ceil(1024);
-                size >= v["minimumSize"].as_u64().unwrap_or(0)
-                    && size <= v["maximumSize"].as_u64().unwrap_or(u64::MAX)
+                let Some(size) = m["size"].as_u64() else {
+                    pending = Err("server");
+                    continue;
+                };
+                let kb = size.div_ceil(1024);
+                kb >= v["minimumSize"].as_u64().unwrap_or(0)
+                    && kb <= v["maximumSize"].as_u64().unwrap_or(u64::MAX)
             }
             _ if !m[k].is_null() => m[k] == *v,
+            "isAutomaticReply" => has("Auto-Submitted", "auto-replied") || has("X-Autoreply", ""),
+            "isAutomaticForward" => {
+                has("X-MS-Exchange-Organization-AutoForwarded", "true") || has("X-Forwarded-To", "")
+            }
+            "isEncrypted" => {
+                has("Content-Type", "multipart/encrypted") || has("Content-Type", "enveloped-data")
+            }
+            "isSigned" => {
+                has("Content-Type", "multipart/signed") || has("Content-Type", "signed-data")
+            }
+            "isMeetingRequest" => {
+                has("Content-Type", "method=request") || m["meetingMessageType"] == "meetingRequest"
+            }
+            "isMeetingResponse" => {
+                has("Content-Type", "method=reply")
+                    || matches!(
+                        m["meetingMessageType"].as_str(),
+                        Some("meetingAccepted" | "meetingTentativelyAccepted" | "meetingDeclined")
+                    )
+            }
+            "isReadReceipt" => has("Content-Type", "disposition-notification"),
+            "isNonDeliveryReport" => has("Content-Type", "delivery-status"),
+            "isVoicemail" => {
+                has("Content-Class", "voicemail") || has("X-VoiceMessage-Duration", "")
+            }
+            "isApprovalRequest" => has("X-MS-Exchange-Organization-Approval-Requestor", ""),
+            "isPermissionControlled" => has("Content-Class", "rpmsg"),
+            "importance" | "sensitivity" => v.as_str().is_some_and(|value| {
+                evaluate::headers(m, k)
+                    .first()
+                    .map_or("normal", String::as_str)
+                    .eq_ignore_ascii_case(value)
+            }),
+            "messageActionFlag" => v.as_str().is_some_and(|value| has("X-Message-Flag", value)),
+            "hasAttachments" => m["attachments"].as_array().is_some_and(|a| !a.is_empty()),
             _ => {
-                uncertain = true;
+                pending = Err("server");
                 continue;
             }
         };
         if result == any {
-            return Some(any);
+            return Ok(any);
         }
     }
-    (!uncertain).then_some(!any)
+    pending
 }
-fn sieve_test(ast: &Script, i: usize, m: &Value) -> Option<bool> {
-    let n = &ast.nodes[i];
-    let a = ast.args(n);
-    let mut children = n.children.iter().map(|j| sieve_test(ast, *j, m));
-    match n.key.as_str() {
-        "true" => Some(true),
-        "false" => Some(false),
-        "not" => Some(!children.next()??),
-        "allof" | "anyof" => {
-            let any = n.key == "anyof";
-            let mut unknown = false;
-            for v in children {
-                if v == Some(any) {
-                    return Some(any);
-                }
-                unknown |= v.is_none()
-            }
-            (!unknown).then_some(!any)
-        }
-        "size" => {
-            let q = a.last()?;
-            let number = q
-                .trim_end_matches(['K', 'M', 'G', 'k', 'm', 'g'])
-                .parse::<u64>()
-                .ok()?;
-            let limit = number.checked_mul(match q.to_uppercase().chars().last()? {
-                'K' => 1024,
-                'M' => 1024 * 1024,
-                'G' => 1024 * 1024 * 1024,
-                _ => 1,
-            })?;
-            let size = m["size"].as_u64()?;
-            Some(if a.first()? == ":over" {
-                size > limit
-            } else {
-                size < limit
-            })
-        }
-        "address" | "header" | "body" | "exists" => {
-            let args: Vec<_> = a.iter().filter(|s| !s.starts_with(':')).collect();
-            if a.iter()
-                .any(|s| s.starts_with(':') && !matches!(s.as_str(), ":contains" | ":is" | ":all"))
-            {
-                return None;
-            }
-            if args.len()
-                != if n.key == "body" || n.key == "exists" {
-                    1
-                } else {
-                    2
-                }
-            {
-                return None;
-            }
-            let text = if n.key == "body" {
-                m["body"]["content"].as_str()?
-            } else {
-                match args[0].to_ascii_lowercase().as_str() {
-                    "subject" => m["subject"].as_str()?,
-                    "from" => m["from"]["emailAddress"]["address"].as_str()?,
-                    "list-id" => m["listIdValue"].as_str()?,
-                    _ => return None,
-                }
-            };
-            Some(
-                n.key == "exists"
-                    || if a.iter().any(|s| s == ":contains") {
-                        contains(text, args.last()?)
-                    } else {
-                        text.eq_ignore_ascii_case(args.last()?)
-                    },
-            )
-        }
-        _ => None,
-    }
-}
+mod evaluate;
+pub use evaluate::outcome;
+#[cfg(test)]
 pub fn preview(rule: &Value, m: &Value) -> Option<bool> {
-    if let Some(s) = rule["script"].as_str().or_else(|| rule["Script"].as_str()) {
-        let ast = Script::parse(s).ok()?;
-        for i in &ast.roots {
-            let n = &ast.nodes[*i];
-            match n.key.as_str() {
-                "require" => continue,
-                "if" | "elsif" => {
-                    if sieve_test(&ast, *n.children.first()?, m)? {
-                        return Some(true);
-                    }
-                }
-                "else" => return Some(true),
-                _ if n.advanced => return None,
-                _ => return Some(true),
-            }
-        }
-        return Some(false);
-    }
-    Some(graph_match(&rule["conditions"], m, false)? && !graph_match(&rule["exceptions"], m, true)?)
+    outcome(rule, m).ok()
 }

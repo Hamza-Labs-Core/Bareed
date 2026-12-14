@@ -41,7 +41,12 @@ pub(super) fn execute(p: &mut dyn ServerRules, c: &Value) -> Result<Value> {
     let id = identity(old);
     let patch = &c["patch"];
     if kind == "check" {
-        p.check(&val(patch, "/script"))?;
+        p.check(
+            patch["script"]
+                .as_str()
+                .or_else(|| patch["Sieve"].as_str())
+                .ok_or("Missing script")?,
+        )?;
         return Ok(json!({"checked":true}));
     }
     let mutation = (|| -> Result<()> {

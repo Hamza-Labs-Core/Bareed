@@ -1008,6 +1008,10 @@ fn start() -> Result<()> {
     let guard = install_paths::installed_lock()?;
     let installed = guard.is_some() && env::args_os().len() == 1;
     let ui = Desktop::new().map_err(|_| "Cannot initialize display")?;
+    let locale = ["LC_ALL","LC_MESSAGES","LANG"].into_iter().filter_map(|k|std::env::var(k).ok()).find(|s|!s.is_empty()).unwrap_or_default();
+    let language = locale.split(['-','_','.']).next().unwrap_or_default();
+    ui.set_rule_arabic(language=="ar");
+    ui.set_rtl(matches!(language,"ar"|"he"|"fa"|"ur"));
     ui.global::<Toolbar>().set_mac(cfg!(target_os = "macos"));
     ui.set_color_presets(workspace::color_presets());
     ui.set_reminders(slint::ModelRc::new(slint::VecModel::<slint::SharedString>::default()));

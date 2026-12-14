@@ -35,6 +35,7 @@ fn yes(v: &Value) -> bool {
 #[cfg(test)]
 type PromptFn = fn(&str, &str) -> Result<Zeroizing<String>>;
 struct Client {
+    paid_mail: bool,
     agent: ureq::Agent,
     base: String,
     auth: std::cell::RefCell<Value>,
@@ -72,6 +73,7 @@ impl Client {
         #[cfg(test)]
         let base = c["testEnv"]["proton"].as_str().unwrap_or(&base).to_owned();
         Self {
+            paid_mail: false,
             agent: net::http(180, env.https_only),
             base,
             auth: c["oauth"].clone().into(),
@@ -288,6 +290,11 @@ impl Client {
         let bytes = Zeroizing::new(bytes);
         wipe(&mut body);
         let (status, data) = self.raw(method, path, "application/json", &bytes)?;
+        if path=="/mail/v4/filters/check" && matches!(status,400|422) {
+            if let Ok(json)=serde_json::from_slice::<Value>(&data) {
+                if let Some(reason)=json["Error"].as_str(){return Err(reason.to_owned().into())}
+            }
+        }
         if path.starts_with("/mail/v4/filters/") && matches!(status,404|409|412){
             return Err(FilterConflict.into());
         }
@@ -420,6 +427,11 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
     }
     api.channel = Some(io.clone());
     if op == "server-rules" {
+        if data["change"]["kind"]!="check" {
+            // PRODUCT_BIT.MAIL, as used by Proton's hasPaidMail helper.
+            let user=api.get("/core/v4/users")?;
+            api.paid_mail=user["User"]["Subscribed"].as_u64().unwrap_or_default() & 1 != 0;
+        }
         return io.emit(&super::server::execute(&mut api, &data["change"])?);
     }
     let users = api.get("/core/v4/users")?;

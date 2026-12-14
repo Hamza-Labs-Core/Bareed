@@ -6886,8 +6886,10 @@ mod view_tests {
         }
     }
 
-    fn completion_editor(script:&str)->View {
+    fn completion_editor(script:&str)->View {completion_localized_editor(script,false)}
+    fn completion_localized_editor(script:&str,rtl:bool)->View {
         let mut v=View::new(false,&[]);
+        v.ui.set_rtl(rtl);v.ui.set_rule_arabic(rtl);
         v.command("Rules").unwrap();
         v.run(Lane::List);
         v.w.server_result("a", Ok(json!({"capabilities":{"sieve":"fileinto copy mailbox vacation vacation-seconds imap4flags variables include regex comparator-i;ascii-numeric enotify editheader duplicate","singleActive":true},
@@ -6905,6 +6907,20 @@ mod view_tests {
             assert!(v.w.fields.iter().any(|f|f.label.trim()==label),"missing visual option {label}");
         }
         assert!(v.w.fields.iter().any(|f|f.choices.iter().any(|v|v=="i;octet")));
+    }
+    #[test]
+    fn completion_option_save(){
+        let src=r#"# preserve
+if header "Subject" "x" { fileinto /* destination */ "Archive"; vacation :days 3 "Away"; }"#;
+        let mut v=completion_editor(src);
+        let preview=|v:&mut View|v.w.submit_server("Test rule",&v.ui).unwrap().unwrap()["body"]["script"].as_str().unwrap().to_string();
+        assert_eq!(preview(&mut v),src);
+        for (label,value) in [("Create missing folder","On"),("Copy","On"),("Comparator","i;octet"),("Interval unit","Seconds"),("Subject","Out"),("Addresses","a@b.com, c@d.com")] {
+            v.w.fields.iter_mut().find(|f|f.label.trim()==label).unwrap_or_else(||panic!("missing {label}")).value=value.into();
+        }
+        let result=preview(&mut v);
+        for item in ["# preserve","/* destination */",":create",":copy",":seconds 3",":subject \"Out\"",":addresses [\"a@b.com\", \"c@d.com\"]",":comparator \"i;octet\"","require \"copy\"","require \"mailbox\"","require \"vacation-seconds\""]{assert!(result.contains(item),"missing {item} in {result}")}
+        assert_eq!(preview(&mut completion_editor(&result)),result);
     }
     #[test]
     fn completion_message_menu_prefill(){
@@ -6931,21 +6947,20 @@ mod view_tests {
     #[test]
     fn completion_arabic_editor_snapshot(){
         use slint::ComponentHandle;
-        let v=completion_editor(&format!("if header :contains \"Subject\" \"{}\" {{ fileinto \"Archive\"; }}","\u{0627}\u{0644}\u{0628}\u{0631}\u{064a}\u{062f}"));
-        let ui=&v.ui;
-        ui.window().set_size(slint::PhysicalSize::new(1100,820));
-        ui.show().unwrap();
         let mut shots=vec![];
         for rtl in [false,true]{
-            ui.set_rtl(rtl);
+            let v=completion_localized_editor("if allof (header :contains \"Subject\" \"\u{0627}\u{0644}\u{0628}\u{0631}\u{064a}\u{062f}\",exists \"From\") { fileinto \"Archive\"; stop; }",rtl);
+            let ui=&v.ui;
+            ui.window().set_size(slint::PhysicalSize::new(1100,820));
+            ui.show().unwrap();
             slint::platform::update_timers_and_animations();
             let shot=ui.window().take_snapshot().unwrap();
             if let Some(out)=std::env::var_os("BAREED_RULE_SHOTS"){
                 image::save_buffer(std::path::PathBuf::from(out).join(if rtl{"ar.png"}else{"en.png"}),shot.as_bytes(),shot.width(),shot.height(),image::ColorType::Rgba8).unwrap();
             }
             shots.push(shot);
+            ui.hide().unwrap();
         }
-        ui.hide().unwrap();
         // Look inside the dialog. A label-only alignment change leaves the
         // leading drag affordance and the picker arrow in their old positions.
         let changes=|x:usize,w:usize| (163..718).map(|y|{
@@ -6953,7 +6968,21 @@ mod view_tests {
             shots[0].as_slice()[i..i+w].iter().zip(&shots[1].as_slice()[i..i+w]).filter(|(l,r)|l!=r).count()
         }).sum::<usize>();
         assert!(changes(282,30)>60 && changes(776,30)>60,"leading and trailing controls must mirror");
-        assert!(include_str!("ui/desktop.slint").contains("rule-handle"));
+        // The two six-dot grips and the two picker arrows move independently
+        // of the translated text. Sample the dark ink inside each control.
+        let ink=|shot:usize,x:usize,y:usize,w:usize,h:usize|{
+            (y..y+h).flat_map(|row|row*1100+x..row*1100+x+w).filter(|&i|{
+                let p=shots[shot].as_slice()[i];p.r<180 && p.g<180 && p.b<180
+            }).count()
+        };
+        for y in [220,510] {
+            assert!(ink(0,286,y,13,16)>18 && ink(1,792,y,13,16)>18,"grip at {y}");
+        }
+        for y in [281,346] {
+            assert!(ink(0,785,y,17,16)>3 && ink(1,289,y,17,16)>3,"picker at {y}");
+        }
+        assert!(ink(0,787,220,19,18)>20 && ink(1,287,220,19,18)>20,"remove");
+
     }
 
     #[test]

@@ -326,14 +326,17 @@ impl Workspace {
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
                 .join("\n");
-            let text = format!(
-                "{} / {}  ·  {} {}\n{}",
-                list.len(),
-                data["total"],
-                data["unknown"],
-                tr(ui, "could not be evaluated"),
-                titles
-            );
+            let mut text = format!("{} / {}", list.len(), data["total"]);
+            for (key, what) in [
+                ("needsBody", "needs message body"),
+                ("serverOnly", "requires server data"),
+            ] {
+                if let Some(n) = data[key].as_u64().filter(|n| *n > 0) {
+                    text.push_str(&format!("  \u{b7}  {n} {}", tr(ui, what)));
+                }
+            }
+            text.push('\n');
+            text.push_str(&titles);
             ui.set_status(text.clone().into());
             if ui.get_form().is_empty() {
                 ui.set_body(text.into())

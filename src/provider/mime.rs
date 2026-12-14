@@ -367,6 +367,10 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
             Some((h.name.as_str(), val))
         })
         .collect();
+    // Keep the local preview independent of the network, even for custom
+    // fields not otherwise projected into the message summary.
+    record["size"]=json!(raw.len());
+    record["ruleHeaders"]=json!(header_pairs.iter().map(|(k,v)|(*k,v.trim())).collect::<Vec<_>>());
     crate::pictures::apply_policy_headers(&mut record, header_pairs);
     record
 }
@@ -441,6 +445,7 @@ pub fn flags(marks: &[String]) -> Value {
         .iter()
         .any(|m| crate::pictures::is_junk_label(m));
     json!({
+        "ruleFlags": marks.iter().filter(|m| !matches!(m.to_ascii_lowercase().as_str(), "\\seen"|"\\flagged"|"$junk")).collect::<Vec<_>>(),
         "isRead": lower.iter().any(|m| m == "\\seen"),
         "flagged": lower.iter().any(|m| m == "\\flagged"),
         "isJunk": is_junk,

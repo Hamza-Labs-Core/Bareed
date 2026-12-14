@@ -1,29 +1,70 @@
+//! API contract: https://github.com/ProtonMail/WebClients/blob/main/packages/shared/lib/api/filters.ts
 use super::*;
 use crate::provider::server::ServerRules;
 const FILTERS: &str = "/mail/v4/filters";
 fn path(id: &str) -> String {
     format!("{FILTERS}/{}", quote(id))
 }
+
 impl ServerRules for Client {
     fn capabilities(&self) -> Value {
-        json!({"reorder":true,"sieve":"fileinto imap4flags variables vacation body envelope date relational comparator-i;ascii-numeric copy mailbox regex include spamtest virustest editheader duplicate enotify reject ereject"})
+        // https://proton.me/support/sieve-advanced-custom-filters
+        // "List of supported actions and tests". Proton supports return only
+        // from include, and restricts vacation options and eligibility.
+        let mut extensions=String::from("date envelope fileinto imap4flags reject variables relational regex comparator-i;ascii-numeric extlists vnd.proton.eval include vnd.proton.expire");
+        if self.paid_mail {
+            extensions.push_str(" vacation");
+        }
+        json!({"reorder":true,"proton":true,"sieve":extensions})
     }
     fn list(&mut self) -> Result<Vec<Value>> {
         let response = Client::get(self, FILTERS)?;
         let mut rules = list(&response, "Filters")?.to_vec();
+        for r in &mut rules {
+            if !r["Sieve"].is_string() {
+                let detail = Client::get(self, &path(&required(r, "/ID")?))?;
+                if let Some(source) = detail["Filter"]["Sieve"].as_str() {
+                    r["Sieve"] = json!(source)
+                }
+            }
+        }
         rules.sort_by_key(|r| r["Priority"].as_u64());
         Ok(rules)
     }
+    fn check(&mut self, script: &str) -> Result<()> {
+        self.request(
+            "PUT",
+            "/mail/v4/filters/check",
+            json!({"Sieve":script,"Version":2}),
+        )?;
+        Ok(())
+    }
     fn create(&mut self, r: &Value) -> Result<()> {
-        self.request("POST",FILTERS,json!({"Name":required(r,"/Name")?,"Script":required(r,"/Script")?,"Version":2,"Status":1}))?;
+        let script = required(r, "/Sieve")?;
+        self.check(&script)?;
+        self.request(
+            "POST",
+            FILTERS,
+            json!({"Name":required(r,"/Name")?,"Sieve":script,"Version":2,"Status":1}),
+        )?;
         Ok(())
     }
     fn update(&mut self, r: &Value, patch: &Value) -> Result<()> {
         let mut data = json!({});
-        for k in ["Name", "Script", "Version", "Status", "Priority"] {
+        for k in ["Name", "Sieve", "Version", "Status"] {
             if let Some(v) = patch.get(k).or_else(|| r.get(k)) {
                 data[k] = v.clone()
             }
+        }
+        if data["Sieve"] == r["Sieve"] {
+            for k in ["Simple", "Tree"] {
+                if let Some(v) = r.get(k) {
+                    data[k] = v.clone()
+                }
+            }
+        } else {
+            data["Version"] = json!(2);
+            self.check(&required(&data, "/Sieve")?)?;
         }
         self.request("PUT", &path(&required(r, "/ID")?), data)?;
         Ok(())
@@ -33,11 +74,19 @@ impl ServerRules for Client {
         Ok(())
     }
     fn reorder(&mut self, id: &str, position: u64) -> Result<()> {
-        self.request(
-            "PUT",
-            &format!("{}/order", path(id)),
-            json!({"Priority":position}),
-        )?;
+        let mut ids = self
+            .list()?
+            .iter()
+            .map(|r| required(r, "/ID"))
+            .collect::<Result<Vec<_>>>()?;
+        let old = ids.iter().position(|x| x == id).ok_or(FilterConflict)?;
+        let new = usize::try_from(position - 1)?;
+        if new >= ids.len() {
+            return Err(FilterConflict.into());
+        }
+        let item = ids.remove(old);
+        ids.insert(new, item);
+        self.request("PUT", "/mail/v4/filters/order", json!({"FilterIDs":ids}))?;
         Ok(())
     }
     fn set_enabled(&mut self, id: &str, on: bool) -> Result<()> {

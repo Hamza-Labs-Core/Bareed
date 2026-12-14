@@ -3796,19 +3796,24 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             return Ok(result);
         }
         "rule-preview" => {
-            let inbox = s.config(account)?["folders"].as_array().and_then(|fs|fs.iter().find(|f| f["role"]=="inbox")).map(|f|val(f,"/id")).ok_or("Inbox missing")?;
+            let config=s.config(account)?;
+            let inbox = config["folders"].as_array().and_then(|fs|fs.iter().find(|f| f["role"]=="inbox")).map(|f|val(f,"/id")).ok_or("Inbox missing")?;
             let recent = s.mail_from(account,&inbox,"",0.into(),false,false,None,&||false)?;
             let mut matches = vec![];
-            let mut unknown = 0;
+            let mut needs_body = 0;
+            let mut server_only=0;
             for row in recent.iter().take(50) {
-                let mail = s.record(account,"Mail",&row.id)?;
-                match crate::server_rules::preview(b,&mail) {
-                    Some(true)=>matches.push(row.title.clone()),
-                    None=>unknown+=1,
-                    _=>{}
+                let mut mail = s.record(account,"Mail",&row.id)?;
+                mail["ruleMailbox"]=config["email"].clone();
+                mail["ruleFolders"]=config["folders"].clone();
+                match crate::server_rules::outcome(b,&mail) {
+                    Ok(true)=>matches.push(row.title.clone()),
+                    Err("body")=>needs_body+=1,
+                    Err(_)=>server_only+=1,
+                    Ok(false)=>{}
                 }
             }
-            return Ok(json!({"preview":matches,"unknown":unknown,"total":recent.len().min(50)}));
+            return Ok(json!({"preview":matches,"needsBody":needs_body,"serverOnly":server_only,"total":recent.len().min(50)}));
         }
         "auto-replies-read" | "auto-replies" => {
             let config = s.config(account)?;
