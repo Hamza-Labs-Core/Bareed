@@ -51,7 +51,7 @@ fn proton(cert: &Cert, imap: u16, smtp: u16) -> Value {
 
 #[derive(Clone, Copy, PartialEq)]
 enum ArchiveCase {
-    Synced, Unsynced, Real, Gmail, MessageId, Replay, Missing, BothDirty, Undo, DoubleUndo, RetryUndo, Newer, Snooze,
+    Synced, Unsynced, Real, Gmail, MessageId, Replay, Missing, BothDirty, Undo, DoubleUndo, RetryUndo, Newer, Snooze, StaleDirty,
 }
 
 #[test]
@@ -93,6 +93,11 @@ fn imap_archive_gmail_junk_and_not_junk_round_trip_uses_spam_and_inbox() {
         assert!(db.pending(&a).unwrap().is_empty());
     }
     assert_eq!(state.lock().unwrap().moves, ["[Gmail]/Spam", "INBOX"]);
+}
+
+#[test]
+fn imap_archive_waits_for_a_stale_owners_edit_before_rebinding() {
+    check_archive(ArchiveCase::StaleDirty);
 }
 
 #[test]
@@ -210,7 +215,7 @@ fn check_archive(case: ArchiveCase) {
         db.remote_id(&a, remote).unwrap().unwrap()
     };
     let id = sync(&source, "INBOX");
-    let existing = (!matches!(case, Real | Unsynced | Missing)).then(|| sync(&target, dest));
+    let existing = (!matches!(case, Real | Unsynced | Missing | StaleDirty)).then(|| sync(&target, dest));
     if case == Synced {
         db.merge_remote(&a, &source, &json!({"isRead":true,"flagged":true,"categories":["Blue"]}), &[]).unwrap();
     }
@@ -231,6 +236,13 @@ fn check_archive(case: ArchiveCase) {
     if case == Snooze {
         db.mail_action(&a, &id, json!({"type":"move","value":"INBOX"})).unwrap();
         db.mail_action(&a, &id, json!({"type":"snooze","inbox":"INBOX","value":"@snoozed","at":12345})).unwrap();
+    }
+    if case == StaleDirty {
+        // Two different local keys for the same server UID. The stale owner
+        // must finish its edit before the normal duplicate cleanup retires it.
+        let stale = sync(&format!(" {target}"), dest);
+        db.bind_remote(&a, &target, &stale).unwrap();
+        db.mail_action(&a, &stale, json!({"type":"mark read"})).unwrap();
     }
     if case == DoubleUndo {
         for owner in [&id, existing.as_ref().unwrap()] {
@@ -258,6 +270,11 @@ fn check_archive(case: ArchiveCase) {
     assert!(db.pending(&a).unwrap().is_empty());
     let commands = state.lock().unwrap().commands.clone();
     assert_eq!(commands.contains(&format!(r#"UID MOVE 7 "{dest}""#)), case != Replay, "{commands:?}");
+    if case == StaleDirty {
+        assert!(commands.iter().any(|cmd| cmd.starts_with("UID STORE 12") && cmd.contains(r"\Seen")));
+        assert_eq!(commands.iter().filter(|cmd| cmd.starts_with("UID MOVE")).count(), 1);
+        assert!(db.remote_id(&a, &format!(" {target}")).unwrap().is_none());
+    }
     if case == Gmail {
         assert!(commands.contains(&"UID SEARCH X-GM-MSGID 9876543210123456789".to_owned()));
     }
