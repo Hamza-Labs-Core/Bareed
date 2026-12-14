@@ -224,3 +224,35 @@ fn review_quoted_newline(){
 fn review_escape(){
     assert_eq!(crate::server_rules::decode(r#""\a""#),"a");
 }
+
+#[test] fn neon_trailing(){assert_eq!(crate::server_rules::decode("text:\r\nx\r\n\r\n.\r\n"),"x\r\n")}
+#[test] fn neon_lone_quote(){assert_eq!(crate::server_rules::decode("\""),"\"")}
+#[test] fn neon_number(){
+    for n in ["10KK","+100"]{assert_eq!(check_rule(&format!("size :over {n}"),json!({"size":20000})),Err("server"),"{n}")}
+}
+fn neon_eval(script:&str,m:Value)->std::result::Result<bool,&'static str>{
+    crate::server_rules::outcome(&json!({"script":format!("require \"variables\"; {script}")}),&m)
+}
+#[test] fn neon_invalid_variable(){assert_eq!(neon_eval(r#"if header :is "Subject" "${100 USD}" {keep;}"#,read_review("Subject: ${100 USD}")),Ok(true))}
+#[test] fn neon_flag_variable(){assert_eq!(neon_eval(r#"set "tags" "\\Seen"; if hasflag "TaGs" "\\Seen" {keep;}"#,json!({})),Ok(true))}
+#[test] fn neon_multi_flag(){assert_eq!(neon_eval(r#"if hasflag "\\Flagged \\Seen" {keep;}"#,json!({"isRead":true})),Ok(true))}
+#[test] fn neon_greedy(){assert_eq!(neon_eval(r#"if string :matches "one-two-three" "*-*" { if string :is "${1}" "one-two" {keep;} }"#,json!({})),Ok(true))}
+#[test] fn neon_julian(){assert_eq!(check_rule(r#"date :is "Date" "julian" "61383""#,read_review("Date: Wed, 09 Dec 2026 09:00:00 +0000")),Ok(true))}
+#[test] fn neon_scores(){for k in ["spamtest","virustest"]{assert_eq!(check_rule(&format!("{k} :is \"0\""),json!({})),Err("server"))}}
+#[test] fn neon_percent(){assert_eq!(check_rule(r#"spamtest :percent :is "100""#,read_review("X-Spam-Score: 10")),Ok(true))}
+#[test] fn neon_modifiers(){
+    let errors=[("lowerfirst","FOO","fOO"),("upperfirst","foo","Foo"),("quotewildcard","*?",r#"\\*\\?"#),("quoteregex","a.b",r#"a\\.b"#)].into_iter().filter(|(tag,x,y)|{
+        neon_eval(&format!(r#"set :{tag} "x" "{x}"; if string :is "${{x}}" "{y}" {{ keep; }}"#),json!({}))!=Ok(true)
+    }).collect::<Vec<_>>();
+    assert!(errors.is_empty(),"{errors:?}");
+}
+#[test] fn neon_importance(){
+    assert_eq!(crate::server_rules::outcome(&json!({"conditions":{"importance":"high"}}),&json!({"importance":"HIGH"})),Ok(true))
+}
+#[test] fn neon_graph_absent(){
+    let bad=graph_fields(false).iter().copied().filter(|k|k.starts_with("is")||matches!(*k,"sensitivity"|"headerContains")).filter(|k|{
+        let v=match *k{"sensitivity"=>json!("normal"),"headerContains"=>json!(["Subject"]),_=>json!(true)};
+        crate::server_rules::outcome(&json!({"conditions":{(*k):v}}),&json!({"subject":"test"}))!=Err("server")
+    }).collect::<Vec<_>>();
+    assert!(bad.is_empty(),"{bad:?}")
+}

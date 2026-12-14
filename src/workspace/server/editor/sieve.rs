@@ -465,3 +465,11 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[test]
+fn neon_initial(){
+    let source=initial(&json!({"subjectContains":["line1\nline2"]}));
+    Script::parse(&source).unwrap();
+    assert!(source.contains("text:\r\nline1\r\nline2\r\n.\r\n"));
+}

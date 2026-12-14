@@ -415,3 +415,42 @@ fn review_graph_no_replay(){
     assert_eq!(log.iter().filter(|r|r.method=="POST" && r.path!="/token").count(),1);
     assert_eq!(log.iter().filter(|r|r.method=="GET").count(),2);
 }
+
+fn neon_protocol(case:&'static str)->Result<Value>{
+    let cert=cert();
+    let port=serve(cert.server.clone(),false,move|mut c|{
+        if case=="missing"{c.say("OK");return}
+        c.say("\"STARTTLS\"");c.say("OK");if c.line().is_none(){return}
+        if case=="buffer"{c.send(b"OK\r\ninjected\r\n");return}
+        c.say("OK");c.secure();
+        if case=="cap"{c.say("\"SASL\" {5}");c.say("PLAIN")}else{c.say("\"SASL\" \"PLAIN XOAUTH2\"")}
+        c.say("OK");
+        let Some(auth)=c.line()else{return};
+        if case=="refresh"{
+            let expected=base64::engine::general_purpose::STANDARD.encode("user=local\x01auth=Bearer settings\x01\x01");
+            if !auth.contains(&expected){c.say("NO \"stale token\"");return}
+        }
+        c.say("OK");
+        if c.line().is_none(){return}
+        if case=="name"{c.say("{4}");c.say("main")}else{c.say("\"main\"")}
+        c.say("OK");
+        if c.line().is_none(){return}
+        let script="\"quoted\"; stop;";
+        c.say(&format!("{{{}}}",script.len()));c.say(script);c.say("OK");
+    });
+    let mut config=proton(&cert,port,port);
+    config["testEnv"]=json!({"sievePort":port});
+    if case=="refresh"{
+        let(url,_)=http(|_|review_token());
+        config["provider"]=json!("imap");
+        config["oauth"]=json!({"tokenEndpoint":format!("{url}/token"),"accessToken":"expired","expiresAt":1,"refreshToken":"r1"});
+        config["clientId"]=json!("fixture");
+    }
+    request(config,json!({"kind":"list"}))
+}
+#[test] fn neon_missing_tls(){assert_eq!(neon_protocol("missing").unwrap()["unsupported"],true)}
+#[test] fn neon_buffer(){assert!(neon_protocol("buffer").unwrap_err().to_string().contains("STARTTLS"))}
+#[test] fn neon_capability(){assert_eq!(neon_protocol("cap").unwrap()["rules"][0]["id"],"main")}
+#[test] fn neon_name(){assert_eq!(neon_protocol("name").unwrap()["rules"][0]["enabled"],false)}
+#[test] fn neon_body(){assert_eq!(neon_protocol("body").unwrap()["rules"][0]["script"],"\"quoted\"; stop;")}
+#[test] fn neon_refresh(){neon_protocol("refresh").unwrap();}

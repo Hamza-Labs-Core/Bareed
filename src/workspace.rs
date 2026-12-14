@@ -6975,13 +6975,72 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         assert!(v.w.submit_server(&format!("Remove {i}"),&v.ui).is_err(),"removed the final condition");
         assert_eq!(review_save(&mut v),r#"if exists "To" { discard; }"#);
     }
+    fn neon_edit(src:&str,label:&str,value:&str)->Result<String>{
+        let mut v=completion_editor(src);
+        v.w.fields.iter_mut().find(|f|f.label.trim()==label).unwrap_or_else(||panic!("missing {label}")).value=value.into();
+        Ok(v.w.submit_server("Save",&v.ui)?.unwrap()["change"]["patch"]["script"].as_str().unwrap().to_owned())
+    }
+    #[test] fn neon_literals(){
+        let src=neon_edit(r#"require "variables"; if header :is "Subject" "old" { discard; }"#,"Value","${x}").unwrap();
+        assert_eq!(crate::server_rules::outcome(&json!({"script":src}),&json!({"ruleHeaders":[["Subject","${x}"]]})),Ok(true),"{src}");
+    }
+    #[test] fn neon_cr(){
+        let src=neon_edit("vacation \"out\";","Message","a\r.x").unwrap();
+        assert!(src.contains("a\r\n..x"),"{src:?}");
+    }
+    #[test] fn neon_newline(){
+        let src=neon_edit("vacation \"out\";","Subject","Out\nnow").unwrap();
+        assert!(crate::server_rules::Script::parse(&src).is_ok())
+    }
+    #[test] fn neon_ui_numbers(){
+        for n in ["10KK","+100"]{assert!(neon_edit("if size :over 10K {keep;}","Value",n).is_err(),"{n}")}
+    }
+    #[test] fn neon_exclusive(){
+        let mut bad=vec![];
+        for (src,label,val,remove) in [
+            (r#"if body :raw "x" {keep;}"#,"Content types","text/plain",":raw"),
+            (r#"if body :content "image" "x" {keep;}"#,"Body format","Raw content",":content"),
+            (r#"if date :originalzone "Date" "year" "2026" {keep;}"#,"Time zone","+0200",":originalzone"),
+            (r#"if date :zone "+0200" "Date" "year" "2026" {keep;}"#,"Original zone","On",":zone"),
+            (r#"set :lower "x" "a";"#,"Uppercase","On",":lower"),
+            (r#"set :upperfirst "x" "a";"#,"Lowercase first","On",":upperfirst"),
+        ]{
+            let result=neon_edit(src,label,val).unwrap();
+            if result.contains(remove){bad.push(result)}
+        }
+        assert!(bad.is_empty(),"{bad:?}");
+    }
+    #[test] fn neon_last(){
+        let src=neon_edit(r#"if header :index 1 "From" "x" {keep;}"#,"Last","On").unwrap();
+        assert!(src.contains("require \"index\""),"{src}");
+    }
+    #[test] fn neon_seed(){
+        let mail=message("Briefing","Ada","2026-12-09T09:00:00Z","<a@x>","");
+        let mut v=View::new(false,&[("a",mail)]);
+        v.command("Create rule from this message").unwrap();v.run(Lane::List);
+        v.w.server_result("a",Err("offline".into()),&v.ui);
+        v.w.server_result("a",Ok(json!({"rules":[],"capabilities":{"sieve":"fileinto"}})),&v.ui);
+        assert!(v.ui.get_form().is_empty(),"stale seed opened an editor");
+    }
+    #[test] fn neon_sparse_create(){
+        let mut v=View::new(false,&[]);
+        v.store.save_config("a",&json!({"id":"a","provider":"outlook","email":"me@x.test","folders":[{"id":"i","name":"Inbox","role":"inbox"}]})).unwrap();
+        v.command("Rules").unwrap();v.run(Lane::List);
+        v.w.server_result("a",Ok(json!({"capabilities":{"graph":true,"reorder":true},"rules":[{"id":"one","displayName":"one","actions":{"delete":true},"sequence":1},{"id":"two","sequence":5},{"id":"three","sequence":10}]})),&v.ui);
+        v.run(Lane::List);
+        let i=v.ui.get_rows().iter().position(|r|r.title=="one").unwrap();
+        v.w.pick(i,&v.ui).unwrap();
+        v.command("Duplicate").unwrap();
+        let req=v.w.submit_server("Save",&v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["patch"]["sequence"],11);
+    }
     fn completion_editor(script:&str)->View {completion_localized_editor(script,false)}
     fn completion_localized_editor(script:&str,rtl:bool)->View {
         let mut v=View::new(false,&[]);
         v.ui.set_rtl(rtl);v.ui.set_rule_arabic(rtl);
         v.command("Rules").unwrap();
         v.run(Lane::List);
-        v.w.server_result("a", Ok(json!({"capabilities":{"sieve":"fileinto copy mailbox vacation vacation-seconds imap4flags variables include regex comparator-i;ascii-numeric enotify editheader duplicate","singleActive":true},
+        v.w.server_result("a", Ok(json!({"capabilities":{"sieve":"fileinto copy mailbox vacation vacation-seconds imap4flags variables include regex index body date comparator-i;ascii-numeric enotify editheader duplicate","singleActive":true},
             "rules":[{"id":"main","enabled":true,"script":script,"structured":true}]})), &v.ui);
         v.run(Lane::List);
         let index=v.ui.get_rows().iter().position(|r|r.title=="main").unwrap();
