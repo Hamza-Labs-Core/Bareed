@@ -211,3 +211,47 @@ fn local_unchanged() {
         vec![json!({"type":"read"})]
     );
 }
+
+#[test]
+fn graph_predicate_update_preserves_siblings_and_conflicts_reload() {
+    for changed in [false, true] {
+        let old = json!({"id":"r","displayName":"old","conditions":{"future":{"a":1},"subjectContains":["old"]},"actions":{"delete":true}});
+        let mut fresh = old.clone();
+        if changed {
+            fresh["displayName"] = json!("remote")
+        }
+        let (url, log) = http(move |r| {
+            if r.path.ends_with("/r") {
+                (200, fresh.to_string())
+            } else {
+                (200, json!({"value":[fresh]}).to_string())
+            }
+        });
+        let result=request(outlook(&url,&url),json!({"kind":"update","before":old,"patch":{"conditions":{"subjectContains":["new"]}}})).unwrap();
+        assert_eq!(result["conflict"], changed);
+        let log = log.lock().unwrap();
+        let write = log.iter().find(|r| r.method == "PATCH");
+        if changed {
+            assert!(write.is_none());
+            assert_eq!(result["rules"][0]["displayName"], "remote");
+        } else {
+            assert_eq!(
+                parts(write.unwrap()).3,
+                json!({"conditions":{"subjectContains":["new"],"future":{"a":1}}})
+            );
+        }
+    }
+}
+#[test]
+fn graph_error_and_readonly_do_not_write() {
+    for reason in ["isReadOnly", "hasError"] {
+        let rule = json!({"id":"a",reason:true});
+        let r = rule.clone();
+        let (url, log) = http(move |_| (200, r.to_string()));
+        for kind in ["toggle", "update", "delete", "reorder"] {
+            let err = request(outlook(&url, &url), json!({"kind":kind,"before":rule})).unwrap_err();
+            assert!(err.to_string().contains("read-only"));
+        }
+        assert!(log.lock().unwrap().iter().all(|r| r.method == "GET"));
+    }
+}

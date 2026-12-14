@@ -407,6 +407,7 @@ impl<'a> From<&'a Cursor> for Start<'a> {
 }
 #[derive(Clone, Debug, Default)]
 pub struct Account {
+    pub gmail: bool,
     pub id: String,
     pub email: String,
     pub provider: String,
@@ -1922,6 +1923,7 @@ impl Store {
                 None => vec![],
             };
             out.push(Account {
+                gmail: v["google"] == true || matches!(val(&v,"/imapHost").to_ascii_lowercase().as_str(),"imap.gmail.com"|"imap.googlemail.com"),
                 signature,
                 auto_replies,
                 junk,

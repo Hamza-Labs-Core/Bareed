@@ -474,7 +474,7 @@ pub fn access(config: &Value, env: &Env) -> Result<Value> {
 }
 
 /// A fresh access token that may also manage mailbox settings (automatic
-/// replies or Outlook categories), with the new credentials to store. Always
+/// replies, server rules or Outlook categories), with the new credentials to store. Always
 /// refreshed: a cached token may predate the permission. A mailbox signed in
 /// before Bareed asked for that permission is told to reconnect with
 /// `needs_consent`; its other work is unaffected.

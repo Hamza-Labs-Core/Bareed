@@ -16,6 +16,7 @@ mod reader;
 mod reminders;
 mod rich;
 mod rules;
+mod server_rules;
 mod search;
 mod security;
 mod shortcuts;
@@ -174,7 +175,7 @@ impl WorkQueues {
         let network = match work.request["op"].as_str() {
             Some(
                 "flush-moves" | "archive-inbox" | "due" | "schedule-change" | "account" | "autoconfig" | "sync" | "refresh-organizer"
-                | "check-invitation" | "auto-replies-read" | "auto-replies",
+                | "server-rules" | "rule-check" | "check-invitation" | "auto-replies-read" | "auto-replies",
             ) => true,
             Some(
                 "categories-create" | "categories-recolor" | "categories-rename"
@@ -449,6 +450,7 @@ fn workers(
             let work = { rx.lock().unwrap_or_else(|e| e.into_inner()).recv() };
             let Ok(mut work) = work else { break };
             let op = store::val(&work.request, "/op");
+            let check_revision = work.request["revision"].as_u64();
             let archive = work.request["body"]["archiveAll"] == true || work.request["body"]["action"]["archiveAll"] == true;
             let checked_message = store::val(&work.request, "/body/message");
             let calendar_refresh = op == "refresh-organizer" && work.request["kind"] == "calendar";
@@ -487,6 +489,12 @@ fn workers(
                     due_finished(&account);
                 }
                 with_state(|w| {
+                    if op == "rule-check" {
+                        if w.form_version == form && w.view_version == view {
+                            w.rule_checked(check_revision, result, &ui);
+                        }
+                        return;
+                    }
                     if work.sign_in.is_some() {
                         w.finish_sign_in(form, result, &ui);
                         return;
@@ -583,7 +591,7 @@ fn workers(
                         return;
                     }
                     // Removing a mailbox other than the one shown is still this view's action.
-                    let other_account = matches!(op.as_str(), "remove-account" | "signature" | "auto-replies" | "auto-replies-read" | "junk-senders");
+                    let other_account = matches!(op.as_str(), "server-rules" | "rule-preview" | "remove-account" | "signature" | "auto-replies" | "auto-replies-read" | "junk-senders");
                     if (w.current().id != account && !other_account)
                         || w.view_version != view
                         || w.form_version != form
@@ -592,6 +600,10 @@ fn workers(
                     }
                     if !ui.get_cat_manage_open() {
                         ui.set_busy(false);
+                    }
+                    if matches!(op.as_str(),"server-rules"|"rule-preview") {
+                        w.server_result(&account, result, &ui);
+                        return;
                     }
                     if op == "schedule-change" {
                         if result.as_ref().map_or(true, |v| v["error"].is_string()) {
@@ -1304,10 +1316,38 @@ fn start() -> Result<()> {
         }
     });
     let fields_ui = ui.as_weak();
+    let rule_timer = Timer::default();
+    let check_queue = send.clone();
     ui.on_change_field(move |i, v| {
         if let Some(ui) = fields_ui.upgrade() {
-            with_state(|w| workspace::change_field(&mut w.fields, i as usize, v, ui.get_fields()));
+            with_state(|w| {
+                workspace::change_field(&mut w.fields, i as usize, v, ui.get_fields());
+                let Some(revision) = w.rule_edited(i, &ui) else { return };
+                let weak = ui.as_weak();
+                let queue = check_queue.clone();
+                let form = w.form_version;
+                rule_timer.start(TimerMode::SingleShot, Duration::from_millis(700), move || {
+                    if let Some(ui) = weak.upgrade() {
+                        with_state(|w| {
+                            if form != w.form_version || ui.get_busy() { return }
+                            if let Some(request) = w.rule_check(revision, &ui) {
+                                let account = store::val(&request,"/account");
+                                queue.submit(Work { account, request, view:w.view_version, form, sign_in:None,
+                                    category_toggle:None, _files:vec![] }, "imap");
+                            }
+                        });
+                    }
+                });
+            });
         }
+    });
+    ui.on_highlight_sieve(|s|server_rules::highlight(&s));
+    ui.on_rule_suggestions(|values,query| {
+        use slint::Model;
+        let (prefix,tail) = query.rsplit_once(';').map_or((String::new(),query.as_str()),|(prefix,s)|(format!("{prefix}; "),s));
+        let q = tail.trim().to_lowercase();
+        workspace::model(values.iter().filter(|v|v.to_lowercase().contains(&q)).take(4)
+            .map(|v|format!("{prefix}{v}").into()).collect())
     });
     let link_ui = ui.as_weak();
     ui.on_open_link(move |url| {
@@ -1450,6 +1490,20 @@ fn start() -> Result<()> {
         move |i| {
             if let Some(ui) = weak.upgrade() {
                 with_state(|w| w.remove_file(i.max(0) as usize, &ui))
+            }
+        }
+    });
+    ui.on_drag_rule({
+        let weak = ui.as_weak();
+        let send = send.clone();
+        move |index, delta| {
+            if let Some(ui) = weak.upgrade() {
+                with_state(|w| {
+                    if workspace_available(&ui) {
+                        let result = w.drag_server_rule(index as usize,delta as isize);
+                        dispatch(&send,w,&ui,result);
+                    }
+                });
             }
         }
     });

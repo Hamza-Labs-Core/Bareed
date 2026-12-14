@@ -7,7 +7,7 @@ export struct Row { title: string, subtitle: string, meta: string, unread: bool,
 // One message of the conversation in the reading pane, other than the one shown in full.
 export struct ThreadItem { sender: string, info: string, preview: string, text: string, open: bool, unread: bool }
 export struct Nav { name: string, icon-index: int }
-export struct Field { label: string, value: string, secret: bool, multiline: bool, choices:[string] }
+export struct Field { label: string, value: string, secret: bool, multiline: bool, choices:[string], suggestions:[string], heading:bool, removable:bool, advanced:bool }
 export struct CalDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
 export struct CalCol { label: string, sublabel: string, date-label: string, today: bool, selected: bool }
@@ -85,6 +85,11 @@ export global Toolbar {
         if (name == "Remove account") { return { icon: @image-url("icons/remove-account.svg"), hint: "Remove account" }; }
         if (name == "New") { return { icon: @image-url("icons/new.svg"), hint: mac ? "New (Cmd+N)" : "New (Ctrl+N)" }; }
         if (name == "Edit") { return { icon: @image-url("icons/edit.svg"), hint: "Edit" }; }
+        if (name == "Server rules") { return { icon: @image-url("icons/refresh.svg"), hint: @tr("Open or refresh server rules") }; }
+        if (name == "Test rule") { return { icon: @image-url("icons/run.svg"), hint: @tr("Test rule") }; }
+        if (name == "Duplicate") { return { icon: @image-url("icons/new.svg"), hint: @tr("Duplicate") }; }
+        if (name == "Move up") { return { icon: @image-url("icons/move.svg"), hint: @tr("Move up") }; }
+        if (name == "Move down") { return { icon: @image-url("icons/move.svg"), hint: @tr("Move down") }; }
         if (name == "Toggle") { return { icon: @image-url("icons/toggle.svg"), hint: "Enable or disable rule" }; }
         if (name == "Run on folder") { return { icon: @image-url("icons/run.svg"), hint: "Run on folder" }; }
         if (name == "Delete") { return { icon: @image-url("icons/delete.svg"), hint: "Delete (Del)" }; }
@@ -320,6 +325,196 @@ export component Desktop inherits Window {
     in property <bool> ribbon-junk;
     in property <bool> ribbon-virtual;
     in-out property <bool> rtl;
+    in property <bool> can-create-rule;
+    public pure function rule-tr(key:string) -> string {
+        if key == "Reconnect" { return @tr("Reconnect"); }
+        if key == "Account missing" { return @tr("Account missing"); }
+        if key == "Actions" { return @tr("Actions"); }
+        if key == "Add" { return @tr("Add"); }
+        if key == "Add an If group first" { return @tr("Add an If group first"); }
+        if key == "Add condition or action" { return @tr("Add condition or action"); }
+        if key == "Add condition, exception or action" { return @tr("Add condition, exception or action"); }
+        if key == "Add flag" { return @tr("Add flag"); }
+        if key == "Add to" { return @tr("Add to"); }
+        if key == "Addflag" { return @tr("Addflag"); }
+        if key == "Addheader" { return @tr("Addheader"); }
+        if key == "Address" { return @tr("Address"); }
+        if key == "Advanced" { return @tr("Advanced"); }
+        if key == "All of" { return @tr("All of"); }
+        if key == "Allof" { return @tr("Allof"); }
+        if key == "Any of" { return @tr("Any of"); }
+        if key == "Anyof" { return @tr("Anyof"); }
+        if key == "Assign categories" { return @tr("Assign categories"); }
+        if key == "Auto-reply" { return @tr("Auto-reply"); }
+        if key == "Bareed rules" { return @tr("Bareed rules"); }
+        if key == "Body" { return @tr("Body"); }
+        if key == "Body contains" { return @tr("Body contains"); }
+        if key == "Body or subject contains" { return @tr("Body or subject contains"); }
+        if key == "Cancel" { return @tr("Cancel"); }
+        if key == "Categories" { return @tr("Categories"); }
+        if key == "Changed elsewhere, reloaded" { return @tr("Changed elsewhere, reloaded"); }
+        if key == "Check" { return @tr("Check"); }
+        if key == "Check the email address" { return @tr("Check the email address"); }
+        if key == "Check the size range" { return @tr("Check the size range"); }
+        if key == "Choose a folder" { return @tr("Choose a folder"); }
+        if key == "Choose a folder or redirect action" { return @tr("Choose a folder or redirect action"); }
+        if key == "Choose an action" { return @tr("Choose an action"); }
+        if key == "Conditions" { return @tr("Conditions"); }
+        if key == "Copy" { return @tr("Copy"); }
+        if key == "Copy a message" { return @tr("Copy a message"); }
+        if key == "Copy to folder" { return @tr("Copy to folder"); }
+        if key == "Create missing folder" { return @tr("Create missing folder"); }
+        if key == "Create rule from this message" { return @tr("Create rule from this message"); }
+        if key == "Currentdate" { return @tr("Currentdate"); }
+        if key == "Date" { return @tr("Date"); }
+        if key == "Delete" { return @tr("Delete"); }
+        if key == "Delete server rule?" { return @tr("Delete server rule?"); }
+        if key == "Deleteheader" { return @tr("Deleteheader"); }
+        if key == "Disabled" { return @tr("Disabled"); }
+        if key == "Discard" { return @tr("Discard"); }
+        if key == "Duplicate" { return @tr("Duplicate"); }
+        if key == "Edit in Outlook on the web" { return @tr("Edit in Outlook on the web"); }
+        if key == "Edit server rule" { return @tr("Edit server rule"); }
+        if key == "Editor closed" { return @tr("Editor closed"); }
+        if key == "Else" { return @tr("Else"); }
+        if key == "Enabled" { return @tr("Enabled"); }
+        if key == "End of script" { return @tr("End of script"); }
+        if key == "Enter a rule name" { return @tr("Enter a rule name"); }
+        if key == "Enter a value" { return @tr("Enter a value"); }
+        if key == "Enter minimum–maximum in KB" { return @tr("Enter minimum–maximum in KB"); }
+        if key == "Envelope" { return @tr("Envelope"); }
+        if key == "Ereject" { return @tr("Ereject"); }
+        if key == "Exceptions" { return @tr("Exceptions"); }
+        if key == "Exists" { return @tr("Exists"); }
+        if key == "Expected Sieve string" { return @tr("Expected Sieve string"); }
+        if key == "Expected a Sieve command or test" { return @tr("Expected a Sieve command or test"); }
+        if key == "False" { return @tr("False"); }
+        if key == "Fileinto" { return @tr("Fileinto"); }
+        if key == "Flag" { return @tr("Flag"); }
+        if key == "Folder" { return @tr("Folder"); }
+        if key == "Forward as attachment to" { return @tr("Forward as attachment to"); }
+        if key == "Forward to" { return @tr("Forward to"); }
+        if key == "From" { return @tr("From"); }
+        if key == "From addresses" { return @tr("From addresses"); }
+        if key == "Gmail filters: coming soon" { return @tr("Gmail filters: coming soon"); }
+        if key == "Group" { return @tr("Group"); }
+        if key == "Has attachments" { return @tr("Has attachments"); }
+        if key == "Hasflag" { return @tr("Hasflag"); }
+        if key == "Header" { return @tr("Header"); }
+        if key == "Header contains" { return @tr("Header contains"); }
+        if key == "If" { return @tr("If"); }
+        if key == "Importance" { return @tr("Importance"); }
+        if key == "Include" { return @tr("Include"); }
+        if key == "Incomplete ManageSieve response" { return @tr("Incomplete ManageSieve response"); }
+        if key == "Incomplete Sieve string" { return @tr("Incomplete Sieve string"); }
+        if key == "Invalid position" { return @tr("Invalid position"); }
+        if key == "Invalid rule" { return @tr("Invalid rule"); }
+        if key == "Invalid rule field" { return @tr("Invalid rule field"); }
+        if key == "Invalid script name" { return @tr("Invalid script name"); }
+        if key == "Is approval request" { return @tr("Is approval request"); }
+        if key == "Is automatic forward" { return @tr("Is automatic forward"); }
+        if key == "Is automatic reply" { return @tr("Is automatic reply"); }
+        if key == "Is encrypted" { return @tr("Is encrypted"); }
+        if key == "Is meeting request" { return @tr("Is meeting request"); }
+        if key == "Is meeting response" { return @tr("Is meeting response"); }
+        if key == "Is non delivery report" { return @tr("Is non delivery report"); }
+        if key == "Is permission controlled" { return @tr("Is permission controlled"); }
+        if key == "Is read receipt" { return @tr("Is read receipt"); }
+        if key == "Is signed" { return @tr("Is signed"); }
+        if key == "Is voicemail" { return @tr("Is voicemail"); }
+        if key == "Keep" { return @tr("Keep"); }
+        if key == "Mailboxexists" { return @tr("Mailboxexists"); }
+        if key == "Manage filters in Proton" { return @tr("Manage filters in Proton"); }
+        if key == "ManageSieve response too large" { return @tr("ManageSieve response too large"); }
+        if key == "Mark as read" { return @tr("Mark as read"); }
+        if key == "Mark importance" { return @tr("Mark importance"); }
+        if key == "Match type" { return @tr("Match type"); }
+        if key == "Message" { return @tr("Message"); }
+        if key == "Message action flag" { return @tr("Message action flag"); }
+        if key == "Message size" { return @tr("Message size"); }
+        if key == "Missing dot after text" { return @tr("Missing dot after text"); }
+        if key == "Missing rule ID" { return @tr("Missing rule ID"); }
+        if key == "Missing rules" { return @tr("Missing rules"); }
+        if key == "Missing script" { return @tr("Missing script"); }
+        if key == "Missing state" { return @tr("Missing state"); }
+        if key == "Missing string in list" { return @tr("Missing string in list"); }
+        if key == "Missing test" { return @tr("Missing test"); }
+        if key == "Missing text body" { return @tr("Missing text body"); }
+        if key == "Move down" { return @tr("Move down"); }
+        if key == "Move to folder" { return @tr("Move to folder"); }
+        if key == "Move up" { return @tr("Move up"); }
+        if key == "New server rule" { return @tr("New server rule"); }
+        if key == "No compatible ManageSieve sign-in method" { return @tr("No compatible ManageSieve sign-in method"); }
+        if key == "Not" { return @tr("Not"); }
+        if key == "Not sent to me" { return @tr("Not sent to me"); }
+        if key == "Notify" { return @tr("Notify"); }
+        if key == "Off" { return @tr("Off"); }
+        if key == "On" { return @tr("On"); }
+        if key == "Only one Sieve script can be active." { return @tr("Only one Sieve script can be active."); }
+        if key == "Open Server rules first" { return @tr("Open Server rules first"); }
+        if key == "Options" { return @tr("Options"); }
+        if key == "Otherwise if" { return @tr("Otherwise if"); }
+        if key == "Outlook reported a rule error. Edit in Outlook on the web." { return @tr("Outlook reported a rule error. Edit in Outlook on the web."); }
+        if key == "Permanent delete" { return @tr("Permanent delete"); }
+        if key == "Recipient contains" { return @tr("Recipient contains"); }
+        if key == "Reconnect this account to allow Bareed to manage server rules." { return @tr("Reconnect this account to allow Bareed to manage server rules."); }
+        if key == "Redirect" { return @tr("Redirect"); }
+        if key == "Redirect to" { return @tr("Redirect to"); }
+        if key == "Reject" { return @tr("Reject"); }
+        if key == "Remove flag" { return @tr("Remove flag"); }
+        if key == "Removeflag" { return @tr("Removeflag"); }
+        if key == "Return" { return @tr("Return"); }
+        if key == "Rule contains an error" { return @tr("Rule contains an error"); }
+        if key == "Rule name" { return @tr("Rule name"); }
+        if key == "Run in Bareed while it's open, on all accounts." { return @tr("Run in Bareed while it's open, on all accounts."); }
+        if key == "Run on %1's servers, even when Bareed is closed." { return @tr("Run on %1's servers, even when Bareed is closed."); }
+        if key == "Save" { return @tr("Save"); }
+        if key == "Script is valid" { return @tr("Script is valid"); }
+        if key == "Script too large" { return @tr("Script too large"); }
+        if key == "Select a condition group" { return @tr("Select a condition group"); }
+        if key == "Select a condition or action" { return @tr("Select a condition or action"); }
+        if key == "Sender contains" { return @tr("Sender contains"); }
+        if key == "Sensitivity" { return @tr("Sensitivity"); }
+        if key == "Sent cc me" { return @tr("Sent cc me"); }
+        if key == "Sent only to me" { return @tr("Sent only to me"); }
+        if key == "Sent to" { return @tr("Sent to"); }
+        if key == "Sent to addresses" { return @tr("Sent to addresses"); }
+        if key == "Sent to me" { return @tr("Sent to me"); }
+        if key == "Sent to or cc me" { return @tr("Sent to or cc me"); }
+        if key == "Server rules" { return @tr("Server rules"); }
+        if key == "Server rules not supported" { return @tr("Server rules not supported"); }
+        if key == "Set" { return @tr("Set"); }
+        if key == "Set flags" { return @tr("Set flags"); }
+        if key == "Setflag" { return @tr("Setflag"); }
+        if key == "Sieve nesting too deep" { return @tr("Sieve nesting too deep"); }
+        if key == "Size" { return @tr("Size"); }
+        if key == "Spamtest" { return @tr("Spamtest"); }
+        if key == "Stop" { return @tr("Stop"); }
+        if key == "Stop processing rules" { return @tr("Stop processing rules"); }
+        if key == "String" { return @tr("String"); }
+        if key == "Subject contains" { return @tr("Subject contains"); }
+        if key == "Test rule" { return @tr("Test rule"); }
+        if key == "This rule is read-only. Edit in Outlook on the web." { return @tr("This rule is read-only. Edit in Outlook on the web."); }
+        if key == "Too many Sieve tokens" { return @tr("Too many Sieve tokens"); }
+        if key == "True" { return @tr("True"); }
+        if key == "Unclosed comment" { return @tr("Unclosed comment"); }
+        if key == "Unclosed quoted string" { return @tr("Unclosed quoted string"); }
+        if key == "Unexpected Sieve character" { return @tr("Unexpected Sieve character"); }
+        if key == "Unknown rule field" { return @tr("Unknown rule field"); }
+        if key == "Unknown rule operation" { return @tr("Unknown rule operation"); }
+        if key == "Unknown rule property" { return @tr("Unknown rule property"); }
+        if key == "Unsupported extension" { return @tr("Unsupported extension"); }
+        if key == "Vacation" { return @tr("Vacation"); }
+        if key == "Value" { return @tr("Value"); }
+        if key == "Virustest" { return @tr("Virustest"); }
+        if key == "Within size range" { return @tr("Within size range"); }
+        if key == "addresses" { return @tr("addresses"); }
+        if key == "could not be evaluated" { return @tr("could not be evaluated"); }
+        if key == "days" { return @tr("days"); }
+        if key == "from" { return @tr("from"); }
+        if key == "subject" { return @tr("subject"); }
+        return key;
+    }
     in property <bool> ribbon-purge;
     in property <bool> ribbon-empty;
     in property <bool> ribbon-copy;
@@ -526,6 +721,11 @@ export component Desktop inherits Window {
     callback pick-day(int); callback pick-event(int); callback pick-bar(string, int); callback sync-every(int);
     callback update(bool);
     callback cmd(string); callback select-row(int); callback select-folder(int); callback select-account(int);
+    pure callback highlight-sieve(string) -> styled-text;
+    pure callback rule-suggestions([string],string) -> [string];
+    in property <string> rule-error;
+    in property <int> rule-error-index: -1;
+    callback drag-rule(int,int);
     callback change-field(int,string); callback submit(string); callback search-now(string);
     callback chrome(string); callback theme(string);
     callback action-finished(string,string);
@@ -603,6 +803,11 @@ export component Desktop inherits Window {
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
     property <bool> list-view: root.mode != "Settings" && root.mode != "Calendar" && (root.has-account || !root.needs-mailbox);
     shortcuts := FocusScope { key-pressed(e) => {
+        if root.mode == "Rules" && root.form == "" && !search-input.has-focus && root.tools[0] == "Server rules" {
+            if e.text == Key.Return { root.cmd(root.tools.length > 2 ? "Edit" : "Server rules"); return accept; }
+            if e.modifiers.alt && e.text == Key.UpArrow { root.cmd("Move up"); return accept; }
+            if e.modifiers.alt && e.text == Key.DownArrow { root.cmd("Move down"); return accept; }
+        }
         if (e.text == Key.Escape && root.flyout.length > 0) { root.flyout = []; return accept; }
         if (e.text == Key.Escape) { Tips.dismiss(); }
         if (e.text == Key.Escape && root.cat-menu-open && root.form == "" && !root.help-open && !root.cat-manage-open) { root.cat-menu-open = false; return accept; }
@@ -841,18 +1046,18 @@ export component Desktop inherits Window {
                         }
                         VerticalLayout { alignment:start;
                             for r[i] in root.rows: Rectangle { height:root.mode=="Mail" ? ((r.child ? 58px : 76px) + (r.chips.length > 0 ? 22px : 0px)) : 60px;background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
-                                if i==root.picked: Rectangle {width:3px;x:0;background:Colors.accent;}
+                                if i==root.picked: Rectangle {width:3px;x:root.mode=="Rules" && root.rtl ? parent.width - self.width : 0px;background:Colors.accent;}
                                 VerticalLayout {padding-left:r.child ? 32px : 13px;padding-right:10px;padding-top:9px;padding-bottom:9px;spacing:2px;
                                     HorizontalLayout {spacing:5px;
                                         if r.count > 1: Text {text:r.expanded ? "▾" : "▸";color:Colors.muted;font-size:11px;vertical-alignment:center;}
                                         if r.unread: Rectangle {width:6px;height:6px;border-radius:3px;background:Colors.accent;}
-                                        Label{text:r.subtitle;font-size:12px;font-weight:600;horizontal-stretch:1;}
+                                        Label{text:root.mode=="Rules" ? r.title : r.subtitle;font-size:12px;font-weight:600;horizontal-stretch:1;horizontal-alignment:root.mode=="Rules" && root.rtl ? right : left;}
                                         if r.count > 1: Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
                                             count := Text {text:r.count;font-size:10px;color:Colors.chip-ink;horizontal-alignment:center;vertical-alignment:center;}
                                         }
                                         Label{text:r.meta;font-size:10px;color:Colors.muted;horizontal-alignment:right;}
                                     }
-                                    if !r.child: Label{text:r.title;color:Colors.body;font-size:12px;}
+                                    if !r.child: Label{text:root.mode=="Rules" ? r.subtitle : r.title;color:root.mode=="Rules" ? Colors.muted : Colors.body;font-size:12px;horizontal-alignment:root.mode=="Rules" && root.rtl ? right : left;}
                                     if root.mode=="Mail": Label{text:r.preview;color:Colors.muted;font-size:11px;}
                                     if root.mode=="Mail" && r.chips.length > 0: HorizontalLayout { spacing:4px; alignment:start; height:18px;
                                         for c in r.chips: Rectangle {
@@ -870,7 +1075,15 @@ export component Desktop inherits Window {
                                 }
                                 Rectangle{height:1px;y:parent.height - 1px;background:Colors.edge;}
                                 accessible-role:button;accessible-label:r.count > 1 ? r.subtitle + " " + r.title + ", " + r.count + " messages" : r.subtitle + " " + r.title;accessible-action-default=>{root.select-row(i);}
-                                rh:=TouchArea{mouse-cursor:pointer;clicked=>{shortcuts.focus();root.select-row(i);}}
+                                rh:=TouchArea{
+                                    mouse-cursor:pointer;
+                                    pointer-event(e) => {
+                                        if (root.mode == "Rules" && e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                                            root.drag-rule(i,round((self.mouse-y - self.pressed-y) / 60px));
+                                        }
+                                    }
+                                    clicked=>{shortcuts.focus();root.select-row(i);}
+                                }
                             }
                         }
                     }
@@ -1622,6 +1835,9 @@ export component Desktop inherits Window {
                 if root.flyout[0] == "Compose" && root.tools.length > 0: Action {
                     text: @tr("Junk email options…"); trigger => { root.flyout = []; root.cmd("Junk email options…"); }
                 }
+                if root.flyout[0] == "Compose" && root.tools.length > 0 && root.tools[0] != "Compose" && root.can-create-rule: Action {
+                    text: @tr("Create rule from this message"); trigger => { root.flyout = []; root.cmd("Create rule from this message"); }
+                }
                 if root.flyout[0] == "Compose" && root.tools.length > 0 && root.tools[0] != "Compose": Action {
                     text: @tr("More message actions"); trigger => { root.flyout = []; root.cmd("More"); }
                 }
@@ -1780,9 +1996,25 @@ export component Desktop inherits Window {
                 ScrollView {content-width:self.width;vertical-stretch:1;
                     VerticalLayout{spacing:8px;alignment:start;
                         for field[i] in root.fields: VerticalLayout{spacing:3px;
-                            Label{text:field.label;color:Colors.body;height:20px;}
-                            if field.choices.length==0 && !field.multiline: LineEdit{text:field.value;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
-                            if field.choices.length==0 && field.multiline: TextEdit{preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
+                            HorizontalLayout {
+                                Label{text:field.label;color:field.advanced || field.heading ? Colors.accent : Colors.body;height:22px;horizontal-stretch:1;horizontal-alignment: root.rtl ? right : left;}
+                                if field.removable: Action {height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
+                            }
+                            if field.choices.length==0 && !field.multiline && !field.heading && field.suggestions.length==0: LineEdit{text:field.value;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
+                            if field.suggestions.length>0: VerticalLayout {
+                                input := LineEdit {text:field.value;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
+                                if input.has-focus: HorizontalLayout {alignment:start;
+                                    for suggestion[j] in root.rule-suggestions(field.suggestions,input.text): HorizontalLayout {
+                                        if j < 4: Action {text:suggestion; height:24px;trigger=>{input.text=suggestion;root.change-field(i,suggestion);}}
+                                    }
+                                }
+                            }
+                            if field.advanced: VerticalLayout {
+                                StyledText {text:root.highlight-sieve(advanced-code.text);default-color:Colors.body;default-font-size:12px;}
+                                advanced-code := TextEdit {preferred-height:90px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
+                            }
+                            if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
+                            if i==root.rule-error-index && root.rule-error!="": Label {text:root.rule-error;color:Colors.accent;wrap:word-wrap;}
                             if field.choices.length>0: ComboBox {
                                 model: field.choices;
                                 accessible-label: field.label;
@@ -1847,7 +2079,7 @@ export component Desktop inherits Window {
                     }
                 }
                 if root.sign-in-status!="" || root.status!="": Label{text:root.sign-in-status!="" ? root.sign-in-status : root.status;color:Colors.muted;wrap:word-wrap;}
-                HorizontalLayout{alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:action;primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                HorizontalLayout{alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:root.rule-tr(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
             }
         }
     } }

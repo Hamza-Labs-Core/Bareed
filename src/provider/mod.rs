@@ -10,6 +10,7 @@ pub mod mime;
 pub mod net;
 pub mod oauth;
 mod proton;
+mod server;
 pub mod smtp;
 #[cfg(test)]
 pub mod fixtures;
@@ -672,6 +673,31 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
                     }
                     io.emit(&json!({"folders":g.folders()?}))
                 }
+                "server-rules" => {
+                    // Retry only authorization failures before a write. A list
+                    // failure after a successful POST must never replay it.
+                    let consent = crate::server_rules::CONSENT;
+                    let mut adapter = server::Microsoft(&g);
+                    let change = &data["change"];
+                    let mut result = if change["kind"] == "list" {
+                        with_settings(io, &mut config, &mut g, env, consent,
+                            |g| server::execute(&mut server::Microsoft(g), change))?
+                    } else {
+                        server::execute(&mut adapter, change).map_err(|e| -> Box<dyn std::error::Error> {
+                            if matches!(graph::status_of(e.as_ref()),Some(401|403)){consent.into()}else{e}
+                        })?
+                    };
+                    // This header isn't normally synced. Fetch it only for
+                    // the message explicitly chosen as a template.
+                    let remote=val(change,"/sourceMessage");
+                    if !remote.is_empty() && change["kind"]=="list" {
+                        let path=format!("/me/messages/{}",graph::quote(&remote));
+                        if let Ok(message)=g.req("GET",&path,&[("$select","internetMessageHeaders")],None) {
+                            result["listHeader"]=crate::server_rules::prefill(&message)["headerContains"].clone();
+                        }
+                    }
+                    io.emit(&result)
+                }
                 "categories" => {
                     let list = with_settings(io, &mut config, &mut g, env, crate::categories::NEEDS_CONSENT, |g| {
                         Ok(json!(g.master_categories()?))
@@ -754,6 +780,9 @@ pub fn run(io: &mut Io, mut data: Value, env: &Env) -> Result<()> {
         "imap" | "proton" => {
             if op == "connect" && config["google"] == true {
                 config = google::sign_in(env, grant(&config)?)?;
+            }
+            if op == "server-rules" {
+                return io.emit(&server::manage::run(&config, &data["change"])?);
             }
             imap::check(&mut config)?;
             if op == "send" {

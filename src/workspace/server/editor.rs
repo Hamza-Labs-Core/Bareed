@@ -1,0 +1,703 @@
+use super::*;
+use std::ops::Range;
+mod sieve;
+#[derive(Clone)]
+pub(in crate::workspace) struct Editor {
+    account: String,
+    before: Value,
+    draft: Value,
+    kind: String,
+    caps: Value,
+    bindings: Vec<Binding>,
+    contacts: Vec<String>,
+}
+#[derive(Clone)]
+enum Binding {
+    Name,
+    Graph(String, String),
+    Token(Range<usize>, Token),
+    Heading,
+    Condition(usize),
+    Add(Vec<(String, String)>),
+    Target(Vec<usize>),
+}
+#[derive(Clone, Copy)]
+enum Token {
+    Number,
+    Quoted,
+    Raw,
+    Advanced,
+    Text,
+}
+fn friendly(key: &str) -> String {
+    match key {
+        "fileinto" | "moveToFolder" => "Move to folder".into(),
+        "copyToFolder" => "Copy to folder".into(),
+        "vacation" => "Auto-reply".into(),
+        "addflag" => "Add flag".into(),
+        "setflag" => "Set flags".into(),
+        "removeflag" => "Remove flag".into(),
+        "allof" => "All of".into(),
+        "anyof" => "Any of".into(),
+        "elsif" => "Otherwise if".into(),
+        "fromAddresses" => "From".into(),
+        "sentToAddresses" => "Sent to".into(),
+        "stopProcessingRules" => "Stop processing rules".into(),
+        _ => {
+            let mut s = String::new();
+            for c in key.chars() {
+                if s.is_empty() {
+                    s.extend(c.to_uppercase())
+                } else if c.is_uppercase() {
+                    s.push(' ');
+                    s.extend(c.to_lowercase())
+                } else {
+                    s.push(c)
+                }
+            }
+            s
+        }
+    }
+}
+fn pick(label: &str, options: Vec<String>, value: String) -> Field {
+    Field {
+        choices: model(options.into_iter().map(Into::into).collect()),
+        ..field(label, value)
+    }
+}
+fn folders(a: &Account) -> Vec<(String, String)> {
+    let mut counts = HashMap::new();
+    a.folders
+        .iter()
+        .filter(|f| !f.3)
+        .map(|f| {
+            let i = counts.entry(&f.1).or_insert(0);
+            *i += 1;
+            (
+                f.0.clone(),
+                if *i == 1 {
+                    f.1.clone()
+                } else {
+                    format!("{} ({i})", f.1)
+                },
+            )
+        })
+        .collect()
+}
+fn graph_text(k: &str, v: &Value, a: &Account) -> String {
+    if k.ends_with("Folder") {
+        return folders(a)
+            .into_iter()
+            .find(|(id, _)| id == v)
+            .map(|(_, n)| n)
+            .unwrap_or_default();
+    }
+    if k == "withinSizeRange" {
+        return format!(
+            "{}–{}",
+            v["minimumSize"].as_u64().unwrap_or(0),
+            v["maximumSize"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .unwrap_or_default()
+        );
+    }
+    if let Some(xs) = v.as_array() {
+        return xs
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .or_else(|| x["emailAddress"]["address"].as_str())
+                    .unwrap_or("")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+    }
+    v.as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| v.to_string())
+}
+fn addresses(k: &str) -> bool {
+    matches!(
+        k,
+        "fromAddresses" | "sentToAddresses" | "forwardTo" | "redirectTo" | "forwardAsAttachmentTo"
+    )
+}
+fn graph_boolean(k: &str) -> bool {
+    k.starts_with("is")
+        || matches!(
+            k,
+            "hasAttachments"
+                | "sentToMe"
+                | "sentCcMe"
+                | "sentOnlyToMe"
+                | "sentToOrCcMe"
+                | "notSentToMe"
+                | "delete"
+                | "permanentDelete"
+                | "stopProcessingRules"
+                | "markAsRead"
+        )
+}
+fn graph_options(k: &str, a: &Account) -> Vec<String> {
+    if k.ends_with("Folder") {
+        return folders(a).into_iter().map(|(_, n)| n).collect();
+    }
+    let options: &[&str] = match k {
+        "importance" | "markImportance" => &["low", "normal", "high"],
+        "sensitivity" => &["normal", "personal", "private", "confidential"],
+        "messageActionFlag" => &[
+            "any",
+            "call",
+            "doNotForward",
+            "followUp",
+            "fyi",
+            "forward",
+            "noResponseNecessary",
+            "read",
+            "reply",
+            "replyToAll",
+            "review",
+        ],
+        _ if graph_boolean(k) => &["true", "false"],
+        _ => &[],
+    };
+    options.iter().map(|s| s.to_string()).collect()
+}
+fn graph_value(k: &str, s: &str, a: &Account) -> Result<Value> {
+    if graph_boolean(k) {
+        return Ok(json!(s.parse::<bool>()?));
+    }
+    if k.ends_with("Folder") {
+        return Ok(json!(
+            folders(a)
+                .into_iter()
+                .find(|(_, n)| n == s)
+                .ok_or("Choose a folder")?
+                .0
+        ));
+    }
+    if k == "withinSizeRange" {
+        let (min, max) = s
+            .split_once(['–', '-'])
+            .ok_or("Enter minimum–maximum in KB")?;
+        let mut range = json!({});
+        if !min.is_empty() {
+            range["minimumSize"] = json!(min.parse::<u32>()?)
+        }
+        if !max.is_empty() {
+            range["maximumSize"] = json!(max.parse::<u32>()?)
+        }
+        if range["minimumSize"].as_u64() > range["maximumSize"].as_u64()
+            && range["maximumSize"].is_number()
+        {
+            return Err("Check the size range".into());
+        }
+        return Ok(range);
+    }
+    if !graph_options(k, a).is_empty() {
+        return Ok(json!(s));
+    }
+    let mut xs = vec![];
+    for x in s.split(';').map(str::trim).filter(|x| !x.is_empty()) {
+        if addresses(k) {
+            if !x.contains('@') || x.contains(char::is_whitespace) {
+                return Err("Check the email address".into());
+            }
+            xs.push(json!({"emailAddress":{"address":x}}))
+        } else {
+            xs.push(json!(x))
+        }
+    }
+    Ok(Value::Array(xs))
+}
+pub(super) fn summary(r: &Value, a: &Account, ui: &Desktop) -> String {
+    let mut lines = vec![];
+    if a.provider == "outlook" {
+        for group in ["conditions", "exceptions", "actions"] {
+            for (k, v) in r[group].as_object().into_iter().flatten() {
+                if v.is_null() || v == false || v.as_array().is_some_and(Vec::is_empty) {
+                    continue;
+                }
+                let value = if graph_fields(group == "actions").contains(&k.as_str()) {
+                    graph_text(k, v, a)
+                } else {
+                    v.to_string()
+                };
+                lines.push(format!(
+                    "{} · {}  {}",
+                    tr(ui, &friendly(group)),
+                    tr(ui, &friendly(k)),
+                    value
+                ))
+            }
+        }
+    } else if let Ok(ast) = Script::parse(source(r)) {
+        for n in &ast.nodes {
+            if n.key != "require" {
+                lines.push(format!(
+                    "{}{}  {}",
+                    "  ".repeat(n.depth),
+                    if n.advanced {
+                        tr(ui, "Advanced")
+                    } else {
+                        tr(ui, &friendly(&n.key))
+                    },
+                    ast.args(n).join(" ")
+                ))
+            }
+        }
+    }
+    lines.join("\n")
+}
+fn source(r: &Value) -> &str {
+    r["script"]
+        .as_str()
+        .or_else(|| r["Script"].as_str())
+        .unwrap_or("")
+}
+impl Editor {
+    fn push(&mut self, fields: &mut Vec<Field>, f: Field, b: Binding) {
+        fields.push(f);
+        self.bindings.push(b)
+    }
+    fn graph(&mut self, fields: &mut Vec<Field>, a: &Account, ui: &Desktop) {
+        let mut add = vec![];
+        for group in ["conditions", "exceptions", "actions"] {
+            for &k in graph_fields(group == "actions") {
+                let v = &self.draft[group][k];
+                let mut title = format!("{} · {}", tr(ui, &friendly(group)), tr(ui, &friendly(k)));
+                if k == "withinSizeRange" {
+                    title.push_str(" (KB)")
+                }
+                if v.is_null() || v == false || v.as_array().is_some_and(Vec::is_empty) {
+                    add.push((group.to_string(), k.to_string()));
+                    continue;
+                }
+                let value = graph_text(k, v, a);
+                let mut f = pick(&title, graph_options(k, a), value);
+                if addresses(k) {
+                    f.suggestions = model(self.contacts.iter().map(|x| x.as_str().into()).collect())
+                }
+                if matches!(k, "categories" | "assignCategories") {
+                    f.suggestions = model(
+                        a.categories
+                            .iter()
+                            .map(|c| c.name.as_str().into())
+                            .collect(),
+                    )
+                }
+                f.removable = true;
+                self.push(fields, f, Binding::Graph(group.into(), k.into()))
+            }
+        }
+        let options = add
+            .iter()
+            .map(|(g, k)| format!("{} · {}", tr(ui, &friendly(g)), tr(ui, &friendly(k))))
+            .collect::<Vec<_>>();
+        if let Some(first) = options.first().cloned() {
+            self.push(
+                fields,
+                pick(
+                    &tr(ui, "Add condition, exception or action"),
+                    options,
+                    first,
+                ),
+                Binding::Add(add),
+            )
+        }
+    }
+    fn collect(&mut self, fields: &[Field], a: &Account, action: &str) -> Result<()> {
+        let mut edits = vec![];
+        let mut add = None;
+        let mut target = 0;
+        let mut removed_end = 0;
+        let mut remove_condition = None;
+        for (i, (b, f)) in self.bindings.iter().zip(fields).enumerate() {
+            let s = f.value.as_str();
+            let remove = action == format!("Remove {i}");
+            match b {
+                Binding::Name => {
+                    let key = match a.provider.as_str() {
+                        "outlook" => "displayName",
+                        "proton-native" => "Name",
+                        _ => "id",
+                    };
+                    self.draft[key] = json!(s.trim())
+                }
+                Binding::Graph(g, k) => {
+                    let old = &self.draft[g][k];
+                    if remove {
+                        if self.before[g][k].is_null() {
+                            self.draft[g].as_object_mut().unwrap().remove(k);
+                        } else {
+                            self.draft[g][k] = if graph_boolean(k) {
+                                json!(false)
+                            } else if old.is_array() {
+                                json!([])
+                            } else {
+                                Value::Null
+                            }
+                        }
+                    } else if s != graph_text(k, old, a) {
+                        self.draft[g][k] = graph_value(k, s, a)?
+                    }
+                }
+                Binding::Condition(index) if remove => remove_condition = Some(*index),
+                Binding::Token(span, kind) => {
+                    if span.start < removed_end || f.heading && !remove {
+                        continue;
+                    }
+                    let original = &source(&self.draft)[span.clone()];
+                    if remove {
+                        removed_end = span.end;
+                        edits.push((span.clone(), String::new()));
+                        continue;
+                    }
+                    if matches!(kind, Token::Advanced | Token::Raw) && s == original
+                        || !matches!(kind, Token::Advanced | Token::Raw) && s == decode(original)
+                    {
+                        continue;
+                    }
+                    let new = match kind {
+                        Token::Number => {
+                            s.trim_end_matches(['k', 'K', 'M', 'm', 'g', 'G'])
+                                .parse::<u64>()?;
+                            s.to_string()
+                        }
+                        Token::Quoted if !s.contains(['\n', '\r']) => quote(s),
+                        Token::Text | Token::Quoted => format!(
+                            "text:\r\n{}\r\n.\r\n",
+                            s.lines()
+                                .map(|l| if l.starts_with('.') {
+                                    format!(".{l}")
+                                } else {
+                                    l.to_string()
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\r\n")
+                        ),
+                        _ => s.to_string(),
+                    };
+                    edits.push((span.clone(), new))
+                }
+                Binding::Target(ids) => {
+                    target = f
+                        .choices
+                        .iter()
+                        .position(|x| x == s)
+                        .and_then(|i| ids.get(i).copied())
+                        .unwrap_or(0)
+                }
+                Binding::Add(opts) if action == "Add" => {
+                    add = f
+                        .choices
+                        .iter()
+                        .position(|x| x == s)
+                        .and_then(|i| opts.get(i).cloned())
+                }
+                _ => {}
+            }
+        }
+        if a.provider == "outlook" {
+            if let Some((g, k)) = add {
+                let options = graph_options(&k, a);
+                let value = options.first().map_or_else(
+                    || {
+                        if k == "withinSizeRange" {
+                            "0–".into()
+                        } else {
+                            String::new()
+                        }
+                    },
+                    Clone::clone,
+                );
+                self.draft[&g][&k] = if value.is_empty() {
+                    json!([""])
+                } else {
+                    graph_value(&k, &value, a)?
+                }
+            }
+        } else {
+            let mut s = source(&self.draft).to_owned();
+            for (span, text) in edits.into_iter().rev() {
+                s.replace_range(span, &text)
+            }
+            if let Some(index) = remove_condition {
+                s = sieve::remove_test(&s, index)?;
+            }
+            if let Some((_, key)) = add {
+                s = sieve::insert(&s, target, &key, &val(&self.caps, "/sieve"))?
+            }
+            let parsed = Script::parse(&s)?;
+            if parsed
+                .nodes
+                .iter()
+                .any(|n| parsed.args(n).iter().any(|arg| arg == ":regex"))
+                && !parsed.required().iter().any(|r| r == "regex")
+                && available(":regex", &val(&self.caps, "/sieve"))
+            {
+                s.insert_str(0, "require \"regex\";\r\n");
+            }
+            self.draft[if a.provider == "proton-native" {
+                "Script"
+            } else {
+                "script"
+            }] = json!(s)
+        }
+        Ok(())
+    }
+}
+impl Workspace {
+    pub(crate) fn rule_edited(&mut self, index: i32, ui: &Desktop) -> Option<u64> {
+        self.server.editor.as_ref()?;
+        self.server.revision += 1;
+        ui.set_rule_error_index(index);
+        ui.set_rule_error("".into());
+        Some(self.server.revision)
+    }
+    pub(crate) fn rule_check(&self, revision: u64, ui: &Desktop) -> Option<Value> {
+        if self.server.revision != revision {
+            return None;
+        }
+        let mut e = self.server.editor.clone()?;
+        let a = self.accounts.iter().find(|a| a.id == e.account)?;
+        if let Err(err) = e.collect(&self.fields, a, "Check") {
+            ui.set_rule_error(tr(ui, &err.to_string()).into());
+            return None;
+        }
+        if e.caps["singleActive"] != true {
+            return None;
+        }
+        Some(
+            json!({"op":"rule-check","account":e.account,"revision":revision,
+            "change":{"kind":"check","patch":e.draft}}),
+        )
+    }
+    pub(crate) fn rule_checked(
+        &self,
+        revision: Option<u64>,
+        result: std::result::Result<Value, String>,
+        ui: &Desktop,
+    ) {
+        if revision != Some(self.server.revision) || self.server.editor.is_none() || ui.get_busy() {
+            return;
+        }
+        let error = result.err().unwrap_or_default();
+        if let Some(line) = error
+            .split("line ")
+            .nth(1)
+            .and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let e = self.server.editor.as_ref().unwrap();
+            let script = source(&e.draft);
+            if let Some(i)=e.bindings.iter().position(|b|matches!(b,Binding::Token(span,_) if script[..span.start].bytes().filter(|b|*b==b'\n').count()+1==line)){
+                ui.set_rule_error_index(i as i32)
+            }
+        }
+        ui.set_rule_error(error.into());
+    }
+    pub(in crate::workspace::server) fn edit_server(
+        &mut self,
+        id: &str,
+        action: &str,
+        mut before: Value,
+        seed: Value,
+        ui: &Desktop,
+    ) -> Result<()> {
+        let data = &self
+            .server
+            .cache
+            .get(id)
+            .ok_or("Open Server rules first")?
+            .1;
+        let rules = data["rules"]
+            .as_array()
+            .ok_or("Server rules not supported")?;
+        let a = self
+            .accounts
+            .iter()
+            .find(|a| a.id == id)
+            .ok_or("Account missing")?;
+        let mut draft = before.clone();
+        let create = matches!(action, "New" | "Duplicate");
+        if create {
+            if action == "New" {
+                draft = match a.provider.as_str() {
+                    "outlook" => {
+                        json!({"displayName":"","conditions":if seed.is_object(){seed}else{json!({"subjectContains":[""]})},"actions":{"markAsRead":true}})
+                    }
+                    "proton-native" => json!({"Name":"","Script":sieve::initial(&seed)}),
+                    _ => json!({"id":"","script":sieve::initial(&seed)}),
+                }
+            } else {
+                let key = match a.provider.as_str() {
+                    "outlook" => "displayName",
+                    "proton-native" => "Name",
+                    _ => "id",
+                };
+                draft[key] = json!(format!("{} ({})", label(&before), tr(ui, "Copy")));
+            }
+            if a.provider == "outlook" {
+                draft.as_object_mut().unwrap().retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "displayName" | "actions" | "conditions" | "exceptions"
+                    )
+                });
+                draft["sequence"] = json!(rules.len() + 1);
+                draft["isEnabled"] = json!(action == "New");
+            }
+            before = Value::Null;
+        }
+        let e = Editor {
+            account: id.into(),
+            draft,
+            before,
+            kind: if create {
+                "create"
+            } else if action == "Delete" {
+                "delete"
+            } else {
+                "update"
+            }
+            .into(),
+            caps: data["capabilities"].clone(),
+            bindings: vec![],
+            contacts: data["contacts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+        };
+        self.show_server_editor(e, ui)
+    }
+    fn show_server_editor(&mut self, mut e: Editor, ui: &Desktop) -> Result<()> {
+        let a = self
+            .accounts
+            .iter()
+            .find(|a| a.id == e.account)
+            .ok_or("Account missing")?;
+        e.bindings.clear();
+        let mut fields = vec![];
+        if e.kind == "delete" {
+            self.dialog(
+                ui,
+                &format!("{} {}", tr(ui, "Delete server rule?"), label(&e.before)),
+                fields,
+                None,
+                &["Cancel", "Delete"],
+            )
+        } else {
+            if e.kind == "create" || matches!(a.provider.as_str(), "outlook" | "proton-native") {
+                e.push(
+                    &mut fields,
+                    field(&tr(ui, "Rule name"), label(&e.draft)),
+                    Binding::Name,
+                )
+            }
+            if a.provider == "outlook" {
+                e.graph(&mut fields, a, ui)
+            } else {
+                e.sieve(&mut fields, a, ui)?
+            }
+            let buttons: &[&str] = if e.caps["singleActive"] == true {
+                &["Cancel", "Add", "Test rule", "Check", "Save"]
+            } else {
+                &["Cancel", "Add", "Test rule", "Save"]
+            };
+            self.dialog(
+                ui,
+                &tr(
+                    ui,
+                    if e.kind == "create" {
+                        "New server rule"
+                    } else {
+                        "Edit server rule"
+                    },
+                ),
+                fields,
+                None,
+                buttons,
+            )
+        }
+        ui.set_rule_error("".into());
+        ui.set_rule_error_index(-1);
+        self.server.editor = Some(e);
+        Ok(())
+    }
+    pub(in crate::workspace) fn submit_server(
+        &mut self,
+        action: &str,
+        ui: &Desktop,
+    ) -> Result<Option<Value>> {
+        let mut e = self.server.editor.clone().ok_or("Editor closed")?;
+        let a = self
+            .accounts
+            .iter()
+            .find(|a| a.id == e.account)
+            .ok_or("Account missing")?;
+        if e.kind != "delete" {
+            e.collect(&self.fields, a, action)?;
+            if action == "Add" || action.starts_with("Remove ") {
+                self.show_server_editor(e, ui)?;
+                return Ok(None);
+            }
+            if action == "Test rule" {
+                return Ok(Some(
+                    json!({"op":"rule-preview","account":e.account,"body":e.draft}),
+                ));
+            }
+            if action == "Check" {
+                return Ok(Some(job(
+                    &e.account,
+                    json!({"kind":"check","patch":e.draft}),
+                )));
+            }
+            if action != "Save" {
+                return Ok(None);
+            }
+            if label(&e.draft).trim().is_empty() {
+                return Err(tr(ui, "Enter a rule name").into());
+            }
+            if a.provider == "outlook" {
+                if !e.draft["actions"].as_object().is_some_and(|o| {
+                    o.values().any(|v| {
+                        !v.is_null() && v != false && !v.as_array().is_some_and(Vec::is_empty)
+                    })
+                }) {
+                    return Err(tr(ui, "Choose an action").into());
+                }
+                for group in ["conditions", "exceptions", "actions"] {
+                    for (k, v) in e.draft[group].as_object().into_iter().flatten() {
+                        if v == &json!([""]) || v == "" {
+                            return Err(
+                                format!("{} · {}", tr(ui, "Enter a value"), friendly(k)).into()
+                            );
+                        }
+                    }
+                }
+            }
+        } else if action != "Delete" {
+            return Ok(None);
+        }
+        let mut patch = e.draft;
+        if e.kind == "update" {
+            patch
+                .as_object_mut()
+                .ok_or("Invalid rule")?
+                .retain(|k, v| *v != e.before[k] || matches!(k.as_str(), "script" | "Script"));
+            for group in ["actions", "conditions", "exceptions"] {
+                if let Some(o) = patch.get_mut(group).and_then(Value::as_object_mut) {
+                    o.retain(|k, v| *v != e.before[group][k])
+                }
+            }
+        }
+        Ok(Some(job(
+            &e.account,
+            json!({"kind":e.kind,"before":e.before,"patch":patch}),
+        )))
+    }
+}

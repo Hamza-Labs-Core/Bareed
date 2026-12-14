@@ -1,0 +1,391 @@
+use super::*;
+use crate::server_rules::*;
+use std::collections::HashMap;
+mod editor;
+use editor::Editor;
+#[derive(Default)]
+pub(super) struct State {
+    revision: u64,
+    cache: HashMap<String, (std::time::Instant, Value)>,
+    pub(super) editor: Option<Editor>,
+    seed: Option<(String, Value)>,
+}
+fn tr(ui: &Desktop, key: &str) -> String {
+    ui.invoke_rule_tr(key.into()).to_string()
+}
+fn gmail(a: &Account) -> bool {
+    a.gmail
+        || matches!(
+            a.email.to_ascii_lowercase().split_once('@'),
+            Some((_, "gmail.com" | "googlemail.com"))
+        )
+}
+fn supported(a: &Account) -> bool {
+    !gmail(a)
+        && matches!(
+            a.provider.as_str(),
+            "imap" | "proton" | "outlook" | "proton-native"
+        )
+}
+fn label(r: &Value) -> String {
+    ["displayName", "Name", "id"]
+        .iter()
+        .find_map(|k| r[*k].as_str())
+        .unwrap_or_default()
+        .into()
+}
+fn enabled(r: &Value) -> bool {
+    r["isEnabled"] == true || r["enabled"] == true || r["Status"] == 1
+}
+fn locked(r: &Value) -> bool {
+    r["isReadOnly"] == true || r["hasError"] == true
+}
+fn job(account: &str, change: Value) -> Value {
+    json!({"op":"server-rules","account":account,"change":change})
+}
+fn header(account: &str) -> String {
+    format!("@rules/{account}")
+}
+fn rid(r: &Value) -> &str {
+    r["id"]
+        .as_str()
+        .or_else(|| r["ID"].as_str())
+        .unwrap_or_default()
+}
+impl Workspace {
+    pub(super) fn rules_supported(&self) -> bool {
+        supported(self.current())
+    }
+    pub(super) fn rule_sections(&mut self, rows: &mut Vec<Entry>, ui: &Desktop) {
+        self.server.cache.retain(|id, (at, _)| {
+            at.elapsed().as_secs() < 300 && self.accounts.iter().any(|a| &a.id == id)
+        });
+        rows.insert(
+            0,
+            Entry {
+                id: "@rules/".into(),
+                title: tr(ui, "Bareed rules"),
+                subtitle: tr(ui, "Run in Bareed while it's open, on all accounts."),
+                ..Default::default()
+            },
+        );
+        for a in &self.accounts {
+            let data = self
+                .server
+                .cache
+                .get(&a.id)
+                .map(|(_, v)| v)
+                .unwrap_or(&Value::Null);
+            let provider = match a.provider.as_str() {
+                "outlook" => "Microsoft",
+                "proton" | "proton-native" => "Proton",
+                _ => a.email.split_once('@').map_or("IMAP", |(_, s)| s),
+            };
+            let unavailable = !supported(a) || data["unsupported"] == true;
+            let note = if gmail(a) {
+                tr(ui, "Gmail filters: coming soon")
+            } else if unavailable {
+                tr(
+                    ui,
+                    if a.provider == "proton" {
+                        "Manage filters in Proton"
+                    } else {
+                        "Server rules not supported"
+                    },
+                )
+            } else {
+                tr(ui, "Run on %1's servers, even when Bareed is closed.").replace("%1", provider)
+            };
+            rows.push(Entry {
+                id: header(&a.id),
+                folder: a.id.clone(),
+                title: if unavailable {
+                    a.email.clone()
+                } else {
+                    format!("{} – {}", tr(ui, "Server rules"), a.email)
+                },
+                subtitle: note,
+                tab: if unavailable { "unsupported" } else { "header" }.into(),
+                ..Default::default()
+            });
+            for r in data["rules"].as_array().into_iter().flatten() {
+                rows.push(Entry {
+                    id: format!("{}/{}", header(&a.id), rid(r)),
+                    folder: a.id.clone(),
+                    title: label(r),
+                    subtitle: tr(
+                        ui,
+                        if locked(r) {
+                            "Edit in Outlook on the web"
+                        } else if enabled(r) {
+                            "Enabled"
+                        } else {
+                            "Disabled"
+                        },
+                    ),
+                    tab: "rule".into(),
+                    ..Default::default()
+                })
+            }
+        }
+    }
+    fn rule_at(&self, row: &Entry) -> Value {
+        self.server
+            .cache
+            .get(&row.folder)
+            .and_then(|(_, v)| v["rules"].as_array())
+            .and_then(|rs| {
+                rs.iter()
+                    .find(|r| row.id == format!("{}/{}", header(&row.folder), rid(r)))
+            })
+            .cloned()
+            .unwrap_or_default()
+    }
+    pub(super) fn show_rule_section(&mut self, i: usize, ui: &Desktop) -> Result<()> {
+        let row = &self.entries[i];
+        let r = self.rule_at(row);
+        if self.selected_id != row.id || self.selected != r {
+            self.clear_detail(ui);
+            self.selected_id = self.entries[i].id.clone();
+            self.selected = r.clone();
+        }
+        let row = &self.entries[i];
+        ui.set_picked(i as i32);
+        ui.set_subject(row.title.as_str().into());
+        ui.set_sender(row.subtitle.as_str().into());
+        if row.folder.is_empty() {
+            sync_tools(ui, &["New"]);
+            return Ok(());
+        }
+        let mut tools = vec![];
+        if row.tab != "unsupported" {
+            tools.push("Server rules");
+            let data = self
+                .server
+                .cache
+                .get(&row.folder)
+                .map(|(_, d)| d)
+                .unwrap_or(&Value::Null);
+            if data["rules"].is_array() {
+                tools.push("New")
+            }
+            if r.is_object() {
+                if locked(&r) {
+                    ui.set_body(
+                        tr(
+                            ui,
+                            if r["hasError"] == true {
+                                "Outlook reported a rule error. Edit in Outlook on the web."
+                            } else {
+                                "This rule is read-only. Edit in Outlook on the web."
+                            },
+                        )
+                        .into(),
+                    );
+                } else {
+                    tools.extend(["Edit", "Toggle", "Duplicate", "Test rule"]);
+                    if data["capabilities"]["reorder"] == true {
+                        tools.extend(["Move up", "Move down"])
+                    }
+                    tools.push("Delete");
+                    let account = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.id == row.folder)
+                        .ok_or("Account missing")?;
+                    ui.set_body(editor::summary(&r, account, ui).into());
+                }
+            }
+        }
+        sync_tools(ui, &tools);
+        Ok(())
+    }
+    pub(super) fn rule_from_message(&mut self, ui: &Desktop) -> Result<Option<Value>> {
+        if !self.rules_supported() || !self.selected.is_object() {
+            return Ok(None);
+        }
+        let id = self.current().id.clone();
+        let seed = prefill(&self.selected);
+        let remote = if self.current().provider == "outlook" && seed["headerContains"].is_null() {
+            val(&self.selected, "/remote")
+        } else {
+            String::new()
+        };
+        self.navigate("Rules", ui)?;
+        self.row_id = header(&id);
+        self.server.seed = Some((id.clone(), seed));
+        Ok(Some(job(
+            &id,
+            json!({"kind":"list","sourceMessage":remote}),
+        )))
+    }
+    pub(super) fn server_command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        let Some(row) = self.entries.iter().find(|e| e.id == self.row_id).cloned() else {
+            return Ok(None);
+        };
+        if row.folder.is_empty() {
+            return Ok(None);
+        }
+        if row.tab == "unsupported" {
+            return Ok(None);
+        }
+        let account = &row.folder;
+        if action == "Server rules" {
+            return Ok(Some(job(account, json!({"kind":"list"}))));
+        }
+        let before = self.rule_at(&row);
+        if action == "New"
+            || (!locked(&before)
+                && before.is_object()
+                && matches!(action, "Edit" | "Duplicate" | "Delete"))
+        {
+            self.edit_server(account, action, before, Value::Null, ui)?;
+            return Ok(None);
+        }
+        if !before.is_object() || locked(&before) {
+            return Ok(None);
+        }
+        let change = match action {
+            "Toggle" => json!({"kind":"toggle","enabled":!enabled(&before),"before":before}),
+            "Move up" | "Move down" => {
+                return self.move_rule(&row, if action == "Move up" { -1 } else { 1 })
+            }
+            "Test rule" => {
+                return Ok(Some(
+                    json!({"op":"rule-preview","account":account,"body":before}),
+                ))
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(job(account, change)))
+    }
+    fn move_rule(&self, row: &Entry, delta: isize) -> Result<Option<Value>> {
+        let Some((_, data)) = self.server.cache.get(&row.folder) else {
+            return Ok(None);
+        };
+        if data["capabilities"]["reorder"] != true {
+            return Ok(None);
+        }
+        let r = self.rule_at(row);
+        let rs = data["rules"].as_array().ok_or("Missing rules")?;
+        let Some(i) = rs
+            .iter()
+            .position(|x| x == &r)
+            .and_then(|i| i.checked_add_signed(delta))
+            .filter(|i| *i < rs.len())
+        else {
+            return Ok(None);
+        };
+        if locked(&r) || locked(&rs[i]) {
+            return Ok(None);
+        }
+        Ok(Some(job(
+            &row.folder,
+            json!({"kind":"reorder","before":r,"sequence":i+1}),
+        )))
+    }
+    pub(crate) fn drag_server_rule(&self, i: usize, delta: isize) -> Result<Option<Value>> {
+        if self.section != "Rules" || delta == 0 {
+            return Ok(None);
+        }
+        let Some(row) = self.entries.get(i).filter(|e| e.tab == "rule") else {
+            return Ok(None);
+        };
+        self.move_rule(row, delta)
+    }
+    pub(crate) fn server_result(
+        &mut self,
+        account: &str,
+        result: std::result::Result<Value, String>,
+        ui: &Desktop,
+    ) {
+        let data = match result {
+            Err(e) => {
+                if e == CONSENT && ui.get_form().is_empty() {
+                    if let Some(a) = self
+                        .accounts
+                        .iter()
+                        .find(|a| a.id == account && a.provider == "outlook")
+                    {
+                        self.setup_email = a.email.clone();
+                        self.dialog(ui, "Server rules", vec![], None, &["Cancel", "Reconnect"]);
+                        ui.set_form_title(
+                            format!("{} \u{2013} {}", tr(ui, "Server rules"), self.setup_email)
+                                .into(),
+                        );
+                    }
+                }
+                ui.set_status(tr(ui, &e).into());
+                return;
+            }
+            Ok(v) => v,
+        };
+        if let Some(list) = data["preview"].as_array() {
+            let titles = list
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let text = format!(
+                "{} / {}  ·  {} {}\n{}",
+                list.len(),
+                data["total"],
+                data["unknown"],
+                tr(ui, "could not be evaluated"),
+                titles
+            );
+            ui.set_status(text.clone().into());
+            if ui.get_form().is_empty() {
+                ui.set_body(text.into())
+            }
+            return;
+        }
+        if data["checked"] == true {
+            ui.set_status(tr(ui, "Script is valid").into());
+            return;
+        }
+        if self.server.editor.is_some() {
+            self.close_form(ui)
+        }
+        let conflict = data["conflict"] == true;
+        if data["listHeader"].is_array() {
+            if let Some((id, seed)) = &mut self.server.seed {
+                if id == account {
+                    seed["headerContains"] = data["listHeader"].clone()
+                }
+            }
+        }
+        self.server
+            .cache
+            .insert(account.into(), (std::time::Instant::now(), data));
+        if self.row_id.starts_with(&header(account))
+            && self.row_id != header(account)
+            && self
+                .entries
+                .iter()
+                .find(|e| e.id == self.row_id)
+                .is_none_or(|e| self.rule_at(e).is_null())
+        {
+            self.row_id = header(account)
+        }
+        ui.set_status(if conflict {
+            tr(ui, "Changed elsewhere, reloaded").into()
+        } else {
+            "".into()
+        });
+        if let Err(e) = self.refresh(ui) {
+            ui.set_status(e.to_string().into())
+        }
+        if self
+            .server
+            .seed
+            .as_ref()
+            .is_some_and(|(id, _)| id == account)
+        {
+            let seed = self.server.seed.take().unwrap().1;
+            if let Err(e) = self.edit_server(account, "New", Value::Null, seed, ui) {
+                ui.set_status(e.to_string().into())
+            }
+        }
+    }
+}

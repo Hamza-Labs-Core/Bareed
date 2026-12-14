@@ -343,7 +343,9 @@ fn missing_category(master: &[Category], id: &str) -> bool {
     !id.is_empty() && !master.iter().any(|c| c.id == id)
 }
 
+mod server;
 pub struct Workspace {
+    server: server::State,
     pub reader: crate::reader::Reader,
     pub view_version: u64,
     pub form_version: u64,
@@ -509,6 +511,7 @@ impl Workspace {
             selected_id: String::new(),
             text_part: 0,
             consent: None,
+            server: Default::default(),
             fields: vec![],
             editing: String::new(),
             draft_base: Value::Null,
@@ -779,6 +782,7 @@ impl Workspace {
     }
     pub fn navigate(&mut self, section: &str, ui: &Desktop) -> Result<()> {
         self.view_version += 1;
+        self.server = Default::default();
         self.section = section.into();
         self.clear_list_view(ui);
         ui.set_search("".into());
@@ -1844,6 +1848,9 @@ impl Workspace {
             }
         }
         entries.truncate(end);
+        if self.section == "Rules" {
+            self.rule_sections(&mut entries, ui);
+        }
         if !entries.iter().any(|e| !e.child && e.conversation == self.expanded) {
             self.expanded.clear();
         }
@@ -1922,6 +1929,10 @@ impl Workspace {
             // keyboard moves on from it.
             self.row_id = row.id.clone();
             self.row_child = row.child;
+            if self.section == "Rules" && row.id.starts_with("@rules/") {
+                self.loading.detail_settled();
+                return self.show_rule_section(i, ui);
+            }
             if self.section != "Accounts" {
                 let thread = if self.section == "Mail" && !row.conversation.is_empty() {
                     row.conversation.clone()
@@ -1996,6 +2007,7 @@ impl Workspace {
     }
     /// A detail read answered.
     pub fn detail_arrived(&mut self, token: u64, i: usize, v: Value, ui: &Desktop) -> Result<()> {
+        if self.section == "Rules" && self.row_id.starts_with("@rules/") { return Ok(()) }
         self.loading.detail_done(token);
         self.show_detail(i, v, ui)
     }
@@ -2100,6 +2112,7 @@ impl Workspace {
     // Account and list state can change while the reading pane stays identical.
     fn sync_ribbon(&self, ui: &Desktop) {
         if self.section != "Mail" { return; }
+        ui.set_can_create_rule(self.rules_supported());
         let target = self.list_target();
         ui.set_ribbon_unread(target.as_ref().is_some_and(|t| t.unread));
         ui.set_ribbon_pinned(self.picked_row().and_then(|i| self.entries.get(i)).is_some_and(|e| e.pinned));
@@ -2461,6 +2474,9 @@ impl Workspace {
         ui.set_preview_blocks(model(vec![]));
         ui.set_has_quote(false);
         ui.set_busy(false);
+        ui.set_rule_error("".into());
+        ui.set_rule_error_index(-1);
+        self.server.editor = None;
         self.fields.clear();
         self.editing.clear();
         self.junk_edit = None;
@@ -2503,6 +2519,13 @@ impl Workspace {
     }
 
     pub fn command(&mut self, action: &str, ui: &Desktop) -> Result<Option<Value>> {
+        if action == "Create rule from this message" && self.section == "Mail" {
+            return self.rule_from_message(ui);
+        }
+        if self.section == "Rules" && self.row_id.starts_with("@rules/") && !(self.row_id == "@rules/" && action == "New") &&
+            matches!(action, "New"|"Edit"|"Toggle"|"Delete"|"Server rules"|"Move up"|"Move down"|"Duplicate"|"Test rule"|"Run on folder") {
+            return self.server_command(action,ui);
+        }
         if let Some(index) = action.strip_prefix("Quick step ") {
             if let Some(wait) = self.loading.wait("Reply") {
                 self.ask_again(ui)?;
@@ -2947,6 +2970,7 @@ impl Workspace {
                     self.in_virtual_folder(),
                     self.kind() == "Mail" && !unplaced_note(&self.selected).is_empty(),
                 );
+                if self.rules_supported() { actions.push("Create rule from this message"); }
                 if self.current().provider == "proton-native" && matches!(self.folder.as_str(), "3" | "4") {
                     actions.splice(2..2, ["Delete permanently", "Empty folder"]);
                 }
@@ -3390,6 +3414,12 @@ impl Workspace {
             ui.set_status("".into());
             self.refresh(ui)?;
             return Ok(None);
+        }
+        if ui.get_form()=="Server rules" && action=="Reconnect" {
+            return Ok(Some(json!({"op":"account","body":{"provider":"outlook","loginHint":self.setup_email}})));
+        }
+        if self.server.editor.is_some() {
+            return self.submit_server(action,ui);
         }
         let form = ui.get_form().to_string();
         if form == "New message" && self.attaching == 0 {
@@ -6650,6 +6680,46 @@ mod view_tests {
         let job = v.command("Server rules").unwrap().unwrap();
         assert_eq!(job["op"], "server-rules");
         assert_eq!(job["account"], "a");
+    }
+
+    #[test]
+    fn server_rules_edit_nested_sieve_and_preserve_unknown() {
+        let mut v = View::new(false, &[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        let source = "# leave me\nif header :contains \"Subject\" \"old\" { x-future :tag \"body\"; stop; }";
+        v.w.server_result("a", Ok(json!({"capabilities":{"sieve":"fileinto","singleActive":true},
+            "rules":[{"id":"main","enabled":true,"script":source,"structured":true}]})), &v.ui);
+        v.run(Lane::List);
+        let index = v.ui.get_rows().iter().position(|r|r.title=="main").unwrap();
+        v.w.pick(index,&v.ui).unwrap();
+        v.command("Edit").unwrap();
+        assert_eq!(v.w.fields.iter().filter(|f|f.advanced).count(),1);
+        let value=v.w.fields.iter_mut().find(|f|f.value=="old").unwrap();
+        value.value="new".into();
+        let req=v.w.submit("Save",&v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["patch"]["script"],source.replace("old","new"));
+        assert_eq!(req["change"]["before"]["script"],source);
+        assert!(v.store.rules("a").unwrap().is_empty());
+    }
+
+    #[test]
+    fn server_rules_graph_form_sends_id_and_only_edited_fields(){
+        let mut v=View::new(false,&[]);
+        v.store.save_config("a",&json!({"id":"a","provider":"outlook","email":"me@x.test",
+            "folders":[{"id":"i","name":"Inbox","role":"inbox"},{"id":"x","name":"Reports","role":"archive"}]})).unwrap();
+        v.command("Rules").unwrap(); v.run(Lane::List);
+        v.w.server_result("a",Ok(json!({"capabilities":{"graph":true,"reorder":true},
+            "rules":[{"id":"r","displayName":"Invoices","actions":{"moveToFolder":"i","future":"unknown"},"conditions":{"subjectContains":["Bill"]}}]})),&v.ui);
+        v.run(Lane::List);
+        let i=v.ui.get_rows().iter().position(|r|r.title=="Invoices").unwrap();
+        v.w.pick(i,&v.ui).unwrap();
+        v.command("Edit").unwrap();
+        let folder=v.w.fields.iter_mut().find(|f|f.value=="Inbox").unwrap();
+        assert!(folder.choices.iter().any(|s|s=="Reports"));
+        folder.value="Reports".into();
+        let req=v.w.submit("Save",&v.ui).unwrap().unwrap();
+        assert_eq!(req["change"]["patch"],json!({"actions":{"moveToFolder":"x"}}));
     }
 
     #[test]

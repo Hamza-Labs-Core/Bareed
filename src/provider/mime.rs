@@ -348,6 +348,7 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
     }
     if m.header_raw("List-Id").is_some_and(|s| !s.trim().is_empty()) {
         record["listId"] = json!(true);
+        record["listIdValue"] = json!(m.header_raw("List-Id").unwrap_or_default().trim());
     }
     if let Some(p) = m.header_raw("Precedence").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
         record["precedence"] = json!(p);

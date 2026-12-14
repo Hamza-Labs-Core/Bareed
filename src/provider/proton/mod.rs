@@ -5,6 +5,13 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
+mod filters;
+#[derive(Debug)]
+pub(super) struct FilterConflict;
+impl std::fmt::Display for FilterConflict {
+    fn fmt(&self,f:&mut std::fmt::Formatter)->std::fmt::Result{f.write_str("Changed elsewhere, reloaded")}
+}
+impl std::error::Error for FilterConflict {}
 mod keys;
 mod mail;
 mod send;
@@ -281,6 +288,9 @@ impl Client {
         let bytes = Zeroizing::new(bytes);
         wipe(&mut body);
         let (status, data) = self.raw(method, path, "application/json", &bytes)?;
+        if path.starts_with("/mail/v4/filters/") && matches!(status,404|409|412){
+            return Err(FilterConflict.into());
+        }
         self.parse(status, &data)
     }
     fn get(&self, path: &str) -> Result<Value> {
@@ -409,6 +419,9 @@ pub(super) fn run(io: &mut Io, data: &Value, env: &Env) -> Result<()> {
         _ => {}
     }
     api.channel = Some(io.clone());
+    if op == "server-rules" {
+        return io.emit(&super::server::execute(&mut api, &data["change"])?);
+    }
     let users = api.get("/core/v4/users")?;
     match op.as_str() {
         "sync" => api.sync(io, &data["cursors"]),

@@ -3597,6 +3597,30 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         // and changes may run at once on different workers: a read that a
         // change overtook is not stored, and its answer says so ("stale"),
         // with the version the window uses to keep the newest answer.
+        "rule-check" => return call(s, &s.config(account)?, json!({"op":"server-rules","change":req["change"]})),
+        "server-rules" => {
+            let mut result = call(s, &s.config(account)?, json!({"op":op,"change":req["change"]}))?;
+            if result["rules"].is_array() {
+                let people = s.items(account,"people","",0,&||false)?;
+                result["contacts"] = json!(people.iter().map(|e|&e.subtitle).filter(|v|!v.is_empty()).collect::<Vec<_>>());
+            }
+            return Ok(result);
+        }
+        "rule-preview" => {
+            let inbox = s.config(account)?["folders"].as_array().and_then(|fs|fs.iter().find(|f| f["role"]=="inbox")).map(|f|val(f,"/id")).ok_or("Inbox missing")?;
+            let recent = s.mail_from(account,&inbox,"",0.into(),false,false,None,&||false)?;
+            let mut matches = vec![];
+            let mut unknown = 0;
+            for row in recent.iter().take(50) {
+                let mail = s.record(account,"Mail",&row.id)?;
+                match crate::server_rules::preview(b,&mail) {
+                    Some(true)=>matches.push(row.title.clone()),
+                    None=>unknown+=1,
+                    _=>{}
+                }
+            }
+            return Ok(json!({"preview":matches,"unknown":unknown,"total":recent.len().min(50)}));
+        }
         "auto-replies-read" | "auto-replies" => {
             let config = s.config(account)?;
             if config["provider"] != "outlook" {
