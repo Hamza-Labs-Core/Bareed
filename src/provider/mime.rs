@@ -355,6 +355,18 @@ pub fn read(raw: &[u8], received: DateTime<FixedOffset>) -> Value {
     if let Some(a) = m.header_raw("Auto-Submitted").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
         record["autoSubmitted"] = json!(a);
     }
+    let header_pairs: Vec<(&str, &str)> = m
+        .headers()
+        .iter()
+        .filter_map(|h| {
+            let val = m
+                .raw_message()
+                .get(h.offset_start as usize..h.offset_end as usize)
+                .and_then(|b| std::str::from_utf8(b).ok())?;
+            Some((h.name.as_str(), val))
+        })
+        .collect();
+    crate::pictures::apply_policy_headers(&mut record, header_pairs);
     record
 }
 
@@ -424,8 +436,15 @@ pub fn flags(marks: &[String]) -> Value {
     let categories: Vec<String> = crate::categories::dedupe_names(
         sorted.iter().filter_map(|m| decode_category_flag(m)),
     );
-    json!({"isRead":lower.iter().any(|m| m == "\\seen"),"flagged":lower.iter().any(|m| m == "\\flagged"),
-           "categories":categories})
+    let is_junk = lower
+        .iter()
+        .any(|m| crate::pictures::is_junk_label(m));
+    json!({
+        "isRead": lower.iter().any(|m| m == "\\seen"),
+        "flagged": lower.iter().any(|m| m == "\\flagged"),
+        "isJunk": is_junk,
+        "categories": categories,
+    })
 }
 
 /// Builds the outgoing message for SMTP. Bcc recipients go in the envelope only.
@@ -743,7 +762,7 @@ mod picture_tests {
                     let mut job = None;
                     crate::reader::read(&store, crate::reader::Query::Detail {
                         account:"a".into(), kind:"Mail".into(), id:id.clone(), index:i,
-                        part:0, consent:None, thread:String::new(),
+                        part:0, consent:None, selection:1, thread:String::new(),
                     }, 1, &mut job, || false).unwrap();
                 }
                 bytes += store.raw_mail_record("a", &id).unwrap().unwrap().len();
