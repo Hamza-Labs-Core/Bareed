@@ -275,3 +275,104 @@ fn rereview_rule_order_hex() {
         [Some(255); 2]
     );
 }
+
+#[test]
+fn neon_placement() {
+    let data = [
+        r#"<table align="center" width="600"><tr><td><table width="100%"><tr><td>Hello</td></tr></table></td></tr></table>"#,
+        r#"<div style="max-width:600px;margin:0 auto"><table width="100%"><tr><td>Hello</td></tr></table></div>"#,
+        r#"<table width="400" style="text-align:right"><tr><td>Price</td></tr></table>"#,
+    ];
+    assert_eq!(
+        data.map(|html| {
+            let r = rows(blocks(html));
+            (r[0].column, r[0].placement)
+        }),
+        [(600, 1), (600, 1), (400, 0)]
+    );
+}
+
+#[test]
+fn neon_hidden_only() {
+    let b = blocks(
+        r##"<table><tr><td width="600" height="60" bgcolor="#ff0000" style="padding:20px"><div style="display:none">Mobile</div></td></tr><tr><td>Desktop</td></tr></table>"##,
+    );
+    assert_eq!(
+        b.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(),
+        ["Desktop"]
+    );
+}
+
+#[test]
+fn neon_insets() {
+    let b = blocks(
+        r#"<style>.box{padding-top:20px}</style><table><tr><td class="box" style="padding-top:8px">Top</td></tr>
+    <tr><td style="padding:24px 32px"><img src="cid:logo"><a href="https://example.test" style="display:inline-block;padding:4px 8px">Go</a></td></tr></table>"#,
+    );
+    assert_eq!(
+        b.iter()
+            .map(|b| (b.style.before, b.style.vertical, b.style.horizontal))
+            .collect::<Vec<_>>(),
+        [(0, 8, 0), (0, 0, 0), (0, 4, 8)]
+    );
+}
+
+#[test]
+fn neon_width_cascade() {
+    let b = blocks(
+        r#"<style>.desktop{width:0}@media(min-width:600px){.desktop{width:600px !important}}</style><table class="desktop"><tr><td>A</td></tr></table><table width="0" style="width:600px"><tr><td>B</td></tr></table><table><tr><td>End</td></tr></table>"#,
+    );
+    assert_eq!(
+        b.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(),
+        ["A", "B", "End"]
+    );
+}
+
+#[test]
+fn neon_declaration_recovery() {
+    let b = blocks(
+        r#"<table><tr><td><div style="width:calc(100px;display:none">Paren</div><div style="font-family:'Foo;display:none">Quote</div>End</td></tr></table>"#,
+    );
+    assert_eq!(
+        b.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(),
+        ["End"]
+    );
+}
+
+#[test]
+fn neon_picture_cascade() {
+    let b = blocks(
+        r#"<style>.panel{background-image:url(cid:mobile)}@media(min-width:600px){.panel{background-image:url(cid:desktop)}}.hero{background-image:url(cid:important)!important}</style>
+    <div class="panel">A</div><div class="hero" style="background-image:url(cid:inline)">B</div>"#,
+    );
+    assert_eq!(
+        b.iter()
+            .filter(|b| b.style.is_backdrop)
+            .map(|b| b.src.as_str())
+            .collect::<Vec<_>>(),
+        ["cid:desktop", "cid:important"]
+    );
+}
+
+#[test]
+fn neon_row_direction() {
+    let r = rows(blocks(
+        r#"<div style="text-align:left"><table dir="rtl" width="400"><tr><td dir="ltr">SKU</td><td>Arabic</td></tr></table></div><div dir="rtl"><a href="https://example.test" style="display:inline-block">Go</a></div>"#,
+    ));
+    assert_eq!(
+        (
+            r[0].cells.row_data(0).unwrap().label.to_string(),
+            r[0].placement,
+            r[1].placement
+        ),
+        ("Arabic".to_string(), 2, 2)
+    );
+}
+
+#[test]
+fn neon_repeat_override() {
+    let b = blocks(
+        r#"<table style="background:url(cid:outer) no-repeat"><tr><td style="background:url(cid:inner) repeat">Body</td></tr></table>"#,
+    );
+    assert_eq!(b.last().unwrap().style.repeat, 0);
+}

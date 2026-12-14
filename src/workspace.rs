@@ -6667,6 +6667,28 @@ mod view_tests {
     }
 
     #[test]
+    fn neon_junk_and_backdrop_pixels() {
+        use slint::ComponentHandle;
+        let mut v = View::new(false,&[("a",message("Dispatch","Studio","2026-12-09T09:00:00Z","<a@x>",""))]);
+        let ui=&v.ui;
+        ui.window().set_size(slint::PhysicalSize::new(1500,800));
+        ui.show().unwrap();
+        let fixture=include_str!("../docs/design/rendering/fixtures/15-nested.html");
+        let src=fixture.split("url('").nth(1).unwrap().split('\'').next().unwrap();
+        let html=crate::provider::mime::picture_html(&format!(r##"<table width="500"><tr><td background="{src}"><div style="background:#eee">Banner</div><p>Body</p></td></tr>
+        <tr><td style="line-height:30px;color:#bb1155;background-color:#ddeeff;padding-top:18px;padding-bottom:12px;padding-right:30px">Ordinary text</td></tr></table>"##));
+        crate::pictures::render_local(&mut v.w,ui,&html);
+        ui.set_junk_message(true);
+        let buf=ui.window().take_snapshot().unwrap();
+        let count=|rgb:[u8;3]|buf.as_bytes().chunks_exact(4).filter(|px|px[..3]==rgb).count();
+        let art=count([255,204,102]);
+        let ink=count([187,17,85]);
+        let paper=count([221,238,255]);
+        assert!(art>0 && ink>0 && paper>25000,"backdrop {art}, junk paragraph ink {ink}, padding background {paper}");
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn review_picture_menu_click() {
         let v = View::new(
             false,
