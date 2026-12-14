@@ -600,6 +600,10 @@ impl Workspace {
             s => s,
         }
     }
+    fn purge_folder(&self) -> bool {
+        if self.current().provider == "proton-native" { return matches!(self.folder.as_str(), "3" | "4"); }
+        self.current().folders.iter().any(|f| f.0 == self.folder && matches!(f.2.as_str(), "trash" | "junk" | "spam"))
+    }
     fn in_inbox(&self) -> bool {
         self.section == "Mail"
             && self.connected()
@@ -2123,7 +2127,10 @@ impl Workspace {
             ui.set_ribbon_pinned(self.picked_row().and_then(|i| self.entries.get(i)).is_some_and(|e| e.pinned));
             ui.set_ribbon_flagged(target.is_some_and(|t| t.flagged));
             ui.set_ribbon_junk(["junk", "spam"].iter().any(|r| self.role(r).as_deref() == Some(&self.folder)));
-            ui.set_ribbon_purge(self.current().provider == "proton-native" && matches!(self.folder.as_str(), "3" | "4"));
+            ui.set_ribbon_purge(self.purge_folder());
+            ui.set_ribbon_empty(self.current().folders.iter().any(|f| f.0 == self.folder &&
+                !matches!(f.2.as_str(), "all" | "starred" | "label" | "search"))
+                && (self.current().provider != "proton-native" || self.purge_folder()));
             ui.set_ribbon_snooze(if self.in_inbox() { "Snooze" } else if self.folder == "@snoozed"
                 || self.current().folders.iter().any(|(id, name, _)| id == &self.folder &&
                     (name.eq_ignore_ascii_case("Snoozed") || name.eq_ignore_ascii_case("Folders/Snoozed"))) {
@@ -2548,11 +2555,27 @@ impl Workspace {
                 ))
             }
             "Unsnooze" => return Ok(Some(self.timed_job("wake", Value::Null)?)),
+            "Ignore conversation" => {
+                let trash = self.role("trash").ok_or("This mailbox has no Trash folder.")?;
+                self.dialog(ui, action, vec![], None, &["Cancel", "Ignore"]);
+                self.draft_base = json!({"op":"ignore-conversation","id":self.row_id,"body":{"folder":self.folder,"trash":trash}});
+                ui.set_status("Move this conversation in this folder and future Inbox replies to Trash? You can disable the rule in Rules.".into());
+            }
             "Empty folder" | "Delete permanently" => {
-                self.dialog(ui, action, vec![], None, &["Cancel", "Permanently delete"]);
-                ui.set_status(if action=="Empty folder" {
-                    "Permanently delete every message in this folder from Proton Mail?"
-                } else { "Permanently delete this message from Proton Mail?" }.into());
+                let empty = action == "Empty folder";
+                let purge = self.purge_folder();
+                if !empty && (!purge || self.row_id.is_empty()) { return Err("Choose a message in Trash or Junk.".into()); }
+                let native = self.current().provider == "proton-native";
+                if native && !purge { return Err("Choose Trash or Spam in Proton Mail.".into()); }
+                self.dialog(ui, action, vec![], None, &["Cancel", if purge { "Permanently delete" } else { "Move to Trash" }]);
+                self.draft_base = json!({"op":if native {"proton-purge"} else {"ribbon-delete"},"id":self.row_id,
+                    "body":{"folder":self.folder,"empty":empty,"purge":purge}});
+                ui.set_status(match (empty, purge, native) {
+                    (true, true, true) => "Permanently delete every message in this Proton Mail folder?",
+                    (true, true, _) => "Permanently delete all messages cached in this folder? This cannot be undone.",
+                    (true, false, _) => "Move every message cached in this folder to Trash?",
+                    _ => "Permanently delete the selected message? This cannot be undone.",
+                }.into());
             }
             "More" => {
                 let mut actions = vec!["Toggle read", "Toggle star"];
@@ -3070,9 +3093,11 @@ impl Workspace {
             "Remove account" => {
                 return Ok(Some(json!({"op":"remove-account","account":self.picked_account})));
             }
-            "Empty folder" | "Delete permanently" => {
-                return Ok(Some(json!({"op":"proton-purge","id":self.selected_id(),
-                    "body":{"folder":self.folder,"empty":form=="Empty folder"}})));
+            "Ignore conversation" | "Empty folder" | "Delete permanently" => {
+                let expected = if form == "Ignore conversation" { "Ignore" }
+                    else if self.draft_base["body"]["purge"] == true { "Permanently delete" } else { "Move to Trash" };
+                if action != expected { return Err("Confirm the action first.".into()); }
+                return Ok(Some(self.draft_base.clone()));
             }
             "Signature" => {
                 let text = crate::signature::Signature::clean(ui.get_editor_body().as_str());
@@ -4484,6 +4509,7 @@ fn follow_up(action: &str, today: NaiveDate, custom: Option<NaiveDate>) -> Resul
 
 /// Actions on the picked list row: they need the rows of the view shown.
 const ROW_ACTIONS: &[&str] = &[
+    "Empty folder", "Delete permanently", "Ignore conversation",
     "Flag custom", "Flag today", "Flag tomorrow", "Flag this week", "Flag next week", "Flag no date", "Mark complete", "Clear flag",
     "Pin", "Unpin", "Junk", "Not junk", "Archive", "Trash", "Toggle read", "Toggle star", "Mark read", "Mark unread", "Move", "More", "Delete",
     "Snooze", "Unsnooze",

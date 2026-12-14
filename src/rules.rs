@@ -41,6 +41,10 @@ fn matches(c: &Value, m: &Value) -> bool {
         }
     };
     match c["field"].as_str() {
+        Some("conversationId") => m["conversationId"].is_string() && m["conversationId"] == c["value"],
+        Some("reference") => ["references", "inReplyTo"].iter().any(|key| {
+            crate::store::message_ids(m[*key].as_str().unwrap_or("")).iter().any(|id| id == &pattern)
+        }),
         Some("to" | "cc") => m[format!("{}Recipients", c["field"].as_str().unwrap())]
             .as_array()
             .into_iter()

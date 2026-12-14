@@ -1842,6 +1842,34 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
         }
         "refresh-organizer" => refresh_organizer(s, account, &kind)?,
         "sync" => return sync(s, account),
+        "ignore-conversation" => {
+            let count = s.ignore_conversation(account, &required(b, "/folder")?, &id, &required(b, "/trash")?)?;
+            return Ok(json!({"ok":true,"note":format!("Moved {count} messages. Manage future replies in Rules.")}));
+        }
+        "ribbon-delete" => {
+            // The prompt explicitly covers the current cached folder. Do
+            // not pull in additional mail or change the confirmed operation.
+            let snapshot = s.folder_snapshot(account)?;
+            let mut check = json!({"folder":format!("provider:{}", required(b,"/folder")?),
+                "incarnation":snapshot["incarnation"],"revision":snapshot["revision"],"offline":true,
+                "expectedMode":if b["purge"] == true {"purge"} else {"move"}});
+            if b["empty"] != true {
+                check["onlyMessage"] = json!(required(&req,"/id")?);
+            }
+            let mut event = s.start_folder(account, &check, false, || true)?;
+            if event["phase"] == "confirm" {
+                event = s.folder_command(account, &event, "folder-confirm")?;
+                while event["more"] == true {
+                    event = s.folder_command(account, &event, "folder-step")?;
+                }
+                if event["phase"] == "queued" {
+                    flush_tracking(s, account, now.timestamp(), &mut event)?;
+                    event = s.latest_folder(&event)?;
+                }
+            }
+            return Ok(json!({"ok":true,"note":format!("Folder action {}. {} processed, {} skipped.",
+                val(&event,"/phase"), event["committed"], event["skipped"])}));
+        }
         "proton-purge" => {
             let config = s.config(account)?;
             if config["provider"] != "proton-native" { return Err("Not a native Proton mailbox.".into()); }

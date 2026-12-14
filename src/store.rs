@@ -2837,6 +2837,43 @@ impl Store {
             .entry(account.to_owned()).or_default().clone()
     }
 
+    /// Ignore uses exact provider conversation IDs or RFC reply references.
+    /// Never match future mail by subject alone.
+    pub fn ignore_conversation(&self, account: &str, folder: &str, id: &str, trash: &str) -> Result<usize> {
+        let msg = self.record(account, "Mail", id)?;
+        if msg["folder"] != folder || folder == trash { return Err("Select a message outside Trash.".into()); }
+        let tag = self.group(&self.tx(), account, id, &msg)?;
+        let mut ids = Vec::new();
+        let mut references = BTreeSet::new();
+        for row in self.rows(key(&["conv", account, folder, &tag])) {
+            let (k, _) = row?;
+            let member = std::str::from_utf8(split_key(&k)[5])?.to_owned();
+            let mail = self.record(account, "Mail", &member)?;
+            for path in ["/internetMessageId", "/references", "/inReplyTo"] {
+                references.extend(message_ids(&val(&mail, path)));
+            }
+            ids.push(member);
+        }
+        let graph = val(&msg, "/conversationId");
+        let conditions = if !graph.is_empty() {
+            vec![json!({"field":"conversationId","op":"equals","value":graph})]
+        } else {
+            references.into_iter().map(|r| json!({"field":"reference","op":"equals","value":r})).collect()
+        };
+        if conditions.is_empty() || !ids.iter().any(|i| i == id) { return Err("No stable conversation ID.".into()); }
+        let rule = json!({"name":format!("Ignore: {}",val(&msg,"/subject")), "mode":"any","enabled":true,"stop":true,
+            "conditions":conditions,"actions":[{"type":"move","value":trash}]});
+        let saved = self.save_item(account, "Rules", rule)?;
+        match self.conversation_action(account, folder, &tag, &ids, &json!({"type":"move","value":trash})) {
+            Ok((n, _)) if n > 0 => Ok(n),
+            result => {
+                self.remove(account, "Rules", &saved)?;
+                result?;
+                Err("The conversation moved.".into())
+            }
+        }
+    }
+
     pub fn user_mail_action(&self, account: &str, id: &str, action: &Value) -> Result<bool> {
         self.edit_mail(account, None, &[id.to_owned()], action).map(|(_, recorded)| recorded)
     }
@@ -7337,7 +7374,10 @@ impl Store {
             self.validate_folder(&j)?;
             j.checked_at = cap["checkedAt"].as_i64().unwrap_or(0);
             j.destination_name = val(&cap, "/destinationName");
-            self.capture_folder(&mut j)?;
+            if let Some(expected) = b["expectedMode"].as_str() {
+                if expected != j.mode { return Err("Folder permissions changed. Review the action again.".into()); }
+            }
+            self.capture_folder(&mut j, b["onlyMessage"].as_str())?;
             self.validate_folder(&j)
         };
         if let Err(e) = check() {
@@ -7367,7 +7407,7 @@ impl Store {
         }
         self.finish_folder(&j)
     }
-    fn capture_folder(&self, j: &mut FolderJob) -> Result<()> {
+    fn capture_folder(&self, j: &mut FolderJob, only: Option<&str>) -> Result<()> {
         let start = std::time::Instant::now();
         let snapshot = self.db.snapshot();
         let prefix = key(&["list", &j.account, &j.source]);
@@ -7410,7 +7450,7 @@ impl Store {
             }
             let (k, _) = row?;
             let id = std::str::from_utf8(split_key(&k).last().ok_or("Invalid list key")?)?;
-            if !seen.insert(id.to_owned()) {
+            if only.is_some_and(|picked| id != picked) || !seen.insert(id.to_owned()) {
                 continue;
             }
             let raw = snapshot

@@ -8561,3 +8561,38 @@ fn ribbon_phishing_uses_graph_report_without_moving() {
     g.report_phishing("m1").unwrap();
     assert!(g.report_phishing("rejected").is_err());
 }
+
+#[test]
+fn ribbon_delete_only_the_confirmed_message_then_empty_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    folder_fixture(&store, "sample");
+    let mut m = mail("Old");
+    m["folder"] = json!("Trash");
+    for id in ["one", "two"] { store.ingest("sample", id, m.clone(), &[]).unwrap(); }
+    let mut req = json!({"op":"ribbon-delete","id":"one","body":{"folder":"Trash","empty":false,"purge":true}});
+    jobs::execute(&store, "sample", req.clone()).unwrap();
+    assert!(store.record_if_present("sample", "Mail", "one").unwrap().is_none());
+    assert!(store.record_if_present("sample", "Mail", "two").unwrap().is_some());
+    req["body"]["empty"] = json!(true);
+    jobs::execute(&store, "sample", req).unwrap();
+    assert!(store.record_if_present("sample", "Mail", "two").unwrap().is_none());
+}
+
+#[test]
+fn ribbon_ignore_matches_replies_but_never_a_reused_subject() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    folder_fixture(&store, "sample");
+    let mut first = mail("Trip");
+    first["internetMessageId"] = json!("<first@x>");
+    store.ingest("sample", "first", first, &[]).unwrap();
+    assert_eq!(store.ignore_conversation("sample", "Inbox", "first", "Trash").unwrap(), 1);
+    let rules = store.rules("sample").unwrap();
+    let mut reply = mail("Re: Trip");
+    reply["inReplyTo"] = json!("<first@x>");
+    store.ingest("sample", "reply", reply, &rules).unwrap();
+    store.ingest("sample", "other", mail("Trip"), &rules).unwrap();
+    assert_eq!(store.record("sample", "Mail", "reply").unwrap()["folder"], "Trash");
+    assert_eq!(store.record("sample", "Mail", "other").unwrap()["folder"], "Inbox");
+}

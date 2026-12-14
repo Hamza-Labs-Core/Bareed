@@ -275,6 +275,7 @@ export component Desktop inherits Window {
     in property <bool> ribbon-pinned;
     in property <bool> ribbon-junk;
     in property <bool> ribbon-purge;
+    in property <bool> ribbon-empty;
     in property <string> ribbon-snooze;
     out property <[string]> ribbon-commands: tools.length == 0 || tools[0] == "Compose" ? ["Compose", "New folder", "Undo"] :
         ["Compose", "Trash", "Archive", "Move", ribbon-junk ? "Not junk" : "Junk", "Report phishing", "Reply",
@@ -291,7 +292,7 @@ export component Desktop inherits Window {
         else if (name == "Toggle star") { flyout = ["Flag today", "Flag tomorrow", "Flag this week", "Flag next week",
             "Flag no date", "Flag custom", "Mark complete", "Clear flag"]; }
         else if (name == "Reply") { flyout = ["Reply all", "Forward"]; }
-        else if (name == "Trash") { flyout = ["Delete permanently", "Empty folder"]; }
+        else if (name == "Trash") { flyout = ["Trash", ribbon-purge ? "Delete permanently" : "Ignore conversation", ribbon-empty ? "Empty folder" : ""]; }
         else { flyout = ribbon-commands; }
     }
     pure function caption(name: string) -> string {
@@ -328,6 +329,7 @@ export component Desktop inherits Window {
         if (name == "New contact") { return @tr("New contact"); }
         if (name == "New task") { return @tr("New task"); }
         if (name == "Delete permanently") { return @tr("Permanently delete"); }
+        if (name == "Ignore conversation") { return @tr("Ignore conversation"); }
         if (name == "Empty folder") { return @tr("Empty folder"); }
         return @tr("More actions");
     }
@@ -529,7 +531,7 @@ export component Desktop inherits Window {
                 for name[i] in root.ribbon-commands: HorizontalLayout {
                     if i < root.ribbon-count && name != "": HorizontalLayout {
                         main := Action {
-                            property <bool> split: name == "Compose" || name == "Reply" || name == "Toggle star" || (name == "Trash" && root.ribbon-purge);
+                            property <bool> split: name == "Compose" || name == "Reply" || name == "Toggle star" || name == "Trash";
                             ribbon: true; primary: name == "Compose"; height: 32px;
                             width: i < root.ribbon-labels ? (self.split ? 112px : 128px) : 40px;
                             text: i < root.ribbon-labels ? root.caption(name) : "";
