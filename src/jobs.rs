@@ -1971,8 +1971,9 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             }
             return run_at(s, account, json!({"op":"send","body":draft,"replacement":true}), now);
         }
+        "undo-mail" => return Ok(json!({"ok":true, "messages":s.undo_mail(account)?})),
         "mail" => {
-            s.mail_action(account, &id, b.clone())?;
+            let recorded = s.user_mail_action(account, &id, b)?;
             if val(b, "/type") == "categorize" && account != crate::calendar::LOCAL {
                 let name = crate::categories::clean_name(&val(b, "/value"))?;
                 if s.config(account).ok().is_some_and(|c| c["provider"] == "imap")
@@ -1984,6 +1985,7 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                     }));
                 }
             }
+            return Ok(json!({"ok":true,"undoable":recorded}));
         }
         "classification-override" => {
             let address = required(b, "/address")?;
@@ -2105,14 +2107,14 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
                 .iter()
                 .filter_map(|m| m.as_str().map(str::to_owned))
                 .collect();
-            let covered = s.conversation_action(
+            let (covered, recorded) = s.conversation_action(
                 account,
                 &required(b, "/folder")?,
                 &required(b, "/conversation")?,
                 &ids,
                 &b["action"],
             )?;
-            return Ok(json!({"messages":covered}));
+            return Ok(json!({"messages":covered, "undoable":recorded}));
         }
         "run" => return Ok(json!({"matched":s.run_rules(account,&required(b,"/folder")?)?})),
         "folder" => {

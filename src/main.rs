@@ -159,7 +159,7 @@ struct WorkQueues {
 impl WorkQueues {
     fn submit(&self, work: Work, provider: &str) -> bool {
         // Preserve click order even when provider workers finish out of order.
-        if work.category_toggle.is_some() {
+        if work.category_toggle.is_some() || matches!(work.request["op"].as_str(), Some("mail" | "conversation" | "undo-mail")) {
             return self.toggles.try_send(work).is_ok();
         }
         let network = match work.request["op"].as_str() {
@@ -574,6 +574,7 @@ fn workers(
                             if !op.starts_with("categories-") {
                                 w.close_form(&ui);
                             }
+                            ui.set_show_undo(v["undoable"] == true);
                             let result = w.refresh(&ui);
                             let note = v["note"].as_str().filter(|s| !s.is_empty());
                             let status = if let Some(note) = note {
@@ -599,6 +600,8 @@ fn workers(
                                     }
                                     "proton-purge"=>"Deleted permanently from Proton Mail.".into(),
                                     "run" => format!("{} messages matched.", v["matched"]),
+                                    "undo-mail" => "Action undone.".into(),
+                                    "conversation" if v["undoable"] == true => "Saved.".into(),
                                     "conversation" | "event-categories" => String::new(),
                                     "categories-create" => "Category created.".into(),
                                     "categories-recolor" => "Category updated.".into(),

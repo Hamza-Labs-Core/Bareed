@@ -469,6 +469,36 @@ impl Drop for CalendarBatch<'_> {
         BATCH.with(|b| b.set(None));
     }
 }
+// History lives only for the current session. Store the changed field, never a
+// whole message (which may have acquired a new remote ID or body since).
+struct UndoEdit {
+    id: String,
+    field: &'static str,
+    expected: Value,
+    inverse: Value,
+}
+
+impl UndoEdit {
+    fn capture(id: &str, action: &Value, before: &Value, after: &Value) -> Option<Self> {
+        let (field, inverse) = match action["type"].as_str()? {
+            "move" if !before["wakeAt"].is_number() && before["folder"].is_string() =>
+                ("folder", json!({"type":"move","value":before["folder"]})),
+            "flag" | "unflag" => ("flagged", json!({"type":if before["flagged"] == true {"flag"} else {"unflag"}})),
+            "mark read" | "mark unread" => ("isRead", json!({"type":if before["isRead"] == true {"mark read"} else {"mark unread"}})),
+            "categorize" | "uncategorize" => ("categories", json!({
+                "type":if action["type"] == "categorize" {"uncategorize"} else {"categorize"},
+                "value":action["value"]
+            })),
+            _ => return None,
+        };
+        (before[field] != after[field]).then(|| Self {
+            id: id.to_owned(), field, expected: after[field].clone(), inverse,
+        })
+    }
+}
+
+type MailHistory = std::sync::Arc<Mutex<std::collections::VecDeque<Vec<UndoEdit>>>>;
+
 pub struct Store {
     db: TransactionDB,
     cipher: Fernet,
@@ -495,6 +525,7 @@ pub struct Store {
     event_locks: Mutex<std::collections::HashMap<(String, String), std::sync::Arc<EventLockState>>>,
     folder_dispatch: Mutex<std::collections::HashMap<String, std::sync::Arc<Mutex<()>>>>,
     folder_events: Mutex<std::collections::BTreeMap<(String, String), Value>>,
+    mail_history: Mutex<std::collections::HashMap<String, MailHistory>>,
     pub(crate) mail_retries: crate::timed::Retries,
     /// Per account, bumped when a user Focused Inbox sender override starts
     /// and when it is stored; prevents a concurrent sync from wiping it with
@@ -623,6 +654,7 @@ impl Store {
             inline_cache: Default::default(),
             folder_dispatch: Default::default(),
             folder_events: Default::default(),
+            mail_history: Default::default(),
             mail_retries: Default::default(),
             auto_reply_versions: Default::default(),
             category_accounts: Default::default(),
@@ -1237,6 +1269,7 @@ impl Store {
     /// Callers must hold the account's sync claims so no sync writes behind it.
     pub fn remove_account(&self, account: &str) -> Result<bool> {
         self.mail_retries.forget(account);
+        self.mail_history.lock().unwrap_or_else(|e| e.into_inner()).remove(account);
         let _config = self.retrying(|| {
             let tx = self.tx();
             let k = key(&["account", account]);
@@ -2763,7 +2796,7 @@ impl Store {
     /// only those still in that folder and that conversation, so mail that
     /// arrived or moved since is left alone. Records are locked in key
     /// order, and a lock conflict is retried. Returns how many messages it
-    /// covered.
+    /// covered and whether the transaction recorded an undo entry.
     pub fn conversation_action(
         &self,
         account: &str,
@@ -2771,47 +2804,111 @@ impl Store {
         tag: &str,
         ids: &[String],
         action: &Value,
-    ) -> Result<usize> {
+    ) -> Result<(usize, bool)> {
         if !matches!(
             val(action, "/type").as_str(),
             "mark read" | "mark unread" | "flag" | "unflag" | "move" | "classify" | "snooze" | "wake"
         ) {
             return Err("Unknown conversation action".into());
         }
+        self.edit_mail(account, Some((folder, tag)), ids, action)
+    }
+
+    fn history(&self, account: &str) -> MailHistory {
+        self.mail_history.lock().unwrap_or_else(|e| e.into_inner())
+            .entry(account.to_owned()).or_default().clone()
+    }
+
+    pub fn user_mail_action(&self, account: &str, id: &str, action: &Value) -> Result<bool> {
+        self.edit_mail(account, None, &[id.to_owned()], action).map(|(_, recorded)| recorded)
+    }
+
+    fn edit_mail(&self, account: &str, conversation: Option<(&str, &str)>, ids: &[String], action: &Value) -> Result<(usize, bool)> {
+        let history = self.history(account);
+        let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
         let mut ids = ids.to_vec();
         ids.sort();
         ids.dedup();
-        self.retrying(|| {
+        let (count, changes) = self.retrying(|| {
+            let mut changes = Vec::new();
             let tx = self.tx();
             // Lock all record keys up front in sorted order before acquiring any
             // alias, convstat, sequence or tabstat locks to prevent AB-BA deadlocks.
             let mut locked = Vec::with_capacity(ids.len());
             for id in &ids {
                 let Some(bytes) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+                    if conversation.is_none() { return Err("Message not found".into()); }
                     continue;
                 };
                 locked.push((id.as_str(), self.unpack(&bytes)?));
             }
             // The row's conversation may have been merged into another since;
             // locked, as `root` locks, so no merge moves it until this commits.
-            let target = self.root_tag(|k| Ok(tx.get_for_update(k, true)?), account, tag)?;
+            let target = conversation.map(|(_, tag)|
+                self.root_tag(|k| Ok(tx.get_for_update(k, true)?), account, tag)).transpose()?;
             let mut ctx = WriteBatchCtx::default();
             let mut covered = 0;
             for (id, old) in &locked {
-                if old["pendingPurge"].is_string() || old["folder"] != folder || self.group(&tx, account, id, old)? != target {
-                    continue;
+                if let (Some((folder, _)), Some(tag)) = (conversation, &target) {
+                    if old["pendingPurge"].is_string() || old["folder"] != folder || &self.group(&tx, account, id, old)? != tag {
+                        continue;
+                    }
                 }
                 covered += 1;
                 let mut msg = old.clone();
                 self.apply_with(&tx, account, id, &mut msg, action, &mut ctx)?;
                 if *old != msg {
+                    if let Some(change) = UndoEdit::capture(id, action, old, &msg) {
+                        changes.push(change);
+                    }
                     self.write_mail_with(&tx, account, id, Some(old), &msg, &mut ctx)?;
                 }
             }
             self.flush_batch_ctx(&tx, &mut ctx)?;
             self.commit(tx)?;
-            Ok(covered)
-        })
+            Ok((covered, changes))
+        })?;
+        let recorded = !changes.is_empty();
+        if recorded {
+            if stack.len() == 32 { stack.pop_front(); }
+            stack.push_back(changes);
+        }
+        Ok((count, recorded))
+    }
+
+    pub fn undo_mail(&self, account: &str) -> Result<usize> {
+        let history = self.history(account);
+        let mut stack = history.lock().unwrap_or_else(|e| e.into_inner());
+        let changes = stack.back().ok_or("Nothing to undo.")?;
+        // Capture order was sorted by record key. Lock every message before
+        // touching indexes and enqueue normal provider actions in this commit.
+        let result = self.retrying(|| {
+            let tx = self.tx();
+            let mut rows = Vec::new();
+            for change in changes {
+                let Some(raw) = tx.get_for_update(Self::record_key(account, "Mail", &change.id), true)? else {
+                    return Ok(false);
+                };
+                let old = self.unpack(&raw)?;
+                if old["pendingPurge"].is_string() || old[change.field] != change.expected {
+                    return Ok(false);
+                }
+                rows.push(old);
+            }
+            let mut ctx = WriteBatchCtx::default();
+            for (change, old) in changes.iter().zip(rows) {
+                let mut msg = old.clone();
+                self.apply_with(&tx, account, &change.id, &mut msg, &change.inverse, &mut ctx)?;
+                self.write_mail_with(&tx, account, &change.id, Some(&old), &msg, &mut ctx)?;
+            }
+            self.flush_batch_ctx(&tx, &mut ctx)?;
+            self.commit(tx)?;
+            Ok(true)
+        })?;
+        let count = changes.len();
+        stack.pop_back();
+        if !result { return Err("The message changed. This action could not be undone.".into()); }
+        Ok(count)
     }
     fn account_meta<'a>(&self, ctx: &'a mut WriteBatchCtx, account: &str) -> &'a AccountMeta {
         ctx.accounts.entry(account.to_owned()).or_insert_with(|| {
@@ -6234,7 +6331,7 @@ mod conversation_write_tests {
             });
             release.recv().unwrap();
             let action = json!({"type":"mark read"});
-            let covered = store.conversation_action("acct", "Inbox", &row.conversation, &row.members, &action).unwrap();
+            let (covered, _) = store.conversation_action("acct", "Inbox", &row.conversation, &row.members, &action).unwrap();
             assert_eq!(covered, 3, "retried once the lock was free, not failed");
         });
         assert_eq!(store.conversation_counts("acct", "Inbox", &row.conversation).unwrap(), (3, 0));

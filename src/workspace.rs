@@ -2485,6 +2485,7 @@ impl Workspace {
                 };
                 self.refresh(ui)?;
             }
+            "Undo" => return Ok(Some(json!({"op":"undo-mail"}))),
             "Junk" | "Not junk" => {
                 let target = self.list_target().ok_or("Select an item first.")?;
                 let destination = if action == "Junk" {
@@ -5451,6 +5452,51 @@ mod view_tests {
     const ITEM_WAIT: &str = "Wait for the item to finish loading.";
 
     #[test]
+    fn ribbon_undo_replays_only_changed_fields_and_queues_inverses() {
+        let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
+        let store = &v.store;
+        for (action, field, expected, inverse) in [
+            (json!({"type":"move","value":"Archive"}), "folder", json!("Inbox"), "move"),
+            (json!({"type":"move","value":"Trash"}), "folder", json!("Inbox"), "move"),
+            (json!({"type":"move","value":"Projects"}), "folder", json!("Inbox"), "move"),
+            (json!({"type":"mark read"}), "isRead", json!(false), "mark unread"),
+            (json!({"type":"flag"}), "flagged", json!(false), "unflag"),
+            (json!({"type":"categorize","value":"Blue"}), "categories", json!([]), "uncategorize"),
+        ] {
+            assert!(store.user_mail_action("a", "a", &action).unwrap());
+            assert!(store.undo_mail("other").is_err());
+            assert_eq!(store.undo_mail("a").unwrap(), 1);
+            assert_eq!(store.record("a", "Mail", "a").unwrap()[field], expected);
+            assert_eq!(store.pending("a").unwrap().last().unwrap().1["action"]["type"], inverse);
+            assert!(store.undo_mail("a").is_err());
+        }
+        store.user_mail_action("a", "a", &json!({"type":"flag"})).unwrap();
+        store.user_mail_action("a", "a", &json!({"type":"mark read"})).unwrap();
+        store.undo_mail("a").unwrap();
+        assert_eq!(store.record("a", "Mail", "a").unwrap()["flagged"], true);
+        store.mail_action("a", "a", json!({"type":"unflag"})).unwrap();
+        assert!(store.undo_mail("a").is_err());
+    }
+
+    #[test]
+    fn ribbon_undo_conversation_excludes_new_arrivals() {
+        let v = View::new(true, &[
+            ("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", "")),
+            ("b", message("Re: Trip", "Bo", "2026-12-10T09:00:00Z", "<b@x>", "<a@x>")),
+        ]);
+        let row = &v.w.entries[0];
+        assert_eq!(v.store.conversation_action("a", "Inbox", &row.conversation, &row.members,
+            &json!({"type":"mark read"})).unwrap(), (2, true));
+        let mut later = message("Re: Trip", "Sam", "2026-12-11T09:00:00Z", "<c@x>", "<a@x>");
+        later["isRead"] = json!(true);
+        v.store.ingest("a", "c", later, &[]).unwrap();
+        assert_eq!(v.store.undo_mail("a").unwrap(), 2);
+        for id in ["a", "b", "c"] {
+            assert_eq!(v.store.record("a", "Mail", id).unwrap()["isRead"], id == "c");
+        }
+    }
+
+    #[test]
     fn ribbon_order_collapse_and_render() {
         use slint::ComponentHandle;
         let v = View::new(false, &[("a", message("Trip", "Ann", "2026-12-09T09:00:00Z", "<a@x>", ""))]);
@@ -5458,8 +5504,8 @@ mod view_tests {
         ui.show().unwrap();
         let commands: Vec<_> = ui.get_ribbon_commands().iter().map(|s| s.to_string()).collect();
         assert_eq!(commands, ["Compose", "Trash", "Archive", "Move", "Junk", "Reply", "Mark read",
-                              "Categorize", "Toggle star", "Snooze", "Print"]);
-        for (size, width, count, labels) in [("wide", 1800, 11, 11), ("medium", 1200, 11, 4), ("narrow", 870, 10, 1)] {
+                              "Categorize", "Toggle star", "Snooze", "Print", "Undo"]);
+        for (size, width, count, labels) in [("wide", 1920, 12, 12), ("medium", 1200, 12, 3), ("narrow", 870, 10, 1)] {
             ui.window().set_size(slint::PhysicalSize::new(width, 680));
             for dark in [false, true] {
                 ui.set_dark(dark);

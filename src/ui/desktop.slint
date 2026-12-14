@@ -96,6 +96,7 @@ export global Toolbar {
         if (name == "Toggle star") { return { icon: @image-url("icons/flag.svg"), hint: mac ? "Flag or unflag (Cmd+Shift+G)" : "Flag or unflag (Insert)" }; }
         if (name == "Mark read") { return { icon: @image-url("icons/read.svg"), hint: mac ? "Mark read (Cmd+T)" : "Mark read (Ctrl+Q)" }; }
         if (name == "Mark unread") { return { icon: @image-url("icons/unread.svg"), hint: mac ? "Mark unread (Cmd+Shift+T)" : "Mark unread (Ctrl+U)" }; }
+        if (name == "Undo") { return { icon: @image-url("icons/undo.svg"), hint: @tr("Undo") }; }
         if (name == "Snooze" || name == "Unsnooze") { return { icon: @image-url("icons/clock.svg"), hint: @tr("Snooze") }; }
         if (name == "Not junk") { return { icon: @image-url("icons/junk.svg"), hint: @tr("Not junk") }; }
         if (name == "Junk") { return { icon: @image-url("icons/junk.svg"), hint: "Junk" }; }
@@ -272,13 +273,13 @@ export component Desktop inherits Window {
     in property <bool> ribbon-junk;
     in property <bool> ribbon-purge;
     in property <string> ribbon-snooze;
-    out property <[string]> ribbon-commands: tools.length == 0 || tools[0] == "Compose" ? ["Compose", "New folder"] :
+    out property <[string]> ribbon-commands: tools.length == 0 || tools[0] == "Compose" ? ["Compose", "New folder", "Undo"] :
         ["Compose", "Trash", "Archive", "Move", ribbon-junk ? "Not junk" : "Junk", "Reply",
-         ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-snooze, "Print"];
+         ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-snooze, "Print", "Undo"];
     // Reserve the trailing More button before allocating labels. Keep New mail
     // legible while compacting the other commands, then spill the suffix.
-    out property <int> ribbon-count: min(ribbon-commands.length, 1 + floor((width - 200px) / 70px));
-    out property <int> ribbon-labels: min(ribbon-count, 1 + max(0, floor((width - 200px - (ribbon-commands.length - 1) * 70px) / 84px)));
+    out property <int> ribbon-count: min(ribbon-commands.length, 1 + floor((root.width - 200px) / 70px));
+    out property <int> ribbon-labels: min(ribbon-count, 1 + max(0, floor((root.width - 200px - (ribbon-commands.length - 1) * 70px) / 84px)));
     property <[string]> flyout;
     property <length> anchor;
     function open-menu(name: string, pos: length) {
@@ -304,6 +305,7 @@ export component Desktop inherits Window {
         if (name == "Toggle star") { return ribbon-flagged ? @tr("Unflag") : @tr("Flag"); }
         if (name == "Snooze") { return @tr("Snooze"); }
         if (name == "Unsnooze") { return @tr("Unsnooze"); }
+        if (name == "Undo") { return @tr("Undo"); }
         if (name == "Print") { return @tr("Print"); }
         if (name == "New folder") { return @tr("New folder"); }
         if (name == "New event") { return @tr("New event"); }
@@ -438,7 +440,10 @@ export component Desktop inherits Window {
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
-    changed tools => { Tips.dismiss(); }
+    in-out property <bool> show-undo;
+    changed account-name => { show-undo = false; flyout = []; }
+    changed tools => { Tips.dismiss(); flyout = []; }
+    Timer { interval: 8000ms; running: root.show-undo; triggered => { root.show-undo = false; } }
     changed mode => { Tips.dismiss(); if (root.mode != "Calendar") { root.mini-picker-open = false; root.mini-year-focused = false; } }
     changed cat-manage-open => { Tips.dismiss(); if (!root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
     changed cat-menu-open => { Tips.dismiss(); if (!root.cat-menu-open && !root.cat-manage-open && root.form == "") { shortcuts.focus(); } }
@@ -515,7 +520,7 @@ export component Desktop inherits Window {
                             tint: name == "Trash" || name == "Toggle star" || name == "Junk" ? (Colors.dark ? #ff9288 : #af2933)
                                 : name == "Archive" || name == "Not junk" ? (Colors.dark ? #74e0af : #10754a)
                                 : name == "Reply" || name == "Categorize" ? Colors.accent : (Colors.dark ? #8acaff : #1261a4);
-                            hint: Toolbar.lookup(name).hint.contains("(") ? Toolbar.lookup(name).hint : root.caption(name);
+                            hint: name == "Junk" || name == "Unsnooze" ? root.caption(name) : Toolbar.lookup(name).hint;
                             trigger => { root.cmd(name); }
                         }
                         if main.split: Action {
@@ -1380,7 +1385,15 @@ export component Desktop inherits Window {
                 }
             }
         }
-        if root.status!="" && root.form=="" && !root.cat-manage-open: Rectangle {height:30px;background:Colors.toolbar;Label{x:16px;width:parent.width - 32px;text:root.status;color:Colors.body;} }
+        if root.status!="" && root.form=="" && !root.cat-manage-open: Rectangle {
+            height:30px; background:Colors.toolbar;
+            HorizontalLayout { padding-left: 16px; padding-right: 16px;
+                Label { text:root.status; color:Colors.body; horizontal-stretch:1; }
+                if root.show-undo && root.mode == "Mail": Action {
+                    text: @tr("Undo"); height: 28px; trigger => { root.show-undo = false; root.cmd("Undo"); }
+                }
+            }
+        }
     } }
     if root.flyout.length > 0 && root.mode == "Mail" && root.form == "": FocusScope {
         init => { self.focus(); }
