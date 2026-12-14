@@ -167,11 +167,15 @@ component Action inherits Rectangle {
     in property <color> tint: Colors.ink;
     if root.ribbon: HorizontalLayout {
         alignment: center; spacing: 6px;
-        Image { source: root.icon; width: 18px; height: 18px;
-            colorize: root.primary ? (Colors.dark ? #1d1633 : white) : root.tint; }
+        Rectangle { width: 18px;
+            Image { source: root.icon; width: 18px; height: 18px;
+                colorize: root.primary ? (Colors.dark ? #1d1633 : white) : root.tint; }
+        }
         if root.text != "": Label { text: root.text; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body;
             font-weight: root.primary ? 600 : 400; }
-        if root.menu-indicator: Image { source: @image-url("icons/drop.svg"); width: 10px; height: 10px; colorize: Colors.body; }
+        if root.menu-indicator: Rectangle { width: 10px;
+            Image { source: @image-url("icons/drop.svg"); width: 10px; height: 10px; colorize: Colors.body; }
+        }
     }
     txt := Label { visible: !root.ribbon; text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: 500; }
     if !root.ribbon && root.icon.width > 0: Image { width: 17px; height: 17px; source: root.icon;
@@ -290,8 +294,9 @@ export component Desktop inherits Window {
          ribbon-unread ? "Mark read" : "Mark unread", "Categorize", "Toggle star", ribbon-pinned ? "Unpin" : "Pin", ribbon-snooze, "Print", "Undo"];
     // Reserve the trailing More button before allocating labels. Keep New mail
     // legible while compacting the other commands, then spill the suffix.
-    out property <int> ribbon-count: min(ribbon-commands.length, 1 + floor((root.width - 200px) / 70px));
-    out property <int> ribbon-labels: min(ribbon-count, 1 + max(0, floor((root.width - 200px - (ribbon-commands.length - 1) * 70px) / 84px)));
+    // 12px padding + 34px More + 140px New mail + 3 split arrows.
+    out property <int> ribbon-count: min(ribbon-commands.length, 1 + floor((root.width - 258px) / 44px));
+    out property <int> ribbon-labels: min(ribbon-count, 1 + max(0, floor((root.width - 258px - (ribbon-commands.length - 1) * 44px) / 88px)));
     property <[string]> flyout;
     property <length> anchor;
     function open-menu(name: string, pos: length) {

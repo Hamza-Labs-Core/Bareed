@@ -5830,7 +5830,7 @@ mod view_tests {
         let commands: Vec<_> = ui.get_ribbon_commands().iter().map(|s| s.to_string()).collect();
         assert_eq!(commands, ["Compose", "Trash", "Archive", "Sweep", "Move", "Junk", "Report phishing", "Reply", "Quick steps", "Mark read",
                               "Categorize", "Toggle star", "Pin", "Snooze", "Print", "Undo"]);
-        for (size, width, count, labels) in [("wide", 2560, 16, 16), ("medium", 1440, 16, 3), ("narrow", 870, 10, 1)] {
+        for (size, width, count, labels) in [("wide", 2240, 16, 16), ("medium", 1440, 16, 6), ("narrow", 870, 14, 1)] {
             ui.window().set_size(slint::PhysicalSize::new(width, 680));
             for dark in [false, true] {
                 ui.set_dark(dark);
