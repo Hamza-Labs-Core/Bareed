@@ -379,7 +379,7 @@ impl SignIn {
         let account = connected["account"].clone();
         required(&account, "/email")?;
         if !self.transition(Self::SAVING) {
-            return Err("Sign-in was cancelled.".into());
+            return Err(crate::i18n::tr("Sign-in was cancelled.").into());
         }
         Ok(json!({"account":store.connect_account(account)?}))
     }
@@ -398,7 +398,7 @@ pub fn browser_connect(s: &Store, mut config: Value, attempt: &SignIn, mut progr
     let env = crate::provider::Env::default();
     let grant = crate::provider::oauth::browser_grant(&config, &env, || attempt.cancelled())?;
     if attempt.cancelled() {
-        return Err("Sign-in was cancelled.".into());
+        return Err(crate::i18n::tr("Sign-in was cancelled.").into());
     }
     progress(0);
     let mut transport = Transport::open(s, &config, json!({"op":"connect","grant":grant}))?;
@@ -428,10 +428,15 @@ fn sign_in_reply(
     let mut last_update = 0;
     loop {
         if attempt.cancelled() {
-            return Err("Sign-in was cancelled.".into());
+            return Err(crate::i18n::tr("Sign-in was cancelled.").into());
         }
         if start.elapsed() >= timeout {
-            return Err("Mailbox setup timed out after browser sign-in. Check your connection and try again.".into());
+            return Err(
+                crate::i18n::tr(
+                    "Mailbox setup timed out after browser sign-in. Check your connection and try again.",
+                )
+                .into(),
+            );
         }
         let elapsed = start.elapsed().as_secs();
         if elapsed > last_update {
@@ -450,7 +455,7 @@ fn sign_in_reply(
             Err(_) => break,
         }
     }
-    Err("The mail provider closed before confirming sign-in.".into())
+    Err(crate::i18n::tr("The mail provider closed before confirming sign-in.").into())
 }
 
 #[test]

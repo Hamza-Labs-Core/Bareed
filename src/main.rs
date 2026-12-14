@@ -473,7 +473,9 @@ fn workers(
                     return jobs::browser_connect(&store, work.request["body"].take(), attempt, |seconds| {
                         let _ = weak.upgrade_in_event_loop(move |ui| with_state(|w| {
                             if w.form_version == form && w.sign_in.is_some() {
-                                ui.set_sign_in_status(format!("Browser sign-in received. Checking your mailbox... {seconds}s").into());
+                                ui.set_sign_in_status(
+                                    i18n::tr1("Browser sign-in received. Checking your mailbox... {}s", &seconds).into(),
+                                );
                             }
                         }));
                     });

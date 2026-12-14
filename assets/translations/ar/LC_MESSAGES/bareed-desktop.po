@@ -1769,7 +1769,31 @@ msgid "Choose Cancel to close the sign-in form before closing Bareed."
 msgstr "اختر إلغاء لإغلاق نافذة تسجيل الدخول قبل إغلاق بريد."
 
 msgid "Bareed Setup is waiting to update. Finish sign-in or choose Cancel."
-msgstr "برنامج إعداد بريد بانتظار التحديث. أكمل تسجيل الدخول أو اختر إلغاء."
+msgstr "مثبّت بريد بانتظار التحديث. أكمل تسجيل الدخول أو اختر إلغاء."
 
 msgid "Could not start sign-in. Try again shortly."
 msgstr "تعذر بدء تسجيل الدخول. حاول مرة أخرى بعد قليل."
+
+msgid "Waiting for sign-in in your browser. Choose Cancel to stop."
+msgstr "بانتظار تسجيل الدخول في المتصفح. اختر إلغاء للإيقاف."
+
+msgid "Browser sign-in received. Checking your mailbox... {}s"
+msgstr "تم استلام تسجيل الدخول من المتصفح. جارٍ التحقق من صندوق البريد... {} ث"
+
+msgid "Sign-in was cancelled."
+msgstr "تم إلغاء تسجيل الدخول."
+
+msgid "Mailbox setup timed out after browser sign-in. Check your connection and try again."
+msgstr "انتهت مهلة إعداد صندوق البريد بعد تسجيل الدخول في المتصفح. تحقق من اتصالك وحاول مرة أخرى."
+
+msgid "The mail provider closed before confirming sign-in."
+msgstr "أغلق مزوّد البريد الاتصال قبل تأكيد تسجيل الدخول."
+
+msgid "Could not open your web browser."
+msgstr "تعذر فتح متصفح الويب."
+
+msgid "{} sign-in did not complete in time. Try again."
+msgstr "لم يكتمل تسجيل الدخول إلى {} في الوقت المحدد. حاول مرة أخرى."
+
+msgid "{} sign-in did not complete: {}"
+msgstr "لم يكتمل تسجيل الدخول إلى {}: {}"

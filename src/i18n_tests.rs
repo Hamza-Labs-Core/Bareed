@@ -415,6 +415,26 @@ fn po_covers_all_slint_and_rust_keys_with_valid_placeholders() {
         }
     }
 
+    // 1b-bis. Guard sign-in status call sites against bypassing `i18n::tr*`.
+    for rel in ["src/main.rs", "src/workspace.rs"] {
+        let src = std::fs::read_to_string(root.join(rel)).unwrap();
+        for (line_no, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if let Some(after) = trimmed.split("set_sign_in_status(").nth(1) {
+                let arg = after.trim_start();
+                assert!(
+                    !arg.starts_with("format!(")
+                        && (!arg.starts_with('"') || arg.starts_with("\"\".into()")),
+                    "{rel}:{}: set_sign_in_status must route non-empty text through i18n::tr*: {trimmed}",
+                    line_no + 1
+                );
+            }
+        }
+    }
+
     // 1c. Verify every Outlook category preset, built-in folder, and search choice translates.
     {
         let _guard = i18n::test_support::ScopedLang::new(i18n::Lang::Ar);
@@ -1938,7 +1958,8 @@ fn woken_message_dedups_across_v1_and_remainder_and_legacy_corrupt_merge_skips_c
             "hasAttachments": true,
             "categories": [],
             "body": {"content": "woken mail"},
-            "internetMessageId": "<woke@example.test>"
+            "internetMessageId": "<woke@example.test>",
+            "inReplyTo": "<missing-parent@example.test>"
         }),
         &[],
     )
@@ -2017,29 +2038,89 @@ fn woken_message_dedups_across_v1_and_remainder_and_legacy_corrupt_merge_skips_c
         .collect();
     assert_eq!(att_hits, vec!["m_woke", "m_mid"]);
 
-    // 3. Merging a conversation containing a woken member succeeds cleanly without taking a late record lock.
+    // 3. Real alias merge (missing-parent bridge) involving a woken member whose
+    // ordinary thread key is absent: `m_other_conv` has 2 messages vs `m_woke`'s 1,
+    // so `merge_conversation` is guaranteed to move `m_woke` via the promoted-
+    // timestamp path without taking a late record(Mail) lock.
     s.ingest(
         "a",
-        "m_reply",
+        "m_other_1",
         json!({
             "folder": "Inbox",
-            "subject": "Re: تقرير أحمد",
-            "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
-            "receivedDateTime": "2026-03-21T10:00:00Z",
+            "subject": "Unrelated thread start",
+            "from": {"emailAddress": {"name": "Carol", "address": "carol@example.test"}},
+            "receivedDateTime": "2026-03-02T10:00:00Z",
             "isRead": false,
             "categories": [],
-            "body": {"content": "reply"},
-            "internetMessageId": "<reply@example.test>",
-            "inReplyTo": "<woke@example.test>"
+            "body": {"content": "other thread 1"},
+            "internetMessageId": "<other1@example.test>"
         }),
         &[],
     )
     .unwrap();
+    s.ingest(
+        "a",
+        "m_other_2",
+        json!({
+            "folder": "Inbox",
+            "subject": "Re: Unrelated thread start",
+            "from": {"emailAddress": {"name": "Dan", "address": "dan@example.test"}},
+            "receivedDateTime": "2026-03-03T10:00:00Z",
+            "isRead": false,
+            "categories": [],
+            "body": {"content": "other thread 2"},
+            "internetMessageId": "<other2@example.test>",
+            "inReplyTo": "<other1@example.test>"
+        }),
+        &[],
+    )
+    .unwrap();
+    let moved_before = s.moved.load(std::sync::atomic::Ordering::Relaxed);
+    // Ingesting the missing parent `<missing-parent@example.test>` as a reply to
+    // `<other2@example.test>` triggers `reconcile` -> `merge_conversation`, moving
+    // `m_woke` (the smaller 1-msg conversation) via its promoted `wokeAt` thread key.
+    s.ingest(
+        "a",
+        "m_parent",
+        json!({
+            "folder": "Inbox",
+            "subject": "Re: تقرير أحمد",
+            "from": {"emailAddress": {"name": "Bob", "address": "bob@example.test"}},
+            "receivedDateTime": "2026-03-04T10:00:00Z",
+            "isRead": false,
+            "categories": [],
+            "body": {"content": "missing parent arriving late"},
+            "internetMessageId": "<missing-parent@example.test>",
+            "inReplyTo": "<other2@example.test>"
+        }),
+        &[],
+    )
+    .unwrap();
+    assert!(
+        s.moved.load(std::sync::atomic::Ordering::Relaxed) > moved_before,
+        "bridge reply must trigger an actual alias merge moving m_woke"
+    );
     let convs = s.conversations("a", "Inbox", 0, "", &|| false).unwrap();
     assert!(
-        convs.iter().any(|c| c.count == 2),
-        "reply to woken message must merge into a 2-message conversation cleanly: {convs:?}"
+        convs.iter().any(|c| c.count == 4),
+        "bridging reply must alias-merge the woken conversation and 2-msg thread into 4 messages: {convs:?}"
     );
+    // The merged conversation must keep `m_woke`'s promoted `wokeAt` position (Mar 20),
+    // sorting first in Inbox ahead of `m_mid` (Mar 10).
+    assert_eq!(
+        convs[0].count, 4,
+        "merged conversation containing m_woke must sort first at its promoted wokeAt position: {convs:?}"
+    );
+
+    // 4. Indexing batch orders records by encoded length-prefixed `record_key`
+    // (`"z"` before `"aa"`), matching folder jobs so different-length IDs never deadlock.
+    let ordered = store::Store::ordered_index_ids_for_test(&[
+        ("a".into(), "aa".into()),
+        ("a".into(), "z".into()),
+        ("a".into(), "bbb".into()),
+        ("a".into(), "a".into()),
+    ]);
+    assert_eq!(ordered, vec!["a", "z", "aa", "bbb"]);
 }
 
 #[test]

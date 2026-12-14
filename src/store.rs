@@ -1939,7 +1939,10 @@ impl Store {
             let Some(bytes) = tx.get(Self::record_key(account, "Mail", &r))? else {
                 continue;
             };
-            let theirs = self.root(tx, account, &conversation_of(&self.unpack(&bytes)?, &r))?;
+            let Ok(msg) = self.unpack(&bytes) else {
+                continue;
+            };
+            let theirs = self.root(tx, account, &conversation_of(&msg, &r))?;
             // Microsoft's conversations are Microsoft's to keep.
             if theirs != target && !theirs.starts_with("g:") {
                 apart.insert(theirs);
@@ -1957,7 +1960,9 @@ impl Store {
     /// resolves it through the aliases (`root`). As the smaller side always
     /// moves, a message's entries move at most log2(n) times however its
     /// conversation's mail arrives, so a chain arriving newest first costs
-    /// linear time, and no merge reads or writes a message's record.
+    /// linear time, and no merge writes a message's record (only woken members
+    /// lacking an ordinary thread key do an unlocked read to learn their
+    /// promoted timestamp).
     fn merge_conversation(&self, tx: &Tx, account: &str, from: &str, into: &str) -> Result<()> {
         let (a, b) = (self.root(tx, account, from)?, self.root(tx, account, into)?);
         if a == b {
@@ -1981,9 +1986,12 @@ impl Store {
             let (old_thread, new_thread, list_sort, has_old) = if tx.get_for_update(&ordinary, true)?.is_some() {
                 (ordinary, key(&["thread", account, folder, sort, &to, id]), sort.clone(), true)
             } else {
-                let bytes = tx.get(Self::record_key(account, "Mail", id))?
-                    .ok_or("Missing conversation member")?;
-                let msg = self.unpack(&bytes)?;
+                let Some(bytes) = tx.get(Self::record_key(account, "Mail", id))? else {
+                    continue;
+                };
+                let Ok(msg) = self.unpack(&bytes) else {
+                    continue;
+                };
                 let promoted = sort_key(list_stamp(&msg));
                 let old = key(&["thread", account, folder, &promoted, &child, id]);
                 let present = tx.get_for_update(&old, true)?.is_some();
@@ -2280,7 +2288,10 @@ impl Store {
     /// Tries the messages an earlier run set aside again. Only records
     /// confirmed unreadable (decrypt/unpack failure) count toward
     /// `MAX_REINDEX_ATTEMPTS` and quarantine under `unindexable`; readable
-    /// records that fail due to sustained lock contention remain in `reindex`.
+    /// records that fail due to sustained lock contention (or another
+    /// deterministic non-unpack failure) remain in `reindex`, so v2 will not
+    /// mark complete, while legacy v1 postings and the deferred scan keep
+    /// search results accurate.
     fn index_set_aside(&self, cancelled: &dyn Fn() -> bool) -> Result<bool> {
         let keys: Vec<(Box<[u8]>, Box<[u8]>)> = self
             .rows(key(&["reindex"]))
@@ -2301,7 +2312,7 @@ impl Store {
             } else if self.db.get(Self::record_key(&item.0, "Mail", &item.1))?.is_none() {
                 self.db.delete(&k)?;
             } else if self.is_unreadable_mail(&item.0, &item.1)? {
-                let prev = val_bytes.first().copied().unwrap_or(1);
+                let prev = val_bytes.first().copied().unwrap_or(0);
                 let next = prev.saturating_add(1);
                 if next >= MAX_REINDEX_ATTEMPTS {
                     self.db.delete(&k)?;
@@ -2313,10 +2324,30 @@ impl Store {
         }
         Ok(indexed)
     }
+    /// Orders indexing batch entries by their encoded (length-prefixed)
+    /// `record_key`, matching folder jobs and other bulk writers so different-
+    /// length IDs (e.g. `"aa"` vs `"z"`) are always locked in the exact same order.
+    fn ordered_index_batch<'a>(batch: &'a [(String, String)]) -> Vec<(Vec<u8>, &'a str, &'a str)> {
+        let mut keyed: Vec<(Vec<u8>, &str, &str)> = batch
+            .iter()
+            .map(|(a, id)| (Self::record_key(a, "Mail", id), a.as_str(), id.as_str()))
+            .collect();
+        keyed.sort_by(|x, y| x.0.cmp(&y.0));
+        keyed.dedup_by(|x, y| x.0 == y.0);
+        keyed
+    }
+    #[cfg(test)]
+    pub fn ordered_index_ids_for_test(batch: &[(String, String)]) -> Vec<String> {
+        Self::ordered_index_batch(batch)
+            .into_iter()
+            .map(|(_, _, id)| id.to_owned())
+            .collect()
+    }
     /// Indexes messages in one transaction, holding per-account lifecycle read
-    /// locks in sorted order so account removal cannot race this batch and
-    /// leave orphan alias/reindex keys, and locking their records in key order
-    /// up front before acquiring shared counter locks, as every bulk change does.
+    /// locks in canonical sorted order so account removal cannot race this batch
+    /// and leave orphan alias/reindex keys, and locking their records in encoded
+    /// `record_key` order up front before acquiring shared counter locks, as
+    /// every bulk change does.
     fn index_batch(&self, batch: &[(String, String)]) -> Result<()> {
         #[cfg(test)]
         if let Some(target) = self.fail_index_id.lock().unwrap().as_deref() {
@@ -2324,10 +2355,8 @@ impl Store {
                 return Err("simulated lock conflict".into());
             }
         }
-        let mut batch = batch.to_vec();
-        batch.sort();
-        batch.dedup();
         let mut acct_names: Vec<&str> = batch.iter().map(|(a, _)| a.as_str()).collect();
+        acct_names.sort();
         acct_names.dedup();
         let locks: Vec<_> = acct_names
             .iter()
@@ -2337,13 +2366,14 @@ impl Store {
             .iter()
             .map(|l| l.read().unwrap_or_else(|e| e.into_inner()))
             .collect();
+        let keyed = Self::ordered_index_batch(batch);
         let tx = self.tx();
-        let mut locked = Vec::with_capacity(batch.len());
-        for (account, id) in &batch {
-            let Some(data) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+        let mut locked = Vec::with_capacity(keyed.len());
+        for (rk, account, id) in &keyed {
+            let Some(data) = tx.get_for_update(rk, true)? else {
                 continue;
             };
-            locked.push((account.as_str(), id.as_str(), self.unpack(&data)?));
+            locked.push((*account, *id, self.unpack(&data)?));
         }
         let mut ctx = WriteBatchCtx::default();
         for (account, id, old) in &locked {
@@ -2847,7 +2877,7 @@ impl Store {
                         members: vec![],
                         address: val(&v, "/address"),
                         sender_name: sender,
-                        categories: self.brief_categories(&snapshot, account, &v),
+                        categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
                         ..Default::default()
                     };
@@ -2892,7 +2922,7 @@ impl Store {
                         members: vec![],
                         address: val(&v, "/address"),
                         sender_name: sender,
-                        categories: self.brief_categories(&snapshot, account, &v),
+                        categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
                         ..Default::default()
                     };
@@ -3296,7 +3326,7 @@ impl Store {
                 skip -= 1;
                 continue;
             }
-            entry.categories = self.brief_categories(&snapshot, account, &v);
+            entry.categories = self.brief_categories(&snapshot, account, &v)?;
             entry.cursor = Some(Cursor(tail));
             out.push(entry);
             if out.len() > PAGE {
@@ -3608,16 +3638,15 @@ impl Store {
                     continue;
                 };
                 let mut sort = brief_sort(&v, &id);
-                let read_full = || -> Option<Value> {
-                    snapshot
-                        .get(Self::record_key(account, "Mail", &id))
-                        .ok()
-                        .flatten()
-                        .and_then(|b| self.unpack(&b).ok())
+                let read_full = || -> Result<Option<Value>> {
+                    let Some(bytes) = snapshot.get(Self::record_key(account, "Mail", &id))? else {
+                        return Ok(None);
+                    };
+                    Ok(self.unpack(&bytes).ok())
                 };
                 let in_scope = match scope {
                     Scope::Label(label) => {
-                        if let Some(m) = read_full() {
+                        if let Some(m) = read_full()? {
                             sort = sort_key(list_stamp(&m));
                         }
                         snapshot.get(key(&["label", account, label, &sort, &id]))?.is_some()
@@ -3630,7 +3659,7 @@ impl Store {
                         if !folder.is_empty() && folder == *f {
                             true
                         } else if folder.is_empty() || matches!(f.as_str(), "5" | "10" | "7" | "8") {
-                            if let Some(m) = read_full() {
+                            if let Some(m) = read_full()? {
                                 sort = sort_key(list_stamp(&m));
                                 let mf = val(&m, "/folder");
                                 mf == *f
@@ -3703,8 +3732,9 @@ impl Store {
                         let started = std::time::Instant::now();
                         let mut scanned = 0usize;
                         let mut unmigrated: Vec<(Vec<u8>, Box<[u8]>, Box<[u8]>)> = Vec::new();
-                        // Iterate `[begin, acct_end)` in reverse so the newest
-                        // message IDs are covered first during a long backfill.
+                        // Iterate `[begin, acct_end)` in reverse so monotonic /
+                        // fixed-width IDs (such as IMAP UIDs) cover the newest
+                        // mail first during a long backfill.
                         for row in snapshot.iterator_opt(IteratorMode::End, opts) {
                             if cancelled() {
                                 return Ok((vec![], false));
@@ -3829,7 +3859,7 @@ impl Store {
             if !self.matches(filter, &v, from, until, &whole)? {
                 continue;
             }
-            let categories = self.brief_categories(&snapshot, account, &v);
+            let categories = self.brief_categories(&snapshot, account, &v)?;
             if !filter.categories.iter().all(|name| {
                 let want = crate::search::normalize_category(name);
                 categories.iter().any(|c| crate::search::normalize_category(c) == want)
@@ -4608,21 +4638,28 @@ impl Store {
     }
     /// Reads category names from a list summary (`brief`), falling back to the
     /// full message record once for summaries stored before categories were cached.
-    fn brief_categories(&self, snapshot: &rocksdb::SnapshotWithThreadMode<'_, TransactionDB>, account: &str, brief: &Value) -> Vec<String> {
+    /// Propagates RocksDB read errors while tolerating unreadable/corrupt records.
+    fn brief_categories(
+        &self,
+        snapshot: &rocksdb::SnapshotWithThreadMode<'_, TransactionDB>,
+        account: &str,
+        brief: &Value,
+    ) -> Result<Vec<String>> {
         if brief.get("categories").is_some() {
-            return crate::categories::names_of(brief);
+            return Ok(crate::categories::names_of(brief));
         }
         let id = val(brief, "/id");
         if id.is_empty() {
-            return vec![];
+            return Ok(vec![]);
         }
-        snapshot
-            .get(Self::record_key(account, "Mail", &id))
+        let Some(bytes) = snapshot.get(Self::record_key(account, "Mail", &id))? else {
+            return Ok(vec![]);
+        };
+        Ok(self
+            .unpack(&bytes)
             .ok()
-            .flatten()
-            .and_then(|bytes| self.unpack(&bytes).ok())
             .map(|msg| crate::categories::names_of(&msg))
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
     fn category_account(&self, account: &str) -> std::sync::Arc<CategoryAccountState> {
         self.category_accounts

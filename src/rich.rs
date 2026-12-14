@@ -715,6 +715,13 @@ mod tests {
         assert_eq!(styled("<div>one<br>two<br/><br>three</div>"), "one\ntwo\nthree");
         assert_eq!(styled("<b>a<br>b</b>"), "**a**\n**b**");
         assert_eq!(styled(r#"<a href="javascript:alert(1)">x</a>"#), "x");
+        assert_eq!(styled(r#"<a href="JaVaScRiPt:alert(1)">x</a>"#), "x");
+        assert_eq!(styled(r#"<a href=" https://x.test">x</a>"#), "x");
+        assert_eq!(styled("<a href=\"\thttps://x.test\">x</a>"), "x");
+        assert_eq!(styled("<a href=\"\0https://x.test\">x</a>"), "x");
+        assert_eq!(styled("<a href=\"\0javascript:alert(1)\">x</a>"), "x");
+        assert_eq!(styled(r#"<a href="&#106;avascript:alert(1)">x</a>"#), "x");
+        assert_eq!(styled(r#"<a href="HTTPS://X.TEST/Path">x</a>"#), "[x](HTTPS://X.TEST/Path)");
     }
 
     #[test]

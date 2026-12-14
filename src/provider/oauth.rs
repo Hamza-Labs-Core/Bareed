@@ -152,7 +152,9 @@ fn wait_for_code(provider: &str, listeners: &[TcpListener], state: &str, deadlin
     loop {
         check()?;
         if Instant::now() >= deadline {
-            return Err(format!("{provider} sign-in did not complete in time. Try again.").into());
+            return Err(
+                crate::i18n::tr1("{} sign-in did not complete in time. Try again.", &provider).into(),
+            );
         }
         for listener in listeners {
             // Bound work per listener so a busy address never starves the other.
@@ -264,8 +266,14 @@ fn redirect(provider: &str, stream: &mut TcpStream, request: &[u8], state: &str)
         .unwrap_or_default();
     let reason = reason.lines().next().unwrap_or("");
     page(provider, stream, "200 OK", Outcome::Stopped, reason);
-    let reason = if reason.is_empty() { "Sign-in was cancelled." } else { reason };
-    Some(Err(format!("{provider} sign-in did not complete: {reason}").into()))
+    let reason = if reason.is_empty() {
+        crate::i18n::tr("Sign-in was cancelled.")
+    } else {
+        reason
+    };
+    Some(Err(
+        crate::i18n::tr2("{} sign-in did not complete: {}", &provider, &reason).into(),
+    ))
 }
 fn token_request(env: &Env, form: &[(&str, &str)]) -> Result<Value> {
     exchange(env, &format!("{}/token", env.authority), "Microsoft", EXPIRED, form)
@@ -388,7 +396,7 @@ pub(super) fn authorize(env: &Env, provider: &str, endpoint: &str, client: &str,
     let mut launched = false;
     let code = wait_for_code(provider, &listeners, &state, Instant::now() + SIGN_IN_WAIT, || {
         if cancelled() {
-            return Err("Sign-in was cancelled.".into());
+            return Err(crate::i18n::tr("Sign-in was cancelled.").into());
         }
         if !launched {
             use std::sync::mpsc::TryRecvError;
@@ -397,7 +405,9 @@ pub(super) fn authorize(env: &Env, provider: &str, endpoint: &str, client: &str,
                     result?;
                     launched = true;
                 }
-                Err(TryRecvError::Disconnected) => return Err("Could not open your web browser.".into()),
+                Err(TryRecvError::Disconnected) => {
+                    return Err(crate::i18n::tr("Could not open your web browser.").into());
+                }
                 Err(TryRecvError::Empty) => {}
             }
         }

@@ -2347,7 +2347,9 @@ impl Workspace {
         self.form_version += 1;
         self.sign_in = Some(Default::default());
         ui.set_status("".into());
-        ui.set_sign_in_status("Waiting for sign-in in your browser. Choose Cancel to stop.".into());
+        ui.set_sign_in_status(
+            crate::i18n::tr("Waiting for sign-in in your browser. Choose Cancel to stop.").into(),
+        );
         true
     }
 
@@ -2359,11 +2361,11 @@ impl Workspace {
         self.sign_in = None;
         ui.set_busy(false);
         match result {
-            Err(error) => ui.set_sign_in_status(error.into()),
+            Err(error) => ui.set_sign_in_status(crate::i18n::tr_str(&error).into()),
             Ok(_) => {
                 self.close_form(ui);
                 match self.refresh(ui) {
-                    Ok(()) => ui.set_status("Account connected.".into()),
+                    Ok(()) => ui.set_status(crate::i18n::tr("Account connected.").into()),
                     Err(e) => ui.set_status(e.to_string().into()),
                 }
             }
