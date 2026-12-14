@@ -138,7 +138,8 @@ fn rotate_once_and_revoke() {
 }
 #[test]
 fn folders_and_incremental_events() {
-    let (base, log) = fixtures::http(|r| {
+    let interrupted = std::sync::atomic::AtomicBool::new(false);
+    let (base, log) = fixtures::http(move |r| {
         let mut reply = match r.path.as_str() {
             "/core/v4/users" => json!({}),
             "/core/v4/labels?Type=3" => json!({"Labels":[{"ID":"work","Name":"Work"}]}),
@@ -155,6 +156,9 @@ fn folders_and_incremental_events() {
                 json!({"Messages":messages})
             }
             "/mail/v4/messages" if r.body.contains("\"LabelID\":\"5\"") => {
+                if !interrupted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    return (403, json!({"Code":403}).to_string());
+                }
                 json!({"Messages":[{"ID":"msg","Subject":"secret","Time":1700000000,"LabelIDs":["work","tag","5","10"]}]})
             }
             "/mail/v4/messages" => json!({"Messages":[]}),
@@ -171,7 +175,12 @@ fn folders_and_incremental_events() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path()).unwrap();
     store.save_config("a", &config(&base)).unwrap();
+    assert!(jobs::execute(&store, "a", json!({"op":"sync"})).is_err());
+    assert_eq!(store.cursors("a").unwrap()["proton"]["end"], "m99");
+    drop(store);
+    let store = Store::open(tmp.path()).unwrap();
     jobs::execute(&store, "a", json!({"op":"sync"})).unwrap();
+    assert!(store.remote_id("a", "m0").unwrap().is_some());
     let id = store.remote_id("a", "msg").unwrap().unwrap();
     let msg = store.record("a", "Mail", &id).unwrap();
     assert_eq!(msg["folder"], "work");

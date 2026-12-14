@@ -428,7 +428,7 @@ export component Desktop inherits Window {
                 if root.has-account: Action { text: "Sync"; show-tip: true; height: 28px; y: 5px;
                     hint: root.syncing ? "Syncing this mailbox" : (Toolbar.mac ? "Sync this mailbox now (Cmd+K)" : "Sync this mailbox now (F9)");
                     trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
-                Label { text: root.sync-state; color: Colors.muted; width: 110px; font-size: 11px; vertical-alignment: center; }
+                Label { text: root.sync-state; color: Colors.muted; width: root.syncing ? 205px : 110px; overflow: elide; font-size: 11px; vertical-alignment: center; }
                 if root.available!="": Action { text:"Update"; primary:true; trigger=>{ root.cmd("Settings"); } }
                 Rectangle { }
                 search-input := LineEdit { enabled: root.form == "" && !root.cat-manage-open; preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
