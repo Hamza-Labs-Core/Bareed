@@ -348,14 +348,16 @@ impl DnsResolver for DohDnsResolver {
 
 /// Default OS DNS resolver: performs DMARC/BIMI TXT lookups through the OS
 /// resolver (`DnsQuery_W` on Windows, inheriting Windows encrypted DNS/DoH;
-/// per-call reentrant `res_9_nsend` on macOS and `__res_nsend` on Linux, decoding
-/// the wire DNS RCODE directly with zero global lock and zero global `h_errno`
-/// reads) and A/AAAA lookups through `ToSocketAddrs` (`getaddrinfo`).
-/// Never silently falls back to DoH.
+/// `DNSServiceQueryRecord` via macOS `mDNSResponder`, inheriting macOS encrypted
+/// DNS and VPN split-DNS with 50ms poll cancellation; per-call reentrant
+/// `res_nsend` via `dlsym` on Linux, decoding the wire DNS RCODE directly with
+/// zero global lock and zero `h_errno` reads) and A/AAAA lookups through
+/// `ToSocketAddrs` (`getaddrinfo`). Never silently falls back to DoH.
 ///
-/// Cancellation is checked immediately before issuing the OS resolver call; it
-/// cannot interrupt an already-blocked `DnsQuery_W`, `res_nsend`/`res_9_nsend`,
-/// or `getaddrinfo` call until the OS returns.
+/// Cancellation is checked immediately before issuing the OS resolver call (and
+/// every 50ms during macOS `DNSServiceQueryRecord` polling); on Windows and Linux
+/// it cannot interrupt an already-blocked `DnsQuery_W`, `res_nsend`, or
+/// `getaddrinfo` call until the OS returns.
 pub struct SystemDnsResolver;
 
 impl SystemDnsResolver {
@@ -375,7 +377,10 @@ impl SystemDnsResolver {
     }
 
     #[cfg(windows)]
-    fn os_lookup_txt(name: &str) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+    fn os_lookup_txt(
+        name: &str,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
         const DNS_TYPE_TEXT: u16 = 16;
         const DNS_QUERY_STANDARD: u32 = 0;
         const DNS_FREE_RECORD_LIST: i32 = 1;
@@ -484,73 +489,301 @@ impl SystemDnsResolver {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn os_lookup_txt(name: &str) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+    #[cfg(target_os = "macos")]
+    fn os_lookup_txt(
+        name: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int, c_void};
+
+        // Use macOS's native `<dns_sd.h>` (`libSystem`) `DNSServiceQueryRecord`:
+        // - Opaque handle allocated & freed by `libSystem` (zero manual struct layout guesses).
+        // - Routes through macOS `mDNSResponder` (honours encrypted DNS profiles & VPN split-DNS).
+        // - Fully thread-safe across all 4 BIMI worker threads, zero `h_errno` usage, and
+        //   cancellable every 50ms via `poll` on `DNSServiceRefSockFD`.
+        const K_DNS_SERVICE_FLAGS_MORE_COMING: u32 = 0x1;
+        const K_DNS_SERVICE_FLAGS_ADD: u32 = 0x2;
+        const K_DNS_SERVICE_TYPE_TXT: u16 = 16;
+        const K_DNS_SERVICE_CLASS_IN: u16 = 1;
+        const K_DNS_SERVICE_ERR_NO_SUCH_NAME: i32 = -65548;
+        const K_DNS_SERVICE_ERR_NO_SUCH_RECORD: i32 = -65554;
+
+        type QueryReplyFn = unsafe extern "C" fn(
+            sd_ref: *mut c_void,
+            flags: u32,
+            interface_index: u32,
+            error_code: i32,
+            fullname: *const c_char,
+            rrtype: u16,
+            rrclass: u16,
+            rdlen: u16,
+            rdata: *const c_void,
+            ttl: u32,
+            context: *mut c_void,
+        );
+
+        unsafe extern "C" {
+            fn DNSServiceQueryRecord(
+                sd_ref: *mut *mut c_void,
+                flags: u32,
+                interface_index: u32,
+                fullname: *const c_char,
+                rrtype: u16,
+                rrclass: u16,
+                callback: Option<QueryReplyFn>,
+                context: *mut c_void,
+            ) -> i32;
+            fn DNSServiceRefSockFD(sd_ref: *mut c_void) -> c_int;
+            fn DNSServiceProcessResult(sd_ref: *mut c_void) -> i32;
+            fn DNSServiceRefDeallocate(sd_ref: *mut c_void);
+        }
+
+        struct QueryState {
+            records: Vec<TxtRecord>,
+            no_such_record: bool,
+            transient_err: Option<i32>,
+            done: bool,
+        }
+
+        unsafe extern "C" fn reply_cb(
+            _sd_ref: *mut c_void,
+            flags: u32,
+            _interface_index: u32,
+            error_code: i32,
+            _fullname: *const c_char,
+            _rrtype: u16,
+            _rrclass: u16,
+            rdlen: u16,
+            rdata: *const c_void,
+            ttl: u32,
+            context: *mut c_void,
+        ) {
+            if context.is_null() {
+                return;
+            }
+            let st = unsafe { &mut *(context as *mut QueryState) };
+            if error_code == K_DNS_SERVICE_ERR_NO_SUCH_RECORD
+                || error_code == K_DNS_SERVICE_ERR_NO_SUCH_NAME
+            {
+                st.no_such_record = true;
+                st.done = true;
+                return;
+            }
+            if error_code != 0 {
+                st.transient_err = Some(error_code);
+                st.done = true;
+                return;
+            }
+            if (flags & K_DNS_SERVICE_FLAGS_ADD) != 0 && !rdata.is_null() && rdlen > 0 {
+                let raw = unsafe { std::slice::from_raw_parts(rdata.cast::<u8>(), rdlen as usize) };
+                let mut joined = String::new();
+                let mut pos = 0usize;
+                while pos < raw.len() {
+                    let chunk_len = raw[pos] as usize;
+                    pos += 1;
+                    if pos + chunk_len > raw.len() {
+                        break;
+                    }
+                    joined.push_str(&String::from_utf8_lossy(&raw[pos..pos + chunk_len]));
+                    pos += chunk_len;
+                }
+                if !joined.is_empty() {
+                    st.records.push(TxtRecord { value: joined, ttl });
+                }
+            }
+            if (flags & K_DNS_SERVICE_FLAGS_MORE_COMING) == 0 {
+                st.done = true;
+            }
+        }
+
+        struct SdRefGuard(*mut c_void);
+        impl Drop for SdRefGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { DNSServiceRefDeallocate(self.0) };
+                }
+            }
+        }
+
+        let c_name =
+            CString::new(name).map_err(|_| DnsError::Transient("invalid DNS name".into()))?;
+        let mut state = QueryState {
+            records: Vec::new(),
+            no_such_record: false,
+            transient_err: None,
+            done: false,
+        };
+        let mut sd_ref: *mut c_void = std::ptr::null_mut();
+        let err = unsafe {
+            DNSServiceQueryRecord(
+                &mut sd_ref,
+                0,
+                0,
+                c_name.as_ptr(),
+                K_DNS_SERVICE_TYPE_TXT,
+                K_DNS_SERVICE_CLASS_IN,
+                Some(reply_cb),
+                (&mut state as *mut QueryState).cast::<c_void>(),
+            )
+        };
+        if err != 0 || sd_ref.is_null() {
+            return Err(DnsError::Transient(format!(
+                "DNSServiceQueryRecord failed ({err})"
+            )));
+        }
+        let _guard = SdRefGuard(sd_ref);
+        let fd = unsafe { DNSServiceRefSockFD(sd_ref) };
+        if fd < 0 {
+            return Err(DnsError::Transient("DNSServiceRefSockFD invalid".into()));
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !state.done {
+            if cancelled() {
+                return Err(DnsError::Cancelled);
+            }
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err(DnsError::Transient("DNSServiceQueryRecord timed out".into()));
+            };
+            let wait_ms = rem.as_millis().min(50) as c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ret = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(DnsError::Transient(format!("dns_sd poll failed: {err}")));
+            }
+            if ret > 0 {
+                if (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+                    let proc_err = unsafe { DNSServiceProcessResult(sd_ref) };
+                    if proc_err != 0 {
+                        return Err(DnsError::Transient(format!(
+                            "DNSServiceProcessResult failed ({proc_err})"
+                        )));
+                    }
+                }
+            }
+        }
+
+        if let Some(code) = state.transient_err {
+            return Err(DnsError::Transient(format!(
+                "DNSServiceQueryRecord error ({code})"
+            )));
+        }
+        if !state.records.is_empty() {
+            Ok(state.records)
+        } else if state.no_such_record {
+            Err(DnsError::NxDomain)
+        } else {
+            Err(DnsError::NoRecords)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn os_lookup_txt(
+        name: &str,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
         use std::os::raw::{c_int, c_void};
 
-        // Reentrant per-call resolver state buffer (1024 bytes, 8-byte aligned — strictly
-        // larger than both glibc's `struct __res_state` and Darwin's `struct __res_9_state`)
-        // so all 4 BIMI worker threads execute TXT lookups concurrently without a global lock.
-        //
-        // Both platforms use `res_nsend` (`res_9_nsend` on macOS, `__res_nsend` on Linux)
-        // and parse the wire DNS RCODE directly via `decode_dns_txt_response` so we NEVER
-        // read macOS's non-thread-local global `h_errno` and NEVER cache a negative result
-        // on a transient transport error.
-        //
-        // On Linux (glibc), the real ELF symbols exported across both glibc < 2.34 and
-        // glibc >= 2.34 are `__res_ninit`, `__res_nsend`, and `__res_nclose` (glibc does
-        // not export `res_ndestroy`; `__res_nclose` is glibc's full cleanup freeing sockets
-        // and internal refcounted `resolv_conf` / `_ext` state).
-        #[cfg(target_os = "macos")]
-        #[link(name = "resolv")]
-        unsafe extern "C" {
-            #[link_name = "res_9_ninit"]
-            fn os_res_ninit(statp: *mut c_void) -> c_int;
-            #[link_name = "res_9_nsend"]
-            fn os_res_nsend(
-                statp: *mut c_void,
-                msg: *const u8,
-                msglen: c_int,
-                answer: *mut u8,
-                anslen: c_int,
-            ) -> c_int;
-            #[link_name = "res_9_ndestroy"]
-            fn os_res_nclose(statp: *mut c_void);
-        }
-        #[cfg(target_os = "linux")]
-        #[link(name = "resolv")]
-        unsafe extern "C" {
-            #[link_name = "__res_ninit"]
-            fn os_res_ninit(statp: *mut c_void) -> c_int;
-            #[link_name = "__res_nsend"]
-            fn os_res_nsend(
-                statp: *mut c_void,
-                msg: *const u8,
-                msglen: c_int,
-                answer: *mut u8,
-                anslen: c_int,
-            ) -> c_int;
-            #[link_name = "__res_nclose"]
-            fn os_res_nclose(statp: *mut c_void);
+        type ResNinitFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+        type ResNsendFn =
+            unsafe extern "C" fn(*mut c_void, *const u8, c_int, *mut u8, c_int) -> c_int;
+        type ResNcloseFn = unsafe extern "C" fn(*mut c_void);
+
+        struct LinuxResolvSyms {
+            ninit: ResNinitFn,
+            nsend: ResNsendFn,
+            nclose: ResNcloseFn,
         }
 
-        struct ResStateGuard(Box<[u64; 128]>);
+        // Resolve via `dlsym` once per process so the binary links and runs cleanly on
+        // BOTH glibc < 2.34 (symbols in `libresolv.so.2` under `__res_*`) and glibc >= 2.34
+        // (default `res_nsend` in `libc.so.6` where `__res_nsend` is compat-versioned).
+        // Prefer `res_ndestroy` when available, otherwise use glibc's `__res_nclose` /
+        // `res_nclose` (which closes sockets and releases refcounted `resolv_conf` state).
+        static SYMS: OnceLock<Option<LinuxResolvSyms>> = OnceLock::new();
+        let syms = SYMS
+            .get_or_init(|| unsafe {
+                let find = |h: *mut c_void, names: &[&[u8]]| -> *mut c_void {
+                    for &sym in names {
+                        let p = libc::dlsym(h, sym.as_ptr().cast());
+                        if !p.is_null() {
+                            return p;
+                        }
+                    }
+                    std::ptr::null_mut()
+                };
+                let mut ninit = find(libc::RTLD_DEFAULT, &[b"__res_ninit\0", b"res_ninit\0"]);
+                let mut nsend = find(libc::RTLD_DEFAULT, &[b"res_nsend\0", b"__res_nsend\0"]);
+                let mut nclose = find(
+                    libc::RTLD_DEFAULT,
+                    &[b"res_ndestroy\0", b"__res_nclose\0", b"res_nclose\0"],
+                );
+                if ninit.is_null() || nsend.is_null() || nclose.is_null() {
+                    let lib = libc::dlopen(
+                        b"libresolv.so.2\0".as_ptr().cast(),
+                        libc::RTLD_LAZY | libc::RTLD_GLOBAL,
+                    );
+                    if !lib.is_null() {
+                        if ninit.is_null() {
+                            ninit = find(lib, &[b"__res_ninit\0", b"res_ninit\0"]);
+                        }
+                        if nsend.is_null() {
+                            nsend = find(lib, &[b"res_nsend\0", b"__res_nsend\0"]);
+                        }
+                        if nclose.is_null() {
+                            nclose = find(
+                                lib,
+                                &[b"res_ndestroy\0", b"__res_nclose\0", b"res_nclose\0"],
+                            );
+                        }
+                    }
+                }
+                if ninit.is_null() || nsend.is_null() || nclose.is_null() {
+                    return None;
+                }
+                Some(LinuxResolvSyms {
+                    ninit: std::mem::transmute::<*mut c_void, ResNinitFn>(ninit),
+                    nsend: std::mem::transmute::<*mut c_void, ResNsendFn>(nsend),
+                    nclose: std::mem::transmute::<*mut c_void, ResNcloseFn>(nclose),
+                })
+            })
+            .as_ref()
+            .ok_or_else(|| {
+                DnsError::Transient("libresolv reentrant symbols unavailable".into())
+            })?;
+
+        struct ResStateGuard {
+            buf: Box<[u64; 128]>,
+            nclose: ResNcloseFn,
+        }
         impl Drop for ResStateGuard {
             fn drop(&mut self) {
-                unsafe { os_res_nclose(self.0.as_mut_ptr().cast::<c_void>()) };
+                unsafe { (self.nclose)(self.buf.as_mut_ptr().cast::<c_void>()) };
             }
         }
 
         let query = encode_dns_query(name, 16).map_err(DnsError::Transient)?;
         let mut state_buf = Box::new([0u64; 128]);
-        if unsafe { os_res_ninit(state_buf.as_mut_ptr().cast::<c_void>()) } != 0 {
+        if unsafe { (syms.ninit)(state_buf.as_mut_ptr().cast::<c_void>()) } != 0 {
             return Err(DnsError::Transient("res_ninit failed".into()));
         }
-        let mut guard = ResStateGuard(state_buf);
+        let mut guard = ResStateGuard {
+            buf: state_buf,
+            nclose: syms.nclose,
+        };
         let mut buf = vec![0u8; 4096];
         let n = unsafe {
-            os_res_nsend(
-                guard.0.as_mut_ptr().cast::<c_void>(),
+            (syms.nsend)(
+                guard.buf.as_mut_ptr().cast::<c_void>(),
                 query.as_ptr(),
                 query.len() as c_int,
                 buf.as_mut_ptr(),
@@ -558,8 +791,6 @@ impl SystemDnsResolver {
             )
         };
         if n < 12 {
-            // Transport/resolver error before receiving a valid DNS header: always Transient
-            // so we never negative-cache transient OS resolver failures.
             return Err(DnsError::Transient(format!("res_nsend failed (n={n})")));
         }
         let len = n as usize;
@@ -570,7 +801,10 @@ impl SystemDnsResolver {
     }
 
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    fn os_lookup_txt(_name: &str) -> std::result::Result<Vec<TxtRecord>, DnsError> {
+    fn os_lookup_txt(
+        _name: &str,
+        _cancelled: &dyn Fn() -> bool,
+    ) -> std::result::Result<Vec<TxtRecord>, DnsError> {
         Err(DnsError::Transient(
             "system TXT DNS lookup is not supported on this OS".into(),
         ))
@@ -590,7 +824,7 @@ impl DnsResolver for SystemDnsResolver {
         if cancelled() {
             return Err(DnsError::Cancelled);
         }
-        Self::os_lookup_txt(&clean)
+        Self::os_lookup_txt(&clean, cancelled)
     }
 
     fn lookup_ips(
