@@ -8352,7 +8352,7 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
         let pane_label_0 = ui.get_reading_avatar_label().to_string();
         let row_label_0 = crate::i18n::tr1(
             "Initials for {}",
-            ui.get_rows().row_data(idx_target).unwrap().avatar_name.as_str(),
+            &ui.get_rows().row_data(idx_target).unwrap().avatar_name,
         );
         let pane_av_0 = find_avatar(&pane_label_0, 40.0);
         let row_av_0 = find_avatar(&row_label_0, 36.0);
@@ -8403,7 +8403,7 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
         let pane_label_1 = ui.get_reading_avatar_label().to_string();
         let row_label_1 = crate::i18n::tr1(
             "Photo of {}",
-            ui.get_rows().row_data(idx_target).unwrap().avatar_name.as_str(),
+            &ui.get_rows().row_data(idx_target).unwrap().avatar_name,
         );
         let pane_av_1 = find_avatar(&pane_label_1, 40.0);
         let row_av_1 = find_avatar(&row_label_1, 36.0);
@@ -8437,7 +8437,7 @@ fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
         let pane_label_2 = ui.get_reading_avatar_label().to_string();
         let row_label_2 = crate::i18n::tr1(
             "Initials for {}",
-            ui.get_rows().row_data(idx_target).unwrap().avatar_name.as_str(),
+            &ui.get_rows().row_data(idx_target).unwrap().avatar_name,
         );
         let pane_av_2 = find_avatar(&pane_label_2, 40.0);
         let row_av_2 = find_avatar(&row_label_2, 36.0);
@@ -9140,8 +9140,8 @@ fn r6_06_allowed_nophoto_delivery_evicts_stale_cached_photo_while_denial_preserv
 #[test]
 fn r6_08_classify_message_policy_matches_decide_pictures_across_every_block_reason() {
     use crate::pictures::{
-        classify_message_policy, judge_pictures, AuthHeader, BlockReason, Decision, OwnTenant,
-        PathHints, PolicyInput, ReceivingProvider,
+        classify_message_policy, judge_pictures, AuthHeader, AuthHeaderKind, BlockReason, Decision,
+        OwnTenant, PathHints, PolicyInput, ReceivingProvider,
     };
 
     let base_signed = || PolicyInput {
@@ -9155,11 +9155,13 @@ fn r6_08_classify_message_policy_matches_decide_pictures_across_every_block_reas
         own_tenant: Some(OwnTenant {
             ids: vec!["11111111-2222-3333-4444-555555555555".into()],
             domains: vec!["me-example.test".into()],
+            consumer: false,
         }),
         has_policy_evidence: true,
         auth_headers: vec![AuthHeader {
-            name: "Authentication-Results".into(),
-            value: "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test".into(),
+            kind: AuthHeaderKind::Auth,
+            value: "outlook.com; spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test".into(),
+            above_boundary: true,
         }],
         ..Default::default()
     };
@@ -9198,16 +9200,18 @@ fn r6_08_classify_message_policy_matches_decide_pictures_across_every_block_reas
     // 3. AuthFailure
     let mut auth_fail = base_signed();
     auth_fail.auth_headers = vec![AuthHeader {
-        name: "Authentication-Results".into(),
-        value: "spf=fail; dkim=fail header.d=example.test; dmarc=fail header.from=example.test".into(),
+        kind: AuthHeaderKind::Auth,
+        value: "outlook.com; spf=fail; dkim=fail header.d=example.test; dmarc=fail header.from=example.test".into(),
+        above_boundary: true,
     }];
     check("auth-failure", &auth_fail, true, Some(BlockReason::AuthFailure));
 
     // 4a. ForeignTenant (relayed = true -> suspicious & blocked)
     let mut foreign_relayed = base_signed();
     foreign_relayed.auth_headers = vec![AuthHeader {
-        name: "Authentication-Results".into(),
-        value: "spf=pass smtp.mailfrom=example.test; dkim=none".into(),
+        kind: AuthHeaderKind::Auth,
+        value: "outlook.com; spf=pass smtp.mailfrom=example.test; dkim=none".into(),
+        above_boundary: true,
     }];
     foreign_relayed.path_hints = PathHints {
         orgs: vec!["other-tenant-example.test".into()],
