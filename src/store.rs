@@ -4351,6 +4351,8 @@ impl Store {
             let mut bounds = ReadOptions::default();
             bounds.set_iterate_range(rocksdb::PrefixRange(members.as_slice()));
             let (mut row, mut children, mut senders, mut ids) = (None::<Entry>, vec![], Vec::<String>::new(), vec![]);
+            let mut sender_addrs = std::collections::HashSet::<String>::new();
+            let mut incomplete_sender_set = false;
             let mut tab_unread = false;
             // Every member's ID, so the row's actions cover all it counts.
             for member in snapshot.iterator_opt(IteratorMode::Start, bounds) {
@@ -4368,6 +4370,7 @@ impl Store {
                         let sort = parts.get(4).map(|p| String::from_utf8_lossy(p)).unwrap_or_default();
                         if snapshot.get(key(&["tablist", account, folder, t, &sort, &id_str]))?.is_some() {
                             ids.push(id_str);
+                            incomplete_sender_set = true;
                             // If this conversation still has unread mail we haven't seen in this tab yet,
                             // check this member's summary too so conversations >100 members stay exact.
                             if !tab_unread && (total == 0 || unread > 0) {
@@ -4385,6 +4388,7 @@ impl Store {
                         }
                     }
                     let Some(bytes) = snapshot.get(summary)? else {
+                        incomplete_sender_set = true;
                         continue;
                     };
                     let v = self.unpack(&bytes)?;
@@ -4395,11 +4399,18 @@ impl Store {
                     ids.push(id_str);
                     tab_unread |= v["read"] != true;
                     if ids.len() > MEMBERS_READ {
+                        incomplete_sender_set = true;
                         continue;
                     }
                     let sender = val(&v, "/sender");
                     if !sender.is_empty() && !senders.contains(&sender) {
                         senders.push(sender.clone());
+                    }
+                    let raw_addr = val(&v, "/address");
+                    if let Some(norm) = crate::junk::normalize_address(&raw_addr) {
+                        sender_addrs.insert(norm);
+                    } else {
+                        incomplete_sender_set = true;
                     }
                     let entry = Entry {
                         id: val(&v, "/id"),
@@ -4414,7 +4425,7 @@ impl Store {
                         count: 1,
                         child: true,
                         members: vec![],
-                        address: val(&v, "/address"),
+                        address: raw_addr,
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
@@ -4437,15 +4448,23 @@ impl Store {
                 } else {
                     ids.push(id_str);
                     if ids.len() > MEMBERS_READ {
+                        incomplete_sender_set = true;
                         continue;
                     }
                     let Some(bytes) = snapshot.get(summary)? else {
+                        incomplete_sender_set = true;
                         continue;
                     };
                     let v = self.unpack(&bytes)?;
                     let sender = val(&v, "/sender");
                     if !sender.is_empty() && !senders.contains(&sender) {
                         senders.push(sender.clone());
+                    }
+                    let raw_addr = val(&v, "/address");
+                    if let Some(norm) = crate::junk::normalize_address(&raw_addr) {
+                        sender_addrs.insert(norm);
+                    } else {
+                        incomplete_sender_set = true;
                     }
                     let member_tab = crate::focused::normalize(&val(&v, "/tab")).unwrap_or(crate::focused::FOCUSED);
                     let entry = Entry {
@@ -4461,7 +4480,7 @@ impl Store {
                         count: 1,
                         child: true,
                         members: vec![],
-                        address: val(&v, "/address"),
+                        address: raw_addr,
                         sender_name: sender,
                         categories: self.brief_categories(&snapshot, account, &v)?,
                         tab: member_tab.to_owned(),
@@ -4505,7 +4524,13 @@ impl Store {
                 row.pinned |= split_key(&k)[tag_index - 1].first().is_some_and(|b| *b < b'c');
             }
             row.members = ids;
-            row.mixed_senders = senders.len() > 1;
+            if row.count > MEMBERS_READ {
+                incomplete_sender_set = true;
+            }
+            // Compare normalized email addresses (not display names) and suppress
+            // the verified checkmark whenever the full sender set cannot be established.
+            row.mixed_senders =
+                sender_addrs.len() > 1 || (row.count > 1 && incomplete_sender_set);
             if senders.len() > 1 {
                 let mut names = senders.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
                 if senders.len() > 3 {
@@ -6008,26 +6033,44 @@ impl Store {
     pub(crate) fn bimi_effective_stamp(&self, account: &str, id: &str, sender: &str) -> u64 {
         let msg = self.bimi_message_stamp(account, id);
         let norm = sender.trim().to_ascii_lowercase();
-        let (addr_stamp, dom_stamp) = if norm.is_empty() {
-            (0, 0)
-        } else if let Ok(m) = self.bimi_sender_stamps.read() {
-            let a = m.get(&(account.to_owned(), norm.clone())).copied().unwrap_or(0);
-            let d = norm
-                .rsplit_once('@')
-                .map(|(_, dom)| dom.trim_start_matches('@').to_owned())
-                .and_then(|dom| m.get(&(account.to_owned(), dom)).copied())
-                .unwrap_or(0);
-            (a, d)
-        } else {
-            (0, 0)
-        };
-        if msg == 0 && addr_stamp == 0 && dom_stamp == 0 {
+        let mut h = msg.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut any_nonzero = msg != 0;
+        if !norm.is_empty() {
+            if let Ok(m) = self.bimi_sender_stamps.read() {
+                if let Some(&a) = m.get(&(account.to_owned(), norm.clone())) {
+                    if a != 0 {
+                        any_nonzero = true;
+                        h ^= a.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    }
+                }
+                // Fold stamps for the exact domain AND every parent domain suffix
+                // (e.g. `news.example.com` and `example.com`) so blocking `@example.com`
+                // or removing a safe override invalidates every covered subdomain immediately.
+                if let Some((_, raw_dom)) = norm.rsplit_once('@') {
+                    let mut cur = raw_dom.trim_start_matches('@').trim_end_matches('.');
+                    let mut depth: u64 = 1;
+                    while !cur.is_empty() {
+                        if let Some(&d) = m.get(&(account.to_owned(), cur.to_owned())) {
+                            if d != 0 {
+                                any_nonzero = true;
+                                h = h.rotate_left(7)
+                                    ^ d.wrapping_mul(0x94D0_49BB_1331_11EB ^ depth.wrapping_mul(0x517C_C1B7_2722_0A95));
+                            }
+                        }
+                        depth += 1;
+                        match cur.split_once('.') {
+                            Some((_, parent)) => cur = parent,
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+        if !any_nonzero {
             return 0;
         }
-        let mut h = msg.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= addr_stamp.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        h ^= dom_stamp.wrapping_mul(0x94D0_49BB_1331_11EB);
-        h ^ (h >> 30)
+        let mixed = h ^ (h >> 30);
+        if mixed == 0 { 1 } else { mixed }
     }
     pub(crate) fn bump_bimi_message_stamp(&self, account: &str, id: &str) {
         let next = self.bimi_stamp_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -6058,15 +6101,25 @@ impl Store {
             m.insert(key, next);
         }
     }
-    fn bump_bimi_blocked_diff(&self, account: &str, old_blocked: &[String], new_blocked: &[String]) {
-        for entry in old_blocked {
-            if !new_blocked.iter().any(|n| n.eq_ignore_ascii_case(entry)) {
-                self.bump_bimi_sender_stamp(account, entry);
+    fn bump_bimi_senders_diff(
+        &self,
+        account: &str,
+        old_senders: &crate::junk::Senders,
+        new_senders: &crate::junk::Senders,
+    ) {
+        for (old_list, new_list) in [
+            (&old_senders.blocked, &new_senders.blocked),
+            (&old_senders.safe, &new_senders.safe),
+        ] {
+            for entry in old_list {
+                if !new_list.iter().any(|n| n.eq_ignore_ascii_case(entry)) {
+                    self.bump_bimi_sender_stamp(account, entry);
+                }
             }
-        }
-        for entry in new_blocked {
-            if !old_blocked.iter().any(|o| o.eq_ignore_ascii_case(entry)) {
-                self.bump_bimi_sender_stamp(account, entry);
+            for entry in new_list {
+                if !old_list.iter().any(|o| o.eq_ignore_ascii_case(entry)) {
+                    self.bump_bimi_sender_stamp(account, entry);
+                }
             }
         }
     }
@@ -7043,7 +7096,7 @@ impl Store {
         expected: Option<u64>,
     ) -> Result<u64> {
         let encoded = serde_json::to_value(senders)?;
-        let (next, old_blocked) = self.retrying(|| {
+        let (next, old_senders) = self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
@@ -7077,10 +7130,10 @@ impl Store {
             tx.put(&k, self.pack(&encoded))?;
             tx.put(&vk, next.to_be_bytes())?;
             self.commit(tx)?;
-            Ok((next, old_senders.blocked))
+            Ok((next, old_senders))
         })?;
         self.bump_picture_policy_epoch();
-        self.bump_bimi_blocked_diff(account, &old_blocked, &senders.blocked);
+        self.bump_bimi_senders_diff(account, &old_senders, senders);
         Ok(next)
     }
     /// Changes an account's sender lists in one transaction, so two changes
@@ -7093,7 +7146,7 @@ impl Store {
         account: &str,
         change: impl Fn(&mut crate::junk::Senders) -> std::result::Result<(), &'static str>,
     ) -> Result<(crate::junk::Senders, u64)> {
-        let (out, old_blocked) = self.retrying(|| {
+        let (out, old_senders) = self.retrying(|| {
             let tx = self.tx();
             if tx.get_for_update(key(&["account", account]), true)?.is_none() {
                 return Err(terminal_err(crate::i18n::tr("Account not found")));
@@ -7105,7 +7158,7 @@ impl Store {
                 Some(raw) => serde_json::from_value(self.unpack(&raw)?)?,
                 None => Default::default(),
             };
-            let old_blocked = senders.blocked.clone();
+            let old_senders = senders.clone();
             let vk = key(&["junk-version", account]);
             let current = tx
                 .get_for_update(&vk, true)?
@@ -7131,10 +7184,10 @@ impl Store {
             tx.put(&k, self.pack(&serde_json::to_value(&senders)?))?;
             tx.put(&vk, next.to_be_bytes())?;
             self.commit(tx)?;
-            Ok(((senders, next), old_blocked))
+            Ok(((senders, next), old_senders))
         })?;
         self.bump_picture_policy_epoch();
-        self.bump_bimi_blocked_diff(account, &old_blocked, &out.0.blocked);
+        self.bump_bimi_senders_diff(account, &old_senders, &out.0);
         Ok(out)
     }
     /// Moves the messages from `address` in `folders` to the Junk folder

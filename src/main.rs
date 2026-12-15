@@ -2213,6 +2213,7 @@ fn start() -> Result<()> {
                             }
                         }
                         w.auto_reply_tick(&ui);
+                        w.check_bimi_expiry(&ui);
                         if clock % 15 == 0 {
                             w.update_now_line(&ui);
                         }

@@ -3443,23 +3443,23 @@ msgstr "مرسِل موثّق"
 msgid "Logo of {}"
 msgstr "شعار {}"
 
-msgid "{}, verified by {}"
-msgstr "{}، موثّق من {}"
+msgid "{}, verified brand {}"
+msgstr "{}، علامة تجارية موثّقة باسم {}"
 
 msgid "{}, verified sender"
 msgstr "{}، مرسِل موثّق"
 
-msgid "{}, verified by {}, {}"
-msgstr "{}، موثّق من {}، {}"
+msgid "{}, verified brand {}, {}"
+msgstr "{}، علامة تجارية موثّقة باسم {}، {}"
 
 msgid "{}, verified sender, {}"
 msgstr "{}، مرسِل موثّق، {}"
 
-msgid "{}, verified by {}, {}, {} messages"
-msgstr "{}، موثّق من {}، {}، {} رسائل"
+msgid "{}, verified brand {}, {}, {} messages"
+msgstr "{}، علامة تجارية موثّقة باسم {}، {}، عدد الرسائل {}"
 
 msgid "{}, verified sender, {}, {} messages"
-msgstr "{}، مرسِل موثّق، {}، {} رسائل"
+msgstr "{}، مرسِل موثّق، {}، عدد الرسائل {}"
 
 msgid "Show sender logos (BIMI)"
 msgstr "إظهار شعارات المرسِلين (BIMI)"
@@ -3476,8 +3476,8 @@ msgstr "اختياري (مُعطَّل افتراضيًا؛ ويُستخدم م�
 msgid "About logos"
 msgstr "حول الشعارات"
 
-msgid "Logos are shown only when a sender's domain is DKIM-signed and backed by a valid Mark Certificate (VMC or CMC). Verified Mark Certificates also show a checkmark once revocation checks pass. If a certificate's revocation list (CRL) cannot be checked, the logo is still shown without a checkmark and re-checked after 1 hour."
-msgstr "تُعرض الشعارات فقط عندما يكون نطاق المرسِل موقّعًا عبر DKIM ومدعومًا بشهادة علامة صالحة (VMC أو CMC). تعرض شهادات العلامة الموثّقة (VMC) علامة التوثيق أيضًا بعد اجتياز التحقق من الإلغاء. إذا تعذّر فحص قائمة إلغاء الشهادة (CRL)، يُعرض الشعار دون علامة التوثيق ويُعاد الفحص بعد ساعة واحدة."
+msgid "Logos are shown only when a sender's domain is DKIM-signed and backed by a valid Mark Certificate (VMC or CMC). Verified Mark Certificates also show a checkmark once revocation checks pass. If a certificate's revocation list (CRL) cannot be checked, the logo is still shown without a checkmark and expires after 1 hour so it can be re-checked when network lookups are allowed."
+msgstr "تُعرض الشعارات فقط عندما يكون نطاق المرسِل موقّعًا عبر DKIM ومدعومًا بشهادة علامة صالحة (VMC أو CMC). تعرض شهادات العلامة الموثّقة (VMC) علامة التوثيق أيضًا بعد اجتياز التحقق من الإلغاء. إذا تعذّر فحص قائمة إلغاء الشهادة (CRL)، يُعرض الشعار دون علامة التوثيق وتنتهي صلاحيته بعد ساعة واحدة ليُعاد فحصه عند السماح بالاستعلامات الشبكية."
 
 # --- About Bareed & open-source licences ---
 

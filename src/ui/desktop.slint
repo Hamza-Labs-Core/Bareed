@@ -988,10 +988,10 @@ export component Desktop inherits Window {
                                 accessible-role:button;
                                 accessible-label: r.verified ? (
                                     r.count > 1 ? (
-                                        r.verified-org != "" ? @tr("{}, verified by {}, {}, {} messages", r.subtitle, r.verified-org, r.title, r.count)
+                                        r.verified-org != "" ? @tr("{}, verified brand {}, {}, {} messages", r.subtitle, r.verified-org, r.title, r.count)
                                                              : @tr("{}, verified sender, {}, {} messages", r.subtitle, r.title, r.count)
                                     ) : (
-                                        r.verified-org != "" ? @tr("{}, verified by {}, {}", r.subtitle, r.verified-org, r.title)
+                                        r.verified-org != "" ? @tr("{}, verified brand {}, {}", r.subtitle, r.verified-org, r.title)
                                                              : @tr("{}, verified sender, {}", r.subtitle, r.title)
                                     )
                                 ) : (
@@ -1597,7 +1597,7 @@ export component Desktop inherits Window {
                                             horizontal-alignment: root.rtl ? right : left;
                                             accessible-role: text;
                                             accessible-label: root.sender-verified ? (
-                                                root.sender-verified-org != "" ? @tr("{}, verified by {}", root.sender, root.sender-verified-org)
+                                                root.sender-verified-org != "" ? @tr("{}, verified brand {}", root.sender, root.sender-verified-org)
                                                                                : @tr("{}, verified sender", root.sender)
                                             ) : root.sender;
                                         }
@@ -2040,7 +2040,7 @@ export component Desktop inherits Window {
                                 height: 20px;
                             }
                             Text {
-                                text: @tr("Logos are shown only when a sender's domain is DKIM-signed and backed by a valid Mark Certificate (VMC or CMC). Verified Mark Certificates also show a checkmark once revocation checks pass. If a certificate's revocation list (CRL) cannot be checked, the logo is still shown without a checkmark and re-checked after 1 hour.");
+                                text: @tr("Logos are shown only when a sender's domain is DKIM-signed and backed by a valid Mark Certificate (VMC or CMC). Verified Mark Certificates also show a checkmark once revocation checks pass. If a certificate's revocation list (CRL) cannot be checked, the logo is still shown without a checkmark and expires after 1 hour so it can be re-checked when network lookups are allowed.");
                                 color: Colors.muted;
                                 font-size: 11.5px;
                                 wrap: word-wrap;

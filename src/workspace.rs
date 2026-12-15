@@ -469,6 +469,10 @@ pub struct Workspace {
     row_model: Option<std::rc::Rc<slint::VecModel<Row>>>,
     bimi: Option<std::sync::Arc<crate::bimi::Worker>>,
     bimi_invalidation_gen: u64,
+    /// Tracks `(expires_at, png_sha256)` for every currently displayed list-row or
+    /// reading-pane BIMI logo so expired badges are cleared/revalidated promptly
+    /// and changed artwork always updates the row while identical updates skip work.
+    bimi_shown: std::cell::RefCell<std::collections::HashMap<(String, String), (i64, [u8; 32])>>,
     detail_account: String,
     pub picture_version: Option<[u8; 32]>,
     /// Monotonic selection lifetime incremented on every navigation away from
@@ -630,6 +634,7 @@ impl Workspace {
             row_model: None,
             bimi: None,
             bimi_invalidation_gen: 0,
+            bimi_shown: std::cell::RefCell::new(std::collections::HashMap::new()),
             detail_account: String::new(),
             picture_version: None,
             selection_id: 1,
@@ -2151,8 +2156,14 @@ impl Workspace {
                         None
                     };
                     let (logo, has_logo, verified, verified_org) = match cached {
-                        Some(c) => match c.rgba_png.as_deref().and_then(crate::bimi::decode_png_to_slint_image) {
-                            Some(img) => {
+                        Some(c) => match c.rgba_png.as_deref().and_then(|bytes| {
+                            crate::bimi::decode_png_to_slint_image(bytes)
+                                .map(|img| (img, crate::bimi::png_digest(bytes)))
+                        }) {
+                            Some((img, digest)) => {
+                                self.bimi_shown
+                                    .borrow_mut()
+                                    .insert((acct_id.clone(), e.id.clone()), (c.expires_at, digest));
                                 // Suppress the verified checkmark on mixed-sender conversation
                                 // summary rows so a single checkmark never implies every
                                 // participant in the thread is verified.
@@ -4974,6 +4985,7 @@ impl Workspace {
         }
     }
     fn clear_visible_bimi_badges(&self, ui: &Desktop) {
+        self.bimi_shown.borrow_mut().clear();
         if let Some(rm) = &self.row_model {
             for i in 0..rm.row_count() {
                 if let Some(mut row) = rm.row_data(i) {
@@ -5096,6 +5108,12 @@ impl Workspace {
         }
         if let Some(worker) = &self.bimi {
             if !affected_ids.is_empty() {
+                {
+                    let mut shown = self.bimi_shown.borrow_mut();
+                    for id in &affected_ids {
+                        shown.remove(&(account.to_owned(), id.clone()));
+                    }
+                }
                 worker.invalidate_affected_messages(account, &affected_ids);
             }
             if !to_reprobe.is_empty() {
@@ -5210,7 +5228,13 @@ impl Workspace {
             None
         };
         if let Some(c) = cached {
-            if let Some(img) = c.rgba_png.as_deref().and_then(crate::bimi::decode_png_to_slint_image) {
+            if let Some((img, digest)) = c.rgba_png.as_deref().and_then(|bytes| {
+                crate::bimi::decode_png_to_slint_image(bytes)
+                    .map(|img| (img, crate::bimi::png_digest(bytes)))
+            }) {
+                self.bimi_shown
+                    .borrow_mut()
+                    .insert((acct.to_owned(), self.selected_id.clone()), (c.expires_at, digest));
                 ui.set_sender_logo(img);
                 ui.set_sender_has_logo(true);
                 ui.set_sender_verified(c.verified);
@@ -5257,14 +5281,18 @@ impl Workspace {
             current_acct.clone()
         };
         for upd in updates {
-            let decoded_img = upd
-                .rgba_png
-                .as_deref()
-                .and_then(crate::bimi::decode_png_to_slint_image);
+            let decoded_img = upd.rgba_png.as_deref().and_then(|bytes| {
+                crate::bimi::decode_png_to_slint_image(bytes)
+                    .map(|img| (img, crate::bimi::png_digest(bytes)))
+            });
             // If `rgba_png` was `Some` but failed PNG decoding, ignore the corrupt payload.
             if upd.rgba_png.is_some() && decoded_img.is_none() {
                 continue;
             }
+            let key = (upd.account.clone(), upd.message_id.clone());
+            let prev_digest = self.bimi_shown.borrow().get(&key).map(|&(_, d)| d);
+            let mut applied_positive_digest: Option<[u8; 32]> = None;
+            let mut cleared_key = false;
             if upd.account == current_acct {
                 if let Some(rm) = &self.row_model {
                     for (i, entry) in self.entries.iter().enumerate() {
@@ -5278,8 +5306,9 @@ impl Workspace {
                                     continue;
                                 }
                             }
-                            let Some(img) = decoded_img.as_ref() else {
+                            let Some((img, digest)) = decoded_img.as_ref() else {
                                 // Explicit removal update: clear any stale logo & checkmark.
+                                cleared_key = true;
                                 if let Some(mut row) = rm.row_data(i) {
                                     if row.has_logo || row.verified || !row.verified_org.is_empty() {
                                         row.logo = slint::Image::default();
@@ -5314,10 +5343,14 @@ impl Workspace {
                             } else {
                                 ""
                             };
+                            applied_positive_digest = Some(*digest);
                             if let Some(mut row) = rm.row_data(i) {
+                                // Compare artwork digest too so changed brand artwork always updates
+                                // while identical re-deliveries skip `set_row_data` (zero flicker).
                                 if !row.has_logo
                                     || row.verified != show_verified
                                     || row.verified_org.as_str() != verified_org
+                                    || prev_digest != Some(*digest)
                                 {
                                     row.logo = img.clone();
                                     row.has_logo = true;
@@ -5343,10 +5376,11 @@ impl Workspace {
                     continue;
                 }
                 match decoded_img {
-                    Some(img) => {
+                    Some((img, digest)) => {
                         if !self.in_junk()
                             && (sel_addr.is_empty() || !junk_senders.is_blocked(&sel_addr))
                         {
+                            applied_positive_digest = Some(digest);
                             ui.set_sender_logo(img);
                             ui.set_sender_has_logo(true);
                             ui.set_sender_verified(upd.verified);
@@ -5355,12 +5389,154 @@ impl Workspace {
                     }
                     None => {
                         // Explicit removal update: clear any stale reading-pane logo & badge.
+                        cleared_key = true;
                         ui.set_sender_logo(slint::Image::default());
                         ui.set_sender_has_logo(false);
                         ui.set_sender_verified(false);
                         ui.set_sender_verified_org("".into());
                     }
                 }
+            }
+            if let Some(digest) = applied_positive_digest {
+                self.bimi_shown
+                    .borrow_mut()
+                    .insert(key, (upd.expires_at, digest));
+            } else if cleared_key {
+                self.bimi_shown.borrow_mut().remove(&key);
+            }
+        }
+    }
+    /// Clears any visible BIMI logos/badges whose validity (`expires_at`) has
+    /// elapsed from both the message list and reading pane, and schedules
+    /// background revalidation when network lookups are allowed (respecting
+    /// "Ask before downloading pictures").
+    pub fn check_bimi_expiry(&mut self, ui: &Desktop) {
+        self.check_bimi_expiry_at(crate::bimi::now_unix_secs_pub(), ui);
+    }
+    pub fn check_bimi_expiry_at(&mut self, now: i64, ui: &Desktop) {
+        if self.section != "Mail" {
+            return;
+        }
+        let current_acct = self.current().id.clone();
+        let detail_acct = if !self.detail_account.is_empty() {
+            self.detail_account.clone()
+        } else {
+            current_acct.clone()
+        };
+        let expired_keys: Vec<(String, String)> = self
+            .bimi_shown
+            .borrow()
+            .iter()
+            .filter(|(_, &(exp, _))| exp > 0 && exp <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        if expired_keys.is_empty() {
+            return;
+        }
+        let expired_set: std::collections::HashSet<(String, String)> =
+            expired_keys.into_iter().collect();
+        {
+            let mut shown = self.bimi_shown.borrow_mut();
+            for k in &expired_set {
+                shown.remove(k);
+            }
+        }
+        let provider = self.receiving_provider();
+        let default_folder = self.folder.clone();
+        let folders = self.current().folders.clone();
+        let mut to_revalidate: Vec<crate::bimi::RowProbe> = Vec::new();
+        let mut expired_ids_by_acct: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for (acct, id) in &expired_set {
+            expired_ids_by_acct
+                .entry(acct.clone())
+                .or_default()
+                .push(id.clone());
+        }
+
+        if let Some(rm) = &self.row_model {
+            for (i, entry) in self.entries.iter().enumerate() {
+                if !expired_set.contains(&(current_acct.clone(), entry.id.clone())) {
+                    continue;
+                }
+                if let Some(mut row) = rm.row_data(i) {
+                    if row.has_logo || row.verified || !row.verified_org.is_empty() {
+                        row.logo = slint::Image::default();
+                        row.has_logo = false;
+                        row.verified = false;
+                        row.verified_org = "".into();
+                        rm.set_row_data(i, row);
+                    }
+                }
+                if !entry.address.is_empty()
+                    && !to_revalidate
+                        .iter()
+                        .any(|p| p.account == current_acct && p.message_id == entry.id)
+                {
+                    let row_folder = if entry.folder.is_empty() {
+                        default_folder.clone()
+                    } else {
+                        entry.folder.clone()
+                    };
+                    let row_role = folders
+                        .iter()
+                        .find(|(fid, _, _, _)| fid == &row_folder)
+                        .map(|(_, _, role, _)| role.clone())
+                        .unwrap_or_default();
+                    to_revalidate.push(crate::bimi::RowProbe {
+                        account: current_acct.clone(),
+                        message_id: entry.id.clone(),
+                        folder: row_folder,
+                        folder_role: row_role,
+                        provider,
+                        sender_address: entry.address.clone(),
+                    });
+                }
+            }
+        }
+        if !self.selected_id.is_empty()
+            && expired_set.contains(&(detail_acct.clone(), self.selected_id.clone()))
+        {
+            ui.set_sender_logo(slint::Image::default());
+            ui.set_sender_has_logo(false);
+            ui.set_sender_verified(false);
+            ui.set_sender_verified_org("".into());
+            let sel_addr = val(&self.selected, "/from/emailAddress/address");
+            if !sel_addr.is_empty()
+                && !to_revalidate
+                    .iter()
+                    .any(|p| p.account == detail_acct && p.message_id == self.selected_id)
+            {
+                let sel_folder = val(&self.selected, "/folder");
+                let folder = if sel_folder.is_empty() {
+                    default_folder
+                } else {
+                    sel_folder
+                };
+                let folder_role = folders
+                    .iter()
+                    .find(|(fid, _, _, _)| fid == &folder)
+                    .map(|(_, _, role, _)| role.clone())
+                    .unwrap_or_default();
+                to_revalidate.push(crate::bimi::RowProbe {
+                    account: detail_acct,
+                    message_id: self.selected_id.clone(),
+                    folder,
+                    folder_role,
+                    provider,
+                    sender_address: sel_addr,
+                });
+            }
+        }
+        if let Some(worker) = &self.bimi {
+            for (acct, ids) in expired_ids_by_acct {
+                worker.invalidate_affected_messages(&acct, &ids);
+            }
+            if ui.get_show_sender_logos()
+                && !worker.is_ask_before_pictures()
+                && !to_revalidate.is_empty()
+            {
+                worker.enqueue(to_revalidate);
             }
         }
     }
