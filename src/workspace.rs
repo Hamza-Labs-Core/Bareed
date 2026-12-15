@@ -638,9 +638,39 @@ pub struct Workspace {
     /// Active compose autocomplete field (`0=To, 1=Cc, 2=Bcc`, `-1=none`).
     autocomplete_field: i32,
     autocomplete_candidates: Vec<(String, String, bool)>,
+    /// Per-address policies inherited from the source message when Reply / Reply all / Forward
+    /// prefills recipient fields; cleared for a field once the user edits it.
+    compose_prefilled_policies: std::collections::HashMap<String, (usize, avatar::AvatarPolicy)>,
+    /// Addresses prefilled from a Junk or suspicious message; remain denied for remote avatar
+    /// lookups even after editing the compose field.
+    compose_junk_addresses: std::collections::HashSet<String>,
     /// Last reported scroll viewport of the message/people list.
     viewport_top: f32,
     viewport_height: f32,
+}
+
+/// Shared list-row height calculation matching `Desktop::row-height` in `desktop.slint`
+/// for both LTR (English) and RTL (Arabic) layouts, including child rows and category chips.
+pub fn list_row_height(section: &str, child: bool, has_chips: bool, rtl: bool) -> f32 {
+    if section == "Mail" {
+        let base = if child {
+            if rtl { 70.0 } else { 58.0 }
+        } else if rtl {
+            96.0
+        } else {
+            76.0
+        };
+        let chips = if has_chips {
+            if rtl { 26.0 } else { 22.0 }
+        } else {
+            0.0
+        };
+        base + chips
+    } else if rtl {
+        68.0
+    } else {
+        60.0
+    }
 }
 fn check_draft_action(section: &str, action: &str, pending: usize, stale: bool) -> Result<()> {
     // Only Drafts actions touch a draft; Edit elsewhere opens other items.
@@ -766,6 +796,8 @@ impl Workspace {
             contact_photo_png: None,
             autocomplete_field: -1,
             autocomplete_candidates: Vec::new(),
+            compose_prefilled_policies: std::collections::HashMap::new(),
+            compose_junk_addresses: std::collections::HashSet::new(),
             viewport_top: 0.0,
             viewport_height: 0.0,
         };
@@ -928,7 +960,7 @@ impl Workspace {
     }
     fn autocomplete_avatar_policy(&self, addr: &str, avatar_eligible: bool) -> avatar::AvatarPolicy {
         let norm = avatar::normalize_email(addr);
-        let blocked = self.current().junk.blocked.contains(&norm);
+        let blocked = self.current().junk.is_blocked(&norm);
         if avatar_eligible && !blocked {
             avatar::AvatarPolicy::trusted_surface()
         } else {
@@ -968,40 +1000,85 @@ impl Workspace {
         let folder = val(v, "/folder");
         let role = self.folder_role_of(&folder);
         let provider = self.receiving_provider();
-        if crate::pictures::record_is_hard_junk(v, role, provider) {
-            return true;
-        }
         let html = val(v, "/html");
-        let pi = crate::pictures::policy_input_from_map(
+        let mut pi = crate::pictures::policy_input_from_map(
             &self.current().id,
             map,
             (!role.is_empty()).then_some(role),
             provider,
             &html,
         );
-        let trusted_host = (!self.current().trusted_auth_host.is_empty())
-            .then_some(self.current().trusted_auth_host.as_str());
-        if crate::pictures::evaluate_auth_with_host(&pi.auth_headers, provider, trusted_host)
-            == crate::pictures::AuthOutcome::Fail
+        pi.own_domain = self.current().own_domain.clone();
+        pi.own_tenant = self.current().own_tenant.clone();
+        pi.trusted_auth_host = self.current().trusted_auth_host.clone();
+        crate::pictures::classify_message_policy(&pi).0
+    }
+    /// Localized accessible label for the reading-pane / People detail avatar.
+    /// Keeps sending-domain verification distinct from personal identity and announces it
+    /// once (only when `AuthorshipVerdict::Signed`, where `authorship_note` is empty).
+    fn reading_avatar_label(&self, has_photo: bool) -> String {
+        let label_name = if !self.reading_avatar_name.is_empty() {
+            self.reading_avatar_name.clone()
+        } else {
+            self.reading_avatar_addr.clone()
+        };
+        if label_name.is_empty() {
+            return String::new();
+        }
+        if self.kind() == "Mail"
+            && self.reading_avatar_policy.authorship == avatar::AuthorshipVerdict::Signed
         {
-            return true;
+            if let Some(domain) = crate::pictures::address_domain(&self.reading_avatar_addr) {
+                let safe_domain = crate::bidi::safe_address(&domain);
+                return if has_photo {
+                    crate::i18n::tr2(
+                        "Photo of {} (sending domain {} verified)",
+                        &label_name,
+                        &safe_domain,
+                    )
+                } else {
+                    crate::i18n::tr2(
+                        "Initials for {} (sending domain {} verified)",
+                        &label_name,
+                        &safe_domain,
+                    )
+                };
+            }
         }
-        if crate::pictures::display_name_impersonates(&pi.from_name, &pi.sender) {
-            return true;
+        if has_photo {
+            crate::i18n::tr1("Photo of {}", &label_name)
+        } else {
+            crate::i18n::tr1("Initials for {}", &label_name)
         }
-        if !pi.not_junk_override
-            && crate::pictures::has_provider_spam_flag(
-                pi.spam_flag.as_deref(),
-                pi.exchange_scl,
-                &pi.labels,
-            )
+    }
+    /// Computes the avatar policy for a Compose recipient chip:
+    /// - Blocked senders and addresses inherited from Junk/suspicious mail are always denied.
+    /// - Prefilled Reply/Forward recipients keep their source message's policy until the user edits that field.
+    /// - User-entered recipients use `trusted_surface()`.
+    fn recipient_chip_avatar_policy(&self, addr: &str) -> avatar::AvatarPolicy {
+        let norm = avatar::normalize_email(addr);
+        if norm.is_empty()
+            || self.current().junk.is_blocked(&norm)
+            || self.compose_junk_addresses.contains(&norm)
         {
-            return true;
+            return avatar::AvatarPolicy {
+                suspicious: true,
+                pictures_allowed: false,
+                authorship: avatar::AuthorshipVerdict::Unknown,
+                ..Default::default()
+            };
         }
-        if !html.is_empty() && crate::pictures::link_domain_mismatch(&html) {
-            return true;
+        if let Some((_, pol)) = self.compose_prefilled_policies.get(&norm) {
+            return pol.clone();
         }
-        false
+        avatar::AvatarPolicy::trusted_surface()
+    }
+    /// Marks a compose recipient field (`0=To, 1=Cc, 2=Bcc`) as edited by the user,
+    /// releasing non-junk prefilled source-message policies for that field.
+    pub fn note_compose_recipient_edited(&mut self, field_idx: usize) {
+        if field_idx < 3 {
+            self.compose_prefilled_policies.retain(|_, (fi, _)| *fi != field_idx);
+        }
     }
 
     /// Called by `pictures::install_with_banner` once a picture decision arrives for the
@@ -1130,12 +1207,9 @@ impl Workspace {
                 1600.0
             };
             let min_y = (top - 240.0).max(0.0);
+            let rtl = crate::i18n::is_rtl();
             for e in &self.entries {
-                let h = if self.section == "Mail" {
-                    (if e.child { 58.0 } else { 76.0 }) + if e.categories.is_empty() { 0.0 } else { 22.0 }
-                } else {
-                    60.0
-                };
+                let h = list_row_height(&self.section, e.child, !e.categories.is_empty(), rtl);
                 if y + h >= min_y && y <= bottom {
                     if let Some((name, addr)) = self.entry_avatar_target(e) {
                         if !addr.is_empty() {
@@ -1154,16 +1228,18 @@ impl Workspace {
         }
         // 4. Visible compose recipient chips (To/Cc/Bcc) combined with autocomplete so
         // neither compose surface ever wipes the other's pending queue.
+        // Prefilled Reply/Forward recipients inherit their source message's policy until edited.
         if self.fields.first().is_some_and(|f| f.key == "To" || f.label == "To") {
             for fi in 0..3 {
                 let Some(f) = self.fields.get(fi) else { continue };
                 for (name, addr) in parse_recipient_entries(f.value.as_str()) {
                     if !addr.is_empty() {
+                        let policy = self.recipient_chip_avatar_policy(&addr);
                         targets.push(avatar::AvatarRequest {
                             account: acct.clone(),
                             name,
                             address: addr,
-                            policy: avatar::AvatarPolicy::trusted_surface(),
+                            policy,
                         });
                     }
                 }
@@ -1235,6 +1311,11 @@ impl Workspace {
         }
         if resolved.photo.is_some() {
             self.avatar_cache.insert(account, &norm, fetched_at, resolved.clone());
+        } else {
+            // Denied replacement or initials-only delivery: re-evaluate every visible slot
+            // against its own per-slot policy so allowed slots never lose cached photos.
+            self.refresh_all_visible_avatars(ui);
+            return;
         }
         let photo = resolved.slint_image();
         let has_photo = resolved.photo.is_some();
@@ -1276,6 +1357,7 @@ impl Workspace {
                 ui.set_reading_avatar_initials(avatar::initials(&self.reading_avatar_name, &norm).into());
                 ui.set_reading_avatar_bg(bg);
                 ui.set_reading_avatar_fg(fg);
+                ui.set_reading_avatar_label(self.reading_avatar_label(has_photo).into());
             } else {
                 let init = ResolvedAvatar::initials_only(&self.reading_avatar_name, &norm);
                 ui.set_reading_avatar_photo(slint::Image::default());
@@ -1283,6 +1365,7 @@ impl Workspace {
                 ui.set_reading_avatar_initials(init.initials.as_str().into());
                 ui.set_reading_avatar_bg(init.slint_bg());
                 ui.set_reading_avatar_fg(init.slint_fg());
+                ui.set_reading_avatar_label(self.reading_avatar_label(false).into());
             }
         }
         // 3. Patch ThreadCard avatars in-place, gated on each card's own authorship & policy.
@@ -1336,21 +1419,42 @@ impl Workspace {
                 }
             }
         }
-        // 4. Patch Compose recipient chips and autocomplete suggestions in-place.
+        // 4. Patch Compose recipient chips and autocomplete suggestions in-place,
+        // gating every chip on `recipient_chip_avatar_policy`.
         if ui.get_form() == "New message" {
-            if let Some(chips) = ui.get_recipient_chips().as_any().downcast_ref::<VecModel<RecipientChip>>() {
-                for i in 0..chips.row_count() {
-                    if let Some(mut chip) = chips.row_data(i) {
-                        if avatar::normalize_email(chip.address.as_str()) == norm {
-                            chip.avatar_photo = photo.clone();
-                            chip.has_avatar_photo = has_photo;
-                            chip.avatar_bg = bg;
-                            chip.avatar_fg = fg;
-                            chips.set_row_data(i, chip);
+            let patch_chip_model = |m: slint::ModelRc<RecipientChip>| {
+                if let Some(chips) = m.as_any().downcast_ref::<VecModel<RecipientChip>>() {
+                    for i in 0..chips.row_count() {
+                        if let Some(mut chip) = chips.row_data(i) {
+                            if avatar::normalize_email(chip.address.as_str()) == norm {
+                                let allowed = self
+                                    .recipient_chip_avatar_policy(chip.address.as_str())
+                                    .allows_photo();
+                                if allowed {
+                                    chip.avatar_photo = photo.clone();
+                                    chip.has_avatar_photo = has_photo;
+                                    chip.avatar_bg = bg;
+                                    chip.avatar_fg = fg;
+                                } else {
+                                    let init = ResolvedAvatar::initials_only(
+                                        chip.name.as_str(),
+                                        chip.address.as_str(),
+                                    );
+                                    chip.avatar_photo = slint::Image::default();
+                                    chip.has_avatar_photo = false;
+                                    chip.avatar_bg = init.slint_bg();
+                                    chip.avatar_fg = init.slint_fg();
+                                }
+                                chips.set_row_data(i, chip);
+                            }
                         }
                     }
                 }
-            }
+            };
+            patch_chip_model(ui.get_recipient_chips());
+            patch_chip_model(ui.get_to_chips());
+            patch_chip_model(ui.get_cc_chips());
+            patch_chip_model(ui.get_bcc_chips());
             if let Some(sugs) = ui.get_autocomplete_items().as_any().downcast_ref::<VecModel<AutocompleteItem>>() {
                 for i in 0..sugs.row_count() {
                     if let Some(mut sug) = sugs.row_data(i) {
@@ -1409,6 +1513,7 @@ impl Workspace {
             ui.set_reading_avatar_initials(av.initials.as_str().into());
             ui.set_reading_avatar_bg(av.slint_bg());
             ui.set_reading_avatar_fg(av.slint_fg());
+            ui.set_reading_avatar_label(self.reading_avatar_label(av.photo.is_some()).into());
         }
         // Also refresh ThreadCard avatars (before and after focus).
         let focus = ui.get_thread_focus();
@@ -1465,18 +1570,22 @@ impl Workspace {
             }
         }
     }
-    /// Parses completed addresses in `To` / `Cc` / `Bcc` into `RecipientChip`s with avatars.
+    /// Parses completed addresses in `To` / `Cc` / `Bcc` into `RecipientChip`s with avatars,
+    /// enforcing per-chip policies (prefilled Reply/Forward policies + blocked/junk denial).
     pub fn refresh_recipient_chips(&self, ui: &Desktop) {
         let acct = self.current().id.clone();
-        let trusted = avatar::AvatarPolicy::trusted_surface();
         let mut chips = Vec::new();
+        let mut to_chips = Vec::new();
+        let mut cc_chips = Vec::new();
+        let mut bcc_chips = Vec::new();
         let mut to_fetch = Vec::new();
         for fi in 0..3 {
             let Some(f) = self.fields.get(fi) else { continue };
             for (name, addr) in parse_recipient_entries(f.value.as_str()) {
-                let av = self.resolve_ui_avatar(&acct, &name, &addr, &trusted);
+                let policy = self.recipient_chip_avatar_policy(&addr);
+                let av = self.resolve_ui_avatar(&acct, &name, &addr, &policy);
                 to_fetch.push((name.clone(), addr.clone()));
-                chips.push(RecipientChip {
+                let chip = RecipientChip {
                     field_index: fi as i32,
                     name: name.into(),
                     address: addr.into(),
@@ -1485,10 +1594,19 @@ impl Workspace {
                     avatar_initials: av.initials.as_str().into(),
                     avatar_bg: av.slint_bg(),
                     avatar_fg: av.slint_fg(),
-                });
+                };
+                match fi {
+                    0 => to_chips.push(chip.clone()),
+                    1 => cc_chips.push(chip.clone()),
+                    _ => bcc_chips.push(chip.clone()),
+                }
+                chips.push(chip);
             }
         }
         ui.set_recipient_chips(model(chips));
+        ui.set_to_chips(model(to_chips));
+        ui.set_cc_chips(model(cc_chips));
+        ui.set_bcc_chips(model(bcc_chips));
         if !to_fetch.is_empty() {
             self.request_visible_avatars();
         }
@@ -1568,6 +1686,7 @@ impl Workspace {
         let next: SharedString = kept.join(", ").into();
         change_field(&mut self.fields, field_idx, next, ui.get_fields());
         ui.get_fields().set_row_data(field_idx, self.fields[field_idx].clone());
+        self.note_compose_recipient_edited(field_idx);
         self.refresh_recipient_chips(ui);
     }
     /// Accepts a compose autocomplete suggestion into field `field_idx` (`0=To, 1=Cc, 2=Bcc`).
@@ -1592,6 +1711,7 @@ impl Workspace {
         let next: SharedString = parts.join(", ").into();
         change_field(&mut self.fields, field_idx, next, ui.get_fields());
         ui.get_fields().set_row_data(field_idx, self.fields[field_idx].clone());
+        self.note_compose_recipient_edited(field_idx);
         self.set_autocomplete(-1, vec![], ui);
         self.refresh_recipient_chips(ui);
     }
@@ -3265,6 +3385,7 @@ impl Workspace {
         ui.set_reading_has_avatar_photo(false);
         ui.set_reading_avatar_photo(slint::Image::default());
         ui.set_reading_avatar_initials("".into());
+        ui.set_reading_avatar_label("".into());
         ui.set_rich(false);
         self.picture_version = None;
         self.bidi_blocks.clear();
@@ -3754,7 +3875,13 @@ impl Workspace {
                     && !val(&self.selected, "/pictureKey").is_empty());
             if !same_body {
                 self.reading_verdict_known = !(has_picture_job || needs_enrichment);
-                if needs_enrichment && !has_picture_job && !self.selected_id.is_empty() {
+                // When photos are the only reason to enrich (no picture job), only fetch
+                // extra Graph/Proton headers when `show_contact_photos` is enabled.
+                if self.show_contact_photos
+                    && needs_enrichment
+                    && !has_picture_job
+                    && !self.selected_id.is_empty()
+                {
                     if let Some(store) = self.avatars.as_ref().map(|a| a.store().clone()) {
                         let _ = crate::pictures::spawn_policy_headers_enrichment_for_detail(
                             store,
@@ -3803,12 +3930,14 @@ impl Workspace {
             ui.set_reading_avatar_initials(av.initials.as_str().into());
             ui.set_reading_avatar_bg(av.slint_bg());
             ui.set_reading_avatar_fg(av.slint_fg());
+            ui.set_reading_avatar_label(self.reading_avatar_label(av.photo.is_some()).into());
             self.request_visible_avatars();
         } else {
             ui.set_show_reading_avatar(false);
             ui.set_reading_has_avatar_photo(false);
             ui.set_reading_avatar_photo(slint::Image::default());
             ui.set_reading_avatar_initials("".into());
+            ui.set_reading_avatar_label("".into());
         }
         if self.selected_id != prev_id || self.selected_id.is_empty() {
             ui.set_cat_menu_open(false);
@@ -3985,6 +4114,11 @@ impl Workspace {
         ui.set_form_attach(false);
         ui.set_form_files(model(vec![]));
         ui.set_recipient_chips(model(vec![]));
+        ui.set_to_chips(model(vec![]));
+        ui.set_cc_chips(model(vec![]));
+        ui.set_bcc_chips(model(vec![]));
+        self.compose_prefilled_policies.clear();
+        self.compose_junk_addresses.clear();
         self.autocomplete_field = -1;
         self.autocomplete_candidates.clear();
         self.request_visible_avatars();
@@ -4015,6 +4149,11 @@ impl Workspace {
         ui.set_form_attach(false);
         ui.set_form_files(model(vec![]));
         ui.set_recipient_chips(model(vec![]));
+        ui.set_to_chips(model(vec![]));
+        ui.set_cc_chips(model(vec![]));
+        ui.set_bcc_chips(model(vec![]));
+        self.compose_prefilled_policies.clear();
+        self.compose_junk_addresses.clear();
         self.autocomplete_field = -1;
         self.autocomplete_candidates.clear();
         self.request_visible_avatars();
@@ -4783,6 +4922,11 @@ impl Workspace {
                         });
                     }
                 }
+                let source_policy = if matches!(action, "Forward" | "Reply" | "Reply all") {
+                    Some(self.reading_avatar_policy.clone())
+                } else {
+                    None
+                };
                 let body = signed_body(action, &body, self.current());
                 self.editor = crate::compose::Editor::open(&body, &self.draft_base);
                 self.dialog(
@@ -4797,6 +4941,28 @@ impl Workspace {
                     Some(body),
                     &["Cancel", "Save draft", "Send later", "Send"],
                 );
+                if let Some(src_pol) = source_policy {
+                    let src_junk = src_pol.suspicious
+                        || crate::pictures::is_junk_folder(
+                            &src_pol.folder,
+                            &src_pol.folder_role,
+                            self.receiving_provider(),
+                        );
+                    for fi in 0..3 {
+                        let Some(f) = self.fields.get(fi) else { continue };
+                        for (_, addr) in parse_recipient_entries(f.value.as_str()) {
+                            let norm = avatar::normalize_email(&addr);
+                            if norm.is_empty() {
+                                continue;
+                            }
+                            self.compose_prefilled_policies
+                                .insert(norm.clone(), (fi, src_pol.clone()));
+                            if src_junk {
+                                self.compose_junk_addresses.insert(norm);
+                            }
+                        }
+                    }
+                }
                 // Forwarded files and a draft's own files start out attached.
                 if matches!(action, "Forward" | "Edit") {
                     let pictures=self.editor.pictures();
@@ -6115,14 +6281,8 @@ impl Workspace {
     /// Scrolls the list so row `i` is in view, from the row heights the
     /// list draws (desktop.slint).
     fn reveal(&self, i: usize, ui: &Desktop) {
-        let mail = self.section == "Mail";
-        let height = |e: &Entry| {
-            if !mail {
-                return 60.0;
-            }
-            let base = if e.child { 58.0 } else { 76.0 };
-            base + if e.categories.is_empty() { 0.0 } else { 22.0 }
-        };
+        let rtl = crate::i18n::is_rtl();
+        let height = |e: &Entry| list_row_height(&self.section, e.child, !e.categories.is_empty(), rtl);
         let top: f32 = self.entries.iter().take(i).map(height).sum();
         ui.set_reveal_top(top);
         ui.set_reveal_height(self.entries.get(i).map_or(0.0, height));

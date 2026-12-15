@@ -2579,7 +2579,7 @@ fn r2_p2_strict_policy_wins_on_duplicate_address_and_suspicious_list_row_never_f
     assert_eq!(
         server.count(),
         0,
-        "P2: strictest policy must win when duplicate address appears in set_visible"
+        "P2: when all visible slots for an address are suspicious or unverified, 0 remote lookups run"
     );
 
     // Part 2: A suspicious Inbox message stored in RocksDB must propagate its suspicious verdict
@@ -6378,8 +6378,9 @@ fn r4_04_late_ui_callback_dropped_on_policy_tightening_and_reverts_to_initials()
     );
 }
 
-/// Round-4 #5 (HIGH/MED): Production `default_brand_logo_lookup(store)` is wired into
-/// `AvatarLoader::with_brand_logo_stamped`, requires `Signed` + clean policy, and is
+/// Round-4 #5 / Round-5 #11: `AvatarLoader::with_brand_logo_stamped` exposes a
+/// policy-gated tier-3 `BrandLogoLookup` slot (unwired in production until `t3/sender-logos`
+/// exports its gated `verified_logo_for(...)`), requires `Signed` + clean policy, and is
 /// NEVER invoked on blocked/unverified/held/disabled/cancelled paths.
 #[test]
 fn r4_05_brand_logo_production_lookup_requires_signed_and_skips_when_blocked() {
@@ -6389,17 +6390,18 @@ fn r4_05_brand_logo_production_lookup_requires_signed_and_skips_when_blocked() {
     let store = Arc::new(Store::open(tmp.path()).unwrap());
     let acct = "r4-05";
     store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
-    store
-        .put_cached_brand_logo_for_test(acct, "brand.example.test", &brand_png)
-        .unwrap();
 
-    // (a) Production `default_brand_logo_lookup(store)` via `with_brand_logo_stamped` works ONLY for Signed!
+    // (a) Gated tier-3 `BrandLogoLookup` via `with_brand_logo_stamped` works ONLY for Signed!
+    let brand_img = decode_photo(&brand_png).unwrap();
+    let gated_hook: BrandLogoLookup = Arc::new(move |_acct, addr, policy| {
+        (policy.allows_photo() && addr.ends_with("@brand.example.test")).then(|| brand_img.clone())
+    });
     let delivered: Arc<Mutex<Vec<(String, AvatarSource)>>> = Arc::new(Mutex::new(Vec::new()));
     let del = delivered.clone();
     let loader = AvatarLoader::with_brand_logo_stamped(
         store.clone(),
         true,
-        Some(default_brand_logo_lookup(store.clone())),
+        Some(gated_hook),
         move |_, addr, av, _, _, _, _| {
             del.lock().unwrap().push((addr, av.source));
         },
@@ -6439,7 +6441,7 @@ fn r4_05_brand_logo_production_lookup_requires_signed_and_skips_when_blocked() {
         del_snap
             .iter()
             .any(|(a, s)| a == "verified@brand.example.test" && *s == AvatarSource::BrandLogo),
-        "R4-5a: production default_brand_logo_lookup must deliver BrandLogo for Signed sender; got {del_snap:?}"
+        "R4-5a: gated BrandLogoLookup must deliver BrandLogo for Signed sender; got {del_snap:?}"
     );
     assert!(
         !del_snap
@@ -6602,6 +6604,17 @@ fn r4_06_backfill_brief_policy_batch_respects_mail_before_brief_lock_order() {
     }
     store.reset_brief_policy_index_for_test().unwrap();
 
+    // First verify backfill itself classifies legacy briefs BEFORE the concurrent writer runs.
+    assert!(
+        store.index_brief_policy_in(8, 1, &|| false).unwrap(),
+        "R4-6: initial backfill batch must classify legacy briefs before concurrent writer starts"
+    );
+    let pre_classified = store.count_classified_briefs_for_test(acct).unwrap();
+    assert_eq!(
+        pre_classified, 8,
+        "R4-6: expected 8 briefs classified by backfill before writer starts, got {pre_classified}"
+    );
+
     let s1 = store.clone();
     let s2 = store.clone();
     let writer = std::thread::spawn(move || {
@@ -6634,6 +6647,11 @@ fn r4_06_backfill_brief_policy_batch_respects_mail_before_brief_lock_order() {
     writer.join().expect("R4-6: concurrent ingest thread must complete without deadlock");
     backfiller.join().expect("R4-6: concurrent backfill thread must complete without deadlock");
 
+    assert_eq!(
+        store.deadlocks.load(Ordering::Relaxed),
+        0,
+        "R4-6/R5-13: concurrent backfill and ingest must incur ZERO RocksDB deadlocks"
+    );
     let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
     assert_eq!(entries.len(), 40);
     assert!(
@@ -7220,6 +7238,1035 @@ fn r4_12_directory_reconnect_fails_closed_when_expected_home_id_is_empty() {
         assert!(
             err.to_string().contains("Cannot verify account identity"),
             "R4-12 ({label}): unexpected error: {err}"
+        );
+    }
+}
+
+// =========================================================================
+// Round-5 regression tests (items 1–13)
+// =========================================================================
+
+/// Round-5 #1 (P1): Single suspicion helper `pictures::classify_message_policy` uses
+/// `first_link_mismatch(html, sender_signed_domain)` so a `Signed` brand linking to its
+/// own tracker with visible text naming its own domain is NOT falsely flagged, whereas
+/// an unsigned or cross-domain link mismatch IS flagged in both `Store` and `Workspace`.
+#[test]
+fn r5_01_classify_message_policy_link_mismatch_uses_signed_domain() {
+    ensure_headless_slint();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let acct = "r5-01";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9")).unwrap();
+
+    // 1. Legitimate Signed brand message routing its own domain link through a tracker.
+    let mut m_legit = json!({
+        "folder": "inbox",
+        "subject": "Weekly digest",
+        "from": {"emailAddress": {"name": "Harbor", "address": "news@harbor.example.test"}},
+        "receivedDateTime": "2026-06-10T10:00:00Z",
+        "html": r#"<p><a href="https://clicks.tracker.example.test/abc">https://harbor.example.test/news</a></p>"#,
+        "body": {"content": "https://harbor.example.test/news"},
+        "internetMessageId": "<m-r5-legit@harbor.example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_legit,
+        [(
+            "Authentication-Results",
+            "spf=pass smtp.mailfrom=harbor.example.test; dkim=pass header.d=harbor.example.test; dmarc=pass header.from=harbor.example.test",
+        )],
+    );
+    store.ingest(acct, "m-r5-legit", m_legit, &[]).unwrap();
+
+    // 2. Spoofed / deceptive link claiming bank.example.test while opening evil.example.test.
+    let mut m_phish = json!({
+        "folder": "inbox",
+        "subject": "Verify account",
+        "from": {"emailAddress": {"name": "Alerts", "address": "alerts@harbor.example.test"}},
+        "receivedDateTime": "2026-06-10T10:05:00Z",
+        "html": r#"<p><a href="https://evil.example.test/login">https://bank.example.test/login</a></p>"#,
+        "body": {"content": "https://bank.example.test/login"},
+        "internetMessageId": "<m-r5-phish@harbor.example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_phish,
+        [(
+            "Authentication-Results",
+            "spf=pass smtp.mailfrom=harbor.example.test; dkim=pass header.d=harbor.example.test; dmarc=pass header.from=harbor.example.test",
+        )],
+    );
+    store.ingest(acct, "m-r5-phish", m_phish, &[]).unwrap();
+
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    let by_id: HashMap<&str, &crate::store::Entry> =
+        entries.iter().map(|e| (e.id.as_str(), e)).collect();
+    assert!(
+        !by_id["m-r5-legit"].suspicious && by_id["m-r5-legit"].authorship == AuthorshipVerdict::Signed,
+        "R5-1: Signed brand routing its own link via tracker must NOT be flagged suspicious"
+    );
+    assert!(
+        by_id["m-r5-phish"].suspicious,
+        "R5-1: deceptive cross-domain link mismatch must be flagged suspicious"
+    );
+}
+
+/// Round-5 #2 (P1): A late `Warn` verdict on Outlook mail with NO pictures (plain-text or
+/// image-free HTML where `layout()` returns `None`) must still apply the suspicious
+/// warning banner and authorship state while preserving existing `body_blocks`.
+#[test]
+fn r5_02_late_warn_verdict_without_picture_layout_shows_banner_and_keeps_body_blocks() {
+    use slint::Model;
+    ensure_headless_slint();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r5-02";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9")).unwrap();
+    store
+        .ingest(
+            acct,
+            "m-noimg-warn",
+            json!({
+                "folder": "inbox",
+                "remote": "r-noimg-warn",
+                "subject": "Urgent payment",
+                "from": {"emailAddress": {"name": "Finance", "address": "finance@example.test"}},
+                "receivedDateTime": "2026-06-10T11:00:00Z",
+                "body": {"content": "Please confirm the invoice."},
+                "internetMessageId": "<m-noimg-warn@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries, accounts, vec![], (0, 0), &ui).unwrap();
+    let rec = store.record(acct, "Mail", "m-noimg-warn").unwrap();
+    w.show_detail(0, rec, &ui).unwrap();
+    // Install text blocks as produced by structured text before late policy-header Warn arrives.
+    w.install_interim(
+        &ui,
+        vec![crate::pictures::Block::plain("Please confirm the invoice.".into())],
+    );
+    let blocks_before = ui.get_body_blocks().row_count();
+    assert!(blocks_before > 0, "sanity: body_blocks populated before late warning");
+
+    let mut reconciled = serde_json::Map::new();
+    reconciled.insert(
+        "policyEvidenceVersion".into(),
+        json!(crate::pictures::POLICY_EVIDENCE_VERSION),
+    );
+    crate::pictures::apply_late_warning_without_layout(
+        &mut w,
+        &ui,
+        "finance@example.test",
+        crate::pictures::BlockReason::AuthFailure,
+        crate::pictures::Judgement {
+            decision: crate::pictures::Decision::Block(crate::pictures::BlockReason::AuthFailure),
+            detail: None,
+            authorship: crate::pictures::Authorship::Failed,
+        },
+        reconciled,
+    );
+
+    assert!(ui.get_blocked_pictures(), "R5-2: late Warn without picture layout must activate warning banner");
+    assert_eq!(ui.get_picture_block_reason(), "suspicious");
+    assert_eq!(ui.get_picture_warning().kind, "auth");
+    assert_eq!(
+        ui.get_body_blocks().row_count(),
+        blocks_before,
+        "R5-2: applying late Warn without layout must keep existing body_blocks intact"
+    );
+    assert!(
+        !ui.get_reading_has_avatar_photo(),
+        "R5-2: reading-pane avatar must remain initials on late AuthFailure"
+    );
+}
+
+/// Round-5 #3 (P2): Per-slot eligibility — a `Signed` reading pane plus an `Unknown` list
+/// row sharing the exact same address must STILL fetch and keep the photo in the `Signed`
+/// reading pane while keeping initials on the `Unknown` row, regardless of slot order.
+#[test]
+fn r5_03_signed_reading_pane_keeps_photo_when_unknown_row_shares_address() {
+    use slint::Model;
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [20, 155, 225]);
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/v1.0/users") => BinaryReply::json_ok(json!({"value": [{"id": "u-shared"}]})),
+        ("GET", "/v1.0/users/u-shared/photos/96x96/$value") => BinaryReply::ok("image/png", dir_png.clone()),
+        _ => BinaryReply::not_found(),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r5-03";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+
+    // Message 1: Signed message from shared@example.test
+    let mut m_signed = json!({
+        "folder": "inbox",
+        "subject": "Signed",
+        "from": {"emailAddress": {"name": "Shared Colleague", "address": "shared@example.test"}},
+        "receivedDateTime": "2026-06-11T10:00:00Z",
+        "body": {"content": "Signed body"},
+        "internetMessageId": "<m-r5-signed@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_signed,
+        [(
+            "Authentication-Results",
+            "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
+        )],
+    );
+    store.ingest(acct, "m-r5-signed", m_signed, &[]).unwrap();
+
+    // Message 2: Unclassified/Unknown message from the EXACT same address shared@example.test
+    store
+        .ingest(
+            acct,
+            "m-r5-unknown",
+            json!({
+                "folder": "inbox",
+                "subject": "Unclassified",
+                "from": {"emailAddress": {"name": "Shared Colleague", "address": "shared@example.test"}},
+                "receivedDateTime": "2026-06-11T10:05:00Z",
+                "body": {"content": "Unclassified body"},
+                "internetMessageId": "<m-r5-unknown@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let delivered: Arc<Mutex<Vec<(String, ResolvedAvatar, i64, u64, u64, u64)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let del = delivered.clone();
+    let loader = Arc::new(AvatarLoader::new_stamped(
+        store.clone(),
+        true,
+        move |_, addr, av, ts, g, pv, pr| {
+            del.lock().unwrap().push((addr, av, ts, g, pv, pr));
+        },
+    ));
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    w.set_avatars(loader.clone(), true, &ui);
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries.clone(), accounts, vec![], (0, 0), &ui).unwrap();
+
+    // Open the Signed message in the reading pane while the Unknown row is ALSO visible in the list!
+    let idx_signed = entries.iter().position(|e| e.id == "m-r5-signed").unwrap();
+    let idx_unknown = entries.iter().position(|e| e.id == "m-r5-unknown").unwrap();
+    let rec_signed = store.record(acct, "Mail", "m-r5-signed").unwrap();
+    w.show_detail(idx_signed, rec_signed, &ui).unwrap();
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+
+    let items = delivered.lock().unwrap().clone();
+    let (_, av, ts, g, pv, pr) = items
+        .into_iter()
+        .find(|(a, av, ..)| a == "shared@example.test" && av.photo.is_some())
+        .expect("R5-3: Signed reading pane + Unknown row sharing address MUST still fetch DirectoryPhoto");
+    w.apply_avatar_stamped(acct, "shared@example.test", av, ts, g, pv, pr, &ui);
+
+    assert!(
+        ui.get_reading_has_avatar_photo(),
+        "R5-3: Signed reading pane must display the fetched photo"
+    );
+    assert!(
+        ui.get_rows().row_data(idx_signed).unwrap().has_avatar_photo,
+        "R5-3: Signed list row must display the fetched photo"
+    );
+    assert!(
+        !ui.get_rows().row_data(idx_unknown).unwrap().has_avatar_photo,
+        "R5-3: Unknown list row must stay on initials even when photo is cached"
+    );
+
+    // Even if an initials-only replacement arrives, `refresh_all_visible_avatars` must keep
+    // the Signed reading pane's photo intact while keeping the Unknown row on initials!
+    w.apply_avatar_stamped(
+        acct,
+        "shared@example.test",
+        ResolvedAvatar::initials_only("Shared Colleague", "shared@example.test"),
+        ts,
+        g,
+        pv,
+        pr,
+        &ui,
+    );
+    assert!(
+        ui.get_reading_has_avatar_photo(),
+        "R5-3: denied/initials callback must re-evaluate per slot via refresh_all_visible_avatars so Signed pane keeps photo"
+    );
+    assert!(
+        !ui.get_rows().row_data(idx_unknown).unwrap().has_avatar_photo,
+        "R5-3: Unknown list row remains initials"
+    );
+}
+
+/// Round-5 #4 (P2): Shared row heights in `workspace::list_row_height` match Slint's
+/// `Desktop::row-height` verbatim in both LTR (English) and RTL (Arabic), including
+/// child rows, category chips, and People rows.
+#[test]
+fn r5_04_rtl_row_heights_match_slint_in_ltr_and_arabic() {
+    ensure_headless_slint();
+    for (lang, rtl) in [(crate::i18n::Lang::En, false), (crate::i18n::Lang::Ar, true)] {
+        let _guard = crate::i18n::test_support::ScopedLang::new(lang);
+        let ui = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        for (section, mail) in [("Mail", true), ("People", false)] {
+            for child in [false, true] {
+                for has_chips in [false, true] {
+                    let rust_h = crate::workspace::list_row_height(section, child, has_chips, rtl);
+                    let slint_h = ui.invoke_row_height(mail, child, has_chips);
+                    assert_eq!(
+                        rust_h, slint_h,
+                        "R5-4: row height mismatch for lang={lang:?} section={section} child={child} chips={has_chips}"
+                    );
+                }
+            }
+        }
+        // Explicitly assert Arabic RTL heights exceed English LTR heights.
+        if rtl {
+            assert_eq!(crate::workspace::list_row_height("Mail", false, false, true), 96.0);
+            assert_eq!(crate::workspace::list_row_height("Mail", true, false, true), 70.0);
+            assert_eq!(crate::workspace::list_row_height("Mail", false, true, true), 122.0);
+            assert_eq!(crate::workspace::list_row_height("People", false, false, true), 68.0);
+        } else {
+            assert_eq!(crate::workspace::list_row_height("Mail", false, false, false), 76.0);
+            assert_eq!(crate::workspace::list_row_height("Mail", true, false, false), 58.0);
+            assert_eq!(crate::workspace::list_row_height("Mail", false, true, false), 98.0);
+            assert_eq!(crate::workspace::list_row_height("People", false, false, false), 60.0);
+        }
+    }
+}
+
+/// Round-5 #5 (P2): Avatar exposes `AccessibleRole::Image` + localized accessible labels
+/// in English and Arabic; domain verification is distinct from personal identity and is
+/// announced ONCE (never duplicated between Avatar and AuthorshipNote).
+#[test]
+fn r5_05_avatar_accessibility_labels_and_single_domain_verification_announcement() {
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+    use slint::ComponentHandle;
+    ensure_headless_slint();
+
+    for (lang, expected_domain_phrase) in [
+        (crate::i18n::Lang::En, "sending domain"),
+        (crate::i18n::Lang::Ar, "تم التحقق من نطاق الإرسال"),
+    ] {
+        let _guard = crate::i18n::test_support::ScopedLang::new(lang);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let acct = "r5-05";
+        store.save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9")).unwrap();
+
+        let mut m_signed = json!({
+            "folder": "inbox",
+            "subject": "Verified Domain",
+            "from": {"emailAddress": {"name": "Nadia", "address": "nadia@example.test"}},
+            "receivedDateTime": "2026-06-12T10:00:00Z",
+            "body": {"content": "Hello"},
+            "internetMessageId": "<m-r5-a11y-signed@example.test>"
+        });
+        crate::pictures::apply_policy_headers(
+            &mut m_signed,
+            [(
+                "Authentication-Results",
+                "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
+            )],
+        );
+        store.ingest(acct, "m-r5-a11y-signed", m_signed, &[]).unwrap();
+
+        let mut m_path = json!({
+            "folder": "inbox",
+            "subject": "Path Only",
+            "from": {"emailAddress": {"name": "Relay", "address": "relay@example.test"}},
+            "receivedDateTime": "2026-06-12T10:05:00Z",
+            "body": {"content": "Via relay"},
+            "internetMessageId": "<m-r5-a11y-path@example.test>"
+        });
+        crate::pictures::apply_policy_headers(
+            &mut m_path,
+            [(
+                "Authentication-Results",
+                "spf=pass smtp.mailfrom=relay.example.test; dkim=none",
+            )],
+        );
+        store.ingest(acct, "m-r5-a11y-path", m_path, &[]).unwrap();
+
+        let accounts = store.accounts().unwrap();
+        let ui = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.window().set_size(slint::LogicalSize::new(1280.0, 800.0));
+        ui.set_has_account(true);
+        ui.set_mode("Mail".into());
+        let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+        let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+        w.present(entries.clone(), accounts, vec![], (0, 0), &ui).unwrap();
+
+        // 1. Signed message: reading avatar announces sending domain verified ONCE; authorship note is empty.
+        let idx_s = entries.iter().position(|e| e.id == "m-r5-a11y-signed").unwrap();
+        let rec_s = store.record(acct, "Mail", "m-r5-a11y-signed").unwrap();
+        w.show_detail(idx_s, rec_s, &ui).unwrap();
+        let label_s = ui.get_reading_avatar_label().to_string();
+        assert!(
+            label_s.contains(expected_domain_phrase) && label_s.contains("example.test"),
+            "R5-5 ({lang:?}): Signed reading avatar must announce sending domain verified; got {label_s:?}"
+        );
+        assert_eq!(
+            ui.get_authorship_message(),
+            "",
+            "R5-5 ({lang:?}): verification must not be announced twice (authorship note stays empty for Signed)"
+        );
+        let avatar_el = ElementHandle::find_by_accessible_label(&ui, &label_s)
+            .next()
+            .expect("R5-5: reading-pane Avatar must be discoverable by accessible label");
+        assert_eq!(
+            avatar_el.accessible_role(),
+            Some(AccessibleRole::Image),
+            "R5-5: Avatar must expose AccessibleRole::Image"
+        );
+
+        // 2. PathOnly message: avatar does NOT claim domain verified; AuthorshipNote announces delivery note.
+        let idx_p = entries.iter().position(|e| e.id == "m-r5-a11y-path").unwrap();
+        let rec_p = store.record(acct, "Mail", "m-r5-a11y-path").unwrap();
+        w.show_detail(idx_p, rec_p, &ui).unwrap();
+        crate::pictures::set_authorship_note(
+            &ui,
+            &crate::pictures::Authorship::PathOnly {
+                relay: "relay.example.test".into(),
+            },
+            "relay@example.test",
+        );
+        let label_p = ui.get_reading_avatar_label().to_string();
+        assert!(
+            !label_p.contains(expected_domain_phrase),
+            "R5-5 ({lang:?}): PathOnly avatar must NEVER claim domain verified; got {label_p:?}"
+        );
+        assert!(
+            !ui.get_authorship_message().is_empty(),
+            "R5-5 ({lang:?}): PathOnly message announces neutral delivery note via AuthorshipNote"
+        );
+    }
+}
+
+/// Round-5 #6 (P2): Compose recipient chips wrap across multiple lines inside the 580px
+/// dialog, elide long addresses, and keep every remove button reachable with the full
+/// address in its accessible label.
+#[test]
+fn r5_06_compose_recipient_chips_wrap_and_elide_inside_dialog() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::ComponentHandle;
+    ensure_headless_slint();
+    let _en = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::En);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let acct = "r5-06";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9")).unwrap();
+    let accounts = store.accounts().unwrap();
+
+    let ui = crate::Desktop::new().unwrap();
+    crate::i18n::apply_ui_lang(&ui);
+    ui.window().set_size(slint::LogicalSize::new(1200.0, 760.0));
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts).unwrap();
+    let _ = w.command("Compose", &ui).unwrap();
+
+    let addrs = [
+        "very.long.recipient.name.that.would.overflow.the.compose.dialog@long-subdomain.example.test",
+        "second.person.with.a.long.email.address@department.example.test",
+        "third.colleague@engineering.example.test",
+        "fourth.colleague@operations.example.test",
+        "fifth.colleague@product.example.test",
+    ];
+    w.edit_field(0, addrs.join(", ").into(), &ui);
+    w.refresh_recipient_chips(&ui);
+
+    // Dialog is centered in 1200px window with width 580px -> x in [310, 890].
+    let dialog_left = (1200.0 - 580.0) / 2.0;
+    let dialog_right = dialog_left + 580.0;
+    let mut ys: Vec<f32> = Vec::new();
+    for addr in addrs {
+        let rm_label = format!("Remove {addr}");
+        let btn = ElementHandle::find_by_accessible_label(&ui, &rm_label)
+            .next()
+            .unwrap_or_else(|| panic!("R5-6: missing reachable remove button for full address {addr}"));
+        let pos = btn.absolute_position();
+        let sz = btn.size();
+        assert!(
+            pos.x >= dialog_left && pos.x + sz.width <= dialog_right,
+            "R5-6: remove button for {addr} overflowed dialog [{dialog_left}, {dialog_right}]: x={}, w={}",
+            pos.x,
+            sz.width
+        );
+        ys.push(pos.y);
+    }
+    let min_y = ys.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_y = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_y > min_y + 10.0,
+        "R5-6: 5 compose recipient chips must wrap across multiple rows; ys={ys:?}"
+    );
+}
+
+/// Round-5 #7 (P3): Reply / Forward prefilled recipient chips inherit the source message's
+/// policy until edited, and junk-sourced or blocked addresses NEVER trigger remote lookups.
+#[test]
+fn r5_07_reply_forward_recipient_chips_inherit_source_policy_and_deny_junk_blocked() {
+    ensure_headless_slint();
+    let dir_png = solid_png(64, 64, [30, 130, 210]);
+    let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sq = seen_queries.clone();
+    let server = MockServer::start(move |method, path, query| {
+        if path == "/v1.0/users" {
+            sq.lock().unwrap().push(query.to_owned());
+            return BinaryReply::json_ok(json!({"value": [{"id": "u-chip"}]}));
+        }
+        if method == "GET" && path == "/v1.0/users/u-chip/photos/96x96/$value" {
+            return BinaryReply::ok("image/png", dir_png.clone());
+        }
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r5-07";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+    store
+        .set_junk_senders(
+            acct,
+            &crate::junk::Senders {
+                blocked: vec!["blocked@example.test".into()],
+                safe: vec![],
+            },
+        )
+        .unwrap();
+
+    // 1. Unsigned PathOnly Inbox message
+    let mut m_path = json!({
+        "folder": "inbox",
+        "subject": "Unsigned",
+        "from": {"emailAddress": {"name": "Unsigned Sender", "address": "unsigned@example.test"}},
+        "receivedDateTime": "2026-06-12T10:00:00Z",
+        "body": {"content": "Hi"},
+        "internetMessageId": "<m-r5-chip-path@example.test>"
+    });
+    crate::pictures::apply_policy_headers(
+        &mut m_path,
+        [(
+            "Authentication-Results",
+            "spf=pass smtp.mailfrom=relay.example.test; dkim=none",
+        )],
+    );
+    store.ingest(acct, "m-r5-chip-path", m_path, &[]).unwrap();
+
+    // 2. Junk message
+    store
+        .ingest(
+            acct,
+            "m-r5-chip-junk",
+            json!({
+                "folder": "junkemail",
+                "subject": "Spam",
+                "from": {"emailAddress": {"name": "Spammer", "address": "spammer@example.test"}},
+                "receivedDateTime": "2026-06-12T10:05:00Z",
+                "body": {"content": "Buy now"},
+                "internetMessageId": "<m-r5-chip-junk@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), true, |_, _, _, _| {}));
+    w.set_avatars(loader.clone(), true, &ui);
+
+    // (a) Reply to unsigned PathOnly message -> 0 lookups while prefilled!
+    let inbox_entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(inbox_entries, accounts.clone(), vec![], (0, 0), &ui).unwrap();
+    let rec_path = store.record(acct, "Mail", "m-r5-chip-path").unwrap();
+    w.show_detail(0, rec_path, &ui).unwrap();
+    let _ = w.command("Reply", &ui).unwrap();
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        seen_queries.lock().unwrap().is_empty(),
+        "R5-7a: Reply to unsigned PathOnly message must NOT trigger remote lookup for prefilled To chip; got {:?}",
+        *seen_queries.lock().unwrap()
+    );
+
+    // Once the user edits field 0, non-junk prefilled policy is released.
+    w.note_compose_recipient_edited(0);
+    w.refresh_recipient_chips(&ui);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        seen_queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q.contains("unsigned")),
+        "R5-7a: editing To field releases non-junk prefilled policy"
+    );
+    w.close_form(&ui);
+    seen_queries.lock().unwrap().clear();
+
+    // (b) Reply to Junk message -> 0 lookups both BEFORE and AFTER editing To!
+    let junk_entries = store.mail(acct, "junkemail", "", 0, false, false, &|| false).unwrap();
+    w.folder = "junkemail".into();
+    w.present(junk_entries, accounts, vec![], (0, 0), &ui).unwrap();
+    let rec_junk = store.record(acct, "Mail", "m-r5-chip-junk").unwrap();
+    w.show_detail(0, rec_junk, &ui).unwrap();
+    let _ = w.command("Reply", &ui).unwrap();
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        seen_queries.lock().unwrap().is_empty(),
+        "R5-7b: Reply to Junk must make ZERO remote lookups for prefilled To chip"
+    );
+    w.note_compose_recipient_edited(0);
+    w.refresh_recipient_chips(&ui);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        seen_queries.lock().unwrap().is_empty(),
+        "R5-7b: junk-sourced recipient must stay denied even after editing To"
+    );
+
+    // (c) Explicitly blocked sender typed into To must also make ZERO remote lookups!
+    w.edit_field(0, "blocked@example.test".into(), &ui);
+    w.note_compose_recipient_edited(0);
+    w.refresh_recipient_chips(&ui);
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+    assert!(
+        seen_queries.lock().unwrap().is_empty(),
+        "R5-7c: blocked sender in To chip must make ZERO remote lookups"
+    );
+}
+
+/// Round-5 #8 (P3): `AuthorshipVerdict::from_authorship` has no second trust path;
+/// `Authorship::signed_domain()` is strictly the ONLY positive gate.
+#[test]
+fn r5_08_authorship_verdict_uses_signed_domain_as_sole_positive_path() {
+    assert_eq!(
+        AuthorshipVerdict::from_authorship(&crate::pictures::Authorship::Signed(String::new())),
+        AuthorshipVerdict::Unknown,
+        "R5-8: Authorship::Signed with empty domain (signed_domain() == None) must NOT map to Signed"
+    );
+    assert_eq!(
+        AuthorshipVerdict::from_authorship(&crate::pictures::Authorship::Signed(
+            "example.test".into()
+        )),
+        AuthorshipVerdict::Signed
+    );
+}
+
+/// Round-5 #9 (P3): When CardDAV REPORT returns 404 and rediscovery returns Absent,
+/// `carddavDiscoverFailedAt` + `carddavDiscoveredFor` are persisted so subsequent
+/// lookups skip repeat discovery within the cooldown window.
+#[test]
+fn r5_09_carddav_report_404_rediscover_absent_persists_cooldown() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = hits.clone();
+    let server = MockServer::start(move |_, _, _| {
+        h.fetch_add(1, Ordering::SeqCst);
+        BinaryReply::not_found()
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let acct = "r5-09";
+    let wk_url = format!("{}/.well-known/carddav", server.url);
+    store
+        .save_config(
+            acct,
+            &json!({
+                "id": acct,
+                "provider": "imap",
+                "email": "me@example.test",
+                "username": "me@example.test",
+                "password": "pw",
+                "imapHost": "127.0.0.1",
+                "imapPort": 993,
+                "smtpHost": "127.0.0.1",
+                "smtpPort": 465,
+                "carddavUrl": wk_url,
+                "carddavDiscoveredUrl": format!("{}/dav/stale-book/", server.url),
+                "carddavDiscoveredFor": format!("{wk_url}\0me@example.test")
+            }),
+        )
+        .unwrap();
+
+    crate::provider::clear_carddav_cache_for_test();
+    let now = chrono::Utc::now().timestamp();
+    let out1 = resolve_avatar(
+        &store,
+        acct,
+        "Stale",
+        "stale1@example.test",
+        now,
+        &AvatarPolicy::trusted_surface(),
+        None,
+        &|| false,
+    )
+    .unwrap();
+    assert!(matches!(out1, FetchOutcome::TransientError));
+    assert!(hits.load(Ordering::SeqCst) >= 2, "sanity: REPORT 404 + rediscovery ran");
+
+    let cfg = store.config(acct).unwrap();
+    assert!(
+        cfg["carddavDiscoverFailedAt"].as_i64().unwrap_or(0) > 0,
+        "R5-9: REPORT 404 -> rediscover Absent must persist carddavDiscoverFailedAt; cfg={cfg}"
+    );
+    assert_eq!(
+        cfg["carddavDiscoveredFor"].as_str(),
+        Some(format!("{wk_url}\0me@example.test").as_str()),
+        "R5-9: REPORT 404 -> rediscover Absent must keep carddavDiscoveredFor bound to cooldown"
+    );
+
+    // Second lookup in fresh subprocess must make ZERO HTTP requests while within cooldown!
+    crate::provider::clear_carddav_cache_for_test();
+    hits.store(0, Ordering::SeqCst);
+    let _ = resolve_avatar(
+        &store,
+        acct,
+        "Stale 2",
+        "stale2@example.test",
+        now + 10,
+        &AvatarPolicy::trusted_surface(),
+        None,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "R5-9: persisted cooldown after REPORT 404 -> Absent must block repeat discovery"
+    );
+}
+
+/// Round-5 #10 (P3): When `show_contact_photos` is OFF, opening an unclassified image-free
+/// Outlook message must NOT trigger extra Graph `/me/messages/{remote}` policy-header fetches.
+#[test]
+fn r5_10_extra_policy_header_fetches_skipped_when_contact_photos_off() {
+    ensure_headless_slint();
+    let header_hits = Arc::new(AtomicUsize::new(0));
+    let hh = header_hits.clone();
+    let server = MockServer::start(move |_method, path, _| {
+        if path.starts_with("/v1.0/me/messages/") {
+            hh.fetch_add(1, Ordering::SeqCst);
+        }
+        BinaryReply::json_ok(json!({
+            "id": "r-off",
+            "internetMessageHeaders": []
+        }))
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(tmp.path()).unwrap());
+    let acct = "r5-10";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, &server.url)).unwrap();
+    store.set_show_contact_photos(false).unwrap();
+    store
+        .ingest(
+            acct,
+            "m-r5-off",
+            json!({
+                "folder": "inbox",
+                "remote": "r-off",
+                "subject": "Plain text",
+                "from": {"emailAddress": {"name": "Sender", "address": "sender@example.test"}},
+                "receivedDateTime": "2026-06-12T10:00:00Z",
+                "body": {"content": "No images here"},
+                "internetMessageId": "<m-r5-off@example.test>"
+            }),
+            &[],
+        )
+        .unwrap();
+
+    let accounts = store.accounts().unwrap();
+    let ui = crate::Desktop::new().unwrap();
+    let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+    let loader = Arc::new(AvatarLoader::new(store.clone(), false, |_, _, _, _| {}));
+    w.set_avatars(loader.clone(), false, &ui);
+    let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+    w.present(entries, accounts, vec![], (0, 0), &ui).unwrap();
+    let rec = store.record(acct, "Mail", "m-r5-off").unwrap();
+    w.show_detail(0, rec, &ui).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(loader.wait_idle(Duration::from_secs(5)));
+
+    assert_eq!(
+        header_hits.load(Ordering::SeqCst),
+        0,
+        "R5-10: turning contact photos off must skip extra policy-header fetches on image-free Outlook mail"
+    );
+    assert_eq!(server.count(), 0);
+}
+
+/// Round-5 #12 (P3): Outlook setup/reconnect fetches `/organization` `verifiedDomains`
+/// (already covered by `User.Read`) and `is_same_tenant_sender` recognizes sibling
+/// verified tenant domains.
+#[test]
+fn r5_12_outlook_setup_populates_tenant_domains_from_organization_and_resolves_sibling_domain() {
+    let make_b64 = |v: Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string().as_bytes())
+    };
+    let tid = "11111111-2222-3333-4444-555555555555";
+    let client_info = make_b64(json!({"uid": "u1", "utid": tid}));
+    let id_token = format!(
+        "{}.{}.sig",
+        make_b64(json!({"alg": "none"})),
+        make_b64(json!({"preferred_username": "me@example.test", "oid": "u1", "tid": tid}))
+    );
+    let server = MockServer::start(move |method, path, _| match (method, path) {
+        ("POST", "/token") => BinaryReply::json_ok(json!({
+            "access_token": "tok-org",
+            "refresh_token": "ref-org",
+            "expires_in": 3600,
+            "scope": crate::provider::oauth::SIGN_IN_SCOPES,
+            "client_info": client_info,
+            "id_token": id_token
+        })),
+        ("GET", "/v1.0/organization") => BinaryReply::json_ok(json!({
+            "value": [{
+                "id": tid,
+                "verifiedDomains": [
+                    {"name": "example.test"},
+                    {"name": "subsidiary.example.test"}
+                ]
+            }]
+        })),
+        _ => BinaryReply::not_found(),
+    });
+    let env = crate::provider::Env {
+        authority: server.url.clone(),
+        graph: format!("{}/v1.0", server.url),
+        https_only: false,
+        ..Default::default()
+    };
+    let grant: crate::provider::oauth::Grant = serde_json::from_value(json!({
+        "code": "fixture-code",
+        "redirect": "http://localhost:12345",
+        "verifier": "fixture-verifier"
+    }))
+    .unwrap();
+    let cfg = json!({
+        "provider": "outlook",
+        "clientId": "11111111-1111-1111-1111-111111111111"
+    });
+    let out = crate::provider::oauth::sign_in(&cfg, &env, grant).unwrap();
+    assert!(
+        is_same_tenant_sender(&out, "colleague@subsidiary.example.test"),
+        "R5-12: sibling verified domain from /organization must match is_same_tenant_sender; cfg={out}"
+    );
+    assert!(
+        !is_same_tenant_sender(&out, "outsider@other-org.example.test"),
+        "R5-12: unrelated domain must NOT match is_same_tenant_sender"
+    );
+}
+
+/// Round-5 #13a (P3): Measure bounded brief-policy backfill on a large 50,000-message
+/// profile with strict batch and wall-time bounds, checkpoint resume, and 0 deadlocks.
+#[test]
+fn r5_13_backfill_large_profile_bounded_batch_and_latency() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let acct = "r5-13-50k";
+    store.save_config(acct, &r4_work_outlook_cfg(acct, "http://127.0.0.1:9")).unwrap();
+
+    // Seed 50,000 legacy (Mail, brief) pairs directly into encrypted RocksDB.
+    store.seed_legacy_briefs_for_test(acct, 50_000).unwrap();
+    store.reset_brief_policy_index_for_test().unwrap();
+
+    // Measure bounded slices of 5 batches × 200 briefs (= 1,000 briefs per slice).
+    let t0 = std::time::Instant::now();
+    assert!(store.index_brief_policy_in(200, 5, &|| false).unwrap());
+    let slice1 = t0.elapsed();
+    let t1 = std::time::Instant::now();
+    assert!(store.index_brief_policy_in(200, 5, &|| false).unwrap());
+    let slice2 = t1.elapsed();
+
+    assert!(
+        slice1 < Duration::from_secs(15) && slice2 < Duration::from_secs(15),
+        "R5-13a: bounded 1,000-brief backfill slice on 50k profile exceeded budget (slice1={slice1:?}, slice2={slice2:?})"
+    );
+    let classified = store.count_classified_briefs_for_test(acct).unwrap();
+    assert_eq!(
+        classified, 2000,
+        "R5-13a: two bounded slices of 5×200 must resume cleanly and classify exactly 2,000 of 50,000 briefs"
+    );
+    assert_eq!(
+        store.deadlocks.load(Ordering::Relaxed),
+        0,
+        "R5-13a: large-profile backfill must incur 0 deadlocks"
+    );
+}
+
+/// Round-5 #13b (P3): Production-callback geometry & no-flicker verification in BOTH
+/// English (LTR) and Arabic (RTL) before, during, and after enrichment, avatar photo
+/// delivery, withdrawal/tightening, and directory-reconnect dialog errors.
+#[test]
+fn r5_13_no_flicker_outlook_and_arabic_reconnect_geometry() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::ComponentHandle;
+    ensure_headless_slint();
+
+    let dir_png = solid_png(64, 64, [45, 135, 225]);
+    let decoded = decode_photo(&dir_png).unwrap();
+
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Ar] {
+        let _guard = crate::i18n::test_support::ScopedLang::new(lang);
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let acct = "r5-13-geom";
+        let mut cfg = r4_work_outlook_cfg(acct, "http://127.0.0.1:9");
+        cfg["directoryConsentMissing"] = json!(true);
+        store.save_config(acct, &cfg).unwrap();
+
+        let mut m_signed = json!({
+            "folder": "inbox",
+            "subject": "Quarterly Review",
+            "from": {"emailAddress": {"name": "Samira", "address": "samira@example.test"}},
+            "receivedDateTime": "2026-06-12T10:00:00Z",
+            "body": {"content": "Agenda attached"},
+            "internetMessageId": "<m-r5-geom@example.test>"
+        });
+        crate::pictures::apply_policy_headers(
+            &mut m_signed,
+            [(
+                "Authentication-Results",
+                "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
+            )],
+        );
+        store.ingest(acct, "m-r5-geom", m_signed, &[]).unwrap();
+
+        let accounts = store.accounts().unwrap();
+        let ui = crate::Desktop::new().unwrap();
+        crate::i18n::apply_ui_lang(&ui);
+        ui.window().set_size(slint::LogicalSize::new(1280.0, 820.0));
+        ui.set_has_account(true);
+        ui.set_mode("Mail".into());
+
+        let mut w = crate::workspace::Workspace::new(crate::reader::Reader::manual(), accounts.clone()).unwrap();
+        let loader = Arc::new(AvatarLoader::new_stamped(
+            store.clone(),
+            true,
+            |_, _, _, _, _, _, _| {},
+        ));
+        w.set_avatars(loader.clone(), true, &ui);
+        let entries = store.mail(acct, "inbox", "", 0, false, false, &|| false).unwrap();
+        w.present(entries, accounts.clone(), vec![], (0, 0), &ui).unwrap();
+        let rec = store.record(acct, "Mail", "m-r5-geom").unwrap();
+        w.show_detail(0, rec, &ui).unwrap();
+
+        // 1. Geometry BEFORE photo arrives (initials in reading pane).
+        let label_before = ui.get_reading_avatar_label().to_string();
+        let av_before = ElementHandle::find_by_accessible_label(&ui, &label_before)
+            .next()
+            .expect("R5-13b: reading avatar before photo");
+        let pos_before = av_before.absolute_position();
+        let size_before = av_before.size();
+        assert_eq!((size_before.width, size_before.height), (40.0, 40.0));
+
+        // 2. Photo arrives via stamped production callback: geometry MUST NOT shift (zero flicker!).
+        let pol_rev = loader.current_policy_rev(acct, "samira@example.test").unwrap_or(1);
+        w.apply_avatar_stamped(
+            acct,
+            "samira@example.test",
+            ResolvedAvatar::with_photo(
+                AvatarSource::DirectoryPhoto,
+                decoded.clone(),
+                "Samira",
+                "samira@example.test",
+            ),
+            chrono::Utc::now().timestamp(),
+            0,
+            0,
+            pol_rev,
+            &ui,
+        );
+        assert!(ui.get_reading_has_avatar_photo());
+        let label_after = ui.get_reading_avatar_label().to_string();
+        let av_after = ElementHandle::find_by_accessible_label(&ui, &label_after)
+            .next()
+            .expect("R5-13b: reading avatar after photo");
+        assert_eq!(
+            av_after.absolute_position(),
+            pos_before,
+            "R5-13b ({lang:?}): photo arrival must NOT shift reading-pane avatar position (no flicker)"
+        );
+        assert_eq!(av_after.size(), size_before);
+
+        // 3. Withdrawal via late Warn without picture layout: photo reverts to initials AND avatar keeps exact geometry!
+        crate::pictures::apply_late_warning_without_layout(
+            &mut w,
+            &ui,
+            "samira@example.test",
+            crate::pictures::BlockReason::AuthFailure,
+            crate::pictures::Judgement {
+                decision: crate::pictures::Decision::Block(crate::pictures::BlockReason::AuthFailure),
+                detail: None,
+                authorship: crate::pictures::Authorship::Failed,
+            },
+            serde_json::Map::new(),
+        );
+        assert!(!ui.get_reading_has_avatar_photo());
+        let label_withdrawn = ui.get_reading_avatar_label().to_string();
+        let av_withdrawn = ElementHandle::find_by_accessible_label(&ui, &label_withdrawn)
+            .next()
+            .expect("R5-13b: reading avatar after withdrawal");
+        assert_eq!(
+            av_withdrawn.absolute_position(),
+            pos_before,
+            "R5-13b ({lang:?}): withdrawal back to initials must NOT shift reading-pane avatar position"
+        );
+        assert_eq!(av_withdrawn.size(), size_before);
+
+        // 4. Directory reconnect dialog & OAuth error in both English and Arabic: Cancel button stays inside dialog!
+        w.section = "Accounts".into();
+        ui.set_mode("Accounts".into());
+        w.present(
+            vec![crate::store::Entry {
+                id: acct.into(),
+                title: "me@example.test".into(),
+                subtitle: "outlook".into(),
+                ..Default::default()
+            }],
+            accounts,
+            vec![],
+            (0, 0),
+            &ui,
+        )
+        .unwrap();
+        w.show_detail(0, Value::Null, &ui).unwrap();
+        let _ = w.command("Enable directory photos", &ui).unwrap().unwrap();
+        assert!(w.begin_sign_in(&ui));
+        let cancel_label = crate::i18n::tr_str("Cancel");
+        let cancel_before = ElementHandle::find_by_accessible_label(&ui, &cancel_label)
+            .next()
+            .unwrap_or_else(|| panic!("R5-13b ({lang:?}): Cancel button {cancel_label:?} missing before error"));
+        let cancel_pos_before = cancel_before.absolute_position();
+        assert!(
+            cancel_pos_before.x >= 350.0 && cancel_pos_before.x + cancel_before.size().width <= 930.0,
+            "R5-13b ({lang:?}): reconnect dialog Cancel button must sit inside centered 580px dialog; x={}",
+            cancel_pos_before.x
+        );
+
+        let form_ver = w.form_version;
+        let err_text = crate::i18n::tr(
+            "Signed in with a different Microsoft account. Sign in with the selected account to enable directory photos.",
+        );
+        w.finish_sign_in(form_ver, Err(err_text.to_owned()), &ui);
+        assert_eq!(ui.get_sign_in_status().as_str(), err_text);
+        let cancel_after = ElementHandle::find_by_accessible_label(&ui, &cancel_label)
+            .next()
+            .expect("R5-13b: Cancel button remains reachable after OAuth error");
+        assert!(
+            cancel_after.absolute_position().x >= 350.0
+                && cancel_after.absolute_position().x + cancel_after.size().width <= 930.0
+                && cancel_after.absolute_position().y + cancel_after.size().height <= 790.0,
+            "R5-13b ({lang:?}): Cancel button must stay inside dialog after OAuth error; pos={:?}",
+            cancel_after.absolute_position()
         );
     }
 }

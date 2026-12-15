@@ -1409,7 +1409,7 @@ fn start() -> Result<()> {
                 let avatars = Arc::new(avatar::AvatarLoader::with_brand_logo_stamped(
                     store.clone(),
                     show_contact_photos,
-                    Some(avatar::default_brand_logo_lookup(store.clone())),
+                    None,
                     move |acct, addr, resolved, fetched_at, gen, purge_ver, policy_rev| {
                         let _ = avatar_ui.upgrade_in_event_loop(move |ui| {
                             with_state(|w| {
@@ -1691,6 +1691,7 @@ fn start() -> Result<()> {
             with_state(|w| {
                 w.edit_field(idx, v, &ui);
                 if ui.get_form() == "New message" && idx < 3 {
+                    w.note_compose_recipient_edited(idx);
                     w.refresh_recipient_chips(&ui);
                     if let Some(q) = w.compose_autocomplete_query(idx, &ui) {
                         query_job = Some((w.current().id.clone(), q));

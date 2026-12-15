@@ -3515,3 +3515,21 @@ msgstr "تعذّر التحقق من هوية الحساب لصور الدليل
 
 msgid "CardDAV address book URL (optional)"
 msgstr "رابط دفتر عناوين CardDAV (اختياري)"
+
+msgid "Photo of {}"
+msgstr "صورة {}"
+
+msgid "Initials for {}"
+msgstr "أحرف اسم {}"
+
+msgid "Photo of {} (sending domain {} verified)"
+msgstr "صورة {} (تم التحقق من نطاق الإرسال {})"
+
+msgid "Initials for {} (sending domain {} verified)"
+msgstr "أحرف اسم {} (تم التحقق من نطاق الإرسال {})"
+
+msgid "Contact photo"
+msgstr "صورة جهة الاتصال"
+
+msgid "Contact initials"
+msgstr "أحرف اسم جهة الاتصال"

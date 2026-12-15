@@ -3374,6 +3374,40 @@ fn tenant_warning(input: &PolicyInput, authorship: &Authorship) -> Option<Warnin
     })
 }
 
+/// Single source of truth for message suspicion and sender authorship.
+/// Evaluates hard junk, provider auth failure, relayed foreign tenant,
+/// display-name impersonation, link-domain mismatch (exempting only the
+/// sender's signed registrable domain when not a shared mailbox domain),
+/// and provider spam flags.
+pub(crate) fn classify_message_policy(input: &PolicyInput) -> (bool, Authorship) {
+    let authorship = authorship(input);
+    let in_junk_folder = is_junk_folder(&input.folder, &input.folder_role, input.provider);
+    let hard_junk = in_junk_folder
+        || (!input.not_junk_override
+            && is_hard_junk(
+                input.is_junk,
+                &input.folder,
+                &input.folder_role,
+                input.provider,
+                &input.labels,
+            ));
+    let own_domain = authorship
+        .signed_domain()
+        .filter(|domain| !is_shared_mailbox_domain(domain));
+    let suspicious = hard_junk
+        || authorship == Authorship::Failed
+        || tenant_warning(input, &authorship).is_some()
+        || display_name_impersonates(&input.from_name, &input.sender)
+        || (!input.html.is_empty() && first_link_mismatch(&input.html, own_domain).is_some())
+        || (!input.not_junk_override
+            && has_provider_spam_flag(
+                input.spam_flag.as_deref(),
+                input.exchange_scl,
+                &input.labels,
+            ));
+    (suspicious, authorship)
+}
+
 fn decide_pictures_with_authorship(
     input: &PolicyInput,
     authorship: &Authorship,
@@ -3608,6 +3642,31 @@ pub(crate) fn install_with_banner(
     let banner_authorship = banner.authorship;
     install(w, ui, version, structured, blocks);
     w.on_picture_verdict(ui, enrichment_pending, Some(&banner_authorship));
+}
+
+/// Applies a late `Warn` verdict (warning banner, authorship state, and avatar policy)
+/// when the open message has no picture layout to rebuild (e.g. plain-text or image-free
+/// HTML), keeping the existing `body_blocks` untouched.
+pub(crate) fn apply_late_warning_without_layout(
+    w: &mut crate::workspace::Workspace,
+    ui: &Desktop,
+    sender: &str,
+    reason: BlockReason,
+    verdict: Judgement,
+    reconciled: serde_json::Map<String, Value>,
+) {
+    if let Some(selected) = w.selected.as_object_mut() {
+        for (k, v) in reconciled {
+            selected.insert(k, v);
+        }
+    }
+    ui.set_blocked_pictures(true);
+    ui.set_trusted_pictures(false);
+    ui.set_known_sender(!sender.is_empty());
+    ui.set_picture_sender(crate::bidi::safe_address(sender).into());
+    set_picture_reason(ui, Some(reason), verdict.detail);
+    set_authorship_note(ui, &verdict.authorship, sender);
+    w.on_picture_verdict(ui, false, Some(&verdict.authorship));
 }
 
 #[cfg(test)]
@@ -4002,13 +4061,20 @@ fn spawn_policy_headers_fetch(
                 LateVerdict::Note(authorship) => note = Some(authorship),
             }
         }
+        let mut tightened_warning: Option<(BlockReason, Judgement)> = None;
         let tightened_render = tightened_reason.and_then(|(reason, verdict)| {
             // Cancel only this message's active picture job, never another message's.
             tightened.store(true, Ordering::Release);
-            let Layout {
+            let Some(Layout {
                 mut blocks,
                 structured,
-            } = layout(&picture_html)?;
+            }) = (!picture_html.is_empty()).then(|| layout(&picture_html)).flatten()
+            else {
+                // Message has no picture layout (e.g. plain-text or image-free HTML):
+                // preserve the warning and authorship verdict independently of layout.
+                tightened_warning = Some((reason, verdict));
+                return None;
+            };
             let mut cache = Cache::default();
             per_message(|| {
                 for b in &mut blocks {
@@ -4054,6 +4120,17 @@ fn spawn_policy_headers_fetch(
                             ver,
                             structured,
                             blocks,
+                        );
+                        return;
+                    }
+                    if let Some((reason, verdict)) = tightened_warning {
+                        apply_late_warning_without_layout(
+                            w,
+                            &ui,
+                            &sender,
+                            reason,
+                            verdict,
+                            reconciled,
                         );
                         return;
                     }
@@ -4325,6 +4402,7 @@ impl Worker {
                                 ReceivingProvider::Microsoft | ReceivingProvider::Proton
                             )
                             && !policy.has_policy_evidence
+                            && store.show_contact_photos().unwrap_or(true)
                             && !stale();
                         let enrichment_spawned = if fetch_evidence {
                             spawn_policy_headers_fetch(

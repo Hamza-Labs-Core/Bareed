@@ -163,7 +163,6 @@ const ACCOUNT_FAMILIES: &[&str] = &[
     "auto-replies",
     "avatar",
     "avatar-purge-rev",
-    "brand-logo",
     "backfill",
     "picture-sync",
     "brief",
@@ -2364,6 +2363,64 @@ impl Store {
         self.db.put(key(&["brief", account, id]), self.pack(brief))?;
         Ok(())
     }
+    /// Seeds `count` legacy `(Mail, brief)` pairs lacking `policyClassified`/`authorship`
+    /// in fast RocksDB batches for large-profile backfill benchmarks.
+    #[cfg(test)]
+    pub fn seed_legacy_briefs_for_test(&self, account: &str, count: usize) -> Result<()> {
+        let mut msg = json!({
+            "folder": "inbox",
+            "subject": "Legacy Benchmark",
+            "from": {"emailAddress": {"name": "Bench", "address": "bench@example.test"}},
+            "receivedDateTime": "2026-06-01T10:00:00Z",
+            "body": {"content": "Hi"},
+            "internetMessageId": "<bench@example.test>"
+        });
+        crate::pictures::apply_policy_headers(
+            &mut msg,
+            [(
+                "Authentication-Results",
+                "spf=pass smtp.mailfrom=example.test; dkim=pass header.d=example.test; dmarc=pass header.from=example.test",
+            )],
+        );
+        let packed_msg = self.pack(&msg);
+        let legacy_brief = json!({
+            "id": "bench",
+            "title": "Legacy Benchmark",
+            "sender": "Bench",
+            "address": "bench@example.test",
+            "date": "2026-06-01T10:00:00Z",
+            "read": true,
+            "flagged": false,
+            "preview": "Hi",
+            "categories": [],
+            "tab": "focused",
+            "folder": "inbox"
+        });
+        let packed_brief = self.pack(&legacy_brief);
+        for chunk_start in (0..count).step_by(2000) {
+            let tx = self.tx();
+            let end = (chunk_start + 2000).min(count);
+            for i in chunk_start..end {
+                let id = format!("m-bench-{i:06}");
+                tx.put(Self::record_key(account, "Mail", &id), &packed_msg)?;
+                tx.put(key(&["brief", account, &id]), &packed_brief)?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub fn count_classified_briefs_for_test(&self, account: &str) -> Result<usize> {
+        let mut n = 0usize;
+        for row in self.rows(key(&["brief", account])) {
+            let (_, raw) = row?;
+            let b = self.unpack(&raw)?;
+            if b["policyClassified"] == true && b["authorship"].as_str() == Some("signed") {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
     #[cfg(test)]
     pub fn reset_brief_policy_index_for_test(&self) -> Result<()> {
         self.db.delete(key(&["settings", "brief-policy-index-v2"]))?;
@@ -2928,34 +2985,8 @@ impl Store {
         if let Some(h) = trusted_auth_host {
             pi.trusted_auth_host = h.to_owned();
         }
-        let raw_authorship = crate::pictures::authorship(&pi);
+        let (suspicious, raw_authorship) = crate::pictures::classify_message_policy(&pi);
         let authorship = crate::avatar::AuthorshipVerdict::from_authorship(&raw_authorship);
-        let mut suspicious = folder_is_junk
-            || crate::pictures::record_is_hard_junk(msg, folder_role.unwrap_or(""), provider)
-            || raw_authorship == crate::pictures::Authorship::Failed
-            || matches!(raw_authorship, crate::pictures::Authorship::ForeignTenant { relayed: true, .. });
-        if !suspicious
-            && crate::pictures::evaluate_auth_with_host(&pi.auth_headers, provider, trusted_auth_host)
-                == crate::pictures::AuthOutcome::Fail
-        {
-            suspicious = true;
-        }
-        if !suspicious && crate::pictures::display_name_impersonates(&pi.from_name, &pi.sender) {
-            suspicious = true;
-        }
-        if !suspicious
-            && !pi.not_junk_override
-            && crate::pictures::has_provider_spam_flag(
-                pi.spam_flag.as_deref(),
-                pi.exchange_scl,
-                &pi.labels,
-            )
-        {
-            suspicious = true;
-        }
-        if !suspicious && !html.is_empty() && crate::pictures::link_domain_mismatch(&html) {
-            suspicious = true;
-        }
         let verdict_known = msg["policyEvidenceVersion"].as_u64()
             == Some(crate::pictures::POLICY_EVIDENCE_VERSION)
             || folder_is_own
@@ -4701,35 +4732,62 @@ impl Store {
         Ok(updated)
     }
     fn backfill_brief_policy_batch(&self, batch: &[(String, String)]) -> Result<bool> {
-        let mut items = batch.to_vec();
-        items.sort();
-        items.dedup();
+        let mut items: Vec<(String, String, Vec<u8>, Vec<u8>)> = batch
+            .iter()
+            .map(|(account, id)| {
+                let mkey = Self::record_key(account, "Mail", id);
+                let bkey = key(&["brief", account, id]);
+                (account.clone(), id.clone(), mkey, bkey)
+            })
+            .collect();
+        // Sort by encoded Mail record_key so multi-record locks match `write_mail` / `edit_mail`
+        // lock order (`account -> Mail (record_key order) -> brief (key order)`).
+        items.sort_by(|a, b| a.2.cmp(&b.2));
+        items.dedup_by(|a, b| a.2 == b.2);
         self.retrying(|| {
             let tx = self.tx();
             let mut ctx = WriteBatchCtx::default();
-            let mut changed = false;
-            for (account, id) in &items {
-                let bkey = key(&["brief", account, id]);
-                // Fast-skip already-classified briefs with a plain read before taking locks.
-                let Some(peek_raw) = tx.get(&bkey)? else {
+            // Phase 0: fast-skip already-classified briefs with plain reads (no locks).
+            let mut candidates: Vec<usize> = Vec::new();
+            for (idx, (_, _, _, bkey)) in items.iter().enumerate() {
+                let Some(peek_raw) = tx.get(bkey)? else {
                     continue;
                 };
                 let peek_brief = self.unpack(&peek_raw)?;
                 if peek_brief["policyClassified"] == true && peek_brief["authorship"].is_string() {
                     continue;
                 }
-                // Respect documented lock order: account -> Mail -> brief (never brief before Mail).
-                let Some(mraw) = tx.get_for_update(Self::record_key(account, "Mail", id), true)? else {
+                candidates.push(idx);
+            }
+            if candidates.is_empty() {
+                return Ok(false);
+            }
+            // Phase 1: lock ALL Mail records up front in encoded `record_key` order before
+            // acquiring any `brief` lock, preventing AB-BA deadlocks with concurrent `ingest`
+            // or `edit_mail` transactions.
+            let mut locked_mail: Vec<(usize, Value)> = Vec::with_capacity(candidates.len());
+            for idx in candidates {
+                let (_, _, mkey, _) = &items[idx];
+                let Some(mraw) = tx.get_for_update(mkey, true)? else {
                     continue;
                 };
-                let Some(braw) = tx.get_for_update(&bkey, true)? else {
+                locked_mail.push((idx, self.unpack(&mraw)?));
+            }
+            if locked_mail.is_empty() {
+                return Ok(false);
+            }
+            // Phase 2: lock and update `brief` records in encoded `brief` key order.
+            locked_mail.sort_by(|a, b| items[a.0].3.cmp(&items[b.0].3));
+            let mut changed = false;
+            for (idx, msg) in locked_mail {
+                let (account, _, _, bkey) = &items[idx];
+                let Some(braw) = tx.get_for_update(bkey, true)? else {
                     continue;
                 };
                 let mut brief = self.unpack(&braw)?;
                 if brief["policyClassified"] == true && brief["authorship"].is_string() {
                     continue;
                 }
-                let msg = self.unpack(&mraw)?;
                 let folder = val(&msg, "/folder");
                 let meta = self.account_meta(&mut ctx, account);
                 let folder_is_junk = meta.is_junk_folder(&folder);
@@ -4757,7 +4815,7 @@ impl Store {
                 }
                 brief["authorship"] = json!(authorship.as_str());
                 brief["policyClassified"] = json!(true);
-                tx.put(&bkey, self.pack(&brief))?;
+                tx.put(bkey, self.pack(&brief))?;
                 changed = true;
             }
             if changed {
@@ -6393,36 +6451,6 @@ impl Store {
             }
         }
         Ok(None)
-    }
-    /// Reads an optional verified BIMI brand logo persisted by `t3/sender-logos` (`bimi.rs`)
-    /// for `(account, domain)` (or global `domain` fallback).
-    pub fn cached_brand_logo(&self, account: &str, domain: &str) -> Result<Option<Vec<u8>>> {
-        use base64::Engine;
-        let d = domain.trim().to_ascii_lowercase();
-        if d.is_empty() || d.len() > 255 || d.chars().any(char::is_control) {
-            return Ok(None);
-        }
-        let keys = [key(&["brand-logo", account, &d]), key(&["brand-logo", &d])];
-        for k in keys {
-            if let Some(raw) = self.db.get(&k)? {
-                let v = self.unpack(&raw)?;
-                if let Some(b64) = v["png"].as_str().filter(|s| !s.is_empty()) {
-                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                        return Ok(Some(bytes));
-                    }
-                }
-            }
-        }
-        Ok(None)
-    }
-    #[cfg(test)]
-    pub fn put_cached_brand_logo_for_test(&self, account: &str, domain: &str, png: &[u8]) -> Result<()> {
-        use base64::Engine;
-        let d = domain.trim().to_ascii_lowercase();
-        let k = key(&["brand-logo", account, &d]);
-        let b64 = base64::engine::general_purpose::STANDARD.encode(png);
-        self.db.put(&k, self.pack(&json!({"png": b64})))?;
-        Ok(())
     }
     /// Lists matching `(display_name, email)` pairs for compose autocomplete from
     /// saved contacts and recent non-junk, non-suspicious mail correspondents.

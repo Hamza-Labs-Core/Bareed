@@ -568,6 +568,18 @@ pub fn sign_in(config: &Value, env: &Env, grant: Grant) -> Result<Value> {
     o.insert("email".into(), json!(email));
     o.insert("homeId".into(), json!(home));
     o.insert("oauth".into(), creds);
+    // Best-effort fetch of verified tenant domains from `/organization` (covered by User.Read)
+    // during work/school setup or reconnect so multi-domain tenants resolve directory photos
+    // immediately without waiting for a mail sync. Never fails sign-in if unavailable.
+    if crate::avatar::is_microsoft_work_account(&out) && !out["tenant"].is_object() {
+        if let Ok(org) = super::graph::Graph::new(token["access_token"].as_str().unwrap_or(""), env)
+            .organization()
+        {
+            if let Some(map) = out.as_object_mut() {
+                map.insert("tenant".into(), org);
+            }
+        }
+    }
     let granted_dir = has_directory_scope(&out);
     if granted_dir {
         if let Some(map) = out.as_object_mut() {

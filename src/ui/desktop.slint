@@ -79,11 +79,12 @@ component RibbonMeasure inherits Label {
 export struct PictureWarning { kind: string, shown: string, target: string }
 export struct AuthorshipNote { kind: string, relay: string, domain: string }
 
-export component Avatar inherits Rectangle {
+component Avatar inherits Rectangle {
     in property <length> size: 36px;
     in property <image> photo;
     in property <bool> has-photo;
     in property <string> initials;
+    in property <string> label;
     in property <color> bg: Colors.chip;
     in property <color> fg: Colors.chip-ink;
     width: size;
@@ -91,6 +92,8 @@ export component Avatar inherits Rectangle {
     border-radius: size / 2;
     clip: true;
     background: has-photo ? transparent : bg;
+    accessible-role: image;
+    accessible-label: label;
     if !has-photo: Text {
         text: initials;
         color: fg;
@@ -98,12 +101,72 @@ export component Avatar inherits Rectangle {
         font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
+        accessible-role: none;
     }
     if has-photo: Image {
         width: parent.width;
         height: parent.height;
         source: photo;
         image-fit: cover;
+        accessible-role: none;
+    }
+}
+component RecipientChipBar inherits FlexboxLayout {
+    in property <[RecipientChip]> chips;
+    in property <int> field-index;
+    callback remove(int, string);
+    flex-direction: Dir.row;
+    flex-wrap: wrap;
+    spacing: 5px;
+    alignment: start;
+    for chip in root.chips: Rectangle {
+        height: 26px;
+        width: min(240px, rc-lbl.preferred-width + 58px);
+        clip: true;
+        border-radius: 13px;
+        background: Colors.chip;
+        border-width: 1px;
+        border-color: Colors.edge;
+        FlexboxLayout {
+            flex-direction: Dir.row;
+            flex-wrap: no-wrap;
+            cross-axis-alignment: center;
+            alignment: start;
+            padding-left: Dir.rtl ? 6px : 3px;
+            padding-right: Dir.rtl ? 3px : 6px;
+            spacing: 5px;
+            Avatar {
+                size: 20px;
+                photo: chip.avatar-photo;
+                has-photo: chip.has-avatar-photo;
+                initials: chip.avatar-initials;
+                label: chip.has-avatar-photo
+                    ? @tr("Photo of {}", chip.name != "" ? chip.name : chip.address)
+                    : @tr("Initials for {}", chip.name != "" ? chip.name : chip.address);
+                bg: chip.avatar-bg;
+                fg: chip.avatar-fg;
+            }
+            rc-lbl := Text {
+                text: chip.name != "" ? chip.name : chip.address;
+                color: Colors.chip-ink;
+                font-size: 11.5px;
+                vertical-alignment: center;
+                overflow: elide;
+                max-width: 182px;
+                horizontal-stretch: 1;
+            }
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                background: rc-rm.has-hover ? Colors.hover : transparent;
+                Text { text: "×"; color: Colors.muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
+                accessible-role: button;
+                accessible-label: @tr("Remove {}", chip.address);
+                accessible-action-default => { root.remove(root.field-index, chip.address); }
+                rc-rm := TouchArea { mouse-cursor: pointer; clicked => { root.remove(root.field-index, chip.address); } }
+            }
+        }
     }
 }
 component ThreadCard inherits Rectangle {
@@ -121,6 +184,7 @@ component ThreadCard inherits Rectangle {
             photo: item.avatar-photo;
             has-photo: item.has-avatar-photo;
             initials: item.avatar-initials;
+            label: item.has-avatar-photo ? @tr("Photo of {}", item.sender) : @tr("Initials for {}", item.sender);
             bg: item.avatar-bg;
             fg: item.avatar-fg;
         }
@@ -138,6 +202,7 @@ component ThreadCard inherits Rectangle {
             photo: item.avatar-photo;
             has-photo: item.has-avatar-photo;
             initials: item.avatar-initials;
+            label: item.has-avatar-photo ? @tr("Photo of {}", item.sender) : @tr("Initials for {}", item.sender);
             bg: item.avatar-bg;
             fg: item.avatar-fg;
         }
@@ -168,12 +233,22 @@ export component Desktop inherits Window {
     in property <image> reading-avatar-photo;
     in property <bool> reading-has-avatar-photo;
     in property <string> reading-avatar-initials;
+    in property <string> reading-avatar-label;
     in property <color> reading-avatar-bg: Colors.chip;
     in property <color> reading-avatar-fg: Colors.chip-ink;
     in-out property <bool> show-contact-photos: true;
     callback toggle-contact-photos(bool);
     callback list-viewport(length, length);
+    public pure function row-height(mail: bool, child: bool, has-chips: bool) -> length {
+        return mail
+            ? ((child ? (Dir.rtl ? 70px : 58px) : (Dir.rtl ? 96px : 76px))
+                + (has-chips ? (Dir.rtl ? 26px : 22px) : 0px))
+            : (Dir.rtl ? 68px : 60px);
+    }
     in property <[RecipientChip]> recipient-chips;
+    in property <[RecipientChip]> to-chips;
+    in property <[RecipientChip]> cc-chips;
+    in property <[RecipientChip]> bcc-chips;
     in property <int> autocomplete-field: -1;
     in property <[AutocompleteItem]> autocomplete-items;
     callback remove-recipient(int, string);
@@ -901,7 +976,7 @@ export component Desktop inherits Window {
                             }
                         }
                         VerticalLayout { alignment:start;
-                            for r[i] in root.rows: Rectangle { height:root.mode=="Mail" ? ((r.child ? (Dir.rtl ? 70px : 58px) : (Dir.rtl ? 96px : 76px)) + (r.chips.length > 0 ? (Dir.rtl ? 26px : 22px) : 0px)) : (Dir.rtl ? 68px : 60px);background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
+                            for r[i] in root.rows: Rectangle { height: root.row-height(root.mode=="Mail", r.child, r.chips.length > 0); background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
                                 if i==root.picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent;}
                                 HorizontalLayout {
                                     padding-left: Dir.rtl ? 10px : (r.child ? 32px : 11px);
@@ -915,6 +990,7 @@ export component Desktop inherits Window {
                                             photo: r.avatar-photo;
                                             has-photo: r.has-avatar-photo;
                                             initials: r.avatar-initials;
+                                            label: r.has-avatar-photo ? @tr("Photo of {}", r.subtitle) : @tr("Initials for {}", r.subtitle);
                                             bg: r.avatar-bg;
                                             fg: r.avatar-fg;
                                         }
@@ -951,6 +1027,7 @@ export component Desktop inherits Window {
                                             photo: r.avatar-photo;
                                             has-photo: r.has-avatar-photo;
                                             initials: r.avatar-initials;
+                                            label: r.has-avatar-photo ? @tr("Photo of {}", r.subtitle) : @tr("Initials for {}", r.subtitle);
                                             bg: r.avatar-bg;
                                             fg: r.avatar-fg;
                                         }
@@ -1533,6 +1610,7 @@ export component Desktop inherits Window {
                                             photo: root.reading-avatar-photo;
                                             has-photo: root.reading-has-avatar-photo;
                                             initials: root.reading-avatar-initials;
+                                            label: root.reading-avatar-label;
                                             bg: root.reading-avatar-bg;
                                             fg: root.reading-avatar-fg;
                                         }
@@ -1547,6 +1625,7 @@ export component Desktop inherits Window {
                                             photo: root.reading-avatar-photo;
                                             has-photo: root.reading-has-avatar-photo;
                                             initials: root.reading-avatar-initials;
+                                            label: root.reading-avatar-label;
                                             bg: root.reading-avatar-bg;
                                             fg: root.reading-avatar-fg;
                                         }
@@ -2103,46 +2182,20 @@ export component Desktop inherits Window {
                     VerticalLayout{spacing:8px;alignment:start;
                         for field[i] in root.fields: VerticalLayout{spacing:3px;
                             Label{text:field.label;color:Colors.body;height:20px;}
-                            if root.form == "New message" && i < 3 && root.recipient-chips.length > 0: HorizontalLayout { spacing: 5px; alignment: root.rtl ? end : start;
-                                for chip in root.recipient-chips: HorizontalLayout {
-                                    if chip.field-index == i: Rectangle {
-                                        height: 26px;
-                                        border-radius: 13px;
-                                        background: Colors.chip;
-                                        border-width: 1px;
-                                        border-color: Colors.edge;
-                                        HorizontalLayout { padding-left: 3px; padding-right: 6px; spacing: 5px; alignment: start;
-                                            if !root.rtl: VerticalLayout { alignment: center;
-                                                Avatar {
-                                                    size: 20px;
-                                                    photo: chip.avatar-photo;
-                                                    has-photo: chip.has-avatar-photo;
-                                                    initials: chip.avatar-initials;
-                                                    bg: chip.avatar-bg;
-                                                    fg: chip.avatar-fg;
-                                                }
-                                            }
-                                            Text { text: chip.name != "" ? chip.name : chip.address; color: Colors.chip-ink; font-size: 11.5px; vertical-alignment: center; }
-                                            Rectangle { width: 16px; height: 16px; y: 4px; border-radius: 8px;
-                                                background: rc-rm.has-hover ? Colors.hover : transparent;
-                                                Text { text: "×"; color: Colors.muted; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
-                                                accessible-role: button; accessible-label: @tr("Remove {}", chip.address);
-                                                accessible-action-default => { root.remove-recipient(i, chip.address); }
-                                                rc-rm := TouchArea { mouse-cursor: pointer; clicked => { root.remove-recipient(i, chip.address); } }
-                                            }
-                                            if root.rtl: VerticalLayout { alignment: center;
-                                                Avatar {
-                                                    size: 20px;
-                                                    photo: chip.avatar-photo;
-                                                    has-photo: chip.has-avatar-photo;
-                                                    initials: chip.avatar-initials;
-                                                    bg: chip.avatar-bg;
-                                                    fg: chip.avatar-fg;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                            if root.form == "New message" && i == 0 && root.to-chips.length > 0: RecipientChipBar {
+                                chips: root.to-chips;
+                                field-index: 0;
+                                remove(fi, addr) => { root.remove-recipient(fi, addr); }
+                            }
+                            if root.form == "New message" && i == 1 && root.cc-chips.length > 0: RecipientChipBar {
+                                chips: root.cc-chips;
+                                field-index: 1;
+                                remove(fi, addr) => { root.remove-recipient(fi, addr); }
+                            }
+                            if root.form == "New message" && i == 2 && root.bcc-chips.length > 0: RecipientChipBar {
+                                chips: root.bcc-chips;
+                                field-index: 2;
+                                remove(fi, addr) => { root.remove-recipient(fi, addr); }
                             }
                             if field.choices.length==0 && !field.multiline: LineEdit{text:field.value;horizontal-alignment:field.secret ? left : Dir.start;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
                             if root.form == "New message" && root.autocomplete-field == i && root.autocomplete-items.length > 0: Rectangle {
@@ -2166,6 +2219,7 @@ export component Desktop inherits Window {
                                                     photo: sug.avatar-photo;
                                                     has-photo: sug.has-avatar-photo;
                                                     initials: sug.avatar-initials;
+                                                    label: sug.has-avatar-photo ? @tr("Photo of {}", sug.name) : @tr("Initials for {}", sug.name);
                                                     bg: sug.avatar-bg;
                                                     fg: sug.avatar-fg;
                                                 }
@@ -2180,6 +2234,7 @@ export component Desktop inherits Window {
                                                     photo: sug.avatar-photo;
                                                     has-photo: sug.has-avatar-photo;
                                                     initials: sug.avatar-initials;
+                                                    label: sug.has-avatar-photo ? @tr("Photo of {}", sug.name) : @tr("Initials for {}", sug.name);
                                                     bg: sug.avatar-bg;
                                                     fg: sug.avatar-fg;
                                                 }
@@ -2208,6 +2263,7 @@ export component Desktop inherits Window {
                                 photo: root.contact-photo-preview;
                                 has-photo: root.contact-has-photo;
                                 initials: root.contact-photo-initials;
+                                label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
                             }
                             HorizontalLayout { spacing: 6px; alignment: center;
                                 Action { text: @tr("Choose photo"); trigger => { root.pick-contact-photo(true); } }
@@ -2218,6 +2274,7 @@ export component Desktop inherits Window {
                                 photo: root.contact-photo-preview;
                                 has-photo: root.contact-has-photo;
                                 initials: root.contact-photo-initials;
+                                label: root.contact-has-photo ? @tr("Contact photo") : @tr("Contact initials");
                             }
                         }
                         if root.form-attach: VerticalLayout {spacing:5px;

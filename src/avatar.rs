@@ -60,23 +60,10 @@ pub enum AvatarSource {
 /// Optional brand-logo lookup hook (tier 3, between organisation directory photo and initials).
 /// Receives `(account, normalized_address, policy)` so the implementation can enforce
 /// picture policy and `AuthorshipVerdict::Signed` before returning any brand logo.
+/// Left unwired (`None`) until `t3/sender-logos` merges and exports its per-message
+/// gated `verified_logo_for(...)` entry point.
 pub type BrandLogoLookup =
     Arc<dyn Fn(&str, &str, &AvatarPolicy) -> Option<DecodedAvatar> + Send + Sync>;
-
-/// Production brand-logo lookup wired into `AvatarLoader` in `main.rs`.
-/// Coordinates with `t3/sender-logos` (`bimi.rs`): reads any verified logo persisted
-/// in the encrypted store only when `policy.allows_photo()` (`AuthorshipVerdict::Signed`,
-/// not suspicious, not on hold). Never performs unverified lookups.
-pub fn default_brand_logo_lookup(store: Arc<Store>) -> BrandLogoLookup {
-    Arc::new(move |account: &str, address: &str, policy: &AvatarPolicy| {
-        if !policy.allows_photo() {
-            return None;
-        }
-        let domain = pictures::address_domain(address)?;
-        let raw = store.cached_brand_logo(account, &domain).ok()??;
-        decode_photo(&raw).ok()
-    })
-}
 
 /// Picture-policy context passed with an avatar request so junk, suspicious, unverified,
 /// and blocked-picture senders never trigger remote photo fetches or show cached photos.
@@ -109,11 +96,10 @@ impl AuthorshipVerdict {
             return Self::Signed;
         }
         match a {
-            pictures::Authorship::Signed(_) => Self::Signed,
             pictures::Authorship::PathOnly { .. } => Self::PathOnly,
             pictures::Authorship::ForeignTenant { .. } => Self::ForeignTenant,
             pictures::Authorship::Failed => Self::Failed,
-            pictures::Authorship::Unknown => Self::Unknown,
+            pictures::Authorship::Signed(_) | pictures::Authorship::Unknown => Self::Unknown,
         }
     }
 
@@ -634,6 +620,15 @@ pub fn is_same_tenant_sender(config: &Value, sender_email: &str) -> bool {
         if sender_domain.eq_ignore_ascii_case(&account_domain) {
             return true;
         }
+    }
+    if config["tenant"]["domains"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|d| d.trim().eq_ignore_ascii_case(&sender_domain))
+    {
+        return true;
     }
     config["tenantDomains"]
         .as_array()
@@ -1698,8 +1693,11 @@ impl AvatarLoader {
             let gen = st.gen;
             let cur_pv = st.purged_accounts.get(account).copied().unwrap_or(0);
 
-            // Collapse duplicate addresses conservatively (strictest policy wins),
-            // preserving first-seen display priority order.
+            // Decide fetch eligibility per displayed slot: if ANY visible slot for an
+            // address allows a photo, let the fetch proceed (preferring a slot whose
+            // folder permits remote lookup); each displayed slot is individually
+            // re-gated by `Workspace::resolve_ui_avatar` / `apply_avatar_with_ts`.
+            // Only when EVERY visible slot denies photos does the address stay denied.
             let mut merged: Vec<(String, String, AvatarPolicy)> = Vec::new();
             let mut index_by_addr: HashMap<String, usize> = HashMap::new();
             for req in entries {
@@ -1711,8 +1709,32 @@ impl AvatarLoader {
                     continue;
                 }
                 if let Some(&idx) = index_by_addr.get(&norm) {
-                    let merged_policy = merged[idx].2.merge_conservative(&req.policy);
-                    merged[idx].2 = merged_policy;
+                    let cur = &merged[idx].2;
+                    let cur_ok = cur.allows_photo();
+                    let new_ok = req.policy.allows_photo();
+                    let chosen = match (cur_ok, new_ok) {
+                        (true, false) => cur.clone(),
+                        (false, true) => req.policy.clone(),
+                        (false, false) => cur.merge_conservative(&req.policy),
+                        (true, true) => {
+                            let cur_junk = pictures::is_junk_folder(
+                                &cur.folder,
+                                &cur.folder_role,
+                                pictures::ReceivingProvider::Generic,
+                            );
+                            let new_junk = pictures::is_junk_folder(
+                                &req.policy.folder,
+                                &req.policy.folder_role,
+                                pictures::ReceivingProvider::Generic,
+                            );
+                            if cur_junk && !new_junk {
+                                req.policy.clone()
+                            } else {
+                                cur.clone()
+                            }
+                        }
+                    };
+                    merged[idx].2 = chosen;
                 } else {
                     index_by_addr.insert(norm.clone(), merged.len());
                     merged.push((norm, req.name.clone(), req.policy.clone()));

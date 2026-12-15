@@ -1674,10 +1674,14 @@ fn carddav_contact_photo(
                 }
                 CardDavDiscovery::Malformed => return Ok(CardDavOutcome::Malformed),
                 CardDavDiscovery::Absent => {
+                    config["carddavDiscoveredFor"] = json!(cache_for);
+                    config["carddavRediscoveredAt"] = json!(now);
+                    config["carddavDiscoverFailedAt"] = json!(now);
                     let _ = io.emit(&json!({"credentials":{
                         "carddavDiscoveredUrl": null,
-                        "carddavDiscoveredFor": null,
-                        "carddavRediscoveredAt": now
+                        "carddavDiscoveredFor": cache_for,
+                        "carddavRediscoveredAt": now,
+                        "carddavDiscoverFailedAt": now
                     }}));
                     return Ok(CardDavOutcome::CollectionMissing);
                 }
