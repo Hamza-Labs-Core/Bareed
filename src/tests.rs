@@ -18510,3 +18510,15 @@ fn seed_legacy_profile_for_frame_capture() {
         .unwrap();
     assert!(!root.join("theme.txt").exists());
 }
+
+/// Run in its own test process so winit owns a fresh event loop. Host color
+/// preference is test-only, never written to the user's Windows settings.
+#[cfg(windows)]
+#[test]
+fn native_legacy_profile_frames() {
+    let Some(root) = std::env::var_os("BAREED_FRAME_PROFILE") else { return };
+    let path = std::path::Path::new(&root);
+    assert!(path.starts_with(std::env::temp_dir()) && !path.join("theme.txt").exists());
+    let lang = std::env::var_os("BAREED_FRAME_LANG").unwrap();
+    crate::start_with_args(["--data-dir".into(), root, "--lang".into(), lang].into_iter()).unwrap();
+}

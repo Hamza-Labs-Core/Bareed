@@ -50,7 +50,7 @@ pub fn format_status(state: &StatusState) -> String {
         StatusState::Closing => {
             crate::i18n::tr("Closing Bareed to finish the update...").to_owned()
         }
-        StatusState::Failed(e) => crate::i18n::tr1("Update failed. {}", e),
+        StatusState::Failed(e) => crate::i18n::tr1("Update failed. {}", &crate::i18n::tr_str(e)),
     }
 }
 
@@ -90,6 +90,8 @@ struct Envelope {
 }
 #[derive(Deserialize)]
 struct Manifest {
+    #[serde(default)]
+    published: Option<u64>,
     version: String,
     assets: HashMap<String, Asset>,
 }
@@ -112,7 +114,41 @@ fn bytes<const N: usize>(s: &str) -> Result<[u8; N]> {
     }
     Ok(out)
 }
-fn verify(data: &[u8], key: &VerifyingKey, current: &str) -> Result<Option<Update>> {
+// The cache is per profile. Serialize comparison and atomic publication even
+// when two checks overlap across process boundaries.
+fn remember_release(cache: &std::path::Path, version: &Version, published: u64) -> Result<()> {
+    crate::security::directory(cache)?;
+    let path = cache.join("release-watermark");
+    let lock = cache.join("release.lock");
+    let mut options = fs::File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    crate::security::nofollow(&mut options, &lock)?;
+    let lock = options.open(lock)?;
+    crate::security::private_file(&lock)?;
+    lock.try_lock()?;
+    if crate::security::plain(&path, false)? {
+        let mut options = fs::File::options();
+        options.read(true);
+        crate::security::nofollow(&mut options, &path)?;
+        let file = options.open(&path)?;
+        crate::security::private_file(&file)?;
+        let (last, time): (String, u64) = serde_json::from_reader(file.take(512))?;
+        let last = Version::parse(&last)?;
+        if version < &last || published < time {
+            return Err(crate::i18n::tr("Outdated release information").into());
+        }
+        if version == &last && published == time { return Ok(()); }
+    }
+    let mut out = tempfile::NamedTempFile::new_in(cache)?;
+    serde_json::to_writer(&mut out, &(version.to_string(), published))?;
+    out.as_file().sync_all()?;
+    out.persist(path)?;
+    Ok(())
+}
+
+fn verify(data: &[u8], key: &VerifyingKey, current: &str, cache: &std::path::Path) -> Result<Option<Update>> {
     let envelope: Envelope = serde_json::from_slice(data)?;
     key.verify_strict(
         envelope.body.as_bytes(),
@@ -132,7 +168,16 @@ fn verify(data: &[u8], key: &VerifyingKey, current: &str) -> Result<Option<Updat
     if !(1..=100 * 1024 * 1024).contains(&asset.size) {
         return Err(crate::i18n::tr("Invalid installer size").into());
     }
-    Ok((version > Version::parse(current)?).then_some(Update { version, asset }))
+    let current = Version::parse(current)?;
+    // The last pre-timestamp feed may only confirm the already installed
+    // release. Once a dated feed has been seen it can never supersede it.
+    let published = match manifest.published {
+        Some(t) if t > 0 => t,
+        None if version == current && version == Version::new(0, 6, 33) => 0,
+        _ => return Err(crate::i18n::tr("Missing release publication time").into()),
+    };
+    remember_release(cache, &version, published)?;
+    Ok((version > current).then_some(Update { version, asset }))
 }
 #[cfg(test)]
 thread_local! {
@@ -147,10 +192,7 @@ fn get(url: &str, seconds: u64) -> Result<impl Read> {
         .into();
     Ok(agent.get(url).call()?.into_body().into_reader())
 }
-fn check() -> Result<Option<Update>> {
-    check_from(CURRENT)
-}
-fn check_from(current: &str) -> Result<Option<Update>> {
+fn check_from(current: &str, cache: &std::path::Path) -> Result<Option<Update>> {
     let mut data = vec![];
     let source = (
         FEED.to_owned(),
@@ -168,7 +210,7 @@ fn check_from(current: &str) -> Result<Option<Update>> {
     if data.len() > 65536 {
         return Err(crate::i18n::tr("Release information too large").into());
     }
-    verify(&data, &source.1, current)
+    verify(&data, &source.1, current, cache)
 }
 fn stage(reader: impl Read, asset: &Asset, folder: &std::path::Path) -> Result<tempfile::TempPath> {
     crate::security::directory(folder)?;
@@ -222,20 +264,6 @@ fn download(release: Update, cache: PathBuf) -> Result<Ready> {
     })
 }
 
-#[cfg(windows)]
-fn resolved(file: &fs::File) -> Result<PathBuf> {
-    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
-    let mut buf = vec![0u16; 32768];
-    let n = unsafe {
-        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
-    } as usize;
-    if n == 0 || n >= buf.len() {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(std::ffi::OsString::from_wide(&buf[..n]).into())
-}
-
 impl Ready {
     fn with_verified<T>(&self, run: impl FnOnce(&std::path::Path) -> Result<T>) -> Result<T> {
         let cache = self
@@ -245,33 +273,18 @@ impl Ready {
         if !crate::security::plain(cache, true)? {
             return Err(crate::i18n::tr("Missing update directory").into());
         }
-        let mut options = fs::File::options();
-        options.read(true);
         #[cfg(windows)]
-        let (_directory, canonical) = {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::*;
-            let canonical = cache.canonicalize()?;
-            // Deny DELETE sharing on the directory as well as the executable.
-            let dir = fs::File::options()
-                .read(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(cache)?;
-            if crate::security::is_reparse_point(&dir.metadata()?) || resolved(&dir)? != canonical {
-                return Err(crate::i18n::tr("Unsafe update directory").into());
-            }
-            options
-                .share_mode(FILE_SHARE_READ)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-            (dir, canonical)
-        };
+        let (_directory, mut file, exe) = crate::install_paths::open_image(&self.path)
+            .map_err(|e| crate::i18n::tr_str(&e.to_string()))?;
         #[cfg(unix)]
-        {
+        let file = {
             use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
-        }
-        let mut file = options.open(&self.path)?;
+            fs::File::options().read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(&self.path)?
+        };
+        #[cfg(target_os = "macos")]
+        let mut file = file;
         crate::security::private_file(&file)?;
         #[cfg(unix)]
         {
@@ -280,15 +293,21 @@ impl Ready {
                 return Err(crate::i18n::tr("Unsafe installer permissions").into());
             }
         }
-        #[cfg(windows)]
-        let exe = {
-            let path = resolved(&file)?;
-            if path.parent() != Some(canonical.as_path())
-                || crate::security::is_reparse_point(&file.metadata()?)
-            {
-                return Err(crate::i18n::tr("Unsafe installer path").into());
+        #[cfg(target_os = "linux")]
+        let mut file = {
+            use std::{io::Seek, os::fd::{AsRawFd, FromRawFd}};
+            // Seal the copy before hashing so even an already-open writer
+            // to the staged file cannot affect the image passed to exec.
+            let fd = unsafe { libc::memfd_create(c"BareedSetup".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+            if fd < 0 { return Err(std::io::Error::last_os_error().into()); }
+            let mut image = unsafe { fs::File::from_raw_fd(fd) };
+            std::io::copy(&mut file.take(self.asset.size + 1), &mut image)?;
+            let seals = libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+            if unsafe { libc::fcntl(image.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+                return Err(std::io::Error::last_os_error().into());
             }
-            path
+            image.rewind()?;
+            image
         };
         #[cfg(target_os = "linux")]
         let exe = {
@@ -296,7 +315,10 @@ impl Ready {
             PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
         };
         #[cfg(target_os = "macos")]
+        // macOS lacks sealed memfd execution. A new 0700 directory limits
+        // exposure, but a same-uid writer could still race hash and exec.
         let private = tempfile::Builder::new()
+            .prefix("BareedSetup-")
             .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .tempdir()?;
         #[cfg(target_os = "macos")]
@@ -320,7 +342,13 @@ impl Ready {
         {
             return Err(crate::i18n::tr("Installer verification failed").into());
         }
-        run(&exe)
+        let result = run(&exe);
+        #[cfg(target_os = "macos")]
+        if result.is_ok() {
+            // The supervisor needs its image until the worker starts.
+            let _ = private.keep();
+        }
+        result
     }
 
     fn spawn(self, configure: impl FnOnce(&mut Command)) -> Result<std::process::Child> {
@@ -328,6 +356,7 @@ impl Ready {
             let mut cmd = Command::new(exe);
             cmd.arg("--update").current_dir(std::env::temp_dir());
             configure(&mut cmd);
+            cmd.arg(format!("{}:{}", self.asset.sha256, self.asset.size));
             Ok(cmd.spawn()?)
         })?;
         #[cfg(windows)]
@@ -409,6 +438,7 @@ fn finish(
                     })
                     .is_err()
                 {
+                    ui.set_available("".into());
                     ui.set_profile_loaded(false);
                     ui.set_profile_error(reason.clone().into());
                     blocked(&ui, StatusState::Failed(reason));
@@ -438,6 +468,10 @@ fn restart(ui: &Desktop, saving: bool, failures: usize, started: std::time::Inst
     };
     match action {
         BeforeRestart::Launch => {
+            if crate::DB.with(|d| d.borrow().is_none()) {
+                blocked(ui, StatusState::Blocked);
+                return;
+            }
             let Some(ready) = STAGED.with(|s| s.borrow_mut().take()) else {
                 crate::UPDATING.store(false, std::sync::atomic::Ordering::Release);
                 ui.set_update_busy(false);
@@ -524,7 +558,7 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf, failed: bool) {
                 clean(&cache);
             }
             let result = (|| -> Result<Option<Ready>> {
-                let Some(release) = check()? else {
+                let Some(release) = check_from(CURRENT, &cache)? else {
                     return Ok(None);
                 };
                 let _ = weak
@@ -598,6 +632,57 @@ mod tests {
     use serde_json::json;
     static RESTART_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[test]
+    fn restart_without_workspace_preserves_verified_setup() {
+        let _serial = RESTART_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = Desktop::new().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let asset = Asset { size: 4, sha256: format!("{:x}", Sha256::digest(b"test")) };
+        let path = stage(&b"test"[..], &asset, &temp.path().join("updates")).unwrap();
+        STAGED.with(|s| *s.borrow_mut() = Some(Ready { version: "1.0.0".into(), path, asset }));
+        restart(&ui, false, crate::SAVE_FAILURES.load(std::sync::atomic::Ordering::Acquire), std::time::Instant::now());
+        assert!(STAGED.with(|s| s.borrow_mut().take()).is_some());
+    }
+
+    #[test]
+    fn arabic_setup_errors_are_translated() {
+        let _lang = crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        for reason in ["Timed out waiting for Bareed to close.", "A newer version is already installed.",
+            "Setup stopped unexpectedly.", "Unexpected installation directory",
+            "Existing folder is not managed by Bareed Setup", "Installer payload version mismatch"] {
+            assert!(!format_status(&StatusState::Failed(reason.into())).contains(reason));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sealed_setup_executes_verified_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = fs::read("/bin/true").unwrap();
+        let asset = Asset { size: data.len() as u64, sha256: format!("{:x}", Sha256::digest(&data)) };
+        let path = stage(&data[..], &asset, &dir.path().join("updates")).unwrap();
+        let ready = Ready { version: "1.0.0".into(), path, asset };
+        ready.with_verified(|exe| {
+            assert!(fs::OpenOptions::new().write(true).open(exe)?.set_len(0).is_err());
+            assert!(Command::new(exe).status()?.success());
+            Ok(())
+        }).unwrap();
+        assert!(ready.spawn(|_| {}).unwrap().wait().unwrap().success());
+    }
+
+    #[test]
+    fn signed_release_watermark_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let remember = |v, t| remember_release(dir.path(), &Version::parse(v).unwrap(), t);
+        remember("1.2.0", 123).unwrap();
+        remember("1.2.0", 123).unwrap();
+        assert!(remember("1.1.9", 124).is_err());
+        assert!(remember("1.3.0", 122).is_err());
+        remember("1.3.0", 125).unwrap();
+        assert!(remember("1.2.0", 123).is_err());
+    }
+
+    #[test]
     fn local_signed_release_uses_one_manifest() {
         use std::net::TcpListener;
         let temp = tempfile::tempdir().unwrap();
@@ -609,7 +694,7 @@ mod tests {
             .unwrap()
             .unwrap_or_else(|| b"test".to_vec());
         let key = SigningKey::from_bytes(&[24; 32]);
-        let body = json!({"version":"0.6.31","assets":{(TARGET):{"size":payload.len(),"sha256":format!("{:x}",Sha256::digest(&payload))}}}).to_string();
+        let body = json!({"published":123,"version":"0.6.31","assets":{(TARGET):{"size":payload.len(),"sha256":format!("{:x}",Sha256::digest(&payload))}}}).to_string();
         let signature: String = key
             .sign(body.as_bytes())
             .to_bytes()
@@ -638,7 +723,7 @@ mod tests {
             }
         });
         TEST_SOURCE.with(|v| *v.borrow_mut() = Some((base, key.verifying_key())));
-        let ready = download(check_from("0.6.30").unwrap().unwrap(), temp.path().join("updates")).unwrap();
+        let ready = download(check_from("0.6.30", &temp.path().join("updates")).unwrap().unwrap(), temp.path().join("updates")).unwrap();
         TEST_SOURCE.with(|v| *v.borrow_mut() = None);
         server.join().unwrap();
         assert_eq!(ready.version, "0.6.31");
@@ -651,7 +736,7 @@ mod tests {
             fs::write(installed.join(".bareed-version"), "0.6.30").unwrap();
             let mut child = ready
                 .spawn(|cmd| {
-                    cmd.env("LOCALAPPDATA", root.join("Local"))
+                    cmd.args(["en", "Dark"]).env("LOCALAPPDATA", root.join("Local"))
                         .env("APPDATA", root.join("Roaming"));
                 })
                 .unwrap();
@@ -778,7 +863,7 @@ mod tests {
     fn verifies_signature_version_target_and_installer() {
         let key = SigningKey::from_bytes(&[42; 32]);
         let sign = |target: &str| {
-            let body=json!({"version":"0.4.0","assets":{(target):{"size":4,"sha256":format!("{:x}",Sha256::digest(b"test"))}}}).to_string();
+            let body=json!({"published":123,"version":"0.4.0","assets":{(target):{"size":4,"sha256":format!("{:x}",Sha256::digest(b"test"))}}}).to_string();
             let signature: String = key
                 .sign(body.as_bytes())
                 .to_bytes()
@@ -788,7 +873,8 @@ mod tests {
             serde_json::to_vec(&json!({"body":body,"signature":signature})).unwrap()
         };
         let data = sign(TARGET);
-        let verify_at = |d: &[u8], v: &str| verify(d, &key.verifying_key(), v);
+        let cache = tempfile::tempdir().unwrap();
+        let verify_at = |d: &[u8], v: &str| verify(d, &key.verifying_key(), v, cache.path());
         assert!(verify_at(&data, "0.4.0").unwrap().is_none());
         assert!(verify_at(&data, "1.0.0").unwrap().is_none());
         assert!(verify_at(&sign("other"), "0.3.0").is_err());

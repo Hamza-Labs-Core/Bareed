@@ -111,3 +111,47 @@ pub fn plain(path: &Path, directory: bool) -> bool {
         meta.is_file()
     }
 }
+
+#[cfg(windows)]
+fn resolved(file: &fs::File) -> io::Result<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(std::ffi::OsString::from_wide(&buf[..n]).into())
+}
+
+/// Both desktop and supervisor pin the image and its directory through
+/// CreateProcess. Never execute the caller's unresolved path.
+#[cfg(windows)]
+pub fn open_image(path: &Path) -> io::Result<(fs::File, fs::File, PathBuf)> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let parent = path.parent().ok_or_else(|| io::Error::other("Missing update directory"))?;
+    let canonical = parent.canonicalize()?;
+    let dir = fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(parent)?;
+    if dir.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || resolved(&dir)? != canonical {
+        return Err(io::Error::other("Unsafe update directory"));
+    }
+    let file = fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let exe = resolved(&file)?;
+    if exe.parent() != Some(canonical.as_path())
+        || file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(io::Error::other("Unsafe installer path"));
+    }
+    Ok((dir, file, exe))
+}

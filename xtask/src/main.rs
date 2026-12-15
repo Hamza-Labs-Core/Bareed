@@ -331,6 +331,37 @@ fn test_setup(target: &str) -> Result {
             return Err(format!("{} is not executable", app.display()).into());
         }
     }
+    #[cfg(unix)]
+    {
+        // Exercise supervisor and worker without opening a real mailbox.
+        use std::os::unix::fs::PermissionsExt;
+        fs::remove_file(&app)?;
+        fs::write(&app, b"#!/bin/sh\nprintf '%s' \"$1\" > \"$HOME/relaunched\"\n")?;
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o700))?;
+        fs::write(assets.join(".bareed-version"), "999.0.0")?;
+        let expected = format!("{}:{}", sha256(&setup)?, fs::metadata(&setup)?.len());
+        let mut child = Command::new(&setup)
+            .args(["--update", "ar", "Dark", &expected])
+            .env("HOME", h).env("XDG_DATA_HOME", h.join(".local/share"))
+            .spawn()?;
+        let start = Instant::now();
+        loop {
+            if start.elapsed() > Duration::from_secs(20) {
+                return Err("Automatic setup did not exit and relaunch after downgrade refusal".into());
+            }
+            if let Some(status) = child.try_wait()? {
+                if status.success() { return Err("Setup accepted a downgrade".into()); }
+                if fs::read_to_string(h.join("relaunched")).as_deref().ok() == Some("--update-failed") {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let base = if target == "macos-arm64" { h.join("Applications") } else { h.join(".local/opt/Bareed") };
+        if fs::read_to_string(base.join(".bareed-update-failed"))? != "A newer version is already installed." {
+            return Err("Automatic setup did not reach the version check".into());
+        }
+    }
     println!("setup installed {version} twice");
     Ok(())
 }
@@ -519,7 +550,8 @@ fn manifest(dir: &Path, version: &str) -> Result<String> {
         }
         assets.insert(t.into(), serde_json::json!({"sha256": sha256(&file)?, "size": size}));
     }
-    Ok(serde_json::json!({"version": version, "assets": assets}).to_string())
+    let published = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    Ok(serde_json::json!({"version": version, "published": published, "assets": assets}).to_string())
 }
 
 fn public_key(path: &str) -> Result<VerifyingKey> {
@@ -753,6 +785,7 @@ mod tests {
             fs::write(dir.path().join(format!("BareedSetup-{v}-{t}{}", exe(t))), t).unwrap();
         }
         let body = manifest(dir.path(), v).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["published"].as_u64().unwrap() > 0);
         let feed = dir.path().join("feed.json");
         let sig = hex(&key.sign(body.as_bytes()).to_bytes());
         fs::write(&feed, serde_json::json!({"body": body, "signature": sig}).to_string()).unwrap();

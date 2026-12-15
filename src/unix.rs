@@ -28,6 +28,7 @@ pub fn chrome(ui: &Desktop, action: &str) {
     use ResizeDirection::*;
     match action {
         "close" => {
+            if ui.get_restarting() { return; }
             if !ui.get_form().is_empty() && !ui.get_busy() {
                 crate::close_hint(ui);
             } else {
@@ -114,6 +115,20 @@ fn build_tray(weak: slint::Weak<Desktop>) -> Result<TrayHandles> {
 #[cfg(target_os = "linux")]
 pub static GTK_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub fn sync_theme(ui: &Desktop) {
+    if let Some(Some(theme)) = ui.window().with_winit_window(|w| {
+        // Release the startup hint so native appearance changes are observed.
+        w.set_theme(None);
+        w.theme()
+    }) {
+        let dark = theme == Theme::Dark;
+        SYSTEM_DARK.with(|c| c.set(dark));
+        if ui.get_theme_mode() == "System" && ui.get_dark() != dark {
+            apply_theme(ui, "System");
+        }
+    }
+}
+
 pub fn install(ui: &Desktop) -> Timer {
     let weak = ui.as_weak();
     #[cfg(target_os = "linux")]
@@ -148,13 +163,7 @@ pub fn install(ui: &Desktop) -> Timer {
                 t.sync_lang();
             }
         }
-        if let Some(Some(theme)) = ui.window().with_winit_window(|w| w.theme()) {
-            let dark = theme == Theme::Dark;
-            SYSTEM_DARK.with(|c| c.set(dark));
-            if ui.get_theme_mode() == "System" && ui.get_dark() != dark {
-                apply_theme(&ui, "System");
-            }
-        }
+        if ui.get_theme_mode() == "System" { sync_theme(&ui); }
     });
     timer
 }

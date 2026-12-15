@@ -71,34 +71,69 @@ fn apply_update(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
 fn supervisor_present(mut pipe: impl std::io::Write) -> bool {
     pipe.write_all(b"finished\n").and_then(|_| pipe.flush()).is_ok()
 }
 
-fn supervise(dir: &std::path::Path) -> Result<()> {
+fn image_digest(file: &mut std::fs::File) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let size = std::io::copy(file, &mut digest)?;
+    Ok(format!("{:x}:{size}", digest.finalize()))
+}
+
+fn with_worker_image<T>(
+    exe: &std::path::Path,
+    expected: &str,
+    spawn: impl FnOnce(&std::path::Path) -> Result<T>,
+) -> Result<T> {
     #[cfg(windows)]
-    {
-        // Keep the window and recovery guard outside the process doing the swap.
-        let output = Command::new(env::current_exe()?)
-            .arg("--apply-update")
-            .output()?;
-        if !output.status.success() {
-            let message = String::from_utf8_lossy(&output.stderr);
-            let message = message.trim().trim_start_matches("Bareed Setup failed. ");
-            return Err(if message.is_empty() {
-                "Setup stopped unexpectedly."
-            } else {
-                message
-            }
-            .to_owned()
-            .into());
-        }
-        let _ = dir;
-        Ok(())
+    let (_directory, mut file, exe) = paths::open_image(exe)?;
+    #[cfg(unix)]
+    let mut file = std::fs::File::open(exe)?;
+    if image_digest(&mut file)? != expected {
+        return Err("Installer verification failed".into());
     }
-    #[cfg(not(windows))]
-    apply_update(dir)
+    spawn(exe.as_ref())
+}
+
+fn supervise() -> Result<()> {
+    // /proc/self/exe still names the sealed image after staging is unlinked.
+    #[cfg(target_os = "linux")]
+    let exe = std::path::PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let exe = env::current_exe()?;
+    let expected = env::args().nth(4).ok_or("Installer verification failed")?;
+    let child = with_worker_image(&exe, &expected, |image| {
+        Ok(Command::new(image).arg("--apply-update")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()).spawn()?)
+    });
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = exe.parent().filter(|p| {
+        child.is_ok()
+            && exe.file_name().is_some_and(|n| n == "BareedSetup")
+            && p.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"BareedSetup-"))
+            && p.parent().is_some_and(|parent| env::temp_dir().canonicalize().is_ok_and(|tmp| parent == tmp))
+    }) {
+        let _ = std::fs::remove_file(&exe);
+        let _ = std::fs::remove_dir(dir);
+    }
+    worker_result(child?)
+}
+
+fn worker_result(child: std::process::Child) -> Result<()> {
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        let message = message.trim().trim_start_matches("Bareed Setup failed. ");
+        return Err(if message.is_empty() {
+            "Setup stopped unexpectedly."
+        } else {
+            message
+        }.to_owned().into());
+    }
+    Ok(())
 }
 
 fn start() -> Result<()> {
@@ -118,7 +153,14 @@ fn start() -> Result<()> {
         }
         return Ok(());
     }
-    #[cfg(windows)]
+    #[cfg(unix)]
+    if mode == "--launch" {
+        let lock = paths::lock(&dir)?;
+        lock.try_lock_shared()?;
+        install::recover(&dir)?;
+        Command::new(paths::executable(&dir)).spawn()?;
+        return Ok(());
+    }
     if mode == "--apply-update" {
         let result = apply_update(&dir);
         // The progress window normally owns relaunch. If it exited during
@@ -144,6 +186,7 @@ fn start() -> Result<()> {
         window_theme::system_dark()
     };
     window_theme::select(dark)?;
+    window_theme::register_arabic();
     let ui = Setup::new()?;
     ui.set_dark(dark);
     #[cfg(windows)]
@@ -159,13 +202,14 @@ fn start() -> Result<()> {
         #[cfg(windows)]
         center(&ui);
         ui.show()?;
-        let target = dir.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new().spawn(move || {
-            let result = std::panic::catch_unwind(|| supervise(&target).map_err(|e| e.to_string()))
+            let result = std::panic::catch_unwind(|| supervise().map_err(|e| e.to_string()))
                 .unwrap_or_else(|_| Err("Setup stopped unexpectedly.".into()));
             let _ = tx.send(result);
-            let _ = slint::quit_event_loop();
+            // A direct quit before run_event_loop starts targets the previous
+            // winit generation. Queue it on the loop that owns this window.
+            let _ = slint::invoke_from_event_loop(|| { let _ = slint::quit_event_loop(); });
         })?;
         slint::run_event_loop()?;
         let result = rx.recv()?;
@@ -361,4 +405,57 @@ fn main() {
         eprintln!("Bareed Setup failed. {e}");
         std::process::exit(1);
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn worker_rejects_replaced_setup_before_spawn() {
+    if let Some(marker) = env::var_os("BAREED_STUB_MARKER") {
+        assert!(std::path::Path::new(&marker).starts_with(env::temp_dir()));
+        std::fs::write(marker, b"unexpected").unwrap();
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let exe = temp.path().join("setup.exe");
+    std::fs::write(&exe, b"original").unwrap();
+    let expected = image_digest(&mut std::fs::File::open(&exe).unwrap()).unwrap();
+    let marker = temp.path().join("started");
+    std::fs::rename(&exe, temp.path().join("original")).unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    let result = with_worker_image(&exe, &expected, |image| {
+        Ok(Command::new(image)
+            .args(["--exact", "worker_rejects_replaced_setup_before_spawn"])
+            .env("BAREED_STUB_MARKER", &marker).status()?)
+    });
+    assert_eq!(result.unwrap_err().to_string(), "Installer verification failed");
+    assert!(!marker.exists());
+}
+
+#[test]
+fn setup_registers_arabic_glyphs() {
+    i_slint_backend_testing::init_no_event_loop();
+    assert!(window_theme::register_arabic());
+}
+
+#[cfg(windows)]
+#[test]
+fn interrupted_update_relaunches_managed_desktop() {
+    // Optional integration fixture: use a real, isolated install and exit the
+    // worker at the rename checkpoint. No shipping interrupt switch.
+    if env::var_os("BAREED_TEST_INTERRUPTED_UPDATE").is_none() { return; }
+    let dir = paths::destination().unwrap();
+    assert!(dir.starts_with(env::temp_dir()));
+    let root = dir.parent().unwrap();
+    let next = root.join("next");
+    std::fs::create_dir(&next).unwrap();
+    std::fs::write(install::marker(&next), VERSION).unwrap();
+    std::fs::write(paths::executable(&next), b"unused").unwrap();
+    let child = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "install::tests::abrupt_exit_during_swap_restores_managed_app"])
+        .env("BAREED_TEST_SWAP_ROOT", root)
+        .stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let reason = worker_result(child).unwrap_err().to_string();
+    assert_eq!(reason, "Setup stopped unexpectedly.");
+    assert!(!dir.exists());
+    Relaunch { dir, armed: true }.launch(Some(&reason)).unwrap();
 }

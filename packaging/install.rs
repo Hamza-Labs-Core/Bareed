@@ -93,9 +93,34 @@ fn switch(
         if previous.try_exists()? {
             settle(&previous, false, hold, || fs::remove_dir_all(&previous))?;
         }
+        #[cfg(target_os = "macos")]
+        {
+            // Finder launches the bundle directly. Atomically exchange the two
+            // bundles so its menu path remains valid even if both processes die.
+            use std::os::unix::ffi::OsStrExt;
+            let a = std::ffi::CString::new(current.as_os_str().as_bytes())?;
+            let b = std::ffi::CString::new(next.as_os_str().as_bytes())?;
+            let exchange = || -> std::io::Result<()> {
+                if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            };
+            exchange()?;
+            hold(current, false, 0);
+            if let Err(e) = register() {
+                exchange()?;
+                return Err(e);
+            }
+            fs::rename(next, &previous)?;
+            return Ok(());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
         // Only this step may stop: the rename either happened or it did not.
         settle(current, true, hold, || fs::rename(current, &previous))?;
         hold(current, false, 0);
+        }
     }
     if let Err(e) = settle(current, false, hold, || fs::rename(next, current)) {
         if upgrade {
@@ -177,6 +202,16 @@ pub fn run_bounded(
         }
     }
     drop(asking);
+    // Only the lock owner can have a live stage. Ignore other names and
+    // redirects, including directory junctions on Windows.
+    for entry in fs::read_dir(base)?.flatten() {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().strip_prefix(b".bareed-stage-").is_some_and(|suffix|
+            suffix.len() == 6 && suffix.iter().all(u8::is_ascii_alphanumeric))
+            && plain(&entry.path(), true) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
     if limit.is_some() { recover(dir)?; }
     if cancelled() {
         return Err("Installation cancelled".into());
@@ -327,8 +362,16 @@ fn register(dir: &Path) -> Result<()> {
     if path.contains(['\n', '\r', '"', '\x60', '$', '\\', '%']) {
         return Err("Unsupported desktop entry path".into());
     }
+    // Keep the recovery launcher outside current, including for memfd installs.
+    use std::os::unix::fs::PermissionsExt;
+    let base = dir.parent().unwrap();
+    let mut launcher = tempfile::NamedTempFile::new_in(base)?;
+    std::io::copy(&mut fs::File::open("/proc/self/exe")?, &mut launcher)?;
+    launcher.as_file().set_permissions(fs::Permissions::from_mode(0o700))?;
+    launcher.persist(base.join(".bareed-recover"))?;
+    let command = base.to_str().ok_or("Invalid installation path")?;
     let file = tempfile::NamedTempFile::new_in(&folder)?;
-    fs::write(file.path(),format!("[Desktop Entry]\nName=Bareed\nType=Application\nExec=\"{path}/Bareed\"\nIcon={path}/logo.png\nCategories=Network;Email;\nTerminal=false\n"))?;
+    fs::write(file.path(),format!("[Desktop Entry]\nName=Bareed\nType=Application\nExec=\"{command}/.bareed-recover\" --launch\nIcon={path}/logo.png\nCategories=Network;Email;\nTerminal=false\n"))?;
     file.persist(folder.join("dev.hamzalabs.bareed.desktop"))?;
     Ok(())
 }
@@ -362,9 +405,9 @@ mod tests {
             .args(["--exact","install::tests::abrupt_exit_during_swap_restores_managed_app"])
             .env(CASE,tmp.path()).status().unwrap();
         assert_eq!(status.code(),Some(71));
-        assert!(!current.exists());
+        assert_eq!(current.exists(), cfg!(target_os = "macos"));
         recover(&current).unwrap();
-        assert_eq!(version(&current).unwrap().to_string(),"0.1.0");
+        assert_eq!(version(&current).unwrap().to_string(), if cfg!(target_os = "macos") { VERSION } else { "0.1.0" });
     }
 
     #[test]
@@ -483,4 +526,21 @@ mod tests {
         assert!(switch(&dir, &next, || Ok(()), &mut |_, _, _| false).is_err());
         assert_eq!(fs::read_to_string(executable(&dir)).unwrap(), "99.0.0");
     }
+}
+
+#[test]
+fn stale_stages_removed_only_under_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let current = root.path().join("current");
+    let stale = root.path().join(".bareed-stage-xQ8a42");
+    fs::create_dir(&stale).unwrap();
+    let unrelated = root.path().join(".bareed-stage-personal-data");
+    fs::create_dir(&unrelated).unwrap();
+    let run = || run_bounded(&current, &[], &AtomicBool::new(false), false, None, |_, _| {});
+    let lock = lock(&current).unwrap();
+    lock.try_lock().unwrap();
+    assert!(run().is_err() && stale.exists());
+    drop(lock);
+    assert!(run().is_err());
+    assert!(!stale.exists() && unrelated.exists());
 }

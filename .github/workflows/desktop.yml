@@ -86,7 +86,10 @@ jobs:
           cargo xtask smoke
       - run: cargo xtask package ${{ matrix.platform }}
       - run: cargo xtask setup ${{ matrix.platform }} --test
-      - run: cargo xtask test-setup ${{ matrix.platform }}
+      - if: runner.os == 'Linux'
+        run: xvfb-run -a cargo xtask test-setup ${{ matrix.platform }}
+      - if: runner.os != 'Linux'
+        run: cargo xtask test-setup ${{ matrix.platform }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.platform }}

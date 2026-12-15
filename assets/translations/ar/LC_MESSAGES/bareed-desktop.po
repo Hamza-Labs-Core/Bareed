@@ -3519,3 +3519,27 @@ msgstr "اختر مجلدًا فارغًا مخصصًا للملف الشخصي.
 
 msgid "Check the profile folder and its permissions."
 msgstr "تحقّق من مجلد الملف الشخصي وأذوناته."
+
+msgid "Timed out waiting for Bareed to close."
+msgstr "انتهت مهلة انتظار إغلاق بريد."
+
+msgid "A newer version is already installed."
+msgstr "هناك إصدار أحدث مثبّت بالفعل."
+
+msgid "Setup stopped unexpectedly."
+msgstr "توقّف برنامج التثبيت بشكل غير متوقع."
+
+msgid "Unexpected installation directory"
+msgstr "مجلد التثبيت غير متوقع"
+
+msgid "Existing folder is not managed by Bareed Setup"
+msgstr "المجلد الحالي لا يديره برنامج تثبيت بريد"
+
+msgid "Installer payload version mismatch"
+msgstr "إصدار ملفات التثبيت غير متطابق"
+
+msgid "Outdated release information"
+msgstr "معلومات الإصدار قديمة"
+
+msgid "Missing release publication time"
+msgstr "وقت نشر الإصدار مفقود"

@@ -565,7 +565,7 @@ export component Desktop inherits Window {
                     hint: root.syncing ? @tr("Syncing this mailbox") : (@tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
                     trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
                 Label { text: root.sync-state; color: Colors.muted; width: root.syncing ? 205px : 110px; overflow: elide; font-size: 11px; vertical-alignment: center; }
-                if root.available != "" || root.update-blocked: Action {
+                if root.profile-loaded && (root.available != "" || root.update-blocked): Action {
                     ribbon: true; width: self.ribbon-width; height: 28px;
                     icon: @image-url("icons/refresh.svg"); selected: true;
                     text: root.restarting ? @tr("Restarting...") : root.available == "" ? @tr("Update failed")
