@@ -2886,6 +2886,8 @@ impl Workspace {
         self.server.seed=None;
         self.server.editor=None;
         ui.set_rule_conflict("".into());
+        ui.set_rule_conflict_mine("".into());
+        ui.set_rule_conflict_server("".into());
         self.fields = fields;
         // Size the dialog to its content: title, actions, fields and an optional body.
         let fields_height: f32 = self
@@ -2923,6 +2925,8 @@ impl Workspace {
         self.server.editor = None;
         self.server.seed=None;
         ui.set_rule_conflict("".into());
+        ui.set_rule_conflict_mine("".into());
+        ui.set_rule_conflict_server("".into());
         self.fields.clear();
         self.editing.clear();
         self.junk_edit = None;
@@ -7797,6 +7801,146 @@ else { deleteheader :last :index 1 "X-Old"; stop; }"#)
         for key in ["Edit server rule","Add condition or action","Reapply my changes","Uses variables","Discard"]{
            assert_ne!(crate::i18n::tr_str(key),key,"{key}");
         }
+    }
+    // ---- Round 4 review repros (Claude + Neon) ----
+    #[test]
+    fn r4_reapply_same_span_server_edit_is_not_silently_dropped(){
+        let mut v=completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        v.w.fields.iter_mut().find(|f|f.value=="old").unwrap().value="mine".into();
+        let _=v.w.submit_server("Save",&v.ui).unwrap().unwrap();
+        let remote=r#"if header :is "Subject" "theirs" { keep; }"#;
+        v.w.server_result("a",Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":remote}]})),&v.ui);
+        if v.w.submit_server("Reapply my changes",&v.ui).is_ok() {
+            let saved=review_save(&mut v);
+            assert!(saved.contains("theirs"),"server edit silently discarded; would save: {saved}");
+        }
+    }
+    #[test]
+    fn r4_mixed_literal_and_variable_survive_edit(){
+        let src=r#"require "variables"; set "bareed_dollar" "$"; if header :is "Subject" "${bareed_dollar}{x} ${y}" {keep;}"#;
+        assert_eq!(crate::server_rules::outcome(&json!({"script":src}),&json!({"ruleHeaders":[["Subject","${x} "]],"ruleHeadersDecoded":true})),Ok(true));
+        let v=completion_editor(src);
+        let shown=v.w.fields.iter().find(|f|f.label.trim()=="Value").unwrap().value.to_string();
+        let out=neon_edit(src,"Value",&format!("{shown}!")).unwrap();
+        assert_eq!(crate::server_rules::outcome(&json!({"script":out}),&json!({"ruleHeaders":[["Subject","${x} !"]]})),Ok(true),"literal ${{x}} became a variable: {out}");
+        let dept_src=r#"require "variables"; set "bareed_dollar" "$"; set "dept" "Sales"; if header :is "Subject" "${dept}/Cost ${bareed_dollar}{x}" {keep;}"#;
+        let mut dv=completion_editor(dept_src);
+        let field=dv.w.fields.iter_mut().find(|f|f.value.contains("Cost")).unwrap();
+        field.value=field.value.replace("Cost","Price").into();
+        let dout=review_save(&mut dv);
+        assert_eq!(crate::server_rules::outcome(&json!({"script":dout}),&json!({"ruleHeaders":[["Subject","Sales/Price ${x}"]]})),Ok(true),"mixed literal broken: {dout}");
+    }
+    #[test]
+    fn r4_other_clients_roundtrip(){
+        for (name,script,old,new) in [
+            ("Roundcube","require [\"fileinto\",\"date\",\"relational\"];\r\n# rule:[spam]\r\nif anyof (header :contains \"subject\" \"SPAM\", currentdate :value \"ge\" \"date\" \"2026-01-01\")\r\n{\r\n\tfileinto \"Junk\";\r\n\tstop;\r\n}\r\n","Junk","Spam"),
+            ("Thunderbird","require [\"fileinto\"];\n\n# Sieve Filter\nif not anyof (address :domain :is \"from\" \"example.test\", not exists \"List-Id\") {\n  fileinto \"Other\";\n}\n","Other","Else"),
+            ("Dovecot","require [\"variables\",\"fileinto\",\"mailbox\"];\nif header :matches \"List-Id\" \"*<*.example.test>*\" {\n  set :lower \"list\" \"${2}\";\n  fileinto :create \"Lists/${list}\";\n}\n","Lists/${list}","L/${list}"),
+            ("Opaque","require [\"vnd.dovecot.pipe\",\"fileinto\"];\r\nif header :is \"X-A\" \"b\" {\r\n  pipe :try \"x\"   [\"a\",\t\"b\"] ;  # c\r\n  fileinto \"F\";\r\n}\r\nforeverypart { if header :contains \"Content-Type\" \"zip\" { break; } }\r\n","F","G"),
+        ]{
+            let mut v=completion_editor(script);
+            let f=v.w.fields.iter_mut().find(|f|f.value==old).unwrap_or_else(||panic!("{name}: missing {old}"));
+            f.value=new.into();
+            assert_eq!(review_save(&mut v),script.replacen(&format!("\"{old}\""),&format!("\"{new}\""),1),"{name}");
+        }
+    }
+    #[test]
+    fn round4_repro_create_conflict_keeps_form_open_and_draft(){
+        let mut v=View::new(false,&[]);
+        v.command("Rules").unwrap();
+        v.run(Lane::List);
+        v.w.server_result("a",Ok(json!({"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":"keep;"}]})),&v.ui);
+        v.run(Lane::List);
+        let i=v.ui.get_rows().iter().position(|r|r.title.starts_with("Server rules")).unwrap();
+        v.w.pick(i,&v.ui).unwrap();
+        v.command("New").unwrap();
+        v.w.fields[0].value="main".into();
+        v.w.fields.iter_mut().find(|f|f.label.trim()=="Value").unwrap().value="important".into();
+        let _=v.w.submit_server("Save",&v.ui).unwrap().unwrap();
+        v.w.server_result("a",Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":"keep;"}]})),&v.ui);
+        assert!(!v.ui.get_form().is_empty(),"create conflict closed form and discarded draft");
+        assert!(v.w.fields.iter().any(|f|f.value=="important"),"draft field lost");
+        assert!(v.ui.get_rule_conflict().to_lowercase().contains("name"),"missing rename prompt: {}",v.ui.get_rule_conflict());
+    }
+    #[test]
+    fn round4_repro_conflict_overlap_offers_load_server_and_keeps_draft(){
+        let mut v=completion_editor(r#"if header :is "Subject" "old" { keep; }"#);
+        v.w.fields.iter_mut().find(|f|f.value=="old").unwrap().value="mine".into();
+        let _=v.w.submit_server("Save",&v.ui).unwrap().unwrap();
+        let remote=r#"if header :is "Subject" "theirs" { keep; }"#;
+        v.w.server_result("a",Ok(json!({"conflict":true,"capabilities":{"sieve":"fileinto"},"rules":[{"id":"main","enabled":true,"script":remote}]})),&v.ui);
+        assert!(v.ui.get_form_actions().iter().any(|s|s=="Load server version"),"missing Load server version action: {:?}",v.ui.get_form_actions().iter().collect::<Vec<_>>());
+        assert!(v.ui.get_rule_conflict_mine().contains("mine"),"side-by-side draft missing");
+        assert!(v.ui.get_rule_conflict_server().contains("theirs"),"side-by-side server version missing");
+        v.w.submit_server("Load server version",&v.ui).unwrap();
+        assert!(v.w.fields.iter().any(|f|f.value=="theirs"),"server version not loaded");
+        assert!(v.ui.get_rule_conflict_mine().contains("mine"),"previous draft not kept available to copy");
+    }
+    #[test]
+    fn round4_repro_date_currentdate_key_lists(){
+        for (src, expect_header) in [
+            (r#"require "date"; if currentdate :is "weekday" ["0","6"] { keep; }"#, false),
+            (r#"require "date"; if date :is "Date" "weekday" ["0","6"] { keep; }"#, true),
+        ] {
+            let v=completion_editor(src);
+            if expect_header {
+                let h=v.w.fields.iter().find(|f|f.value=="Date").unwrap();
+                assert_eq!(h.label.trim(),"Header","{src}");
+            }
+            let dp=v.w.fields.iter().find(|f|f.value_key=="weekday" || f.value=="weekday" || f.value=="Weekday").unwrap();
+            assert_eq!(dp.label.trim(),"Date part","{src}");
+            assert!(dp.choices.row_count()>0,"Date part missing picker: {src}");
+            for k in ["0","6"] {
+                let f=v.w.fields.iter().find(|f|f.value==k).unwrap();
+                assert_eq!(f.label.trim(),"Value","key {k} mislabeled in {src}");
+                assert_eq!(f.choices.row_count(),0,"key {k} got picker in {src}");
+            }
+        }
+    }
+    #[test]
+    fn round4_repro_vacation_unit_switch_and_number_resync(){
+        let mut v=completion_editor(r#"require ["vacation","vacation-seconds"]; vacation :seconds 3600 "out";"#);
+        let unit=v.w.fields.iter().position(|f|f.label.trim()=="Interval unit").unwrap();
+        let num=v.w.fields.iter().position(|f|f.label.trim()=="Interval").unwrap();
+        v.w.edit_field(unit,"Days".into(),&v.ui);
+        v.w.rule_edited(unit as i32,&v.ui);
+        v.w.edit_field(num,"2".into(),&v.ui);
+        v.w.rule_edited(num as i32,&v.ui);
+        assert_eq!(v.ui.get_fields().row_data(num).unwrap().value.as_str(),"2","number field did not resync to UI model");
+        let saved=review_save(&mut v);
+        assert!(saved.contains(":days 2"),"failed switching 3600s -> Days -> 2: {saved}");
+    }
+    #[test]
+    fn round4_repro_fileinto_mailboxexists_uses_variables_clears_choices(){
+        for src in [
+            r#"require ["variables","fileinto"]; fileinto "Archive";"#,
+            r#"require ["variables","mailbox"]; if mailboxexists "Archive" { keep; }"#,
+        ] {
+            let mut v=completion_editor(src);
+            let folder=v.w.fields.iter().position(|f|f.label.trim()=="Folder").unwrap();
+            assert!(v.w.fields[folder].choices.row_count()>0,"expected initial folder choices for {src}");
+            let mode=folder+1;
+            v.w.edit_field(mode,"Uses variables".into(),&v.ui);
+            v.w.rule_edited(mode as i32,&v.ui);
+            assert_eq!(v.w.fields[folder].choices.row_count(),0,"choices not cleared in workspace for {src}");
+            assert_eq!(v.ui.get_fields().row_data(folder).unwrap().choices.row_count(),0,"choices not cleared in UI model for {src}");
+        }
+    }
+    #[test]
+    fn round4_repro_rtl_and_arabic_strings(){
+        let slint=include_str!("ui/desktop.slint");
+        let multi=slint.lines().find(|l|l.contains("field.multiline && !field.advanced")).unwrap();
+        assert!(multi.contains("horizontal-alignment:Dir.start") || multi.contains("horizontal-alignment: Dir.start"),"multiline TextEdit missing Dir.start: {multi}");
+        let err_line=slint.lines().find(|l|l.contains("i==root.rule-error-index")).unwrap();
+        assert!(err_line.contains("horizontal-alignment:Dir.start") || err_line.contains("horizontal-alignment: Dir.start"),"rule-error Label missing Dir.start: {err_line}");
+        let adv=slint.lines().find(|l|l.contains("advanced-code :=")).unwrap();
+        assert!(!adv.contains("Dir.start"),"advanced Sieve code must stay LTR: {adv}");
+        let _lang=crate::i18n::test_support::ScopedLang::new(crate::i18n::Lang::Ar);
+        for key in ["Missing condition separator","Zone","value","count"] {
+            assert_ne!(crate::i18n::tr_str(key),key,"missing Arabic translation for {key}");
+        }
+        let parse_err=crate::server_rules::Script::parse("keep").unwrap_err().to_string();
+        assert!(!parse_err.starts_with("Expected "), "parser Expected message not translated in Arabic: {parse_err}");
     }
     fn completion_editor(script:&str)->View {completion_localized_editor(script,false)}
     fn completion_localized_editor(script:&str,_rtl:bool)->View {

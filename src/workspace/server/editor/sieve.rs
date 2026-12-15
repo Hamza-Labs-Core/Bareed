@@ -32,8 +32,50 @@ pub(super) fn literal_name(src: &str) -> String {
         .unwrap_or(0);
     format!("bareed_dollar{}", "_".repeat(longest))
 }
-pub(super) fn literal(value: &str, name: &str) -> String {
-    value.replace("${", &format!("${{{name}}}{{"))
+pub(super) fn literal(value: &str, name: &str, encoded_char: bool) -> (String, bool) {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    let mut escaped = false;
+    while let Some((left, right)) = rest.split_once("${") {
+        out.push_str(left);
+        if encoded_char {
+            if let Some((inner, tail)) = right.split_once('}') {
+                if crate::server_rules::is_encoded_character(inner) {
+                    out.push_str("${");
+                    out.push_str(inner);
+                    out.push('}');
+                    rest = tail;
+                    continue;
+                }
+            }
+        }
+        out.push_str(&format!("${{{name}}}{{"));
+        escaped = true;
+        rest = right;
+    }
+    out.push_str(rest);
+    (out, escaped)
+}
+pub(super) fn has_variable_ref(raw: &str, helper: Option<&str>, encoded_char: bool) -> bool {
+    let stripped;
+    let mut rest = if let Some(name) = helper {
+        stripped = raw.replace(&format!("${{{name}}}{{"), "");
+        stripped.as_str()
+    } else {
+        raw
+    };
+    while let Some((_, right)) = rest.split_once("${") {
+        if encoded_char {
+            if let Some((inner, tail)) = right.split_once('}') {
+                if crate::server_rules::is_encoded_character(inner) {
+                    rest = tail;
+                    continue;
+                }
+            }
+        }
+        return true;
+    }
+    false
 }
 pub(super) fn define_dollar(s: &mut String, name: &str) -> Result<()> {
     let ast = Script::parse(s)?;
@@ -140,8 +182,14 @@ fn siblings(ast: &Script, i: usize) -> &[usize] {
         _ => &[],
     }
 }
-fn movable(n: &Node) -> bool {
-    !matches!(n.key.as_str(), "require" | "if" | "elsif" | "else") && !n.advanced
+fn is_helper(ast: &Script, i: usize) -> bool {
+    helper(ast).is_some_and(|(id, _)| id == i)
+}
+fn movable(ast: &Script, i: usize) -> bool {
+    let n = &ast.nodes[i];
+    !matches!(n.key.as_str(), "require" | "if" | "elsif" | "else")
+        && !n.advanced
+        && !is_helper(ast, i)
 }
 pub(super) fn reorder(s: &str, i: usize, up: bool) -> Result<String> {
     let ast = Script::parse(s)?;
@@ -154,7 +202,7 @@ pub(super) fn reorder(s: &str, i: usize, up: bool) -> Result<String> {
     };
     let (a, b) = (&ast.nodes[i.min(*j)], &ast.nodes[i.max(*j)]);
     let mut out = s.to_owned();
-    if movable(a) && movable(b) {
+    if movable(&ast, i) && movable(&ast, *j) {
         out.replace_range(b.span.clone(), &s[a.span.clone()]);
         out.replace_range(a.span.clone(), &s[b.span.clone()]);
     }
@@ -315,14 +363,19 @@ pub(super) fn insert(s: &str, target: usize, k: &str, caps: &str) -> Result<Stri
         out.insert_str(0, &format!("require {};\r\n", quote(need)));
         if need == "variables" {
             let parsed = Script::parse(&out)?;
+            let encoded_char = parsed
+                .required()
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case("encoded-character"));
             let name = literal_name(&out);
             let mut changed = false;
             for n in parsed.nodes.iter().rev() {
                 for span in n.args.iter().rev() {
                     let token = &parsed.source[span.clone()];
                     let value = decode(token);
-                    if value.contains("${") {
-                        out.replace_range(span.clone(), &quote(&literal(&value, &name)));
+                    let (escaped_value, did_escape) = literal(&value, &name, encoded_char);
+                    if did_escape {
+                        out.replace_range(span.clone(), &quote(&escaped_value));
                         changed = true
                     }
                 }
@@ -378,10 +431,13 @@ impl Editor {
         let mut targets = vec![];
         let mut ids = vec![];
         let mut advanced = ast.advanced();
-        let variables = ast
-            .required()
+        let required = ast.required();
+        let variables = required
             .iter()
             .any(|s| s.eq_ignore_ascii_case("variables"));
+        let encoded_char = required
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("encoded-character"));
         let helper = if variables { helper(&ast) } else { None };
         for (i, n) in ast.nodes.iter().enumerate() {
             if n.span.start < until
@@ -422,9 +478,9 @@ impl Editor {
             let mut h = field(&title, String::new());
             h.heading = true;
             let group = siblings(&ast, i);
-            h.draggable = movable(n)
+            h.draggable = movable(&ast, i)
                 && group.contains(&i)
-                && group.iter().filter(|j| movable(&ast.nodes[**j])).count() > 1;
+                && group.iter().filter(|j| movable(&ast, **j)).count() > 1;
             h.node_index = i as i32;
             let action = ACTIONS.split_whitespace().any(|k| k == n.key);
             let condition = TESTS.split_whitespace().any(|k| k == n.key) && n.key != "true";
@@ -479,6 +535,8 @@ impl Editor {
                     Token::Number
                 };
                 let last = j + 1 == n.args.len();
+                let op_idx = n.operands.iter().position(|r| r.contains(&j));
+                let op_len = n.operands.len();
                 let key_operand = n.operands.last().is_some_and(|r| r.contains(&j));
                 let label = if raw.starts_with(':') {
                     "Match type"
@@ -495,9 +553,13 @@ impl Editor {
                     &tag[1..]
                 } else if n.key == "set" && !last {
                     "Variable"
-                } else if n.key == "date" && j + 3 == n.args.len() || n.key == "exists" {
+                } else if n.key == "date" && op_len >= 3 && op_idx == Some(op_len - 3)
+                    || n.key == "exists"
+                {
                     "Header"
-                } else if matches!(n.key.as_str(), "date" | "currentdate") && j + 2 == n.args.len()
+                } else if matches!(n.key.as_str(), "date" | "currentdate")
+                    && op_len >= 2
+                    && op_idx == Some(op_len - 2)
                 {
                     choices = [
                         "year", "month", "day", "date", "julian", "hour", "minute", "second",
@@ -522,7 +584,7 @@ impl Editor {
                 } else {
                     "Value"
                 };
-                if matches!(n.key.as_str(), "fileinto" | "mailboxexists") && last {
+                if matches!(n.key.as_str(), "fileinto" | "mailboxexists") && key_operand {
                     choices = a
                         .folders
                         .iter()
@@ -560,15 +622,20 @@ impl Editor {
                 let mut mode = None;
                 if editable {
                     let raw = field.value.to_string();
-                    let display = shown(&raw, name);
-                    let expression = if let Some(name) = name {
-                        raw.replace(&format!("${{{name}}}{{"), "").contains("${")
+                    let expression = has_variable_ref(&raw, name, encoded_char);
+                    let display = if expression {
+                        raw.clone()
                     } else {
-                        raw.contains("${")
+                        shown(&raw, name)
                     };
                     if let Binding::Option(opt) = &mut binding {
                         opt.initial = display.clone()
                     }
+                    let saved_choices = field
+                        .choices
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect::<Vec<_>>();
                     if expression || display != raw {
                         field.choices = Default::default()
                     }
@@ -580,7 +647,7 @@ impl Editor {
                             labels.clone(),
                             labels[expression as usize].clone(),
                         ),
-                        Binding::Mode(expression),
+                        Binding::Mode(expression, saved_choices),
                     ));
                 }
                 controls.push(field);
@@ -717,6 +784,70 @@ fn repro_action_added_to_condition_group_stays_conditional() {
     assert!(!unconditional, "discard became unconditional:\n{out}");
 }
 
+#[cfg(test)]
+mod r4 {
+    use super::*;
+    #[test]
+    fn r4_encoded_character_survives_adding_variables() {
+        let src = "require \"encoded-character\";\r\nif header :is \"Subject\" \"Price ${hex:24}5\" { keep; }";
+        let out = insert(src, usize::MAX, "set", "variables encoded-character").unwrap();
+        assert!(!out.contains("{hex:24}") || out.contains("\"Price ${hex:24}5\""), "encoded character neutralized:\n{out}");
+    }
+    #[test]
+    fn r4_preview_encoded_character_not_definite_false() {
+        let src = "require \"encoded-character\";\r\nif header :is \"Subject\" \"Price ${hex:24}5\" { keep; }";
+        assert_eq!(
+            outcome(&json!({"script":src}), &json!({"ruleHeaders":[["Subject","Price $5"]]})),
+            Ok(true)
+        );
+    }
+    #[test]
+    fn r4_preview_ascii_casemap_is_ascii_only() {
+        // RFC 4790 i;ascii-casemap folds ASCII only, so a server never matches here.
+        let src = "if header :contains \"Subject\" \"\u{c9}T\u{c9}\" { keep; }";
+        assert_ne!(
+            outcome(&json!({"script":src}), &json!({"ruleHeaders":[["Subject","\u{e9}t\u{e9}"]]})),
+            Ok(true)
+        );
+    }
+    #[test]
+    fn r4_nested_mixed_action_insert_stays_in_branch() {
+        let src = "if anyof (not allof (exists \"A\", exists \"B\"), header :is \"C\" \"d\") { keep; } elsif true { stop; }";
+        let ast = Script::parse(src).unwrap();
+        let group = ast.nodes.iter().position(|n| n.key == "allof").unwrap();
+        let out = insert(src, group, "discard", "").unwrap();
+        let p = Script::parse(&out).unwrap();
+        let first = &p.nodes[p.roots[0]];
+        assert!(first.children.iter().any(|c| p.nodes[*c].key == "discard"), "{out}");
+    }
+    #[test]
+    fn r4_preview_date_without_zone_uses_server_local_zone() {
+        // RFC 5260: without :zone/:originalzone the server's local zone applies.
+        let src = "require \"date\";\r\nif date :is \"Date\" \"hour\" \"09\" { keep; }";
+        assert_eq!(
+            outcome(&json!({"script":src}), &json!({"ruleHeaders":[["Date","Mon, 14 Dec 2026 09:30:00 +0000"]]})),
+            Err("server")
+        );
+    }
+    #[test]
+    fn r4_variables_in_regex_preserved_on_insert() {
+        let src = "require \"regex\";\r\nif header :regex \"Subject\" \"^a${1}$\" { keep; }";
+        let out = insert(src, usize::MAX, "set", "variables regex").unwrap();
+        assert_eq!(
+            outcome(&json!({"script":out}), &json!({"ruleHeaders":[["Subject","a${1}"]]})),
+            outcome(&json!({"script":src}), &json!({"ruleHeaders":[["Subject","a${1}"]]})),
+            "{out}"
+        );
+    }
+    #[test]
+    fn round4_repro_reorder_does_not_swap_hidden_helper() {
+        let src = "require \"variables\";\r\nset \"bareed_dollar\" \"$\";\r\nkeep;\r\nstop;";
+        let ast = Script::parse(src).unwrap();
+        let keep_idx = ast.nodes.iter().position(|n| n.key == "keep").unwrap();
+        let out = reorder(src, keep_idx, true).unwrap();
+        assert_eq!(out, src, "moving first rule up swapped hidden helper:\n{out}");
+    }
+}
 #[cfg(test)]
 mod repro_insert {
     use super::*;

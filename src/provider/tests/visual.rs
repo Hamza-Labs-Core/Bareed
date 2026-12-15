@@ -74,7 +74,7 @@ fn completion_local_tests() {
         (r#"exists "Unknown""#, false),
         (r#"hasflag :is "\\Seen""#, true),
         (r#"hasflag :is "\\Flagged""#, true),
-        (r#"date :is "Date" "weekday" "3""#, true),
+        (r#"date :originalzone :is "Date" "weekday" "3""#, true),
         (r#"date :zone "+0300" :is "Date" "hour" "12""#, true),
         (r#"string :contains "Apple" "app""#, true),
         (r#"body :matches "*soon""#, true),
@@ -323,7 +323,7 @@ fn neon_greedy() {
 fn neon_julian() {
     assert_eq!(
         check_rule(
-            r#"date :is "Date" "julian" "61383""#,
+            r#"date :zone "+0000" :is "Date" "julian" "61383""#,
             read_review("Date: Wed, 09 Dec 2026 09:00:00 +0000")
         ),
         Ok(true)

@@ -149,6 +149,15 @@ impl Stream {
             Stream::Tls(_) => Err("The connection is already encrypted.".into()),
         }
     }
+    pub fn set_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        let tcp = match self {
+            Stream::Plain(s) => s,
+            Stream::Tls(s) => s.get_mut(),
+        };
+        tcp.set_read_timeout(Some(timeout))?;
+        tcp.set_write_timeout(Some(timeout))?;
+        Ok(())
+    }
 }
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {

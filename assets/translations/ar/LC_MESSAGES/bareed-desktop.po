@@ -4221,3 +4221,42 @@ msgstr "إغلاق تراخيص البرامج مفتوحة المصدر"
 
 msgid "Version {}"
 msgstr "الإصدار {}"
+
+msgid "Missing condition separator"
+msgstr "فاصل الشروط مفقود"
+
+msgid "Zone"
+msgstr "المنطقة الزمنية"
+
+msgid "value"
+msgstr "القيمة"
+
+msgid "count"
+msgstr "العدد"
+
+msgid "Expected {} at line {}"
+msgstr "متوقع {} في السطر {}"
+
+msgid "Load server version"
+msgstr "تحميل نسخة الخادم"
+
+msgid "Your draft"
+msgstr "مسودتك"
+
+msgid "Server version"
+msgstr "نسخة الخادم"
+
+msgid "A rule with this name already exists. Choose another name."
+msgstr "توجد قاعدة بهذا الاسم بالفعل. اختر اسمًا آخر."
+
+msgid "Loaded server version. Your previous draft is shown below to copy."
+msgstr "تم تحميل نسخة الخادم. مسودتك السابقة معروضة أدناه للنسخ."
+
+msgid "ManageSieve operation timed out"
+msgstr "انتهت مهلة عملية ManageSieve"
+
+msgid "Too many ManageSieve literals"
+msgstr "عدد النصوص الحرفية في ManageSieve أكبر من المسموح"
+
+msgid "Too many Sieve scripts"
+msgstr "عدد برامج Sieve النصية أكبر من المسموح"

@@ -18,7 +18,7 @@ enum Binding {
     Graph(String, String),
     Token(Range<usize>, Token),
     Heading,
-    Mode(bool),
+    Mode(bool, Vec<String>),
     Condition(usize),
     Option(sieve::options::OptionField),
     Add(Vec<(String, String)>),
@@ -416,22 +416,40 @@ impl Editor {
     fn collect(&mut self, fields: &[Field], a: &Account, action: &str) -> Result<()> {
         let mut edits = vec![];
         let src = source(&self.draft);
-        let variables = a.provider != "outlook"
-            && Script::parse(src)?
-                .required()
-                .iter()
-                .any(|r| r.eq_ignore_ascii_case("variables"));
+        let parsed_src = if a.provider != "outlook" {
+            Some(Script::parse(src)?)
+        } else {
+            None
+        };
+        let required = parsed_src
+            .as_ref()
+            .map(Script::required)
+            .unwrap_or_default();
+        let variables = required
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("variables"));
+        let encoded_char = required
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("encoded-character"));
         let helper = if variables {
-            sieve::helper(&Script::parse(src)?).map(|(_, s)| s)
+            parsed_src.as_ref().and_then(sieve::helper).map(|(_, s)| s)
         } else {
             None
         };
         let dollar = helper.clone().unwrap_or_else(|| sieve::literal_name(src));
         let mut needs_dollar = false;
-        let mut literal = |s: &str, expression: bool| {
-            if variables && !expression && s.contains("${") {
-                needs_dollar = true;
-                sieve::literal(s, &dollar)
+        let mut literal = |s: &str, expression: bool, switched_to_literal: bool| {
+            if variables && !expression {
+                let plain = if switched_to_literal {
+                    sieve::shown(s, helper.as_deref())
+                } else {
+                    s.to_owned()
+                };
+                let (out, escaped) = sieve::literal(&plain, &dollar, encoded_char);
+                if escaped {
+                    needs_dollar = true;
+                }
+                out
             } else {
                 s.to_owned()
             }
@@ -451,14 +469,15 @@ impl Editor {
         let mut removed_end = 0;
         let mut remove_condition = None;
         for (i, (b, f)) in self.bindings.iter().zip(fields).enumerate() {
-            let (expression, mode_changed) =
-                if let Some(Binding::Mode(initial)) = self.bindings.get(i + 1) {
+            let (expression, initial_expression, mode_changed) =
+                if let Some(Binding::Mode(initial, _)) = self.bindings.get(i + 1) {
                     let mode = &fields[i + 1];
                     let selected = mode.choices.iter().nth(1).is_some_and(|v| v == mode.value);
-                    (selected, selected != *initial)
+                    (selected, *initial, selected != *initial)
                 } else {
-                    (false, false)
+                    (false, false, false)
                 };
+            let switched_to_literal = mode_changed && initial_expression && !expression;
             let canonical;
             let s = if f.choice_keys.iter().next().is_some() {
                 canonical = canonical_field_value(f);
@@ -497,7 +516,7 @@ impl Editor {
                 Binding::Condition(index) if remove => remove_condition = Some(*index),
                 Binding::Option(opt) if opt.span.start >= removed_end => {
                     if let Some(text) = opt.change(f, mode_changed)? {
-                        edits.push((opt.span.clone(), literal(&text, expression)))
+                        edits.push((opt.span.clone(), literal(&text, expression, switched_to_literal)))
                     }
                 }
                 Binding::Token(span, kind) => {
@@ -510,10 +529,15 @@ impl Editor {
                         edits.push((span.clone(), String::new()));
                         continue;
                     }
+                    let expected = if initial_expression {
+                        decode(original)
+                    } else {
+                        sieve::shown(&decode(original), helper.as_deref())
+                    };
                     if matches!(kind, Token::Advanced | Token::Raw) && s == original
                         || !matches!(kind, Token::Advanced | Token::Raw)
                             && !mode_changed
-                            && s == sieve::shown(&decode(original), helper.as_deref())
+                            && s == expected
                     {
                         continue;
                     }
@@ -522,8 +546,8 @@ impl Editor {
                             number(s).ok_or("Invalid number")?;
                             s.to_string()
                         }
-                        Token::Quoted => quote(&literal(s, expression)),
-                        Token::Text => text_literal(&literal(s, expression)),
+                        Token::Quoted => quote(&literal(s, expression, switched_to_literal)),
+                        Token::Text => text_literal(&literal(s, expression, switched_to_literal)),
                         _ => s.to_string(),
                     };
                     edits.push((span.clone(), new))
@@ -599,8 +623,15 @@ impl Editor {
         Ok(())
     }
 }
-// Use UTF-8 boundaries for the smallest contiguous changed range.
-fn difference<'a>(base: &str, next: &'a str) -> (Range<usize>, &'a str) {
+// Use UTF-8 boundaries for the smallest contiguous changed range within a slice.
+fn single_hunk<'a>(
+    base: &str,
+    next: &'a str,
+    base_offset: usize,
+) -> Option<(Range<usize>, &'a str)> {
+    if base == next {
+        return None;
+    }
     let start = base
         .chars()
         .zip(next.chars())
@@ -614,7 +645,164 @@ fn difference<'a>(base: &str, next: &'a str) -> (Range<usize>, &'a str) {
         .take_while(|(a, b)| a == b)
         .map(|(c, _)| c.len_utf8())
         .sum::<usize>();
-    (start..base.len() - tail, &next[start..next.len() - tail])
+    Some((
+        base_offset + start..base_offset + base.len() - tail,
+        &next[start..next.len() - tail],
+    ))
+}
+fn line_ranges(s: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    for line in s.split_inclusive('\n') {
+        out.push(pos..pos + line.len());
+        pos += line.len();
+    }
+    out
+}
+// Compute multiple minimal non-overlapping UTF-8 byte replacement hunks.
+fn differences<'a>(base: &str, next: &'a str) -> Vec<(Range<usize>, &'a str)> {
+    if base == next {
+        return Vec::new();
+    }
+    let bl = line_ranges(base);
+    let nl = line_ranges(next);
+    if bl.is_empty() || nl.is_empty() {
+        return single_hunk(base, next, 0).into_iter().collect();
+    }
+    let mut p = 0;
+    while p < bl.len() && p < nl.len() && base[bl[p].clone()] == next[nl[p].clone()] {
+        p += 1;
+    }
+    let mut s = 0;
+    while p + s < bl.len()
+        && p + s < nl.len()
+        && base[bl[bl.len() - 1 - s].clone()] == next[nl[nl.len() - 1 - s].clone()]
+    {
+        s += 1;
+    }
+    let bm = &bl[p..bl.len() - s];
+    let nm = &nl[p..nl.len() - s];
+    let b_start = bm
+        .first()
+        .map(|r| r.start)
+        .unwrap_or_else(|| bl.get(p).map_or(base.len(), |r| r.start));
+    let b_end = bm.last().map_or(b_start, |r| r.end);
+    let n_start = nm
+        .first()
+        .map(|r| r.start)
+        .unwrap_or_else(|| nl.get(p).map_or(next.len(), |r| r.start));
+    let n_end = nm.last().map_or(n_start, |r| r.end);
+    if bm.is_empty() || nm.is_empty() || bm.len().saturating_mul(nm.len()) > 250_000 {
+        return single_hunk(&base[b_start..b_end], &next[n_start..n_end], b_start)
+            .into_iter()
+            .collect();
+    }
+    let rows = bm.len() + 1;
+    let cols = nm.len() + 1;
+    let mut dp = vec![0u32; rows * cols];
+    for i in (0..bm.len()).rev() {
+        for j in (0..nm.len()).rev() {
+            dp[i * cols + j] = if base[bm[i].clone()] == next[nm[j].clone()] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+    let mut hunks = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    let mut gap_b = b_start;
+    let mut gap_n = n_start;
+    while i < bm.len() && j < nm.len() {
+        if base[bm[i].clone()] == next[nm[j].clone()] {
+            if let Some(h) = single_hunk(&base[gap_b..bm[i].start], &next[gap_n..nm[j].start], gap_b)
+            {
+                hunks.push(h);
+            }
+            gap_b = bm[i].end;
+            gap_n = nm[j].end;
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    if let Some(h) = single_hunk(&base[gap_b..b_end], &next[gap_n..n_end], gap_b) {
+        hunks.push(h);
+    }
+    hunks
+}
+fn merge_scripts(base: &str, mine: &str, server: &str) -> Result<String> {
+    let local = differences(base, mine);
+    let remote = differences(base, server);
+    let conflict =
+        || Err("The same part changed on the server. Review both versions before saving.".into());
+    let mut out = String::with_capacity(server.len().max(mine.len()));
+    let mut pos = 0usize;
+    let (mut li, mut ri) = (0usize, 0usize);
+    while li < local.len() || ri < remote.len() {
+        match (local.get(li), remote.get(ri)) {
+            (Some((ls, lt)), Some((rs, rt))) => {
+                if ls == rs {
+                    if lt == rt {
+                        out.push_str(&base[pos..ls.start]);
+                        out.push_str(lt);
+                        pos = ls.end;
+                    } else if ls.is_empty() {
+                        // Two insertions at the same offset: keep both.
+                        out.push_str(&base[pos..ls.start]);
+                        out.push_str(rt);
+                        out.push_str(lt);
+                        pos = ls.end;
+                    } else {
+                        return conflict();
+                    }
+                    li += 1;
+                    ri += 1;
+                } else if ls.end <= rs.start && !(ls.start == rs.start && ls.is_empty()) {
+                    out.push_str(&base[pos..ls.start]);
+                    out.push_str(lt);
+                    pos = ls.end;
+                    li += 1;
+                } else if rs.end <= ls.start && !(rs.start == ls.start && rs.is_empty()) {
+                    out.push_str(&base[pos..rs.start]);
+                    out.push_str(rt);
+                    pos = rs.end;
+                    ri += 1;
+                } else if ls.is_empty() && ls.start == rs.start {
+                    out.push_str(&base[pos..ls.start]);
+                    out.push_str(lt);
+                    pos = ls.start;
+                    li += 1;
+                } else if rs.is_empty() && rs.start == ls.start {
+                    out.push_str(&base[pos..rs.start]);
+                    out.push_str(rt);
+                    pos = rs.start;
+                    ri += 1;
+                } else {
+                    return conflict();
+                }
+            }
+            (Some((ls, lt)), None) => {
+                out.push_str(&base[pos..ls.start]);
+                out.push_str(lt);
+                pos = ls.end;
+                li += 1;
+            }
+            (None, Some((rs, rt))) => {
+                out.push_str(&base[pos..rs.start]);
+                out.push_str(rt);
+                pos = rs.end;
+                ri += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    out.push_str(&base[pos..]);
+    Script::parse(&out)?;
+    Ok(out)
 }
 fn reapply(old: &Value, mine: &Value, fresh: &Value) -> Result<Value> {
     let mut merged = fresh.clone();
@@ -628,29 +816,24 @@ fn reapply(old: &Value, mine: &Value, fresh: &Value) -> Result<Value> {
             }
             for (name, field) in value.as_object().ok_or("Invalid rule field")? {
                 if *field != old[key][name] {
+                    if fresh[key][name] != old[key][name] && fresh[key][name] != *field {
+                        return Err(
+                            "The same part changed on the server. Review both versions before saving."
+                                .into(),
+                        );
+                    }
                     merged[key][name] = field.clone()
                 }
             }
         } else if matches!(key.as_str(), "script" | "Sieve") && old[key] != fresh[key] {
             let base = old[key].as_str().ok_or("Missing script")?;
-            let mut server = fresh[key].as_str().ok_or("Missing script")?.to_owned();
-            let (mut local, replacement) =
-                difference(base, value.as_str().ok_or("Missing script")?);
-            let (remote, inserted) = difference(base, &server);
-            if remote == local {
-                local.end = local.start + inserted.len();
-            } else if remote.end <= local.start {
-                local = local.start - remote.len() + inserted.len()
-                    ..local.end - remote.len() + inserted.len();
-            } else if local.end > remote.start {
-                return Err(
-                    "The same part changed on the server. Review both versions before saving."
-                        .into(),
-                );
-            }
-            server.replace_range(local, replacement);
-            Script::parse(&server)?;
-            merged[key] = json!(server);
+            let mine_src = value.as_str().ok_or("Missing script")?;
+            let server = fresh[key].as_str().ok_or("Missing script")?;
+            merged[key] = json!(merge_scripts(base, mine_src, server)?);
+        } else if old[key] != fresh[key] {
+            return Err(
+                "The same part changed on the server. Review both versions before saving.".into(),
+            );
         } else {
             merged[key] = value.clone()
         }
@@ -659,28 +842,82 @@ fn reapply(old: &Value, mine: &Value, fresh: &Value) -> Result<Value> {
 }
 impl Workspace {
     pub(crate) fn rule_edited(&mut self, index: i32, ui: &Desktop) -> Option<u64> {
+        let i = index as usize;
         self.server
             .editor
             .as_ref()?
-            .clear_conflicts(&mut self.fields, index as usize, Some(ui));
-        let i = index as usize;
+            .clear_conflicts(&mut self.fields, i, Some(ui));
+        let mut edit_error: Option<String> = None;
         if let Some(e) = self.server.editor.as_mut().filter(|e| i < e.bindings.len()) {
             use slint::Model;
-            // Even an initially empty option must produce a change notification
-            // when a mutually exclusive choice later clears its text.
-            if matches!(&e.bindings[i], Binding::Option(opt) if opt.string_field()) {
+            // Even an initially empty option or number field must keep the Slint
+            // model synchronized so subsequent programmatic edits trigger resync.
+            if matches!(&e.bindings[i], Binding::Option(opt) if opt.string_field())
+                || matches!(&e.bindings[i], Binding::Token(_, Token::Number))
+            {
                 ui.get_fields().set_row_data(i, self.fields[i].clone());
             }
-            if let Ok(Some(j)) = e.convert_unit(&mut self.fields, i) {
-                ui.get_fields().set_row_data(j, self.fields[j].clone());
-                if let Binding::Option(opt) = &mut e.bindings[i] {
-                    opt.interval_unit = Some(self.fields[i].value.to_string())
+            // Entering a new interval number adopts the currently selected unit
+            // (for example after switching 3600 s to Days and typing 2).
+            if matches!(&e.bindings[i], Binding::Token(_, Token::Number)) {
+                if let Some(u) = (0..i)
+                    .rev()
+                    .take_while(|&k| !self.fields[k].heading)
+                    .find(|&k| {
+                        matches!(
+                            &e.bindings[k],
+                            Binding::Option(opt) if opt.interval_unit.is_some()
+                        )
+                    })
+                {
+                    if let Binding::Option(opt) = &mut e.bindings[u] {
+                        opt.interval_unit = Some(self.fields[u].value.to_string());
+                    }
                 }
+            }
+            // Switching a field (such as fileinto/mailboxexists Folder) to
+            // "Uses variables" clears its ComboBox choices so expressions can be typed.
+            if let Binding::Mode(_, saved_choices) = &e.bindings[i] {
+                if i > 0 {
+                    let uses_vars = self.fields[i]
+                        .choices
+                        .iter()
+                        .nth(1)
+                        .is_some_and(|v| v == self.fields[i].value);
+                    if uses_vars {
+                        if self.fields[i - 1].choices.row_count() > 0 {
+                            self.fields[i - 1].choices = Default::default();
+                            ui.get_fields().set_row_data(i - 1, self.fields[i - 1].clone());
+                        }
+                    } else if !saved_choices.is_empty()
+                        && self.fields[i - 1].choices.row_count() == 0
+                        && !self.fields[i - 1].value.contains("${")
+                    {
+                        let mut restored = saved_choices.clone();
+                        let current = self.fields[i - 1].value.to_string();
+                        if !restored.contains(&current) {
+                            restored.push(current);
+                        }
+                        self.fields[i - 1].choices =
+                            model(restored.into_iter().map(Into::into).collect());
+                        ui.get_fields().set_row_data(i - 1, self.fields[i - 1].clone());
+                    }
+                }
+            }
+            match e.convert_unit(&mut self.fields, i) {
+                Ok(Some(j)) => {
+                    ui.get_fields().set_row_data(j, self.fields[j].clone());
+                    if let Binding::Option(opt) = &mut e.bindings[i] {
+                        opt.interval_unit = Some(self.fields[i].value.to_string())
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => edit_error = Some(tr(ui, &err.to_string())),
             }
         }
         self.server.revision += 1;
         ui.set_rule_error_index(index);
-        ui.set_rule_error("".into());
+        ui.set_rule_error(edit_error.unwrap_or_default().into());
         Some(self.server.revision)
     }
     pub(crate) fn rule_check(&self, revision: u64, ui: &Desktop) -> Option<Value> {
@@ -824,14 +1061,31 @@ impl Workspace {
         self.show_server_editor(e, ui)
     }
     pub(super) fn show_rule_conflict(&mut self, account: &str, data: &Value, ui: &Desktop) -> bool {
-        let Some(e) = self
+        let Some(mut preview) = self
             .server
             .editor
-            .as_mut()
-            .filter(|e| e.account == account && e.kind == "update")
+            .clone()
+            .filter(|e| e.account == account && matches!(e.kind.as_str(), "update" | "create"))
         else {
             return false;
         };
+        let Some(a) = self.accounts.iter().find(|a| a.id == account).cloned() else {
+            return false;
+        };
+        let _ = preview.collect(&self.fields, &a, "Check");
+        let e = self.server.editor.as_mut().unwrap();
+        if e.kind == "create" {
+            let msg = tr(
+                ui,
+                "A rule with this name already exists. Choose another name.",
+            );
+            ui.set_rule_conflict(msg.clone().into());
+            ui.set_rule_conflict_mine("".into());
+            ui.set_rule_conflict_server("".into());
+            ui.set_rule_error_index(0);
+            ui.set_status(msg.into());
+            return true;
+        }
         let fresh = data["rules"]
             .as_array()
             .into_iter()
@@ -860,18 +1114,21 @@ impl Workspace {
                 continue;
             }
             if matches!(key, "script" | "Sieve") {
-                let a = old.as_str().unwrap_or_default();
-                let b = new.as_str().unwrap_or_default();
-                let (span, replacement) = difference(a, b);
-                let left = a[..span.start].rfind('\n').map_or(0, |i| i + 1);
-                let right = a[span.end..].find('\n').map_or(a.len(), |i| i + span.end);
-                changes.push(format!(
-                    "- {}\n+ {}{}{}",
-                    &a[left..right],
-                    &a[left..span.start],
-                    replacement,
-                    &a[span.end..right]
-                ));
+                let a_src = old.as_str().unwrap_or_default();
+                let b_src = new.as_str().unwrap_or_default();
+                for (span, replacement) in differences(a_src, b_src) {
+                    let left = a_src[..span.start].rfind('\n').map_or(0, |i| i + 1);
+                    let right = a_src[span.end..]
+                        .find('\n')
+                        .map_or(a_src.len(), |i| i + span.end);
+                    changes.push(format!(
+                        "- {}\n+ {}{}{}",
+                        &a_src[left..right],
+                        &a_src[left..span.start],
+                        replacement,
+                        &a_src[span.end..right]
+                    ));
+                }
             } else {
                 let name = match key {
                     "displayName" | "Name" => "Rule name",
@@ -882,8 +1139,33 @@ impl Workspace {
                 changes.push(format!("{}  {} \u{2192} {}", tr(ui, name), old, new));
             }
         }
+        let draft_text = if a.provider == "outlook" {
+            summary(&preview.draft, &a, ui)
+        } else {
+            source(&preview.draft).to_owned()
+        };
+        let server_text = if fresh.is_null() {
+            String::new()
+        } else if a.provider == "outlook" {
+            summary(&fresh, &a, ui)
+        } else {
+            source(&fresh).to_owned()
+        };
+        let overlap = !fresh.is_null()
+            && !locked(&fresh)
+            && reapply(&e.before, &preview.draft, &fresh).is_err();
         let msg = if fresh.is_null() {
             tr(ui, "The rule was deleted on the server.")
+        } else if overlap {
+            format!(
+                "{}\n{}\n{}",
+                tr(
+                    ui,
+                    "The same part changed on the server. Review both versions before saving."
+                ),
+                tr(ui, "Server changes"),
+                crate::bidi::strip_bidi_controls(&changes.join("\n"))
+            )
         } else {
             format!(
                 "{}\n{}",
@@ -893,8 +1175,20 @@ impl Workspace {
         };
         if fresh.is_null() || locked(&fresh) {
             ui.set_form_actions(strings(&["Cancel"]));
+            ui.set_rule_conflict_mine(draft_text.into());
+            ui.set_rule_conflict_server("".into());
+        } else if overlap {
+            ui.set_form_actions(strings(&["Cancel", "Load server version"]));
+            ui.set_rule_conflict_mine(draft_text.into());
+            ui.set_rule_conflict_server(server_text.into());
         } else {
-            ui.set_form_actions(strings(&["Cancel", "Reapply my changes"]));
+            ui.set_form_actions(strings(&[
+                "Cancel",
+                "Load server version",
+                "Reapply my changes",
+            ]));
+            ui.set_rule_conflict_mine("".into());
+            ui.set_rule_conflict_server("".into());
         }
         e.remote = Some(fresh);
         ui.set_rule_conflict(msg.clone().into());
@@ -951,6 +1245,8 @@ impl Workspace {
             )
         }
         ui.set_rule_conflict("".into());
+        ui.set_rule_conflict_mine("".into());
+        ui.set_rule_conflict_server("".into());
         ui.set_rule_error("".into());
         ui.set_rule_error_index(-1);
         self.server.editor = Some(e);
@@ -970,14 +1266,55 @@ impl Workspace {
         if e.kind != "delete" {
             e.collect(&self.fields, a, action)?;
             if let Some(fresh) = e.remote.take() {
-                if action != "Reapply my changes" || fresh.is_null() || locked(&fresh) {
+                if fresh.is_null() || locked(&fresh) {
                     return Err(tr(ui, "Changed elsewhere, reloaded").into());
                 }
-                e.draft =
-                    reapply(&e.before, &e.draft, &fresh).map_err(|err| tr(ui, &err.to_string()))?;
-                e.before = fresh;
-                self.show_server_editor(e, ui)?;
-                return Ok(None);
+                if action == "Load server version" {
+                    let draft_copy = if a.provider == "outlook" {
+                        summary(&e.draft, a, ui)
+                    } else {
+                        source(&e.draft).to_owned()
+                    };
+                    e.before = fresh.clone();
+                    e.draft = fresh;
+                    self.show_server_editor(e, ui)?;
+                    let note = tr(
+                        ui,
+                        "Loaded server version. Your previous draft is shown below to copy.",
+                    );
+                    ui.set_rule_conflict(note.clone().into());
+                    ui.set_rule_conflict_mine(draft_copy.clone().into());
+                    ui.set_rule_conflict_server("".into());
+                    ui.set_status(format!("{note}\n{draft_copy}").into());
+                    return Ok(None);
+                }
+                if action != "Reapply my changes" {
+                    return Err(tr(ui, "Changed elsewhere, reloaded").into());
+                }
+                match reapply(&e.before, &e.draft, &fresh) {
+                    Ok(merged) => {
+                        e.draft = merged;
+                        e.before = fresh;
+                        self.show_server_editor(e, ui)?;
+                        return Ok(None);
+                    }
+                    Err(err) => {
+                        let draft_copy = if a.provider == "outlook" {
+                            summary(&e.draft, a, ui)
+                        } else {
+                            source(&e.draft).to_owned()
+                        };
+                        let server_copy = if a.provider == "outlook" {
+                            summary(&fresh, a, ui)
+                        } else {
+                            source(&fresh).to_owned()
+                        };
+                        ui.set_form_actions(strings(&["Cancel", "Load server version"]));
+                        ui.set_rule_conflict_mine(draft_copy.into());
+                        ui.set_rule_conflict_server(server_copy.into());
+                        return Err(tr(ui, &err.to_string()).into());
+                    }
+                }
             }
             if action == "Add"
                 || action.starts_with("Remove ")
@@ -1044,5 +1381,37 @@ impl Workspace {
             &e.account,
             json!({"kind":e.kind,"before":e.before,"patch":patch}),
         )))
+    }
+}
+
+#[cfg(test)]
+mod r4_editor {
+    use super::*;
+    #[test]
+    fn r4_reapply_both_append_keeps_server_rule() {
+        let old = json!({"script":"keep;"});
+        let mine = json!({"script":"keep;\r\nstop;"});
+        let fresh = json!({"script":"keep;\r\ndiscard;"});
+        let m = reapply(&old, &mine, &fresh).unwrap();
+        let s = m["script"].as_str().unwrap();
+        assert!(s.contains("discard") && s.contains("stop"), "merged: {s:?}");
+    }
+    #[test]
+    fn round4_repro_reapply_multi_hunk_top_and_bottom() {
+        let old = json!({"script":"if header :is \"Subject\" \"old\" {\r\n  keep;\r\n}"});
+        let mine = json!({"script":"require \"fileinto\";\r\nif header :is \"Subject\" \"old\" {\r\n  keep;\r\n}\r\nfileinto \"Archive\";"});
+        let fresh = json!({"script":"if header :is \"Subject\" \"remote\" {\r\n  keep;\r\n}"});
+        let m = reapply(&old, &mine, &fresh).expect("non-overlapping top+bottom vs middle should merge");
+        let s = m["script"].as_str().unwrap();
+        assert!(s.contains("require \"fileinto\"") && s.contains("\"remote\"") && s.contains("fileinto \"Archive\""), "merged: {s:?}");
+    }
+    #[test]
+    fn round4_repro_reapply_equal_span_conflict_and_identical_ok() {
+        let old = json!({"script":"if header :is \"Subject\" \"old\" { keep; }"});
+        let mine = json!({"script":"if header :is \"Subject\" \"mine\" { keep; }"});
+        let theirs = json!({"script":"if header :is \"Subject\" \"theirs\" { keep; }"});
+        assert!(reapply(&old, &mine, &theirs).is_err(), "equal differing span must conflict");
+        let same = reapply(&old, &mine, &mine).unwrap();
+        assert_eq!(same["script"], mine["script"]);
     }
 }

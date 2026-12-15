@@ -3884,18 +3884,24 @@ pub(crate) fn run_at(s: &Store, account: &str, req: Value, now: DateTime<Utc>) -
             let mut matches = vec![];
             let mut needs_body = 0;
             let mut server_only=0;
-            for row in recent.iter().take(50) {
-                let mut mail = s.record(account,"Mail",&row.id)?;
-                mail["ruleMailbox"]=config["email"].clone();
-                mail["ruleFolders"]=config["folders"].clone();
-                match crate::server_rules::outcome(b,&mail) {
-                    Ok(true)=>matches.push(row.title.clone()),
-                    Err(reason) if reason == "body" => needs_body += 1,
-                    Err(_)=>server_only+=1,
-                    Ok(false)=>{}
+            let total = recent.len().min(50);
+            match crate::server_rules::Evaluator::prepare(b) {
+                Ok(mut evaluator) => {
+                    for row in recent.iter().take(50) {
+                        let mut mail = s.record(account,"Mail",&row.id)?;
+                        mail["ruleMailbox"]=config["email"].clone();
+                        mail["ruleFolders"]=config["folders"].clone();
+                        match evaluator.outcome(&mail) {
+                            Ok(true)=>matches.push(row.title.clone()),
+                            Err(reason) if reason == "body" => needs_body += 1,
+                            Err(_)=>server_only+=1,
+                            Ok(false)=>{}
+                        }
+                    }
                 }
+                Err(_) => server_only = total,
             }
-            return Ok(json!({"preview":matches,"needsBody":needs_body,"serverOnly":server_only,"total":recent.len().min(50)}));
+            return Ok(json!({"preview":matches,"needsBody":needs_body,"serverOnly":server_only,"total":total}));
         }
         "auto-replies-read" | "auto-replies" => {
             let config = s.config(account)?;

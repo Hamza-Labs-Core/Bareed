@@ -690,3 +690,235 @@ fn repro_envelope_from_without_return_path() {
         Err("server")
     );
 }
+
+#[test]
+fn round4_repro_managesieve_chained_literals_capped() {
+    let cert = cert();
+    let port = serve(cert.server.clone(), false, move |mut c| {
+        c.say("\"STARTTLS\"");
+        c.say("OK");
+        if c.line().is_none() { return; }
+        c.say("OK");
+        c.secure();
+        c.say("\"SASL\" \"PLAIN\"");
+        c.say("OK");
+        if c.line().is_none() { return; }
+        c.say("OK");
+        if c.line().is_none() { return; }
+        let mut payload = String::from("{0}\r\n");
+        for _ in 0..5000 {
+            payload.push_str(" {0}\r\n");
+        }
+        payload.push_str("\r\nOK\r\n");
+        c.send(payload.as_bytes());
+    });
+    let mut config = proton(&cert, port, port);
+    config["testEnv"] = json!({"sievePort":port});
+    let err = request(config, json!({"kind":"list"})).unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("literal") || err.to_string().to_lowercase().contains("large"), "{err}");
+}
+
+#[test]
+fn round4_repro_managesieve_list_script_count_cap() {
+    let cert = cert();
+    let fetched = Arc::new(Mutex::new(0usize));
+    let seen = fetched.clone();
+    let port = serve(cert.server.clone(), false, move |mut c| {
+        c.say("\"STARTTLS\"");
+        c.say("OK");
+        if c.line().is_none() { return; }
+        c.say("OK");
+        c.secure();
+        c.say("\"SASL\" \"PLAIN\"");
+        c.say("OK");
+        while let Some(line) = c.line() {
+            match line.split_whitespace().next().unwrap_or("") {
+                "AUTHENTICATE" => c.say("OK"),
+                "LISTSCRIPTS" => {
+                    for i in 0..400 {
+                        c.say(&format!("\"s{i}\""));
+                    }
+                    c.say("OK");
+                }
+                "GETSCRIPT" => {
+                    *seen.lock().unwrap() += 1;
+                    c.say("{5}");
+                    c.say("keep;");
+                    c.say("OK");
+                }
+                _ => break,
+            }
+        }
+    });
+    let mut config = proton(&cert, port, port);
+    config["testEnv"] = json!({"sievePort":port});
+    let err = request(config, json!({"kind":"list"})).unwrap_err();
+    assert!(*fetched.lock().unwrap() == 0, "should reject excessive script list before fetching: {err}");
+}
+
+#[test]
+fn round4_repro_managesieve_slow_drip_deadline() {
+    let cert = cert();
+    let port = serve(cert.server.clone(), false, move |mut c| {
+        c.say("\"STARTTLS\"");
+        c.say("OK");
+        if c.line().is_none() { return; }
+        c.say("OK");
+        c.secure();
+        c.say("\"SASL\" \"PLAIN\"");
+        c.say("OK");
+        if c.line().is_none() { return; }
+        c.say("OK");
+        if c.line().is_none() { return; }
+        c.say("\"main\" ACTIVE");
+        c.say("OK");
+        if c.line().is_none() { return; }
+        c.say("{20}");
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            c.send(b"a");
+        }
+        c.say("");
+        c.say("OK");
+    });
+    let mut config = proton(&cert, port, port);
+    config["testEnv"] = json!({"sievePort":port,"sieveTimeoutMs":300});
+    let start = std::time::Instant::now();
+    let res = request(config, json!({"kind":"list"}));
+    assert!(res.is_err(), "slow drip should time out: {res:?}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(2), "took too long: {:?}", start.elapsed());
+}
+
+#[test]
+fn round4_repro_preview_correctness() {
+    // Null reverse-path Return-Path: <> must match envelope :is "from" ""
+    assert_eq!(
+        eval(r#"envelope :is "from" """#, json!({"ruleHeaders":[["Return-Path","<>"]]})),
+        Ok(true)
+    );
+    // Unknown tags (:mime, :type, :param) on known tests must give Err("server")
+    assert_eq!(
+        eval(r#"header :mime :type "Content-Type" "text""#, json!({"ruleHeaders":[["Content-Type","text/plain"]]})),
+        Err("server")
+    );
+    assert_eq!(
+        eval(r#"header :mime :param "charset" "Content-Type" "utf-8""#, json!({"ruleHeaders":[["Content-Type","text/plain; charset=utf-8"]]})),
+        Err("server")
+    );
+    // :last / :index on partial headers must give Err("server") even when present header matches
+    assert_eq!(
+        eval(r#"header :last :index 1 :contains "Received" "mx1""#, json!({"ruleHeaders":[["Received","from mx1"]],"ruleHeadersPartial":true})),
+        Err("server")
+    );
+    assert_eq!(
+        eval(r#"header :index 1 :contains "Received" "mx1""#, json!({"ruleHeaders":[["Received","from mx1"]],"ruleHeadersPartial":true})),
+        Err("server")
+    );
+    // envelope parts other than from/to must give Err("server")
+    assert_eq!(
+        eval(r#"envelope :is "auth" "alice@example.org""#, json!({"ruleHeaders":[["Return-Path","<alice@example.org>"]]})),
+        Err("server")
+    );
+    // Graph: messageActionFlag "any" matches any flag present
+    assert_eq!(
+        crate::server_rules::outcome(
+            &json!({"conditions":{"messageActionFlag":"any"}}),
+            &json!({"messageActionFlag":"followUp"})
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        crate::server_rules::outcome(
+            &json!({"conditions":{"messageActionFlag":"any"}}),
+            &json!({"flag":{"flagStatus":"flagged"}})
+        ),
+        Ok(true)
+    );
+    // Graph: notSentToMe without ruleMailbox must give Err("server")
+    assert_eq!(
+        crate::server_rules::outcome(
+            &json!({"conditions":{"notSentToMe":true}}),
+            &json!({"toRecipients":[{"emailAddress":{"address":"alice@example.org"}}]})
+        ),
+        Err("server")
+    );
+}
+
+#[test]
+fn round4_repro_preview_work_budget() {
+    // Variable count cap
+    let mut many_vars = String::from("require \"variables\";\n");
+    for i in 0..300 {
+        many_vars.push_str(&format!("set \"v{i}\" \"x\";\n"));
+    }
+    many_vars.push_str("keep;");
+    assert_eq!(
+        crate::server_rules::outcome(&json!({"script":many_vars}), &json!({"subject":"a"})),
+        Err("server")
+    );
+    // Aggregate variable bytes cap
+    let mut big_vars = String::from("require \"variables\";\nset \"a\" \"");
+    big_vars.push_str(&"x".repeat(4096));
+    big_vars.push_str("\";\n");
+    for i in 0..30 {
+        big_vars.push_str(&format!("set \"b{i}\" \"${{a}}${{a}}\";\n"));
+    }
+    big_vars.push_str("keep;");
+    assert_eq!(
+        crate::server_rules::outcome(&json!({"script":big_vars}), &json!({"subject":"a"})),
+        Err("server")
+    );
+    // Step budget cap
+    let keys = (0..250).map(|i| format!("\"k{i}\"")).collect::<Vec<_>>().join(",");
+    let hdrs: Vec<_> = (0..100).map(|i| json!(["X-H", format!("v{i}")])).collect();
+    let heavy = format!("if header :is \"X-H\" [{keys}] {{ keep; }}");
+    assert_eq!(
+        crate::server_rules::outcome(&json!({"script":heavy}), &json!({"ruleHeaders":hdrs})),
+        Err("server")
+    );
+    // Parse once + regex cache reuse across multiple messages
+    let mut eval = crate::server_rules::Evaluator::prepare(&json!({
+        "script": "require \"regex\"; if header :regex \"Subject\" \"^INV-[0-9]+$\" { keep; }"
+    }))
+    .unwrap();
+    assert_eq!(eval.outcome(&json!({"ruleHeaders":[["Subject","inv-123"]]})), Ok(true));
+    assert_eq!(eval.outcome(&json!({"ruleHeaders":[["Subject","other"]]})), Ok(false));
+    assert_eq!(eval.outcome(&json!({"ruleHeaders":[["Subject","INV-999"]]})), Ok(true));
+}
+
+#[test]
+fn round4_repro_managesieve_list_total_bytes_cap() {
+    let cert = cert();
+    let body = Arc::new(format!("# {}\nkeep;", "x".repeat(3 * 1024 * 1024)));
+    let payload = body.clone();
+    let port = serve(cert.server.clone(), false, move |mut c| {
+        c.say("\"STARTTLS\"");
+        c.say("OK");
+        if c.line().is_none() { return; }
+        c.say("OK");
+        c.secure();
+        c.say("\"SASL\" \"PLAIN\"");
+        c.say("OK");
+        while let Some(line) = c.line() {
+            match line.split_whitespace().next().unwrap_or("") {
+                "AUTHENTICATE" => c.say("OK"),
+                "LISTSCRIPTS" => {
+                    for i in 0..4 {
+                        c.say(&format!("\"big{i}\""));
+                    }
+                    c.say("OK");
+                }
+                "GETSCRIPT" => {
+                    c.say(&format!("{{{}}}", payload.len()));
+                    c.say(&payload);
+                    c.say("OK");
+                }
+                _ => break,
+            }
+        }
+    });
+    let mut config = proton(&cert, port, port);
+    config["testEnv"] = json!({"sievePort":port});
+    let err = request(config, json!({"kind":"list"})).unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("large"), "{err}");
+}

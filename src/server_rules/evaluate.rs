@@ -2,11 +2,26 @@
 //! provider (e.g. its duplicate database) must never be inferred from a miss.
 use super::*;
 use chrono::{DateTime, Datelike, FixedOffset, Utc};
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use std::collections::HashMap;
 type Decision = std::result::Result<bool, &'static str>;
 const SERVER: &str = "server";
+const MAX_VARS: usize = 128;
+const MAX_VAR_BYTES: usize = 64 * 1024;
+const MAX_STEPS: usize = 10_000;
+const MAX_REGEX_CACHE: usize = 256;
 type Vars = HashMap<String, String>;
+type RegexCache = HashMap<(bool, String), Option<Regex>>;
+
+const MATCH_TAGS: &[&str] = &[
+    ":is",
+    ":contains",
+    ":matches",
+    ":regex",
+    ":value",
+    ":count",
+    ":comparator",
+];
 
 fn complete_headers(m: &Value, name: &str) -> bool {
     let key = name.to_ascii_lowercase();
@@ -114,10 +129,14 @@ pub(super) fn addresses(text: &str, part: &str) -> Vec<String> {
         })
         .collect()
 }
-fn expand(s: &str, vars: &Vars) -> String {
+fn expand(s: &str, vars: &Vars, steps: &mut usize) -> std::result::Result<String, &'static str> {
     let mut out = String::new();
     let mut rest = s;
     while let Some((left, right)) = rest.split_once("${") {
+        *steps += 1;
+        if *steps > MAX_STEPS {
+            return Err(SERVER);
+        }
         let Some((name, tail)) = right.split_once('}') else {
             break;
         };
@@ -134,14 +153,54 @@ fn expand(s: &str, vars: &Vars) -> String {
             continue;
         }
         if let Some(v) = vars.get(&name.to_ascii_lowercase()) {
+            if out.len().saturating_add(v.len()) > MAX_VAR_BYTES {
+                return Err(SERVER);
+            }
             out.push_str(v)
         }
         rest = tail;
-        if out.len() > 65536 {
-            break;
+        if out.len() > MAX_VAR_BYTES {
+            return Err(SERVER);
         }
     }
+    if out.len().saturating_add(rest.len()) > MAX_VAR_BYTES {
+        return Err(SERVER);
+    }
     out.push_str(rest);
+    Ok(out)
+}
+/// Lowercase unescaped ASCII letters in a regex pattern so that matching against
+/// an ASCII-lowercased haystack implements RFC 4790 `i;ascii-casemap` without
+/// folding non-ASCII letters (such as É/é) or altering regex escapes.
+fn ascii_ci_regex(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            out.push(c);
+            if let Some(next) = chars.next() {
+                out.push(next);
+                if matches!(next, 'p' | 'P') && chars.peek() == Some(&'{') {
+                    for ch in chars.by_ref() {
+                        out.push(ch);
+                        if ch == '}' {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if c == '[' && chars.peek() == Some(&':') {
+            out.push(c);
+            for ch in chars.by_ref() {
+                out.push(ch);
+                if ch == ']' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
     out
 }
 #[derive(Default)]
@@ -150,21 +209,29 @@ struct Args {
     pos: Vec<Vec<String>>,
 }
 impl Args {
-    fn new(ast: &Script, n: &Node, vars: &Vars, variables: bool) -> Self {
+    fn new(
+        ast: &Script,
+        n: &Node,
+        vars: &Vars,
+        variables: bool,
+        encoded_char: bool,
+        steps: &mut usize,
+    ) -> std::result::Result<Self, &'static str> {
         let mut a = Self::default();
         let mut groups = n.operands.iter();
-        let read = |r: &Range<usize>| {
-            n.args[r.clone()]
-                .iter()
-                .map(|span| {
-                    let value = decode(&ast.source[span.clone()]);
-                    if variables {
-                        expand(&value, vars)
-                    } else {
-                        value
-                    }
-                })
-                .collect::<Vec<_>>()
+        let mut read = |r: &Range<usize>| -> std::result::Result<Vec<String>, &'static str> {
+            let mut vals = Vec::with_capacity(r.len());
+            for span in &n.args[r.clone()] {
+                let mut value = decode(&ast.source[span.clone()]);
+                if encoded_char {
+                    value = decode_encoded_characters(&value).ok_or(SERVER)?;
+                }
+                if variables {
+                    value = expand(&value, vars, steps)?;
+                }
+                vals.push(value);
+            }
+            Ok(vals)
         };
         while let Some(group) = groups.next() {
             let raw = &ast.source[n.args[group.start].clone()];
@@ -190,13 +257,16 @@ impl Args {
                         | ":options"
                         | ":message"
                 ) {
-                    groups.next().map(|r| read(r).join(",")).unwrap_or_default()
+                    match groups.next() {
+                        Some(r) => read(r)?.join(","),
+                        None => String::new(),
+                    }
                 } else {
                     String::new()
                 };
                 a.tags.insert(tag, v);
             } else {
-                a.pos.push(read(group))
+                a.pos.push(read(group)?)
             }
         }
         if n.key == "hasflag" {
@@ -207,7 +277,15 @@ impl Args {
                     .collect();
             }
         }
-        a
+        Ok(a)
+    }
+    fn check_tags(&self, allowed: &[&str], extra: &[&str]) -> std::result::Result<(), &'static str> {
+        for tag in self.tags.keys() {
+            if !allowed.iter().any(|k| *k == tag) && !extra.iter().any(|k| *k == tag) {
+                return Err(SERVER);
+            }
+        }
+        Ok(())
     }
     fn has(&self, k: &str) -> bool {
         self.tags.contains_key(k)
@@ -225,8 +303,27 @@ impl Args {
     fn keys(&self) -> &[String] {
         self.pos.last().map(Vec::as_slice).unwrap_or_default()
     }
-    fn matches(&self, mut hay: Vec<String>, vars: &mut Vars) -> Decision {
+    fn matches(&self, mut hay: Vec<String>, ctx: &mut Context<'_>) -> Decision {
         if self.has(":list") {
+            return Err(SERVER);
+        }
+        if self.has(":comparator") {
+            let cmp = self.tag(":comparator");
+            if !cmp.eq_ignore_ascii_case("i;ascii-casemap")
+                && !cmp.eq_ignore_ascii_case("i;octet")
+                && !cmp.eq_ignore_ascii_case("i;ascii-numeric")
+            {
+                return Err(SERVER);
+            }
+        }
+        let op = if self.has(":count") {
+            self.tag(":count")
+        } else if self.has(":value") {
+            self.tag(":value")
+        } else {
+            ""
+        };
+        if !op.is_empty() && !matches!(op, "gt" | "ge" | "lt" | "le" | "eq" | "ne") {
             return Err(SERVER);
         }
         if self.has(":count") {
@@ -236,56 +333,87 @@ impl Args {
             .tag(":comparator")
             .eq_ignore_ascii_case("i;ascii-numeric");
         let sensitive = self.tag(":comparator").eq_ignore_ascii_case("i;octet");
+        // RFC 4790: i;ascii-casemap folds ASCII characters only.
         let fold = |s: &str| {
             if sensitive {
                 s.to_owned()
             } else {
-                s.to_lowercase()
+                s.to_ascii_lowercase()
             }
         };
         for q in self.keys() {
-            let rx = if self.has(":matches") || self.has(":regex") {
-                let pattern = if self.has(":matches") {
-                    let mut p = String::from(r"\A");
-                    let mut escaped = false;
-                    for c in q.chars() {
-                        if !escaped && c == '\\' {
-                            escaped = true;
-                            continue;
-                        }
-                        if !escaped && c == '*' {
-                            p.push_str("(.*)")
-                        } else if !escaped && c == '?' {
-                            p.push_str("(.)")
-                        } else {
-                            p.push_str(&regex::escape(&c.to_string()))
-                        }
-                        escaped = false;
+            let (rx_key, fold_hay) = if self.has(":matches") {
+                let mut p = String::from(r"\A");
+                let mut escaped = false;
+                for c in q.chars() {
+                    if !escaped && c == '\\' {
+                        escaped = true;
+                        continue;
                     }
-                    p.push_str(r"\z");
-                    p
+                    if !escaped && c == '*' {
+                        p.push_str("(.*)")
+                    } else if !escaped && c == '?' {
+                        p.push_str("(.)")
+                    } else if !sensitive && c.is_ascii_alphabetic() {
+                        p.push('[');
+                        p.push(c.to_ascii_uppercase());
+                        p.push(c.to_ascii_lowercase());
+                        p.push(']');
+                    } else {
+                        p.push_str(&regex::escape(&c.to_string()))
+                    }
+                    escaped = false;
+                }
+                p.push_str(r"\z");
+                (Some((false, p)), false)
+            } else if self.has(":regex") {
+                if sensitive {
+                    (Some((false, q.clone())), false)
                 } else {
-                    q.clone()
-                };
-                Some(
-                    RegexBuilder::new(&pattern)
-                        .case_insensitive(!sensitive)
+                    (Some((false, ascii_ci_regex(q))), true)
+                }
+            } else {
+                (None, false)
+            };
+            if let Some(key) = &rx_key {
+                if !ctx.regex_cache.contains_key(key) {
+                    if ctx.regex_cache.len() >= MAX_REGEX_CACHE {
+                        return Err(SERVER);
+                    }
+                    let compiled = RegexBuilder::new(&key.1)
+                        .case_insensitive(key.0)
                         .dot_matches_new_line(true)
                         .size_limit(1024 * 1024)
                         .build()
-                        .map_err(|_| SERVER)?,
-                )
-            } else {
-                None
-            };
+                        .ok();
+                    ctx.regex_cache.insert(key.clone(), compiled);
+                }
+                if ctx.regex_cache.get(key).and_then(Option::as_ref).is_none() {
+                    return Err(SERVER);
+                }
+            }
             for text in &hay {
-                if let Some(rx) = &rx {
-                    if let Some(caps) = rx.captures(text) {
+                ctx.tick()?;
+                if let Some(key) = &rx_key {
+                    let rx = ctx
+                        .regex_cache
+                        .get(key)
+                        .and_then(Option::as_ref)
+                        .ok_or(SERVER)?;
+                    let folded;
+                    let target = if fold_hay {
+                        folded = text.to_ascii_lowercase();
+                        folded.as_str()
+                    } else {
+                        text.as_str()
+                    };
+                    if let Some(caps) = rx.captures(target) {
                         for i in 0..=9 {
-                            vars.insert(
-                                i.to_string(),
-                                caps.get(i).map_or("", |v| v.as_str()).into(),
-                            );
+                            let val = caps
+                                .get(i)
+                                .map_or("", |m| &text[m.start()..m.end()])
+                                .to_owned();
+                            ctx.set_var(i.to_string(), val)?;
                         }
                         return Ok(true);
                     }
@@ -304,17 +432,13 @@ impl Args {
                 } else {
                     x.cmp(&y)
                 };
-                let op = if self.has(":count") {
-                    self.tag(":count")
-                } else {
-                    self.tag(":value")
-                };
                 if match op {
                     "ge" => ord.is_ge(),
                     "le" => ord.is_le(),
                     "gt" => ord.is_gt(),
                     "lt" => ord.is_lt(),
                     "ne" => ord.is_ne(),
+                    "eq" => ord.is_eq(),
                     _ if self.has(":contains") => x.contains(&y),
                     _ => ord.is_eq(),
                 } {
@@ -325,20 +449,27 @@ impl Args {
         Ok(false)
     }
 }
-fn date_part(mut d: DateTime<FixedOffset>, part: &str, a: &Args) -> Option<String> {
+fn date_part(mut d: DateTime<FixedOffset>, part: &str, a: &Args, allow_original: bool) -> Option<String> {
     if a.has(":zone") {
         let zone = a.tag(":zone");
-        if !zone.is_ascii() || zone.len() != 5 {
+        if !zone.is_ascii() || zone.len() != 5 || !zone.starts_with(['+', '-']) {
             return None;
         }
-        let seconds = (zone[1..3].parse::<i32>().ok()? * 60 + zone[3..].parse::<i32>().ok()?) * 60;
+        let hours = zone[1..3].parse::<i32>().ok()?;
+        let mins = zone[3..].parse::<i32>().ok()?;
+        if hours > 23 || mins > 59 {
+            return None;
+        }
+        let seconds = (hours * 60 + mins) * 60;
         d = d.with_timezone(&FixedOffset::east_opt(if zone.starts_with('-') {
             -seconds
         } else {
             seconds
         })?);
-    } else if !a.has(":originalzone") {
-        d = d.to_utc().fixed_offset()
+    } else if !(allow_original && a.has(":originalzone")) {
+        // RFC 5260: without :zone (or :originalzone on date), the server's
+        // local timezone applies, which local preview cannot know.
+        return None;
     }
     let f = match part {
         "date" => "%F",
@@ -360,23 +491,69 @@ fn date_part(mut d: DateTime<FixedOffset>, part: &str, a: &Args) -> Option<Strin
 }
 struct Context<'a> {
     variables: bool,
+    encoded_char: bool,
     ast: &'a Script,
     m: &'a Value,
     vars: Vars,
+    var_bytes: usize,
+    steps: usize,
+    regex_cache: &'a mut RegexCache,
     flags: Vec<String>,
 }
 impl Context<'_> {
+    fn tick(&mut self) -> std::result::Result<(), &'static str> {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            return Err(SERVER);
+        }
+        Ok(())
+    }
+    fn set_var(&mut self, key: String, value: String) -> std::result::Result<(), &'static str> {
+        let old = self.vars.get(&key).map(|v| key.len() + v.len());
+        if old.is_none() && self.vars.len() >= MAX_VARS {
+            return Err(SERVER);
+        }
+        let added = key.len().saturating_add(value.len());
+        let next = self
+            .var_bytes
+            .saturating_sub(old.unwrap_or(0))
+            .saturating_add(added);
+        if next > MAX_VAR_BYTES {
+            return Err(SERVER);
+        }
+        self.var_bytes = next;
+        self.vars.insert(key, value);
+        Ok(())
+    }
     fn test(&mut self, i: usize) -> Decision {
+        self.tick()?;
         let n = &self.ast.nodes[i];
         let m = self.m;
-        let a = Args::new(self.ast, n, &self.vars, self.variables);
+        let a = Args::new(
+            self.ast,
+            n,
+            &self.vars,
+            self.variables,
+            self.encoded_char,
+            &mut self.steps,
+        )?;
         let names = a.pos.first().map(Vec::as_slice).unwrap_or_default();
         let mut incomplete = false;
         let hay = match n.key.as_str() {
-            "true" => return Ok(true),
-            "false" => return Ok(false),
-            "not" => return self.test(*n.children.first().ok_or(SERVER)?).map(|v| !v),
+            "true" => {
+                a.check_tags(&[], &[])?;
+                return Ok(true);
+            }
+            "false" => {
+                a.check_tags(&[], &[])?;
+                return Ok(false);
+            }
+            "not" => {
+                a.check_tags(&[], &[])?;
+                return self.test(*n.children.first().ok_or(SERVER)?).map(|v| !v);
+            }
             "anyof" | "allof" => {
+                a.check_tags(&[], &[])?;
                 let any = n.key == "anyof";
                 let mut result = Ok(!any);
                 for &j in &n.children {
@@ -389,8 +566,10 @@ impl Context<'_> {
                 return result;
             }
             "exists" => {
+                a.check_tags(&[], &[])?;
                 let mut result = Ok(true);
                 for name in names {
+                    self.tick()?;
                     if headers(m, name).is_empty() {
                         if complete_headers(m, name) {
                             return Ok(false);
@@ -401,13 +580,18 @@ impl Context<'_> {
                 return result;
             }
             "mailboxexists" => {
+                a.check_tags(&[], &[])?;
                 return Ok(names.iter().all(|k| {
                     m["ruleFolders"]
                         .as_array()
                         .is_some_and(|fs| fs.iter().any(|f| f["name"] == *k))
-                }))
+                }));
             }
             "size" => {
+                a.check_tags(&[], &[":over", ":under"])?;
+                if a.has(":over") == a.has(":under") {
+                    return Err(SERVER);
+                }
                 let q = a.scalar(0);
                 let limit = number(q).ok_or(SERVER)?;
                 let size = m["size"].as_u64().ok_or(SERVER)?;
@@ -417,9 +601,16 @@ impl Context<'_> {
                     size < limit
                 });
             }
-            "string" => names.to_vec(),
-            "body" => vec![m["body"]["content"].as_str().ok_or("body")?.to_owned()],
+            "string" => {
+                a.check_tags(MATCH_TAGS, &[])?;
+                names.to_vec()
+            }
+            "body" => {
+                a.check_tags(MATCH_TAGS, &[":text"])?;
+                vec![m["body"]["content"].as_str().ok_or("body")?.to_owned()]
+            }
             "hasflag" => {
+                a.check_tags(MATCH_TAGS, &[])?;
                 if a.pos.len() > 1 {
                     names
                         .iter()
@@ -435,14 +626,29 @@ impl Context<'_> {
                 }
             }
             "header" | "address" | "envelope" => {
+                match n.key.as_str() {
+                    "header" => a.check_tags(MATCH_TAGS, &[":index", ":last"])?,
+                    "address" => a.check_tags(
+                        MATCH_TAGS,
+                        &[":all", ":localpart", ":domain", ":user", ":detail", ":index", ":last"],
+                    )?,
+                    _ => a.check_tags(
+                        MATCH_TAGS,
+                        &[":all", ":localpart", ":domain", ":user", ":detail"],
+                    )?,
+                }
                 let part = [":domain", ":localpart", ":detail", ":user"]
                     .into_iter()
                     .find(|k| a.has(k))
                     .unwrap_or(":all");
                 let mut out = vec![];
                 for name in names {
+                    self.tick()?;
                     let mut values = if n.key == "envelope" {
                         let key = name.to_ascii_lowercase();
+                        if !matches!(key.as_str(), "from" | "to") {
+                            return Err(SERVER);
+                        }
                         if let Some(v) = m["envelope"][&key].as_str() {
                             vec![v.to_owned()]
                         } else {
@@ -460,9 +666,13 @@ impl Context<'_> {
                             raw
                         }
                     } else {
+                        if (a.has(":index") || a.has(":last")) && !complete_headers(m, name) {
+                            return Err(SERVER);
+                        }
                         headers(m, name)
                     };
-                    if !complete_headers(m, name)
+                    if n.key != "envelope"
+                        && !complete_headers(m, name)
                         && (values.is_empty() || m["ruleHeadersPartial"] == true)
                     {
                         incomplete = true
@@ -480,6 +690,17 @@ impl Context<'_> {
                     for v in values {
                         if n.key == "header" {
                             out.push(v)
+                        } else if n.key == "envelope"
+                            && (v.trim().is_empty()
+                                || v.trim()
+                                    .strip_prefix('<')
+                                    .and_then(|s| s.strip_suffix('>'))
+                                    .is_some_and(|s| s.trim().is_empty()))
+                        {
+                            // RFC 5228 section 5.4: null reverse-path <> has empty address.
+                            if part != ":detail" {
+                                out.push(String::new());
+                            }
                         } else {
                             out.extend(addresses(&v, part))
                         }
@@ -488,9 +709,11 @@ impl Context<'_> {
                 out
             }
             "currentdate" => {
-                vec![date_part(Utc::now().fixed_offset(), a.scalar(0), &a).ok_or(SERVER)?]
+                a.check_tags(MATCH_TAGS, &[":zone"])?;
+                vec![date_part(Utc::now().fixed_offset(), a.scalar(0), &a, false).ok_or(SERVER)?]
             }
             "date" => {
+                a.check_tags(MATCH_TAGS, &[":zone", ":originalzone", ":index", ":last"])?;
                 if !complete_headers(m, a.scalar(0)) {
                     return Err(SERVER);
                 }
@@ -511,9 +734,10 @@ impl Context<'_> {
                 else {
                     return Ok(false);
                 };
-                vec![date_part(stamp, a.scalar(1), &a).ok_or(SERVER)?]
+                vec![date_part(stamp, a.scalar(1), &a, true).ok_or(SERVER)?]
             }
             "spamtest" | "virustest" => {
+                a.check_tags(MATCH_TAGS, &[])?;
                 let spam = n.key == "spamtest";
                 let score = headers(
                     m,
@@ -526,21 +750,22 @@ impl Context<'_> {
                 .into_iter()
                 .next()
                 .ok_or(SERVER)?;
-                if spam && a.has(":percent") {
-                    return Err(SERVER);
-                }
                 vec![score]
             }
             "environment" => {
+                a.check_tags(MATCH_TAGS, &[])?;
                 let Some(value) = m["environment"][a.scalar(0)].as_str() else {
                     return Err(SERVER);
                 };
                 vec![value.to_string()]
             }
-            "duplicate" => return m["duplicate"].as_bool().ok_or(SERVER),
+            "duplicate" => {
+                a.check_tags(&[], &[":handle", ":header", ":uniqueid", ":seconds", ":last"])?;
+                return m["duplicate"].as_bool().ok_or(SERVER);
+            }
             _ => return Err(SERVER),
         };
-        let result = a.matches(hay, &mut self.vars)?;
+        let result = a.matches(hay, self)?;
         if incomplete && (!result || a.has(":count")) {
             return Err(SERVER);
         }
@@ -549,6 +774,7 @@ impl Context<'_> {
     fn block(&mut self, indices: &[usize]) -> Decision {
         let mut taken = false;
         for &i in indices {
+            self.tick()?;
             let n = &self.ast.nodes[i];
             match n.key.as_str() {
                 "require" | "global" => continue,
@@ -573,7 +799,26 @@ impl Context<'_> {
                     }
                 }
                 "set" => {
-                    let a = Args::new(self.ast, n, &self.vars, self.variables);
+                    let a = Args::new(
+                        self.ast,
+                        n,
+                        &self.vars,
+                        self.variables,
+                        self.encoded_char,
+                        &mut self.steps,
+                    )?;
+                    a.check_tags(
+                        &[],
+                        &[
+                            ":lower",
+                            ":upper",
+                            ":lowerfirst",
+                            ":upperfirst",
+                            ":quotewildcard",
+                            ":quoteregex",
+                            ":length",
+                        ],
+                    )?;
                     let mut v = a.scalar(1).to_owned();
                     if a.has(":lower") {
                         v = v.to_lowercase()
@@ -603,7 +848,7 @@ impl Context<'_> {
                     if a.has(":length") {
                         v = v.chars().count().to_string()
                     }
-                    self.vars.insert(a.scalar(0).to_ascii_lowercase(), v);
+                    self.set_var(a.scalar(0).to_ascii_lowercase(), v)?;
                 }
                 "include" => return Err(SERVER),
                 "return" => return Ok(false),
@@ -614,45 +859,85 @@ impl Context<'_> {
         Ok(false)
     }
 }
-pub(super) fn sieve(ast: &Script, m: &Value) -> Decision {
-    let mut flags = Vec::new();
-    for k in ["flags", "ruleFlags", "categories"] {
-        flags.extend(
-            m[k].as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|x| x.as_str().map(str::to_owned)),
-        )
-    }
-    if m["isRead"] == true {
-        flags.push("\\Seen".into())
-    }
-    if m["flagged"] == true || m["flag"]["flagStatus"] == "flagged" {
-        flags.push("\\Flagged".into())
-    }
-    if m["isJunk"] == true {
-        flags.push("$Junk".into())
-    }
-    Context {
-        variables: ast
-            .required()
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case("variables")),
-        ast,
-        m,
-        vars: Vars::new(),
-        flags,
-    }
-    .block(&ast.roots)
+pub enum Evaluator {
+    Sieve {
+        ast: Script,
+        variables: bool,
+        encoded_char: bool,
+        regex_cache: RegexCache,
+    },
+    Graph(Value),
 }
+impl Evaluator {
+    pub fn prepare(rule: &Value) -> std::result::Result<Self, &'static str> {
+        if let Some(s) = rule["script"].as_str().or_else(|| rule["Sieve"].as_str()) {
+            let ast = Script::parse(s).map_err(|_| SERVER)?;
+            let req = ast.required();
+            let variables = req.iter().any(|r| r.eq_ignore_ascii_case("variables"));
+            let encoded_char = req
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case("encoded-character"));
+            Ok(Self::Sieve {
+                ast,
+                variables,
+                encoded_char,
+                regex_cache: RegexCache::new(),
+            })
+        } else {
+            Ok(Self::Graph(rule.clone()))
+        }
+    }
+    pub fn outcome(&mut self, m: &Value) -> Decision {
+        match self {
+            Self::Sieve {
+                ast,
+                variables,
+                encoded_char,
+                regex_cache,
+            } => {
+                let mut flags = Vec::new();
+                for k in ["flags", "ruleFlags", "categories"] {
+                    flags.extend(
+                        m[k].as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x.as_str().map(str::to_owned)),
+                    )
+                }
+                if m["isRead"] == true {
+                    flags.push("\\Seen".into())
+                }
+                if m["flagged"] == true || m["flag"]["flagStatus"] == "flagged" {
+                    flags.push("\\Flagged".into())
+                }
+                if m["isJunk"] == true {
+                    flags.push("$Junk".into())
+                }
+                Context {
+                    variables: *variables,
+                    encoded_char: *encoded_char,
+                    ast,
+                    m,
+                    vars: Vars::new(),
+                    var_bytes: 0,
+                    steps: 0,
+                    regex_cache,
+                    flags,
+                }
+                .block(&ast.roots)
+            }
+            Self::Graph(rule) => {
+                let condition = graph_match(&rule["conditions"], m, false);
+                let except = graph_match(&rule["exceptions"], m, true);
+                if condition == Ok(false) || except == Ok(true) {
+                    return Ok(false);
+                }
+                Ok(condition? && !except?)
+            }
+        }
+    }
+}
+#[cfg(test)]
 pub fn outcome(rule: &Value, m: &Value) -> Decision {
-    if let Some(s) = rule["script"].as_str().or_else(|| rule["Sieve"].as_str()) {
-        return sieve(&Script::parse(s).map_err(|_| SERVER)?, m);
-    }
-    let condition = graph_match(&rule["conditions"], m, false);
-    let except = graph_match(&rule["exceptions"], m, true);
-    if condition == Ok(false) || except == Ok(true) {
-        return Ok(false);
-    }
-    Ok(condition? && !except?)
+    Evaluator::prepare(rule)?.outcome(m)
 }

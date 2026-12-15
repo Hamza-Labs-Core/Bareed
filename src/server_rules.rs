@@ -191,6 +191,79 @@ pub fn decode(s: &str) -> String {
         s.to_string()
     }
 }
+/// Parse a single RFC 5228 section 2.4.2.4 `${hex:...}` or `${unicode:...}`
+/// body (the substring strictly between `${` and `}`).
+/// Returns `Ok(Some(decoded))` if valid UTF-8, `Ok(None)` if not an encoded-
+/// character token (left literal per RFC 5228), or `Err(())` if valid `${hex:...}`
+/// decodes to non-UTF-8 octets.
+pub fn decode_encoded_token(inner: &str) -> std::result::Result<Option<String>, ()> {
+    let Some((kind, body)) = inner.split_once(':') else {
+        return Ok(None);
+    };
+    if kind.eq_ignore_ascii_case("hex") {
+        let mut bytes = Vec::new();
+        for tok in body.split_ascii_whitespace() {
+            if tok.len() != 2 || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(None);
+            }
+            bytes.push(u8::from_str_radix(tok, 16).map_err(|_| ())?);
+        }
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        return String::from_utf8(bytes).map(Some).map_err(|_| ());
+    }
+    if kind.eq_ignore_ascii_case("unicode") {
+        let mut out = String::new();
+        for tok in body.split_ascii_whitespace() {
+            if tok.is_empty() || tok.len() > 6 || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(None);
+            }
+            let code = u32::from_str_radix(tok, 16).map_err(|_| ())?;
+            let Some(ch) = char::from_u32(code) else {
+                return Ok(None);
+            };
+            out.push(ch);
+        }
+        if out.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+/// True if `inner` (between `${` and `}`) is a syntactically valid RFC 5228
+/// `${hex:...}` or `${unicode:...}` encoded-character sequence.
+pub fn is_encoded_character(inner: &str) -> bool {
+    !matches!(decode_encoded_token(inner), Ok(None))
+}
+/// Decode RFC 5228 section 2.4.2.4 encoded characters in `s`.
+/// Returns `None` if a valid `${hex:...}` produces non-UTF-8 octets.
+pub fn decode_encoded_characters(s: &str) -> Option<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some((left, right)) = rest.split_once("${") {
+        out.push_str(left);
+        let Some((inner, tail)) = right.split_once('}') else {
+            out.push_str("${");
+            out.push_str(right);
+            return Some(out);
+        };
+        match decode_encoded_token(inner) {
+            Ok(Some(decoded)) => {
+                out.push_str(&decoded);
+                rest = tail;
+            }
+            Ok(None) => {
+                out.push_str("${");
+                rest = right;
+            }
+            Err(()) => return None,
+        }
+    }
+    out.push_str(rest);
+    Some(out)
+}
 /// Apply the same RFC 2047 decoder to MIME, Graph and older cached raw fields.
 pub fn decode_header(raw: &str) -> String {
     let unfolded = raw.trim().replace("\r\n", "").replace('\n', "");
@@ -328,14 +401,11 @@ impl Parser<'_> {
     }
     fn expect(&mut self, k: &str) -> Result<()> {
         if !self.eat(k) {
-            return Err(format!(
-                "Expected {k} at line {}",
-                self.s[..self.t.get(self.i).map_or(self.s.len(), |r| r.start)]
-                    .lines()
-                    .count()
-                    .max(1)
-            )
-            .into());
+            let line = self.s[..self.t.get(self.i).map_or(self.s.len(), |r| r.start)]
+                .lines()
+                .count()
+                .max(1);
+            return Err(crate::i18n::tr_fmt("Expected {} at line {}", &[&k, &line]).into());
         }
         Ok(())
     }
@@ -523,6 +593,12 @@ fn graph_match(c: &Value, m: &Value, any: bool) -> std::result::Result<bool, &'s
                     .any(|r| val(x, "/emailAddress/address").eq_ignore_ascii_case(r))
             }),
             "recipientContains" => to.iter().chain(&cc).any(|r| find(r)),
+            "sentToMe" | "sentCcMe" | "sentOnlyToMe" | "sentToOrCcMe" | "notSentToMe"
+                if mailbox.is_empty() =>
+            {
+                pending = Err("server");
+                continue;
+            }
             "sentToMe" => to_me,
             "sentCcMe" => cc_me,
             "sentOnlyToMe" => to_me && to.len() == 1 && cc.is_empty(),
@@ -565,6 +641,37 @@ fn graph_match(c: &Value, m: &Value, any: bool) -> std::result::Result<bool, &'s
                 v.as_str()
                     .is_some_and(|wanted| actual.eq_ignore_ascii_case(wanted))
             }
+            "messageActionFlag" => {
+                let wanted = v.as_str().unwrap_or_default();
+                let xflag = evaluate::headers(m, "X-Message-Flag");
+                if wanted.eq_ignore_ascii_case("any") {
+                    if m["messageActionFlag"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                        || m["flag"]["flagStatus"] == "flagged"
+                        || m["flagged"] == true
+                        || xflag.iter().any(|s| !s.trim().is_empty())
+                    {
+                        true
+                    } else if m["messageActionFlag"].is_string()
+                        || m["flag"]["flagStatus"].is_string()
+                        || m["flagged"].is_boolean()
+                        || m["internetMessageHeaders"].is_array()
+                    {
+                        false
+                    } else {
+                        pending = Err("server");
+                        continue;
+                    }
+                } else if let Some(actual) = m["messageActionFlag"].as_str() {
+                    actual.eq_ignore_ascii_case(wanted)
+                } else if !xflag.is_empty() {
+                    has("X-Message-Flag", wanted)
+                } else {
+                    pending = Err("server");
+                    continue;
+                }
+            }
             _ if !m[k].is_null() => m[k] == *v,
             _ if k.starts_with("is")
                 && !m["internetMessageHeaders"].is_array()
@@ -601,9 +708,6 @@ fn graph_match(c: &Value, m: &Value, any: bool) -> std::result::Result<bool, &'s
             }
             "isApprovalRequest" => has("X-MS-Exchange-Organization-Approval-Requestor", ""),
             "isPermissionControlled" => has("Content-Class", "rpmsg"),
-            "messageActionFlag" if !evaluate::headers(m, "X-Message-Flag").is_empty() => {
-                v.as_str().is_some_and(|value| has("X-Message-Flag", value))
-            }
             "hasAttachments" if m["attachments"].is_array() => {
                 m["attachments"].as_array().is_some_and(|a| !a.is_empty())
             }
@@ -625,6 +729,8 @@ fn graph_match(c: &Value, m: &Value, any: bool) -> std::result::Result<bool, &'s
     pending
 }
 mod evaluate;
+pub use evaluate::Evaluator;
+#[cfg(test)]
 pub use evaluate::outcome;
 #[cfg(test)]
 pub fn preview(rule: &Value, m: &Value) -> Option<bool> {

@@ -1,11 +1,55 @@
 use super::*;
-use crate::provider::{imap, net::Stream};
+use crate::provider::{
+    imap,
+    net::{Stream, SOCKET_TIMEOUT},
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    time::{Duration, Instant},
+};
 use zeroize::Zeroizing;
 const LIMIT: usize = 8 * 1024 * 1024;
+const MAX_LITERALS: usize = 512;
+const MAX_SCRIPTS: usize = 256;
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+struct DeadlineStream {
+    inner: Stream,
+    deadline: Instant,
+}
+impl DeadlineStream {
+    fn remaining(&mut self) -> io::Result<()> {
+        let Some(rem) = self.deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ManageSieve operation timed out",
+            ));
+        };
+        self.inner.set_timeout(rem.min(SOCKET_TIMEOUT))
+    }
+    fn into_inner(self) -> Stream {
+        self.inner
+    }
+}
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.remaining()?;
+        self.inner.read(buf)
+    }
+}
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.remaining()?;
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.remaining()?;
+        self.inner.flush()
+    }
+}
 struct Session {
-    io: BufReader<Stream>,
+    io: BufReader<DeadlineStream>,
+    deadline: Instant,
     extensions: String,
     check_script: bool,
 }
@@ -102,8 +146,19 @@ pub(in crate::provider) fn run(
             e
         }
     })?;
+    let timeout = OPERATION_TIMEOUT;
+    #[cfg(test)]
+    let timeout = c["testEnv"]["sieveTimeoutMs"]
+        .as_u64()
+        .map(Duration::from_millis)
+        .unwrap_or(timeout);
+    let deadline = Instant::now() + timeout;
     let mut s = Session {
-        io: BufReader::new(Stream::Plain(tcp)),
+        io: BufReader::new(DeadlineStream {
+            inner: Stream::Plain(tcp),
+            deadline,
+        }),
+        deadline,
         extensions: String::new(),
         check_script: false,
     };
@@ -121,8 +176,16 @@ pub(in crate::provider) fn run(
     if !s.io.buffer().is_empty() {
         return Err("Unexpected data before STARTTLS".into());
     }
-    let tcp = s.io.into_inner().into_plain()?;
-    s.io = BufReader::new(Stream::tls(tcp, &host, imap::tls(c)?)?);
+    let tcp = s.io.into_inner().into_inner().into_plain()?;
+    let Some(rem) = s.deadline.checked_duration_since(Instant::now()) else {
+        return Err("ManageSieve operation timed out".into());
+    };
+    tcp.set_read_timeout(Some(rem.min(SOCKET_TIMEOUT)))?;
+    tcp.set_write_timeout(Some(rem.min(SOCKET_TIMEOUT)))?;
+    s.io = BufReader::new(DeadlineStream {
+        inner: Stream::tls(tcp, &host, imap::tls(c)?)?,
+        deadline: s.deadline,
+    });
     let mut sasl = String::new();
     for line in s.response()? {
         let (key, rest) = string(&line)?;
@@ -181,25 +244,31 @@ impl Session {
             .to_owned())
     }
     fn response(&mut self) -> Result<Vec<String>> {
-        self.responses(false)
+        self.responses_capped(false, LIMIT)
     }
     fn responses(&mut self, auth: bool) -> Result<Vec<String>> {
+        self.responses_capped(auth, LIMIT)
+    }
+    fn responses_capped(&mut self, auth: bool, budget: usize) -> Result<Vec<String>> {
+        let cap = budget.min(LIMIT);
         let mut lines = vec![];
-        let mut size = 0;
+        let mut size = 0usize;
+        let mut literals = 0usize;
         loop {
-            let mut l = self.line()?;
-            let mut status = l
+            let mut cur = self.line()?;
+            let mut status = cur
                 .split_whitespace()
                 .next()
                 .unwrap_or("")
                 .to_ascii_uppercase();
-            // Canonicalize each literal to a single quoted token, including
-            // capabilities and inactive script names. Preserve literal bodies
+            let mut built = String::new();
+            // Canonicalize each literal to a single quoted token linearly so
+            // chained literals stay O(N) and bounded. Preserve literal bodies
             // beginning with quotes without interpreting their contents.
-            while let Some((prefix, len)) = l
+            while let Some((prefix, len)) = cur
                 .strip_suffix('}')
                 .and_then(|v| v.rsplit_once('{'))
-                .filter(|(p, _)| p.is_empty() || p.ends_with(' '))
+                .filter(|(p, _)| (built.is_empty() && p.is_empty()) || p.ends_with(' '))
                 .and_then(|(p, n)| {
                     n.trim_end_matches('+')
                         .parse::<usize>()
@@ -207,24 +276,42 @@ impl Session {
                         .map(|len| (p, len))
                 })
             {
-                if len > LIMIT || prefix.len() + len + size > LIMIT {
+                literals += 1;
+                if literals > MAX_LITERALS {
+                    return Err("Too many ManageSieve literals".into());
+                }
+                let needed = size
+                    .saturating_add(built.len())
+                    .saturating_add(prefix.len())
+                    .saturating_add(len)
+                    .saturating_add(2);
+                if len > cap || needed > cap {
                     return Err("Script too large".into());
                 }
-                if prefix.is_empty() {
+                if built.is_empty() && prefix.is_empty() {
                     status.clear()
                 }
                 let mut bytes = vec![0; len];
                 self.io.read_exact(&mut bytes)?;
                 let value = String::from_utf8(bytes)?;
-                let tail = self.line()?;
-                l = format!(
-                    "{prefix}\"{}\"{tail}",
-                    value.replace('\\', "\\\\").replace('"', "\\\"")
-                );
+                built.push_str(prefix);
+                built.push('"');
+                for ch in value.chars() {
+                    if ch == '\\' || ch == '"' {
+                        built.push('\\');
+                    }
+                    built.push(ch);
+                }
+                built.push('"');
+                if size.saturating_add(built.len()) > cap {
+                    return Err("Script too large".into());
+                }
+                cur = self.line()?;
             }
+            built.push_str(&cur);
             match status.as_str() {
                 "OK" => return Ok(lines),
-                "NO" | "BYE" => return Err(l.into()),
+                "NO" | "BYE" => return Err(built.into()),
                 _ => {}
             }
             if auth {
@@ -233,18 +320,21 @@ impl Session {
                 w.flush()?;
                 return Err("ManageSieve authentication failed".into());
             }
-            size += l.len() + 1;
-            if size > LIMIT {
+            size = size.saturating_add(built.len()).saturating_add(1);
+            if size > cap {
                 return Err("ManageSieve response too large".into());
             }
-            lines.push(l)
+            lines.push(built)
         }
     }
     fn command(&mut self, line: &str) -> Result<Vec<String>> {
+        self.command_capped(line, LIMIT)
+    }
+    fn command_capped(&mut self, line: &str, budget: usize) -> Result<Vec<String>> {
         let w = self.io.get_mut();
         write!(w, "{line}\r\n")?;
         w.flush()?;
-        self.response()
+        self.responses_capped(false, budget)
     }
     fn names(&mut self) -> Result<Vec<(String, bool)>> {
         self.command("LISTSCRIPTS")?
@@ -255,8 +345,8 @@ impl Session {
             })
             .collect()
     }
-    fn read(&mut self, name: &str, active: bool) -> Result<Value> {
-        let mut lines = self.command(&format!("GETSCRIPT {}", quoted(name)?))?;
+    fn read(&mut self, name: &str, active: bool, budget: usize) -> Result<Value> {
+        let mut lines = self.command_capped(&format!("GETSCRIPT {}", quoted(name)?), budget)?;
         let script = lines.pop().ok_or("Missing script")?;
         let script = if script.starts_with('"') {
             string(&script)?.0
@@ -282,10 +372,22 @@ impl ServerRules for Session {
         json!({"sieve":self.extensions,"singleActive":true,"checkScript":self.check_script})
     }
     fn list(&mut self) -> Result<Vec<Value>> {
-        self.names()?
-            .into_iter()
-            .map(|(n, a)| self.read(&n, a))
-            .collect()
+        let names = self.names()?;
+        if names.len() > MAX_SCRIPTS {
+            return Err("Too many Sieve scripts".into());
+        }
+        let mut out = Vec::with_capacity(names.len());
+        let mut remaining = LIMIT;
+        for (n, a) in names {
+            let item = self.read(&n, a, remaining)?;
+            let used = item["script"].as_str().map_or(0, str::len).saturating_add(n.len());
+            if used > remaining {
+                return Err("ManageSieve response too large".into());
+            }
+            remaining -= used;
+            out.push(item);
+        }
+        Ok(out)
     }
     fn get(&mut self, id: &str) -> Result<Value> {
         let (_, active) = self
@@ -293,7 +395,7 @@ impl ServerRules for Session {
             .into_iter()
             .find(|(n, _)| n == id)
             .ok_or(Changed)?;
-        self.read(id, active)
+        self.read(id, active, LIMIT)
     }
     fn check(&mut self, s: &str) -> Result<()> {
         if !self.check_script {

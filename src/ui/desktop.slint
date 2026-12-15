@@ -792,6 +792,8 @@ export component Desktop inherits Window {
     pure callback rule-suggestions([string],string) -> [string];
     in property <string> rule-error;
     in property <string> rule-conflict;
+    in property <string> rule-conflict-mine;
+    in property <string> rule-conflict-server;
     in property <int> rule-error-index: -1;
     callback drag-rule(int,int);
     callback change-field(int,string); callback submit(string); callback search-now(string);
@@ -2419,12 +2421,27 @@ export component Desktop inherits Window {
             return accept;
         }
         Rectangle {background:#0006; TouchArea {}
-        Rectangle { width:min(580px,parent.width - 60px);height:min(root.form-height,parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
+        Rectangle { width:min(root.rule-conflict-server != "" ? 760px : 580px,parent.width - 60px);height:min(root.form-height,parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
             VerticalLayout{padding:20px;spacing:10px;
                 Label{horizontal-alignment:root.rtl ? right : left;text:root.form-title != "" ? root.form-title : root.form;font-size:20px;font-weight:600;height:38px;}
                 ScrollView {content-width:self.width;vertical-stretch:1;
                     VerticalLayout{spacing:8px;alignment:start;
                         if root.rule-conflict!="": Label {text:root.rule-conflict;color:Colors.accent;wrap:word-wrap;horizontal-alignment:Dir.start;}
+                        if root.rule-conflict-mine!="" || root.rule-conflict-server!="": HorizontalLayout {
+                            spacing:8px;
+                            if root.rule-conflict-mine!="": VerticalLayout {
+                                horizontal-stretch:1;
+                                spacing:3px;
+                                Label {text:@tr("Your draft");color:Colors.muted;font-size:12px;horizontal-alignment:Dir.start;}
+                                TextEdit {preferred-height:110px;text:root.rule-conflict-mine;read-only:true;wrap:word-wrap;accessible-label:@tr("Your draft");}
+                            }
+                            if root.rule-conflict-server!="": VerticalLayout {
+                                horizontal-stretch:1;
+                                spacing:3px;
+                                Label {text:@tr("Server version");color:Colors.muted;font-size:12px;horizontal-alignment:Dir.start;}
+                                TextEdit {preferred-height:110px;text:root.rule-conflict-server;read-only:true;wrap:word-wrap;accessible-label:@tr("Server version");}
+                            }
+                        }
                         for field[i] in root.fields: VerticalLayout{spacing:3px;padding-right:root.mode=="Rules" ? 10px : 0px;
                             HorizontalLayout {
                                 if field.removable && root.rtl: Action {height:22px;icon:@image-url("icons/delete.svg");hint:@tr("Remove");trigger=>{root.submit("Remove " + i);}}
@@ -2455,8 +2472,8 @@ export component Desktop inherits Window {
                                 StyledText {text:root.highlight-sieve(advanced-code.text);default-color:Colors.body;default-font-size:12px;}
                                 advanced-code := TextEdit {preferred-height:90px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
                             }
-                            if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
-                            if i==root.rule-error-index && root.rule-error!="": Label {text:root.rule-error;color:Colors.accent;wrap:word-wrap;}
+                            if field.choices.length==0 && field.multiline && !field.advanced: TextEdit{horizontal-alignment:Dir.start;preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
+                            if i==root.rule-error-index && root.rule-error!="": Label {horizontal-alignment:Dir.start;text:root.rule-error;color:Colors.accent;wrap:word-wrap;}
                             if field.choices.length>0: Rectangle {
                                 preferred-height:root.mode=="Rules" ? 32px : picker.preferred-height;
                                 picker := ComboBox {
