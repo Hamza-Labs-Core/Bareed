@@ -9328,22 +9328,28 @@ fn r6_10_row_avatar_accessible_name_uses_entry_avatar_target_not_subtitle() {
 
     let r0 = ui.get_rows().row_data(0).unwrap();
     let r1 = ui.get_rows().row_data(1).unwrap();
-    assert_eq!(r0.avatar_name.as_str(), "Alice");
-    assert_eq!(r1.avatar_name.as_str(), "alerts@example.test");
+    assert_eq!(r0.avatar_name.as_str(), crate::bidi::safe_identity("Alice"));
+    assert_eq!(
+        r1.avatar_name.as_str(),
+        crate::bidi::safe_address("alerts@example.test")
+    );
+    let r0_label = crate::i18n::tr1("Initials for {}", &r0.avatar_name);
+    let r1_label = crate::i18n::tr1("Initials for {}", &r1.avatar_name);
     assert!(
-        ElementHandle::find_by_accessible_label(&ui, "Initials for Alice").next().is_some(),
+        ElementHandle::find_by_accessible_label(&ui, &r0_label).next().is_some(),
         "R6-10: grouped Mail row avatar label must use target sender name, not 'Alice; Bob'"
     );
     assert!(
-        ElementHandle::find_by_accessible_label(&ui, "Initials for Alice; Bob")
-            .next()
-            .is_none(),
+        ElementHandle::find_by_accessible_label(
+            &ui,
+            &crate::i18n::tr1("Initials for {}", &crate::bidi::safe_sender_list("Alice; Bob"))
+        )
+        .next()
+        .is_none(),
         "R6-10: row avatar label must NOT use r.subtitle"
     );
     assert!(
-        ElementHandle::find_by_accessible_label(&ui, "Initials for alerts@example.test")
-            .next()
-            .is_some(),
+        ElementHandle::find_by_accessible_label(&ui, &r1_label).next().is_some(),
         "R6-10: address-only Mail row avatar label must fall back to target address"
     );
 
@@ -9376,18 +9382,22 @@ fn r6_10_row_avatar_accessible_name_uses_entry_avatar_target_not_subtitle() {
 
     let p0 = ui.get_rows().row_data(0).unwrap();
     let p1 = ui.get_rows().row_data(1).unwrap();
-    assert_eq!(p0.avatar_name.as_str(), "Samira Haddad");
-    assert_eq!(p1.avatar_name.as_str(), "unnamed@example.test");
+    assert_eq!(
+        p0.avatar_name.as_str(),
+        crate::bidi::safe_identity("Samira Haddad")
+    );
+    assert_eq!(
+        p1.avatar_name.as_str(),
+        crate::bidi::safe_address("unnamed@example.test")
+    );
+    let p0_label = crate::i18n::tr1("Initials for {}", &p0.avatar_name);
+    let p1_label = crate::i18n::tr1("Initials for {}", &p1.avatar_name);
     assert!(
-        ElementHandle::find_by_accessible_label(&ui, "Initials for Samira Haddad")
-            .next()
-            .is_some(),
+        ElementHandle::find_by_accessible_label(&ui, &p0_label).next().is_some(),
         "R6-10: People row avatar label must use contact name from entry_avatar_target, not email subtitle"
     );
     assert!(
-        ElementHandle::find_by_accessible_label(&ui, "Initials for unnamed@example.test")
-            .next()
-            .is_some(),
+        ElementHandle::find_by_accessible_label(&ui, &p1_label).next().is_some(),
         "R6-10: unnamed People row avatar label must fall back to address"
     );
 }
