@@ -509,6 +509,7 @@ fn apply_proton_headers(m: &Value, patch: &mut Value) {
             "authResults",
             "spamFlag",
             "exchangeScl",
+            "pathHints",
             "policyEvidenceVersion",
         ] {
             obj.remove(field);

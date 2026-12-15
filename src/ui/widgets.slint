@@ -1,0 +1,432 @@
+export global Colors {
+    in property <bool> dark;
+    // Panels, borders and text are kept clearly apart (WCAG AA or better for
+    // all text on every panel).
+    out property <color> paper: dark ? #17161c : #ffffff;
+    out property <color> rail: dark ? #3d3650 : #b9b0dd;
+    out property <color> sidebar: dark ? #211f28 : #eeecf2;
+    out property <color> list: dark ? #1b1a21 : #f7f6f9;
+    out property <color> toolbar: dark ? #2a2733 : #e7e4ee;
+    out property <color> ink: dark ? #f8f6fc : #0a090d;
+    out property <color> body: dark ? #e0dce8 : #2c2a31;
+    out property <color> muted: dark ? #c6c0d2 : #4f4b57;
+    out property <color> edge: dark ? #55505f : #bcb6c8;
+    out property <color> accent: dark ? #b3a2ff : #2a00e0;
+    out property <color> hover: dark ? #3c3647 : #d6cfe8;
+    out property <color> chip: dark ? #40366a : #ddd4ff;
+    out property <color> chip-ink: dark ? #ebe5ff : #22127a;
+}
+export global Dir {
+    in-out property <bool> rtl;
+    out property <TextHorizontalAlignment> start: rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+    out property <TextHorizontalAlignment> end: rtl ? TextHorizontalAlignment.left : TextHorizontalAlignment.right;
+    out property <FlexboxLayoutDirection> row: rtl ? FlexboxLayoutDirection.row-reverse : FlexboxLayoutDirection.row;
+}
+export component Label inherits Text {
+    color: Colors.ink; font-size: 13px; vertical-alignment: center; horizontal-alignment: Dir.start; overflow: elide;
+}
+export struct Tool { icon: image, hint: string }
+
+export global Toolbar {
+    in property <bool> mac;
+    public pure function dropdown(name: string) -> bool {
+        return name == "Move" || name == "Quick steps" || name == "Categorize" || name == "Snooze"
+            || name == "Junk" || name == "Not junk";
+    }
+    public pure function button-width(label-width: length, menu: bool, primary: bool) -> length {
+        return label-width == 0px ? 43px : 18px + 6px + label-width + (menu ? 16px : 0px) + (primary ? 18px : 12px);
+    }
+    public pure function lookup(name: string) -> Tool {
+        if (name == "Compose") { return { icon: @image-url("icons/compose.svg"), hint: @tr("Compose") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
+        if (name == "New folder") { return { icon: @image-url("icons/new-folder.svg"), hint: @tr("New folder") }; }
+        if (name == "Reply") { return { icon: Dir.rtl ? @image-url("icons/forward.svg") : @image-url("icons/reply.svg"), hint: @tr("Reply") + (mac ? " (Cmd+R)" : " (Ctrl+R)") }; }
+        if (name == "Reply all") { return { icon: Dir.rtl ? @image-url("icons/reply-all-rtl.svg") : @image-url("icons/reply-all.svg"), hint: @tr("Reply all") + (mac ? " (Cmd+Shift+R)" : " (Ctrl+Shift+R)") }; }
+        if (name == "Forward") { return { icon: Dir.rtl ? @image-url("icons/reply.svg") : @image-url("icons/forward.svg"), hint: @tr("Forward") + (mac ? " (Cmd+J)" : " (Ctrl+F)") }; }
+        if (name == "Categorize") { return { icon: @image-url("icons/categorize.svg"), hint: @tr("Categorize") }; }
+        if (name == "Archive") { return { icon: @image-url("icons/archive.svg"), hint: @tr("action" => "Archive") }; }
+        if (name == "Trash") { return { icon: @image-url("icons/delete.svg"), hint: @tr("Delete") + " (Del)" }; }
+        if (name == "More") { return { icon: @image-url("icons/more.svg"), hint: @tr("More") }; }
+        if (name == "Accept") { return { icon: @image-url("icons/accept.svg"), hint: @tr("Accept") }; }
+        if (name == "Tentative") { return { icon: @image-url("icons/tentative.svg"), hint: @tr("Tentative") }; }
+        if (name == "Decline") { return { icon: @image-url("icons/decline.svg"), hint: @tr("Decline") }; }
+        if (name == "Add account") { return { icon: @image-url("icons/add-account.svg"), hint: @tr("Add account") }; }
+        if (name == "Signature") { return { icon: @image-url("icons/signature.svg"), hint: @tr("Signature") }; }
+        if (name == "Automatic replies") { return { icon: @image-url("icons/autoreply.svg"), hint: @tr("Automatic replies") }; }
+        if (name == "Remove account") { return { icon: @image-url("icons/remove-account.svg"), hint: @tr("Remove account") }; }
+        if (name == "New") { return { icon: @image-url("icons/new.svg"), hint: @tr("New") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
+        if (name == "Edit") { return { icon: @image-url("icons/edit.svg"), hint: @tr("Edit") }; }
+        if (name == "Toggle") { return { icon: @image-url("icons/toggle.svg"), hint: @tr("Enable or disable rule") }; }
+        if (name == "Run on folder") { return { icon: @image-url("icons/run.svg"), hint: @tr("Run on folder") }; }
+        if (name == "Delete") { return { icon: @image-url("icons/delete.svg"), hint: @tr("Delete") + " (Del)" }; }
+        if (name == "Edit time") { return { icon: @image-url("icons/clock.svg"), hint: @tr("Edit time") }; }
+        if (name == "Cancel & edit") { return { icon: @image-url("icons/edit.svg"), hint: @tr("Cancel & edit") }; }
+        if (name == "Send now") { return { icon: Dir.rtl ? @image-url("icons/sent-rtl.svg") : @image-url("icons/sent.svg"), hint: @tr("Send now") }; }
+        if (name == "Cancel send") { return { icon: @image-url("icons/cancel.svg"), hint: @tr("Cancel send") }; }
+        if (name == "Complete") { return { icon: @image-url("icons/accept.svg"), hint: @tr("Complete") }; }
+        if (name == "New event") { return { icon: @image-url("icons/calendar.svg"), hint: @tr("New event") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
+        if (name == "Print") { return { icon: @image-url("icons/print.svg"), hint: @tr("Print") + (mac ? " (Cmd+P)" : " (Ctrl+P)") }; }
+        if (name == "Today") { return { icon: @image-url("icons/today.svg"), hint: @tr("Today") + " (T)" }; }
+        if (name == "Previous period") { return { icon: Dir.rtl ? @image-url("icons/next.svg") : @image-url("icons/previous.svg"), hint: @tr("Previous period") + " (PgUp)" }; }
+        if (name == "Next period") { return { icon: Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg"), hint: @tr("Next period") + " (PgDn)" }; }
+        if (name == "Refresh") { return { icon: @image-url("icons/refresh.svg"), hint: @tr("Refresh") + (mac ? " (Cmd+K)" : " (F5)") }; }
+        if (name == "Threads") { return { icon: @image-url("icons/threads.svg"), hint: @tr("Threads") }; }
+        if (name == "List") { return { icon: @image-url("icons/list.svg"), hint: @tr("List") }; }
+        if (name == "Filter") { return { icon: @image-url("icons/filter.svg"), hint: @tr("Filter") }; }
+        if (name == "Focused") { return { icon: @image-url("icons/focused.svg"), hint: @tr("Focused") }; }
+        if (name == "All mail") { return { icon: @image-url("icons/mail.svg"), hint: @tr("All mail") }; }
+        if (name == "Move") { return { icon: @image-url("icons/move.svg"), hint: @tr("Move") + (mac ? " (Cmd+Shift+M)" : " (Ctrl+Shift+V)") }; }
+        if (name == "Toggle star") { return { icon: @image-url("icons/flag.svg"), hint: @tr("Flag or unflag") + (mac ? " (Cmd+Shift+G)" : " (Insert)") }; }
+        if (name == "Mark read") { return { icon: @image-url("icons/read.svg"), hint: @tr("Mark read") + (mac ? " (Cmd+T)" : " (Ctrl+Q)") }; }
+        if (name == "Mark unread") { return { icon: @image-url("icons/unread.svg"), hint: @tr("Mark unread") + (mac ? " (Cmd+Shift+T)" : " (Ctrl+U)") }; }
+        if (name == "Pin" || name == "Unpin") { return { icon: @image-url("icons/pin.svg"), hint: name == "Pin" ? @tr("Pin") : @tr("Unpin") }; }
+        if (name == "Undo") { return { icon: Dir.rtl ? @image-url("icons/undo-rtl.svg") : @image-url("icons/undo.svg"), hint: @tr("Undo") }; }
+        if (name == "Snooze" || name == "Unsnooze") { return { icon: @image-url("icons/clock.svg"), hint: name == "Unsnooze" ? @tr("Unsnooze") : @tr("Snooze") }; }
+        if (name == "Quick steps") { return { icon: @image-url("icons/quick.svg"), hint: @tr("Quick steps") }; }
+        if (name == "Sweep") { return { icon: @image-url("icons/sweep.svg"), hint: @tr("Sweep") }; }
+        if (name == "Report phishing") { return { icon: @image-url("icons/phishing.svg"), hint: @tr("Report phishing") }; }
+        if (name == "Junk") { return { icon: @image-url("icons/junk.svg"), hint: @tr("Junk") }; }
+        if (name == "Not junk") { return { icon: @image-url("icons/not-junk.svg"), hint: @tr("Not junk") }; }
+        if (name == "Block sender") { return { icon: @image-url("icons/block-sender.svg"), hint: @tr("Block sender") }; }
+        if (name == "Junk email") { return { icon: @image-url("icons/junk-options.svg"), hint: @tr("Junk email") }; }
+        if (name == "Junk email options…" || name == "Junk email options") { return { icon: @image-url("icons/junk-options.svg"), hint: @tr("Junk email options") }; }
+        if (name == "Bold") { return { icon: @image-url("icons/bold.svg"), hint: @tr("Bold") }; }
+        if (name == "Italic") { return { icon: @image-url("icons/italic.svg"), hint: @tr("Italic") }; }
+        if (name == "Underline") { return { icon: @image-url("icons/underline.svg"), hint: @tr("Underline") }; }
+        if (name == "Bullets") { return { icon: @image-url("icons/list.svg"), hint: @tr("Bullets") }; }
+        if (name == "Numbers") { return { icon: @image-url("icons/numbers.svg"), hint: @tr("Numbers") }; }
+        if (name == "Small") { return { icon: @image-url("icons/small.svg"), hint: @tr("Small") }; }
+        if (name == "Large") { return { icon: @image-url("icons/large.svg"), hint: @tr("Large") }; }
+        if (name == "Clear") { return { icon: @image-url("icons/clear.svg"), hint: @tr("Clear") }; }
+        if (name == "Link") { return { icon: @image-url("icons/link.svg"), hint: @tr("Link") }; }
+        if (name == "Insert picture") { return { icon: @image-url("icons/picture.svg"), hint: @tr("Insert picture") }; }
+        if (name == "Paste picture") { return { icon: @image-url("icons/paste.svg"), hint: @tr("Paste picture") }; }
+        return { icon: @image-url("icons/more.svg"), hint: "" };
+    }
+}
+
+// A single overlay above all scroll views. A new request invalidates the old
+// owner's timer so a late leave event cannot hide the next control's tip.
+export global Tips {
+    in-out property <int> generation;
+    in-out property <string> message;
+    in-out property <length> center;
+    in-out property <length> top;
+    in-out property <length> bottom;
+    public function dismiss() { generation += 1; message = ""; }
+}
+export component Action inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> primary;
+    in property <bool> selected;
+    in property <bool> round;
+    in property <bool> checkable;
+    in property <bool> checked;
+    in property <length> min-btn-width: 52px;
+    in property <string> hint: text;
+    callback trigger;
+    accessible-role: button; accessible-label: hint; accessible-checkable: root.checkable; accessible-checked: root.checked;
+    in property <bool> enabled: true;
+    accessible-enabled: enabled;
+    opacity: enabled ? 1 : 0.5;
+    accessible-action-default => { if (root.enabled) { Tips.dismiss(); root.trigger(); } }
+    preferred-height: 32px; preferred-width: text == "" ? 34px : max(root.min-btn-width, txt.preferred-width + 16px);
+    border-radius: round ? self.height/2 : 6px;
+    // Text buttons get an outline so they read as buttons; focus is a
+    // thicker accent ring.
+    border-color: keys.has-focus ? (primary ? Colors.ink : Colors.accent) : Colors.edge;
+    border-width: keys.has-focus ? 2px : (!ribbon && !primary && !round && text != "") ? 1px : 0;
+    background: joined ? transparent : primary ? (hit.pressed ? Colors.accent.darker(0.18) : hit.has-hover ? Colors.accent.darker(0.09) : Colors.accent)
+        : hit.pressed ? Colors.hover.darker(0.1) : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
+    horizontal-stretch: 0;
+    clip: true;
+    forward-focus: keys;
+    in property <bool> ribbon;
+    in property <bool> joined;
+    in property <bool> chevron;
+    out property <bool> hovered: hit.has-hover;
+    out property <bool> down: hit.pressed;
+    // Match the icon, label and optional dropdown glyph with 6px gaps.
+    out property <length> ribbon-width: Toolbar.button-width(text == "" ? 0px : txt.preferred-width, menu-indicator, primary);
+    in property <bool> menu-indicator;
+    in property <color> tint: Colors.ink;
+    if root.ribbon: FlexboxLayout {
+        flex-direction: Dir.row; flex-wrap: no-wrap; alignment: center; cross-axis-alignment: center; spacing: 6px;
+        Rectangle { width: 18px;
+            Image { source: root.icon; width: 18px; height: 18px;
+                colorize: root.primary ? (Colors.dark ? #1d1633 : white) : root.tint; }
+        }
+        if root.text != "": Label { text: root.text; font-size: 14px; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body;
+            font-weight: root.primary ? 600 : 400; }
+        if root.menu-indicator: Rectangle { width: 10px;
+            Image { source: @image-url("icons/drop.svg"); width: 10px; height: 10px; colorize: Colors.body; }
+        }
+    }
+    txt := Label { visible: false; font-size: root.ribbon ? 14px : 13px; text: root.text; font-weight: root.ribbon ? (root.primary ? 600 : 400) : 500; }
+    if !root.ribbon: HorizontalLayout {
+        padding-left: root.text == "" ? 0px : 8px;
+        padding-right: root.text == "" ? 0px : 8px;
+        Label { text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: 500; }
+    }
+    if !root.ribbon && root.icon.width > 0: Image {
+        width: root.chevron ? 10px : 17px; height: self.width; source: root.icon;
+        colorize: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.ink; }
+    in property <bool> show-tip: root.icon.width > 0;
+    property <int> request: -1;
+    function schedule() {
+        if (show-tip && hint != "" && !hit.pressed) {
+            Tips.dismiss();
+            request = Tips.generation;
+        }
+    }
+    function cancel() { if (request == Tips.generation) { Tips.dismiss(); } }
+    Timer {
+        interval: 500ms;
+        running: root.request == Tips.generation && Tips.message == "";
+        triggered => {
+            if (root.request == Tips.generation && (hit.has-hover || keys.has-focus)) {
+                Tips.center = root.absolute-position.x + root.width / 2;
+                Tips.top = root.absolute-position.y;
+                Tips.bottom = Tips.top + root.height;
+                Tips.message = root.hint;
+            }
+        }
+    }
+    keys := FocusScope {
+        enabled: root.enabled;
+        changed has-focus => { if (self.has-focus && !hit.has-hover) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { Tips.dismiss(); }
+            if (e.text == Key.Return || e.text == " ") { Tips.dismiss(); root.trigger(); return accept; }
+            return reject;
+        }
+    }
+    in property <bool> preserve-focus;
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        changed has-hover => { if (self.has-hover) { root.schedule(); } else { root.cancel(); } }
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { Tips.dismiss(); } }
+        clicked => { if (!root.preserve-focus) { keys.focus(); } root.trigger(); }
+    }
+}
+export component IconAction inherits Action {
+    in property <string> command;
+    property <Tool> tool: Toolbar.lookup(command);
+    icon: tool.icon;
+    hint: tool.hint;
+    height: 32px;
+    width: 34px;
+}
+export component ToolbarToggle inherits IconAction {
+    // Screen readers hear the feature and its checked state, not the
+    // tooltip's verb, which flips with the state.
+    in property <string> name: self.hint;
+    accessible-label: name;
+    checkable: true;
+    checked: self.selected;
+}
+component InfoLink inherits Rectangle {
+    in property <string> text;
+    in property <string> hint: text;
+    in property <bool> emphasized;
+    in property <length> max-link-width: 220px;
+    callback trigger;
+    accessible-role: button;
+    accessible-label: root.hint != "" ? root.hint : root.text;
+    accessible-action-default => { Tips.dismiss(); root.trigger(); }
+    height: 22px;
+    preferred-width: min(root.max-link-width, txt.preferred-width + 8px);
+    width: self.preferred-width;
+    border-radius: 4px;
+    border-width: keys.has-focus ? 1.5px : 0px;
+    border-color: root.emphasized ? Colors.chip-ink : Colors.accent;
+    background: hit.pressed ? Colors.hover.darker(0.1) : hit.has-hover ? Colors.hover : transparent;
+    forward-focus: keys;
+    txt := Label {
+        x: 4px;
+        width: max(0px, parent.width - 8px);
+        height: parent.height;
+        text: root.text;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: root.emphasized ? Colors.chip-ink : Colors.accent;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+    property <int> request: -1;
+    function schedule() {
+        if (root.hint != "" && !hit.pressed) {
+            Tips.dismiss();
+            request = Tips.generation;
+        }
+    }
+    function cancel() { if (request == Tips.generation) { Tips.dismiss(); } }
+    Timer {
+        interval: 500ms;
+        running: root.request == Tips.generation && Tips.message == "";
+        triggered => {
+            if (root.request == Tips.generation && (hit.has-hover || keys.has-focus)) {
+                Tips.center = root.absolute-position.x + root.width / 2;
+                Tips.top = root.absolute-position.y;
+                Tips.bottom = Tips.top + root.height;
+                Tips.message = root.hint;
+            }
+        }
+    }
+    keys := FocusScope {
+        changed has-focus => { if (self.has-focus && !hit.has-hover) { root.schedule(); } else if (!self.has-focus) { root.cancel(); } }
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { Tips.dismiss(); }
+            if (e.text == Key.Return || e.text == " ") { Tips.dismiss(); root.trigger(); return accept; }
+            return reject;
+        }
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        changed has-hover => { if (self.has-hover) { root.schedule(); } else { root.cancel(); } }
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { Tips.dismiss(); } }
+        clicked => { keys.focus(); root.trigger(); }
+    }
+}
+export component InfoBar inherits Rectangle {
+    in property <string> message;
+    in property <image> icon: @image-url("icons/info.svg");
+    in property <string> action1-text;
+    in property <string> action1-hint: action1-text;
+    in property <string> action2-text;
+    in property <string> action2-hint: action2-text;
+    in property <bool> emphasized;
+    in property <bool> rtl;
+    // Lets a long message grow the bar over several lines. Off by default,
+    // because most bars sit in rows of a fixed height.
+    in property <bool> wrap;
+    callback action1;
+    callback action2;
+    property <bool> has-a1: root.action1-text != "";
+    property <bool> has-a2: root.action2-text != "";
+    property <length> pad: 8px;
+    property <length> gap: 4px;
+    property <length> icon-size: 14px;
+    property <length> pair-gap: (root.has-a1 && root.has-a2) ? root.gap : 0px;
+    property <length> min-msg-w: min(80px, max(0px, root.width * 0.28));
+    property <length> actions-budget: max(
+        0px,
+        root.width - 2 * root.pad - root.icon-size - 7px
+            - ((root.has-a1 || root.has-a2) ? 8px : 0px)
+            - root.min-msg-w
+    );
+    property <length> net-budget: max(0px, root.actions-budget - root.pair-gap);
+    property <length> nat-a1: root.has-a1 ? min(168px, a1-measure.preferred-width + 8px) : 0px;
+    property <length> nat-a2: root.has-a2 ? min(180px, a2-measure.preferred-width + 8px) : 0px;
+    property <length> sum-nat: root.nat-a1 + root.nat-a2;
+    property <length> a1-w: root.has-a1
+        ? (root.sum-nat > root.net-budget && root.sum-nat > 0px
+            ? root.net-budget * (root.nat-a1 / root.sum-nat)
+            : root.nat-a1)
+        : 0px;
+    property <length> a2-w: root.has-a2
+        ? (root.sum-nat > root.net-budget && root.sum-nat > 0px
+            ? max(0px, root.net-budget - root.a1-w)
+            : root.nat-a2)
+        : 0px;
+    property <length> actions-w: root.a1-w + root.a2-w + root.pair-gap;
+    property <length> a2-pos-x: root.rtl ? root.pad : root.width - root.pad - root.a2-w;
+    property <length> a1-pos-x: root.rtl
+        ? root.pad + root.a2-w + root.pair-gap
+        : root.width - root.pad - root.a2-w - root.pair-gap - root.a1-w;
+    height: root.wrap ? max(30px, msg.preferred-height + 10px) : 30px;
+    clip: true;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: root.emphasized ? Colors.accent.transparentize(Colors.dark ? 0.5 : 0.65) : Colors.edge;
+    background: root.emphasized ? Colors.chip : Colors.list;
+    accessible-role: text;
+    accessible-label: root.message;
+    out property <length> icon-x: glyph.x;
+    out property <length> icon-width: glyph.width;
+    out property <length> message-x: msg.x;
+    out property <length> message-width: msg.width;
+    out property <length> action1-x: root.a1-pos-x;
+    out property <length> action1-width: root.a1-w;
+    out property <length> action2-x: root.a2-pos-x;
+    out property <length> action2-width: root.a2-w;
+    out property <length> bar-height: self.height;
+    out property <string> action1-label: root.has-a1 ? (root.action1-hint != "" ? root.action1-hint : root.action1-text) : "";
+    out property <string> action2-label: root.has-a2 ? (root.action2-hint != "" ? root.action2-hint : root.action2-text) : "";
+    a1-measure := Text { visible: false; width: 0px; height: 0px; text: root.action1-text; font-size: 11.5px; font-weight: 600; }
+    a2-measure := Text { visible: false; width: 0px; height: 0px; text: root.action2-text; font-size: 11.5px; font-weight: 600; }
+    glyph := Image {
+        width: root.icon-size;
+        height: root.icon-size;
+        x: root.rtl ? root.width - root.pad - root.icon-size : root.pad;
+        y: (parent.height - self.height) / 2;
+        source: root.icon;
+        colorize: root.emphasized ? Colors.chip-ink : Colors.accent;
+    }
+    msg := Label {
+        x: root.rtl
+            ? root.pad + root.actions-w + (root.actions-w > 0px ? 8px : 0px)
+            : root.pad + root.icon-size + 7px;
+        y: 0px;
+        width: max(0px,
+            root.rtl
+                ? glyph.x - 7px - self.x
+                : root.width - root.pad - root.actions-w - (root.actions-w > 0px ? 8px : 0px) - self.x);
+        height: parent.height;
+        text: root.message;
+        font-size: 11.5px;
+        font-weight: root.emphasized ? 600 : 400;
+        color: root.emphasized ? Colors.chip-ink : Colors.body;
+        horizontal-alignment: root.rtl ? right : left;
+        wrap: root.wrap ? word-wrap : no-wrap;
+        overflow: root.wrap ? clip : elide;
+    }
+    property <int> msg-tip-request: -1;
+    function schedule-msg-tip() {
+        if (root.message != "") {
+            Tips.dismiss();
+            msg-tip-request = Tips.generation;
+        }
+    }
+    function cancel-msg-tip() { if (msg-tip-request == Tips.generation) { Tips.dismiss(); } }
+    Timer {
+        interval: 500ms;
+        running: root.msg-tip-request == Tips.generation && Tips.message == "";
+        triggered => {
+            if (root.msg-tip-request == Tips.generation && msg-hit.has-hover) {
+                Tips.center = msg.absolute-position.x + msg.width / 2;
+                Tips.top = root.absolute-position.y;
+                Tips.bottom = Tips.top + root.height;
+                Tips.message = root.message;
+            }
+        }
+    }
+    msg-hit := TouchArea {
+        x: msg.x;
+        y: 0px;
+        width: msg.width;
+        height: parent.height;
+        changed has-hover => { if (self.has-hover) { root.schedule-msg-tip(); } else { root.cancel-msg-tip(); } }
+    }
+    if root.has-a1: InfoLink {
+        text: root.action1-text;
+        hint: root.action1-hint;
+        emphasized: root.emphasized;
+        max-link-width: root.a1-w;
+        width: root.a1-w;
+        y: (root.height - self.height) / 2;
+        x: root.a1-pos-x;
+        trigger => { root.action1(); }
+    }
+    if root.has-a2: InfoLink {
+        text: root.action2-text;
+        hint: root.action2-hint;
+        emphasized: root.emphasized;
+        max-link-width: root.a2-w;
+        width: root.a2-w;
+        y: (root.height - self.height) / 2;
+        x: root.a2-pos-x;
+        trigger => { root.action2(); }
+    }
+}

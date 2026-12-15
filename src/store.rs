@@ -2346,7 +2346,10 @@ impl Store {
                 }
             }
             for (name, value) in patch.as_object().ok_or("Invalid credentials")? {
-                if name != "oauth" && !(name == "categoryConsentMissing" && value.is_boolean()) {
+                if name != "oauth"
+                    && !(name == "categoryConsentMissing" && value.is_boolean())
+                    && !(name == "tenant" && value.is_object())
+                {
                     return Err("Unexpected credential field".into());
                 }
                 config[name] = value.clone();
@@ -6041,6 +6044,29 @@ impl Store {
         let cfg = self.unpack(&raw)?;
         Ok(crate::pictures::ReceivingProvider::from_account_config(&cfg))
     }
+    /// Registrable domain of the account's own address, or `None` when the
+    /// account has no usable address.
+    pub fn account_domain(&self, account: &str) -> Result<Option<String>> {
+        if account.is_empty() {
+            return Ok(None);
+        }
+        let Some(raw) = self.db.get(key(&["account", account]))? else {
+            return Ok(None);
+        };
+        let cfg = self.unpack(&raw)?;
+        Ok(crate::pictures::address_domain(&val(&cfg, "/email")))
+    }
+    /// The account's own Microsoft 365 organization, once a sync has learned
+    /// it. `None` for other providers and until then.
+    pub fn account_tenant(&self, account: &str) -> Result<Option<crate::pictures::OwnTenant>> {
+        if account.is_empty() {
+            return Ok(None);
+        }
+        let Some(raw) = self.db.get(key(&["account", account]))? else {
+            return Ok(None);
+        };
+        Ok(crate::pictures::OwnTenant::from_config(&self.unpack(&raw)?))
+    }
     /// Returns the account's normalized IMAP server hostname for matching
     /// `Authentication-Results` `authserv-id` on Generic IMAP accounts.
     pub fn trusted_auth_host(&self, account: &str) -> Result<Option<String>> {
@@ -8135,6 +8161,7 @@ impl Store {
                 "authResults",
                 "spamFlag",
                 "exchangeScl",
+                "pathHints",
                 "policyEvidenceVersion",
             ] {
                 if let Some(value) = patch.get(field) {
@@ -8149,7 +8176,7 @@ impl Store {
         })
     }
     /// Persists bounded picture-policy evidence (`authHeaders`, `spamFlag`,
-    /// `exchangeScl`, `policyEvidenceVersion`) fetched on demand for a message,
+    /// `exchangeScl`, `pathHints`, `policyEvidenceVersion`) fetched on demand for a message,
     /// without replaying rules or touching pending actions.
     pub fn cache_policy_headers(
         &self,
@@ -8168,7 +8195,7 @@ impl Store {
                 return Err(PolicyTargetGone("This message moved while checking its headers.").into());
             }
             let mut msg = old.clone();
-            for field in ["authHeaders", "spamFlag", "exchangeScl", "policyEvidenceVersion"] {
+            for field in crate::pictures::POLICY_EVIDENCE_FIELDS {
                 if let Some(value) = patch.get(field) {
                     msg[field] = value.clone();
                 }
@@ -8793,6 +8820,9 @@ impl Store {
         tx.put(key(&["remote", account, remote]), id.as_bytes())?;
         self.commit(tx)
     }
+    // The marker "3" is this recovery's own revision. It happens to equal
+    // `pictures::POLICY_EVIDENCE_VERSION` today; the two are unrelated and
+    // change independently.
     pub fn needs_picture_sync(&self, account: &str) -> Result<bool> {
         Ok(self.db.get(key(&["picture-sync", account]))?.as_deref() != Some(b"3"))
     }
@@ -10623,6 +10653,7 @@ impl Store {
             "authResults",
             "spamFlag",
             "exchangeScl",
+            "pathHints",
             "policyEvidenceVersion",
         ];
         let invalidate_proton_draft =

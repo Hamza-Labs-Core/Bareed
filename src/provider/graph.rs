@@ -914,6 +914,26 @@ impl Graph {
     pub fn inline_pictures(&self, remote: &str) -> Result<Value> {
         self.download_files(remote, 24 << 20, JSON_ALLOWANCE, true)
     }
+    /// The signed-in account's own organization: its tenant id and verified
+    /// domains. `User.Read` covers exactly these fields for a work or school
+    /// account; personal accounts have no organization to read.
+    pub fn organization(&self) -> Result<Value> {
+        let found = self.req("GET", "/organization", &[("$select", "id,verifiedDomains")], None)?;
+        let org = &found["value"][0];
+        let id = org["id"].as_str().ok_or("Organization has no id")?.to_ascii_lowercase();
+        let domains: Vec<String> = org["verifiedDomains"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["name"].as_str())
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty() && name.len() <= 255)
+            .collect();
+        if domains.is_empty() || domains.len() > crate::pictures::MAX_TENANT_DOMAINS {
+            return Err("Organization domains are unavailable".into());
+        }
+        Ok(json!({"id": id, "domains": domains}))
+    }
     /// Fetches bounded picture-policy evidence (transport headers `String 0x007D`,
     /// MAPI SCL `Integer 0x4076`, and `internetMessageHeaders`) for one message on demand.
     /// Falls back to `internetMessageHeaders` alone if the server rejects `$expand`.

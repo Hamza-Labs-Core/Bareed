@@ -452,6 +452,9 @@ fn read_selected(
                                 provider,
                                 check_html,
                             );
+                            policy.own_domain =
+                                store.account_domain(&account).ok().flatten().unwrap_or_default();
+                            policy.own_tenant = store.account_tenant(&account).ok().flatten();
                             if provider == crate::pictures::ReceivingProvider::Generic {
                                 policy.trusted_auth_host = store
                                     .trusted_auth_host(&account)

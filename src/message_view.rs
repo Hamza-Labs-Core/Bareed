@@ -110,20 +110,16 @@ pub fn details(raw: &[u8], record: &Value, config: &Value) -> Result<Value> {
     details_with_host(raw, record, config, config["imapHost"].as_str())
 }
 
-pub fn details_with_host(
-    raw: &[u8],
-    record: &Value,
+fn inspection_policy(
+    m: &mail_parser::Message<'_>,
     config: &Value,
     host: Option<&str>,
-) -> Result<Value> {
-    let m = mail_parser::MessageParser::default()
-        .parse_headers(raw)
-        .ok_or(crate::i18n::tr("Missing message headers."))?;
+) -> Result<(pictures::PolicyInput, bool)> {
     let mut evidence = json!({});
     pictures::apply_policy_headers(&mut evidence, m.headers_raw());
     // The provider supplies only the outer delivery headers, even for
     // message/rfc822. A previously cached verdict may no longer be current.
-    let policy = pictures::policy_input_from_map(
+    let mut policy = pictures::policy_input_from_map(
         "",
         evidence
             .as_object()
@@ -133,17 +129,30 @@ pub fn details_with_host(
         "",
     );
     let multiple_from = m.header_values(mail_parser::HeaderName::From).count() > 1;
-    let from_domain = m.from().and_then(|from| {
+    // A duplicate From or a list of mailboxes has no single author.
+    if let Some(from) = m.from().filter(|_| !multiple_from) {
         let mut addresses = from.iter();
-        let address = addresses.next()?.address()?;
-        (addresses.next().is_none() && !multiple_from).then_some(address.rsplit_once('@')?.1)
-    });
-    let auth = pictures::authentication_results(
-        &policy.auth_headers,
-        pictures::ReceivingProvider::from_account_config(config),
-        host,
-        from_domain,
-    );
+        if let (Some(address), None) = (addresses.next(), addresses.next()) {
+            policy.sender = address.address().unwrap_or_default().trim().to_lowercase();
+        }
+    }
+    policy.trusted_auth_host = host.unwrap_or_default().to_owned();
+    policy.own_domain = pictures::address_domain(&val(config, "/email")).unwrap_or_default();
+    policy.own_tenant = pictures::OwnTenant::from_config(config);
+    Ok((policy, multiple_from))
+}
+
+pub fn details_with_host(
+    raw: &[u8],
+    record: &Value,
+    config: &Value,
+    host: Option<&str>,
+) -> Result<Value> {
+    let m = mail_parser::MessageParser::default()
+        .parse_headers(raw)
+        .ok_or(crate::i18n::tr("Missing message headers."))?;
+    let (policy, multiple_from) = inspection_policy(&m, config, host)?;
+    let auth = pictures::authentication_results(&policy);
     // Received is prepended by each relay. Retain signed differences for clock skew.
     let mut received = m.received_all().collect::<Vec<_>>();
     received.reverse();
@@ -194,10 +203,10 @@ pub fn details_with_host(
 fn auth_chip(auth: &Value, method: &str) -> crate::AuthChip {
     let outcome = auth[method].as_str().unwrap_or_default();
     let pass = outcome == "pass";
-    let other = method == "dkim" && pass && auth["identity"] == "unaligned";
+    let other = method == "dkim" && pass && auth["otherSigner"] == true;
     crate::AuthChip {
         outcome: if other { "other" } else { outcome }.into(),
-        green: pass && method != "spf" && auth["identity"] == "aligned" && auth["dkim"] == "pass",
+        green: pass && method != "spf" && auth["signedDomain"].is_string() && auth["dkim"] == "pass",
     }
 }
 
@@ -611,13 +620,85 @@ pub(crate) mod auth_tests {
 
     pub(crate) const M365_RELAYED_SPOOF: &[u8] = b"Authentication-Results: spf=pass (sender IP is 192.0.2.10)\r\n smtp.mailfrom=relay.other.test; dkim=pass (signature was verified)\r\n header.d=relay.other.test;dmarc=pass action=none\r\n header.from=example.test;compauth=pass reason=100\r\nReceived: from relay.other.test (192.0.2.10) by\r\n AM0PR01MB0001.eurprd01.prod.outlook.com with HTTPS; Mon, 14 Dec 2026 09:00:00 +0000\r\nFrom: ceo@example.test\r\nTo: user@example.test\r\nSubject: wire\r\n\r\n";
 
+    pub(crate) const SOFTSEAL: &[u8] = concat!(
+        "Authentication-Results: spf=pass smtp.mailfrom=example.test;\r\n",
+        " dkim=none; dmarc=pass header.from=example.test; arc=pass; compauth=pass\r\n",
+        "ARC-Authentication-Results: i=1; mx.microsoft.com; dkim=pass header.d=example.test\r\n",
+        "Received: from relay.other.test by AM0PR01MB0001.eurprd01.prod.outlook.com\r\n",
+        " with HTTPS; Mon, 14 Dec 2026 09:00:00 +0000\r\n",
+        "From: ceo@example.test\r\nTo: user@example.test\r\n\r\n",
+    ).as_bytes();
+
+    fn check_chips(raw: &[u8], expected: pictures::Authorship) {
+        let config = json!({
+            "provider": "outlook", "email": "user@recipient.test",
+            "homeId": "user.11111111-2222-3333-4444-555555555555",
+            "tenant": {"id": "11111111-2222-3333-4444-555555555555", "domains": ["recipient.test"]}
+        });
+        let message = mail_parser::MessageParser::default().parse_headers(raw).unwrap();
+        let (policy, _) = inspection_policy(&message, &config, None).unwrap();
+        assert_eq!(pictures::authorship(&policy), expected);
+        let info = details(raw, &json!({}), &config).unwrap();
+        let auth = &info["auth"];
+        assert_eq!(auth["signedDomain"].as_str(), expected.signed_domain());
+        for method in ["spf", "dkim", "dmarc", "compauth"] {
+            let chip = auth_chip(auth, method);
+            assert_eq!(chip.green, expected.signed_domain().is_some() && method != "spf", "{method}");
+            assert_ne!(chip.outcome, "verified");
+        }
+    }
+
+    #[test]
+    fn signed_chips_accept_the_shared_header_i_verdict() {
+        let raw = String::from_utf8_lossy(M365_RELAYED_SPOOF)
+            .replace("header.d=relay.other.test", "header.i=@mail.example.test");
+        check_chips(raw.as_bytes(), pictures::Authorship::Signed("example.test".into()));
+    }
+
+    #[test]
+    fn path_only_softseal_chips_are_neutral_despite_spf_dmarc_and_arc() {
+        check_chips(SOFTSEAL, pictures::Authorship::PathOnly { relay: String::new() });
+    }
+
+    #[test]
+    fn foreign_tenant_chips_never_verify_the_sender() {
+        for relayed in [false, true] {
+            let stamps = if relayed {
+                "X-MS-Exchange-CrossTenant-FromEntityHeader: HybridOnPrem\r\nX-Forefront-Antispam-Report: SFP:1501;\r\n"
+            } else { "" };
+            let raw = format!("X-OriginatorOrg: outside.onmicrosoft.com\r\n{stamps}{}", String::from_utf8_lossy(SOFTSEAL));
+            check_chips(raw.as_bytes(), pictures::Authorship::ForeignTenant {
+                org: "outside.onmicrosoft.com".into(), relayed,
+            });
+        }
+    }
+
+    #[test]
+    fn failed_chips_suppress_an_aligned_pass() {
+        let raw = String::from_utf8_lossy(M365_RELAYED_SPOOF)
+            .replace("header.d=relay.other.test", "header.d=example.test")
+            .replace("compauth=pass", "compauth=fail");
+        check_chips(raw.as_bytes(), pictures::Authorship::Failed);
+    }
+
+    #[test]
+    fn unknown_chips_ignore_missing_or_ambiguous_from() {
+        for from in ["", "From: other@example.test\r\nFrom: ceo@example.test\r\n",
+            "From: ceo@example.test, other@example.test\r\n"] {
+            let raw = String::from_utf8_lossy(M365_RELAYED_SPOOF)
+                .replace("header.d=relay.other.test", "header.d=example.test")
+                .replace("From: ceo@example.test\r\n", from);
+            check_chips(raw.as_bytes(), pictures::Authorship::Unknown);
+        }
+    }
+
     // SoftSeal: DKIM passes only for the relay's d=, which is not aligned with From.
     #[test]
     fn repro_chips_green_without_aligned_dkim_m365() {
         let config = json!({"provider":"outlook"});
         let d = crate::message_view::details(M365_RELAYED_SPOOF, &json!({}), &config).unwrap();
 
-        assert_eq!(d["auth"]["identity"], "unaligned");
+        assert!(d["auth"]["signedDomain"].is_null());
         assert_eq!(auth_chip(&d["auth"], "dkim").outcome, "other");
         for m in ["spf", "dkim", "dmarc", "compauth"] {
             assert!(!auth_chip(&d["auth"], m).green, "{m}");
@@ -671,7 +752,7 @@ pub(crate) mod auth_tests {
             details(raw.as_bytes(), &json!({}), &json!({"provider":"outlook"})).unwrap()
         };
         let d = check("header.d=relay.EXAMPLE.test");
-        assert_eq!(d["auth"]["identity"], "aligned");
+        assert_eq!(d["auth"]["signedDomain"], "example.test");
         assert!(!auth_chip(&d["auth"], "spf").green);
         for method in ["dkim", "dmarc", "compauth"] {
             assert!(auth_chip(&d["auth"], method).green);
@@ -679,7 +760,7 @@ pub(crate) mod auth_tests {
         for property in ["", "(header.d=example.test)", "reason=\"x header.d=example.test y\"",
             "header.d=example.test\r\nFrom: second@example.test"] {
             let d = check(property);
-            assert_eq!(d["auth"]["identity"], "none", "{property}");
+            assert!(d["auth"]["signedDomain"].is_null(), "{property}");
             assert!(!auth_chip(&d["auth"], "dkim").green);
         }
     }

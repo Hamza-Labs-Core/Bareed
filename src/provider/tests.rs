@@ -215,7 +215,7 @@ fn inspection_duplicates() {
 #[test]
 fn inspection_multiple_verdicts() {
     let d = inspection_graph(json!({"internetMessageHeaders":[{"name":"Authentication-Results","value":"dkim=pass; dkim=fail; spf=none; spf=pass; compauth=pass"}]})).unwrap();
-    assert_eq!(d["auth"],json!({"identity":"none","dkim":"fail","spf":"pass","compauth":"pass"}));
+    assert_eq!(d["auth"],json!({"dkim":"fail","spf":"pass","compauth":"pass"}));
 }
 
 #[test]
@@ -247,7 +247,7 @@ fn ribbon_flyout_graph_details_trust_and_delay() {
     let calls = log.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].path.contains("internetMessageHeaders"), "details used {}", calls[0].path);
-    assert_eq!(details["auth"], json!({"identity":"none","spf":"pass","dkim":"fail","dmarc":"pass","compauth":"fail"}));
+    assert_eq!(details["auth"], json!({"spf":"pass","dkim":"fail","dmarc":"pass","compauth":"fail"}));
     assert_eq!(details["hops"][1]["delay"], 14);
     assert_eq!(details["size"], 7654321);
     for needle in ["ann@", "bob@", "r@", "to@", "cc@", "a@example.test", "08:59", "09:00"] {

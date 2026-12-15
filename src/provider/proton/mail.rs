@@ -275,6 +275,7 @@ impl Client {
                         "authResults",
                         "spamFlag",
                         "exchangeScl",
+                        "pathHints",
                         "policyEvidenceVersion",
                     ] {
                         msg[field] = Value::Null;
