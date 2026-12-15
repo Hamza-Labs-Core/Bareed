@@ -82,25 +82,34 @@ pub fn text<Tz: TimeZone>(tz: &Tz, d: &Due, now: DateTime<Utc>) -> (String, Stri
 where
     Tz::Offset: std::fmt::Display,
 {
-    let subject = if d.subject.trim().is_empty() { "(No title)" } else { d.subject.trim() };
+    use crate::i18n::{format_short_weekday_date, tr, tr1, tr_n};
+    let subject = if d.subject.trim().is_empty() {
+        tr("(No title)").to_owned()
+    } else {
+        crate::bidi::safe_identity(d.subject.trim())
+    };
     let local = d.start.with_timezone(tz);
     let when = if d.all_day {
-        format!("All day, {}", local.format("%a %b %-d"))
+        tr1("All day, {}", &format_short_weekday_date(local.date_naive()))
     } else {
         let left = (d.start - now).num_minutes();
         let relative = match left {
-            l if l <= 0 && now < d.end => "now".to_owned(),
-            l if l <= 0 => "started".to_owned(),
-            1 => "in 1 minute".to_owned(),
-            l if l < 60 => format!("in {l} minutes"),
-            l if l < 120 => "in 1 hour".to_owned(),
-            l if l < 1440 => format!("in {} hours", l / 60),
-            _ => local.format("%a %b %-d").to_string(),
+            l if l <= 0 && now < d.end => tr("now").to_owned(),
+            l if l <= 0 => tr("started").to_owned(),
+            1 => tr_n("in {} minute", "in {} minutes", 1),
+            l if l < 60 => tr_n("in {} minute", "in {} minutes", l),
+            l if l < 120 => tr_n("in {} hour", "in {} hours", 1),
+            l if l < 1440 => tr_n("in {} hour", "in {} hours", l / 60),
+            _ => format_short_weekday_date(local.date_naive()),
         };
         format!("{} ({relative})", local.format("%H:%M"))
     };
-    let text = if d.location.trim().is_empty() { when } else { format!("{when} · {}", d.location.trim()) };
-    (format!("Reminder: {subject}"), text)
+    let text = if d.location.trim().is_empty() {
+        when
+    } else {
+        format!("{when} · {}", crate::bidi::safe_identity(d.location.trim()))
+    };
+    (tr1("Reminder: {}", &subject), text)
 }
 
 /// What the clock reads and writes. The store in Bareed; a stand-in in tests.
@@ -489,9 +498,12 @@ mod tests {
         assert_eq!(reminder(&riyadh, "a", &all_day).unwrap().at, at("2026-12-22T21:00:00Z"));
         assert_eq!(reminder(&new_york, "a", &all_day).unwrap().at, at("2026-12-23T05:00:00Z"));
         let (title, body) = text(&riyadh, &reminder(&riyadh, "a", &all_day).unwrap(), at("2026-12-23T00:00:00Z"));
-        assert_eq!((title.as_str(), body.as_str()), ("Reminder: Review", "All day, Thu Dec 24 · Room 5"));
+        assert_eq!(
+            (title.as_str(), body.as_str()),
+            ("Reminder: \u{2068}Review\u{2069}", "All day, Thu Dec 24 · \u{2068}Room 5\u{2069}")
+        );
         let d = reminder(&riyadh, "a", &v).unwrap();
-        assert_eq!(text(&riyadh, &d, d.at).1, "09:00 (in 30 minutes) · Room 5");
+        assert_eq!(text(&riyadh, &d, d.at).1, "09:00 (in 30 minutes) · \u{2068}Room 5\u{2069}");
     }
 
     #[test]
@@ -747,7 +759,7 @@ mod tests {
         let show = |title: &str, _: &str| {
             shown.lock().unwrap().push(title.to_owned());
             *time.lock().unwrap() = at("2026-12-14T08:56:00Z");
-            title != "Reminder: refused"
+            title != "Reminder: \u{2068}refused\u{2069}"
         };
         let refusal = clock.deliver(&b, &|| *time.lock().unwrap(), &show, &|| false);
         assert!(refusal, "the refused one is retried soon");

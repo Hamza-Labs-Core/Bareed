@@ -81,7 +81,7 @@ pub fn normalize_color(input: &str) -> Result<String> {
     }
     resolve_preset(trimmed)
         .map(|p| p.code.to_owned())
-        .ok_or_else(|| "Choose one of the 25 category colours.".into())
+        .ok_or_else(|| crate::i18n::tr("Choose one of the 25 category colours.").into())
 }
 
 /// RGB colour for a preset code or Proton label; `None` for `"none"` or unknown codes.
@@ -100,10 +100,10 @@ pub fn rgb(code: &str) -> Option<(u8, u8, u8)> {
 pub fn clean_name(raw: &str) -> Result<String> {
     let name: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
     if name.is_empty() {
-        return Err("Enter a category name.".into());
+        return Err(crate::i18n::tr("Enter a category name.").into());
     }
     if name.chars().count() > MAX_NAME_LEN {
-        return Err(format!("Category names must be {MAX_NAME_LEN} characters or fewer.").into());
+        return Err(crate::i18n::tr1("Category names must be {} characters or fewer.", &MAX_NAME_LEN).into());
     }
     Ok(name)
 }

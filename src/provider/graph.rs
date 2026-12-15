@@ -291,19 +291,19 @@ impl Graph {
         let result = self.req("POST", &format!("/me/messages/{}/copy", quote(remote)), &[],
             Some(&json!({"destinationId":destination})))?;
         if result["id"].as_str().is_none_or(str::is_empty) {
-            return Err("Microsoft did not confirm the copy. Check the destination before retrying.".into());
+            return Err(crate::i18n::tr("Microsoft did not confirm the copy. Check the destination before retrying.").into());
         }
         Ok(())
     }
 
     pub fn report_phishing(&self, remote: &str) -> Result<()> {
-        if remote.is_empty() { return Err("No Microsoft message ID.".into()); }
+        if remote.is_empty() { return Err(crate::i18n::tr("No Microsoft message ID.").into()); }
         // Keep the message in place. Reporting and moving are separate
         // operations and a submitted report cannot be undone.
         let result = self.req("POST", &format!("/me/messages/{}/reportMessage", quote(remote)), &[],
             Some(&json!({"ReportAction":"phish", "IsMessageMoveRequested":false})))?;
         if result["id"].as_str().is_none_or(str::is_empty) {
-            return Err("Microsoft did not confirm the report.".into());
+            return Err(crate::i18n::tr("Microsoft did not confirm the report.").into());
         }
         Ok(())
     }
@@ -953,45 +953,52 @@ impl Graph {
                 }
             }
             // Shown in messages only; files on disk get crate::attachments::safe_name.
-            let name: String = val(&a, "/name").chars().filter(|c| !c.is_control()).take(120).collect();
+            let raw_name: String = val(&a, "/name")
+                .chars()
+                .filter(|&c| !c.is_control() && !crate::bidi::is_bidi_control(c))
+                .take(120)
+                .collect();
+            let name = crate::bidi::isolate_auto(&raw_name);
             let size = a["size"].as_u64();
             match val(&a, "/@odata.type").as_str() {
                 "#microsoft.graph.fileAttachment" => {}
                 "#microsoft.graph.itemAttachment" => {
-                    skipped.push(format!("{name} is an attached Outlook item. Open it in Outlook on the web."));
+                    skipped.push(crate::i18n::tr1("{} is an attached Outlook item. Open it in Outlook on the web.", &name));
                     continue;
                 }
                 "#microsoft.graph.referenceAttachment" => {
-                    skipped.push(format!("{name} is a link to a file in the cloud, not a copy."));
+                    skipped.push(crate::i18n::tr1("{} is a link to a file in the cloud, not a copy.", &name));
                     continue;
                 }
                 _ => {
-                    skipped.push(format!("{name} is a kind of attachment Bareed can't download."));
+                    skipped.push(crate::i18n::tr1("{} is a kind of attachment Bareed can't download.", &name));
                     continue;
                 }
             }
             let Some(size) = size else {
-                skipped.push(format!("{name} didn't come with its size, so Bareed didn't download it."));
+                skipped.push(crate::i18n::tr1("{} didn't come with its size, so Bareed didn't download it.", &name));
                 continue;
             };
             if size > listed_limit {
-                skipped.push(format!(
-                    "{name} ({}) is larger than the {} Bareed downloads.",
-                    size_label(size),
-                    size_label(limit)
+                skipped.push(crate::i18n::tr_fmt(
+                    "{} ({}) is larger than the {} Bareed downloads.",
+                    &[&name, &size_label(size), &size_label(limit)],
                 ));
                 continue;
             }
             if !inline && total + size > per_message {
-                skipped.push(format!(
-                    "{name} ({}) would take this message past the {} Bareed downloads per message.",
-                    size_label(size),
-                    size_label(per_message)
+                skipped.push(crate::i18n::tr_fmt(
+                    "{} ({}) would take this message past the {} Bareed downloads per message.",
+                    &[&name, &size_label(size), &size_label(per_message)],
                 ));
                 continue;
             }
             let past_message = || {
-                format!("{name} would take this message past the {} Bareed downloads per message.", size_label(per_message))
+                crate::i18n::tr2(
+                    "{} would take this message past the {} Bareed downloads per message.",
+                    &name,
+                    &size_label(per_message),
+                )
             };
             let left = budget.saturating_sub(spent);
             let cap = encoded(size.min(limit)) + allowance;
@@ -1002,17 +1009,21 @@ impl Graph {
             let (file, read) = self.get_capped(&format!("{base}/{}", quote(&val(&a, "/id"))), cap)?;
             spent += read;
             let Some(mut file) = file else {
-                skipped.push(format!("{name} is larger than Microsoft said, so Bareed didn't keep it."));
+                skipped.push(crate::i18n::tr1("{} is larger than Microsoft said, so Bareed didn't keep it.", &name));
                 continue;
             };
             // Taken, not copied: a file can be tens of megabytes.
             let Some(Value::String(bytes)) = file.as_object_mut().and_then(|f| f.remove("contentBytes")) else {
-                return Err(format!("Microsoft didn't return the contents of {name}. Try again.").into());
+                return Err(crate::i18n::tr1("Microsoft didn't return the contents of {}. Try again.", &name).into());
             };
             // The listed size counts the whole attachment record; check the file itself too.
             let actual = decoded_size(bytes.trim());
             if actual > limit {
-                skipped.push(format!("{name} is larger than the {} Bareed downloads.", size_label(limit)));
+                skipped.push(crate::i18n::tr2(
+                    "{} is larger than the {} Bareed downloads.",
+                    &name,
+                    &size_label(limit),
+                ));
                 continue;
             }
             // Graph may count the base64 and metadata in its listing.
@@ -1023,7 +1034,7 @@ impl Graph {
             }
             total += charge;
             let mut entry = json!({"name":val(&file, "/name"),
-                "contentType":crate::attachments::content_type_or(&val(&file, "/contentType"), &name),
+                "contentType":crate::attachments::content_type_or(&val(&file, "/contentType"), &raw_name),
                 "contentBytes":bytes,"isInline":file["isInline"] == true || a["isInline"] == true});
             if file["contentId"].is_string() {
                 entry["contentId"] = file["contentId"].take();

@@ -8,10 +8,10 @@ export struct Row { title: string, subtitle: string, meta: string, unread: bool,
 // One message of the conversation in the reading pane, other than the one shown in full.
 export struct ThreadItem { sender: string, info: string, preview: string, text: string, open: bool, unread: bool }
 export struct Nav { name: string, icon-index: int }
-export struct Field { label: string, value: string, secret: bool, multiline: bool, choices:[string] }
-export struct CalDay { label: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
+export struct Field { key: string, label: string, value: string, value-key: string, secret: bool, multiline: bool, choices:[string], choice-keys:[string] }
+export struct CalDay { label: string, hijri: string, date-label: string, in-month: bool, today: bool, selected: bool, more: int }
 export struct CalBar { id: string, text: string, week: int, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
-export struct CalCol { label: string, sublabel: string, date-label: string, today: bool, selected: bool }
+export struct CalCol { label: string, sublabel: string, hijri: string, date-label: string, today: bool, selected: bool }
 export struct CalAllDay { id: string, date: string, text: string, col: int, span: int, lane: int, starts: bool, ends: bool, tint: color, tinted: bool }
 export struct CalBlock { id: string, date: string, title: string, time: string, place: string, day-col: int, start-min: int, end-min: int, col: int, cols: int, span: int, tint: color, tinted: bool }
 export struct AgendaRow { is-header: bool, header: string, is-today: bool, id: string, date: string, date-label: string, time: string, title: string, place: string, tint: color, tinted: bool }
@@ -19,11 +19,11 @@ export struct MiniDay { label: string, date-label: string, in-month: bool, today
 export struct Agenda { time: string, title: string, place: string, tint: color, tinted: bool }
 export struct CalSource { id: string, name: string, tint: color, tinted: bool, shown: bool }
 export struct BodyCell {
-    text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool,
+    text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool, rtl:bool,
     align:int, background:color, light:color, dark:color, tinted:bool, button:bool,
     pad-x:int, pad-y:int, image-width:float, share:float,
 }
-export struct BodyBlock { gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool }
+export struct BodyBlock { gap:int, cells:[BodyCell], text:styled-text, picture:image, has-text:bool, label:string, font-px:int, failed:bool, rtl:bool }
 export struct Attachment { name: string, size: string, risky: bool }
 // One line of the keyboard shortcuts list.
 export struct KeyHelp { keys: string, action: string }
@@ -46,14 +46,20 @@ global Colors {
     out property <color> chip: dark ? #40366a : #ddd4ff;
     out property <color> chip-ink: dark ? #ebe5ff : #22127a;
 }
+export global Dir {
+    in-out property <bool> rtl;
+    out property <TextHorizontalAlignment> start: rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+    out property <TextHorizontalAlignment> end: rtl ? TextHorizontalAlignment.left : TextHorizontalAlignment.right;
+    out property <FlexboxLayoutDirection> row: rtl ? FlexboxLayoutDirection.row-reverse : FlexboxLayoutDirection.row;
+}
 component Label inherits Text {
-    color: Colors.ink; font-size: 13px; vertical-alignment: center; overflow: elide;
+    color: Colors.ink; font-size: 13px; vertical-alignment: center; horizontal-alignment: Dir.start; overflow: elide;
 }
 component Section inherits VerticalLayout {
     in property <string> title; in property <string> note;
     spacing: 8px; alignment: start;
     Label { text: root.title; font-size: 15px; font-weight: 600; height: 22px; }
-    if root.note != "": Text { text: root.note; color: Colors.muted; font-size: 12px; wrap: word-wrap; }
+    if root.note != "": Text { text: root.note; color: Colors.muted; font-size: 12px; wrap: word-wrap; horizontal-alignment: Dir.start; }
     @children
 }
 export struct Tool { icon: image, hint: string }
@@ -68,69 +74,69 @@ export global Toolbar {
         return label-width == 0px ? 43px : 18px + 6px + label-width + (menu ? 16px : 0px) + (primary ? 18px : 12px);
     }
     public pure function lookup(name: string) -> Tool {
-        if (name == "Compose") { return { icon: @image-url("icons/compose.svg"), hint: mac ? "Compose (Cmd+N)" : "Compose (Ctrl+N)" }; }
-        if (name == "New folder") { return { icon: @image-url("icons/new-folder.svg"), hint: "New folder" }; }
-        if (name == "Reply") { return { icon: @image-url("icons/reply.svg"), hint: mac ? "Reply (Cmd+R)" : "Reply (Ctrl+R)" }; }
-        if (name == "Reply all") { return { icon: @image-url("icons/reply-all.svg"), hint: mac ? "Reply all (Cmd+Shift+R)" : "Reply all (Ctrl+Shift+R)" }; }
-        if (name == "Forward") { return { icon: @image-url("icons/forward.svg"), hint: mac ? "Forward (Cmd+J)" : "Forward (Ctrl+F)" }; }
-        if (name == "Categorize") { return { icon: @image-url("icons/categorize.svg"), hint: "Categorize" }; }
-        if (name == "Archive") { return { icon: @image-url("icons/archive.svg"), hint: "Archive" }; }
-        if (name == "Trash") { return { icon: @image-url("icons/delete.svg"), hint: "Delete (Del)" }; }
-        if (name == "More") { return { icon: @image-url("icons/more.svg"), hint: "More" }; }
-        if (name == "Accept") { return { icon: @image-url("icons/accept.svg"), hint: "Accept" }; }
-        if (name == "Tentative") { return { icon: @image-url("icons/tentative.svg"), hint: "Tentative" }; }
-        if (name == "Decline") { return { icon: @image-url("icons/decline.svg"), hint: "Decline" }; }
-        if (name == "Add account") { return { icon: @image-url("icons/add-account.svg"), hint: "Add account" }; }
-        if (name == "Signature") { return { icon: @image-url("icons/signature.svg"), hint: "Signature" }; }
-        if (name == "Automatic replies") { return { icon: @image-url("icons/autoreply.svg"), hint: "Automatic replies" }; }
-        if (name == "Remove account") { return { icon: @image-url("icons/remove-account.svg"), hint: "Remove account" }; }
-        if (name == "New") { return { icon: @image-url("icons/new.svg"), hint: mac ? "New (Cmd+N)" : "New (Ctrl+N)" }; }
-        if (name == "Edit") { return { icon: @image-url("icons/edit.svg"), hint: "Edit" }; }
-        if (name == "Toggle") { return { icon: @image-url("icons/toggle.svg"), hint: "Enable or disable rule" }; }
-        if (name == "Run on folder") { return { icon: @image-url("icons/run.svg"), hint: "Run on folder" }; }
-        if (name == "Delete") { return { icon: @image-url("icons/delete.svg"), hint: "Delete (Del)" }; }
-        if (name == "Edit time") { return { icon: @image-url("icons/clock.svg"), hint: "Edit time" }; }
-        if (name == "Cancel & edit") { return { icon: @image-url("icons/edit.svg"), hint: "Cancel & edit" }; }
-        if (name == "Send now") { return { icon: @image-url("icons/sent.svg"), hint: "Send now" }; }
-        if (name == "Cancel send") { return { icon: @image-url("icons/cancel.svg"), hint: "Cancel send" }; }
-        if (name == "Complete") { return { icon: @image-url("icons/accept.svg"), hint: "Complete" }; }
-        if (name == "New event") { return { icon: @image-url("icons/calendar.svg"), hint: mac ? "New event (Cmd+N)" : "New event (Ctrl+N)" }; }
-        if (name == "Print") { return { icon: @image-url("icons/print.svg"), hint: mac ? "Print (Cmd+P)" : "Print (Ctrl+P)" }; }
-        if (name == "Today") { return { icon: @image-url("icons/today.svg"), hint: "Today (T)" }; }
-        if (name == "Previous period") { return { icon: @image-url("icons/previous.svg"), hint: "Previous period (PgUp)" }; }
-        if (name == "Next period") { return { icon: @image-url("icons/next.svg"), hint: "Next period (PgDn)" }; }
-        if (name == "Refresh") { return { icon: @image-url("icons/refresh.svg"), hint: mac ? "Refresh (Cmd+K)" : "Refresh (F5)" }; }
-        if (name == "Threads") { return { icon: @image-url("icons/threads.svg"), hint: "Threads" }; }
-        if (name == "List") { return { icon: @image-url("icons/list.svg"), hint: "List" }; }
-        if (name == "Filter") { return { icon: @image-url("icons/filter.svg"), hint: "Filter" }; }
-        if (name == "Focused") { return { icon: @image-url("icons/focused.svg"), hint: "Focused" }; }
-        if (name == "All mail") { return { icon: @image-url("icons/mail.svg"), hint: "All mail" }; }
-        if (name == "Move") { return { icon: @image-url("icons/move.svg"), hint: mac ? "Move (Cmd+Shift+M)" : "Move (Ctrl+Shift+V)" }; }
-        if (name == "Toggle star") { return { icon: @image-url("icons/flag.svg"), hint: mac ? "Flag or unflag (Cmd+Shift+G)" : "Flag or unflag (Insert)" }; }
-        if (name == "Mark read") { return { icon: @image-url("icons/read.svg"), hint: mac ? "Mark read (Cmd+T)" : "Mark read (Ctrl+Q)" }; }
-        if (name == "Mark unread") { return { icon: @image-url("icons/unread.svg"), hint: mac ? "Mark unread (Cmd+Shift+T)" : "Mark unread (Ctrl+U)" }; }
+        if (name == "Compose") { return { icon: @image-url("icons/compose.svg"), hint: @tr("Compose") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
+        if (name == "New folder") { return { icon: @image-url("icons/new-folder.svg"), hint: @tr("New folder") }; }
+        if (name == "Reply") { return { icon: Dir.rtl ? @image-url("icons/forward.svg") : @image-url("icons/reply.svg"), hint: @tr("Reply") + (mac ? " (Cmd+R)" : " (Ctrl+R)") }; }
+        if (name == "Reply all") { return { icon: Dir.rtl ? @image-url("icons/reply-all-rtl.svg") : @image-url("icons/reply-all.svg"), hint: @tr("Reply all") + (mac ? " (Cmd+Shift+R)" : " (Ctrl+Shift+R)") }; }
+        if (name == "Forward") { return { icon: Dir.rtl ? @image-url("icons/reply.svg") : @image-url("icons/forward.svg"), hint: @tr("Forward") + (mac ? " (Cmd+J)" : " (Ctrl+F)") }; }
+        if (name == "Categorize") { return { icon: @image-url("icons/categorize.svg"), hint: @tr("Categorize") }; }
+        if (name == "Archive") { return { icon: @image-url("icons/archive.svg"), hint: @tr("action" => "Archive") }; }
+        if (name == "Trash") { return { icon: @image-url("icons/delete.svg"), hint: @tr("Delete") + " (Del)" }; }
+        if (name == "More") { return { icon: @image-url("icons/more.svg"), hint: @tr("More") }; }
+        if (name == "Accept") { return { icon: @image-url("icons/accept.svg"), hint: @tr("Accept") }; }
+        if (name == "Tentative") { return { icon: @image-url("icons/tentative.svg"), hint: @tr("Tentative") }; }
+        if (name == "Decline") { return { icon: @image-url("icons/decline.svg"), hint: @tr("Decline") }; }
+        if (name == "Add account") { return { icon: @image-url("icons/add-account.svg"), hint: @tr("Add account") }; }
+        if (name == "Signature") { return { icon: @image-url("icons/signature.svg"), hint: @tr("Signature") }; }
+        if (name == "Automatic replies") { return { icon: @image-url("icons/autoreply.svg"), hint: @tr("Automatic replies") }; }
+        if (name == "Remove account") { return { icon: @image-url("icons/remove-account.svg"), hint: @tr("Remove account") }; }
+        if (name == "New") { return { icon: @image-url("icons/new.svg"), hint: @tr("New") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
+        if (name == "Edit") { return { icon: @image-url("icons/edit.svg"), hint: @tr("Edit") }; }
+        if (name == "Toggle") { return { icon: @image-url("icons/toggle.svg"), hint: @tr("Enable or disable rule") }; }
+        if (name == "Run on folder") { return { icon: @image-url("icons/run.svg"), hint: @tr("Run on folder") }; }
+        if (name == "Delete") { return { icon: @image-url("icons/delete.svg"), hint: @tr("Delete") + " (Del)" }; }
+        if (name == "Edit time") { return { icon: @image-url("icons/clock.svg"), hint: @tr("Edit time") }; }
+        if (name == "Cancel & edit") { return { icon: @image-url("icons/edit.svg"), hint: @tr("Cancel & edit") }; }
+        if (name == "Send now") { return { icon: Dir.rtl ? @image-url("icons/sent-rtl.svg") : @image-url("icons/sent.svg"), hint: @tr("Send now") }; }
+        if (name == "Cancel send") { return { icon: @image-url("icons/cancel.svg"), hint: @tr("Cancel send") }; }
+        if (name == "Complete") { return { icon: @image-url("icons/accept.svg"), hint: @tr("Complete") }; }
+        if (name == "New event") { return { icon: @image-url("icons/calendar.svg"), hint: @tr("New event") + (mac ? " (Cmd+N)" : " (Ctrl+N)") }; }
+        if (name == "Print") { return { icon: @image-url("icons/print.svg"), hint: @tr("Print") + (mac ? " (Cmd+P)" : " (Ctrl+P)") }; }
+        if (name == "Today") { return { icon: @image-url("icons/today.svg"), hint: @tr("Today") + " (T)" }; }
+        if (name == "Previous period") { return { icon: Dir.rtl ? @image-url("icons/next.svg") : @image-url("icons/previous.svg"), hint: @tr("Previous period") + " (PgUp)" }; }
+        if (name == "Next period") { return { icon: Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg"), hint: @tr("Next period") + " (PgDn)" }; }
+        if (name == "Refresh") { return { icon: @image-url("icons/refresh.svg"), hint: @tr("Refresh") + (mac ? " (Cmd+K)" : " (F5)") }; }
+        if (name == "Threads") { return { icon: @image-url("icons/threads.svg"), hint: @tr("Threads") }; }
+        if (name == "List") { return { icon: @image-url("icons/list.svg"), hint: @tr("List") }; }
+        if (name == "Filter") { return { icon: @image-url("icons/filter.svg"), hint: @tr("Filter") }; }
+        if (name == "Focused") { return { icon: @image-url("icons/focused.svg"), hint: @tr("Focused") }; }
+        if (name == "All mail") { return { icon: @image-url("icons/mail.svg"), hint: @tr("All mail") }; }
+        if (name == "Move") { return { icon: @image-url("icons/move.svg"), hint: @tr("Move") + (mac ? " (Cmd+Shift+M)" : " (Ctrl+Shift+V)") }; }
+        if (name == "Toggle star") { return { icon: @image-url("icons/flag.svg"), hint: @tr("Flag or unflag") + (mac ? " (Cmd+Shift+G)" : " (Insert)") }; }
+        if (name == "Mark read") { return { icon: @image-url("icons/read.svg"), hint: @tr("Mark read") + (mac ? " (Cmd+T)" : " (Ctrl+Q)") }; }
+        if (name == "Mark unread") { return { icon: @image-url("icons/unread.svg"), hint: @tr("Mark unread") + (mac ? " (Cmd+Shift+T)" : " (Ctrl+U)") }; }
         if (name == "Pin" || name == "Unpin") { return { icon: @image-url("icons/pin.svg"), hint: name == "Pin" ? @tr("Pin") : @tr("Unpin") }; }
-        if (name == "Undo") { return { icon: @image-url("icons/undo.svg"), hint: @tr("Undo") }; }
-        if (name == "Snooze" || name == "Unsnooze") { return { icon: @image-url("icons/clock.svg"), hint: @tr("Snooze") }; }
+        if (name == "Undo") { return { icon: Dir.rtl ? @image-url("icons/undo-rtl.svg") : @image-url("icons/undo.svg"), hint: @tr("Undo") }; }
+        if (name == "Snooze" || name == "Unsnooze") { return { icon: @image-url("icons/clock.svg"), hint: name == "Unsnooze" ? @tr("Unsnooze") : @tr("Snooze") }; }
         if (name == "Quick steps") { return { icon: @image-url("icons/quick.svg"), hint: @tr("Quick steps") }; }
         if (name == "Sweep") { return { icon: @image-url("icons/sweep.svg"), hint: @tr("Sweep") }; }
         if (name == "Report phishing") { return { icon: @image-url("icons/phishing.svg"), hint: @tr("Report phishing") }; }
-        if (name == "Junk") { return { icon: @image-url("icons/junk.svg"), hint: "Junk" }; }
+        if (name == "Junk") { return { icon: @image-url("icons/junk.svg"), hint: @tr("Junk") }; }
         if (name == "Not junk") { return { icon: @image-url("icons/not-junk.svg"), hint: @tr("Not junk") }; }
-        if (name == "Block sender") { return { icon: @image-url("icons/block-sender.svg"), hint: "Block sender" }; }
-        if (name == "Junk email") { return { icon: @image-url("icons/junk-options.svg"), hint: "Junk email" }; }
-        if (name == "Junk email options…" || name == "Junk email options") { return { icon: @image-url("icons/junk-options.svg"), hint: "Junk email options" }; }
-        if (name == "Bold") { return { icon: @image-url("icons/bold.svg"), hint: "Bold" }; }
-        if (name == "Italic") { return { icon: @image-url("icons/italic.svg"), hint: "Italic" }; }
-        if (name == "Underline") { return { icon: @image-url("icons/underline.svg"), hint: "Underline" }; }
-        if (name == "Bullets") { return { icon: @image-url("icons/list.svg"), hint: "Bullets" }; }
-        if (name == "Numbers") { return { icon: @image-url("icons/numbers.svg"), hint: "Numbers" }; }
-        if (name == "Small") { return { icon: @image-url("icons/small.svg"), hint: "Small" }; }
-        if (name == "Large") { return { icon: @image-url("icons/large.svg"), hint: "Large" }; }
-        if (name == "Clear") { return { icon: @image-url("icons/clear.svg"), hint: "Clear" }; }
-        if (name == "Link") { return { icon: @image-url("icons/link.svg"), hint: "Link" }; }
-        if (name == "Insert picture") { return { icon: @image-url("icons/picture.svg"), hint: "Insert picture" }; }
-        if (name == "Paste picture") { return { icon: @image-url("icons/paste.svg"), hint: "Paste picture" }; }
+        if (name == "Block sender") { return { icon: @image-url("icons/block-sender.svg"), hint: @tr("Block sender") }; }
+        if (name == "Junk email") { return { icon: @image-url("icons/junk-options.svg"), hint: @tr("Junk email") }; }
+        if (name == "Junk email options…" || name == "Junk email options") { return { icon: @image-url("icons/junk-options.svg"), hint: @tr("Junk email options") }; }
+        if (name == "Bold") { return { icon: @image-url("icons/bold.svg"), hint: @tr("Bold") }; }
+        if (name == "Italic") { return { icon: @image-url("icons/italic.svg"), hint: @tr("Italic") }; }
+        if (name == "Underline") { return { icon: @image-url("icons/underline.svg"), hint: @tr("Underline") }; }
+        if (name == "Bullets") { return { icon: @image-url("icons/list.svg"), hint: @tr("Bullets") }; }
+        if (name == "Numbers") { return { icon: @image-url("icons/numbers.svg"), hint: @tr("Numbers") }; }
+        if (name == "Small") { return { icon: @image-url("icons/small.svg"), hint: @tr("Small") }; }
+        if (name == "Large") { return { icon: @image-url("icons/large.svg"), hint: @tr("Large") }; }
+        if (name == "Clear") { return { icon: @image-url("icons/clear.svg"), hint: @tr("Clear") }; }
+        if (name == "Link") { return { icon: @image-url("icons/link.svg"), hint: @tr("Link") }; }
+        if (name == "Insert picture") { return { icon: @image-url("icons/picture.svg"), hint: @tr("Insert picture") }; }
+        if (name == "Paste picture") { return { icon: @image-url("icons/paste.svg"), hint: @tr("Paste picture") }; }
         return { icon: @image-url("icons/more.svg"), hint: "" };
     }
 }
@@ -264,6 +270,7 @@ component Action inherits Rectangle {
     in property <bool> round;
     in property <bool> checkable;
     in property <bool> checked;
+    in property <length> min-btn-width: 52px;
     in property <string> hint: text;
     callback trigger;
     accessible-role: button; accessible-label: hint; accessible-checkable: root.checkable; accessible-checked: root.checked;
@@ -271,7 +278,7 @@ component Action inherits Rectangle {
     accessible-enabled: enabled;
     opacity: enabled ? 1 : 0.5;
     accessible-action-default => { if (root.enabled) { Tips.dismiss(); root.trigger(); } }
-    preferred-height: 32px; preferred-width: text == "" ? 34px : max(52px, txt.preferred-width + 16px);
+    preferred-height: 32px; preferred-width: text == "" ? 34px : max(root.min-btn-width, txt.preferred-width + 16px);
     border-radius: round ? self.height/2 : 6px;
     // Text buttons get an outline so they read as buttons; focus is a
     // thicker accent ring.
@@ -279,6 +286,8 @@ component Action inherits Rectangle {
     border-width: keys.has-focus ? 2px : (!ribbon && !primary && !round && text != "") ? 1px : 0;
     background: joined ? transparent : primary ? (hit.pressed ? Colors.accent.darker(0.18) : hit.has-hover ? Colors.accent.darker(0.09) : Colors.accent)
         : hit.pressed ? Colors.hover.darker(0.1) : hit.has-hover ? Colors.hover : selected ? Colors.paper : transparent;
+    horizontal-stretch: 0;
+    clip: true;
     forward-focus: keys;
     in property <bool> ribbon;
     in property <bool> joined;
@@ -289,8 +298,8 @@ component Action inherits Rectangle {
     out property <length> ribbon-width: Toolbar.button-width(text == "" ? 0px : txt.preferred-width, menu-indicator, primary);
     in property <bool> menu-indicator;
     in property <color> tint: Colors.ink;
-    if root.ribbon: HorizontalLayout {
-        alignment: center; spacing: 6px;
+    if root.ribbon: FlexboxLayout {
+        flex-direction: Dir.row; flex-wrap: no-wrap; alignment: center; cross-axis-alignment: center; spacing: 6px;
         Rectangle { width: 18px;
             Image { source: root.icon; width: 18px; height: 18px;
                 colorize: root.primary ? (Colors.dark ? #1d1633 : white) : root.tint; }
@@ -301,7 +310,12 @@ component Action inherits Rectangle {
             Image { source: @image-url("icons/drop.svg"); width: 10px; height: 10px; colorize: Colors.body; }
         }
     }
-    txt := Label { visible: !root.ribbon; font-size: root.ribbon ? 14px : 13px; text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: root.ribbon ? (root.primary ? 600 : 400) : 500; }
+    txt := Label { visible: false; font-size: root.ribbon ? 14px : 13px; text: root.text; font-weight: root.ribbon ? (root.primary ? 600 : 400) : 500; }
+    if !root.ribbon: HorizontalLayout {
+        padding-left: root.text == "" ? 0px : 8px;
+        padding-right: root.text == "" ? 0px : 8px;
+        Label { text: root.text; horizontal-alignment: center; color: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.body; font-weight: 500; }
+    }
     if !root.ribbon && root.icon.width > 0: Image {
         width: root.chevron ? 10px : 17px; height: self.width; source: root.icon;
         colorize: root.primary ? (Colors.dark ? #1d1633 : white) : Colors.ink; }
@@ -569,21 +583,26 @@ component ThreadCard inherits Rectangle {
     accessible-action-default => { root.pick(); }
     th := TouchArea { mouse-cursor:pointer; clicked => { root.pick(); } }
     VerticalLayout { padding:10px; spacing:4px;
-        HorizontalLayout { spacing:6px; height:18px;
+        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:6px; height:18px;
             if item.unread: Rectangle { width:6px; height:6px; border-radius:3px; background:Colors.accent; }
             Label { text:item.sender; font-weight:600; horizontal-stretch:1; }
-            Label { text:item.info; font-size:11px; color:Colors.muted; horizontal-alignment:right; }
+            Label { text:item.info; font-size:11px; color:Colors.muted; horizontal-alignment:Dir.end; }
         }
         if !item.open: Label { text:item.preview; font-size:12px; color:Colors.muted; height:18px; }
-        if item.open: Text { text:item.text; color:Colors.body; font-size:13px; wrap:word-wrap; }
+        if item.open: Text { text:item.text; color:Colors.body; font-size:13px; wrap:word-wrap; horizontal-alignment:Dir.start; }
     }
 }
 export component Desktop inherits Window {
-    no-frame: true; title: "Bareed"; preferred-width: 1180px; preferred-height: 740px;
+    no-frame: true; title: @tr("Bareed"); preferred-width: 1180px; preferred-height: 740px;
     min-width: 870px; min-height: 510px; icon: @image-url("../../website/logo.png"); background: Colors.paper;
+    default-font-family: root.rtl ? "Noto Sans Arabic" : "";
     in-out property <bool> dark;
+    in-out property <bool> rtl;
     changed dark => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
-    init => { Colors.dark = dark; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    changed rtl => { Dir.rtl = rtl; }
+    init => { Colors.dark = dark; Dir.rtl = rtl; Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light; }
+    in property <bool> subject-rtl;
+    in property <bool> body-rtl;
     in property <string> mode: "Mail";
     in property <string> heading;
     in property <string> account-name;
@@ -626,7 +645,6 @@ export component Desktop inherits Window {
     out property <[string]> menu-labels;
     property <length> menu-top: 80px;
     property <int> overflow-count;
-    in-out property <bool> rtl;
     in property <bool> ribbon-purge;
     in property <bool> ribbon-empty;
     in property <bool> ribbon-copy;
@@ -746,10 +764,10 @@ export component Desktop inherits Window {
         return item == "Move" || item == "Manage quick steps" || item == "Junk email options…" || item == "Snooze"
             || item == "Mark complete" || item == "Reply with meeting" || item == "Empty folder";
     }
-    pure function caption(name: string) -> string {
+    public pure function caption(name: string) -> string {
         if (name == "Compose") { return @tr("New mail"); }
         if (name == "Trash") { return @tr("Delete"); }
-        if (name == "Archive") { return @tr("Archive"); }
+        if (name == "Archive") { return @tr("action" => "Archive"); }
         if (name == "Copy to") { return @tr("Copy to..."); }
         if (name == "Move") { return @tr("Move to"); }
         if (name == "Quick steps") { return @tr("Quick steps"); }
@@ -825,6 +843,9 @@ export component Desktop inherits Window {
     in property <bool> busy;
     in property <string> sign-in-status;
     in property <string> theme-mode;
+    in-out property <string> language-mode: "system";
+    in property <string> language-override-note;
+    in-out property <bool> hijri-dates: false;
     in-out property <string> search;
     in property <string> form; in property <[Field]> fields; in property <bool> has-body;
     in property <[string]> message-fields;
@@ -872,7 +893,7 @@ export component Desktop inherits Window {
     in property <[CalSource]> cal-sources; in property <string> cal-detail; in property <bool> cal-invite;
     in property <bool> cal-can-categorize;
     in property <string> cal-sync-note;
-    in property <string> cal-empty-agenda: "No events scheduled.";
+    in property <string> cal-empty-agenda: @tr("No events scheduled.");
     callback toggle-calendar(string);
     callback set-calendar-view(string);
     callback pick-calendar-event(string, string);
@@ -890,7 +911,7 @@ export component Desktop inherits Window {
     callback update(bool);
     callback cmd(string); callback select-row(int); callback select-folder(int); callback select-account(int);
     callback change-field(int,string); callback submit(string); callback search-now(string);
-    callback chrome(string); callback theme(string);
+    callback chrome(string); callback theme(string); callback language(string); callback toggle-hijri(bool);
     callback action-finished(string,string);
     // Shown across the mail view while the mailbox's automatic replies are on.
     in property <string> auto-reply-note;
@@ -908,7 +929,7 @@ export component Desktop inherits Window {
     in-out property <string> cat-edit-id;
     in-out property <string> cat-edit-name;
     in-out property <string> cat-edit-color: "preset0";
-    in property <string> cat-edit-color-label: "Red";
+    in property <string> cat-edit-color-label: @tr("Red");
     in-out property <string> cat-delete-id;
     in-out property <string> cat-delete-name;
     in property <string> cat-delete-note;
@@ -932,13 +953,27 @@ export component Desktop inherits Window {
     // The list scrolls to show a row moved to with the keyboard.
     in property <length> reveal-top; in property <length> reveal-height; in property <int> reveal;
     // Search filters: where to search, and the filter row's state, which
-    // Rust works out from the query. search-filter edits the query.
+    // Rust works out from the query. Always stored as canonical keys; UI labels
+    // are translated via tr-search-scope / tr-filter-date.
     in-out property <string> search-scope: "This folder";
     in-out property <string> filter-date: "Any time";
+    pure function tr-search-scope(key: string) -> string {
+        return key == "All folders" ? @tr("All folders") : @tr("This folder");
+    }
+    pure function tr-filter-date(key: string) -> string {
+        if (key == "Today") { return @tr("Today"); }
+        if (key == "Last 7 days") { return @tr("Last 7 days"); }
+        if (key == "Last 30 days") { return @tr("Last 30 days"); }
+        if (key == "This year") { return @tr("This year"); }
+        if (key == "Custom dates") { return @tr("Custom dates"); }
+        return @tr("Any time");
+    }
     in property <bool> filter-unread; in property <bool> filter-flagged; in property <bool> filter-attachment;
     // Why the list could not be read (a search that does not parse), shown
     // by the list until a read works.
     in property <string> search-error;
+    in property <bool> search-indexing;
+    in property <bool> search-incomplete;
     property <bool> filters-open;
     callback search-filter(string);
     forward-focus: shortcuts;
@@ -961,6 +996,98 @@ export component Desktop inherits Window {
     // A confirmation is for the version it named.
     changed available => { root.update-confirm = false; }
     property <[string]> pages: ["Mail","Calendar","People","Tasks","Rules","Accounts"];
+    pure function tr-action(id: string) -> string {
+        if (id == "Mail") { return @tr("Mail"); }
+        if (id == "Calendar") { return @tr("Calendar"); }
+        if (id == "People") { return @tr("People"); }
+        if (id == "Tasks") { return @tr("Tasks"); }
+        if (id == "Rules") { return @tr("Rules"); }
+        if (id == "Accounts") { return @tr("Accounts"); }
+        if (id == "Settings") { return @tr("Settings"); }
+        if (id == "Drafts") { return @tr("Drafts"); }
+        if (id == "Reply") { return @tr("Reply"); }
+        if (id == "Reply all") { return @tr("Reply all"); }
+        if (id == "Forward") { return @tr("Forward"); }
+        if (id == "Categorize") { return @tr("Categorize"); }
+        if (id == "Archive") { return @tr("action" => "Archive"); }
+        if (id == "Trash") { return @tr("action" => "Trash"); }
+        if (id == "More") { return @tr("More"); }
+        if (id == "Accept") { return @tr("Accept"); }
+        if (id == "Tentative") { return @tr("Tentative"); }
+        if (id == "Decline") { return @tr("Decline"); }
+        if (id == "Compose") { return @tr("Compose"); }
+        if (id == "New folder") { return @tr("New folder"); }
+        if (id == "Add account") { return @tr("Add account"); }
+        if (id == "Signature") { return @tr("Signature"); }
+        if (id == "Automatic replies") { return @tr("Automatic replies"); }
+        if (id == "Remove account") { return @tr("Remove account"); }
+        if (id == "New") { return @tr("New"); }
+        if (id == "New event") { return @tr("New event"); }
+        if (id == "Edit") { return @tr("Edit"); }
+        if (id == "Toggle") { return @tr("Toggle"); }
+        if (id == "Run on folder") { return @tr("Run on folder"); }
+        if (id == "Delete") { return @tr("Delete"); }
+        if (id == "Complete") { return @tr("Complete"); }
+        if (id == "Edit time") { return @tr("Edit time"); }
+        if (id == "Cancel & edit") { return @tr("Cancel & edit"); }
+        if (id == "Send now") { return @tr("Send now"); }
+        if (id == "Cancel send") { return @tr("Cancel send"); }
+        if (id == "Cancel") { return @tr("Cancel"); }
+        if (id == "Save") { return @tr("Save"); }
+        if (id == "Save draft") { return @tr("Save draft"); }
+        if (id == "Send later") { return @tr("Send later"); }
+        if (id == "Send") { return @tr("Send"); }
+        if (id == "Schedule") { return @tr("Schedule"); }
+        if (id == "Back") { return @tr("Back"); }
+        if (id == "Previous") { return @tr("Previous"); }
+        if (id == "Next") { return @tr("Next"); }
+        if (id == "Continue") { return @tr("Continue"); }
+        if (id == "Connect") { return @tr("Connect"); }
+        if (id == "Create") { return @tr("Create"); }
+        if (id == "Remove") { return @tr("Remove"); }
+        if (id == "Move") { return @tr("Move"); }
+        if (id == "Snooze") { return @tr("Snooze"); }
+        if (id == "Print") { return @tr("Print"); }
+        if (id == "Junk") { return @tr("Junk"); }
+        if (id == "Not junk") { return @tr("Not junk"); }
+        if (id == "Block sender") { return @tr("Block sender"); }
+        if (id == "Junk email") { return @tr("Junk email"); }
+        if (id == "Junk email options…") { return @tr("Junk email options…"); }
+        if (id == "Mark read") { return @tr("Mark read"); }
+        if (id == "Mark unread") { return @tr("Mark unread"); }
+        if (id == "Star") { return @tr("Star"); }
+        if (id == "Unstar") { return @tr("Unstar"); }
+        if (id == "Move to Other") { return @tr("Move to Other"); }
+        if (id == "Move to Focused") { return @tr("Move to Focused"); }
+        if (id == "Always move to Other") { return @tr("Always move to Other"); }
+        if (id == "Always move to Focused") { return @tr("Always move to Focused"); }
+        if (id == "Sign in with Google") { return @tr("Sign in with Google"); }
+        if (id == "Use app password") { return @tr("Use app password"); }
+        if (id == "Advanced setup") { return @tr("Advanced setup"); }
+        if (id == "Confirm") { return @tr("Confirm"); }
+        if (id == "Permanently delete") { return @tr("Permanently delete"); }
+        if (id == "Flag") { return @tr("Flag"); }
+        if (id == "Report") { return @tr("Report"); }
+        if (id == "Move to Junk") { return @tr("Move to Junk"); }
+        if (id == "Move to Trash") { return @tr("Move to Trash"); }
+        if (id == "Sweep") { return @tr("Sweep"); }
+        if (id == "Ignore") { return @tr("Ignore"); }
+        if (id == "Bold") { return @tr("Bold"); }
+        if (id == "Italic") { return @tr("Italic"); }
+        if (id == "Underline") { return @tr("Underline"); }
+        if (id == "Bullets") { return @tr("Bullets"); }
+        if (id == "Numbers") { return @tr("Numbers"); }
+        if (id == "Small") { return @tr("Small"); }
+        if (id == "Large") { return @tr("Large"); }
+        if (id == "Clear") { return @tr("Clear"); }
+        if (id == "From") { return @tr("From"); }
+        if (id == "To") { return @tr("To"); }
+        if (id == "Subject") { return @tr("Subject"); }
+        if (id == "System") { return @tr("Follow system"); }
+        if (id == "Light") { return @tr("Light"); }
+        if (id == "Dark") { return @tr("Dark"); }
+        return id;
+    }
     property <[image]> folder-icons: [@image-url("icons/inbox.svg"), @image-url("icons/starred.svg"), @image-url("icons/sent.svg"), @image-url("icons/drafts.svg"), @image-url("icons/archive.svg"), @image-url("icons/trash.svg")];
     property <[image]> icons: [@image-url("icons/mail.svg"),@image-url("icons/calendar.svg"),@image-url("icons/people.svg"),@image-url("icons/tasks.svg"),@image-url("icons/rules.svg"),@image-url("icons/accounts.svg")];
     property <bool> needs-mailbox: root.mode == "Mail" || root.mode == "Drafts" || root.mode == "Rules";
@@ -988,33 +1115,37 @@ export component Desktop inherits Window {
         x: 0px; width: parent.width; height: parent.height;
         Rectangle { height: 38px; background: Colors.paper;
             title-drag := TouchArea { pointer-event(e) => { if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { root.chrome("drag"); } } }
-            HorizontalLayout { padding-left: 16px; spacing: 10px;
+            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 0px : 16px; padding-right: Dir.rtl ? 16px : 0px; spacing: 10px;
                 Image { width: 24px; height: 24px; source: @image-url("../../website/logo-small.svg"); }
-                Label { text: "Bareed"; width: 54px; font-weight: 700; font-size: 16px; }
-                if root.has-account: Action { text: "Sync"; show-tip: true; height: 28px; y: 5px;
-                    hint: root.syncing ? "Syncing this mailbox" : (Toolbar.mac ? "Sync this mailbox now (Cmd+K)" : "Sync this mailbox now (F9)");
+                Label { text: @tr("Bareed"); width: 54px; font-weight: 700; font-size: 16px; }
+                if root.has-account: Action { text: @tr("Sync"); show-tip: true; height: 28px;
+                    hint: root.syncing ? @tr("Syncing this mailbox") : (@tr("Sync this mailbox now") + (Toolbar.mac ? " (Cmd+K)" : " (F9)"));
                     trigger => { if (!root.syncing) { root.cmd("Refresh"); } } }
                 Label { text: root.sync-state; color: Colors.muted; width: root.syncing ? 205px : 110px; overflow: elide; font-size: 11px; vertical-alignment: center; }
-                if root.available!="": Action { text:"Update"; primary:true; trigger=>{ root.cmd("Settings"); } }
-                Rectangle { }
+                if root.available!="": Action { text: @tr("Update"); primary:true; trigger=>{ root.cmd("Settings"); } }
+                Rectangle { horizontal-stretch: 1; }
                 search-input := LineEdit { enabled: root.form == "" && !root.cat-manage-open; preferred-width: 320px; max-width: 365px; height: 28px; text <=> root.search;
-                    placeholder-text: "Search " + root.heading.to-lowercase(); accessible-label: "Search current view";
+                    horizontal-alignment: Dir.start;
+                    placeholder-text: @tr("Search {}", root.heading.to-lowercase()); accessible-label: @tr("Search current view");
                     edited(s) => { root.search-now(s); } }
-                Rectangle { }
-                HorizontalLayout {
-                    Action { icon: @image-url("icons/minimize.svg"); hint: "Minimize"; trigger => {root.chrome("minimize");} }
-                    Action { icon: @image-url("icons/maximize.svg"); hint: "Maximize or restore"; trigger => {root.chrome("maximize");} }
-                    Action { icon: @image-url("icons/close.svg"); hint: "Close"; trigger => {root.chrome("close");} }
+                Rectangle { horizontal-stretch: 1; }
+                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: start;
+                    Action { icon: @image-url("icons/minimize.svg"); hint: @tr("Minimize"); trigger => {root.chrome("minimize");} }
+                    Action { icon: @image-url("icons/maximize.svg"); hint: @tr("Maximize or restore"); trigger => {root.chrome("maximize");} }
+                    Action { icon: @image-url("icons/close.svg"); hint: @tr("Close"); trigger => {root.chrome("close");} }
                 }
             }
         }
         Rectangle { height: 1px;background: Colors.edge; }
         if root.mode == "Mail" && root.has-account: Rectangle {
             height: 44px; background: Colors.toolbar; clip: true;
-            HorizontalLayout {
+            FlexboxLayout {
+                flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center;
                 padding: 6px; alignment: start;
-                for name[i] in root.ribbon-commands: HorizontalLayout {
-                    if i < root.ribbon-count && name != "": HorizontalLayout {
+                for name[i] in root.ribbon-commands: FlexboxLayout {
+                    flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center;
+                    if i < root.ribbon-count && name != "": FlexboxLayout {
+                        flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center;
                         if i > 0: Rectangle {
                             property <bool> separator: name == "Trash" || name == "Move" || name == "Reply"
                                 || name == "Mark read" || name == "Mark unread" || name == "Print";
@@ -1029,7 +1160,8 @@ export component Desktop inherits Window {
                             background: !main.joined ? transparent
                                 : main.primary ? (pressed ? Colors.accent.darker(0.18) : hot ? Colors.accent.darker(0.09) : Colors.accent)
                                 : pressed ? Colors.hover.darker(0.1) : hot ? Colors.hover : transparent;
-                            HorizontalLayout {
+                            FlexboxLayout {
+                                flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center;
                                 main := Action {
                                     joined: name == "Compose" || name == "Reply" || name == "Toggle star" || name == "Trash";
                                     menu-indicator: Toolbar.dropdown(name);
@@ -1049,7 +1181,7 @@ export component Desktop inherits Window {
                                     }
                                 }
                                 if main.joined: Rectangle {
-                                    width: 1px; height: 18px; y: 7px;
+                                    width: 1px; height: 18px;
                                     background: !unit.hot ? transparent : main.primary ? Colors.paper.transparentize(0.5) : Colors.edge;
                                 }
                                 arrow := Action {
@@ -1087,73 +1219,76 @@ export component Desktop inherits Window {
             }
         }
         HorizontalLayout {
-            Rectangle { width: 52px;background: Colors.rail;
+            Rectangle { width: 52px; layout-order: Dir.rtl ? 6 : 0; background: Colors.rail;
                 VerticalLayout { padding: 8px; padding-top: 12px; spacing: 8px;
-                    Action { icon: @image-url("icons/compose.svg"); round: true; primary: true; height: 36px; hint: root.mode == "Mail" || root.mode == "Drafts" ? Toolbar.lookup("Compose").hint : "Compose"; trigger => {root.cmd("Compose");} }
-                    for name[i] in root.pages: Action { icon: root.icons[i]; hint: name + (i < 4 ? (Toolbar.mac ? " (Cmd+" : " (Ctrl+") + (i + 1) + ")" : ""); round: true; selected:root.mode==name; height:34px; trigger=>{root.cmd(name);} }
+                    Action { icon: @image-url("icons/compose.svg"); round: true; primary: true; height: 36px; hint: root.mode == "Mail" || root.mode == "Drafts" ? Toolbar.lookup("Compose").hint : @tr("Compose"); trigger => {root.cmd("Compose");} }
+                    for name[i] in root.pages: Action { icon: root.icons[i]; hint: root.tr-action(name) + (i < 4 ? (Toolbar.mac ? " (Cmd+" : " (Ctrl+") + (i + 1) + ")" : ""); round: true; selected:root.mode==name; height:34px; trigger=>{root.cmd(name);} }
                     Rectangle { }
-                    Action { icon:@image-url("icons/settings.svg"); round:true; hint:"Settings";selected: root.mode=="Settings"; height:34px; trigger=>{root.cmd("Settings");} }
+                    Action { icon:@image-url("icons/settings.svg"); round:true; hint:@tr("Settings");selected: root.mode=="Settings"; height:34px; trigger=>{root.cmd("Settings");} }
                 }
             }
-            if root.show-folders: Rectangle { width: 216px; background: Colors.sidebar;
+            if root.show-folders: Rectangle { width: 216px; layout-order: Dir.rtl ? 5 : 1; background: Colors.sidebar;
                 VerticalLayout { padding: 12px; spacing: 5px;
-                    HorizontalLayout { height: 52px; spacing:8px;
+                    FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height: 52px; spacing:8px;
                         Rectangle { width:32px;height:32px;border-radius:16px;background:Colors.accent;
                             Text { text: "@";color:Colors.dark ? #1d1633 : white;horizontal-alignment:center;vertical-alignment:center;font-weight:700; } }
-                        VerticalLayout { spacing:0px;
+                        VerticalLayout { spacing:0px; horizontal-stretch: 1;
                             Label { text:root.account-name; font-weight:600; }
                             Label { text:root.account-provider;font-size:11px;color:Colors.muted; }
                         }
                     }
-                    Label { text:"Folders";height:32px;font-weight:600;color:Colors.muted; }
+                    Label { text:@tr("Folders");height:32px;font-weight:600;color:Colors.muted; }
                     ScrollView { vertical-stretch:1; content-width:self.width;
                         VerticalLayout { alignment:start; spacing:2px;
                             for f[i] in root.folders: Rectangle { height:32px; border-radius:6px;
                                 background: root.heading==f.name ? Colors.paper : fh.has-hover ? Colors.hover : transparent;
-                                HorizontalLayout { padding-left:8px;spacing:8px;Rectangle {width:18px; Image{width:15px;height:15px;source:root.folder-icons[f.icon-index];colorize:Colors.muted;} }Label{text:f.name;} }
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left: Dir.rtl ? 6px : 8px; padding-right: Dir.rtl ? 8px : 6px; spacing:8px;
+                                    Rectangle { width:18px; Image { width:15px; height:15px; source: f.icon-index == 2 && Dir.rtl ? @image-url("icons/sent-rtl.svg") : root.folder-icons[f.icon-index]; colorize:Colors.muted; } }
+                                    Label { text:f.name; horizontal-stretch:1; }
+                                }
                                 accessible-role:button; accessible-label:f.name;accessible-action-default=>{root.select-folder(i);}
                                 fh:=TouchArea{mouse-cursor:pointer;clicked=>{root.select-folder(i);}}
                             }
                         }
                     }
-                    Label {text:"Accounts";height:28px;color:Colors.muted;font-weight:600;}
-                    for name[i] in root.account-names: Action { text:name; hint:"Switch to " + name;height:30px;selected:root.account-name==name;trigger=>{root.select-account(i);} }
+                    Label {text:@tr("Accounts");height:28px;color:Colors.muted;font-weight:600;}
+                    for name[i] in root.account-names: Action { text:name; hint:@tr("Switch to {}", name);height:30px;selected:root.account-name==name;trigger=>{root.select-account(i);} }
                 }
             }
-            Rectangle { width:10px;background:Colors.paper; }
-            if root.list-view: Rectangle { width:324px;background:Colors.list;border-color:Colors.edge;border-width:1px;border-radius:6px;
+            Rectangle { width:10px; layout-order: Dir.rtl ? 4 : 2; background:Colors.paper; }
+            if root.list-view: Rectangle { width:324px; layout-order: Dir.rtl ? 3 : 3; background:Colors.list;border-color:Colors.edge;border-width:1px;border-radius:6px;
                 VerticalLayout {
                     Rectangle { height:42px;background:Colors.toolbar;
-                        HorizontalLayout {padding-left:10px;padding-right:6px;spacing:4px;
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 10px; padding-right: Dir.rtl ? 10px : 6px; spacing:4px;
                             Label{text:root.heading;font-weight:700;font-size:15px;horizontal-stretch:1;}
                             if root.mode=="Mail" && root.has-account: ToolbarToggle {
-                                y: 5px; command: root.conversations ? "Threads" : "List";
-                                name: "Conversations"; selected: root.conversations;
-                                hint: root.conversations ? "Show individual messages" : "Show as conversations";
+                                command: root.conversations ? "Threads" : "List";
+                                name: @tr("Conversations"); selected: root.conversations;
+                                hint: root.conversations ? @tr("Show individual messages") : @tr("Show as conversations");
                                 trigger=>{root.show-conversations(!root.conversations);} }
                             if root.mode=="Mail" && root.has-account: ToolbarToggle {
-                                y: 5px; command: "Filter"; name: "Search filters"; selected: root.filters-open;
-                                hint: root.filters-open ? "Hide search filters" : "Show search filters";
+                                command: "Filter"; name: @tr("Search filters"); selected: root.filters-open;
+                                hint: root.filters-open ? @tr("Hide search filters") : @tr("Show search filters");
                                 trigger=>{root.filters-open = !root.filters-open;} }
                             if root.is-inbox && root.search == "": ToolbarToggle {
-                                y: 5px; command: root.focused-enabled ? "Focused" : "All mail";
-                                name: "Focused Inbox"; selected: root.focused-enabled;
-                                hint: root.focused-enabled ? "Turn off Focused Inbox" : "Turn on Focused Inbox";
+                                command: root.focused-enabled ? "Focused" : "All mail";
+                                name: @tr("Focused Inbox"); selected: root.focused-enabled;
+                                hint: root.focused-enabled ? @tr("Turn off Focused Inbox") : @tr("Turn on Focused Inbox");
                                 trigger=>{root.toggle-focused(!root.focused-enabled);} }
-                            IconAction { y: 5px; command: "Refresh"; trigger=>{root.cmd("Refresh");} } }
+                            IconAction { command: "Refresh"; trigger=>{root.cmd("Refresh");} } }
                     }
                     if root.is-inbox && root.focused-enabled && root.search == "": Rectangle { height:36px; background:Colors.toolbar;
-                        HorizontalLayout { padding-left:8px; padding-right:8px; spacing:4px;
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left:8px; padding-right:8px; spacing:4px;
                             Rectangle { horizontal-stretch:1; height:36px;
                                 background: focused-hit.has-hover ? Colors.hover : transparent;
                                 accessible-role:button;
-                                accessible-label: root.focused-unread > 0 ? "Focused, " + root.focused-unread + " unread" : "Focused";
+                                accessible-label: root.focused-unread > 0 ? @tr("Focused, {} unread", root.focused-unread) : @tr("Focused");
                                 accessible-action-default => { root.select-inbox-tab("focused"); }
                                 focused-hit := TouchArea { mouse-cursor:pointer; clicked => { root.select-inbox-tab("focused"); } }
-                                HorizontalLayout { alignment:center; spacing:6px;
-                                    Label { text:"Focused"; font-weight: root.inbox-tab == "focused" ? 700 : 500;
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:center; cross-axis-alignment:center; spacing:6px;
+                                    Label { text:@tr("Focused"); horizontal-alignment:center; font-weight: root.inbox-tab == "focused" ? 700 : 500;
                                         color: root.inbox-tab == "focused" ? Colors.ink : Colors.muted; }
-                                    if root.focused-unread > 0: Rectangle { y:9px; height:18px; width:fu.preferred-width + 10px; border-radius:9px; background:Colors.chip;
+                                    if root.focused-unread > 0: Rectangle { height:18px; width:fu.preferred-width + 10px; border-radius:9px; background:Colors.chip;
                                         fu := Text { text:root.focused-unread; font-size:10px; font-weight:600; color:Colors.chip-ink; horizontal-alignment:center; vertical-alignment:center; }
                                     }
                                 }
@@ -1162,13 +1297,13 @@ export component Desktop inherits Window {
                             Rectangle { horizontal-stretch:1; height:36px;
                                 background: other-hit.has-hover ? Colors.hover : transparent;
                                 accessible-role:button;
-                                accessible-label: root.other-unread > 0 ? "Other, " + root.other-unread + " unread" : "Other";
+                                accessible-label: root.other-unread > 0 ? @tr("Other, {} unread", root.other-unread) : @tr("Other");
                                 accessible-action-default => { root.select-inbox-tab("other"); }
                                 other-hit := TouchArea { mouse-cursor:pointer; clicked => { root.select-inbox-tab("other"); } }
-                                HorizontalLayout { alignment:center; spacing:6px;
-                                    Label { text:"Other"; font-weight: root.inbox-tab == "other" ? 700 : 500;
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:center; cross-axis-alignment:center; spacing:6px;
+                                    Label { text:@tr("Other"); horizontal-alignment:center; font-weight: root.inbox-tab == "other" ? 700 : 500;
                                         color: root.inbox-tab == "other" ? Colors.ink : Colors.muted; }
-                                    if root.other-unread > 0: Rectangle { y:9px; height:18px; width:ou.preferred-width + 10px; border-radius:9px; background:Colors.chip;
+                                    if root.other-unread > 0: Rectangle { height:18px; width:ou.preferred-width + 10px; border-radius:9px; background:Colors.chip;
                                         ou := Text { text:root.other-unread; font-size:10px; font-weight:600; color:Colors.chip-ink; horizontal-alignment:center; vertical-alignment:center; }
                                     }
                                 }
@@ -1180,25 +1315,54 @@ export component Desktop inherits Window {
                     // Search filters like Outlook's; each builds the same query as typing it.
                     if root.mode=="Mail" && root.has-account && (root.filters-open || root.search != ""): VerticalLayout {
                         padding:6px; spacing:4px; vertical-stretch:0;
-                        HorizontalLayout { spacing:4px; height:32px;
-                            ComboBox { model:["This folder","All folders"]; current-value <=> root.search-scope; accessible-label:"Search in";
-                                selected(s) => { root.search-filter(s); } }
-                            ComboBox { model:["Any time","Today","Last 7 days","Last 30 days","This year"]; current-value <=> root.filter-date; accessible-label:"Received";
-                                selected(s) => { root.search-filter(s); } }
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px; height:32px;
+                            ComboBox {
+                                model: [@tr("This folder"), @tr("All folders")];
+                                property <string> shown-value: root.tr-search-scope(root.search-scope);
+                                current-value: self.shown-value;
+                                changed shown-value => { self.current-value = self.shown-value; }
+                                accessible-label: @tr("Search in"); horizontal-stretch: 1;
+                                selected(_) => {
+                                    root.search-scope = self.current-index == 1 ? "All folders" : "This folder";
+                                    root.search-filter(root.search-scope);
+                                }
+                            }
+                            ComboBox {
+                                model: root.filter-date == "Custom dates"
+                                    ? [@tr("Any time"), @tr("Today"), @tr("Last 7 days"), @tr("Last 30 days"), @tr("This year"), @tr("Custom dates")]
+                                    : [@tr("Any time"), @tr("Today"), @tr("Last 7 days"), @tr("Last 30 days"), @tr("This year")];
+                                property <string> shown-value: root.tr-filter-date(root.filter-date);
+                                current-value: self.shown-value;
+                                changed shown-value => { self.current-value = self.shown-value; }
+                                accessible-label: @tr("Received"); horizontal-stretch: 1;
+                                selected(_) => {
+                                    if (self.current-index < 5) {
+                                        root.search-filter(
+                                            self.current-index == 1 ? "Today" :
+                                            self.current-index == 2 ? "Last 7 days" :
+                                            self.current-index == 3 ? "Last 30 days" :
+                                            self.current-index == 4 ? "This year" : "Any time"
+                                        );
+                                    }
+                                }
+                            }
                         }
-                        HorizontalLayout { spacing:4px; alignment:start; height:28px;
-                            Action { text:"Unread"; height:28px; primary:root.filter-unread;
-                                hint:root.filter-unread ? "Unread only, on. Show read mail too" : "Show unread only"; trigger=>{ root.search-filter("Unread"); } }
-                            Action { text:"Flagged"; height:28px; primary:root.filter-flagged;
-                                hint:root.filter-flagged ? "Flagged only, on. Show all" : "Show flagged only"; trigger=>{ root.search-filter("Flagged"); } }
-                            Action { text:"Attachments"; height:28px; primary:root.filter-attachment;
-                                hint:root.filter-attachment ? "With attachments only, on. Show all" : "Show mail with attachments only"; trigger=>{ root.search-filter("Attachments"); } }
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:28px;
+                            Action { text:@tr("Unread"); height:28px; primary:root.filter-unread;
+                                hint:root.filter-unread ? @tr("Unread only, on. Show read mail too") : @tr("Show unread only"); trigger=>{ root.search-filter("Unread"); } }
+                            Action { text:@tr("Flagged"); height:28px; primary:root.filter-flagged;
+                                hint:root.filter-flagged ? @tr("Flagged only, on. Show all") : @tr("Show flagged only"); trigger=>{ root.search-filter("Flagged"); } }
+                            Action { text:@tr("Attachments"); height:28px; primary:root.filter-attachment;
+                                hint:root.filter-attachment ? @tr("With attachments only, on. Show all") : @tr("Show mail with attachments only"); trigger=>{ root.search-filter("Attachments"); } }
                         }
-                        HorizontalLayout { spacing:4px; alignment:start; height:28px;
-                            for name in ["From","To","Subject"]: Action { text:name + ":"; height:28px; hint:"Search by " + name.to-lowercase();
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:28px;
+                            for name in ["From","To","Subject"]: Action { text:root.tr-action(name) + ":"; height:28px; hint:@tr("Search by {}", root.tr-action(name).to-lowercase());
                                 trigger=>{ root.search-filter(name); search-input.focus(); search-input.set-selection-offsets(1000000, 1000000); } }
                         }
                         Rectangle { height:1px; background:Colors.edge; }
+                    }
+                    if (root.search-indexing || root.search-incomplete) && root.mode == "Mail" && root.has-account && (root.filters-open || root.search != ""): VerticalLayout { padding-left:12px; padding-right:12px; padding-top:4px; padding-bottom:4px; vertical-stretch:0;
+                        Label { text: root.search-incomplete ? @tr("Results may be incomplete while indexing") : @tr("Indexing for search…"); font-size:11.5px; color:Colors.muted; wrap:word-wrap; }
                     }
                     if root.search-error != "": VerticalLayout { padding-left:12px; padding-right:12px; padding-top:6px; padding-bottom:6px; vertical-stretch:0;
                         Label { text:root.search-error; color:Colors.body; wrap:word-wrap; }
@@ -1214,82 +1378,84 @@ export component Desktop inherits Window {
                             }
                         }
                         VerticalLayout { alignment:start;
-                            for r[i] in root.rows: Rectangle { height:root.mode=="Mail" ? ((r.child ? 58px : 76px) + (r.chips.length > 0 ? 22px : 0px)) : 60px;background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
-                                if i==root.picked: Rectangle {width:3px;x:0;background:Colors.accent;}
-                                VerticalLayout {padding-left:r.child ? 32px : 13px;padding-right:10px;padding-top:9px;padding-bottom:9px;spacing:2px;
-                                    HorizontalLayout {spacing:5px;
-                                        if r.count > 1: Text {text:r.expanded ? "▾" : "▸";color:Colors.muted;font-size:11px;vertical-alignment:center;}
+                            for r[i] in root.rows: Rectangle { height:root.mode=="Mail" ? ((r.child ? (Dir.rtl ? 70px : 58px) : (Dir.rtl ? 96px : 76px)) + (r.chips.length > 0 ? (Dir.rtl ? 26px : 22px) : 0px)) : (Dir.rtl ? 68px : 60px);background: i==root.picked ? Colors.paper : rh.has-hover ? Colors.hover : Colors.list;
+                                if i==root.picked: Rectangle {width:3px;x: Dir.rtl ? parent.width - self.width : 0px;background:Colors.accent;}
+                                VerticalLayout {padding-left: Dir.rtl ? 10px : (r.child ? 32px : 13px);padding-right: Dir.rtl ? (r.child ? 32px : 13px) : 10px;padding-top:9px;padding-bottom:9px;spacing:2px;
+                                    FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; spacing:5px;
+                                        if r.count > 1: Text {text:r.expanded ? "▾" : (Dir.rtl ? "◂" : "▸");color:Colors.muted;font-size:11px;vertical-alignment:center;}
                                         if r.unread: Rectangle {width:6px;height:6px;border-radius:3px;background:Colors.accent;}
                                         Label{text:r.subtitle;font-size:12px;font-weight:600;horizontal-stretch:1;}
                                         if r.count > 1: Rectangle {width:count.preferred-width + 10px;height:16px;border-radius:8px;background:Colors.chip;
                                             count := Text {text:r.count;font-size:10px;color:Colors.chip-ink;horizontal-alignment:center;vertical-alignment:center;}
                                         }
-                                        Label{text:r.meta;font-size:10px;color:Colors.muted;horizontal-alignment:right;}
+                                        Label{text:r.meta;font-size:10px;color:Colors.muted;horizontal-alignment:Dir.end;}
                                     }
                                     if !r.child: Label{text:r.title;color:Colors.body;font-size:12px;}
                                     if root.mode=="Mail": Label{text:r.preview;color:Colors.muted;font-size:11px;}
-                                    if root.mode=="Mail" && r.chips.length > 0: HorizontalLayout { spacing:4px; alignment:start; height:18px;
+                                    if root.mode=="Mail" && r.chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:4px; alignment:start; height:18px;
                                         for c in r.chips: Rectangle {
                                             height:18px; border-radius:9px;
                                             background: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.72 : 0.84) : Colors.chip;
                                             border-width:1px;
                                             border-color: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.45 : 0.55) : transparent;
-                                            width: min(96px, row-chip-t.preferred-width + 18px);
-                                            HorizontalLayout { padding-left:5px; padding-right:6px; spacing:4px; alignment:start;
-                                                Rectangle { width:6px; height:6px; y:5px; border-radius:3px; background: c.has-color ? c.swatch : Colors.chip-ink; }
+                                            width: min(108px, row-chip-t.preferred-width + 26px);
+                                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 5px; padding-right: Dir.rtl ? 5px : 6px; spacing:4px; alignment:start;
+                                                Rectangle { width:6px; height:6px; border-radius:3px; background: c.has-color ? c.swatch : Colors.chip-ink; }
                                                 row-chip-t := Text { text:c.name; color: c.has-color ? Colors.ink : Colors.chip-ink; font-size:10px; font-weight:500; vertical-alignment:center; overflow:elide; }
                                             }
                                         }
                                     }
                                 }
                                 Rectangle{height:1px;y:parent.height - 1px;background:Colors.edge;}
-                                accessible-role:button;accessible-label:r.count > 1 ? r.subtitle + " " + r.title + ", " + r.count + " messages" : r.subtitle + " " + r.title;accessible-action-default=>{root.select-row(i);}
+                                accessible-role:button;accessible-label:r.count > 1 ? @tr("{} {}, {} messages", r.subtitle, r.title, r.count) : r.subtitle + " " + r.title;accessible-action-default=>{root.select-row(i);}
                                 rh:=TouchArea{mouse-cursor:pointer;clicked=>{shortcuts.focus();root.select-row(i);}}
                             }
                         }
                     }
-                    if root.has-prev || root.has-next: HorizontalLayout {height:32px;
-                        if root.has-prev: Action{text:"Previous";trigger=>{root.cmd("Previous page");}}
-                        if root.has-next: Action{text:"Next";trigger=>{root.cmd("Next page");}}
+                    if root.has-prev || root.has-next: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:32px;
+                        if root.has-prev: Action{text:@tr("Previous");horizontal-stretch:1;trigger=>{root.cmd("Previous page");}}
+                        if root.has-next: Action{text:@tr("Next");horizontal-stretch:1;trigger=>{root.cmd("Next page");}}
                     }
                 }
             }
-            if root.list-view: Rectangle {width:10px;background:Colors.paper;}
-            if root.mode=="Calendar": calendar := HorizontalLayout { horizontal-stretch:1; spacing:8px;
-                // Left pane: mini-month calendar (with year picker) + calendar visibility list.
-                Rectangle { width: 196px; background:Colors.sidebar; border-width:1px; border-color:Colors.edge; border-radius:6px; clip:true;
+            if root.list-view: Rectangle {width:10px; layout-order: Dir.rtl ? 2 : 4; background:Colors.paper;}
+            if root.mode=="Calendar": calendar := HorizontalLayout { layout-order: Dir.rtl ? 1 : 5; horizontal-stretch:1; spacing:8px;
+                // Left pane (rightmost in RTL): mini-month calendar (with year picker) + calendar visibility list.
+                Rectangle { width: 196px; layout-order: Dir.rtl ? 3 : 0; background:Colors.sidebar; border-width:1px; border-color:Colors.edge; border-radius:6px; clip:true;
                     VerticalLayout { padding:8px; spacing:8px;
                         // Mini-month header: clickable month/year title opens the year picker.
-                        HorizontalLayout { height:28px; spacing:2px;
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:28px; spacing:2px;
                             Rectangle { horizontal-stretch:1; border-radius:6px;
                                 background: mth.has-hover ? Colors.hover : transparent;
                                 accessible-role:button;
-                                accessible-label: root.mini-picker-open ? "Close year picker, " + root.mini-title : "Choose month and year, " + root.mini-title;
+                                accessible-label: root.mini-picker-open ? @tr("Close year picker, {}", root.mini-title) : @tr("Choose month and year, {}", root.mini-title);
                                 accessible-action-default => { root.mini-toggle-picker(); }
                                 mth := TouchArea { mouse-cursor:pointer; clicked => { root.mini-toggle-picker(); } }
-                                HorizontalLayout { padding-left:6px; padding-right:4px; spacing:4px; alignment:start;
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; padding-left: Dir.rtl ? 4px : 6px; padding-right: Dir.rtl ? 6px : 4px; spacing:4px; alignment:start;
                                     Label { text:root.mini-title; font-size:12.5px; font-weight:700; }
                                     Text { text: root.mini-picker-open ? "▴" : "▾"; font-size:10px; color:Colors.muted; vertical-alignment:center; }
                                 }
                             }
-                            if !root.mini-picker-open: Action { icon:@image-url("icons/previous.svg"); width:26px; height:26px; hint:"Previous mini-calendar month"; trigger=>{root.mini-shift-month(-1);} }
-                            if !root.mini-picker-open: Action { icon:@image-url("icons/next.svg"); width:26px; height:26px; hint:"Next mini-calendar month"; trigger=>{root.mini-shift-month(1);} }
+                            if !root.mini-picker-open: Action { icon: Dir.rtl ? @image-url("icons/next.svg") : @image-url("icons/previous.svg"); width:26px; height:26px; hint:@tr("Previous mini-calendar month"); trigger=>{root.mini-shift-month(-1);} }
+                            if !root.mini-picker-open: Action { icon: Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg"); width:26px; height:26px; hint:@tr("Next mini-calendar month"); trigger=>{root.mini-shift-month(1);} }
                         }
                         // Mini-month 6x7 day grid
                         if !root.mini-picker-open: VerticalLayout { spacing:2px;
-                            HorizontalLayout { height:18px;
-                                for wd in ["M","T","W","T","F","S","S"]: Label { text:wd; horizontal-stretch:1; horizontal-alignment:center; font-size:10px; font-weight:600; color:Colors.muted; }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:18px;
+                                for wd in (Dir.rtl
+                                    ? [@tr("Sunday" => "S"),@tr("Monday" => "M"),@tr("Tuesday" => "T"),@tr("Wednesday" => "W"),@tr("Thursday" => "T"),@tr("Friday" => "F"),@tr("Saturday" => "S")]
+                                    : [@tr("Monday" => "M"),@tr("Tuesday" => "T"),@tr("Wednesday" => "W"),@tr("Thursday" => "T"),@tr("Friday" => "F"),@tr("Saturday" => "S"),@tr("Sunday" => "S")]): Label { text:wd; horizontal-stretch:1; horizontal-alignment:center; font-size:10px; font-weight:600; color:Colors.muted; }
                             }
                             mini-grid := Rectangle { height: 6 * 28px;
                                 property <length> cw: self.width / 7;
                                 property <length> ch: 28px;
                                 for md[i] in root.mini-days: Rectangle {
-                                    x: Math.mod(i, 7) * mini-grid.cw; y: floor(i / 7) * mini-grid.ch;
+                                    x: (Dir.rtl ? 6 - Math.mod(i, 7) : Math.mod(i, 7)) * mini-grid.cw; y: floor(i / 7) * mini-grid.ch;
                                     width: mini-grid.cw; height: mini-grid.ch;
                                     background: md.in-range ? Colors.chip.transparentize(Colors.dark ? 0.35 : 0.45) : mdh.has-hover ? Colors.hover : transparent;
                                     border-radius: md.in-range ? 0px : 6px;
                                     accessible-role: button;
-                                    accessible-label: md.has-events ? md.date-label + ", has events" : md.date-label;
+                                    accessible-label: md.has-events ? @tr("{}, has events", md.date-label) : md.date-label;
                                     accessible-action-default => { root.mini-pick-day(i); }
                                     mdh := TouchArea { mouse-cursor:pointer; clicked => { root.mini-pick-day(i); } }
                                     Rectangle {
@@ -1310,27 +1476,28 @@ export component Desktop inherits Window {
                         }
                         // Year & 12-month picker (fast jumps across years)
                         if root.mini-picker-open: VerticalLayout { spacing:6px;
-                            HorizontalLayout { height:28px; spacing:3px;
-                                Action { icon:@image-url("icons/previous.svg"); width:24px; height:28px; hint:"Previous year"; trigger=>{root.mini-shift-year(-1);} }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:28px; spacing:3px;
+                                Action { icon: Dir.rtl ? @image-url("icons/next.svg") : @image-url("icons/previous.svg"); width:24px; height:28px; hint:@tr("Previous year"); trigger=>{root.mini-shift-year(-1);} }
                                 mini-year-input := LineEdit {
                                     enabled: root.form == "" && !root.cat-manage-open;
                                     horizontal-stretch:1; height:28px;
+                                    horizontal-alignment: Dir.start;
                                     text <=> root.mini-picker-year;
-                                    placeholder-text:"Year";
-                                    accessible-label:"Jump to year";
+                                    placeholder-text:@tr("Year");
+                                    accessible-label:@tr("Jump to year");
                                     accepted(s) => { root.mini-jump-year(s); }
                                     changed has-focus => { root.mini-year-focused = self.has-focus; }
                                 }
-                                Action { text:"Go"; width:32px; height:28px; hint:"Jump to entered year"; trigger=>{root.mini-jump-year(root.mini-picker-year);} }
-                                Action { icon:@image-url("icons/next.svg"); width:24px; height:28px; hint:"Next year"; trigger=>{root.mini-shift-year(1);} }
+                                Action { text:@tr("Go"); min-btn-width:36px; height:28px; hint:@tr("Jump to entered year"); trigger=>{root.mini-jump-year(root.mini-picker-year);} }
+                                Action { icon: Dir.rtl ? @image-url("icons/previous.svg") : @image-url("icons/next.svg"); width:24px; height:28px; hint:@tr("Next year"); trigger=>{root.mini-shift-year(1);} }
                             }
-                            HorizontalLayout { height:24px; spacing:2px;
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:24px; spacing:2px;
                                 for jump in [
-                                    { label: "-10y", delta: -10, hint: "Back 10 years" },
-                                    { label: "-5y", delta: -5, hint: "Back 5 years" },
-                                    { label: "Now", delta: 0, hint: "Current year" },
-                                    { label: "+5y", delta: 5, hint: "Forward 5 years" },
-                                    { label: "+10y", delta: 10, hint: "Forward 10 years" },
+                                    { label: "-10y", delta: -10, hint: @tr("Back 10 years") },
+                                    { label: "-5y", delta: -5, hint: @tr("Back 5 years") },
+                                    { label: @tr("Now"), delta: 0, hint: @tr("Current year") },
+                                    { label: "+5y", delta: 5, hint: @tr("Forward 5 years") },
+                                    { label: "+10y", delta: 10, hint: @tr("Forward 10 years") },
                                 ]: Rectangle {
                                     horizontal-stretch: 1; height: 24px; border-radius: 5px;
                                     border-width: 1px; border-color: Colors.edge;
@@ -1345,8 +1512,8 @@ export component Desktop inherits Window {
                             month-picker-grid := Rectangle { height: 4 * 32px;
                                 property <length> cw: self.width / 3;
                                 property <length> ch: 32px;
-                                for mname[m-idx] in ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]: Rectangle {
-                                    x: Math.mod(m-idx, 3) * month-picker-grid.cw + 2px;
+                                for mname[m-idx] in [@tr("Jan"),@tr("Feb"),@tr("Mar"),@tr("Apr"),@tr("May"),@tr("Jun"),@tr("Jul"),@tr("Aug"),@tr("Sep"),@tr("Oct"),@tr("Nov"),@tr("Dec")]: Rectangle {
+                                    x: (Dir.rtl ? 2 - Math.mod(m-idx, 3) : Math.mod(m-idx, 3)) * month-picker-grid.cw + 2px;
                                     y: floor(m-idx / 3) * month-picker-grid.ch + 2px;
                                     width: month-picker-grid.cw - 4px; height: month-picker-grid.ch - 4px;
                                     border-radius: 6px;
@@ -1366,15 +1533,15 @@ export component Desktop inherits Window {
                         Rectangle { height:1px; background:Colors.edge; }
                         // Calendar visibility toggles
                         if root.cal-sources.length > 0: VerticalLayout { vertical-stretch:1; spacing:4px;
-                            Label { text:"Calendars"; font-size:12px; font-weight:600; color:Colors.muted; height:22px; }
+                            Label { text:@tr("Calendars"); font-size:12px; font-weight:600; color:Colors.muted; height:22px; }
                             ScrollView { vertical-stretch:1; content-width:self.width;
                                 VerticalLayout { alignment:start; spacing:2px;
                                     for c in root.cal-sources: Rectangle { height:28px; border-radius:6px; background: sh.has-hover ? Colors.hover : transparent;
-                                        HorizontalLayout { padding-left:6px; spacing:8px;
-                                            Rectangle { y:7px; width:14px; height:14px; border-radius:3px; border-width:1.5px;
+                                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 4px : 6px; padding-right: Dir.rtl ? 6px : 4px; spacing:8px;
+                                            Rectangle { width:14px; height:14px; border-radius:3px; border-width:1.5px;
                                                 border-color: c.tinted ? c.tint : Colors.accent;
                                                 background: c.shown ? (c.tinted ? c.tint : Colors.accent) : transparent; }
-                                            Label { text:c.name; color: c.shown ? Colors.ink : Colors.muted; }
+                                            Label { text:c.name; horizontal-stretch:1; color: c.shown ? Colors.ink : Colors.muted; }
                                         }
                                         accessible-role:checkbox; accessible-checkable:true; accessible-checked:c.shown; accessible-label:c.name;
                                         accessible-action-default => { root.toggle-calendar(c.id); }
@@ -1387,41 +1554,40 @@ export component Desktop inherits Window {
                     }
                 }
                 // Main calendar workspace (toolbar + view switcher + Month / Day / Work week / Week / Agenda)
-                cal-main := Rectangle { horizontal-stretch:1; background:Colors.paper; border-width:1px; border-color:Colors.edge; border-radius:6px; clip:true;
+                cal-main := Rectangle { layout-order: 1; horizontal-stretch:1; background:Colors.paper; border-width:1px; border-color:Colors.edge; border-radius:6px; clip:true;
                     VerticalLayout {
                         // Top toolbar: visible range title, Print, New event (fits cleanly at 870px min-width).
                         Rectangle { height:46px; background:Colors.toolbar;
-                            HorizontalLayout { padding-left:12px; padding-right:8px; spacing:4px;
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 8px : 12px; padding-right: Dir.rtl ? 12px : 8px; spacing:4px;
                                 VerticalLayout { alignment:center; spacing:0px; horizontal-stretch:1;
                                     Label { text:root.cal-title; font-size:16px; font-weight:700; height:21px; }
                                     Label { text:root.cal-account; font-size:11px; color:Colors.muted; height:15px; }
                                 }
-                                IconAction { y:9px; command:"Print"; width:28px; height:28px; trigger=>{root.cmd("Print");} }
-                                Action { text:"New event"; primary:true; preferred-width:82px; height:30px; y:8px; show-tip:true; hint:Toolbar.lookup("New event").hint; trigger=>{root.cmd("New event");} }
+                                IconAction { command:"Print"; width:28px; height:28px; trigger=>{root.cmd("Print");} }
+                                Action { text:@tr("New event"); primary:true; min-btn-width:82px; height:30px; show-tip:true; hint:Toolbar.lookup("New event").hint; trigger=>{root.cmd("New event");} }
                             }
                         }
                         // Second toolbar strip: Today, Prev/Next, and Outlook-style view switcher (fits inside 372px at 870px window).
                         Rectangle { height:36px; background:Colors.toolbar;
-                            HorizontalLayout { padding-left:8px; padding-right:8px; spacing:3px; alignment:start;
-                                IconAction { y:3px; command:"Today"; width:28px; height:28px; trigger=>{root.cmd("Today");} }
-                                IconAction { y:3px; command:"Previous period"; width:28px; height:28px; trigger=>{root.cmd("Previous period");} }
-                                IconAction { y:3px; command:"Next period"; width:28px; height:28px; trigger=>{root.cmd("Next period");} }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; padding-left:8px; padding-right:8px; spacing:3px; alignment:start;
+                                IconAction { command:"Today"; width:28px; height:28px; trigger=>{root.cmd("Today");} }
+                                IconAction { command:"Previous period"; width:28px; height:28px; trigger=>{root.cmd("Previous period");} }
+                                IconAction { command:"Next period"; width:28px; height:28px; trigger=>{root.cmd("Next period");} }
                                 Rectangle { width:4px; }
                                 for vw in [
-                                    { id: "day", label: "Day", key: "1", w: 38px },
-                                    { id: "work-week", label: "Work week", key: "2", w: 72px },
-                                    { id: "week", label: "Week", key: "3", w: 46px },
-                                    { id: "month", label: "Month", key: "4", w: 50px },
-                                    { id: "agenda", label: "Agenda", key: "5", w: 56px },
+                                    { id: "day", label: @tr("Day"), key: "1", w: 38px },
+                                    { id: "work-week", label: @tr("Work week"), key: "2", w: 72px },
+                                    { id: "week", label: @tr("Week"), key: "3", w: 46px },
+                                    { id: "month", label: @tr("Month"), key: "4", w: 50px },
+                                    { id: "agenda", label: @tr("Agenda"), key: "5", w: 56px },
                                 ]: Action {
                                     text: vw.label; show-tip: true;
                                     height: 28px;
-                                    y: 3px;
-                                    preferred-width: vw.w;
+                                    min-btn-width: vw.w;
                                     primary: root.cal-view == vw.id;
                                     checkable: true;
                                     checked: root.cal-view == vw.id;
-                                    hint: vw.label + " view (" + vw.key + ")" + (root.cal-view == vw.id ? ", selected" : "");
+                                    hint: root.cal-view == vw.id ? @tr("{} view ({}), selected", vw.label, vw.key) : @tr("{} view ({})", vw.label, vw.key);
                                     trigger => { root.set-calendar-view(vw.id); }
                                 }
                             }
@@ -1429,7 +1595,7 @@ export component Desktop inherits Window {
                         }
                         if root.cal-sync-note != "": Rectangle { background: Colors.list;
                             VerticalLayout { padding-left:14px; padding-right:14px; padding-top:5px; padding-bottom:5px;
-                                Text { text: root.cal-sync-note; color: Colors.body; font-size: 11.5px; wrap: word-wrap; }
+                                Text { text: root.cal-sync-note; color: Colors.body; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start; }
                             }
                             Rectangle { y:parent.height - 1px; height:1px; background:Colors.edge; }
                         }
@@ -1439,33 +1605,36 @@ export component Desktop inherits Window {
 
                         // === MONTH VIEW ===
                         if root.cal-view == "month": VerticalLayout { vertical-stretch:1;
-                            HorizontalLayout { height:26px;
-                                for name in ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]: Label { text:name; horizontal-stretch:1; horizontal-alignment:center; font-size:11px; color:Colors.muted; font-weight:600; }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:26px;
+                                for name in (Dir.rtl
+                                    ? [@tr("Sun"),@tr("Mon"),@tr("Tue"),@tr("Wed"),@tr("Thu"),@tr("Fri"),@tr("Sat")]
+                                    : [@tr("Mon"),@tr("Tue"),@tr("Wed"),@tr("Thu"),@tr("Fri"),@tr("Sat"),@tr("Sun")]): Label { text:name; horizontal-stretch:1; horizontal-alignment:center; font-size:11px; color:Colors.muted; font-weight:600; }
                             }
                             grid := Rectangle { vertical-stretch:1;
                                 property <length> cw: self.width / 7;
                                 property <length> ch: self.height / 6;
                                 for d[i] in root.cal-days: Rectangle {
-                                    x: Math.mod(i, 7) * grid.cw; y: floor(i / 7) * grid.ch; width: grid.cw; height: grid.ch;
+                                    x: (Dir.rtl ? 6 - Math.mod(i, 7) : Math.mod(i, 7)) * grid.cw; y: floor(i / 7) * grid.ch; width: grid.cw; height: grid.ch;
                                     background: d.selected ? Colors.hover : dh.has-hover ? Colors.list : transparent;
                                     border-width: 0.5px; border-color: Colors.edge; clip: true;
                                     accessible-role: button; accessible-label: d.date-label;
                                     accessible-action-default => { root.pick-day(i); }
                                     dh := TouchArea { mouse-cursor: pointer; clicked => { root.pick-day(i); } double-clicked => { root.pick-day(i); root.cmd("New event"); } }
                                     VerticalLayout { padding:5px; spacing:2px; alignment:start;
-                                        HorizontalLayout { height:22px; alignment:start;
+                                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; height:22px; alignment:start; cross-axis-alignment:center; spacing:4px;
                                             Rectangle { width:22px; height:22px; border-radius:11px; background: d.today ? Colors.accent : transparent;
                                                 Text { text:d.label; font-size:12px; font-weight: d.today || d.selected ? 700 : 400; horizontal-alignment:center; vertical-alignment:center;
                                                     color: d.today ? (Colors.dark ? #1d1633 : white) : d.in-month ? Colors.ink : Colors.muted; }
                                             }
+                                            if root.hijri-dates && d.hijri != "": Text { text:d.hijri; font-size:10px; color:Colors.muted; vertical-alignment:center; horizontal-alignment:Dir.start; horizontal-stretch:1; overflow:elide; }
                                         }
                                     }
-                                    if d.more > 0: Text { x:8px; y:29px + 3 * 19px; text:"+" + d.more + " more"; font-size:10.5px; color:Colors.muted; }
+                                    if d.more > 0: Text { x: Dir.rtl ? 4px : 8px; y:29px + 3 * 19px; width: parent.width - 12px; text:@tr("+{} more", d.more); horizontal-alignment: Dir.start; font-size:10.5px; color:Colors.muted; }
                                 }
                                 // Events sit above the day cells so a multi-day event is one bar.
                                 for b in root.cal-bars: Rectangle {
                                     property <bool> is-picked: b.id != "" && b.id == root.cal-picked;
-                                    x: b.col * grid.cw + (b.starts ? 4px : 0px);
+                                    x: Dir.rtl ? (7 - b.col - b.span) * grid.cw + (b.ends ? 4px : 0px) : b.col * grid.cw + (b.starts ? 4px : 0px);
                                     y: b.week * grid.ch + 29px + b.lane * 19px;
                                     width: b.span * grid.cw - (b.starts ? 4px : 0px) - (b.ends ? 4px : 0px);
                                     height: 17px; clip: true;
@@ -1473,8 +1642,8 @@ export component Desktop inherits Window {
                                     background: Colors.paper;
                                     border-width: self.is-picked ? 1px : 0px;
                                     border-color: b.tinted ? b.tint : Colors.accent;
-                                    border-top-left-radius: b.starts ? 4px : 0px; border-bottom-left-radius: b.starts ? 4px : 0px;
-                                    border-top-right-radius: b.ends ? 4px : 0px; border-bottom-right-radius: b.ends ? 4px : 0px;
+                                    border-top-left-radius: (Dir.rtl ? b.ends : b.starts) ? 4px : 0px; border-bottom-left-radius: (Dir.rtl ? b.ends : b.starts) ? 4px : 0px;
+                                    border-top-right-radius: (Dir.rtl ? b.starts : b.ends) ? 4px : 0px; border-bottom-right-radius: (Dir.rtl ? b.starts : b.ends) ? 4px : 0px;
                                     accessible-role: button; accessible-label: b.text;
                                     accessible-action-default => { root.pick-bar(b.id, b.week * 7 + b.col); }
                                     Rectangle {
@@ -1486,10 +1655,10 @@ export component Desktop inherits Window {
                                                 : (b.tinted ? b.tint.transparentize(Colors.dark ? 0.80 : 0.86) : Colors.chip);
                                     }
                                     bh := TouchArea { mouse-cursor: pointer;
-                                        clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((self.mouse-x + (b.starts ? 4px : 0px)) / grid.cw)); }
-                                        double-clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((self.mouse-x + (b.starts ? 4px : 0px)) / grid.cw)); root.cmd("Edit"); } }
-                                    if b.starts: Rectangle { x:0px; width:3px; background: b.tinted ? b.tint : Colors.accent; }
-                                    Text { x:6px; width:parent.width - 9px; text:b.text; font-size:10.5px; font-weight:500;
+                                        clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((Dir.rtl ? (parent.width - self.mouse-x + (b.starts ? 4px : 0px)) : (self.mouse-x + (b.starts ? 4px : 0px))) / grid.cw)); }
+                                        double-clicked => { root.pick-bar(b.id, b.week * 7 + b.col + floor((Dir.rtl ? (parent.width - self.mouse-x + (b.starts ? 4px : 0px)) : (self.mouse-x + (b.starts ? 4px : 0px))) / grid.cw)); root.cmd("Edit"); } }
+                                    if b.starts: Rectangle { x: Dir.rtl ? parent.width - 3px : 0px; width:3px; background: b.tinted ? b.tint : Colors.accent; }
+                                    Text { x: Dir.rtl ? 3px : 6px; width:parent.width - 9px; text:b.text; horizontal-alignment: Dir.start; font-size:10.5px; font-weight:500;
                                         color: b.tinted ? Colors.ink : Colors.chip-ink; vertical-alignment:center; overflow:elide; }
                                 }
                             }
@@ -1499,24 +1668,25 @@ export component Desktop inherits Window {
                         if root.cal-view == "day" || root.cal-view == "work-week" || root.cal-view == "week": VerticalLayout { vertical-stretch:1;
                             // Day column headers
                             Rectangle { height:44px; background:Colors.paper;
-                                HorizontalLayout {
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch;
                                     Rectangle { width:54px; }
                                     for c[ci] in root.cal-cols: Rectangle { horizontal-stretch:1;
                                         background: c.selected ? Colors.hover : colh.has-hover ? Colors.list : transparent;
-                                        Rectangle { x:0px; y:0px; width:1px; height:parent.height; background:Colors.edge; }
+                                        Rectangle { x: Dir.rtl ? parent.width - 1px : 0px; y:0px; width:1px; height:parent.height; background:Colors.edge; }
                                         accessible-role: button;
-                                        accessible-label: c.date-label + (c.today ? ", today" : "") + (c.selected ? ", selected" : "");
+                                        accessible-label: c.date-label + (c.today ? ", " + @tr("today") : "") + (c.selected ? ", " + @tr("selected") : "");
                                         accessible-action-default => { root.pick-grid-day(ci); }
                                         colh := TouchArea { mouse-cursor:pointer; clicked => { root.pick-grid-day(ci); } }
                                         VerticalLayout { alignment:center; spacing:1px;
                                             Label { text:c.label; font-size:11px; font-weight:600; color: c.today ? Colors.accent : Colors.muted; horizontal-alignment:center; height:15px; }
-                                            HorizontalLayout { alignment:center; height:22px;
+                                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:center; cross-axis-alignment:center; height:22px; spacing:4px;
                                                 Rectangle { width:24px; height:22px; border-radius:11px;
                                                     background: c.today ? Colors.accent : transparent;
                                                     Text { text:c.sublabel; font-size:12px; font-weight: c.today || c.selected ? 700 : 500;
                                                         horizontal-alignment:center; vertical-alignment:center;
                                                         color: c.today ? (Colors.dark ? #1d1633 : white) : Colors.ink; }
                                                 }
+                                                if root.hijri-dates && c.hijri != "": Text { text:c.hijri; font-size:10px; color:Colors.muted; vertical-alignment:center; overflow:elide; }
                                             }
                                         }
                                         if c.selected: Rectangle { y:parent.height - 2px; height:2px; background:Colors.accent; }
@@ -1528,9 +1698,9 @@ export component Desktop inherits Window {
                             if root.cal-allday.length > 0: Rectangle {
                                 height: min(96px, max(28px, root.cal-allday-lanes * 22px + 6px));
                                 background: Colors.list;
-                                HorizontalLayout {
+                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch;
                                     Rectangle { width:54px;
-                                        Text { text:"All day"; font-size:10px; color:Colors.muted; horizontal-alignment:center; vertical-alignment:center; }
+                                        Text { text:@tr("All day"); font-size:10px; color:Colors.muted; horizontal-alignment:center; vertical-alignment:center; }
                                     }
                                     ScrollView { horizontal-stretch:1; content-width:self.width;
                                         ad-area := Rectangle {
@@ -1539,20 +1709,20 @@ export component Desktop inherits Window {
                                             clip: true;
                                             property <length> cw: self.width / max(1, root.cal-cols.length);
                                             for c[ci] in root.cal-cols: Rectangle {
-                                                x: ci * ad-area.cw; width: 1px; height: parent.height; background: Colors.edge;
+                                                x: (Dir.rtl ? max(1, root.cal-cols.length) - 1 - ci : ci) * ad-area.cw; width: 1px; height: parent.height; background: Colors.edge;
                                             }
                                             for ab in root.cal-allday: Rectangle {
                                                 property <bool> is-picked: ab.id != "" && ab.id == root.cal-picked;
-                                                x: ab.col * ad-area.cw + (ab.starts ? 3px : 0px);
+                                                x: Dir.rtl ? (max(1, root.cal-cols.length) - ab.col - ab.span) * ad-area.cw + (ab.ends ? 3px : 0px) : ab.col * ad-area.cw + (ab.starts ? 3px : 0px);
                                                 y: 3px + ab.lane * 22px;
                                                 width: ab.span * ad-area.cw - (ab.starts ? 3px : 0px) - (ab.ends ? 3px : 0px);
                                                 height: 19px; clip:true;
-                                                border-top-left-radius: ab.starts ? 4px : 0px; border-bottom-left-radius: ab.starts ? 4px : 0px;
-                                                border-top-right-radius: ab.ends ? 4px : 0px; border-bottom-right-radius: ab.ends ? 4px : 0px;
+                                                border-top-left-radius: (Dir.rtl ? ab.ends : ab.starts) ? 4px : 0px; border-bottom-left-radius: (Dir.rtl ? ab.ends : ab.starts) ? 4px : 0px;
+                                                border-top-right-radius: (Dir.rtl ? ab.starts : ab.ends) ? 4px : 0px; border-bottom-right-radius: (Dir.rtl ? ab.starts : ab.ends) ? 4px : 0px;
                                                 background: Colors.paper;
                                                 border-width: self.is-picked ? 1px : 0px;
                                                 border-color: ab.tinted ? ab.tint : Colors.accent;
-                                                accessible-role: button; accessible-label: "All day: " + ab.text;
+                                                accessible-role: button; accessible-label: @tr("All day: {}", ab.text);
                                                 accessible-action-default => { root.pick-calendar-event(ab.id, ab.date); }
                                                 Rectangle {
                                                     width: parent.width; height: parent.height;
@@ -1565,8 +1735,8 @@ export component Desktop inherits Window {
                                                 abh := TouchArea { mouse-cursor:pointer;
                                                     clicked => { root.pick-calendar-event(ab.id, ab.date); }
                                                     double-clicked => { root.pick-calendar-event(ab.id, ab.date); root.cmd("Edit"); } }
-                                                if ab.starts: Rectangle { x:0px; width:3px; background: ab.tinted ? ab.tint : Colors.accent; }
-                                                Text { x:6px; width:parent.width - 9px; text:ab.text; font-size:11px; font-weight:600;
+                                                if ab.starts: Rectangle { x: Dir.rtl ? parent.width - 3px : 0px; width:3px; background: ab.tinted ? ab.tint : Colors.accent; }
+                                                Text { x: Dir.rtl ? 3px : 6px; width:parent.width - 9px; text:ab.text; horizontal-alignment: Dir.start; font-size:11px; font-weight:600;
                                                     color: ab.tinted ? Colors.ink : Colors.chip-ink; vertical-alignment:center; overflow:elide; }
                                             }
                                         }
@@ -1584,22 +1754,22 @@ export component Desktop inherits Window {
                                     self.content-y = -root.cal-scroll-y;
                                 }
                                 Rectangle { height: 24 * 52px; width: parent.width; background: Colors.paper;
-                                    // Left hour labels (00:00 .. 23:00)
+                                    // Hour labels (00:00 .. 23:00; left gutter in LTR, right gutter in RTL)
                                     for h in [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23]: Rectangle {
-                                        x: 0px; y: h * 52px; width: 54px; height: 52px;
-                                        Text { x:4px; y: -6px; width: 44px; text: (h < 10 ? "0" + h : "" + h) + ":00";
-                                            font-size:10.5px; color:Colors.muted; horizontal-alignment:right; visible: h > 0; }
+                                        x: Dir.rtl ? parent.width - 54px : 0px; y: h * 52px; width: 54px; height: 52px;
+                                        Text { x: Dir.rtl ? 6px : 4px; y: -6px; width: 44px; text: (h < 10 ? "0" + h : "" + h) + ":00";
+                                            font-size:10.5px; color:Colors.muted; horizontal-alignment: Dir.end; visible: h > 0; }
                                     }
                                     // Columns, hour lines, empty slot click targets, timed event blocks, and "now" line
-                                    slots := Rectangle { x: 54px; y: 0px; width: parent.width - 54px; height: parent.height; clip: true;
+                                    slots := Rectangle { x: Dir.rtl ? 0px : 54px; y: 0px; width: parent.width - 54px; height: parent.height; clip: true;
                                         property <length> cw: self.width / max(1, root.cal-cols.length);
                                         // Column backgrounds & empty-slot click areas
                                         for c[ci] in root.cal-cols: Rectangle {
-                                            x: ci * slots.cw; y: 0px; width: slots.cw; height: parent.height;
+                                            x: (Dir.rtl ? max(1, root.cal-cols.length) - 1 - ci : ci) * slots.cw; y: 0px; width: slots.cw; height: parent.height;
                                             background: c.today ? Colors.chip.transparentize(Colors.dark ? 0.85 : 0.88) : transparent;
-                                            Rectangle { x:0px; y:0px; width:1px; height:parent.height; background:Colors.edge; }
+                                            Rectangle { x: Dir.rtl ? parent.width - 1px : 0px; y:0px; width:1px; height:parent.height; background:Colors.edge; }
                                             accessible-role: button;
-                                            accessible-label: c.date-label + ", click a time slot to add an event";
+                                            accessible-label: @tr("{}, click a time slot to add an event", c.date-label);
                                             accessible-action-default => { root.create-event-at(ci, 9); }
                                             TouchArea { mouse-cursor: pointer;
                                                 clicked => { root.create-event-at(ci, max(0, min(23, floor(self.mouse-y / 52px)))); }
@@ -1617,7 +1787,9 @@ export component Desktop inherits Window {
                                         for b in root.cal-blocks: Rectangle {
                                             property <bool> is-picked: b.id != "" && b.id == root.cal-picked;
                                             property <length> block-h: min(parent.height - 2px, max(22px, (b.end-min - b.start-min) * 52px / 60 - 2px));
-                                            x: b.day-col * slots.cw + (b.col * slots.cw / max(1, b.cols)) + 2px;
+                                            property <int> vis-day-col: Dir.rtl ? max(1, root.cal-cols.length) - 1 - b.day-col : b.day-col;
+                                            property <int> vis-sub-col: Dir.rtl ? max(1, b.cols) - b.col - b.span : b.col;
+                                            x: self.vis-day-col * slots.cw + (self.vis-sub-col * slots.cw / max(1, b.cols)) + 2px;
                                             y: max(1px, min(b.start-min * 52px / 60 + 1px, parent.height - self.block-h - 1px));
                                             width: max(18px, (b.span * slots.cw / max(1, b.cols)) - 4px);
                                             height: self.block-h;
@@ -1642,23 +1814,23 @@ export component Desktop inherits Window {
                                                 clicked => { root.pick-calendar-event(b.id, b.date); }
                                                 double-clicked => { root.pick-calendar-event(b.id, b.date); root.cmd("Edit"); }
                                             }
-                                            Rectangle { x:0px; y:0px; width:3.5px; height:parent.height; background: b.tinted ? b.tint : Colors.accent; }
-                                            VerticalLayout { padding-left:7px; padding-right:4px; padding-top:3px; padding-bottom:2px; spacing:1px; alignment:start;
-                                                Text { text:b.title; font-size:11.5px; font-weight:600;
+                                            Rectangle { x: Dir.rtl ? parent.width - 3.5px : 0px; y:0px; width:3.5px; height:parent.height; background: b.tinted ? b.tint : Colors.accent; }
+                                            VerticalLayout { padding-left: Dir.rtl ? 4px : 7px; padding-right: Dir.rtl ? 7px : 4px; padding-top:3px; padding-bottom:2px; spacing:1px; alignment:start;
+                                                Text { text:b.title; font-size:11.5px; font-weight:600; horizontal-alignment: Dir.start;
                                                     color: b.tinted ? Colors.ink : Colors.chip-ink; overflow:elide; }
-                                                if parent.height >= 36px: Text { text:b.time; font-size:10px;
+                                                if parent.height >= 36px: Text { text:b.time; font-size:10px; horizontal-alignment: Dir.start;
                                                     color: Colors.body; overflow:elide; }
-                                                if parent.height >= 54px && b.place != "": Text { text:b.place; font-size:10px;
+                                                if parent.height >= 54px && b.place != "": Text { text:b.place; font-size:10px; horizontal-alignment: Dir.start;
                                                     color: Colors.body; overflow:elide; }
                                             }
                                         }
                                         // Current-time ("now") indicator on today's column
                                         if root.cal-now-col >= 0 && root.cal-now-col < root.cal-cols.length: Rectangle {
-                                            x: root.cal-now-col * slots.cw;
+                                            x: (Dir.rtl ? max(1, root.cal-cols.length) - 1 - root.cal-now-col : root.cal-now-col) * slots.cw;
                                             y: root.cal-now-mins * 52px / 60 - 1px;
                                             width: slots.cw; height: 2px;
                                             background: Colors.dark ? #ff6b6e : #d13438;
-                                            Rectangle { x: -4px; y: -3px; width: 8px; height: 8px; border-radius: 4px;
+                                            Rectangle { x: Dir.rtl ? parent.width - 4px : -4px; y: -3px; width: 8px; height: 8px; border-radius: 4px;
                                                 background: Colors.dark ? #ff6b6e : #d13438; }
                                         }
                                     }
@@ -1670,20 +1842,20 @@ export component Desktop inherits Window {
                         if root.cal-view == "agenda": ScrollView { vertical-stretch:1; content-width:self.width;
                             VerticalLayout { alignment:start; padding:14px; spacing:6px;
                                 if root.cal-agenda-rows.length == 0: VerticalLayout { padding:20px; spacing:10px; alignment:start;
-                                    Text { text: root.cal-empty-agenda; color:Colors.muted; font-size:14px; wrap: word-wrap; }
-                                    HorizontalLayout { alignment:start; spacing:8px;
-                                        Action { text:"Add an event"; primary:true; trigger=>{root.cmd("New event");} }
-                                        Action { text:"Load more"; hint:"Load 30 more days"; trigger=>{root.load-more-agenda();} }
+                                    Text { text: root.cal-empty-agenda; color:Colors.muted; font-size:14px; wrap: word-wrap; horizontal-alignment: Dir.start; }
+                                    FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:8px;
+                                        Action { text:@tr("Add an event"); primary:true; trigger=>{root.cmd("New event");} }
+                                        Action { text:@tr("Load more"); hint:@tr("Load 30 more days"); trigger=>{root.load-more-agenda();} }
                                     }
                                 }
                                 for row in root.cal-agenda-rows: Rectangle {
                                     height: row.is-header ? 34px : (row.place != "" ? 60px : 46px);
                                     property <bool> is-picked: !row.is-header && row.id != "" && row.id == root.cal-picked;
                                     if row.is-header: VerticalLayout { alignment:end; spacing:4px;
-                                        HorizontalLayout { spacing:8px; alignment:start;
+                                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; spacing:8px; alignment:start;
                                             Label { text:row.header; font-size:13.5px; font-weight:700; color: row.is-today ? Colors.accent : Colors.ink; }
-                                            if row.is-today: Rectangle { height:18px; width:46px; border-radius:9px; background:Colors.chip; y:2px;
-                                                Text { text:"Today"; font-size:10px; font-weight:600; color:Colors.chip-ink; horizontal-alignment:center; vertical-alignment:center; }
+                                            if row.is-today: Rectangle { height:18px; width:max(46px, today-pill.preferred-width + 12px); border-radius:9px; background:Colors.chip;
+                                                today-pill := Text { text:@tr("Today"); font-size:10px; font-weight:600; color:Colors.chip-ink; horizontal-alignment:center; vertical-alignment:center; }
                                             }
                                         }
                                         Rectangle { height:1px; background:Colors.edge; }
@@ -1700,9 +1872,9 @@ export component Desktop inherits Window {
                                             clicked => { root.pick-calendar-event(row.id, row.date); }
                                             double-clicked => { root.pick-calendar-event(row.id, row.date); root.cmd("Edit"); }
                                         }
-                                        Rectangle { x:8px; y:8px; width:4px; height:parent.height - 16px; border-radius:2px;
+                                        Rectangle { x: Dir.rtl ? parent.width - 12px : 8px; y:8px; width:4px; height:parent.height - 16px; border-radius:2px;
                                             background: row.tinted ? row.tint : Colors.accent; }
-                                        HorizontalLayout { padding-left:20px; padding-right:12px; padding-top:6px; padding-bottom:6px; spacing:12px;
+                                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left: Dir.rtl ? 12px : 20px; padding-right: Dir.rtl ? 20px : 12px; padding-top:6px; padding-bottom:6px; spacing:12px;
                                             Label { text:row.time; width:116px; font-size:12px; color:Colors.body; font-weight:500; }
                                             VerticalLayout { alignment:center; spacing:1px; horizontal-stretch:1;
                                                 Label { text:row.title; font-weight:600; font-size:13px; }
@@ -1712,32 +1884,32 @@ export component Desktop inherits Window {
                                     }
                                 }
                                 if root.cal-agenda-rows.length > 0: HorizontalLayout { alignment:center; padding-top:8px; padding-bottom:8px;
-                                    Action { text:"Load more"; hint:"Load 30 more days"; trigger=>{root.load-more-agenda();} }
+                                    Action { text:@tr("Load more"); hint:@tr("Load 30 more days"); trigger=>{root.load-more-agenda();} }
                                 }
                             }
                         }
                     }
                 }
-                // Right pane: selected day summary and event details (shared across all calendar views)
-                Rectangle { width: 224px; background:Colors.list; border-width:1px; border-color:Colors.edge; border-radius:6px;
+                // Right pane (leftmost in RTL): selected day summary and event details (shared across all calendar views)
+                Rectangle { width: 224px; layout-order: Dir.rtl ? 0 : 2; background:Colors.list; border-width:1px; border-color:Colors.edge; border-radius:6px;
                     VerticalLayout {
                         Rectangle { height:48px; background:Colors.toolbar;
-                            HorizontalLayout { padding-left:10px; padding-right:6px; spacing:3px;
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 10px; padding-right: Dir.rtl ? 10px : 6px; spacing:3px;
                                 Label { text:root.agenda-title; font-size:13.5px; font-weight:700; horizontal-stretch:1; }
-                                for action in root.tools: IconAction { y: 8px; command:action; visible: action != "New event"; width: action == "New event" ? 0px : 34px; trigger=>{root.cmd(action);} }
+                                for action in root.tools: IconAction { command:action; visible: action != "New event"; width: action == "New event" ? 0px : 34px; trigger=>{root.cmd(action);} }
                             }
                         }
                         ScrollView { vertical-stretch:1; content-width:self.width;
                             VerticalLayout { alignment:start; padding:8px; spacing:6px;
                                 if root.agenda.length == 0: VerticalLayout { padding:12px; spacing:8px;
-                                    Text { text:"Nothing scheduled."; color:Colors.muted; font-size:13px; }
-                                    HorizontalLayout { alignment:start; Action { text:"Add an event"; trigger=>{root.cmd("New event");} } }
+                                    Text { text:@tr("Nothing scheduled."); color:Colors.muted; font-size:13px; horizontal-alignment: Dir.start; }
+                                    FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; Action { text:@tr("Add an event"); trigger=>{root.cmd("New event");} } }
                                 }
                                 for e[i] in root.agenda: Rectangle { height:62px; border-radius:6px;
                                     background: i == root.agenda-picked ? Colors.paper : eh.has-hover ? Colors.hover : transparent;
                                     border-width: i == root.agenda-picked ? 1px : 0; border-color: Colors.accent;
-                                    Rectangle { x:8px; y:10px; width:3px; height:parent.height - 20px; border-radius:1.5px; background:e.tinted ? e.tint : Colors.accent; }
-                                    VerticalLayout { padding-left:20px; padding-right:8px; padding-top:8px; padding-bottom:8px; spacing:2px;
+                                    Rectangle { x: Dir.rtl ? parent.width - 11px : 8px; y:10px; width:3px; height:parent.height - 20px; border-radius:1.5px; background:e.tinted ? e.tint : Colors.accent; }
+                                    VerticalLayout { padding-left: Dir.rtl ? 8px : 20px; padding-right: Dir.rtl ? 20px : 8px; padding-top:8px; padding-bottom:8px; spacing:2px;
                                         Label { text:e.title; font-weight:600; }
                                         Label { text:e.time; font-size:11px; color:Colors.body; }
                                         if e.place != "": Label { text:e.place; font-size:11px; color:Colors.muted; }
@@ -1749,26 +1921,26 @@ export component Desktop inherits Window {
                                 // The picked event: organizer, responses, reminder, categories, and RSVP for invitations.
                                 if root.cal-detail != "" || root.cal-chips.length > 0 || (root.agenda-picked >= 0 && root.cal-can-categorize) || root.cal-invite: Rectangle { border-radius:6px; background:Colors.paper; border-width:1px; border-color:Colors.edge;
                                     VerticalLayout { padding:10px; spacing:8px;
-                                        if root.cal-chips.length > 0: HorizontalLayout { spacing:5px; alignment:start; height:22px;
+                                        if root.cal-chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:5px; alignment:start; height:22px;
                                             for c in root.cal-chips: Rectangle {
                                                 height:22px; border-radius:11px;
                                                 background: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.72 : 0.84) : Colors.chip;
                                                 border-width:1px;
                                                 border-color: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.45 : 0.55) : transparent;
-                                                HorizontalLayout { padding-left:7px; padding-right:7px; spacing:4px; alignment:start;
-                                                    Rectangle { width:7px; height:7px; y:6.5px; border-radius:3.5px; background: c.has-color ? c.swatch : Colors.chip-ink; }
+                                                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; padding-left:7px; padding-right:7px; spacing:4px; alignment:start;
+                                                    Rectangle { width:7px; height:7px; border-radius:3.5px; background: c.has-color ? c.swatch : Colors.chip-ink; }
                                                     Text { text:c.name; color: c.has-color ? Colors.ink : Colors.chip-ink; font-size:11px; font-weight:500; vertical-alignment:center; }
                                                 }
                                             }
                                         }
-                                        if root.cal-detail != "": Text { text:root.cal-detail; color:Colors.body; font-size:12px; wrap:word-wrap; }
-                                        if root.agenda-picked >= 0 && root.cal-can-categorize: HorizontalLayout { alignment:start; spacing:6px;
-                                            Action { text:"Categorize"; hint:"Categorize event"; trigger=>{root.cmd("Categorize");} }
+                                        if root.cal-detail != "": Text { text:root.cal-detail; color:Colors.body; font-size:12px; wrap:word-wrap; horizontal-alignment: Dir.start; }
+                                        if root.agenda-picked >= 0 && root.cal-can-categorize: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:6px;
+                                            Action { text:@tr("Categorize"); hint:@tr("Categorize event"); trigger=>{root.cmd("Categorize");} }
                                         }
-                                        if root.cal-invite: HorizontalLayout { alignment:start; spacing:6px;
-                                            Action { text:"Accept"; primary:true; trigger=>{root.cmd("Accept");} }
-                                            Action { text:"Tentative"; trigger=>{root.cmd("Tentative");} }
-                                            Action { text:"Decline"; trigger=>{root.cmd("Decline");} }
+                                        if root.cal-invite: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:6px;
+                                            Action { text:@tr("Accept"); primary:true; trigger=>{root.cmd("Accept");} }
+                                            Action { text:@tr("Tentative"); trigger=>{root.cmd("Tentative");} }
+                                            Action { text:@tr("Decline"); trigger=>{root.cmd("Decline");} }
                                         }
                                     }
                                 }
@@ -1777,19 +1949,20 @@ export component Desktop inherits Window {
                     }
                 }
             }
-            if root.mode != "Calendar": Rectangle {horizontal-stretch:1;background:Colors.paper;border-width:1px;border-color:Colors.edge;border-radius:6px;
+            if root.mode != "Calendar": Rectangle { layout-order: Dir.rtl ? 0 : 6; horizontal-stretch:1;background:Colors.paper;border-width:1px;border-color:Colors.edge;border-radius:6px;
                 if root.mode != "Settings": VerticalLayout {
-                    if root.mode != "Mail" || root.tools[0] == "Accept": Rectangle {height:42px;background:Colors.toolbar;
-                        HorizontalLayout{padding-left:8px;padding-right:8px;spacing:3px;alignment:start;
+                    // Same height as the list header beside it, so the two line up.
+                    if root.mode != "Mail" || (root.tools.length > 0 && root.tools[0] == "Accept"): Rectangle {height:42px;background:Colors.toolbar;
+                        if root.tools.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; padding-left:8px;padding-right:8px;spacing:3px;alignment:start;
                             // Groups are split by a thin divider: answers, replies,
                             // categorize, filing, more. Invitation answers keep their
                             // words, like Outlook, so they are not misread.
-                            for action[i] in root.tools: HorizontalLayout { spacing: 3px; padding-top: 5px; padding-bottom: 5px;
+                            for action[i] in root.tools: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; spacing: 3px;
                                 if root.mode != "Mail" && i > 0 && (action == "Reply" || action == "Categorize" || action == "Archive" || action == "Not junk"
                                     || (action == "Trash" && root.tools[i - 1] != "Archive" && root.tools[i - 1] != "Not junk")): Rectangle {
                                     width: 7px; Rectangle { width: 1px; height: 20px; background: Colors.edge; } }
                                 if action == "Accept" || action == "Tentative" || action == "Decline": Action {
-                                    text: action; show-tip: true; hint: Toolbar.lookup(action).hint; trigger=>{root.cmd(action);} }
+                                    text: root.tr-action(action); show-tip: true; hint: Toolbar.lookup(action).hint; trigger=>{root.cmd(action);} }
                                 if root.mode != "Mail" && action != "Accept" && action != "Tentative" && action != "Decline": IconAction {
                                     command: action; primary: action == "Compose" || action == "New"; trigger=>{root.cmd(action);} }
                             }
@@ -1797,7 +1970,7 @@ export component Desktop inherits Window {
                     }
                     ScrollView{content-width:self.width;vertical-stretch:1;
                         VerticalLayout {padding:24px;spacing:15px;alignment:start;
-                            if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;}
+                            if root.thread-focus >= 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
                             for t[k] in root.thread-before: ThreadCard { item:t; pick => { root.thread-pick(k); } }
                             // The message shown in full; in a conversation its header folds it.
                             Rectangle { border-radius:6px; background: root.thread-focus >= 0 && fold.has-hover ? Colors.hover : transparent;
@@ -1825,20 +1998,20 @@ export component Desktop inherits Window {
                                     Label{text:root.info;font-size:12px;color:Colors.muted;wrap:word-wrap;}
                                 }
                             }
-                            if root.thread-focus < 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;}
-                            if root.reading-chips.length > 0: HorizontalLayout { spacing:6px; alignment:start; height:24px;
+                            if root.thread-focus < 0: Text{text:root.subject;color:Colors.ink;font-size:23px;font-weight:600;wrap:word-wrap;horizontal-alignment:root.subject-rtl ? right : left;}
+                            if root.reading-chips.length > 0: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:6px; alignment:start; height:24px;
                                 for c in root.reading-chips: Rectangle {
                                     height:24px; border-radius:12px;
                                     background: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.72 : 0.84) : Colors.chip;
                                     border-width:1px;
                                     border-color: c.has-color ? c.swatch.transparentize(Colors.dark ? 0.45 : 0.55) : transparent;
-                                    HorizontalLayout { padding-left:8px; padding-right:5px; spacing:5px; alignment:start;
-                                        Rectangle { width:8px; height:8px; y:7px; border-radius:4px; background: c.has-color ? c.swatch : Colors.chip-ink; }
+                                    FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; cross-axis-alignment: center; padding-left: Dir.rtl ? 5px : 8px; padding-right: Dir.rtl ? 8px : 5px; spacing:5px; alignment:start;
+                                        Rectangle { width:8px; height:8px; border-radius:4px; background: c.has-color ? c.swatch : Colors.chip-ink; }
                                         Text { text:c.name; color: c.has-color ? Colors.ink : Colors.chip-ink; font-size:11.5px; font-weight:500; vertical-alignment:center; }
-                                        Rectangle { width:16px; height:16px; y:3px; border-radius:8px;
+                                        Rectangle { width:16px; height:16px; border-radius:8px;
                                             background: rmx.has-hover ? Colors.hover : transparent;
                                             Text { text:"×"; color:Colors.muted; font-size:11px; horizontal-alignment:center; vertical-alignment:center; }
-                                            accessible-role:button; accessible-label:"Remove category " + c.name;
+                                            accessible-role:button; accessible-label:@tr("Remove category {}", c.name);
                                             accessible-action-default => { root.toggle-category(c.name, false); }
                                             rmx := TouchArea { mouse-cursor:pointer; clicked => { root.toggle-category(c.name, false); } }
                                         }
@@ -1847,14 +2020,14 @@ export component Desktop inherits Window {
                             }
                             if root.focus-open && (root.attachments.length > 0 || root.attachment-download || root.attachment-note != ""): VerticalLayout {spacing:6px;
                                 for a[i] in root.attachments: Rectangle {height:44px;border-radius:6px;border-width:1px;border-color:Colors.edge;background:Colors.list;
-                                    HorizontalLayout {padding-left:10px;padding-right:6px;spacing:8px;
+                                    FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; padding-left: Dir.rtl ? 6px : 10px;padding-right: Dir.rtl ? 10px : 6px;spacing:8px;
                                         Rectangle {width:18px; Image {width:16px;height:16px;source:@image-url("icons/attach.svg");colorize:Colors.muted;} }
                                         VerticalLayout {alignment:center;spacing:0px;horizontal-stretch:1;
                                             Label {text:a.name;font-weight:600;height:18px;}
-                                            Label {text:a.risky ? a.size + " · Save it to use it; Bareed opens only documents, pictures and media" : a.size;font-size:11px;color:Colors.muted;height:16px;}
+                                            Label {text:a.risky ? @tr("{} · Save it to use it; Bareed opens only documents, pictures and media", a.size) : a.size;font-size:11px;color:Colors.muted;height:16px;}
                                         }
-                                        if !a.risky: Action {text:"Open";hint:"Open " + a.name;height:30px;trigger=>{root.attachment("Open",i);}}
-                                        Action {text:"Save";hint:"Save " + a.name;height:30px;trigger=>{root.attachment("Save",i);}}
+                                        if !a.risky: Action {text:@tr("Open");hint:@tr("Open {}", a.name);height:30px;trigger=>{root.attachment("Open",i);}}
+                                        Action {text:@tr("Save");hint:@tr("Save {}", a.name);height:30px;trigger=>{root.attachment("Save",i);}}
                                     }
                                 }
                                 if root.attachment-download: InfoBar {
@@ -1970,7 +2143,7 @@ export component Desktop inherits Window {
                                             padding-bottom: cell.pad-y * 1px;
                                             if cell.has-text: StyledText {
                                                 text:cell.text; default-color:Colors.dark ? cell.dark : cell.light;
-                                                horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : left;
+                                                horizontal-alignment:cell.button || cell.align == 1 ? center : cell.align == 2 ? right : cell.align == 3 ? left : (cell.rtl ? right : left);
                                                 link-color:root.junk-message ? Colors.muted : (cell.tinted ? self.default-color : Colors.accent);
                                                 default-font-size:cell.font-px * 1px; selectable:true;
                                                 accessible-role:text;accessible-label:cell.label;
@@ -1996,22 +2169,23 @@ export component Desktop inherits Window {
                                             }
                                             if cell.picture.width > 0: Image {
                                                 source:cell.picture; image-fit:contain;
-                                                horizontal-alignment:cell.align == 1 ? center : cell.align == 2 ? right : left;
+                                                horizontal-alignment:cell.align == 1 ? center : cell.align == 2 ? right : cell.align == 3 ? left : (cell.rtl ? right : left);
                                                 height:min(cell.image-width * 1px,self.width) * cell.picture.height / max(1,cell.picture.width);
                                             }
                                         }
                                     }
                                 }
                             }
-                            if root.focus-open && root.body-blocks.length == 0 && !root.rich: Text{text:root.body;color:Colors.body;font-size:14px;wrap:word-wrap;}
+                            if root.focus-open && root.body-blocks.length == 0 && !root.rich: Text{text:root.body;color:Colors.body;font-size:14px;wrap:word-wrap;horizontal-alignment:root.body-rtl ? right : left;}
                             if root.focus-open && root.body-blocks.length == 0 && root.rich: StyledText{text:root.rich-body;default-color:Colors.body;link-color:root.junk-message ? Colors.muted : Colors.accent;default-font-size:14px;selectable:true;
+                                horizontal-alignment:root.body-rtl ? right : left;
                                 accessible-role:text;accessible-label:root.body;link-clicked(url)=>{ if (!root.junk-message) { root.open-link(url); } }}
-                            if root.needs-mailbox && !root.has-account: HorizontalLayout { alignment:start; spacing:8px;
-                                Action { text:"Add account"; primary:true; height:36px; trigger=>{root.cmd("Add account");} }
+                            if root.needs-mailbox && !root.has-account: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:8px;
+                                Action { text:@tr("Add account"); primary:true; height:36px; trigger=>{root.cmd("Add account");} }
                             }
-                            if root.focus-open && (root.text-previous || root.text-next): HorizontalLayout {alignment:start;spacing:8px;
-                                if root.text-previous: Action{text:"Previous text";trigger=>{root.cmd("Previous text");}}
-                                if root.text-next: Action{text:"Next text";trigger=>{root.cmd("Next text");}}
+                            if root.focus-open && (root.text-previous || root.text-next): FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:8px;
+                                if root.text-previous: Action{text:@tr("Previous text");trigger=>{root.cmd("Previous text");}}
+                                if root.text-next: Action{text:@tr("Next text");trigger=>{root.cmd("Next text");}}
                             }
                             for t[k] in root.thread-after: ThreadCard { item:t; pick => { root.thread-pick(root.thread-focus + 1 + k); } }
                         }
@@ -2020,33 +2194,33 @@ export component Desktop inherits Window {
                 if root.mode=="Settings": ScrollView { content-width:self.width;
                     VerticalLayout {padding:28px;spacing:22px;alignment:start;
                         // The title row keeps its height: the page below it does not move.
-                        HorizontalLayout{height:34px;spacing:8px;
-                            Label{text:"Settings";font-size:22px;font-weight:600;height:34px;horizontal-stretch:1;}
-                            Action{text:"Keyboard shortcuts";hint:"Show keyboard shortcuts (F1 or ?)";height:32px;y:1px;trigger=>{root.help-open = true;}}
+                        FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:34px;spacing:8px;
+                            Label{text:@tr("Settings");font-size:22px;font-weight:600;height:34px;horizontal-stretch:1;}
+                            Action{text:@tr("Keyboard shortcuts");hint:@tr("Show keyboard shortcuts (F1 or ?)");height:32px;trigger=>{root.help-open = true;}}
                         }
-                        Section { title:"Accounts"; note: root.account-names.length == 0 ? "No mailbox connected yet. Calendar, People and Tasks are kept on this computer until you add one." : "Mailboxes connected to Bareed on this computer.";
-                            for name[i] in root.account-names: HorizontalLayout { height:34px; spacing:10px;
-                                Rectangle { width:26px; height:26px; border-radius:13px; background:Colors.chip; y:4px;
+                        Section { title:@tr("Accounts"); note: root.account-names.length == 0 ? @tr("No mailbox connected yet. Calendar, People and Tasks are kept on this computer until you add one.") : @tr("Mailboxes connected to Bareed on this computer.");
+                            for name[i] in root.account-names: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:34px; spacing:10px;
+                                Rectangle { width:26px; height:26px; border-radius:13px; background:Colors.chip;
                                     Image { width:15px; height:15px; source:@image-url("icons/accounts.svg"); colorize:Colors.chip-ink; } }
                                 Label { text:name; horizontal-stretch:1; }
-                                Action { text:"Signature"; hint:"Signature for " + name; height:30px; trigger=>{root.account-setting("Signature", i);} }
-                                Action { text:"Automatic replies"; hint:"Automatic replies for " + name; height:30px; trigger=>{root.account-setting("Automatic replies", i);} }
+                                Action { text:@tr("Signature"); hint:@tr("Signature for {}", name); height:30px; trigger=>{root.account-setting("Signature", i);} }
+                                Action { text:@tr("Automatic replies"); hint:@tr("Automatic replies for {}", name); height:30px; trigger=>{root.account-setting("Automatic replies", i);} }
                             }
-                            HorizontalLayout { height: 32px; alignment:start; spacing:6px;
-                                Action { text:"Add account"; primary:true; trigger=>{root.cmd("Add account");} }
-                                if root.account-names.length > 0: Action { text:"Manage accounts"; trigger=>{root.cmd("Accounts");} }
-                            }
-                        }
-                        Rectangle{height:1px;background:Colors.edge;}
-                        Section { title:"Appearance"; note:"Choose how Bareed looks. Follow system matches your Windows, macOS or Linux setting.";
-                            HorizontalLayout{height: 32px; alignment:start;spacing:6px;
-                                for choice in ["System","Light","Dark"]: Action{text:choice=="System"?"Follow system":choice;primary:root.theme-mode==choice;trigger=>{root.theme(choice);}}
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:6px; height:32px;
+                                Action { text:@tr("Add account"); primary:true; trigger=>{root.cmd("Add account");} }
+                                if root.account-names.length > 0: Action { text:@tr("Manage accounts"); trigger=>{root.cmd("Accounts");} }
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
-                        Section { title:"Sync"; note:"How often Bareed checks your mailboxes for new mail in the background. Refresh always syncs right away.";
-                            HorizontalLayout{height: 32px; alignment:start;spacing:6px;
-                                for n in [1,5,15,0]: Action{text:n==0?"Manually":n==1?"Every minute":"Every " + n + " minutes";primary:root.sync-minutes==n;trigger=>{root.sync-every(n);}}
+                        Section { title:@tr("Appearance"); note:@tr("Choose how Bareed looks. Follow system matches your Windows, macOS or Linux setting.");
+                            FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
+                                for choice in ["System","Light","Dark"]: Action{text:root.tr-action(choice);primary:root.theme-mode==choice;trigger=>{root.theme(choice);}}
+                            }
+                        }
+                        Rectangle{height:1px;background:Colors.edge;}
+                        Section { title:@tr("Sync"); note:@tr("How often Bareed checks your mailboxes for new mail in the background. Refresh always syncs right away.");
+                            FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
+                                for n in [1,5,15,0]: Action{text:n==0?@tr("Manually"):n==1?@tr("Every minute"):@tr("Every {} minutes", n);primary:root.sync-minutes==n;trigger=>{root.sync-every(n);}}
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
@@ -2105,10 +2279,10 @@ export component Desktop inherits Window {
                             }
                         }
                         Rectangle{height:1px;background:Colors.edge;}
-                        Section { title:"Updates"; note: root.update-confirm ? "Bareed will close to finish the update. Save your work first." : root.update-status=="" ? "Installed copies check for signed updates at startup." : root.update-status;
-                            Label{text:"Bareed " + root.release-version;color:Colors.body;height:22px;}
-                            HorizontalLayout{height: 32px; alignment:start;spacing:6px;
-                                Action{text:root.update-busy ? "Please wait..." : root.available=="" ? "Check for updates" : root.update-confirm ? "Close Bareed and update" : "Install " + root.available;
+                        Section { title:@tr("Updates"); note: root.update-confirm ? @tr("Bareed will close to finish the update. Save your work first.") : root.update-status=="" ? @tr("Installed copies check for signed updates at startup.") : root.update-status;
+                            Label{text:@tr("Bareed {}", root.release-version);color:Colors.body;height:22px;}
+                            FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
+                                Action{text:root.update-busy ? @tr("Please wait...") : root.available=="" ? @tr("Check for updates") : root.update-confirm ? @tr("Close Bareed and update") : @tr("Install {}", root.available);
                                     primary:root.available!="";trigger=>{
                                         if (root.update-busy) { return; }
                                         if (root.available=="") { root.update(false); return; }
@@ -2117,8 +2291,22 @@ export component Desktop inherits Window {
                                         root.update-confirm = false;
                                         root.update(true);
                                     }}
-                                if root.update-confirm && !root.update-busy: Action{text:"Cancel";trigger=>{root.update-confirm = false;}}
+                                if root.update-confirm && !root.update-busy: Action{text:@tr("Cancel");trigger=>{root.update-confirm = false;}}
                             }
+                        }
+                        Rectangle{height:1px;background:Colors.edge;}
+                        Section { title:@tr("Language"); note:@tr("Choose Bareed's display language and optional Hijri dates on the calendar. Follow system matches your operating system language.");
+                            FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:6px;height:32px;
+                                Action{text:@tr("Follow system");primary:root.language-mode=="system";trigger=>{root.language("system");}}
+                                Action{text:@tr("English");primary:root.language-mode=="en";trigger=>{root.language("en");}}
+                                Action{text:"العربية";primary:root.language-mode=="ar";trigger=>{root.language("ar");}}
+                            }
+                            FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; cross-axis-alignment:center; spacing:8px; height:32px;
+                                Label{text:@tr("Hijri dates (Umm al-Qura)");color:Colors.body;}
+                                Action{text:@tr("Off");primary:!root.hijri-dates;trigger=>{root.toggle-hijri(false);}}
+                                Action{text:@tr("On");primary:root.hijri-dates;trigger=>{root.toggle-hijri(true);}}
+                            }
+                            if root.language-override-note != "": Text { text: root.language-override-note; color: Colors.muted; font-size: 11.5px; wrap: word-wrap; horizontal-alignment: Dir.start; }
                         }
                     }
                 }
@@ -2126,7 +2314,7 @@ export component Desktop inherits Window {
         }
         if root.status!="" && root.form=="" && !root.cat-manage-open: Rectangle {
             height:30px; background:Colors.toolbar;
-            HorizontalLayout { padding-left: 16px; padding-right: 16px;
+            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: 16px; padding-right: 16px;
                 Label { text:root.status; color:Colors.body; horizontal-stretch:1; }
                 if root.show-undo && root.mode == "Mail": Action {
                     text: @tr("Undo"); height: 28px; trigger => { root.show-undo = false; root.cmd("Undo"); }
@@ -2188,41 +2376,41 @@ export component Desktop inherits Window {
             background:Colors.paper; border-radius:8px; border-color:Colors.edge; border-width:1px;
             VerticalLayout { padding:20px; spacing:10px;
                 VerticalLayout { spacing:2px;
-                    Label { text:"Manage categories"; font-size:20px; font-weight:600; height:30px; }
+                    Label { text:@tr("Manage categories"); font-size:20px; font-weight:600; height:30px; }
                     if root.cat-manage-account != "": Label { text:root.cat-manage-account; font-size:12px; color:Colors.muted; height:18px; }
                 }
                 ScrollView { vertical-stretch:1; content-width:self.width;
                     VerticalLayout { alignment:start; spacing:4px;
-                        if root.cat-manage-list.length == 0: Text { text:"No categories yet. Create one below."; color:Colors.muted; font-size:12px; }
+                        if root.cat-manage-list.length == 0: Text { text:@tr("No categories yet. Create one below."); color:Colors.muted; font-size:12px; horizontal-alignment:Dir.start; }
                         for c in root.cat-manage-list: Rectangle { height:34px; border-radius:6px;
                             background: root.cat-edit-id == c.id ? Colors.hover : Colors.list;
                             border-width:1px; border-color: root.cat-edit-id == c.id ? Colors.accent : Colors.edge;
-                            HorizontalLayout { padding-left:10px; padding-right:6px; spacing:8px;
-                                Rectangle { y:11px; width:12px; height:12px; border-radius:6px; background: c.has-color ? c.swatch : Colors.chip-ink; }
+                            FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; padding-left: Dir.rtl ? 6px : 10px; padding-right: Dir.rtl ? 10px : 6px; spacing:8px;
+                                Rectangle { width:12px; height:12px; border-radius:6px; background: c.has-color ? c.swatch : Colors.chip-ink; }
                                 Label { text:c.name; horizontal-stretch:1; font-weight:500; }
-                                Action { text:"Edit"; hint:"Edit " + c.name; height:26px; trigger => { if (!root.busy) { root.start-edit-category(c.id); } } }
-                                Action { text:"Delete"; hint:"Delete " + c.name; height:26px; trigger => { if (!root.busy) { root.start-delete-category(c.id); } } }
+                                Action { text:@tr("Edit"); hint:@tr("Edit {}", c.name); height:26px; trigger => { if (!root.busy) { root.start-edit-category(c.id); } } }
+                                Action { text:@tr("Delete"); hint:@tr("Delete {}", c.name); height:26px; trigger => { if (!root.busy) { root.start-delete-category(c.id); } } }
                             }
                         }
                     }
                 }
                 if root.cat-delete-id != "": Rectangle { background:Colors.list; border-radius:6px; border-width:1px; border-color:Colors.accent;
                     VerticalLayout { padding:10px; spacing:6px;
-                        Label { text:"Delete \"" + root.cat-delete-name + "\"?"; font-weight:600; font-size:13px; height:20px; }
+                        Label { text:@tr("Delete \"{}\"?", root.cat-delete-name); font-weight:600; font-size:13px; height:20px; }
                         Label { text:root.cat-delete-note; color:Colors.body; font-size:12px; wrap:word-wrap; }
-                        HorizontalLayout { alignment:end; spacing:8px;
-                            Action { text:"Cancel"; height:28px; trigger => { if (!root.busy) { root.cancel-delete-category(); } } }
-                            Action { text:"Delete category"; primary:true; height:28px; trigger => { if (!root.busy) { root.delete-category(root.cat-delete-id); } } }
+                        FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end; spacing:8px;
+                            Action { text:@tr("Cancel"); height:28px; trigger => { if (!root.busy) { root.cancel-delete-category(); } } }
+                            Action { text:@tr("Delete category"); primary:true; height:28px; trigger => { if (!root.busy) { root.delete-category(root.cat-delete-id); } } }
                         }
                     }
                 }
                 Rectangle { height:1px; background:Colors.edge; }
                 VerticalLayout { spacing:6px;
-                    Label { text: root.cat-edit-id == "" ? "New category" : "Edit category"; font-weight:600; font-size:14px; height:22px; }
-                    LineEdit { text <=> root.cat-edit-name; placeholder-text:"Category name"; accessible-label:"Category name"; }
-                    Label { text:"Colour: " + root.cat-edit-color-label; font-size:12px; color:Colors.body; height:18px; }
+                    Label { text: root.cat-edit-id == "" ? @tr("New category") : @tr("Edit category"); font-weight:600; font-size:14px; height:22px; }
+                    LineEdit { text <=> root.cat-edit-name; horizontal-alignment:Dir.start; placeholder-text:@tr("Category name"); accessible-label:@tr("Category name"); }
+                    Label { text:@tr("Colour: {}", root.cat-edit-color-label); font-size:12px; color:Colors.body; height:18px; }
                     VerticalLayout { spacing:5px;
-                        for r-idx in [0, 1, 2, 3, 4]: HorizontalLayout { spacing:6px; alignment:start;
+                        for r-idx in [0, 1, 2, 3, 4]: FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; spacing:6px; alignment:start;
                             for c-idx in [0, 1, 2, 3, 4]: sw := Rectangle {
                                 property <int> pidx: r-idx * 5 + c-idx;
                                 property <ColorPreset> p: root.color-presets[self.pidx];
@@ -2237,14 +2425,14 @@ export component Desktop inherits Window {
                             }
                         }
                     }
-                    HorizontalLayout { alignment:start; spacing:8px;
-                        if root.cat-edit-id != "": Action { text:"Cancel edit"; trigger => { if (!root.busy) { root.cancel-edit-category(); } } }
-                        Action { text: root.cat-edit-id == "" ? "Create" : "Save"; primary:true; trigger => { if (!root.busy) { root.save-category(); } } }
+                    FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start; spacing:8px;
+                        if root.cat-edit-id != "": Action { text:@tr("Cancel edit"); trigger => { if (!root.busy) { root.cancel-edit-category(); } } }
+                        Action { text: root.cat-edit-id == "" ? @tr("Create") : @tr("Save"); primary:true; trigger => { if (!root.busy) { root.save-category(); } } }
                     }
                 }
                 if root.status != "": Label { text:root.status; color:Colors.muted; wrap:word-wrap; }
-                HorizontalLayout { alignment:end; spacing:8px;
-                    Action { text:"Close"; trigger => { root.close-category-dialog(); } }
+                FlexboxLayout { flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end; spacing:8px;
+                    Action { text:@tr("Close"); trigger => { root.close-category-dialog(); } }
                 }
             }
         }
@@ -2380,27 +2568,31 @@ export component Desktop inherits Window {
                     VerticalLayout{spacing:8px;alignment:start;
                         for field[i] in root.fields: VerticalLayout{spacing:3px;
                             Label{text:field.label;color:Colors.body;height:20px;}
-                            if field.choices.length==0 && !field.multiline: LineEdit{text:field.value;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
-                            if field.choices.length==0 && field.multiline: TextEdit{preferred-height:120px;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
+                            if field.choices.length==0 && !field.multiline: LineEdit{text:field.value;horizontal-alignment:field.secret ? left : Dir.start;accessible-label:field.label;input-type:field.secret?InputType.password:InputType.text;edited(s)=>{root.change-field(i,s);}}
+                            if field.choices.length==0 && field.multiline: TextEdit{preferred-height:120px;horizontal-alignment:Dir.start;text:field.value;wrap:word-wrap;accessible-label:field.label;edited(s)=>{root.change-field(i,s);}}
                             if field.choices.length>0: ComboBox {
                                 model: field.choices;
                                 accessible-label: field.label;
                                 property <string> shown-value: field.value;
                                 current-value: self.shown-value;
                                 changed shown-value => { self.current-value = self.shown-value; }
-                                selected(s) => { root.change-field(i,s); }
+                                selected(s) => {
+                                    root.change-field(i, self.current-index >= 0 && self.current-index < field.choice-keys.length
+                                        ? field.choice-keys[self.current-index]
+                                        : s);
+                                }
                             }
                         }
                         if root.form-attach: VerticalLayout {spacing:5px;
-                            Label {text:"Select text to format it. Preview shows the formatted message.";color:Colors.muted;font-size:12px;height:18px;}
-                            HorizontalLayout {spacing:2px;alignment:start;height:32px;
+                            Label {text:@tr("Select text to format it. Preview shows the formatted message.");color:Colors.muted;font-size:12px;height:18px;}
+                            FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; spacing:2px;alignment:start;height:32px;
                                 for style in ["Bold","Italic","Underline","Bullets","Numbers","Small","Large","Clear"]: IconAction {
                                     preserve-focus:true; command:style;
                                     trigger=>{root.format-text(style,writer.anchor-position-byte-offset,writer.cursor-position-byte-offset,"");}
                                 }
                             }
-                            HorizontalLayout {spacing:4px;height:32px;
-                                url := LineEdit { placeholder-text:"https://";accessible-label:"Link address";horizontal-stretch:1;}
+                            FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:4px;height:32px;
+                                url := LineEdit { placeholder-text:"https://";horizontal-alignment:left;accessible-label:@tr("Link address");horizontal-stretch:1;}
                                 IconAction {preserve-focus:true;command:"Link";trigger=>{root.format-text("Link",writer.anchor-position-byte-offset,writer.cursor-position-byte-offset,url.text);}}
                                 IconAction {preserve-focus:true;command:"Insert picture";trigger=>{root.picture(false,writer.cursor-position-byte-offset);}}
                                 IconAction {preserve-focus:true;command:"Paste picture";trigger=>{root.picture(true,writer.cursor-position-byte-offset);}}
@@ -2408,7 +2600,8 @@ export component Desktop inherits Window {
                             Rectangle {border-width:1px;border-color:writer.has-focus ? Colors.accent : Colors.edge;border-radius:5px;height:174px;
                                 edit-scroll := ScrollView {x:6px;y:6px;width:parent.width - 12px;height:parent.height - 12px;content-width:self.width;
                                     writer := TextInput {width:parent.width; height:max(158px,self.preferred-height);single-line:false;wrap:word-wrap;
-                                        text<=>root.editor-body;color:Colors.ink;font-size:14px;accessible-label:"Message body";
+                                        horizontal-alignment:Dir.start;
+                                        text<=>root.editor-body;color:Colors.ink;font-size:14px;accessible-label:@tr("Message body");
                                         accessible-role:text-input;
                                         accessible-value:self.text;
                                         accessible-action-set-selection-offsets(anchor, focus)=>{self.set-selection-offsets(anchor,focus);}
@@ -2422,31 +2615,31 @@ export component Desktop inherits Window {
                                     }
                                 }
                             }
-                            HorizontalLayout {alignment:start;spacing:5px;height:32px;
-                                Action {text:"Preview";trigger=>{root.format-text("Preview",0,0,"");}}
-                                if root.has-quote: Action {text:"Remove quoted message";trigger=>{root.has-quote=false;root.body-edited(root.editor-body);}}
+                            FlexboxLayout {flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;spacing:5px;height:32px;
+                                Action {text:@tr("Preview");trigger=>{root.format-text("Preview",0,0,"");}}
+                                if root.has-quote: Action {text:@tr("Remove quoted message");trigger=>{root.has-quote=false;root.body-edited(root.editor-body);}}
                             }
                             for block in root.preview-blocks: VerticalLayout {spacing:4px;
-                                if block.has-text: StyledText {text:block.text;default-color:Colors.body;link-color:Colors.accent;default-font-size:block.font-px * 1px;}
+                                if block.has-text: StyledText {text:block.text;default-color:Colors.body;link-color:Colors.accent;default-font-size:block.font-px * 1px;horizontal-alignment:block.rtl ? right : left;}
                                 if block.picture.width > 0: Image {source:block.picture;image-fit:contain;height:min(180px,block.picture.height * 1px);}
                             }
                         }
-                        if root.has-body && !root.form-attach: TextEdit{preferred-height:170px;text<=>root.editor-body;wrap:word-wrap;accessible-label:"Message body";}
+                        if root.has-body && !root.form-attach: TextEdit{preferred-height:170px;horizontal-alignment:Dir.start;text<=>root.editor-body;wrap:word-wrap;accessible-label:@tr("Message body");}
                         if root.form-attach: VerticalLayout{spacing:4px;
-                            for f[i] in root.form-files: HorizontalLayout{height:30px;spacing:8px;
+                            for f[i] in root.form-files: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:30px;spacing:8px;
                                 Rectangle {width:18px; Image {width:15px;height:15px;source:@image-url("icons/attach.svg");colorize:Colors.muted;} }
                                 Label{text:f.name;horizontal-stretch:1;}
-                                Label{text:f.size;color:Colors.muted;font-size:11px;horizontal-alignment:right;width:72px;}
-                                Action{text:"Remove";hint:"Remove " + f.name;trigger=>{if (!root.busy){root.remove-file(i);}}}
+                                Label{text:f.size;color:Colors.muted;font-size:11px;horizontal-alignment:Dir.end;width:72px;}
+                                Action{text:@tr("Remove");hint:@tr("Remove {}", f.name);trigger=>{if (!root.busy){root.remove-file(i);}}}
                             }
-                            HorizontalLayout{alignment:start;height:32px;
-                                Action{text:"Attach files";hint:"Attach files";trigger=>{if (!root.busy){root.attach-files();}}}
+                            FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:start;height:32px;
+                                Action{text:@tr("Attach files");hint:@tr("Attach files");trigger=>{if (!root.busy){root.attach-files();}}}
                             }
                         }
                     }
                 }
                 if root.sign-in-status!="" || root.status!="": Label{text:root.sign-in-status!="" ? root.sign-in-status : root.status;color:Colors.muted;wrap:word-wrap;}
-                HorizontalLayout{alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:action;primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
+                if root.form-actions.length > 0: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment:end;spacing:8px;for action[i] in root.form-actions: Action{text:root.tr-action(action);primary:root.form == "Google" ? i == 1 : i == root.form-actions.length - 1;trigger=>{if (!root.busy || action=="Cancel" || (root.sign-in-status!="" && (action=="Sign in with Google" || action=="Continue"))){root.submit(action);}}}}
             }
         }
     } }
@@ -2457,16 +2650,16 @@ export component Desktop inherits Window {
         Rectangle { width:min(600px,parent.width - 60px);height:min(600px,parent.height - 60px);background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;
             TouchArea {}
             VerticalLayout{padding:20px;spacing:10px;
-                HorizontalLayout{height:38px;
-                    Label{text:"Keyboard shortcuts";font-size:20px;font-weight:600;horizontal-stretch:1;}
-                    Action{text:"Close";hint:"Close keyboard shortcuts";trigger=>{root.help-open = false;shortcuts.focus();}}
+                FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:38px;
+                    Label{text:@tr("Keyboard shortcuts");font-size:20px;font-weight:600;horizontal-stretch:1;}
+                    Action{text:@tr("Close");hint:@tr("Close keyboard shortcuts");trigger=>{root.help-open = false;shortcuts.focus();}}
                 }
                 ScrollView{content-width:self.width;vertical-stretch:1;
                     VerticalLayout{alignment:start;spacing:6px;
-                        for k in root.shortcut-help: HorizontalLayout{spacing:14px;
+                        for k in root.shortcut-help: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; spacing:14px;
                             accessible-role:text;accessible-label:k.keys + ": " + k.action;
-                            Text{text:k.keys;width:200px;color:Colors.ink;font-size:12px;font-weight:600;wrap:word-wrap;}
-                            Text{text:k.action;color:Colors.body;font-size:12px;wrap:word-wrap;horizontal-stretch:1;}
+                            Text{text:k.keys;width:200px;color:Colors.ink;font-size:12px;font-weight:600;wrap:word-wrap;horizontal-alignment:Dir.start;}
+                            Text{text:k.action;color:Colors.body;font-size:12px;wrap:word-wrap;horizontal-stretch:1;horizontal-alignment:Dir.start;}
                         }
                     }
                 }
@@ -2478,18 +2671,18 @@ export component Desktop inherits Window {
         property <length> head: root.reminders.length>1 ? 40px : 0px;
         width:min(440px,parent.width - 32px);
         height:min(root.reminders.length * 64px + self.head + 2px,parent.height - 70px);
-        x:parent.width - self.width - 16px;y:parent.height - self.height - 16px;
+        x: Dir.rtl ? 16px : parent.width - self.width - 16px;y:parent.height - self.height - 16px;
         background:Colors.paper;border-radius:8px;border-color:Colors.edge;border-width:1px;clip:true;
         VerticalLayout{padding:1px;
-            if root.reminders.length>1: HorizontalLayout{height:40px;padding-left:12px;padding-right:12px;padding-top:6px;spacing:10px;
-                Label{text:root.reminders.length + " reminders";color:Colors.muted;horizontal-stretch:1;}
-                Action{text:"Dismiss all";hint:"Dismiss all reminders";trigger=>{root.dismiss-reminders();}}
+            if root.reminders.length>1: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; cross-axis-alignment: center; height:40px;padding-left:12px;padding-right:12px;padding-top:6px;spacing:10px;
+                Label{text:@tr("{n} reminder" | "{n} reminders" % root.reminders.length);color:Colors.muted;horizontal-stretch:1;}
+                Action{text:@tr("Dismiss all");hint:@tr("Dismiss all reminders");trigger=>{root.dismiss-reminders();}}
             }
             ScrollView{vertical-stretch:1;
                 VerticalLayout{alignment:start;
-                    for line[i] in root.reminders: HorizontalLayout{height:64px;padding:12px;spacing:10px;
+                    for line[i] in root.reminders: FlexboxLayout{flex-direction: Dir.row; flex-wrap: no-wrap; alignment: stretch; height:64px;padding:12px;spacing:10px;
                         Label{text:line;color:Colors.body;wrap:word-wrap;vertical-alignment:center;horizontal-stretch:1;}
-                        Action{text:"Dismiss";hint:"Dismiss reminder: " + line;trigger=>{root.dismiss-reminder(i);}}
+                        Action{text:@tr("Dismiss");hint:@tr("Dismiss reminder: {}", line);trigger=>{root.dismiss-reminder(i);}}
                     }
                 }
             }
