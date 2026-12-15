@@ -78,7 +78,7 @@ jobs:
             cp "$RUNNER_TEMP/release.json" website/release.json
             cargo xtask site "$VERSION"
             cargo xtask verify-feed
-            git add website/release.json website/index.html
+            git add website/release.json website/index.html website/ar/index.html
             if git diff --cached --quiet; then
               echo "main already points at $VERSION"
               exit 0

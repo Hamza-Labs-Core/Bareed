@@ -1,882 +1,41 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" dir="ltr">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Bareed — Your mail, your machine.</title>
+<meta name="description" content="Bareed is a local-first desktop mail and calendar app for Windows, macOS and Linux. Outlook.com, Microsoft 365, Gmail, Proton and any IMAP mailbox, in English or Arabic.">
+<link rel="alternate" hreflang="en" href="https://bareed.hamzalabs.dev/">
+<link rel="alternate" hreflang="ar" href="https://bareed.hamzalabs.dev/ar/">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
-<style>
-  :root {
-    --bg-page: #151316;
-    --bg-panel: #19171a;
-    --bg-raised: #1f1d20;
-    --bg-hover: #272429;
-    --bg-editor: #2d2931;
-    --bg-wash: #3c3745;
-
-    --ink-primary: #f5f3f4;
-    --ink-secondary: #cfcad1;
-    --ink-body: #a8a1aa;
-    --ink-muted: #6f6772;
-
-    --line-window: #2d2931;
-    --line-rule: #232026;
-    --line-editor: #1f1d20;
-
-    --lavender: #9d7aed;
-    --lavender-deep: #8b66d6;
-    --lavender-light: #b8a4ef;
-    --lavender-fill: rgba(157, 122, 237, 0.14);
-
-    --status-stable: #3fb950;
-    --status-beta: #d29922;
-
-    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-    --font-mono: 'JetBrains Mono', monospace;
-  }
-
-  *, *::before, *::after {
-    box-sizing: border-box;
-    margin: 0;
-    padding: 0;
-  }
-
-  html {
-    scroll-behavior: smooth;
-    background-color: var(--bg-page);
-    color: var(--ink-body);
-    font-family: var(--font-sans);
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-  }
-
-  body {
-    background-color: var(--bg-page);
-    overflow-x: hidden;
-    line-height: 1.5;
-  }
-
-  a {
-    color: inherit;
-    text-decoration: none;
-  }
-
-  button {
-    font-family: inherit;
-    border: none;
-    background: none;
-    cursor: pointer;
-    color: inherit;
-  }
-
-  :focus-visible {
-    outline: 2px solid var(--lavender-deep);
-    outline-offset: 2px;
-  }
-
-  .container {
-    width: 100%;
-    max-width: 1092px;
-    margin: 0 auto;
-  }
-
-  /* Header */
-  .site-header {
-    height: 58px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    max-width: 1092px;
-    margin: 0 auto;
-  }
-
-  .header-left {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .wordmark {
-    font-size: 16px;
-    font-weight: 600;
-    color: var(--ink-primary);
-    letter-spacing: -0.01em;
-  }
-
-  .nav-pill {
-    background: var(--bg-panel);
-    border: 1px solid var(--line-window);
-    border-radius: 8px;
-    padding: 3px 14px;
-    display: flex;
-    align-items: center;
-    gap: 22px;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
-  }
-
-  .nav-pill a {
-    font-size: 14px;
-    line-height: 20px;
-    font-weight: 400;
-    color: var(--ink-body);
-    padding: 6px 0;
-    transition: color 150ms ease;
-  }
-
-  .nav-pill a:hover {
-    color: var(--ink-primary);
-  }
-
-  .header-right {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .btn-release {
-    height: 32px;
-    padding: 6px 12px;
-    border-radius: 6px;
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 13px;
-    font-weight: 500;
-    transition: background-color 150ms ease, transform 120ms ease;
-  }
-
-  .btn-release:active {
-    transform: scale(0.98);
-  }
-
-  .btn-release-light {
-    background: var(--bg-panel);
-    border: 1px solid var(--line-window);
-    color: var(--ink-secondary);
-  }
-
-  .btn-release-light:hover {
-    background: var(--bg-hover);
-  }
-
-  .btn-release-dark {
-    background: var(--bg-raised);
-    border: 1px solid var(--line-window);
-    color: var(--ink-secondary);
-  }
-
-  .btn-release-dark:hover {
-    background: var(--bg-wash);
-  }
-
-  .status-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    flex-shrink: 0;
-  }
-
-  .dot-stable { background-color: var(--status-stable); }
-  .dot-beta { background-color: var(--status-beta); }
-  .dot-lavender { background-color: var(--lavender); }
-
-  .release-label {
-    color: var(--ink-primary);
-    font-weight: 500;
-  }
-
-  .mono-tag {
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    letter-spacing: 0.45px;
-    color: var(--ink-body);
-    font-weight: 400;
-  }
-
-  /* Hero */
-  .hero-section {
-    position: relative;
-    padding-top: 148px;
-    padding-bottom: 132px;
-    text-align: center;
-    background-image:
-      radial-gradient(circle at 50% 0%, rgba(60, 55, 69, 0.55) 0%, rgba(21, 19, 22, 0) 60%),
-      radial-gradient(#232026 1px, transparent 1px);
-    background-size: 100% 100%, 24px 24px;
-    background-position: 0 0, 0 0;
-  }
-
-  .hero-inner {
-    max-width: 720px;
-    margin: 0 auto;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-  }
-
-  .local-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 6px 12px;
-    border-radius: 999px;
-    border: 1px solid var(--bg-wash);
-    background: var(--lavender-fill);
-    font-size: 13.5px;
-    font-weight: 500;
-    color: var(--ink-primary);
-    margin-bottom: 18px;
-    opacity: 0;
-    animation: fadeIn 300ms ease forwards;
-  }
-
-  .hero-title-wrap {
-    overflow: hidden;
-    margin-bottom: 20px;
-  }
-
-  .hero-title {
-    font-size: 52px;
-    line-height: 60px;
-    font-weight: 600;
-    letter-spacing: -1.3px;
-    color: var(--ink-primary);
-    transform: translateY(100%);
-    animation: uncoverUp 600ms cubic-bezier(0.22, 1, 0.36, 1) 120ms forwards;
-  }
-
-  .hero-subtitle {
-    font-size: 16.5px;
-    line-height: 25px;
-    font-weight: 400;
-    color: var(--ink-body);
-    max-width: 540px;
-    margin-bottom: 28px;
-    opacity: 0;
-    transform: translateY(8px);
-    animation: riseIn 400ms ease 240ms forwards;
-  }
-
-  .hero-actions {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-  }
-
-  .hero-btn {
-    height: 38px;
-    padding: 0 16px;
-    border-radius: 6px;
-    font-size: 13.5px;
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    transition: background-color 150ms ease, transform 120ms ease;
-    opacity: 0;
-    transform: translateY(8px);
-  }
-
-  .hero-btn:first-child {
-    animation: riseIn 400ms ease 240ms forwards;
-  }
-
-  .hero-btn:last-child {
-    animation: riseIn 400ms ease 300ms forwards;
-  }
-
-  .hero-btn:active {
-    transform: scale(0.98);
-  }
-
-  .hero-btn-light {
-    background: var(--bg-panel);
-    border: 1px solid var(--line-window);
-    color: var(--ink-primary);
-  }
-
-  .hero-btn-light:hover {
-    background: var(--bg-hover);
-  }
-
-  .hero-btn-light .chevron-icon {
-    transition: transform 180ms ease;
-  }
-
-  .hero-btn-light:hover .chevron-icon {
-    transform: translateX(3px);
-  }
-
-  .hero-btn-dark {
-    background: var(--bg-raised);
-    border: 1px solid var(--line-window);
-    color: var(--ink-secondary);
-  }
-
-  .hero-btn-dark:hover {
-    background: var(--bg-wash);
-  }
-
-  /* Application Window Spotlight */
-  .spotlight-section {
-    position: relative;
-    padding-top: 72px;
-    padding-bottom: 96px;
-    display: flex;
-    justify-content: center;
-  }
-
-  .spotlight-glow {
-    position: absolute;
-    inset: 0;
-    background: radial-gradient(
-      ellipse 68% 58% at 50% 62%,
-      rgba(184, 164, 239, 0.22) 0%,
-      rgba(157, 122, 237, 0.14) 32%,
-      rgba(60, 55, 69, 0.12) 60%,
-      rgba(21, 19, 22, 0) 80%
-    );
-    pointer-events: none;
-    opacity: 0;
-    animation: fadeIn 900ms ease 150ms forwards;
-  }
-
-  .app-window {
-    position: relative;
-    z-index: 1;
-    width: 100%;
-    max-width: 1240px;
-    height: 810px;
-    background: var(--bg-panel);
-    border: 1px solid var(--line-window);
-    border-radius: 8px;
-    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.72), 0 4px 16px rgba(0, 0, 0, 0.45);
-    display: grid;
-    grid-template-columns: 52px 220px 1fr 520px;
-    overflow: hidden;
-    opacity: 0;
-    transform: translateY(24px);
-    animation: windowArrive 900ms cubic-bezier(0.22, 1, 0.36, 1) 150ms forwards;
-  }
-
-  /* Intro Statement */
-  .intro-section {
-    padding-top: 88px;
-    padding-bottom: 96px;
-  }
-
-  .intro-copy {
-    max-width: 440px;
-    font-size: 32px;
-    line-height: 41px;
-    letter-spacing: -0.64px;
-    font-weight: 400;
-    color: var(--ink-body);
-  }
-
-  .intro-lead {
-    font-weight: 500;
-    color: var(--ink-primary);
-  }
-
-  /* Feature Chapters */
-  .feature-chapter {
-    display: grid;
-    grid-template-columns: 360px 1fr;
-    gap: 80px;
-    align-items: start;
-  }
-
-  .feature-chapter.reversed {
-    grid-template-columns: 1fr 360px;
-    margin-top: 112px;
-  }
-
-  .feature-headline {
-    font-size: 38px;
-    line-height: 45px;
-    font-weight: 600;
-    letter-spacing: -0.76px;
-    color: var(--ink-primary);
-  }
-
-  .feature-body {
-    margin-top: 18px;
-    max-width: 310px;
-    font-size: 15px;
-    line-height: 23px;
-    font-weight: 400;
-    color: var(--ink-body);
-  }
-
-  .feature-panel {
-    background: var(--bg-panel);
-    border: 1px solid var(--line-window);
-    border-radius: 8px;
-    padding: 36px;
-  }
-
-  /* Accounts Bento */
-  .accounts-section {
-    margin-top: 112px;
-  }
-
-  .bento-grid {
-    margin-top: 40px;
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 20px;
-  }
-
-  .bento-tile {
-    background: var(--bg-panel);
-    border: 1px solid var(--line-window);
-    border-radius: 8px;
-    padding: 24px;
-    min-height: 268px;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-  }
-
-  .bento-tile.wide {
-    grid-column: span 2;
-    flex-direction: row;
-    align-items: center;
-    gap: 36px;
-    min-height: 220px;
-  }
-
-  .card-title {
-    font-size: 16px;
-    font-weight: 500;
-    color: var(--ink-primary);
-  }
-
-  /* Themes Comparison */
-  .themes-section {
-    margin-top: 112px;
-  }
-
-  .themes-grid {
-    margin-top: 40px;
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 20px;
-  }
-
-  /* Downloads */
-  .downloads-section {
-    margin-top: 112px;
-  }
-
-  .download-table-wrap {
-    margin-top: 36px;
-    overflow-x: auto;
-  }
-
-  .download-table {
-    width: 100%;
-    min-width: 0;
-    border-collapse: collapse;
-  }
-
-  .download-table th {
-    text-align: left;
-    font-size: 13px;
-    font-weight: 400;
-    color: var(--ink-body);
-    padding: 0 24px 14px 0;
-    border-bottom: 1px solid var(--line-rule);
-  }
-
-  .download-table th:last-child {
-    text-align: right;
-    padding-right: 0;
-  }
-
-  .download-row {
-    height: 49px;
-    transition: background-color 150ms ease;
-  }
-
-  .download-row:hover {
-    background-color: var(--bg-editor);
-  }
-
-  .download-row td {
-    padding: 16px 24px 16px 0;
-    border-bottom: 1px solid var(--line-rule);
-    font-size: 13px;
-    color: var(--ink-body);
-  }
-
-  .download-row td:first-child {
-    font-size: 14px;
-    font-weight: 500;
-    color: var(--ink-primary);
-  }
-
-  .download-row td:last-child {
-    text-align: right;
-    padding-right: 0;
-  }
-
-  .status-pill-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 4px 12px;
-    border-radius: 6px;
-    background: var(--bg-raised);
-    border: 1px solid var(--line-window);
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--ink-primary);
-  }
-
-  .btn-download {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: 6px 14px;
-    border-radius: 6px;
-    background: var(--bg-raised);
-    border: 1px solid var(--line-window);
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--ink-primary);
-    transition: background-color 150ms ease, transform 120ms ease;
-  }
-
-  .btn-download:hover {
-    background: var(--bg-wash);
-  }
-
-  .btn-download:active {
-    transform: scale(0.98);
-  }
-
-  /* FAQ */
-  .faq-section {
-    margin-top: 112px;
-  }
-
-  .faq-list {
-    margin-top: 36px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .faq-item {
-    background: var(--bg-raised);
-    border-radius: 6px;
-    overflow: hidden;
-    transition: background-color 150ms ease;
-  }
-
-  .faq-item:hover {
-    background: var(--bg-hover);
-  }
-
-  .faq-trigger {
-    width: 100%;
-    padding: 14px 18px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    text-align: left;
-    font-size: 15px;
-    font-weight: 400;
-    color: var(--ink-primary);
-  }
-
-  .faq-plus {
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
-    background: var(--bg-hover);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--ink-secondary);
-    flex-shrink: 0;
-    transition: transform 200ms ease;
-  }
-
-  .faq-item.open .faq-plus {
-    transform: rotate(45deg);
-  }
-
-  .faq-answer {
-    max-height: 0;
-    overflow: hidden;
-    transition: max-height 250ms ease;
-  }
-
-  .faq-answer-inner {
-    padding: 0 18px 16px;
-    font-size: 14px;
-    line-height: 21px;
-    color: var(--ink-body);
-  }
-
-  /* Footer */
-  .site-footer {
-    margin-top: 112px;
-    border-top: 1px solid var(--line-rule);
-    padding-top: 64px;
-    padding-bottom: 56px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 13px;
-    color: var(--ink-muted);
-  }
-
-  .footer-left {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-
-  .footer-left a {
-    color: var(--ink-muted);
-    text-decoration: none;
-  }
-
-  .footer-left a:hover {
-    color: var(--ink-secondary);
-  }
-
-  .footer-right {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-  }
-
-  .btn-github {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 7px 14px;
-    border-radius: 6px;
-    background: var(--bg-raised);
-    border: 1px solid var(--line-window);
-    color: var(--ink-primary);
-    font-size: 13px;
-    font-weight: 500;
-    transition: background-color 150ms ease;
-  }
-
-  .btn-github:hover {
-    background: var(--bg-wash);
-  }
-
-  /* Scroll Reveal States */
-  .bento-tile {
-    opacity: 0;
-    transform: scale(0.98);
-    transition: opacity 450ms ease, transform 450ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .bento-grid.in-view .bento-tile {
-    opacity: 1;
-    transform: scale(1);
-  }
-
-  @keyframes fadeIn {
-    to { opacity: 1; }
-  }
-
-  @keyframes uncoverUp {
-    to { transform: translateY(0); }
-  }
-
-  @keyframes riseIn {
-    to {
-      opacity: 1;
-      transform: translateY(0);
-    }
-  }
-
-  @keyframes windowArrive {
-    to {
-      opacity: 1;
-      transform: translateY(0);
-    }
-  }
-
-  /* Reduced Motion */
-  @media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after {
-      animation-duration: 0.01ms !important;
-      animation-iteration-count: 1 !important;
-      transition-duration: 120ms !important;
-    }
-    .local-badge, .hero-title, .hero-subtitle, .hero-btn,
-    .spotlight-glow, .app-window, .reveal-editor,
-    .search-result-row, .bento-tile {
-      opacity: 1 !important;
-      transform: none !important;
-    }
-    .amber-pointer {
-      opacity: 1 !important;
-      transform: translate(0, 0) !important;
-    }
-    .archive-underline {
-      transform: scaleX(1) !important;
-    }
-  }
-
-  /* Responsive */
-  @media (max-width: 1120px) {
-    .site-header, .container {
-      padding-left: 32px;
-      padding-right: 32px;
-    }
-    .app-window {
-      grid-template-columns: 48px 200px 1fr 380px;
-      margin-left: 32px;
-      margin-right: 32px;
-    }
-    .feature-chapter {
-      grid-template-columns: 34% 1fr;
-      gap: 40px;
-    }
-    .feature-chapter.reversed {
-      grid-template-columns: 1fr 34%;
-      gap: 40px;
-    }
-    .rules-editor {
-      max-width: 100%;
-    }
-    .bento-tile.wide {
-      flex-direction: column;
-      align-items: flex-start;
-    }
-  }
-
-  @media (max-width: 960px) {
-    .hero-title {
-      font-size: 40px;
-      line-height: 48px;
-    }
-    .app-window {
-      grid-template-columns: 200px 1fr;
-      height: 640px;
-    }
-    .app-rail, .app-reading {
-      display: none;
-    }
-    .feature-chapter,
-    .feature-chapter.reversed {
-      grid-template-columns: 1fr;
-      gap: 40px;
-    }
-    .feature-chapter.reversed .feature-text {
-      order: -1;
-    }
-    .feature-headline {
-      font-size: 30px;
-      line-height: 36px;
-    }
-    .bento-grid,
-    .themes-grid {
-      grid-template-columns: 1fr;
-    }
-    .bento-tile.wide {
-      grid-column: span 1;
-    }
-    .site-footer {
-      flex-direction: column;
-      align-items: flex-start;
-      gap: 20px;
-    }
-  }
-
-  @media (max-width: 680px) {
-    .nav-pill {
-      display: none;
-    }
-    .btn-release {
-      font-size: 11px;
-      padding: 4px 8px;
-    }
-    .hero-title {
-      font-size: 32px;
-      line-height: 38px;
-    }
-    .mail-row-top {
-      flex-direction: column;
-      align-items: flex-start;
-      gap: 2px;
-    }
-  }
-</style>
+<link rel="stylesheet" href="site.css">
 <link rel="icon" href="bareed.ico">
-<style>
-.shot {position:relative;display:block;overflow:hidden;cursor:zoom-in;width:100%;min-width:0;height:auto;padding:0;border:1px solid var(--line-window);border-radius:8px;background:var(--bg-panel)}
-.shot img {position:absolute;height:auto;max-width:none}
-.shot:hover,.shot:focus-visible {border-color:var(--lavender)}
-.feature-panel,.bento-tile {min-width:0}
-.feature-body code {color:var(--lavender-light)}
-.bento-tile .card-title {margin-top:20px}
-#viewer {margin:auto;background:var(--bg-panel);border:1px solid var(--line-window);border-radius:8px;max-width:96vw;max-height:94vh}
-#viewer::backdrop {background:rgba(0,0,0,.86)}
-#viewer img {display:block;max-width:95vw;max-height:92vh;cursor:zoom-out}
-#viewer button {position:absolute;right:8px;top:8px;width:36px;height:36px;background:var(--bg-page);color:var(--ink-primary);border:1px solid var(--lavender);border-radius:50%;font-size:22px;cursor:pointer}
-@media(max-width:680px){
-.site-header,.container {padding-inline:18px}
-.header-right .btn-release-dark,.download-table :is(th,td):nth-child(3),.download-table :is(th,td):nth-child(4){display:none}
-.feature-panel,.bento-tile{padding:12px;min-height:auto}
-.download-row td,.download-table th{padding-right:8px}
-.btn-download{padding:6px 9px}
-.hero-section{padding:90px 0 56px}
-.spotlight-section{padding-top:36px}
-.app-window{margin-inline:18px}
-.hero-actions {flex-wrap:wrap}
-}
-.theme-switch {cursor:pointer}
-.theme-switch .nav-pill {display:block;position:absolute;inset:auto 14px 14px auto;transform:none;color:var(--ink-primary);background:var(--bg-page);padding:8px 14px}
-.tour {position:relative;z-index:2;display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin:-48px auto 80px}
-.tour button {font:500 14px var(--font-sans);cursor:pointer;color:var(--ink-body);border:1px solid var(--line-window);border-radius:8px;background:var(--bg-panel);padding:10px 16px}
-.tour button[aria-pressed=true],.tour button:hover {color:var(--lavender-light);background:var(--lavender-fill);border-color:var(--lavender-deep)}
-  .try-rule{margin-top:28px;max-width:340px;font:14px/1.55 var(--font-sans);color:var(--ink-secondary)}
-  .try-rule input{display:block;width:100%;font:14px var(--font-mono);color:var(--lavender-light);background:var(--bg-panel);border:1px solid var(--bg-wash);border-radius:8px;padding:12px;margin:10px 0}
-  .try-rule ul{list-style:none}
-  .try-rule li{padding:6px 0;color:var(--ink-body)}
-  .try-rule li::before{display:inline-block;width:22px;content:"\2013"}
-  .try-rule li.matches{color:var(--ink-primary)}
-  .try-rule li.matches::before{color:var(--lavender-light);content:"\2713"}
-  .try-rule button{border:0;background:none;color:var(--lavender-light);font:13px var(--font-mono);cursor:pointer;margin-top:12px}
-</style></head>
+</head>
 <body>
 
   <!-- Header -->
   <header class="site-header">
     <div class="header-left">
-<img width="24" height="24" src="logo-small.svg" alt="">
-
+      <img width="24" height="24" src="logo-small.svg" alt="">
       <span class="wordmark">Bareed</span>
     </div>
 
     <nav class="nav-pill" aria-label="Primary">
+      <a href="#why">Why Bareed</a>
       <a href="#features">Features</a>
       <a href="#download">Download</a>
     </nav>
 
     <div class="header-right">
-      <a href="https://github.com/Hamza-Labs-Core/Bareed/releases/tag/v0.6.29" class="btn-release btn-release-light">
+      <a href="ar/" hreflang="ar" lang="ar" class="btn-release btn-release-light lang-switch">العربية</a>
+      <a href="https://github.com/Hamza-Labs-Core/Bareed/releases/tag/v0.6.30" class="btn-release btn-release-light">
         <span class="status-dot dot-stable"></span>
-<span class="release-label">Preview</span>
-        <span class="mono-tag">v0.6.29</span>
+        <span class="release-label">Preview</span>
+        <span class="mono-tag">v0.6.30</span>
       </a>
-<a href="https://github.com/Hamza-Labs-Core/Bareed" class="btn-release btn-release-dark">GitHub</a>
-
+      <a href="https://github.com/Hamza-Labs-Core/Bareed" class="btn-release btn-release-dark">GitHub</a>
     </div>
   </header>
 
@@ -896,18 +55,18 @@
         <h1 class="hero-title">Your mail, your machine.</h1>
       </div>
 
-      <p class="hero-subtitle">A desktop inbox for Windows, macOS and Linux. Search and sort your mail even when you're offline.</p>
+      <p class="hero-subtitle">A desktop mail and calendar app for Windows, macOS and Linux. Outlook.com, Microsoft 365, Gmail, Proton and any IMAP mailbox, in English or Arabic.</p>
 
       <div class="hero-actions">
-        <a href="#features" class="hero-btn hero-btn-light">
-          <span>See Features</span>
+        <a href="#why" class="hero-btn hero-btn-light">
+          <span>Why Bareed</span>
           <svg class="chevron-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="9 18 15 12 9 6"/>
           </svg>
         </a>
         <a href="#download" class="hero-btn hero-btn-dark">
           <span class="status-dot dot-beta"></span>
-          <span>Download v0.6.29</span>
+          <span>Download v0.6.30</span>
         </a>
       </div>
     </div>
@@ -916,28 +75,96 @@
   <!-- Application Window -->
   <section class="spotlight-section" aria-label="Bareed application preview">
     <div class="spotlight-glow"></div>
-<button class="shot app-window" aria-label="Enlarge Bareed inbox in dark mode" style="aspect-ratio:1770/1110"><img loading="eager" src="inbox.png" alt="Bareed inbox in dark mode" style="width:100.0000%;left:0.0000%;top:0.0000%"></button>
-
+    <button class="shot app-window" data-enlarge="Enlarge {}" aria-label="Enlarge Bareed inbox in dark mode" style="aspect-ratio:1770/1110"><img loading="eager" src="inbox.png" alt="Bareed inbox in dark mode" style="width:100%;left:0;top:0"></button>
   </section>
 
   <nav class="tour container" aria-label="Explore Bareed screenshots">
-    <button data-shot="inbox" aria-pressed="true">Inbox</button>
-    <button data-shot="rules" aria-pressed="false">Wildcard rules</button>
-    <button data-shot="search" aria-pressed="false">Search</button>
-    <button data-shot="accounts" aria-pressed="false">Accounts</button>
+    <button data-shot="inbox.png" data-alt="Bareed inbox in dark mode" aria-pressed="true">Inbox</button>
+    <button data-shot="reading.png" data-alt="A junk message with its pictures held back and a compact info bar" aria-pressed="false">Picture privacy</button>
+    <button data-shot="calendar.png" data-alt="Calendar month view with the day's agenda" aria-pressed="false">Calendar</button>
+    <button data-shot="rules.png" data-alt="Rules with subject wildcards" aria-pressed="false">Rules</button>
+    <button data-shot="search.png" data-alt="Search with the filter row" aria-pressed="false">Search</button>
+    <button data-shot="settings.png" data-alt="Settings: accounts, appearance, sync and privacy" aria-pressed="false">Settings</button>
+    <button data-shot="inbox-ar.png" data-alt="Bareed in Arabic, laid out right to left" aria-pressed="false" lang="ar">العربية</button>
   </nav>
+
   <!-- Intro Statement -->
   <section class="intro-section container">
     <p class="intro-copy">
-<span class="intro-lead">Mail rules that work offline.</span> Bareed files cached messages on your computer and sends the changes to your mail provider when you reconnect.
+      <span class="intro-lead">The Outlook you know, on your own terms.</span> Bareed keeps your mail on your computer, encrypted, and sends your changes to your mail provider when you reconnect.
     </p>
   </section>
 
+  <!-- Why Bareed -->
+  <section id="why" class="feature-chapter container">
+    <div class="feature-text">
+      <h2 class="feature-headline">Pictures load.<br>Unless there's<br>a reason.</h2>
+      <p class="feature-body">Bareed shows everyday mail as it was sent. It holds pictures back only on real evidence: the message is junk, you blocked the sender, your provider says it failed its sender checks, or a link or name pretends to be someone else. A slim info bar says why, with its actions at the side.</p>
+      <p class="feature-body">Prefer to ask first? Turn on <em>Ask before downloading pictures</em> in Settings.</p>
+    </div>
+    <div class="feature-panel">
+      <button class="shot" aria-label="Enlarge the junk info bar" style="aspect-ratio:852/345"><img loading="lazy" src="reading.png" alt="A junk message with pictures and links disabled and a Not junk action" style="width:207.7465%;left:-107.7465%;top:-36.2319%"></button>
+    </div>
+  </section>
+
+  <section class="why-section container" aria-labelledby="further">
+    <h2 id="further" class="feature-headline">Where Bareed<br>goes further.</h2>
+    <div class="why-grid">
+      <article class="why-card">
+        <span class="tag">Security</span>
+        <h3>Sender checks that can't be faked</h3>
+        <p>Bareed trusts only the sender-check results your own mail provider's servers added. It looks through Microsoft Safe Links and Google redirect links before it checks a message for impersonation.</p>
+      </article>
+      <article class="why-card">
+        <span class="tag">Gmail</span>
+        <h3>Archive that really archives</h3>
+        <p>In Gmail, Archive moves mail out of the Inbox into All Mail, which removes the Inbox label. It works from Starred and other labels too, and rules that file to All Mail archive.</p>
+      </article>
+      <article class="why-card">
+        <span class="tag">Proton</span>
+        <h3>Proton Mail, signed in directly</h3>
+        <p>Sign in to Proton without the Bridge app (preview). Bareed decrypts and verifies your mail on your computer and sends end-to-end encrypted mail to Proton users. Proton Mail Bridge still works too.</p>
+      </article>
+      <article class="why-card">
+        <span class="tag" lang="ar">العربية</span>
+        <h3>Arabic, right to left</h3>
+        <p>The whole app mirrors for Arabic. Mixed Arabic and English text lines up paragraph by paragraph, search finds Arabic words with or without diacritics, and the calendar can show Hijri (Umm al-Qura) dates.</p>
+      </article>
+      <article class="why-card">
+        <span class="tag">Offline</span>
+        <h3>Your mail stays on your computer</h3>
+        <p>Messages and sign-ins are stored encrypted, with the key protected by your operating system. Search and rules run locally, so cached mail is there in airplane mode.</p>
+      </article>
+      <article class="why-card">
+        <span class="tag">Calendar</span>
+        <h3>Shifts that cross midnight</h3>
+        <p>Night shifts and late flights show on both days they touch. Repeating meetings respect cancelled and moved occurrences and keep the right time across daylight-saving changes.</p>
+      </article>
+    </div>
+  </section>
+
+  <!-- Everyday Outlook habits -->
+  <section class="why-section container" aria-labelledby="habits">
+    <h2 id="habits" class="feature-headline">Your Outlook<br>habits, kept.</h2>
+    <ul class="habits">
+      <li><strong>Focused Inbox.</strong> Focused and Other tabs. Outlook accounts follow Outlook's sorting; other accounts sort newsletters and automated mail locally.</li>
+      <li><strong>Sweep and Quick steps.</strong> Clear out a sender's mail, or mark, flag, reply and file in one click.</li>
+      <li><strong>Snooze and Send later.</strong> Mail comes back to the top of your Inbox when it's due. Scheduled Outlook mail sends on time even when Bareed is closed.</li>
+      <li><strong>Colour categories.</strong> Outlook's 25 colours, kept in sync with Outlook and searchable with <code>category:</code>.</li>
+      <li><strong>Flags, pins and Undo.</strong> Flag for today or next week, pin to the top, and undo recent moves, deletes and sweeps.</li>
+      <li><strong>Conversations.</strong> One row per conversation, with your replies from Sent included.</li>
+      <li><strong>Junk email.</strong> Block senders or whole domains, keep safe senders out of Junk, and report phishing.</li>
+      <li><strong>Outlook shortcuts.</strong> Ctrl+R, Ctrl+Shift+R, Ctrl+F, Ctrl+Enter and more, plus <code>from:</code>, <code>has:attachment</code> and date filters in search.</li>
+      <li><strong>Signatures and automatic replies.</strong> A signature per account, and out-of-office replies for Microsoft accounts.</li>
+      <li><strong>Safe attachments.</strong> Documents and pictures open in their usual app; programs and macro files can only be saved.</li>
+    </ul>
+  </section>
+
   <!-- Feature 1: Rules -->
-  <section id="features" class="feature-chapter container">
+  <section id="features" class="feature-chapter container" style="margin-top:112px">
     <div class="feature-text">
       <h2 class="feature-headline">Automate your<br>inbox with<br>local rules.</h2>
-<p class="feature-body">Use <code>*reservation*</code> to flag any subject containing that word. Match a single character with <code>?</code> or a whole phrase with <code>*</code>.</p>
+      <p class="feature-body">Use <code>*reservation*</code> to file any subject containing that word. Match a single character with <code>?</code> or any run of text with <code>*</code>, or match senders, recipients and categories exactly.</p>
       <div class="try-rule">
         <label for="pattern">Try a subject pattern</label>
         <input type="text" id="pattern" maxlength="100" value="*reservation*" autocomplete="off" spellcheck="false">
@@ -946,65 +173,72 @@
           <li>Invoice-07.pdf</li>
           <li>Lunch tomorrow?</li>
         </ul>
-        <button type="button" id="example">Try invoice-??.pdf</button>
+        <button type="button" id="example" data-pattern="invoice-??.pdf" data-label="Try {}" data-yes="matches" data-no="no match">Try invoice-??.pdf</button>
       </div>
     </div>
 
     <div class="feature-panel">
-<button class="shot" aria-label="Enlarge Subject wildcard rule and flag action" style="aspect-ratio:870/570"><img loading="lazy" src="rules.png" alt="Subject wildcard rule and flag action" style="width:203.4483%;left:-51.7241%;top:-28.7719%"></button>
-
+      <button class="shot" aria-label="Enlarge rules with subject wildcards" style="aspect-ratio:960/560"><img loading="lazy" src="rules.png" alt="Rules list with a subject wildcard rule that moves mail to Travel" style="width:184.375%;left:-9.375%;top:-29.4643%"></button>
     </div>
   </section>
 
   <!-- Feature 2: Search -->
   <section class="feature-chapter reversed container">
     <div class="feature-panel">
-<button class="shot" aria-label="Enlarge Reservation search results" style="aspect-ratio:846/486"><img loading="lazy" src="search.png" alt="Reservation search results" style="width:209.2199%;left:-49.0544%;top:0.0000%"></button>
-
+      <button class="shot" aria-label="Enlarge search with filters" style="aspect-ratio:900/520"><img loading="lazy" src="search.png" alt="Search for reservation with the filter row" style="width:196.6667%;left:-45.5556%;top:0"></button>
     </div>
 
     <div class="feature-text">
-<h2 class="feature-headline">Find a booking<br>before you land.</h2><p class="feature-body">Search the current folder by subject or sender. Cached results are available even in airplane mode.</p>
-
+      <h2 class="feature-headline">Find a booking<br>before you land.</h2>
+      <p class="feature-body">Search this folder or all folders, and narrow it down with Unread, Flagged, Attachments, From, To, Subject and dates. Cached mail is searchable even in airplane mode.</p>
     </div>
   </section>
 
   <!-- Calendar -->
   <section class="accounts-section container">
-    <h2 class="feature-headline">A real calendar.<br>Month at a glance.</h2>
-<p class="feature-body">Month grid, today marker and a day agenda. Night shifts and late flights show on both days they touch, and Outlook recurring meetings expand into their occurrences.</p>
+    <h2 class="feature-headline">A real calendar.<br>Five ways to see it.</h2>
+    <p class="feature-body">Day, Work week, Week, Month and Agenda, with every Outlook calendar in its own colour. Answer invitations, set reminders and print a day or a week.</p>
     <div class="bento-grid">
-<article class="bento-tile" style="grid-column:1/-1"><button class="shot" aria-label="Enlarge Month view with agenda" style="aspect-ratio:1180/740"><img loading="lazy" src="calendar.png" alt="Bareed calendar month view with a day agenda" style="width:100%;left:0;top:0"></button><h3 class="card-title">Month view with agenda</h3></article>
+      <article class="bento-tile" style="grid-column:1/-1"><button class="shot" aria-label="Enlarge month view with agenda" style="aspect-ratio:1770/1110"><img loading="lazy" src="calendar.png" alt="Bareed calendar month view with the day's agenda" style="width:100%;left:0;top:0"></button><h3 class="card-title">Month view with the day's agenda</h3></article>
+      <article class="bento-tile" style="grid-column:1/-1"><button class="shot" aria-label="Enlarge Arabic calendar with Hijri dates" style="aspect-ratio:1770/1110"><img loading="lazy" src="calendar-ar.png" alt="Arabic calendar, week starting Sunday, with Hijri dates beside each day" style="width:100%;left:0;top:0"></button><h3 class="card-title">In Arabic: weeks start on Sunday, with optional Hijri dates</h3></article>
     </div>
   </section>
 
   <!-- Accounts -->
   <section class="accounts-section container">
     <h2 class="feature-headline">Multiple accounts.<br>One calm workspace.</h2>
-<p class="feature-body">Type your email address and Bareed finds the setup: Microsoft sign-in for Outlook.com and Hotmail, Google sign-in for Gmail, built-in settings for iCloud, Yahoo, Proton and more, and automatic lookup for everything else. Each account keeps its own folders, rules and pending changes.</p>
-<p class="feature-body">When you add a Gmail account, Google asks you to let Bareed read, send and organize your Gmail. Bareed uses that access only to show and manage your mail on your computer: your mail and Google sign-in stay on your device and are never sent to us. Bareed’s use of information received from Google APIs follows the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements. See the <a href="https://bareed.hamzalabs.dev/privacy">privacy policy</a>.</p>
+    <p class="feature-body">Type your email address and Bareed finds the setup: Microsoft sign-in for Outlook.com and Microsoft 365, Google sign-in for Gmail, Proton sign-in or Proton Mail Bridge, built-in settings for iCloud, Yahoo and more, and automatic lookup for everything else. Each account keeps its own folders, rules and pending changes.</p>
+    <p class="feature-body">When you add a Gmail account, Google asks you to let Bareed read, send and organize your Gmail. Bareed uses that access only to show and manage your mail on your computer: your mail and Google sign-in stay on your device and are never sent to us. Bareed’s use of information received from Google APIs follows the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements. See the <a href="https://bareed.hamzalabs.dev/privacy">privacy policy</a>.</p>
 
     <div class="bento-grid">
-<article class="bento-tile"><button class="shot" aria-label="Enlarge Start with your email address" style="aspect-ratio:870/450"><img loading="lazy" src="account-setup.png" alt="Gmail detected: only the app password is needed" style="width:100%;left:0;top:0"></button><h3 class="card-title">Start with your email address</h3></article>
-      <article class="bento-tile"><button class="shot" aria-label="Enlarge Settings in one place" style="aspect-ratio:880/704"><img loading="lazy" src="settings.png" alt="Settings: accounts, appearance, sync and updates" style="width:100%;left:0;top:0"></button><h3 class="card-title">Settings in one place</h3></article>
-      <article class="bento-tile"><button class="shot" aria-label="Enlarge Read and reply" style="aspect-ratio:852/465"><img loading="lazy" src="reading.png" alt="Read and reply" style="width:207.7465%;left:-107.7465%;top:-12.4731%"></button><h3 class="card-title">Read and reply</h3></article>
-      <article class="bento-tile"><button class="shot" aria-label="Enlarge Scan the message list" style="aspect-ratio:489/267"><img loading="lazy" src="inbox.png" alt="Scan the message list" style="width:361.9632%;left:-85.0716%;top:-22.0974%"></button><h3 class="card-title">Scan the message list</h3></article>
+      <article class="bento-tile"><button class="shot" aria-label="Enlarge start with your email address" style="aspect-ratio:868/358"><img loading="lazy" src="account-setup.png" alt="Add account: enter your email address and Bareed finds the right settings" style="width:100%;left:0;top:0"></button><h3 class="card-title">Start with your email address</h3></article>
+      <article class="bento-tile"><button class="shot" aria-label="Enlarge settings in one place" style="aspect-ratio:1770/1110"><img loading="lazy" src="settings.png" alt="Settings: accounts, appearance, sync and privacy" style="width:100%;left:0;top:0"></button><h3 class="card-title">Settings in one place</h3></article>
+    </div>
+  </section>
 
+  <!-- Arabic -->
+  <section class="accounts-section container" lang="ar" dir="rtl" aria-labelledby="arabic">
+    <h2 id="arabic" class="feature-headline">بريد بالعربية.<br>من اليمين إلى اليسار.</h2>
+    <p class="feature-body">واجهة عربية كاملة تنعكس من اليمين إلى اليسار، مع خط Noto Sans Arabic المضمّن والتاريخ الهجري (أم القرى) في التقويم.</p>
+    <p class="lang-note"><a href="ar/" hreflang="ar">اقرأ هذه الصفحة بالعربية</a></p>
+    <div class="bento-grid">
+      <article class="bento-tile" style="grid-column:1/-1"><button class="shot" aria-label="Enlarge Bareed in Arabic" style="aspect-ratio:1770/1110"><img loading="lazy" src="inbox-ar.png" alt="Bareed in Arabic: folders on the right, mixed Arabic and English mail" style="width:100%;left:0;top:0"></button><h3 class="card-title" lang="en" dir="ltr">Choose English, Arabic or your system's language in Settings → Language.</h3></article>
     </div>
   </section>
 
   <!-- Themes -->
   <section class="themes-section container">
     <h2 class="feature-headline">After dark.<br>At first light.</h2>
-<p class="feature-body">Switch the preview to light mode. In Bareed, you can also follow your system settings.</p>
+    <p class="feature-body">Switch the preview to light mode. In Bareed, you can also follow your system settings.</p>
 
     <div class="themes-grid">
-<button class="shot folder-view" aria-label="Enlarge folders and inbox" style="aspect-ratio:853/550"><img loading="lazy" src="inbox.png" alt="Folders and inbox" style="width:207.5029%;left:-7.5029%;top:-10.7273%"></button>
-<button class="shot theme-switch" aria-label="Show light reading pane" aria-pressed="false" style="aspect-ratio:853/550">
-  <img loading="lazy" src="inbox.png" alt="Dark reading pane" style="width:207.5029%;left:-107.5029%;top:-10.7273%">
-  <span class="nav-pill">Show light mode</span>
-</button>
-
+      <button class="shot folder-view" aria-label="Enlarge folders and inbox" style="aspect-ratio:853/550"><img loading="lazy" src="inbox.png" alt="Folders and inbox" style="width:207.5029%;left:-7.5029%;top:-10.7273%"></button>
+      <button class="shot theme-switch" aria-label="Show light reading pane" aria-pressed="false" style="aspect-ratio:853/550"
+        data-light-src="inbox-light.png" data-dark-src="inbox.png" data-light-alt="Light reading pane" data-dark-alt="Dark reading pane"
+        data-to-dark="Show dark mode" data-to-light="Show light mode" data-to-dark-label="Show dark reading pane" data-to-light-label="Show light reading pane">
+        <img loading="lazy" src="inbox.png" alt="Dark reading pane" style="width:207.5029%;left:-107.5029%;top:-10.7273%">
+        <span class="nav-pill">Show light mode</span>
+      </button>
     </div>
   </section>
 
@@ -1019,7 +253,7 @@
           <tr>
             <th>Platform</th>
             <th>Architecture</th>
-<th>Setup</th>
+            <th>Setup</th>
             <th>Availability</th>
             <th>Download</th>
           </tr>
@@ -1028,7 +262,7 @@
           <tr class="download-row">
             <td>Windows</td>
             <td>x64</td>
-<td>EXE</td>
+            <td>EXE</td>
             <td>
               <span class="status-pill-btn">
                 <span class="status-dot dot-stable"></span>
@@ -1036,13 +270,13 @@
               </span>
             </td>
             <td>
-              <a href="https://github.com/Hamza-Labs-Core/Bareed/releases/download/v0.6.29/BareedSetup-0.6.29-windows-x64.exe" class="btn-download">Download</a>
+              <a href="https://github.com/Hamza-Labs-Core/Bareed/releases/download/v0.6.30/BareedSetup-0.6.30-windows-x64.exe" class="btn-download">Download</a>
             </td>
           </tr>
           <tr class="download-row">
             <td>Linux</td>
-<td>x64</td>
-<td>tar.gz</td>
+            <td>x64</td>
+            <td>tar.gz</td>
             <td>
               <span class="status-pill-btn">
                 <span class="status-dot dot-stable"></span>
@@ -1050,13 +284,13 @@
               </span>
             </td>
             <td>
-              <a href="https://github.com/Hamza-Labs-Core/Bareed/releases/download/v0.6.29/BareedSetup-0.6.29-linux-x64.tar.gz" class="btn-download">Download</a>
+              <a href="https://github.com/Hamza-Labs-Core/Bareed/releases/download/v0.6.30/BareedSetup-0.6.30-linux-x64.tar.gz" class="btn-download">Download</a>
             </td>
           </tr>
           <tr class="download-row">
             <td>macOS</td>
             <td>Apple Silicon</td>
-<td>tar.gz</td>
+            <td>tar.gz</td>
             <td>
               <span class="status-pill-btn">
                 <span class="status-dot dot-beta"></span>
@@ -1064,7 +298,7 @@
               </span>
             </td>
             <td>
-              <a href="https://github.com/Hamza-Labs-Core/Bareed/releases/download/v0.6.29/BareedSetup-0.6.29-macos-arm64.tar.gz" class="btn-download">Download</a>
+              <a href="https://github.com/Hamza-Labs-Core/Bareed/releases/download/v0.6.30/BareedSetup-0.6.30-macos-arm64.tar.gz" class="btn-download">Download</a>
             </td>
           </tr>
         </tbody>
@@ -1080,91 +314,57 @@
       <div class="faq-item">
         <button class="faq-trigger" aria-expanded="false">
           <span>Is Bareed free?</span>
-          <span class="faq-plus">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
-              <line x1="12" y1="5" x2="12" y2="19"/>
-              <line x1="5" y1="12" x2="19" y2="12"/>
-            </svg>
-          </span>
+          <span class="faq-plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
         </button>
-        <div class="faq-answer">
-<div class="faq-answer-inner">Yes. The public preview is free to download from GitHub.</div>
-        </div>
+        <div class="faq-answer"><div class="faq-answer-inner">Yes. The public preview is free to download from GitHub.</div></div>
       </div>
 
       <div class="faq-item">
         <button class="faq-trigger" aria-expanded="false">
           <span>Which email providers are supported?</span>
-          <span class="faq-plus">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
-              <line x1="12" y1="5" x2="12" y2="19"/>
-              <line x1="5" y1="12" x2="19" y2="12"/>
-            </svg>
-          </span>
+          <span class="faq-plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
         </button>
-        <div class="faq-answer">
-<div class="faq-answer-inner">Outlook.com, Proton Mail through Bridge, and IMAP/SMTP adapters are in testing. Each Microsoft 365 Family member connects separately.</div>
-        </div>
+        <div class="faq-answer"><div class="faq-answer-inner">Outlook.com and Microsoft 365 with Microsoft sign-in, Gmail and Google Workspace with Google sign-in or an app password, Proton Mail directly (preview) or through Proton Mail Bridge, and any IMAP and SMTP mailbox, such as iCloud or Yahoo. While Google reviews Bareed, Google sign-in works only for invited test accounts; everyone else can add Gmail with an app password. Each Microsoft 365 Family member connects separately.</div></div>
+      </div>
+
+      <div class="faq-item">
+        <button class="faq-trigger" aria-expanded="false">
+          <span>Which languages does Bareed speak?</span>
+          <span class="faq-plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
+        </button>
+        <div class="faq-answer"><div class="faq-answer-inner">English and Arabic. Bareed follows your operating system's language, or you can choose one in Settings → Language. Each paragraph of a message shows in its own direction, so mixed Arabic and English reads naturally.</div></div>
       </div>
 
       <div class="faq-item">
         <button class="faq-trigger" aria-expanded="false">
           <span>Do I need to install anything else?</span>
-          <span class="faq-plus">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
-              <line x1="12" y1="5" x2="12" y2="19"/>
-              <line x1="5" y1="12" x2="19" y2="12"/>
-            </svg>
-          </span>
+          <span class="faq-plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
         </button>
-        <div class="faq-answer">
-<div class="faq-answer-inner">No. Bareed is one program: install it, choose Add account and enter your email address. Calendar, People and Tasks work on your computer right away, even before you add a mailbox.</div>
-        </div>
+        <div class="faq-answer"><div class="faq-answer-inner">No. Bareed is one program: install it, choose Add account and enter your email address. Calendar, People and Tasks work on your computer right away, even before you add a mailbox.</div></div>
       </div>
 
       <div class="faq-item">
         <button class="faq-trigger" aria-expanded="false">
           <span>Is my email data sent to any server?</span>
-          <span class="faq-plus">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
-              <line x1="12" y1="5" x2="12" y2="19"/>
-              <line x1="5" y1="12" x2="19" y2="12"/>
-            </svg>
-          </span>
+          <span class="faq-plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
         </button>
-        <div class="faq-answer">
-<div class="faq-answer-inner">Bareed connects directly to your mail provider for synchronization and delivery. The local message cache is encrypted. Search and rules run on your computer.</div>
-        </div>
+        <div class="faq-answer"><div class="faq-answer-inner">Only to your own mail provider. Bareed connects directly to it for synchronization and delivery, keeps its local copy encrypted, and runs search and rules on your computer. It has no analytics or tracking. See the <a href="https://bareed.hamzalabs.dev/privacy">privacy statement</a>.</div></div>
       </div>
 
       <div class="faq-item">
         <button class="faq-trigger" aria-expanded="false">
           <span>Can I use multiple email accounts?</span>
-          <span class="faq-plus">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
-              <line x1="12" y1="5" x2="12" y2="19"/>
-              <line x1="5" y1="12" x2="19" y2="12"/>
-            </svg>
-          </span>
+          <span class="faq-plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
         </button>
-        <div class="faq-answer">
-          <div class="faq-answer-inner">Yes. You can add multiple mailboxes and switch between them in one unified workspace.</div>
-        </div>
+        <div class="faq-answer"><div class="faq-answer-inner">Yes. You can add multiple mailboxes and switch between them in one unified workspace.</div></div>
       </div>
 
       <div class="faq-item">
         <button class="faq-trigger" aria-expanded="false">
           <span>What operating systems are supported?</span>
-          <span class="faq-plus">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
-              <line x1="12" y1="5" x2="12" y2="19"/>
-              <line x1="5" y1="12" x2="19" y2="12"/>
-            </svg>
-          </span>
+          <span class="faq-plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></span>
         </button>
-        <div class="faq-answer">
-<div class="faq-answer-inner">Windows x64, Ubuntu 24.04 x64 and macOS on Apple Silicon. Linux needs GTK 3, an unlocked Secret Service keyring and AppIndicator support. The Windows build is unsigned and the Mac preview is not notarized.</div>
-        </div>
+        <div class="faq-answer"><div class="faq-answer-inner">Windows x64, Ubuntu 24.04 x64 and macOS on Apple Silicon. Linux needs GTK 3, an unlocked Secret Service keyring and AppIndicator support. The Windows build is unsigned and the Mac preview is not notarized.</div></div>
       </div>
     </div>
   </section>
@@ -1172,11 +372,11 @@
   <!-- Footer -->
   <footer class="site-footer container">
     <div class="footer-left">
-<img width="24" height="24" src="logo-small.svg" alt="">
-
+      <img width="24" height="24" src="logo-small.svg" alt="">
       <span>Bareed — A local-first mail client.</span>
       <a href="https://bareed.hamzalabs.dev/privacy">Privacy Policy</a>
       <a href="https://bareed.hamzalabs.dev/terms">Terms of Service</a>
+      <a href="ar/" hreflang="ar" lang="ar">العربية</a>
     </div>
 
     <div class="footer-right">
@@ -1191,116 +391,8 @@
   </footer>
 
 <dialog id="viewer" aria-label="Screenshot viewer">
-<button type="button" aria-label="Close screenshot">?</button><img alt="">
+<button type="button" aria-label="Close screenshot">&times;</button><img alt="">
 </dialog>
-<script>
-const pattern = document.getElementById('pattern');
-const example = document.getElementById('example');
-// Use bounded wildcard matching so entered patterns never become regular expressions.
-function matchesSubject(value, glob) {
-  const text = Array.from(value.toLowerCase());
-  let row = [true, ...text.map(() => false)];
-  for (const token of glob.trim().toLowerCase()) {
-    const next = [token === '*' && row[0]];
-    text.forEach((letter, i) => {
-      next.push(token === '*' ? next[i] || row[i + 1] : row[i] && (token === '?' || token === letter));
-    });
-    row = next;
-  }
-  return row[text.length];
-}
-function showMatches() {
-  document.querySelectorAll('.try-rule li').forEach(item => {
-    const match = matchesSubject(item.textContent, pattern.value);
-    item.classList.toggle('matches', match);
-    item.setAttribute('aria-label', item.textContent + (match ? ', matches' : ', no match'));
-  });
-}
-pattern.addEventListener('input', showMatches);
-example.onclick = () => {
-  pattern.value = pattern.value === 'invoice-??.pdf' ? '*reservation*' : 'invoice-??.pdf';
-  example.textContent = pattern.value === 'invoice-??.pdf' ? 'Try *reservation*' : 'Try invoice-??.pdf';
-  showMatches();
-};
-showMatches();
-const viewer = document.getElementById('viewer');
-const spotlight = document.querySelector('.app-window');
-const tabs = document.querySelectorAll('.tour button');
-tabs.forEach(tab => {
-  tab.onclick = () => {
-    tabs.forEach(item => item.setAttribute('aria-pressed', String(tab === item)));
-    const image = spotlight.querySelector('img');
-    image.src = tab.dataset.shot + '.png';
-    image.alt = 'Bareed ' + tab.textContent;
-    spotlight.setAttribute('aria-label', 'Enlarge ' + image.alt);
-    if (spotlight.getBoundingClientRect().top < 0) spotlight.scrollIntoView({block:'center'});
-  };
-});
-const themeSwitch = document.querySelector('.theme-switch');
-themeSwitch.onclick = () => {
-  const light = themeSwitch.getAttribute('aria-pressed') !== 'true';
-  const img = themeSwitch.querySelector('img');
-  img.src = light ? 'inbox-light.png' : 'inbox.png';
-  document.querySelector('.folder-view img').src = img.src;
-  img.alt = light ? 'Light reading pane' : 'Dark reading pane';
-  themeSwitch.setAttribute('aria-pressed', String(light));
-  themeSwitch.setAttribute('aria-label', light ? 'Show dark reading pane' : 'Show light reading pane');
-  themeSwitch.querySelector('span').textContent = light ? 'Show dark mode' : 'Show light mode';
-};
-document.querySelectorAll('.shot:not(.theme-switch)').forEach(button => {
-  button.onclick = () => {
-    const source = button.querySelector('img');
-    const image = viewer.querySelector('img');
-    image.src = source.src;
-    image.alt = source.alt;
-    viewer.showModal();
-  };
-});
-viewer.onclick = () => viewer.close();
-</script><script>
-  (function () {
-    // Scroll reveals
-    try {
-      const targets = document.querySelectorAll('.reveal-editor, .search-results, .bento-grid');
-      if ('IntersectionObserver' in window) {
-        const observer = new IntersectionObserver((entries, obs) => {
-          entries.forEach(entry => {
-            if (entry.isIntersecting) {
-              entry.target.classList.add('in-view');
-              obs.unobserve(entry.target);
-            }
-          });
-        }, { threshold: 0.2 });
-
-        targets.forEach(el => observer.observe(el));
-      } else {
-        targets.forEach(el => el.classList.add('in-view'));
-      }
-    } catch (e) {
-      document.querySelectorAll('.reveal-editor, .search-results, .bento-grid').forEach(el => {
-        el.classList.add('in-view');
-      });
-    }
-
-    // FAQ accordion
-    document.querySelectorAll('.faq-trigger').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const item = btn.closest('.faq-item');
-        const answer = item.querySelector('.faq-answer');
-        const isOpen = item.classList.contains('open');
-
-        if (isOpen) {
-          item.classList.remove('open');
-          btn.setAttribute('aria-expanded', 'false');
-          answer.style.maxHeight = null;
-        } else {
-          item.classList.add('open');
-          btn.setAttribute('aria-expanded', 'true');
-          answer.style.maxHeight = answer.scrollHeight + 'px';
-        }
-      });
-    });
-  })();
-</script>
+<script src="site.js"></script>
 </body>
 </html>

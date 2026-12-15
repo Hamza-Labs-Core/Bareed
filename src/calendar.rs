@@ -73,21 +73,18 @@ pub fn hex((r, g, b): (u8, u8, u8)) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 fn response_label(r: &str) -> &'static str {
+    use crate::i18n::tr;
     match r {
-        "accepted" => "Accepted",
-        "tentativelyAccepted" => "Tentative",
-        "declined" => "Declined",
-        "organizer" => "Organizer",
-        _ => "No response yet",
+        "accepted" => tr("Accepted"),
+        "tentativelyAccepted" => tr("Tentative"),
+        "declined" => tr("Declined"),
+        "organizer" => tr("Organizer"),
+        _ => tr("No response yet"),
     }
 }
 fn person(v: &Value) -> String {
     let (name, address) = (val(v, "/emailAddress/name"), val(v, "/emailAddress/address"));
-    match (name.trim().is_empty() || name.eq_ignore_ascii_case(&address), address.is_empty()) {
-        (true, _) => address,
-        (false, true) => name,
-        (false, false) => format!("{name} <{address}>"),
-    }
+    crate::bidi::format_person(&name, &address, crate::i18n::is_rtl())
 }
 /// JSON marker set on occurrences synthesized locally from a recurring master.
 pub const EXPANDED_MARKER: &str = "bareedExpanded";
@@ -117,30 +114,38 @@ pub fn is_invite(v: &Value) -> bool {
 }
 /// Organizer, the user's own response, attendees and reminder, one per line.
 pub fn details(v: &Value) -> String {
+    use crate::i18n::{tr, tr1, tr2};
     let mut lines = vec![];
     let calendar = val(v, "/calendarName");
     if !calendar.is_empty() {
-        lines.push(format!("Calendar: {calendar}"));
+        lines.push(tr1("Calendar: {}", &crate::bidi::safe_identity(&calendar)));
     }
     if v["isCancelled"] == true {
-        lines.push("This meeting was cancelled.".into());
+        lines.push(tr("This meeting was cancelled.").into());
     }
     if v["organizer"].is_object() {
-        lines.push(format!("Organizer: {}", person(&v["organizer"])));
+        lines.push(tr1("Organizer: {}", &person(&v["organizer"])));
     }
     if v["isOrganizer"] == false {
-        lines.push(format!("Your response: {}", response_label(&val(v, "/responseStatus/response"))));
+        lines.push(tr1("Your response: {}", &response_label(&val(v, "/responseStatus/response"))));
     }
     let attendees = v["attendees"].as_array().cloned().unwrap_or_default();
     if !attendees.is_empty() {
-        lines.push(format!("Attendees ({}):", attendees.len()));
+        lines.push(tr1("Attendees ({}):", &attendees.len()));
         for a in &attendees {
-            let optional = if a["type"] == "optional" { ", optional" } else { "" };
-            lines.push(format!("  {} · {}{optional}", person(a), response_label(&val(a, "/status/response"))));
+            let optional = if a["type"] == "optional" { tr(", optional") } else { "" };
+            lines.push(format!(
+                "  {}{}",
+                tr2("{} · {}", &person(a), &response_label(&val(a, "/status/response"))),
+                optional
+            ));
         }
     }
     if v["isReminderOn"] == true {
-        lines.push(format!("Reminder: {}", reminder_label(v["reminderMinutesBeforeStart"].as_i64().unwrap_or(0))));
+        lines.push(tr1(
+            "Reminder: {}",
+            &reminder_label(v["reminderMinutesBeforeStart"].as_i64().unwrap_or(0)),
+        ));
     }
     lines.join("\n")
 }
@@ -159,8 +164,8 @@ pub fn reminder_label(minutes: i64) -> String {
     REMINDERS
         .iter()
         .find(|r| r.1 == minutes)
-        .map(|r| r.0.to_owned())
-        .unwrap_or_else(|| format!("{minutes} minutes before"))
+        .map(|r| crate::i18n::tr(r.0).to_owned())
+        .unwrap_or_else(|| crate::i18n::tr1("{} minutes before", &minutes))
 }
 /// The form's reminder choice for an event: its own setting when it has one.
 pub fn reminder_choice(v: &Value) -> String {
@@ -178,9 +183,11 @@ pub fn attendee_line(v: &Value) -> String {
         .into_iter()
         .flatten()
         .filter_map(|a| {
-            let address = val(a, "/emailAddress/address");
+            let address = crate::bidi::strip_bidi_controls(&val(a, "/emailAddress/address"));
+            let address = address.trim().to_owned();
             (!address.is_empty()).then(|| {
-                let name = val(a, "/emailAddress/name");
+                let name = crate::bidi::strip_bidi_controls(&val(a, "/emailAddress/name"));
+                let name = name.trim();
                 if name.is_empty() || name.eq_ignore_ascii_case(&address) || name.contains([',', ';', '<', '>', '"', '@']) {
                     address
                 } else {
@@ -278,8 +285,7 @@ pub fn shift_month(date: NaiveDate, months: i32) -> NaiveDate {
         .unwrap_or(date)
 }
 pub fn grid_start(anchor: NaiveDate) -> NaiveDate {
-    let first = first_of_month(anchor);
-    first - Duration::days(first.weekday().num_days_from_monday() as i64)
+    week_start(first_of_month(anchor))
 }
 /// A viewer time zone able to convert between UTC instants and wall-clock times.
 trait ViewerTz {
@@ -376,8 +382,8 @@ fn event_in_viewer<V: ViewerTz>(tz: &V, v: Value) -> Option<Event> {
     };
     Some(Event {
         id: val(&v, "/id"),
-        subject: val(&v, "/subject"),
-        location: val(&v, "/location/displayName"),
+        subject: crate::bidi::strip_bidi_controls(&val(&v, "/subject")),
+        location: crate::bidi::strip_bidi_controls(&val(&v, "/location/displayName")),
         start,
         end,
         calendar: val(&v, "/calendarId"),
@@ -416,17 +422,19 @@ pub fn time_label(e: &Event, day: NaiveDate) -> String {
     let starts = e.start.date() == day;
     let ends = e.end.date() == day || (e.end.time() == NaiveTime::MIN && e.end.date() == day + Duration::days(1));
     match (starts, ends) {
-        _ if e.start.time() == NaiveTime::MIN
-            && e.end.time() == NaiveTime::MIN
-            && e.end > e.start =>
-        {
-            "All day".into()
+        _ if is_all_day(e) => {
+            crate::i18n::tr("All day").into()
         }
         (true, true) if e.end == e.start => e.start.format("%H:%M").to_string(),
         (true, true) => format!("{} – {}", e.start.format("%H:%M"), e.end.format("%H:%M")),
-        (true, false) => format!("{} – {}", e.start.format("%H:%M"), e.end.format("%a %H:%M")),
-        (false, true) => format!("Until {}", e.end.format("%H:%M")),
-        (false, false) => "All day (continues)".into(),
+        (true, false) => format!(
+            "{} – {} {}",
+            e.start.format("%H:%M"),
+            crate::i18n::weekday_short(e.end.weekday()),
+            e.end.format("%H:%M")
+        ),
+        (false, true) => crate::i18n::tr1("Until {}", &e.end.format("%H:%M")),
+        (false, false) => crate::i18n::tr("All day (continues)").into(),
     }
 }
 /// Visible event rows in one day cell; the rest are counted as "+N more".
@@ -506,8 +514,8 @@ pub fn layout(month: &Month) -> (Vec<Bar>, Vec<usize>) {
                 }
                 continue;
             }
-            let title = if e.subject.is_empty() { "(No title)" } else { &e.subject };
-            let timed = starts && e.start != e.end && time_label(e, e.start.date()) != "All day";
+            let title = if e.subject.is_empty() { crate::i18n::tr("(No title)") } else { &e.subject };
+            let timed = starts && e.start != e.end && !is_all_day(e);
             let text = if timed {
                 format!("{} {title}", e.start.format("%H:%M"))
             } else if !starts {
@@ -617,29 +625,38 @@ impl CalendarView {
         }
     }
     /// Steps `date` by `delta_days` for keyboard arrow navigation. In Work week
-    /// view, single-day steps skip weekends (`Fri + 1 -> Mon`, `Mon - 1 -> Fri`)
-    /// and multi-day steps snap into Mon–Fri.
+    /// view, single-day steps skip weekends (`Fri + 1 -> Mon` / `Mon - 1 -> Fri`
+    /// in English; `Thu + 1 -> Sun` / `Sun - 1 -> Thu` in Arabic) and multi-day
+    /// steps snap into the active language's 5-day work week.
     pub fn step_day(&self, date: NaiveDate, delta_days: i64) -> NaiveDate {
         if *self != Self::WorkWeek {
             return date + Duration::days(delta_days);
         }
         let base = snap_work_week(date);
+        let first = crate::i18n::first_weekday();
+        let last_work = if first == Weekday::Sun { Weekday::Thu } else { Weekday::Fri };
         match delta_days {
-            1 => match base.weekday() {
-                Weekday::Fri => base + Duration::days(3),
-                _ => base + Duration::days(1),
-            },
-            -1 => match base.weekday() {
-                Weekday::Mon => base - Duration::days(3),
-                _ => base - Duration::days(1),
-            },
+            1 => {
+                if base.weekday() == last_work {
+                    base + Duration::days(3)
+                } else {
+                    base + Duration::days(1)
+                }
+            }
+            -1 => {
+                if base.weekday() == first {
+                    base - Duration::days(3)
+                } else {
+                    base - Duration::days(1)
+                }
+            }
             d => snap_work_week(base + Duration::days(d)),
         }
     }
     /// Human-readable toolbar title showing the visible date range.
     pub fn title(&self, anchor: NaiveDate, agenda_days: u32) -> String {
         match self {
-            Self::Day => anchor.format("%-d %B %Y").to_string(),
+            Self::Day => crate::i18n::format_dmy(anchor),
             Self::WorkWeek => {
                 let mon = week_start(anchor);
                 format_range_title(mon, mon + Duration::days(4))
@@ -648,7 +665,7 @@ impl CalendarView {
                 let mon = week_start(anchor);
                 format_range_title(mon, mon + Duration::days(6))
             }
-            Self::Month => anchor.format("%B %Y").to_string(),
+            Self::Month => crate::i18n::format_month_year(anchor),
             Self::Agenda => {
                 let end_inc = anchor + Duration::days(agenda_days.max(1) as i64 - 1);
                 format_range_title(anchor, end_inc)
@@ -661,14 +678,28 @@ impl CalendarView {
 /// `"30 November – 6 December 2026"`, or `"28 December 2026 – 3 January 2027"`.
 pub fn format_range_title(start: NaiveDate, end_inclusive: NaiveDate) -> String {
     if start == end_inclusive {
-        return start.format("%-d %B %Y").to_string();
+        return crate::i18n::format_dmy(start);
     }
     if start.year() == end_inclusive.year() && start.month() == end_inclusive.month() {
-        format!("{}–{} {}", start.day(), end_inclusive.day(), end_inclusive.format("%B %Y"))
+        format!(
+            "{}–{} {}",
+            start.day(),
+            end_inclusive.day(),
+            crate::i18n::format_month_year(end_inclusive)
+        )
     } else if start.year() == end_inclusive.year() {
-        format!("{} – {}", start.format("%-d %B"), end_inclusive.format("%-d %B %Y"))
+        format!(
+            "{} {} – {}",
+            start.day(),
+            crate::i18n::month_name(start.month()),
+            crate::i18n::format_dmy(end_inclusive)
+        )
     } else {
-        format!("{} – {}", start.format("%-d %B %Y"), end_inclusive.format("%-d %B %Y"))
+        format!(
+            "{} – {}",
+            crate::i18n::format_dmy(start),
+            crate::i18n::format_dmy(end_inclusive)
+        )
     }
 }
 
@@ -695,35 +726,37 @@ pub fn sync_window_note(
     let sync_start = today - Duration::days(SYNC_WINDOW_BACK_DAYS);
     let sync_end_inc = today + Duration::days(SYNC_WINDOW_AHEAD_DAYS);
     let sync_end_exc = sync_end_inc + Duration::days(1);
-    let fmt = |d: NaiveDate| d.format("%-d %b %Y").to_string();
+    let fmt = |d: NaiveDate| format!("{} {} {}", d.day(), crate::i18n::month_short(d.month()), d.year());
     if vis_end <= sync_start || vis_start >= sync_end_exc {
-        Some(format!(
+        Some(crate::i18n::tr2(
             "Outside Outlook's synced window ({} – {}). Only recurring series and previously cached events are shown.",
-            fmt(sync_start),
-            fmt(sync_end_inc)
+            &fmt(sync_start),
+            &fmt(sync_end_inc),
         ))
     } else if vis_start < sync_start || vis_end > sync_end_exc {
-        Some(format!(
+        Some(crate::i18n::tr2(
             "Part of this range is outside Outlook's synced window ({} – {}). Events outside that window may not be shown.",
-            fmt(sync_start),
-            fmt(sync_end_inc)
+            &fmt(sync_start),
+            &fmt(sync_end_inc),
         ))
     } else {
         None
     }
 }
 
-/// Monday of the ISO week containing `date`.
+/// First day of the week containing `date` (Sunday in Arabic, Monday in English).
 pub fn week_start(date: NaiveDate) -> NaiveDate {
-    date - Duration::days(date.weekday().num_days_from_monday() as i64)
+    week_start_on(date, crate::i18n::first_weekday())
 }
 
-/// Snaps Saturday or Sunday into Friday of the same Mon–Fri work week.
+/// Snaps weekend days into the last workday of the same 5-day work week
+/// (Sat/Sun -> Fri in English; Fri/Sat -> Thu in Arabic).
 pub fn snap_work_week(date: NaiveDate) -> NaiveDate {
-    match date.weekday() {
-        Weekday::Sat => date - Duration::days(1),
-        Weekday::Sun => date - Duration::days(2),
-        _ => date,
+    let offset = day_offset_from(date.weekday(), crate::i18n::first_weekday());
+    if offset >= 5 {
+        date - Duration::days(offset - 4)
+    } else {
+        date
     }
 }
 
@@ -1373,7 +1406,7 @@ fn range_in_viewer<V: ViewerTz>(
     let mini_end = mini_start + Duration::days(42);
     let mut mini_event_days = BTreeSet::new();
 
-    let query = query.trim().to_lowercase();
+    let query = crate::search::normalize(query.trim());
     let mut parsed = vec![];
     let mut explicit_occurrences: HashMap<String, Vec<ExplicitOccurrence>> = HashMap::new();
     for v in events {
@@ -1390,8 +1423,7 @@ fn range_in_viewer<V: ViewerTz>(
             }
         }
         if !query.is_empty()
-            && !format!("{} {}", e.subject, e.location)
-                .to_lowercase()
+            && !crate::search::normalize(&format!("{} {}", e.subject, e.location))
                 .contains(&query)
         {
             continue;
@@ -1572,7 +1604,7 @@ pub fn time_grid_layout(days: &[Day]) -> TimeGridLayout {
             used.resize_with(lane + 1, || vec![false; n_cols]);
         }
         used[lane][col..col + span].iter_mut().for_each(|u| *u = true);
-        let title = if e.subject.is_empty() { "(No title)" } else { &e.subject };
+        let title = if e.subject.is_empty() { crate::i18n::tr("(No title)") } else { &e.subject };
         let text = if !starts { format!("… {title}") } else { title.to_string() };
         all_day.push(AllDayBar {
             id: e.id.clone(),
@@ -1663,7 +1695,7 @@ pub fn time_grid_layout(days: &[Day]) -> TimeGridLayout {
                     span += 1;
                 }
                 let title = if e.subject.is_empty() {
-                    "(No title)".to_owned()
+                    crate::i18n::tr("(No title)").to_owned()
                 } else {
                     e.subject.clone()
                 };
@@ -1711,7 +1743,7 @@ pub fn agenda_groups(range: &CalendarRange, today: NaiveDate) -> Vec<AgendaGroup
         .filter(|d| !d.events.is_empty())
         .map(|d| AgendaGroup {
             date: d.date,
-            header: d.date.format("%A, %-d %B %Y").to_string(),
+            header: crate::i18n::format_accessible_date(d.date),
             is_today: d.date == today,
             events: d.events.clone(),
         })

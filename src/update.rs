@@ -5,6 +5,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use slint::ComponentHandle;
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs,
     io::{Read, Write},
@@ -12,6 +13,46 @@ use std::{
     process::Command,
     time::Duration,
 };
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum StatusState {
+    #[default]
+    Idle,
+    Checking,
+    Downloading,
+    Latest,
+    Available(String),
+    Closing,
+    Failed(String),
+}
+
+thread_local! {
+    static LAST_STATUS: RefCell<StatusState> = const { RefCell::new(StatusState::Idle) };
+}
+
+pub fn format_status(state: &StatusState) -> String {
+    match state {
+        StatusState::Idle => String::new(),
+        StatusState::Checking => crate::i18n::tr("Checking for updates...").to_owned(),
+        StatusState::Downloading => crate::i18n::tr("Downloading and verifying setup...").to_owned(),
+        StatusState::Latest => crate::i18n::tr("You have the latest version.").to_owned(),
+        StatusState::Available(v) => crate::i18n::tr1("Bareed {} is available.", v),
+        StatusState::Closing => crate::i18n::tr("Closing Bareed to finish the update...").to_owned(),
+        StatusState::Failed(e) => crate::i18n::tr1("Update failed. {}", e),
+    }
+}
+
+fn set_status_state(ui: &Desktop, state: StatusState) {
+    let text = format_status(&state);
+    LAST_STATUS.with(|s| *s.borrow_mut() = state);
+    ui.set_update_status(text.into());
+}
+
+/// Re-renders `update-status` in the active UI language after a live language switch.
+pub fn refresh_status(ui: &Desktop) {
+    let text = LAST_STATUS.with(|s| format_status(&s.borrow()));
+    ui.set_update_status(text.into());
+}
 
 /// Signed in CI with packaging/release.pub's key. Bareed 0.5.2 and earlier read
 /// update.json instead, which points them at a release whose setup upgrades them.
@@ -51,7 +92,7 @@ struct Update {
 }
 fn bytes<const N: usize>(s: &str) -> Result<[u8; N]> {
     if s.len() != 2 * N || !s.is_ascii() {
-        return Err("Malformed release signature".into());
+        return Err(crate::i18n::tr("Malformed release signature").into());
     }
     let mut out = [0; N];
     for (i, b) in out.iter_mut().enumerate() {
@@ -65,19 +106,19 @@ fn verify(data: &[u8], key: &VerifyingKey, current: &str) -> Result<Option<Updat
         envelope.body.as_bytes(),
         &Signature::from_bytes(&bytes(&envelope.signature)?),
     )
-    .map_err(|_| "Release signature rejected")?;
+    .map_err(|_| crate::i18n::tr("Release signature rejected"))?;
     let mut manifest: Manifest = serde_json::from_str(&envelope.body)?;
     let version = Version::parse(&manifest.version)?;
     if !version.pre.is_empty() || !version.build.is_empty() {
-        return Err("Invalid release version".into());
+        return Err(crate::i18n::tr("Invalid release version").into());
     }
     let asset = manifest
         .assets
         .remove(TARGET)
-        .ok_or("No build for this platform")?;
+        .ok_or(crate::i18n::tr("No build for this platform"))?;
     bytes::<32>(&asset.sha256)?;
     if !(1..=100 * 1024 * 1024).contains(&asset.size) {
-        return Err("Invalid installer size".into());
+        return Err(crate::i18n::tr("Invalid installer size").into());
     }
     Ok((version > Version::parse(current)?).then_some(Update { version, asset }))
 }
@@ -93,7 +134,7 @@ fn check() -> Result<Option<Update>> {
     let mut data = vec![];
     get(FEED, 15)?.take(65537).read_to_end(&mut data)?;
     if data.len() > 65536 {
-        return Err("Release information too large".into());
+        return Err(crate::i18n::tr("Release information too large").into());
     }
     verify(
         &data,
@@ -121,7 +162,7 @@ fn stage(reader: impl Read, asset: &Asset, folder: &std::path::Path) -> Result<t
         file.write_all(&buf[..n])?;
     }
     if count != asset.size || format!("{:x}", digest.finalize()) != asset.sha256 {
-        return Err("Installer verification failed".into());
+        return Err(crate::i18n::tr("Installer verification failed").into());
     }
     #[cfg(unix)]
     {
@@ -133,9 +174,9 @@ fn stage(reader: impl Read, asset: &Asset, folder: &std::path::Path) -> Result<t
     Ok(file.into_temp_path())
 }
 fn download(expected: &str, cache: PathBuf) -> Result<()> {
-    let release = check()?.ok_or("Release withdrawn. Check again.")?;
+    let release = check()?.ok_or(crate::i18n::tr("Release withdrawn. Check again."))?;
     if expected != release.version.to_string() {
-        return Err("Available version changed. Check again.".into());
+        return Err(crate::i18n::tr("Available version changed. Check again.").into());
     }
     let url=format!("https://github.com/Hamza-Labs-Core/Bareed/releases/download/v{expected}/BareedSetup-{expected}-{TARGET}{}",std::env::consts::EXE_SUFFIX);
     let path = stage(get(&url, 180)?, &release.asset, &cache)?;
@@ -186,13 +227,13 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf) {
         let weak = weak.clone();
         let cache = cache.clone();
         ui.set_update_busy(true);
-        ui.set_update_status(
+        set_status_state(
+            &ui,
             if install {
-                "Downloading and verifying setup..."
+                StatusState::Downloading
             } else {
-                "Checking for updates..."
-            }
-            .into(),
+                StatusState::Checking
+            },
         );
         std::thread::spawn(move || {
             let result = if install {
@@ -203,25 +244,25 @@ pub fn bind(ui: &Desktop, installed: bool, profile: PathBuf) {
             .map_err(|e| e.to_string());
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 ui.set_update_busy(false);
-                let message = match result {
+                let state = match result {
                     Err(e) => {
                         ui.set_available("".into());
-                        format!("Update failed. {e}")
+                        StatusState::Failed(e)
                     }
                     Ok(Some(u)) => {
                         ui.set_available(u.version.to_string().into());
-                        format!("Bareed {} is available.", u.version)
+                        StatusState::Available(u.version.to_string())
                     }
                     Ok(None) if install => {
                         ui.set_available("".into());
-                        "Closing Bareed to finish the update...".to_string()
+                        StatusState::Closing
                     }
                     Ok(None) => {
                         ui.set_available("".into());
-                        "You have the latest version.".to_string()
+                        StatusState::Latest
                     }
                 };
-                ui.set_update_status(message.into());
+                set_status_state(&ui, state);
             });
         });
     });

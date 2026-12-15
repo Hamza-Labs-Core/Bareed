@@ -11,7 +11,7 @@ use crate::{
     store::val,
     Result,
 };
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone};
+use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,7 @@ const PRINT_CSS: &str = r#"
 :root { color-scheme: light; }
 * { box-sizing: border-box; }
 body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Arabic", Tahoma, Roboto, Helvetica, Arial, sans-serif;
     color: #111;
     background: #fff;
     margin: 0;
@@ -66,10 +66,11 @@ table.headers {
     padding-bottom: 12px;
 }
 table.headers th {
-    text-align: left;
+    text-align: start;
     vertical-align: top;
     width: 90px;
-    padding: 3px 8px 3px 0;
+    padding-block: 3px;
+    padding-inline: 0 8px;
     color: #444;
     font-weight: 600;
     white-space: nowrap;
@@ -87,13 +88,13 @@ table.headers td {
     font-size: 13px;
 }
 .attachments strong { display: block; margin-bottom: 4px; color: #333; }
-.attachments ul { margin: 0; padding-left: 18px; }
+.attachments ul { margin: 0; padding-inline-start: 18px; }
 .body-content { margin-top: 14px; word-break: break-word; }
 .body-plain { white-space: pre-wrap; font-family: inherit; margin: 0; }
 .body-content blockquote {
-    border-left: 3px solid #ccc;
+    border-inline-start: 3px solid #ccc;
     margin: 8px 0;
-    padding-left: 12px;
+    padding-inline-start: 12px;
     color: #444;
 }
 .body-content table { border-collapse: collapse; max-width: 100%; }
@@ -125,16 +126,16 @@ table.headers td {
     margin: 0 0 8px 0;
     padding: 4px 8px;
     background: #f2f1f6;
-    border-left: 4px solid #3000ff;
+    border-inline-start: 4px solid #3000ff;
 }
-.empty-day { color: #666; font-style: italic; margin: 4px 0 8px 12px; }
+.empty-day { color: #666; font-style: italic; margin-block: 4px 8px; margin-inline: 12px 0; }
 table.schedule {
     width: 100%;
     border-collapse: collapse;
     margin-bottom: 6px;
 }
 table.schedule th, table.schedule td {
-    text-align: left;
+    text-align: start;
     vertical-align: top;
     padding: 6px 8px;
     border-bottom: 1px solid #e5e5e5;
@@ -169,11 +170,7 @@ pub fn escape_html(text: &str) -> String {
 fn format_person(v: &Value) -> String {
     let name = val(v, "/emailAddress/name");
     let address = val(v, "/emailAddress/address");
-    match (name.trim().is_empty() || name.eq_ignore_ascii_case(&address), address.is_empty()) {
-        (true, _) => address,
-        (false, true) => name,
-        (false, false) => format!("{name} <{address}>"),
-    }
+    crate::bidi::format_person(&name, &address, crate::i18n::is_rtl())
 }
 
 fn format_recipients(list: &Value) -> String {
@@ -194,18 +191,25 @@ where
         return String::new();
     }
     DateTime::parse_from_rfc3339(raw)
-        .map(|d| d.with_timezone(tz).format("%A, %B %-d, %Y %H:%M").to_string())
+        .map(|d| crate::i18n::format_sent_datetime(&d.with_timezone(tz)))
         .unwrap_or_else(|_| raw.to_owned())
 }
 
 fn wrap_document(title: &str, body_html: &str) -> String {
+    let lang = crate::i18n::current_lang();
+    let print_title = crate::i18n::tr("Bareed Print View");
+    let print_hint = crate::i18n::tr("Use Ctrl+P / ⌘P to print or save as PDF");
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+        "<!DOCTYPE html>\n<html lang=\"{}\" dir=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n\
 <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';\">\n\
 <title>{}</title>\n<style>{PRINT_CSS}</style>\n</head>\n<body>\n<div class=\"page\">\n\
-<div class=\"print-bar\"><span>Bareed Print View</span><span>Use Ctrl+P / ⌘P to print or save as PDF</span></div>\n\
+<div class=\"print-bar\"><span>{}</span><span>{}</span></div>\n\
 {body_html}\n</div>\n</body>\n</html>\n",
-        escape_html(title)
+        lang.code(),
+        lang.html_dir(),
+        escape_html(title),
+        escape_html(print_title),
+        escape_html(print_hint),
     )
 }
 
@@ -218,48 +222,54 @@ fn render_message_section<Tz: TimeZone>(tz: &Tz, msg: &Value, is_draft: bool) ->
 where
     Tz::Offset: std::fmt::Display,
 {
-    let subject = val(msg, "/subject");
+    let subject = crate::bidi::strip_bidi_controls(&val(msg, "/subject"));
     let display_subject = if subject.trim().is_empty() {
-        "(No subject)"
+        crate::i18n::tr("(No subject)")
     } else {
         subject.as_str()
     };
     let from = if is_draft {
-        val(msg, "/from")
+        crate::bidi::safe_recipient_list(&val(msg, "/from"))
     } else {
         format_person(&msg["from"])
     };
     let sent = format_sent_in(tz, &val(msg, "/receivedDateTime"));
     let to = if is_draft {
-        val(msg, "/to")
+        crate::bidi::safe_recipient_list(&val(msg, "/to"))
     } else {
         format_recipients(&msg["toRecipients"])
     };
     let cc = if is_draft {
-        val(msg, "/cc")
+        crate::bidi::safe_recipient_list(&val(msg, "/cc"))
     } else {
         format_recipients(&msg["ccRecipients"])
     };
     let bcc = if is_draft {
-        val(msg, "/bcc")
+        crate::bidi::safe_recipient_list(&val(msg, "/bcc"))
     } else {
         format_recipients(&msg["bccRecipients"])
     };
 
     let mut out = String::new();
     out.push_str("<table class=\"headers\">\n");
-    for (label, value) in [
-        ("From:", from.as_str()),
-        ("Sent:", sent.as_str()),
-        ("To:", to.as_str()),
-        ("Cc:", cc.as_str()),
-        ("Bcc:", bcc.as_str()),
-        ("Subject:", display_subject),
+    for (key, label, value) in [
+        ("From:", crate::i18n::tr("From:"), from.as_str()),
+        ("Sent:", crate::i18n::tr("Sent:"), sent.as_str()),
+        ("To:", crate::i18n::tr("To:"), to.as_str()),
+        ("Cc:", crate::i18n::tr("Cc:"), cc.as_str()),
+        ("Bcc:", crate::i18n::tr("Bcc:"), bcc.as_str()),
+        ("Subject:", crate::i18n::tr("Subject:"), display_subject),
     ] {
-        if !value.trim().is_empty() || label == "Subject:" {
+        if !value.trim().is_empty() || key == "Subject:" {
+            let td = if crate::i18n::is_rtl() || crate::bidi::has_rtl(value) {
+                "<td dir=\"auto\">"
+            } else {
+                "<td>"
+            };
             out.push_str(&format!(
-                "<tr><th>{}</th><td>{}</td></tr>\n",
-                label,
+                "<tr><th>{}</th>{}{}</td></tr>\n",
+                escape_html(label),
+                td,
                 escape_html(value)
             ));
         }
@@ -269,25 +279,32 @@ where
     // Attachment names (and sizes when present).
     let files = msg["attachments"].as_array().map(Vec::as_slice).unwrap_or_default();
     if !files.is_empty() {
-        out.push_str("<div class=\"attachments\"><strong>Attachments:</strong><ul>");
+        out.push_str(&format!(
+            "<div class=\"attachments\"><strong>{}</strong><ul>",
+            escape_html(crate::i18n::tr("Attachments:"))
+        ));
         for f in files {
-            let name = val(f, "/name");
-            let name = if name.trim().is_empty() { "attachment".to_owned() } else { name };
+            let name = crate::bidi::strip_bidi_controls(&val(f, "/name"));
+            let name = if name.trim().is_empty() { crate::i18n::tr("attachment").to_owned() } else { name };
             let b64 = f["contentBytes"].as_str().unwrap_or("");
             if !b64.is_empty() {
                 let size = attachments::size_label(attachments::decoded_size(b64));
                 out.push_str(&format!(
-                    "<li>{} ({})</li>",
+                    "<li dir=\"auto\">{} ({})</li>",
                     escape_html(&name),
                     escape_html(&size)
                 ));
             } else {
-                out.push_str(&format!("<li>{}</li>", escape_html(&name)));
+                out.push_str(&format!("<li dir=\"auto\">{}</li>", escape_html(&name)));
             }
         }
         out.push_str("</ul></div>\n");
     } else if msg["hasAttachments"] == true {
-        out.push_str("<div class=\"attachments\"><strong>Attachments:</strong> This message has attachments on the server (not yet downloaded).</div>\n");
+        out.push_str(&format!(
+            "<div class=\"attachments\"><strong>{}</strong> {}</div>\n",
+            escape_html(crate::i18n::tr("Attachments:")),
+            escape_html(crate::i18n::tr("This message has attachments on the server (not yet downloaded)."))
+        ));
     }
 
     // Body: re-sanitize HTML for defense in depth; fall back to escaped plain text.
@@ -297,7 +314,7 @@ where
     } else {
         val(msg, "/body/content")
     };
-    out.push_str("<div class=\"body-content\">\n");
+    out.push_str("<div class=\"body-content\" dir=\"auto\">\n");
     let cleaned = if !raw_html.trim().is_empty() {
         mime::safe_html(&raw_html)
     } else {
@@ -306,9 +323,12 @@ where
     let has_html_text = !cleaned.trim().is_empty()
         && (!crate::rich::plain(&cleaned).trim().is_empty() || plain.trim().is_empty());
     if has_html_text {
-        out.push_str(&cleaned);
+        out.push_str(&crate::bidi::strip_bidi_controls(&cleaned));
     } else {
-        out.push_str(&format!("<pre class=\"body-plain\">{}</pre>", escape_html(&plain)));
+        out.push_str(&format!(
+            "<pre class=\"body-plain\" dir=\"auto\">{}</pre>",
+            escape_html(&crate::bidi::strip_bidi_controls(&plain))
+        ));
     }
     out.push_str("\n</div>\n");
     out
@@ -318,13 +338,13 @@ pub fn render_message_in<Tz: TimeZone>(tz: &Tz, msg: &Value, is_draft: bool) -> 
 where
     Tz::Offset: std::fmt::Display,
 {
-    let subject = val(msg, "/subject");
+    let subject = crate::bidi::strip_bidi_controls(&val(msg, "/subject"));
     let display_subject = if subject.trim().is_empty() {
-        "(No subject)"
+        crate::i18n::tr("(No subject)")
     } else {
         subject.as_str()
     };
-    let mut out = format!("<h1 class=\"doc-title\">{}</h1>\n", escape_html(display_subject));
+    let mut out = format!("<h1 class=\"doc-title\" dir=\"auto\">{}</h1>\n", escape_html(display_subject));
     out.push_str(&render_message_section(tz, msg, is_draft));
     wrap_document(display_subject, &out)
 }
@@ -341,41 +361,36 @@ pub fn render_conversation_in<Tz: TimeZone>(
 where
     Tz::Offset: std::fmt::Display,
 {
-    let too_large = "Conversation too large to print. Select fewer messages (16 MiB limit).";
+    let too_large = crate::i18n::tr("Conversation too large to print. Select fewer messages (16 MiB limit).");
     let mut sections = Vec::new();
     let mut remaining = limit;
     for (idx, message) in messages.enumerate() {
-        let msg = message.map_err(|_| "A conversation message could not be loaded. Printing cancelled.")?;
+        let msg = message.map_err(|_| crate::i18n::tr("A conversation message could not be loaded. Printing cancelled."))?;
         let ts = DateTime::parse_from_rfc3339(&val(&msg, "/receivedDateTime"))
             .ok().map(|d| d.timestamp_micros());
         let section = render_message_section(tz, &msg, false);
         remaining = remaining.checked_sub(section.len()).ok_or(too_large)?;
-        sections.push((ts, std::cmp::Reverse(idx), val(&msg, "/subject"), section));
+        sections.push((ts, std::cmp::Reverse(idx), crate::bidi::strip_bidi_controls(&val(&msg, "/subject")), section));
     }
     if sections.is_empty() {
-        return Err("No messages available to print.".into());
+        return Err(crate::i18n::tr("No messages available to print.").into());
     }
     // Member IDs arrive newest first, including for equal timestamps.
     sections.sort_unstable_by_key(|s| (s.0, s.1));
     let title = sections.iter().map(|s| s.2.as_str())
-        .find(|s| !s.trim().is_empty()).unwrap_or("(No subject)");
+        .find(|s| !s.trim().is_empty()).unwrap_or(crate::i18n::tr("(No subject)"));
     let total = sections.len();
-    let count_label = if total == 1 {
-        "Conversation · 1 message".to_owned()
-    } else {
-        format!("Conversation · {total} messages")
-    };
+    let count_label = crate::i18n::tr_n("Conversation · {} message", "Conversation · {} messages", total as i64);
     let mut out = format!(
-        "<h1 class=\"doc-title\">{}</h1>\n<div class=\"sub-title\">{}</div>\n",
+        "<h1 class=\"doc-title\" dir=\"auto\">{}</h1>\n<div class=\"sub-title\">{}</div>\n",
         escape_html(&title),
         escape_html(&count_label)
     );
     for (idx, (_, _, _, section)) in sections.iter().enumerate() {
         out.push_str(&format!(
             "<article class=\"conversation-message\">\n\
-             <div class=\"message-boundary\">Message {} of {}</div>\n",
-            idx + 1,
-            total
+             <div class=\"message-boundary\">{}</div>\n",
+            escape_html(&crate::i18n::tr2("Message {} of {}", &(idx + 1), &total))
         ));
         out.push_str(section);
         out.push_str("</article>\n");
@@ -387,9 +402,9 @@ where
     Ok(document)
 }
 
-/// Monday of the ISO week containing `day`.
+/// First day of the week containing `day` (Monday in English, Sunday in Arabic).
 pub fn week_start(day: NaiveDate) -> NaiveDate {
-    day - Duration::days(day.weekday().num_days_from_monday() as i64)
+    crate::calendar::week_start(day)
 }
 
 /// Renders a single calendar day or a 7-day week (Mon–Sun) into sanitized HTML.
@@ -402,23 +417,24 @@ pub fn render_calendar(
     let (start_day, count, title) = if week {
         let monday = week_start(day);
         let sunday = monday + Duration::days(6);
-        let title = format!(
+        let title = crate::i18n::tr2(
             "Calendar — Week of {} – {}",
-            monday.format("%B %-d, %Y"),
-            sunday.format("%B %-d, %Y")
+            &crate::i18n::format_month_day_year_long(monday),
+            &crate::i18n::format_month_day_year_long(sunday),
         );
         (monday, 7i64, title)
     } else {
-        let title = format!("Calendar — {}", day.format("%A, %B %-d, %Y"));
+        let title = crate::i18n::tr1("Calendar — {}", &crate::i18n::format_long_date(day));
         (day, 1i64, title)
     };
 
     let mut out = String::new();
     out.push_str(&format!("<h1 class=\"doc-title\">{}</h1>\n", escape_html(&title)));
-    if !account_label.trim().is_empty() {
+    let clean_account = crate::bidi::strip_bidi_controls(account_label);
+    if !clean_account.trim().is_empty() {
         out.push_str(&format!(
-            "<div class=\"sub-title\">{}</div>\n",
-            escape_html(account_label)
+            "<div class=\"sub-title\" dir=\"auto\">{}</div>\n",
+            escape_html(&clean_account)
         ));
     }
 
@@ -441,44 +457,49 @@ pub fn render_calendar(
         out.push_str("<div class=\"day-block\">\n");
         out.push_str(&format!(
             "<h2 class=\"day-heading\">{}</h2>\n",
-            escape_html(&d.format("%A, %B %-d, %Y").to_string())
+            escape_html(&crate::i18n::format_long_date(d))
         ));
         if day_events.is_empty() {
-            out.push_str("<p class=\"empty-day\">No events scheduled.</p>\n");
+            out.push_str(&format!(
+                "<p class=\"empty-day\">{}</p>\n",
+                escape_html(crate::i18n::tr("No events scheduled."))
+            ));
         } else {
             out.push_str("<table class=\"schedule\">\n");
             for e in day_events {
                 let time = calendar::time_label(e, d);
-                let title_text = if e.subject.trim().is_empty() {
-                    "(No title)"
+                let clean_subject = crate::bidi::strip_bidi_controls(&e.subject);
+                let title_text = if clean_subject.trim().is_empty() {
+                    crate::i18n::tr("(No title)")
                 } else {
-                    e.subject.as_str()
+                    clean_subject.as_str()
                 };
                 let cancelled = e.raw["isCancelled"] == true;
                 let cls = if cancelled { "event-title cancelled" } else { "event-title" };
                 out.push_str(&format!(
-                    "<tr><td class=\"time\">{}</td><td><div class=\"{cls}\">{}{}</div>",
+                    "<tr><td class=\"time\">{}</td><td><div class=\"{cls}\" dir=\"auto\">{}{}</div>",
                     escape_html(&time),
                     escape_html(title_text),
-                    if cancelled { " (Cancelled)" } else { "" }
+                    if cancelled { crate::i18n::tr(" (Cancelled)") } else { "" }
                 ));
                 let mut meta_parts = vec![];
-                if !e.location.trim().is_empty() {
-                    meta_parts.push(format!("Location: {}", e.location));
+                let clean_location = crate::bidi::strip_bidi_controls(&e.location);
+                if !clean_location.trim().is_empty() {
+                    meta_parts.push(crate::i18n::tr1("Location: {}", &clean_location));
                 }
-                let cal_name = val(&e.raw, "/calendarName");
+                let cal_name = crate::bidi::strip_bidi_controls(&val(&e.raw, "/calendarName"));
                 if !cal_name.trim().is_empty() {
-                    meta_parts.push(format!("Calendar: {cal_name}"));
+                    meta_parts.push(crate::i18n::tr1("Calendar: {}", &cal_name));
                 }
                 if e.raw["organizer"].is_object() {
                     let org = format_person(&e.raw["organizer"]);
                     if !org.trim().is_empty() {
-                        meta_parts.push(format!("Organizer: {org}"));
+                        meta_parts.push(crate::i18n::tr1("Organizer: {}", &org));
                     }
                 }
                 if !meta_parts.is_empty() {
                     out.push_str(&format!(
-                        "<div class=\"event-meta\">{}</div>",
+                        "<div class=\"event-meta\" dir=\"auto\">{}</div>",
                         escape_html(&meta_parts.join(" · "))
                     ));
                 }
@@ -594,9 +615,9 @@ pub fn write_document(root: &Path, account: &str, html: &str) -> Result<PathBuf>
 #[cfg(not(test))]
 pub fn launch(path: &Path) -> Result<&'static str> {
     attachments::launch(path).map_err(|_| {
-        "Couldn't open the printable document in a browser."
+        crate::i18n::tr("Couldn't open the printable document in a browser.")
     })?;
-    Ok("Opened print preview.")
+    Ok(crate::i18n::tr("Opened print preview."))
 }
 
 #[cfg(test)]
@@ -636,9 +657,9 @@ mod tests {
         assert!(html.contains("Cc:"));
         assert!(html.contains("Subject:"));
         assert!(html.contains("Q4 &lt;Report&gt; &amp; &quot;Summary&quot;"));
-        assert!(html.contains("Alice &lt;Admin&gt; &lt;alice@example.test&gt;"));
-        assert!(html.contains("Bob &amp; Co &lt;bob@example.test&gt;"));
-        assert!(html.contains("Carol &lt;carol@example.test&gt;"));
+        assert!(html.contains(&format!("{}Alice &lt;Admin&gt;{} &lt;{}alice@example.test{}&gt;", crate::bidi::FSI, crate::bidi::PDI, crate::bidi::LRI, crate::bidi::PDI)));
+        assert!(html.contains(&format!("{}Bob &amp; Co{} &lt;{}bob@example.test{}&gt;", crate::bidi::FSI, crate::bidi::PDI, crate::bidi::LRI, crate::bidi::PDI)));
+        assert!(html.contains(&format!("{}Carol{} &lt;{}carol@example.test{}&gt;", crate::bidi::FSI, crate::bidi::PDI, crate::bidi::LRI, crate::bidi::PDI)));
         assert!(html.contains("Thursday, December 10, 2026 14:30"));
         assert!(html.contains("Line 1 &lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("Line 2 &amp; more"));
@@ -711,9 +732,9 @@ mod tests {
         assert!(html.contains("Message 1 of 3"));
         assert!(html.contains("Message 2 of 3"));
         assert!(html.contains("Message 3 of 3"));
-        assert!(html.contains("Alice &lt;alice@example.test&gt;"));
-        assert!(html.contains("Bob &lt;bob@example.test&gt;"));
-        assert!(html.contains("Carol &lt;carol@example.test&gt;"));
+        assert!(html.contains(&format!("{}Alice{} &lt;{}alice@example.test{}&gt;", crate::bidi::FSI, crate::bidi::PDI, crate::bidi::LRI, crate::bidi::PDI)));
+        assert!(html.contains(&format!("{}Bob{} &lt;{}bob@example.test{}&gt;", crate::bidi::FSI, crate::bidi::PDI, crate::bidi::LRI, crate::bidi::PDI)));
+        assert!(html.contains(&format!("{}Carol{} &lt;{}carol@example.test{}&gt;", crate::bidi::FSI, crate::bidi::PDI, crate::bidi::LRI, crate::bidi::PDI)));
         assert!(html.contains("First message"));
         assert!(html.contains("Second <i>reply</i>"));
         assert!(html.contains("spec &amp; &lt;v2&gt;.pdf"));
@@ -887,7 +908,7 @@ mod tests {
             "html": ""
         });
         let draft_html = render_message_in(&Utc, &draft, true);
-        assert!(draft_html.contains("<th>Bcc:</th><td>secret &lt;blind@example.test&gt;</td>"));
+        assert!(draft_html.contains("<th>Bcc:</th><td>\u{2068}secret\u{2069} &lt;\u{2066}blind@example.test\u{2069}&gt;</td>"));
     }
 
     #[test]
