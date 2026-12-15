@@ -6767,7 +6767,7 @@ mod view_tests {
                 && !shipping
                 && !weekly
                 && !columns
-                && !matches!(name, "15-nested" | "16-frames" | "17-surfaces")
+                && name < "15-"
             {
                 continue;
             }
@@ -6801,6 +6801,23 @@ mod view_tests {
                     image::ColorType::Rgba8,
                 )
                 .unwrap();
+            }
+            if name == "23-geometry" {
+                let bounds=|rgb:[u8;3]| {
+                    let mut b=(1280usize,800usize,0usize,0usize);
+                    for (i,p) in buf.as_bytes().chunks_exact(4).enumerate(){
+                        let (x,y)=(i%1280,i/1280);
+                        if x>630 && y>204 && p[..3]==rgb {b=(b.0.min(x),b.1.min(y),b.2.max(x),b.3.max(y));}
+                    }
+                    b
+                };
+                let banner=bounds([20,45,84]);
+                let stroke=bounds([0,42,115]);
+                let inner=bounds([170,255,153]);
+                let cell=bounds([102,34,119]);
+                let image=bounds([205,229,227]);
+                let metrics=(banner.3.saturating_sub(banner.1)+1,inner.0.saturating_sub(stroke.0),image.0.saturating_sub(cell.0));
+                if metrics!=(100,26,26){failures.push(format!("banner height and insets {metrics:?}")); }
             }
             if name == "17-surfaces" {
                 let bounds = |color: [u8; 3]| {

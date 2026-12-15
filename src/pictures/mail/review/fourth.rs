@@ -188,10 +188,11 @@ fn column_margins() {
 
 #[test]
 fn parent_margins() {
-    let b = edge_blocks(
-        r#"<div style="margin-top:20px;margin-bottom:20px"><p style="margin-top:20px;margin-bottom:20px">A</p></div>"#,
-    );
-    assert_eq!((b[0].style.before, b[0].style.after), (20, 20));
+    let b = rows(blocks(
+        r#"<div style="margin-top:20px;margin-bottom:20px"><p style="margin-top:20px;margin-bottom:20px">A</p></div><img src="cid:end">"#,
+    ));
+    let head = b[0].lines.row_data(0).unwrap().cells.row_data(0).unwrap();
+    assert_eq!((head.before, head.after), (20, 20));
 }
 
 #[test]
@@ -205,11 +206,21 @@ fn filtered_margins() {
 
 #[test]
 fn preheader() {
-    let b = blocks(
+    let b = rows(blocks(
         r##"<table><tr><td width="600" bgcolor="#ff0000"><div style="font-size:0;line-height:0">Preheader</div></td></tr><tr><td>Desktop</td></tr></table>"##,
-    );
+    ));
     assert_eq!(
-        b.into_iter().map(|b| b.label).collect::<Vec<_>>(),
+        b.into_iter()
+            .map(|b| b
+                .lines
+                .row_data(0)
+                .unwrap()
+                .cells
+                .row_data(0)
+                .unwrap()
+                .label
+                .to_string())
+            .collect::<Vec<_>>(),
         ["Desktop"]
     );
 }
